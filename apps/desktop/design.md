@@ -2042,9 +2042,11 @@ These layouts are for development builds. Antiburn Cloud is not live, and public
 builds keep it disabled. The public Cloud page is a [waiting-list signup](https://antiburn.com/cloud/).
 
 The separate Cloud setup uses the onboarding semantic palette, existing control and
-popover radii, and existing motion durations. The badge reserves the desktop title
-bar area. The centered handoff and identity cards lead to an in-memory folder
-selection and truthful sync and local tools status. Reduced motion removes entrances.
+popover radii, and existing motion durations. The centered handoff and identity
+cards lead to an in-memory folder
+selection and truthful sync and local tools status. The sign-in heading uses
+“Sign in to Antiburn” and Continue locally uses the secondary button style.
+Reduced motion removes entrances.
 Folder row and card geometry is local to `src/onboarding/cloud.css`; no data or
 authentication state comes from the teaching iframe.
 
@@ -2055,7 +2057,8 @@ status, failure recovery text, and Done stay fully visible.
 The full question occupies its final layout and has one accessible label.
 `--shadow-cloud-prompt` is `0 2px 4px rgb(0 0 0 / 0.04), 0 10px 24px -6px rgb(0 0 0 / 0.12)` in Light and
 `0 2px 5px rgb(0 0 0 / 0.16), 0 12px 26px -6px rgb(0 0 0 / 0.3)` in Dark.
-The folder footer has no separator. Hidden windows pause Cloud entrances;
+The folder footer uses the shared 80px minimum height and the shared 16px
+top and 24px bottom padding. It has no separator. Hidden windows pause Cloud entrances;
 reduced motion shows all text immediately. Verified identity advances automatically after the prototype’s identity handoff delay; hidden windows suspend the delay.
 
 Cloud completion uses a 6px green dot in a 10px icon column and an 8px text gap.
@@ -2068,8 +2071,8 @@ installed". This status comes from CLI and skill setup, not vendor callbacks or
 host skill discovery. Pending tool setup settles from events. Failed setup points
 to Repair in Settings → CLI and does not block Done or Cloud folder discovery.
 
-Grouped Cloud folder rows use a 72px minimum height, 16px folder icon, session
-count, and a switch. Onboarding selects new groups by default. Its list fills the available height and
+Grouped Cloud folder rows use a 52px minimum height, 6px vertical padding, a 20px
+folder icon, session count, and a destination control. The list fills the available height and
 scrolls above pinned actions. It has no per-row remove button or Not now footer
 action. Desktop counts use known repository metadata; unavailable counts are
 explicit. Start syncing moves directly to completion without waiting for
@@ -2078,28 +2081,50 @@ reconciliation; no separate sync or recovery screen is shown.
 
 Project selection uses one row and one selection control per desktop project group.
 The row shows its name, main path, distinct-session count, and worktree count.
-The main path and counts share one plain metadata line aligned with the title.
-Rows have no chevrons, expansion controls, or hidden member lists. Only the trusted
-current home prefix becomes "~" for display; approval keeps exact raw paths.
+Repository groups with multiple checkouts also show a clone count.
+The main path and counts share one metadata line aligned with the row title.
+The row icons use label-secondary and the metadata uses onboarding-muted.
+Decorative tertiary label dots at 40% opacity separate the metadata with 4px gaps.
+Onboarding count tooltips open on hover and keyboard focus. The session tooltip
+explains the count, and the worktree tooltip opens below the count when space
+permits and lists the linked paths without expanding the row. With multiple
+clones it lists the included checkout and worktree paths. Only the trusted
+current home prefix becomes "~" for display;
+approval keeps exact raw paths.
 Desktop evidence owns
 grouping and recorded project/CWD paths, including CWD changes during a session;
 provider database paths and file paths in tool calls are not project membership.
 Desktop captures preserve the provider's native session format, such as Claude JSONL.
-New onboarding groups show as selected without saving that default. Start requires separate
-full-content confirmation for the current selected path members. A later external
-worktree does not inherit that confirmation. Counts and display order do not change
+New onboarding groups default to selected with only Personal available. With
+multiple destinations, a fresh group can suggest Team when there is one
+verified GitHub organization match. A compact pill beside the repository name
+pairs the GitHub mark with the uniquely matched team's name. The mark sits
+0.5px below geometric center to align optically with the text. The tooltip
+explains the organization match and, while the automatic choice is active,
+why the team destination was selected. Leading icons show “Git repository” for
+FolderGit2 and “Folder with sessions” for the plain folder on hover or keyboard focus.
+The onboarding list shows groups with verified source evidence only. Start requires full-content confirmation for the exact selected paths
+and sources. A later external clone or worktree needs new confirmation. Counts and display order do not change
 the selection.
 
 Start saves confirmed group choices, including exclusions, with the desktop sync
-policy. Unconfirmed onboarding edits stay in memory. Restoring these choices never uses
+policy. Unconfirmed onboarding edits stay in memory across Back to the Cloud intro
+and Checks. Restoring these choices never uses
 provider-file preferences or grants access to new paths. A policy without saved
 choice history requires one review before the user updates it.
 
-Project discovery reads one bounded page at a time. "Load more folders" adds the
-next page without saving defaults. Start approves only the current shown members
-with confirmed Claude or OpenCode V2 session files. Other agents can appear as folder
-suggestions, with upload support marked unavailable. Settings uses automatic provider
-discovery without source pickers. The Upload sessions
+Onboarding checks bounded pages automatically. A stable footer beneath the list
+shows the initial loading shimmer, then steady progress text and the number of
+selectable folders found. Retry folder check is an orange text action with a
+color change on hover and a 40px minimum hit area. Only the folder discovery
+status appears while a retry runs. Folder errors preserve the confirmed
+destination summary. Newly verified rows appear while existing choices remain
+editable.
+The session count uses the MessageSquare icon. Openable local paths act as
+file-manager controls with a color fade after a 100ms hover delay and immediate
+keyboard focus feedback. Reduced motion skips the fade and delay. Start
+approves only the shown paths with verified session sources. Settings uses automatic provider discovery without source
+pickers. The Upload sessions
 switch pauses or resumes the saved ongoing policy; the old local upload preference
 does not grant consent. Settings shows brief actual failures and their available
 recovery actions, not transfer counters. Partial or
@@ -2107,10 +2132,36 @@ paged empty discovery does not become a complete empty result. Folder content ca
 scroll without moving the completion action
 out of the footer.
 
-The folder list does not shrink to make room for consent paragraphs. A short
-subtitle states full-session scope. The account and destination share a compact
-chip; the selected group count sits above the list. Back, underlined Continue
-locally, and Start syncing are the folder footer's only content.
+The grouped folder screen uses the orange antiburn wordmark in its title and
+one subtitle to state full-session scope. The title and subtitle use a 4px gap
+and the list starts 24px below the header copy. The recessed list mixes 65%
+`surface-window` with `onboarding-paper` in light mode and shades
+`onboarding-paper` with 12% black in
+dark mode, with rounded corners and no outer stroke. Row
+dividers use 65% onboarding-edge and align with the 16px content insets.
+Personal-only switches use their intrinsic width and align with the trailing row inset.
+Each scroll edge fades only while more rows
+extend past that edge. Each destination control has an accessible label.
+Pickers and the selection summary use Personal and
+Team: followed by the workspace name. Long selection labels wrap inside the
+picker. The onboarding picker uses `input-fill` with a 1px inset
+`onboarding-edge` stroke in light mode and `surface-card` in dark mode. The
+picker value shows whether the folder is selected for Personal or Team sync.
+A 14px brand-orange check sits 8px to the left of the picker when a folder has
+a valid selected destination. It fades in over duration-medium with
+ease-out-quart, or duration-reduced-motion with Reduce Motion. Switching
+destinations keeps the check steady. Clearing the selection hides it
+immediately. The icon stays mounted and centered in a fixed gutter, and the
+picker stays in place.
+While the list is empty and discovery is active, one status appears inside the
+list. It uses the running-session shimmer with `onboarding-muted` ink and a
+highlight mixed toward `onboarding-ink`. Hidden windows pause the sweep and
+reduced motion shows static text. Once rows are available, the live selection
+total and counts by destination sit above Start syncing, aligned to the right,
+and can wrap. Discovery status sits to the left. Retry
+appears for setup or discovery errors and for a partial result with no
+selectable folders. The footer shows Back, Continue locally, and Start syncing.
+Back and Continue locally use the secondary button style.
 Normal Settings shows account/sign-out, the upload switch, folder choices, and
 one short upload state. The Cloud card uses spacing instead of internal dividers.
 Folder switches reflect saved permission, so new unapproved groups stay off.

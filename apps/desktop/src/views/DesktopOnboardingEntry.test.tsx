@@ -78,7 +78,7 @@ it.each(["checks", "cloud", "cloudUnavailable"] as const)(
     await waitFor(() =>
       expect(invoke).toHaveBeenCalledWith("set_onboarding_state", { state: "completed" }),
     )
-    expect(screen.queryByRole("button", { name: "Set up Cloud" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Set up Sync" })).not.toBeInTheDocument()
     expect(invoke.mock.calls.some(([command]) => command.startsWith("cloud_"))).toBe(false)
   },
 )
@@ -91,18 +91,18 @@ it.each([true, false])(
     const next = await screen.findByRole("button", { name: "Continue" })
     await waitFor(() => expect(next).toBeEnabled())
     fireEvent.click(next)
-    fireEvent.click(await screen.findByRole("button", { name: "Set up Cloud" }))
-    expect(await screen.findByRole("main", { name: "Antiburn Cloud setup" })).toBeVisible()
+    fireEvent.click(await screen.findByRole("button", { name: "Set up Sync" }))
+    expect(await screen.findByRole("main", { name: "Antiburn sync setup" })).toBeVisible()
     if (configured) {
       expect(
         await screen.findByText(
-          "Cloud could not connect. Check your connection and try again.",
+          "Could not connect to Antiburn. Check your connection and try again.",
         ),
       ).toBeVisible()
       expect(screen.getByRole("button", { name: "Sign in with GitHub" })).toBeEnabled()
     } else {
       expect(
-        await screen.findByRole("heading", { name: "Antiburn Cloud is coming soon" }),
+        await screen.findByRole("heading", { name: "Session sync is coming soon" }),
       ).toBeVisible()
       await waitFor(() =>
         expect(screen.getByRole("button", { name: "Learn more" })).toBeEnabled(),

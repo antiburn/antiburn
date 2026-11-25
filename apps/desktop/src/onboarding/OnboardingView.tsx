@@ -1,5 +1,6 @@
 import { useState, useSyncExternalStore } from "react"
 import { CloudOnboarding } from "./CloudOnboarding"
+import { CloudSession } from "./CloudSession"
 import appIcon from "../assets/app-icon.png"
 import { renderAgentIcon } from "../lib/agentIcon"
 import "./onboarding.css"
@@ -51,9 +52,9 @@ const slides = {
     duration: 4000,
   },
   cloud: {
-    title: "Set up Antiburn Cloud",
+    title: "Sync all your sessions",
     body: "Connect in your browser and choose project folders. Confirm full-content sync to upload existing and new sessions.",
-    support: "antiburn cloud is optional. You can keep using Antiburn locally.",
+    support: "Syncing is optional. You can keep using Antiburn locally.",
     times: [700, 1100, 1600, 2200, 2900],
     duration: 4200,
   },
@@ -322,6 +323,7 @@ export function OnboardingView({
   visible = true,
   cloudEnabled = false,
 }: OnboardingViewProps) {
+  const [cloudSession] = useState(() => new CloudSession(undefined, true, false, true))
   const step =
     !cloudEnabled && (requestedStep === "cloud" || requestedStep === "cloudUnavailable")
       ? "checks"
@@ -329,6 +331,7 @@ export function OnboardingView({
   if (step === "cloudUnavailable")
     return (
       <CloudOnboarding
+        session={cloudSession}
         onBack={() => onStepChange("cloud")}
         onComplete={onComplete}
         busy={busy}
@@ -434,7 +437,7 @@ export function OnboardingView({
               {step === "welcome"
                 ? "Get started"
                 : step === "cloud"
-                  ? "Set up Cloud"
+                  ? "Set up Sync"
                   : step === "checks" && !cloudEnabled
                     ? "Done"
                     : "Continue"}

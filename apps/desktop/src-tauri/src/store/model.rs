@@ -259,6 +259,9 @@ pub struct SessionRecord {
     pub title: Option<String>,
     pub title_source: Option<String>,
     pub cwd: Option<String>,
+    /// Source-recorded path for Cloud discovery. Empty means checked without a
+    /// recorded path. NULL marks metadata that still needs a source read.
+    pub recorded_cwd: Option<String>,
     /// `cli`, `ide_desktop`, or `unknown`.
     pub surface: String,
     /// Most recent meaningful transcript activity, in unix seconds. A

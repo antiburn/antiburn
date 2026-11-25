@@ -1,9 +1,9 @@
-//! Cached project suggestions and current local worktree grouping.
+//! Recorded project suggestions and current local repository grouping.
 //! Grouping does not prove historical ownership or permit upload. Desktop capture
 //! must obtain fresh recorded-CWD admission under separate saved consent.
 
 use super::{
-    Controller, DestinationBinding, Draft, Folder, engine::Engine, ensure_cloud_setup, now, sync,
+    Controller, DestinationBinding, Draft, Folder, auth::Session, ensure_cloud_setup, now, sync,
     work::Priority,
 };
 use crate::store::{
@@ -14,16 +14,22 @@ use crate::store::{
         sync::ProjectSelection,
     },
 };
-use serde::Serialize;
+use antiburn_local::paths::protected;
+use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::atomic::Ordering,
 };
 use tauri::Manager;
+use tauri_plugin_opener::OpenerExt;
 
 const CACHE_BYTES: usize = 4 * 1024 * 1024;
+const PROJECT_PAGE: usize = 32;
+const RECORDED_CWD_LIMIT: usize = 512;
+const PROVIDER_ROOT_LIMIT: usize = 512;
+const REVIEW_WITNESS_LIMIT: usize = 2048;
 
 struct CachedEvidence {
     observation: String,
@@ -41,6 +47,9 @@ pub(super) struct Cache {
     bytes: usize,
     scan_bytes: u64,
     context_bytes: usize,
+    context_policy_generation: Option<u64>,
+    listings: BTreeMap<bool, Listing>,
+    listing_revision: u64,
 }
 
 impl Cache {
@@ -93,6 +102,9 @@ impl Cache {
             .map(|path| path.as_os_str().len())
             .sum::<usize>()
             + std::mem::size_of_val(evidence.project_paths())
+            + evidence
+                .initial_project_path()
+                .map_or(0, |path| path.as_os_str().len())
             + key.len()
             + observation.len()
             + 256;
@@ -133,27 +145,85 @@ impl Cache {
         }
     }
 
-    fn context(&mut self, environment: &str, cwd: &str) -> Context {
+    fn use_context_policy(&mut self, generation: u64) {
+        if self
+            .context_policy_generation
+            .is_some_and(|old| old != generation)
+        {
+            self.contexts.clear();
+            self.context_bytes = 0;
+        }
+        self.context_policy_generation = Some(generation);
+    }
+
+    fn context(&mut self, environment: &str, cwd: &str, paths: &ProjectPaths<'_>) -> Context {
         let key = (environment.to_owned(), cwd.to_owned());
         if let Some((observed, context)) = self.contexts.get(&key)
             && observed.elapsed() < Duration::from_secs(60)
         {
             return context.clone();
         }
-        let value = context(environment, cwd);
+        let value = context(environment, cwd, paths.grants, &paths.managed_roots);
         let bytes = value.main.len()
             + value.folders.iter().map(String::len).sum::<usize>()
             + value.folders.len() * std::mem::size_of::<String>()
+            + value.remote.as_ref().map_or(0, |remote| remote.key.len())
             + key.0.len()
             + key.1.len()
             + 128;
-        if self.contexts.len() >= 512 || self.context_bytes + bytes > CACHE_BYTES {
+        if self.contexts.len() >= RECORDED_CWD_LIMIT * 2 || self.context_bytes + bytes > CACHE_BYTES
+        {
             self.contexts.clear();
             self.context_bytes = 0;
         }
         self.context_bytes += bytes;
         self.contexts.insert(key, (Instant::now(), value.clone()));
         value
+    }
+}
+
+/// Opaque, single-use position in the local discovery listing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProjectCursor {
+    revision: u64,
+}
+
+#[derive(Default)]
+struct SourcePosition {
+    root: usize,
+    after: Option<String>,
+}
+
+#[derive(Clone)]
+struct ReviewWitness {
+    key: String,
+    session: String,
+    agent: Option<String>,
+    cwd: String,
+}
+
+type ReviewWitnesses = BTreeMap<(String, SourceSelection), ReviewWitness>;
+
+/// Per-surface discovery and exact native evidence for the current account.
+struct Listing {
+    account: String,
+    destination: String,
+    revision: Option<ProjectCursor>,
+    folder_policy_generation: u64,
+    selectable_only: bool,
+    roots: Vec<SourceSelection>,
+    position: SourcePosition,
+    queued: VecDeque<Group>,
+    folder_locations: BTreeMap<String, String>,
+    witnesses: ReviewWitnesses,
+    members: BTreeSet<(SourceSelection, String)>,
+    partial: bool,
+}
+
+impl Listing {
+    fn matches(&self, binding: &DestinationBinding) -> bool {
+        self.account == binding.account_id && self.destination == binding.destination_id
     }
 }
 
@@ -168,12 +238,20 @@ pub(crate) struct Group {
     label: String,
     folder_paths: Vec<String>,
     worktree_count: u32,
+    clone_count: u32,
+    is_repository: bool,
+    legacy_group_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    github_organization: Option<String>,
     agents: Vec<String>,
     session_count: u64,
     capture_session_count: u32,
     capture_supported: bool,
+    can_open: bool,
     grouping_complete: bool,
     projects: Vec<ProjectSelection>,
+    #[serde(skip)]
+    checkout_roots: BTreeSet<String>,
 }
 
 /// A bounded page over all retained project suggestions plus qualified native
@@ -183,7 +261,8 @@ pub(crate) struct Group {
 pub(crate) struct Discovery {
     groups: Vec<Group>,
     source_roots: Vec<SourceSelection>,
-    next_cursor: Option<Cursor>,
+    next_cursor: Option<ProjectCursor>,
+    replace_groups: bool,
     /// An inspection failed or exceeded a supported source/selection bound.
     /// Normal provider pages and per-request scan budgets do not set this flag.
     partial: bool,
@@ -194,48 +273,163 @@ struct Context {
     main: String,
     folders: Vec<String>,
     complete: bool,
+    is_repository: bool,
+    remote: Option<RepositoryOrigin>,
+}
+
+#[derive(Clone)]
+struct RepositoryOrigin {
+    key: String,
+    github_organization: Option<String>,
+}
+
+/// Normalize an unambiguous remote without retaining credentials or transport
+/// aliases. Only GitHub paths are case-insensitive.
+fn repository_origin(value: &str) -> Option<RepositoryOrigin> {
+    if value.len() > 4096
+        || value.contains(['%', '\\'])
+        || value
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+        || value.split('/').any(|part| matches!(part, "." | ".."))
+    {
+        return None;
+    }
+    let (host, path) = if value.contains("://") {
+        let url = url::Url::parse(value).ok()?;
+        if url.query().is_some()
+            || url.fragment().is_some()
+            || url.password().is_some()
+            || url
+                .port()
+                .is_some_and(|port| url.scheme() != "ssh" || port != 22)
+            || !matches!(
+                (url.scheme(), url.username()),
+                ("https", "") | ("ssh", "git" | "")
+            )
+        {
+            return None;
+        }
+        (
+            url.host_str()?.to_ascii_lowercase(),
+            url.path().strip_prefix('/')?.to_owned(),
+        )
+    } else {
+        let (host, path) = value.strip_prefix("git@")?.split_once(':')?;
+        (host.to_ascii_lowercase(), path.to_owned())
+    };
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
+    {
+        return None;
+    }
+    let path = path.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let segments = path.split('/').collect::<Vec<_>>();
+    if !(2..=16).contains(&segments.len())
+        || segments.iter().any(|part| {
+            part.is_empty()
+                || matches!(*part, "." | "..")
+                || !part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        })
+    {
+        return None;
+    }
+    let (path, github_organization) = if host == "github.com" {
+        if segments.len() != 2 {
+            return None;
+        }
+        (
+            path.to_ascii_lowercase(),
+            Some(super::auth::github_organization_slug(segments[0])?),
+        )
+    } else {
+        (path.to_owned(), None)
+    };
+    Some(RepositoryOrigin {
+        key: format!("{host}/{path}"),
+        github_organization,
+    })
+}
+
+/// Use a stable repository ID for independent clones and the existing local
+/// path ID when no unambiguous remote is available.
+fn context_group_id(environment: &str, context: &Context) -> String {
+    match &context.remote {
+        Some(remote) => group_id("native-git-origin", &remote.key),
+        None => group_id(environment, &context.main),
+    }
 }
 
 /// Use current local Git context only. Foreign environment paths are never
 /// probed through the local filesystem, even when their strings match.
-fn context(environment: &str, cwd: &str) -> Context {
+fn context(
+    environment: &str,
+    cwd: &str,
+    grants: &HashSet<String>,
+    managed_roots: &[PathBuf],
+) -> Context {
     let fallback = || Context {
         main: cwd.into(),
         folders: Vec::new(),
         complete: false,
+        is_repository: false,
+        remote: None,
     };
     if environment != "native" || !crate::store::cloud_capture::sync::valid_project_path(cwd) {
         return fallback();
     }
     let path = Path::new(cwd);
-    if !path.is_dir() || path.canonicalize().ok().as_deref() != Some(path) {
+    if !protected::git_project_access(path, grants).is_allowed()
+        || !path.is_dir()
+        || path.canonicalize().ok().as_deref() != Some(path)
+    {
         return fallback();
     }
     let ungrouped = || Context {
         main: cwd.into(),
         folders: vec![cwd.into()],
         complete: false,
+        is_repository: false,
+        remote: None,
     };
     use antiburn_local::platform::git;
     tauri::async_runtime::block_on(async {
         match git::repo_root_if_any_at(path).await {
             Ok(Some(repo)) => {
-                let Some(main) = git::canonical_main_repo_root_with_access(&repo, &|_| true).await
+                let Some(main) = git::canonical_main_repo_root_with_access(&repo, &|path| {
+                    !managed_roots.iter().any(|root| path.starts_with(root))
+                        && protected::git_project_access(path, grants).is_allowed()
+                })
+                .await
                 else {
                     return ungrouped();
                 };
                 let Some(main) = main.to_str().map(str::to_owned) else {
                     return ungrouped();
                 };
-                let roots = git::repo_and_worktree_roots_at(Path::new(&main)).await;
+                let Ok(roots) = git::registered_worktree_paths_at(Path::new(&main)).await else {
+                    return ungrouped();
+                };
+                let remote = git::unique_origin_url_at(Path::new(&main))
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|url| repository_origin(&url));
                 let complete = roots.len() <= 100;
                 let mut folders: Vec<String> = roots
                     .into_iter()
                     .take(100)
-                    .filter(|root| {
-                        let path = Path::new(root);
-                        path.is_dir() && path.canonicalize().ok().as_deref() == Some(path)
+                    .filter(|path| {
+                        protected::project_path_access(path, grants).is_allowed()
+                            && path.is_dir()
+                            && path.canonicalize().ok().as_ref() == Some(path)
                     })
+                    .filter_map(|path| path.into_os_string().into_string().ok())
                     .collect();
                 let mut complete = complete;
                 if folders.iter().map(String::len).sum::<usize>() > 64 * 1024 {
@@ -246,12 +440,16 @@ fn context(environment: &str, cwd: &str) -> Context {
                     main,
                     folders,
                     complete,
+                    is_repository: true,
+                    remote,
                 }
             }
             Ok(None) => Context {
                 main: cwd.into(),
                 folders: vec![cwd.into()],
                 complete: true,
+                is_repository: false,
+                remote: None,
             },
             Err(_) => ungrouped(),
         }
@@ -300,7 +498,7 @@ fn known_sources(
                     path,
                 });
             }
-            if roots.len() > 100 {
+            if roots.len() > PROVIDER_ROOT_LIMIT {
                 partial = true;
                 break;
             }
@@ -322,10 +520,13 @@ fn known_sources(
             });
         }
     }
-    if roots.len() > 100 {
+    if roots.len() > PROVIDER_ROOT_LIMIT {
         partial = true;
     }
-    Ok((roots.into_iter().take(100).collect(), partial))
+    Ok((
+        roots.into_iter().take(PROVIDER_ROOT_LIMIT).collect(),
+        partial,
+    ))
 }
 
 /// Saved provider opt-outs override discovery defaults. Explicit selections get
@@ -380,9 +581,17 @@ fn merge_sources(
             partial = true;
         }
     }
-    partial |= selected.len() + defaults.len() > 100;
+    partial |= selected.len() + defaults.len() > PROVIDER_ROOT_LIMIT;
+    // Header-based file sources get a chance before large Claude transcripts.
+    // Explicit provider preferences still come first.
+    let mut defaults = defaults.into_iter().collect::<Vec<_>>();
+    defaults.sort_by_key(|source| !source.source_kind.is_codex_or_pi());
     Ok((
-        selected.into_iter().chain(defaults).take(100).collect(),
+        selected
+            .into_iter()
+            .chain(defaults)
+            .take(PROVIDER_ROOT_LIMIT)
+            .collect(),
         partial,
     ))
 }
@@ -402,6 +611,7 @@ pub(super) fn confirm_project_choices(
     binding: &DestinationBinding,
     choices: &BTreeMap<String, bool>,
     projects: &BTreeSet<ProjectSelection>,
+    retained: &[ProjectSelection],
     current: &dyn Fn() -> bool,
 ) -> Result<Vec<SourceSelection>, String> {
     let saved = store
@@ -417,70 +627,145 @@ pub(super) fn confirm_project_choices(
     )?;
     known.extend(super::file_sources::roots());
     let (roots, _) = merge_sources(known, &saved.folders)?;
-    let mut by_source = BTreeMap::<&SourceSelection, (BTreeSet<String>, BTreeSet<String>)>::new();
-    let mut contexts = BTreeMap::new();
-    for project in projects {
-        let root = roots
-            .iter()
-            .find(|root| {
-                root.source_kind == project.source_kind && root.path == project.source_path
-            })
-            .ok_or("A session source changed. Reload projects and confirm again.")?;
-        let member = contexts
-            .entry(&project.project_path)
-            .or_insert_with(|| context("native", &project.project_path));
-        let group = group_id("native", &member.main);
-        if !member.complete
-            || choices.get(&group) != Some(&true)
-            || !member.folders.contains(&project.project_path)
-        {
-            return Err("The project folders changed. Reload projects and confirm again.".into());
-        }
-        let (paths, groups) = by_source.entry(root).or_default();
-        paths.insert(project.project_path.clone());
-        groups.insert(group);
+    // Refresh Git identity and membership for approval. Cached transcript
+    // evidence still needs the current observation stamp.
+    cache.contexts.clear();
+    cache.context_bytes = 0;
+    let policy = store
+        .repository_policy_snapshot()
+        .map_err(|_| "Could not check folder access.")?;
+    let paths = ProjectPaths::new(&policy.granted_dirs);
+    cache.use_context_policy(policy.generation);
+    let (mut groups, _, inventory_partial) = index_project_groups(store, cache, &paths, current)?;
+    let mut witnesses = BTreeMap::new();
+    let mut members = BTreeSet::new();
+    for listing in cache
+        .listings
+        .values()
+        .filter(|listing| listing.matches(binding))
+    {
+        witnesses.extend(
+            listing
+                .witnesses
+                .iter()
+                .filter(|(key, _)| roots.contains(&key.1))
+                .map(|(key, witness)| (key.clone(), witness.clone())),
+        );
+        members.extend(
+            listing
+                .members
+                .iter()
+                .filter(|(root, _)| roots.contains(root))
+                .cloned(),
+        );
     }
-    let mut remaining = 512;
+    for (root, path) in &members {
+        if paths.includes("native", path) {
+            record_evidence_path(cache, &mut groups, root, path, &paths);
+        }
+    }
     cache.begin_scan();
-    for (root, (folders, mut groups)) in by_source {
-        let ids = if root.source_kind == SourceKind::OpenCodeSqliteV2 {
-            let paths = folders.iter().cloned().collect::<Vec<_>>();
-            store
-                .cloud_opencode_session_ids(&paths, 512)
-                .map_err(|_| "Could not read cached session identities.")?
-        } else {
-            Vec::new()
-        };
-        let candidates = project_candidates(root, &ids, &mut remaining, current)?;
-        for candidate in candidates {
-            if !current() {
-                return Err("Cloud account or upload controls changed.".into());
+    let mut expected = BTreeSet::new();
+    let changed =
+        "The project folders or session sources changed. Reload projects and confirm again.";
+    for mut group in groups
+        .into_values()
+        .filter(|group| choices.get(&group.id) == Some(&true))
+    {
+        finalize_members(&mut group, &paths, inventory_partial);
+        if !group.grouping_complete {
+            continue;
+        }
+        for root in &roots {
+            let Some(witness) = witnesses.get(&(group.id.clone(), root.clone())) else {
+                continue;
+            };
+            if !projects.iter().any(|project| {
+                project.source_kind == root.source_kind
+                    && project.source_path == root.path
+                    && group.folder_paths.contains(&project.project_path)
+            }) {
+                continue;
             }
-            if let Some(evidence) = cache.evidence(
-                &binding.account_id,
-                &binding.destination_id,
-                root,
-                &candidate,
-                &sync::metadata_limits(),
-            )? && evidence.scan_complete()
-            {
-                for path in evidence
+            if !current() {
+                return Err("Cloud account changed.".into());
+            }
+            let candidate = reopen_review_witness(root, witness).map_err(|_| changed)?;
+            let evidence = cache
+                .evidence(
+                    &binding.account_id,
+                    &binding.destination_id,
+                    root,
+                    &candidate,
+                    &sync::metadata_limits(),
+                )?
+                .ok_or(changed)?;
+            if !evidence.scan_complete()
+                || !evidence
                     .project_paths()
                     .iter()
-                    .filter_map(|path| path.to_str())
-                {
-                    groups.remove(&group_id("native", &cache.context("native", path).main));
-                }
-                if groups.is_empty() {
-                    break;
-                }
+                    .any(|path| path == Path::new(&witness.cwd))
+                || context_group_id("native", &cache.context("native", &witness.cwd, &paths))
+                    != group.id
+            {
+                return Err(changed.into());
             }
-        }
-        if !groups.is_empty() {
-            return Err("Could not confirm a supported session for this project. Reload projects and try again.".into());
+            let scoped: BTreeSet<_> = group
+                .folder_paths
+                .iter()
+                .map(|path| ProjectSelection {
+                    source_kind: root.source_kind,
+                    source_path: root.path.clone(),
+                    project_path: path.clone(),
+                })
+                .collect();
+            if !scoped.is_subset(projects)
+                && !projects
+                    .iter()
+                    .filter(|p| scoped.contains(p))
+                    .all(|p| retained.contains(p))
+            {
+                return Err(changed.into());
+            }
+            expected.extend(scoped.intersection(projects).cloned());
         }
     }
+    if expected != *projects
+        || !current()
+        || !store
+            .repository_policy_is_current(policy.generation)
+            .unwrap_or(false)
+    {
+        return Err(changed.into());
+    }
     Ok(roots)
+}
+
+fn reopen_review_witness(
+    root: &SourceSelection,
+    witness: &ReviewWitness,
+) -> antiburn_cloud_capture::Result<antiburn_cloud_capture::Candidate> {
+    let path = Path::new(&root.path);
+    let limits = sync::metadata_limits();
+    let candidate = match root.source_kind {
+        SourceKind::ClaudeJsonl => antiburn_cloud_capture::reopen_claude(
+            path,
+            &witness.session,
+            witness.agent.as_deref(),
+            &limits,
+        ),
+        SourceKind::OpenCodeSqliteV2 => {
+            antiburn_cloud_capture::reopen_opencode(path, &witness.session, &limits)
+        }
+        SourceKind::CodexJsonl | SourceKind::PiJsonl => {
+            super::file_sources::reopen(root.source_kind, path, &witness.key, &limits)
+        }
+    }?;
+    if candidate.source_id() == witness.key {
+        Ok(candidate)
+    } else {
+        Err(antiburn_cloud_capture::Error::SourceChanged)
+    }
 }
 
 /// Find grants for the group even when current provider discovery cannot list them.
@@ -489,6 +774,7 @@ pub(super) fn group_projects_to_remove(
     id: &str,
     folder_paths: &[String],
     saved: &[ProjectSelection],
+    grants: &HashSet<String>,
 ) -> Result<BTreeSet<ProjectSelection>, String> {
     let mut folders: BTreeSet<_> = folder_paths.iter().cloned().collect();
     let contexts: BTreeMap<_, _> = saved
@@ -496,10 +782,13 @@ pub(super) fn group_projects_to_remove(
         .map(|project| &project.project_path)
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .map(|path| (path, context("native", path)))
+        .map(|path| (path, context("native", path, grants, &[])))
         .collect();
     for (path, member) in &contexts {
-        if group_id("native", path) == id || group_id("native", &member.main) == id {
+        if group_id("native", path) == id
+            || context_group_id("native", member) == id
+            || group_id("native", &member.main) == id
+        {
             folders.insert((*path).clone());
             folders.insert(member.main.clone());
             folders.extend(member.folders.iter().cloned());
@@ -531,35 +820,104 @@ pub(super) fn group_projects_to_remove(
     Ok(removed)
 }
 
+type ProjectGroups = BTreeMap<(String, String), Group>;
+
+/// The provider owns these trees. They are not selectable workspace folders
+/// even when a session records one as its CWD.
+fn managed_project_roots(home: &Path) -> Vec<PathBuf> {
+    use antiburn_local::discovery::app_config_dir_in;
+    let claude = app_config_dir_in("Claude", home);
+    [
+        claude.join("local-agent-mode-sessions"),
+        claude.join("claude-code-sessions"),
+        claude.join("scratch-workspaces"),
+        home.join(".claude/projects"),
+        home.join(".codex/sessions"),
+        home.join(".codex/archived_sessions"),
+    ]
+    .into_iter()
+    .flat_map(|root| [root.canonicalize().unwrap_or_else(|_| root.clone()), root])
+    .collect()
+}
+
+struct ProjectPaths<'a> {
+    managed_roots: Vec<PathBuf>,
+    grants: &'a HashSet<String>,
+}
+
+impl<'a> ProjectPaths<'a> {
+    fn new(grants: &'a HashSet<String>) -> Self {
+        Self {
+            managed_roots: managed_roots(),
+            grants,
+        }
+    }
+
+    fn includes(&self, environment: &str, cwd: &str) -> bool {
+        if environment != "native" {
+            return true;
+        }
+        let path = Path::new(cwd);
+        crate::store::cloud_capture::sync::valid_project_path(cwd)
+            && protected::project_access_decision(path, self.grants).is_allowed()
+            && !self.managed_roots.iter().any(|root| path.starts_with(root))
+    }
+}
+
+fn path_label(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(path)
+        .to_owned()
+}
+
 fn add_suggestion(
-    cache: &mut Cache,
-    groups: &mut BTreeMap<(String, String), Group>,
+    groups: &mut ProjectGroups,
     suggestion: Suggestion,
-) {
-    let context = cache.context(&suggestion.environment, &suggestion.cwd);
-    let key = (suggestion.environment.clone(), context.main.clone());
+    context: Context,
+) -> &mut Group {
+    let id = context_group_id(&suggestion.environment, &context);
+    let key = (suggestion.environment.clone(), id.clone());
     let group = groups.entry(key).or_insert_with(|| Group {
-        id: group_id(&suggestion.environment, &context.main),
+        id,
         environment: suggestion.environment.clone(),
         path: context.main.clone(),
-        label: Path::new(&context.main)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(&context.main)
-            .into(),
-        worktree_count: context.folders.len().saturating_sub(1) as u32,
-        folder_paths: context.folders,
+        label: path_label(&context.main),
+        worktree_count: 0,
+        clone_count: 0,
+        is_repository: context.is_repository,
+        legacy_group_ids: Vec::new(),
+        github_organization: context
+            .remote
+            .as_ref()
+            .and_then(|remote| remote.github_organization.clone()),
+        folder_paths: Vec::new(),
         agents: Vec::new(),
         session_count: 0,
         capture_session_count: 0,
         capture_supported: false,
-        grouping_complete: context.complete,
+        can_open: false,
+        grouping_complete: true,
         projects: Vec::new(),
+        checkout_roots: BTreeSet::new(),
     });
+    if context.main < group.path {
+        group.path = context.main.clone();
+        group.label = path_label(&group.path);
+    }
+    group.grouping_complete &= context.complete;
+    group.is_repository |= context.is_repository;
+    if group.checkout_roots.insert(context.main) {
+        group.folder_paths.extend(context.folders);
+        group.folder_paths.sort();
+        group.folder_paths.dedup();
+    }
     group.session_count += suggestion.session_count;
     group.agents.extend(suggestion.agents);
     group.agents.sort();
     group.agents.dedup();
+    group
 }
 
 /// Spend one shared discovery budget on cached ID hints and one provider page.
@@ -567,213 +925,539 @@ fn add_suggestion(
 /// A failed source proof does not select a fallback reader.
 fn project_candidates(
     root: &SourceSelection,
+    after: Option<&str>,
     cached_opencode_ids: &[String],
     remaining: &mut usize,
     current: &dyn Fn() -> bool,
-) -> Result<Vec<antiburn_cloud_capture::Candidate>, String> {
-    let mut candidates = Vec::new();
-    if root.source_kind == SourceKind::OpenCodeSqliteV2 {
-        for id in cached_opencode_ids {
+) -> Result<
+    (
+        super::file_sources::Page,
+        Vec<antiburn_cloud_capture::Candidate>,
+    ),
+    String,
+> {
+    let mut hints = Vec::new();
+    if after.is_none() && root.source_kind == SourceKind::OpenCodeSqliteV2 {
+        for id in cached_opencode_ids.iter().take(remaining.saturating_sub(1)) {
+            *remaining -= 1;
             if !current() {
                 return Err("Cloud account changed.".into());
             }
-            // Keep room for fresh page admission, even when every hint is stale.
-            if *remaining <= 1 {
-                break;
-            }
-            *remaining -= 1;
             match antiburn_cloud_capture::reopen_opencode(
                 Path::new(&root.path),
                 id,
                 &sync::metadata_limits(),
             ) {
-                Ok(candidate) => candidates.push(candidate),
-                Err(antiburn_cloud_capture::Error::SourceChanged) => {
-                    // A missing cached ID can belong to another database.
-                    // Fresh source-page admission below must still succeed.
-                }
+                Ok(candidate) => hints.push(candidate),
+                Err(antiburn_cloud_capture::Error::SourceChanged) => {}
                 Err(_) => return Err("Could not qualify the selected session source.".into()),
             }
         }
     }
-    let page = sync::discover_root_page(root.source_kind, &root.path, None, *remaining)?.candidates;
-    *remaining -= page.len();
-    let mut seen: BTreeSet<String> = candidates
-        .iter()
-        .map(|candidate| candidate.source_id().to_owned())
-        .collect();
-    candidates.extend(
-        page.into_iter()
-            .filter(|candidate| seen.insert(candidate.source_id().to_owned())),
-    );
-    Ok(candidates)
+    let page = sync::discover_root_page(root.source_kind, &root.path, after, *remaining)?;
+    *remaining -= page.candidates.len();
+    Ok((page, hints))
 }
 
-/// Build one discovery page using only the current account's saved provider
-/// preferences. Suggestions and source access never create upload consent.
-fn discover_projects(
+/// Read the bounded inventory before grouping. Page the result by project so a
+/// sibling clone from a later CWD page never changes a selectable row.
+fn recorded_suggestions(
+    store: &Store,
+    paths: &ProjectPaths<'_>,
+    current: &dyn Fn() -> bool,
+) -> Result<(Vec<Suggestion>, bool), String> {
+    let mut suggestions = Vec::new();
+    let mut cursor = None;
+    while suggestions.len() <= RECORDED_CWD_LIMIT {
+        if !current() {
+            return Err("Cloud account changed.".into());
+        }
+        let page = store
+            .cloud_project_suggestions_page(cursor.as_ref(), PROJECT_PAGE)
+            .map_err(|_| "Could not read recorded project metadata.")?;
+        let full = page.len() == PROJECT_PAGE;
+        cursor = page.last().map(|item| Cursor {
+            environment: item.environment.clone(),
+            cwd: item.cwd.clone(),
+        });
+        suggestions.extend(
+            page.into_iter()
+                .filter(|item| paths.includes(&item.environment, &item.cwd)),
+        );
+        if !full {
+            break;
+        }
+    }
+    let partial = suggestions.len() > RECORDED_CWD_LIMIT;
+    suggestions.truncate(RECORDED_CWD_LIMIT);
+    Ok((suggestions, partial))
+}
+
+/// Build the complete bounded repository membership before inspecting sources.
+fn index_project_groups(
     store: &Store,
     cache: &mut Cache,
-    engine: &Engine,
-    binding: &DestinationBinding,
-    after: Option<&Cursor>,
-    known: (Vec<SourceSelection>, bool),
+    paths: &ProjectPaths<'_>,
     current: &dyn Fn() -> bool,
-) -> Result<Discovery, String> {
-    let session = engine.session().ok_or("Cloud account changed.")?;
-    if !current() || !binding.matches(session) {
-        return Err("Cloud account changed.".into());
-    }
-    let saved = store
-        .cloud_draft(&session.user.id, &session.workspace.id)
-        .map_err(|_| "Could not read saved provider sources.")?
-        .map(|raw| serde_json::from_str::<Draft>(&raw))
-        .transpose()
-        .map_err(|_| "Could not read saved provider sources.")?
-        .unwrap_or_default();
-    let (roots, saved_partial) = merge_sources(known.0, &saved.folders)?;
-    let mut partial = known.1 || saved_partial;
-    let suggestions = store
-        .cloud_project_suggestions_page(after, 32)
-        .map_err(|_| "Could not read cached project metadata.")?;
-    let next_cursor = (suggestions.len() == 32).then(|| {
-        let last = suggestions.last().expect("full project page");
-        Cursor {
-            environment: last.environment.clone(),
-            cwd: last.cwd.clone(),
-        }
-    });
-    let cached_opencode_ids = store
-        .cloud_opencode_session_ids(
-            &suggestions
-                .iter()
-                .filter(|suggestion| suggestion.environment == "native")
-                .map(|suggestion| suggestion.cwd.clone())
-                .collect::<Vec<_>>(),
-            512,
-        )
-        .map_err(|_| "Could not read cached session identities.")?;
+) -> Result<(ProjectGroups, Vec<String>, bool), String> {
+    let (suggestions, partial) = recorded_suggestions(store, paths, current)?;
     let mut groups = BTreeMap::new();
-    cache.begin_scan();
+    let mut opencode_paths = Vec::new();
     for suggestion in suggestions {
         if !current() {
             return Err("Cloud account changed.".into());
         }
-        add_suggestion(cache, &mut groups, suggestion);
+        if suggestion.environment == "native"
+            && suggestion.agents.iter().any(|agent| agent == "opencode")
+            && opencode_paths.len() < 128
+        {
+            opencode_paths.push(suggestion.cwd.clone());
+        }
+        let context = cache.context(&suggestion.environment, &suggestion.cwd, paths);
+        add_suggestion(&mut groups, suggestion, context);
+    }
+    Ok((groups, opencode_paths, partial))
+}
+
+fn record_evidence_path<'a>(
+    cache: &mut Cache,
+    groups: &'a mut ProjectGroups,
+    root: &SourceSelection,
+    path: &str,
+    paths: &ProjectPaths<'_>,
+) -> Option<&'a mut Group> {
+    let context = cache.context("native", path, paths);
+    let key = ("native".to_owned(), context_group_id("native", &context));
+    // Keep evidence-derived rows bounded alongside the cached CWD inventory.
+    if groups.len() >= RECORDED_CWD_LIMIT * 2 && !groups.contains_key(&key) {
+        return None;
+    }
+    Some(add_suggestion(
+        groups,
+        Suggestion {
+            environment: key.0,
+            cwd: path.to_owned(),
+            agents: vec![root.source_kind.upload_names().0.into()],
+            session_count: 0,
+        },
+        context,
+    ))
+}
+
+fn managed_roots() -> Vec<PathBuf> {
+    let roots = antiburn_local::discovery::home_dir()
+        .map(|home| managed_project_roots(&home))
+        .unwrap_or_default();
+    #[cfg(target_os = "macos")]
+    let roots = {
+        // SAFETY: getuid has no arguments and does not modify memory.
+        let uid = unsafe { libc::getuid() };
+        let name = format!("claude-{uid}");
+        let mut roots = roots;
+        roots.extend([
+            Path::new("/tmp").join(&name),
+            Path::new("/private/tmp").join(name),
+        ]);
+        roots
+    };
+    roots
+}
+
+fn finalize_members(group: &mut Group, paths: &ProjectPaths<'_>, inventory_partial: bool) {
+    group
+        .folder_paths
+        .retain(|path| paths.includes(&group.environment, path));
+    group.worktree_count = group
+        .folder_paths
+        .iter()
+        .filter(|path| !group.checkout_roots.contains(*path))
+        .count() as u32;
+    group.clone_count = group.checkout_roots.len() as u32;
+    group.legacy_group_ids = group
+        .checkout_roots
+        .iter()
+        .map(|path| group_id(&group.environment, path))
+        .filter(|id| *id != group.id)
+        .collect();
+    group.grouping_complete &= !(inventory_partial && !group.legacy_group_ids.is_empty())
+        && group.folder_paths.iter().map(String::len).sum::<usize>() <= 64 * 1024;
+}
+
+/// Read one bounded batch and advance the native provider position. Retain a
+/// small, account-bound locator per group and source for approval-time checks.
+fn collect_project_groups(
+    store: &Store,
+    cache: &mut Cache,
+    binding: &DestinationBinding,
+    listing: &mut Listing,
+    first: bool,
+    paths: &ProjectPaths<'_>,
+    current: &dyn Fn() -> bool,
+) -> Result<(Vec<Group>, Vec<SourceSelection>), String> {
+    let (mut groups, opencode_paths, inventory_partial) =
+        index_project_groups(store, cache, paths, current)?;
+    let hints = store
+        .cloud_opencode_session_ids(&opencode_paths, 128)
+        .map_err(|_| "Could not read cached session identities.")?;
+    listing.partial |= inventory_partial;
+
+    // Each batch starts with current indexed membership and the exact working
+    // directories proved in earlier batches of this listing.
+    for (root, path) in &listing.members {
+        if paths.includes("native", path) {
+            record_evidence_path(cache, &mut groups, root, path, paths);
+        }
+    }
+    let mut source_counts = BTreeMap::<String, usize>::new();
+    for (id, _) in listing.witnesses.keys() {
+        *source_counts.entry(id.clone()).or_default() += 1;
     }
     let mut qualified = Vec::new();
+    let mut updated = BTreeSet::new();
     let mut remaining = 512usize;
-    let mut project_choices = 0usize;
-    for root in roots {
+    cache.begin_scan();
+    while remaining > 0 && listing.position.root < listing.roots.len() {
         if !current() {
             return Err("Cloud account changed.".into());
         }
-        if remaining == 0 {
-            partial = true;
-            break;
-        }
-        let candidates =
-            match project_candidates(&root, &cached_opencode_ids, &mut remaining, current) {
-                Ok(candidates) => candidates,
-                Err(_) => {
-                    partial = true;
-                    continue;
-                }
-            };
-        for candidate in candidates {
+        let root = &listing.roots[listing.position.root];
+        let (page, hints) = match project_candidates(
+            root,
+            listing.position.after.as_deref(),
+            &hints,
+            &mut remaining,
+            current,
+        ) {
+            Ok(result) => result,
+            Err(_) => {
+                listing.partial = true;
+                remaining -= 1;
+                listing.position.root += 1;
+                listing.position.after = None;
+                continue;
+            }
+        };
+        // A sparse provider page can still require another source read.
+        remaining = remaining.saturating_sub(1);
+        listing.partial |= page.partial;
+        qualified.push(root.clone());
+        let mut seen = BTreeSet::new();
+        let mut paused = false;
+        for (candidate, from_page) in hints
+            .into_iter()
+            .map(|c| (c, false))
+            .chain(page.candidates.into_iter().map(|c| (c, true)))
+        {
             if !current() {
                 return Err("Cloud account changed.".into());
             }
-            let evidence = match cache.evidence(
-                &binding.account_id,
-                &binding.destination_id,
-                &root,
-                &candidate,
-                &sync::metadata_limits(),
-            ) {
-                Ok(Some(evidence)) => evidence,
-                Ok(None) => continue,
-                Err(_) => {
-                    partial = true;
-                    continue;
-                }
-            };
-            partial |= !evidence.scan_complete();
-            let mut matched = BTreeSet::new();
-            for path in evidence.project_paths() {
-                let Some(project) = path.to_str() else {
-                    partial = true;
-                    continue;
+            if seen.insert(candidate.source_id().to_owned()) {
+                let evidence = match cache.evidence(
+                    &binding.account_id,
+                    &binding.destination_id,
+                    root,
+                    &candidate,
+                    &sync::metadata_limits(),
+                ) {
+                    Ok(Some(evidence)) => Some(evidence),
+                    Ok(None) => {
+                        paused = true;
+                        break;
+                    }
+                    Err(_) => {
+                        listing.partial = true;
+                        None
+                    }
                 };
-                let context = cache.context("native", project);
-                if !groups.contains_key(&("native".into(), context.main.clone())) {
-                    if after.is_some() {
-                        continue;
-                    }
-                    if groups.len() >= 256
-                        || groups
-                            .values()
-                            .map(|group| group.folder_paths.iter().map(String::len).sum::<usize>())
-                            .sum::<usize>()
-                            + context.folders.iter().map(String::len).sum::<usize>()
-                            > 4 * 1024 * 1024
+                if let Some(evidence) = evidence {
+                    listing.partial |= !evidence.scan_complete();
+                    let mut matched = BTreeSet::new();
+                    for path in evidence
+                        .project_paths()
+                        .iter()
+                        .filter_map(|path| path.to_str())
                     {
-                        partial = true;
-                        continue;
-                    }
-                    add_suggestion(
-                        cache,
-                        &mut groups,
-                        Suggestion {
-                            environment: "native".into(),
-                            cwd: project.to_owned(),
-                            agents: vec![root.source_kind.upload_names().0.into()],
-                            session_count: 0,
-                        },
-                    );
-                }
-                if let Some(group) = groups.get_mut(&("native".into(), context.main)) {
-                    if matched.insert(group.id.clone()) {
-                        group.capture_session_count += 1;
-                    }
-                    group.capture_supported |=
-                        evidence.scan_complete() && !group.folder_paths.is_empty();
-                    for folder in &group.folder_paths {
-                        if group.projects.iter().any(|project| {
-                            project.source_kind == root.source_kind
-                                && project.source_path == root.path
-                                && project.project_path == *folder
-                        }) {
+                        if !paths.includes("native", path) {
                             continue;
                         }
-                        if project_choices >= 512 {
-                            partial = true;
-                            group.capture_supported = false;
+                        if listing.selectable_only
+                            && evidence.initial_project_path() != Some(Path::new(path))
+                            && !cache.context("native", path, paths).is_repository
+                        {
                             continue;
                         }
-                        group.projects.push(ProjectSelection {
-                            source_kind: root.source_kind,
-                            source_path: root.path.clone(),
-                            project_path: folder.clone(),
-                        });
-                        project_choices += 1;
+                        let Some(group) =
+                            record_evidence_path(cache, &mut groups, root, path, paths)
+                        else {
+                            listing.partial = true;
+                            continue;
+                        };
+                        if matched.insert(group.id.clone()) {
+                            group.capture_session_count += 1;
+                        }
+                        if evidence.scan_complete() {
+                            updated.insert(group.id.clone());
+                            let member = (root.clone(), path.to_owned());
+                            if listing.members.len() >= REVIEW_WITNESS_LIMIT
+                                && !listing.members.contains(&member)
+                            {
+                                listing.partial = true;
+                                group.grouping_complete = false;
+                                continue;
+                            }
+                            listing.members.insert(member);
+                            let key = (group.id.clone(), root.clone());
+                            if !listing.witnesses.contains_key(&key) {
+                                let count = source_counts.entry(group.id.clone()).or_default();
+                                if listing.witnesses.len() >= REVIEW_WITNESS_LIMIT
+                                    || group.folder_paths.len() * (*count + 1) > 100
+                                {
+                                    listing.partial = true;
+                                    continue;
+                                }
+                                *count += 1;
+                                listing.witnesses.insert(
+                                    key,
+                                    ReviewWitness {
+                                        key: candidate.source_id().to_owned(),
+                                        session: candidate.native_session_id().to_owned(),
+                                        agent: candidate.native_agent_id().map(str::to_owned),
+                                        cwd: path.to_owned(),
+                                    },
+                                );
+                            }
+                        }
                     }
-                    group.projects.sort();
-                    group.projects.dedup();
                 }
             }
+            if from_page {
+                listing.position.after = Some(candidate.source_id().to_owned());
+            }
         }
-        qualified.push(root);
+        if paused {
+            break;
+        }
+        if let Some(after) = page.next_cursor {
+            listing.position.after = Some(after);
+            break;
+        }
+        listing.position.root += 1;
+        listing.position.after = None;
     }
-    if !current() || engine.session().is_none() {
+    let mut by_group = BTreeMap::<&str, Vec<&SourceSelection>>::new();
+    for (id, root) in listing.witnesses.keys() {
+        by_group.entry(id).or_default().push(root);
+    }
+    let mut result = Vec::new();
+    for mut group in groups.into_values() {
+        if !first && !updated.contains(&group.id) {
+            continue;
+        }
+        finalize_members(&mut group, &paths, inventory_partial);
+        if let Some(sources) = by_group.get(group.id.as_str()) {
+            let exceeds_limit = group.folder_paths.len() * sources.len() > 100;
+            listing.partial |= exceeds_limit;
+            group.grouping_complete &= !exceeds_limit;
+            if group.grouping_complete && !group.folder_paths.is_empty() {
+                group.projects = sources
+                    .iter()
+                    .flat_map(|source| {
+                        group.folder_paths.iter().map(|path| ProjectSelection {
+                            source_kind: source.source_kind,
+                            source_path: source.path.clone(),
+                            project_path: path.clone(),
+                        })
+                    })
+                    .collect();
+                group.projects.sort();
+                group.capture_supported = true;
+            }
+        }
+        result.push(group);
+    }
+    result.sort_by(|a, b| (&a.environment, &a.path).cmp(&(&b.environment, &b.path)));
+    Ok((result, qualified))
+}
+
+/// Advance the local listing without deriving any approval from discovery.
+fn discover_projects(
+    store: &Store,
+    cache: &mut Cache,
+    session: &Session,
+    binding: &DestinationBinding,
+    after: Option<&ProjectCursor>,
+    options: ((Vec<SourceSelection>, bool), bool),
+    current: &dyn Fn() -> bool,
+) -> Result<Discovery, String> {
+    let ((known, known_partial), selectable_only) = options;
+    if !current() || !binding.matches(session) {
         return Err("Cloud account changed.".into());
     }
+    let policy = store
+        .repository_policy_snapshot()
+        .map_err(|_| "Could not check folder access.")?;
+    let paths = ProjectPaths::new(&policy.granted_dirs);
+    cache.use_context_policy(policy.generation);
+    let mut listing = if let Some(after) = after {
+        let stored = cache.listings.get(&selectable_only).filter(|listing| {
+            listing.matches(binding)
+                && listing.revision.as_ref() == Some(after)
+                && listing.folder_policy_generation == policy.generation
+        });
+        if stored.is_none() {
+            return Err("Folder discovery changed. Refresh folders to check again.".into());
+        }
+        cache
+            .listings
+            .remove(&selectable_only)
+            .expect("verified listing")
+    } else {
+        let saved = store
+            .cloud_draft(&session.user.id, &session.workspace.id)
+            .map_err(|_| "Could not read saved provider sources.")?
+            .map(|raw| serde_json::from_str::<Draft>(&raw))
+            .transpose()
+            .map_err(|_| "Could not read saved provider sources.")?
+            .unwrap_or_default();
+        let (roots, partial) = merge_sources(known, &saved.folders)?;
+        Listing {
+            account: binding.account_id.clone(),
+            destination: binding.destination_id.clone(),
+            revision: None,
+            folder_policy_generation: policy.generation,
+            selectable_only,
+            roots,
+            position: SourcePosition::default(),
+            queued: VecDeque::new(),
+            folder_locations: BTreeMap::new(),
+            witnesses: BTreeMap::new(),
+            members: BTreeSet::new(),
+            partial: known_partial || partial,
+        }
+    };
+    let mut source_roots = Vec::new();
+    if listing.queued.is_empty() {
+        let (groups, sources) = collect_project_groups(
+            store,
+            cache,
+            binding,
+            &mut listing,
+            after.is_none(),
+            &paths,
+            current,
+        )?;
+        listing.queued.extend(
+            groups
+                .into_iter()
+                .filter(|group| !selectable_only || after.is_some() || group.capture_supported),
+        );
+        source_roots = sources;
+    }
+    let mut bindings = 0;
+    let count = listing
+        .queued
+        .iter()
+        .take(PROJECT_PAGE)
+        .take_while(|group| {
+            bindings += group.projects.len();
+            bindings <= 512
+        })
+        .count();
+    let mut groups: Vec<_> = listing.queued.drain(..count).collect();
+    if selectable_only {
+        for group in &mut groups {
+            let path = Path::new(&group.path);
+            group.can_open = group.capture_supported
+                && group.environment == "native"
+                && protected::project_path_access(path, paths.grants).is_allowed()
+                && path.is_dir();
+            if group.can_open {
+                listing
+                    .folder_locations
+                    .insert(group.id.clone(), group.path.clone());
+            } else {
+                listing.folder_locations.remove(&group.id);
+            }
+        }
+    }
+    cache.listing_revision = cache
+        .listing_revision
+        .checked_add(1)
+        .ok_or("Folder discovery is unavailable.")?;
+    listing.revision = (!listing.queued.is_empty() || listing.position.root < listing.roots.len())
+        .then_some(ProjectCursor {
+            revision: cache.listing_revision,
+        });
+    if !store
+        .repository_policy_is_current(policy.generation)
+        .unwrap_or(false)
+    {
+        return Err("Folder access changed. Refresh folders to check again.".into());
+    }
+    if !current() {
+        return Err("Cloud account changed.".into());
+    }
+    let next_cursor = listing.revision;
+    let partial = listing.partial;
+    cache.listings.insert(selectable_only, listing);
     Ok(Discovery {
-        groups: groups.into_values().collect(),
-        source_roots: qualified,
+        groups,
+        source_roots,
         next_cursor,
+        replace_groups: true,
         partial,
     })
+}
+
+/// Open an existing local folder from the current onboarding listing.
+#[tauri::command]
+pub(crate) async fn cloud_open_project_folder(
+    window: tauri::WebviewWindow,
+    binding: DestinationBinding,
+    group_id: String,
+) -> Result<(), String> {
+    if window.label() != "onboarding" {
+        return Err("This folder can only be opened from onboarding.".into());
+    }
+    let app = window.app_handle().clone();
+    let work = app.state::<Controller>().blocking.clone();
+    work.run(Priority::Normal, move || {
+        let controller = app.state::<Controller>();
+        let generation = controller.account_generation.load(Ordering::Acquire);
+        let engine = controller
+            .engine
+            .lock()
+            .map_err(|_| "Cloud is unavailable.")?;
+        if engine.generation != generation
+            || !engine
+                .session()
+                .is_some_and(|session| binding.matches(session))
+        {
+            return Err("Cloud account changed.".into());
+        }
+        let path = controller
+            .project_listing_cache
+            .try_lock()
+            .map_err(|_| "Couldn’t open the folder while discovery is running.")?
+            .listings
+            .get(&true)
+            .filter(|listing| listing.matches(&binding))
+            .and_then(|listing| listing.folder_locations.get(&group_id))
+            .cloned()
+            .ok_or("The folder is no longer available.")?;
+        let folder = crate::commands::authorized_project_directory(&app.state::<Store>(), &path)?;
+        crate::commands::reject_remote_cache_path(&app, &folder)?;
+        if controller.account_generation.load(Ordering::Acquire) != generation {
+            return Err("Cloud account changed.".into());
+        }
+        let folder = folder
+            .to_str()
+            .ok_or("The folder path is not valid Unicode.")?;
+        app.opener()
+            .open_path(folder, None::<&str>)
+            .map_err(|_| "Couldn’t open the folder.".into())
+    })
+    .await
 }
 
 /// Page cached suggestions without saving initial ON rows or changing consent.
@@ -782,54 +1466,78 @@ fn discover_projects(
 pub(crate) async fn cloud_project_groups(
     app: tauri::AppHandle,
     binding: DestinationBinding,
-    after: Option<Cursor>,
+    after: Option<ProjectCursor>,
+    selectable_only: Option<bool>,
 ) -> Result<Discovery, String> {
-    let work = app.state::<Controller>().blocking.clone();
-    work.run(Priority::Normal, move || {
-        let controller = app.state::<Controller>();
-        let generation = controller.account_generation.load(Ordering::Acquire);
-        let current = || controller.account_generation.load(Ordering::Acquire) == generation;
-        let mut engine = controller
-            .engine
-            .lock()
-            .map_err(|_| "Cloud is unavailable.")?;
-        if engine.generation != generation {
-            return Err("Cloud account changed.".into());
-        }
-        let refreshed = engine.refresh(now(), current);
-        if let Err(error) = refreshed {
-            engine.status = error.into();
-        }
-        super::emit_snapshot(&app, super::snapshot(&app, &engine));
-        refreshed.map_err(|_| "Connect to Cloud before choosing projects.")?;
-        if !engine
-            .session()
-            .is_some_and(|session| binding.matches(session))
-        {
-            return Err("Cloud account changed.".into());
-        }
-        let store = app.state::<Store>();
-        ensure_cloud_setup(&controller.setup_ready, &store)?;
-        let mut cache = controller
-            .project_cache
-            .lock()
-            .map_err(|_| "Project discovery is unavailable.")?;
-        let (mut known, partial) = known_sources(
-            &store,
-            antiburn_local::discovery::agents::opencode::native_database_paths(),
-        )?;
-        known.extend(super::file_sources::roots());
-        discover_projects(
-            &store,
-            &mut cache,
-            &engine,
-            &binding,
-            after.as_ref(),
-            (known, partial),
-            &current,
-        )
-    })
-    .await
+    let controller = app.state::<Controller>();
+    let generation = controller.account_generation.load(Ordering::Acquire);
+    let work = controller.blocking.clone();
+    let discovery = controller.project_discovery_work.clone();
+    let authority_app = app.clone();
+    let authority_binding = binding.clone();
+    // Release account admission before reading local session sources.
+    let session = work
+        .run(Priority::Read(Duration::from_millis(750)), move || {
+            let app = authority_app;
+            let controller = app.state::<Controller>();
+            let current = || controller.account_generation.load(Ordering::Acquire) == generation;
+            let mut engine = controller
+                .engine
+                .lock()
+                .map_err(|_| "Cloud is unavailable.")?;
+            if engine.generation != generation {
+                return Err("Cloud account changed.".into());
+            }
+            let refreshed = engine.refresh(now(), current);
+            if let Err(error) = refreshed {
+                engine.status = error.into();
+            }
+            super::emit_snapshot(&app, super::snapshot(&app, &engine));
+            refreshed.map_err(|_| "Connect to Cloud before choosing projects.")?;
+            let session = engine
+                .session()
+                .filter(|session| authority_binding.matches(session))
+                .ok_or("Cloud account changed.")?
+                .clone();
+            ensure_cloud_setup(&controller.setup_ready, &app.state::<Store>())?;
+            Ok(session)
+        })
+        .await?;
+
+    discovery
+        .run(Priority::Normal, move || {
+            let controller = app.state::<Controller>();
+            let current = || controller.account_generation.load(Ordering::Acquire) == generation;
+            if !current() {
+                return Err("Cloud account changed.".into());
+            }
+            let store = app.state::<Store>();
+            let mut cache = controller
+                .project_listing_cache
+                .lock()
+                .map_err(|_| "Project discovery is unavailable.")?;
+            let (mut known, partial) = if after.is_none() {
+                known_sources(
+                    &store,
+                    antiburn_local::discovery::agents::opencode::native_database_paths(),
+                )?
+            } else {
+                (Vec::new(), false)
+            };
+            if after.is_none() {
+                known.extend(super::file_sources::roots());
+            }
+            discover_projects(
+                &store,
+                &mut cache,
+                &session,
+                &binding,
+                after.as_ref(),
+                ((known, partial), selectable_only.unwrap_or(false)),
+                &current,
+            )
+        })
+        .await
 }
 
 #[cfg(all(test, unix))]

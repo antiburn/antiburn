@@ -3386,6 +3386,7 @@ async fn reuse_unchanged_record(
     indexed_title: Option<&ResolvedTitle>,
 ) -> Option<SessionRecord> {
     let previous = previous?;
+    previous.recorded_cwd.as_ref()?;
     let cursor = stat_activity_cursor(log).await?;
     if cursor != previous.activity_cursor {
         return None;
@@ -3620,6 +3621,7 @@ async fn describe_one_with_activity(
         title,
         title_source,
         cwd: metadata.and_then(|metadata| metadata.cwd.clone()),
+        recorded_cwd: metadata.map(|metadata| metadata.recorded_cwd.clone().unwrap_or_default()),
         surface: surface.to_string(),
         updated_at_epoch,
         activity_cursor,

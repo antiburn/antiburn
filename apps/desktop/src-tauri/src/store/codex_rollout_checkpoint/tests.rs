@@ -27,6 +27,7 @@ fn insert_session(store: &Store, session_id: &str, source_label: &str) -> Sessio
                 title: None,
                 title_source: None,
                 cwd: None,
+                recorded_cwd: Some(String::new()),
                 surface: "cli".to_string(),
                 updated_at_epoch: Some(1),
                 activity_cursor: "synthetic".to_string(),

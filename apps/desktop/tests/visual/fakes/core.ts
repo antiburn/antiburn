@@ -444,6 +444,8 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
     case "app_info":
       return {
         appVersion: "0.5.2",
+        cloudEnabled:
+          new URLSearchParams(window.location.search).get("cloud-enabled") === "true",
         debugBuild: true,
         arch: "arm64",
         pricingCatalogVersion: "fixture",

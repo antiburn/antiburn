@@ -2868,7 +2868,8 @@ fn is_remote_cache_path(target: &Path, remote_root: &Path) -> bool {
     presentable(target.to_path_buf()).starts_with(presentable(remote_root.to_path_buf()))
 }
 
-fn authorized_project_directory(store: &Store, path: &str) -> CommandResult<PathBuf> {
+/// Resolve a current local project path under the desktop folder access policy.
+pub(crate) fn authorized_project_directory(store: &Store, path: &str) -> CommandResult<PathBuf> {
     let policy = store.repository_policy_snapshot().map_err(fail)?;
     if protected::project_path_access(Path::new(path), &policy.granted_dirs)
         != protected::ProjectAccessDecision::Allowed
@@ -3512,6 +3513,7 @@ mod project_folder_tests {
 
     fn session_record(source_kind: &str, source_label: &str) -> SessionRecord {
         SessionRecord {
+            recorded_cwd: Some(String::new()),
             key: SessionKey::for_session("claude-code", "session-1", None),
             source_kind: source_kind.into(),
             source_label: source_label.into(),
@@ -3534,6 +3536,7 @@ mod project_folder_tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open_in_memory(dir.path()).unwrap();
         let mut local = SessionRecord {
+            recorded_cwd: Some(String::new()),
             key: SessionKey::new("native", "claude-code", "same"),
             source_kind: "file".into(),
             source_label: "/synthetic/local.jsonl".into(),

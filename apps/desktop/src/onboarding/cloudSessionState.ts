@@ -49,9 +49,14 @@ export interface CloudViewSnapshot {
     groups: CloudProjectGroup[]
     choices: CloudProjectChoices
     workspaces?: readonly CloudWorkspace[] | undefined
-    /** Explicit destination choices that have not been saved. */
+    /** Current draft destinations, including editable Team defaults. */
     targets?: Readonly<Record<string, string>> | undefined
+    suggestedProjectIds?: ReadonlySet<string> | undefined
     loading: boolean
+    /** Use steady status text for an explicit retry, including an empty listing. */
+    retrying?: boolean
+    /** Distinguish failed destination checks from failed folder reads. */
+    workspaceCheckFailed?: boolean
     loaded: boolean
     partial: boolean
     hasMore: boolean
@@ -146,15 +151,15 @@ const messages = {
   cancelled: "Sign-in cancelled.",
   expired: "This browser link expired. Try again to open a new link.",
   browser_failed: "Your browser could not open. Try again or continue locally.",
-  offline: "Cloud could not connect. Check your connection and try again.",
-  rejected: "Cloud could not verify this connection. Sign in again to continue.",
-  invalid_response: "Cloud returned an unexpected response. Try again later.",
+  offline: "Could not connect to Antiburn. Check your connection and try again.",
+  rejected: "Antiburn could not verify this connection. Sign in again to continue.",
+  invalid_response: "Antiburn returned an unexpected response. Try again later.",
   credential_failed:
     "Antiburn could not open your saved sign-in. Unlock your device's password storage, or sign out and sign in again.",
-  unavailable: "Cloud is not available in this build. You can continue locally.",
-  reauth_required: "Sign in again to use Antiburn Cloud.",
+  unavailable: "Session sync is not available in this build. You can continue locally.",
+  reauth_required: "Sign in to Antiburn again to continue.",
   revocation_unconfirmed:
-    "Signed out on this device. Cloud has not confirmed that the connection is closed. Open Cloud settings to finish.",
+    "Signed out on this device. Antiburn has not confirmed that the connection is closed. Open Settings to finish.",
 } as const
 
 /** Map closed desktop states to safe copy without exposing provider errors. */
@@ -162,7 +167,7 @@ export const cloudStatusMessage = (status: CloudSnapshot["status"]) => messages[
 
 /** Parent account views keep this warning after the invitation panel closes. */
 export const cloudInvitationResultWarning =
-  "Cloud did not confirm an earlier invitation result. Check your Cloud workspaces before trying again."
+  "An earlier invitation result is still unconfirmed. Check your workspaces before trying again."
 
 /** A closed account grant can retain proof that must be cleaned up before reconnecting. */
 export const cloudAccountCleanupPending = (value: CloudSnapshot) =>
@@ -278,14 +283,14 @@ export function backfillTarget(
 export const cloudOngoingStatusMessage = (value: CloudOngoingStatus) => {
   if (cloudUploadStatusUnknown(value)) return "Saved upload status is unavailable"
   return {
-    consent_required: "Cloud sync not started",
+    consent_required: "Sync not started",
     ready: "Background sync enabled",
     syncing: "Sessions syncing",
-    paused: "Cloud uploads paused",
-    offline: "Cloud is offline",
-    reauth_required: "Reconnect to Cloud",
-    upload_unavailable: "Cloud upload unavailable",
-    route_denied: "Cloud denied uploads to this workspace",
+    paused: "Uploads paused",
+    offline: "Sync is offline",
+    reauth_required: "Sign in again to sync",
+    upload_unavailable: "Uploads unavailable",
+    route_denied: "Uploads were denied for this workspace",
     fenced: "Some uploads need attention",
     interrupted: "Some sessions could not be prepared",
     storage_unavailable: "Could not open saved uploads",
@@ -589,8 +594,16 @@ export function projectViewGroups(
       path: group.path,
       memberPaths: group.folderPaths,
       worktreeCount: group.worktreeCount,
+      ...(group.isRepository !== undefined && { isRepository: group.isRepository }),
+      ...(group.canOpen !== undefined && { canOpen: group.canOpen }),
+      ...(group.cloneCount !== undefined && { cloneCount: group.cloneCount }),
+      ...(group.legacyGroupIds && { legacyGroupIds: group.legacyGroupIds }),
+      ...(group.githubOrganization && { githubOrganization: group.githubOrganization }),
       sessionCount: Math.max(group.sessionCount, group.captureSessionCount),
       captureSupported: selections.length > 0,
+      ...(!group.groupingComplete && {
+        captureUnavailableReason: "Folder membership couldn’t be verified.",
+      }),
       confirmationKey: projectConfirmationKey(group, selections),
     }
   })

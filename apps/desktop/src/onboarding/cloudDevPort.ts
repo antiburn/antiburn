@@ -1,10 +1,12 @@
 /** Isolated preview data and timers. This module never uses desktop credentials or source I/O. */
 import avatar from "../assets/cloud-dev-avatar.jpg"
 import {
+  CLOUD_BUSY_MESSAGE,
   emptyCloudSnapshot,
   type CloudPort,
   type CloudSnapshot,
   type CloudStatus,
+  type CloudWorkspace,
   type SyncResult,
   type CloudOngoingStatus,
   type DesktopCloudProjectGroup,
@@ -24,6 +26,10 @@ export const cloudDevScenarios = [
   "credential_failed",
   "identity",
   "folders",
+  "folders-checking",
+  "folders-retry-personal",
+  "folders-retry-team",
+  "folders-retry-empty",
   "empty",
   "unavailable",
   "complete-ready",
@@ -40,9 +46,22 @@ export function isCloudDevScenario(value: unknown): value is CloudDevScenario {
 /** Create a separate in-memory preview. The last observer stops its timers. */
 export function createCloudDevPort(scenario: CloudDevScenario): CloudPort {
   const completion = scenario.startsWith("complete-")
+  const teamFolders = scenario === "folders" || scenario === "folders-retry-team"
+  const folderPreview = scenario.startsWith("folders")
   const signedIn =
-    completion || ["identity", "folders", "empty", "unavailable"].includes(scenario)
+    completion || folderPreview || ["identity", "empty", "unavailable"].includes(scenario)
   const identity = { id: "cloud-dev-account", login: "example", avatar }
+  const personal: CloudWorkspace = {
+    id: "cloud-dev-personal",
+    name: "Example personal workspace",
+    kind: "personal",
+  }
+  const team: CloudWorkspace = {
+    id: "cloud-dev-team",
+    name: "Studio",
+    kind: "team",
+    githubOrganization: "example-studio",
+  }
   const result = (status: string): SyncResult => {
     if (["accepted", "syncing", "complete", "partial"].includes(status))
       return {
@@ -64,11 +83,7 @@ export function createCloudDevPort(scenario: CloudDevScenario): CloudPort {
         ? "idle"
         : (scenario as CloudStatus),
     identity: signedIn ? identity : null,
-    destination: {
-      id: "cloud-dev-personal",
-      name: "Example personal workspace",
-      kind: "personal",
-    },
+    destination: personal,
     draft: {
       screen: completion
         ? "complete"
@@ -88,26 +103,34 @@ export function createCloudDevPort(scenario: CloudDevScenario): CloudPort {
       : [
           ["Studio", 128],
           ["Website", 64],
-        ].map(([name, count]) => ({
-          id: `cloud-dev-${name}`,
-          environment: "native",
-          path: `/Example/${name}`,
-          label: String(name),
-          folderPaths: [`/Example/${name}`],
-          worktreeCount: 0,
-          agents: ["claude"],
-          sessionCount: Number(count),
-          captureSessionCount: Number(count),
-          captureSupported: true,
-          groupingComplete: true,
-          projects: [
-            {
+        ].map(([name, count]) => {
+          const path = `/Example/${name}`
+          const isTeamRepo = teamFolders && name === "Studio"
+          const worktrees = isTeamRepo
+            ? ["/Example/Worktrees/studio-menu", "/Example/Worktrees/studio-docs"]
+            : []
+          const folderPaths = [path, ...worktrees]
+          return {
+            id: `cloud-dev-${name}`,
+            environment: "native",
+            path,
+            label: String(name),
+            folderPaths,
+            worktreeCount: worktrees.length,
+            ...(isTeamRepo && { isRepository: true, githubOrganization: "example-studio" }),
+            agents: ["claude"],
+            sessionCount: Number(count),
+            captureSessionCount: Number(count),
+            captureSupported: true,
+            groupingComplete: true,
+            projects: folderPaths.map((projectPath) => ({
               sourceKind: "claude_jsonl",
               sourcePath: `/Example/Sources/${name}`,
-              projectPath: `/Example/${name}`,
-            },
-          ],
-        }))
+              projectPath,
+            })),
+          }
+        })
+  let folderPageRequests = 0
   let devicePreference: boolean | undefined
   let ongoing: CloudOngoingStatus = {
     storageKnown: completion,
@@ -181,18 +204,40 @@ export function createCloudDevPort(scenario: CloudDevScenario): CloudPort {
       }, 3500)
   }
   return {
+    ...(teamFolders && { workspaces: async () => [personal, team] }),
     ongoing: {
-      groups: async () => ({
-        groups,
-        sourceRoots: groups.flatMap((group) =>
-          group.projects.map((project) => ({
-            sourceKind: project.sourceKind,
-            path: project.sourcePath,
-          })),
-        ),
-        nextCursor: null,
-        partial: false,
-      }),
+      groups: async (_binding, after) => {
+        const attempt = ++folderPageRequests
+        if (
+          (scenario === "folders-checking" && attempt === 1) ||
+          (scenario === "folders-retry-empty" && attempt === 2) ||
+          (scenario.startsWith("folders-retry-") && attempt === 3)
+        )
+          await new Promise<void>((resolve) => later(resolve, 12_000))
+        if (scenario === "folders-retry-team" && attempt === 2) throw CLOUD_BUSY_MESSAGE
+        if (
+          (scenario === "folders-retry-personal" && attempt === 2) ||
+          (scenario === "folders-retry-empty" && attempt === 1)
+        )
+          throw new Error("Example folder check failed")
+
+        return {
+          groups,
+          sourceRoots: groups.flatMap((group) =>
+            group.projects.map((project) => ({
+              sourceKind: project.sourceKind,
+              path: project.sourcePath,
+            })),
+          ),
+          nextCursor:
+            !after &&
+            (scenario === "folders" || (attempt === 1 && scenario.startsWith("folders-retry-")))
+              ? { revision: 1 }
+              : null,
+          replaceGroups: scenario.startsWith("folders-retry-"),
+          partial: false,
+        }
+      },
       status: async () => ongoing,
       watch: async (listener) => {
         syncListeners.add(listener)

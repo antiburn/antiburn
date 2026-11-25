@@ -107,6 +107,7 @@ export class CloudSession {
   private projectCursor: CloudProjectCursor | null = null
   private projectChoices: CloudProjectChoices = {}
   private projectTargets: Record<string, string> = {}
+  private suggestedProjectIds = new Set<string>()
   private confirmedProjectChoices: CloudProjectChoices = {}
   private needsChoiceReview = false
   private ongoingRevision = 0
@@ -132,11 +133,18 @@ export class CloudSession {
   private readonly port: CloudPort
   private readonly analytics: boolean
   private readonly holdIdentity: boolean
+  private readonly onboarding: boolean
   /** Inject isolated previews/tests explicitly. Production uses the desktop capability gate. */
-  constructor(port: CloudPort = desktopCloudPort, analytics = true, holdIdentity = false) {
+  constructor(
+    port: CloudPort = desktopCloudPort,
+    analytics = true,
+    holdIdentity = false,
+    onboarding = false,
+  ) {
     this.port = port
     this.analytics = analytics
     this.holdIdentity = holdIdentity
+    this.onboarding = onboarding
   }
   /** Return the stable snapshot expected by useSyncExternalStore. */
   getSnapshot = () => this.snapshot
@@ -167,6 +175,8 @@ export class CloudSession {
         this.stopLocalTools = undefined
         this.localToolsLoading = false
         this.projectGeneration++
+        if (this.snapshot.projects?.loading)
+          this.publish({ projects: { ...this.snapshot.projects, loading: false } })
         clearTimeout(this.timer)
         document.removeEventListener("visibilitychange", this.visibility)
         this.viewed = null
@@ -218,6 +228,7 @@ export class CloudSession {
       this.projectSources = []
       this.projectCursor = null
       this.projectChoices = {}
+      this.suggestedProjectIds = new Set()
       this.projectTargets = {}
       this.confirmedProjectChoices = {}
       this.needsChoiceReview = false
@@ -301,7 +312,11 @@ export class CloudSession {
     } catch (error) {
       if (generation === this.generation)
         this.publish({
-          error: isCloudBusy(error) ? CLOUD_BUSY_MESSAGE : "Could not check Cloud. Try again.",
+          error: isCloudBusy(error)
+            ? CLOUD_BUSY_MESSAGE
+            : this.onboarding
+              ? "Could not check your connection. Try again."
+              : "Could not check Cloud. Try again.",
         })
     }
   }
@@ -434,7 +449,9 @@ export class CloudSession {
           loaded: true,
           error: isCloudBusy(error)
             ? CLOUD_BUSY_MESSAGE
-            : "Could not load Cloud. Try again or continue locally.",
+            : this.onboarding
+              ? "Could not load sync setup. Try again or continue locally."
+              : "Could not load Cloud. Try again or continue locally.",
         })
     }
   }
@@ -542,10 +559,59 @@ export class CloudSession {
   private projectConfirmationKey(group: DesktopCloudProjectGroup) {
     return projectConfirmationKey(group, this.supportedProjectSelections(group))
   }
-  /** Read one bounded page without saving initial ON choices. Desktop code
-   * owns source evidence and worktree grouping; failed pages never become empty success.
+  /** Stage an editable Team default from one verified organization match. */
+  private stageTeamSuggestions(
+    groups: CloudProjectGroup[],
+    workspaces?: readonly CloudWorkspace[],
+  ) {
+    if (!this.onboarding) return
+    const choices = { ...this.projectChoices }
+    const targets = { ...this.projectTargets }
+    for (const id of this.suggestedProjectIds) {
+      delete choices[id]
+      delete targets[id]
+    }
+    const suggestions = new Set<string>()
+    const teamPolicies = this.snapshot.teamStatuses ?? {}
+    const savedChoices = [
+      this.confirmedProjectChoices,
+      ...Object.values(teamPolicies).map((policy) => policy.projectChoices ?? {}),
+    ]
+    for (const group of groups) {
+      const { id, githubOrganization } = group
+      if (
+        !group.captureSupported ||
+        !githubOrganization ||
+        Object.hasOwn(choices, id) ||
+        this.needsChoiceReview ||
+        cloudUploadStatusUnknown(this.snapshot.ongoing) ||
+        this.hasSavedProject(id) ||
+        savedChoices.some((saved) =>
+          [id, ...(group.legacyGroupIds ?? [])].some((key) => Object.hasOwn(saved, key)),
+        )
+      )
+        continue
+      const matches = workspaces?.filter(
+        (workspace) =>
+          workspace.kind === "team" &&
+          workspace.githubOrganization?.toLowerCase() === githubOrganization.toLowerCase(),
+      )
+      if (matches?.length !== 1) continue
+      const team = matches[0]!
+      if (teamPolicies[team.id]?.folderConfirmationRequired) continue
+      choices[id] = true
+      targets[id] = team.id
+      suggestions.add(id)
+    }
+    this.projectChoices = choices
+    this.projectTargets = targets
+    this.suggestedProjectIds = suggestions
+  }
+
+  /** Read one bounded page. Onboarding advances while the account stays current.
+   * Keep reviewed rows and draft choices available during the next check.
    */
-  loadProjects = async (more = false) => {
+  loadProjects = async (more = false, retrying = false) => {
     const port = this.port.ongoing
     const binding = this.projectBinding(!more)
     if (!port || !binding || this.snapshot.projects?.loading || (more && !this.projectCursor))
@@ -562,7 +628,9 @@ export class CloudSession {
         choices: existing?.choices ?? {},
         workspaces: existing?.workspaces,
         targets: existing?.targets,
+        suggestedProjectIds: existing?.suggestedProjectIds,
         loading: true,
+        retrying,
         loaded: existing?.loaded ?? false,
         partial: existing?.partial ?? false,
         hasMore: existing?.hasMore ?? false,
@@ -571,6 +639,7 @@ export class CloudSession {
         selectionKey: existing?.selectionKey ?? "",
       },
     })
+    let workspaceCheckFailed = false
     try {
       let workspaces = existing?.workspaces
       if (!more) {
@@ -604,6 +673,7 @@ export class CloudSession {
           return
         }
         if (this.port.workspaces) {
+          workspaceCheckFailed = true
           workspaces = (await this.port.workspaces(binding)) ?? undefined
           if (!current()) return
           if (
@@ -613,14 +683,21 @@ export class CloudSession {
             )
           )
             throw new Error("The signed-in workspace is not available for selection.")
+          workspaceCheckFailed = false
         }
       }
       const cursor = more ? this.projectCursor : null
-      const page = await port.groups(binding, cursor)
+      const page = this.onboarding
+        ? await port.groups(binding, cursor, true)
+        : await port.groups(binding, cursor)
       if (!current()) return
       if (page.nextCursor && JSON.stringify(page.nextCursor) === JSON.stringify(cursor))
         throw new Error("Project discovery repeated a page.")
-      const groups = mergeCloudProjectGroups(more ? this.desktopProjects : [], page.groups)
+      const groups = mergeCloudProjectGroups(
+        more ? this.desktopProjects : [],
+        page.groups,
+        page.replaceGroups,
+      )
       this.desktopProjects = groups
       this.projectSources = mergeProjectSources(
         more ? this.projectSources : [],
@@ -628,6 +705,7 @@ export class CloudSession {
       )
       this.projectCursor = page.nextCursor
       const viewGroups = projectViewGroups(groups, this.projectSources)
+      this.stageTeamSuggestions(viewGroups, workspaces)
       const choices = cloudProjectChoices(
         viewGroups,
         this.confirmedProjectChoices,
@@ -635,13 +713,15 @@ export class CloudSession {
         this.defaultProjectSelection(workspaces),
       )
       const selectionKey = this.projectSelectionKey(viewGroups, choices, workspaces ?? [])
-      if (existing?.selectionKey !== selectionKey) this.invalidateContentConfirmation()
+      if (this.snapshot.projects?.selectionKey !== selectionKey)
+        this.invalidateContentConfirmation()
       this.publish({
         projects: {
           groups: viewGroups,
           choices,
           workspaces,
           targets: this.projectTargets,
+          suggestedProjectIds: this.suggestedProjectIds,
           loaded: true,
           loading: false,
           partial: page.partial || (more && (existing?.partial ?? false)),
@@ -651,21 +731,43 @@ export class CloudSession {
           selectionKey,
         },
       })
+      if (this.onboarding && page.nextCursor && current())
+        void this.loadProjects(true, retrying)
     } catch (error) {
       if (current())
         this.publish({
           projects: {
             ...this.snapshot.projects!,
             loading: false,
+            retrying: false,
+            workspaceCheckFailed,
             error: isCloudBusy(error)
               ? CLOUD_BUSY_MESSAGE
-              : "Could not load project folders. Try again in Cloud Settings.",
+              : this.onboarding
+                ? "Couldn’t check folders."
+                : "Could not load project folders. Try again in Cloud Settings.",
           },
         })
     }
   }
-  /** Extend the visible draft only after an explicit page request. */
+  /** Busy admission leaves the cursor valid. Other failures require a fresh listing. */
+  retryFolderCheck = () =>
+    this.loadProjects(
+      this.projectCursor !== null &&
+        !this.snapshot.projects?.workspaceCheckFailed &&
+        this.snapshot.projects?.error === CLOUD_BUSY_MESSAGE,
+      true,
+    )
+
+  /** Extend the Settings listing after an explicit page request. */
   loadMoreProjects = () => this.loadProjects(true)
+  /** Open an existing local row without changing its destination or selection. */
+  openProjectFolder = async (groupId: string) => {
+    const binding = this.projectBinding()
+    if (!binding || !this.port.openProjectFolder)
+      throw new Error("Folder opening is unavailable.")
+    await this.port.openProjectFolder(binding, groupId)
+  }
   /** Stage a local group choice for the current account. Only Start saves consent. */
   selectProject = (id: string, selected: boolean, target?: string, settings = false) => {
     const projects = this.snapshot.projects
@@ -674,7 +776,7 @@ export class CloudSession {
     if (
       !binding ||
       !projects ||
-      projects.loading ||
+      (projects.loading && (!this.onboarding || !projects.loaded)) ||
       this.snapshot.busy ||
       !group ||
       (selected &&
@@ -690,12 +792,15 @@ export class CloudSession {
     delete this.projectTargets[id]
     if (selected && target) this.projectTargets[id] = target
     this.projectChoices = { ...this.projectChoices, [id]: selected }
+    this.suggestedProjectIds = new Set(this.suggestedProjectIds)
+    this.suggestedProjectIds.delete(id)
     const choices = { ...projects.choices, [id]: selected }
     this.publish({
       projects: {
         ...projects,
         choices,
         targets: this.projectTargets,
+        suggestedProjectIds: this.suggestedProjectIds,
         selectionKey: this.projectSelectionKey(projects.groups, choices),
       },
     })
@@ -1032,7 +1137,9 @@ export class CloudSession {
           busy: false,
           error: isCloudBusy(error)
             ? CLOUD_BUSY_MESSAGE
-            : "Cloud could not complete that action. Try again.",
+            : this.onboarding
+              ? "Could not complete that action. Try again."
+              : "Cloud could not complete that action. Try again.",
         })
       return false
     }
@@ -1375,6 +1482,7 @@ export class CloudSession {
       !this.snapshot.cloud.captureEnabled ||
       !projects?.loaded ||
       projects.loading ||
+      (this.onboarding && projects.hasMore) ||
       projects.error ||
       !selected.length
     )
@@ -1386,6 +1494,9 @@ export class CloudSession {
       ...new Set(groups.map(({ id }) => this.projectTargets[id] ?? binding.destinationId)),
     ]
     if (!settings) {
+      // Keep failed routes as explicit drafts after the user presses Start.
+      this.suggestedProjectIds = new Set(this.suggestedProjectIds)
+      for (const group of groups) this.suggestedProjectIds.delete(group.id)
       const singleWorkspaceChoices =
         destinations.length === 1 && !explicitOnly
           ? Object.fromEntries(
@@ -1481,7 +1592,7 @@ export class CloudSession {
               ? "Refresh your Cloud folders, then save your Team choices again."
               : settings
                 ? "Could not save the folder choices. Try again."
-                : "Cloud sync was not confirmed. Check Cloud Settings to retry.",
+                : "Sync was not confirmed. Open Settings to retry.",
         })
     } finally {
       this.syncInFlight = false

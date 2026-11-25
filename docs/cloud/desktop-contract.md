@@ -152,6 +152,13 @@ Desktop verifies that the list includes the signed-in account's Personal
 workspace. With multiple eligible workspaces, the user chooses a destination
 for each folder. With only Personal available, Desktop shows a folder switch.
 
+Desktop requests optional metadata with
+`Antiburn-Workspace-Metadata: github-organization`. A compatible response can add
+`github_organization` (a GitHub organization slug) to Team entries when the
+service has a verified organization association. The service omits this field
+for clients that did not request it. Desktop ignores absent or invalid values
+and values on Personal entries. The request sends no repository metadata.
+
 One account approval covers Personal and current or future Teams where the
 account can upload. Approval does not turn on uploads or approve a folder. Each
 capture names its exact workspace and sends the saved membership generation for
@@ -315,20 +322,38 @@ not change consent.
 
 ### Project suggestions and worktrees
 
-The project list uses cached local session metadata from all discovered agents.
-It can show projects for agents that cannot upload. Counts describe local or
-provider-source discovery, not accepted Cloud sessions. Only qualified Claude,
-OpenCode V2, Codex, and Pi sources can produce upload jobs; a suggested project
-or checked row does not
-add support for another provider.
+The project list starts from recorded working directories in retained local
+sessions and current provider-source evidence. Inferred workspace paths, tool
+paths, and known app-managed Claude or Codex session storage trees do not
+qualify. On macOS, this includes the current user's Claude Desktop temporary
+tree under both `/tmp` and `/private/tmp`. Sessions from that tree remain
+available locally. One recorded session can qualify a normal project. Counts describe
+local or provider-source discovery. Only qualified Claude, OpenCode V2, Codex,
+and Pi sources can produce upload jobs. Onboarding shows only groups with
+qualified source evidence. For standalone folders, it uses the first recorded
+working directory. Git groups can also qualify through later recorded working
+directories. Desktop omits protected project paths until granted in
+Settings. Desktop checks folder access before inspecting project paths or Git
+metadata. Desktop continues bounded local provider checks
+automatically and displays newly verified groups. A folder path can open in the
+file manager when the folder is listed for the current onboarding account and
+the desktop folder access policy permits it. Opening a folder does not change its sync scope. Incomplete discovery
+shows a status with an option to retry.
 
-With one eligible workspace, new onboarding choices start selected. With
-multiple workspaces, new choices start off. Loading the page or changing an
-onboarding row does not save consent or turn on uploads. Existing choices and
-saved opt-outs take precedence.
-**Start syncing** approves only the currently loaded selected groups and their
-exact current path members. **Load more folders** does not approve unseen groups.
-Until confirmation, an existing saved policy stays unchanged.
+Native checkouts with the same unambiguous configured Git origin share one row
+and one destination. The row includes the existing registered worktrees of
+those checkouts. An unrecognized origin uses local Git identity. The list
+surfaces the member paths and checks them again at confirmation. A later
+external clone or worktree needs its own approval.
+
+With only Personal, fresh choices start selected. With multiple workspaces,
+fresh choices start off except when exactly one eligible Team has a verified
+GitHub organization matching the repository's configured GitHub.com origin
+owner. That Team is an editable draft. A manual choice, saved approval or
+saved exclusion takes precedence. **Start syncing** approves exact path and
+source bindings for the selected groups. Desktop reopens the local evidence for
+those reviewed sources and checks current path membership at confirmation.
+Loading another page never approves folders or changes existing grants.
 
 After initial consent, Settings shows the saved folder rules. Turning off a
 group removes its approved paths immediately. Adding a folder does not grant

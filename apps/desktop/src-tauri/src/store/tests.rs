@@ -36,6 +36,7 @@ fn session(session_id: &str, updated_at: i64) -> SessionRecord {
         title: Some("Wire the popover".into()),
         title_source: Some("explicit".into()),
         cwd: Some("/home/avery/code/widgets".into()),
+        recorded_cwd: Some(String::new()),
         surface: "cli".into(),
         updated_at_epoch: Some(updated_at),
         activity_cursor: String::new(),
@@ -758,6 +759,7 @@ fn the_session_table_shape_is_stable() {
             "fingerprint_retry_count",
             "fingerprint_in_flight",
             "source_format",
+            "recorded_cwd",
         ]
     );
 }

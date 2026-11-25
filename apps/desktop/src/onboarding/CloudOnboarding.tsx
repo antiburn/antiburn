@@ -1,17 +1,10 @@
+import { ScrollPane } from "../components/ui/ScrollPane"
 import { ToggleSwitch } from "../components/ui/ToggleSwitch"
-import { useState, useSyncExternalStore, type CSSProperties } from "react"
-import {
-  ArrowUp,
-  ArrowUpRight,
-  Check,
-  Cloud,
-  Folder,
-  Info,
-  Plus,
-  UserRound,
-} from "lucide-react"
+import { useRef, useState, useSyncExternalStore, type CSSProperties } from "react"
+import { ArrowUp, ArrowUpRight, Check, Folder, Plus, UserRound } from "lucide-react"
 import appIcon from "../assets/app-icon.png"
 import {
+  CLOUD_BUSY_MESSAGE,
   cloudSourceKey,
   cloudSourceKind,
   cloudSourceLabel,
@@ -26,7 +19,12 @@ import {
   cloudOngoingStatusMessage,
   cloudUploadStatusUnknown,
 } from "./CloudSession"
-import { CloudProjectFolders, cloudWorkspaceLabel } from "./CloudOnboardingFolders"
+import {
+  CloudProjectFolders,
+  cloudOnboardingDestinationLabel,
+  cloudWorkspaceLabel,
+  orderOnboardingProjectGroups,
+} from "./CloudOnboardingFolders"
 import { CloudInvitations } from "./CloudInvitations"
 import {
   cloudAccountCleanupPending,
@@ -34,7 +32,10 @@ import {
   cloudSignOutBeforeSignIn,
 } from "./cloudSessionState"
 import "./onboarding.css"
+import "../styles/session-rows.css"
 import "./cloud.css"
+
+const initialFolderStatus = "Loading folders…"
 
 /** Existing optional setup flow. The desktop build capability gates its caller;
  * runtime service or platform failures must still allow local completion.
@@ -46,6 +47,8 @@ export interface CloudOnboardingProps {
   error?: string | null | undefined
   visible?: boolean
   port?: CloudPort
+  /** Keep unconfirmed choices in memory across the host’s onboarding steps. */
+  session?: CloudSession
   analytics?: boolean
   holdIdentity?: boolean
 }
@@ -61,6 +64,7 @@ export function CloudOnboarding({
   error,
   visible = true,
   port,
+  session: hostSession,
   analytics = true,
   holdIdentity = false,
 }: CloudOnboardingProps) {
@@ -69,14 +73,21 @@ export function CloudOnboarding({
     () => !document.hidden,
     () => true,
   )
-  const [session] = useState(() => new CloudSession(port, analytics, holdIdentity))
+  const [session] = useState(
+    () => hostSession ?? new CloudSession(port, analytics, holdIdentity, true),
+  )
   const value = useSyncExternalStore(
     session.subscribe,
     session.getSnapshot,
     session.getSnapshot,
   )
+  const setupError = value.cloud.setupError
+    ?.replace("Cloud setup", "sync setup")
+    .replace("Cloud sync consent", "saved sync permissions")
+  const sessionError =
+    value.error === CLOUD_BUSY_MESSAGE ? "Sync setup is busy. Try again." : value.error
   const disabled = busy || value.busy
-  const grouped = !!(port ?? desktopCloudPort).ongoing
+  const grouped = session.projectSyncSupported
   const projects = value.projects
   const waiting = value.cloud.authEnabled && ["waiting", "opening"].includes(value.cloud.status)
   const checkingSignIn = value.cloud.authEnabled && value.cloud.status === "returned"
@@ -116,89 +127,98 @@ export function CloudOnboarding({
     : projects?.choices
   const savedDestinations = new Map<string, string>()
   for (const group of projects?.groups ?? []) {
+    const labels: string[] = []
     if (personalDestination && session.projectHasSavedPermission(group.id)) {
-      savedDestinations.set(group.id, cloudWorkspaceLabel(personalDestination))
-      continue
+      labels.push(cloudWorkspaceLabel(personalDestination))
     }
-    const policy = savedTeamPolicies.find((team) =>
-      session.projectHasSavedPermission(group.id, team),
-    )
-    if (policy) {
+    for (const policy of savedTeamPolicies) {
+      if (!session.projectHasSavedPermission(group.id, policy)) continue
       const team = workspaces.find((workspace) => workspace.id === policy.destinationId)
-      savedDestinations.set(group.id, team ? cloudWorkspaceLabel(team) : "Team workspace")
+      labels.push(team ? cloudWorkspaceLabel(team) : (policy.workspaceName ?? "Team workspace"))
     }
+    if (labels.length) savedDestinations.set(group.id, labels.join(" · "))
   }
-  const selectedProjects = projects?.groups.filter(
+  const selectableGroups = projects?.groups.filter((group) => group.captureSupported) ?? []
+  const onOpenFolder = (port ?? desktopCloudPort).openProjectFolder
+    ? session.openProjectFolder
+    : undefined
+  const selectedProjects = selectableGroups.filter(
     (group) =>
-      group.captureSupported &&
-      !savedDestinations.has(group.id) &&
-      (folderChoices?.[group.id] ?? !hasWorkspaceChoice),
+      !savedDestinations.has(group.id) && (folderChoices?.[group.id] ?? !hasWorkspaceChoice),
   )
   const selectedFolders = grouped
     ? (selectedProjects?.length ?? 0)
     : value.cloud.draft.folders.filter((folder) => folder.selected).length
   const needsWorkspaceChoice =
     hasWorkspaceChoice && selectedProjects?.some((group) => !projects?.targets?.[group.id])
-  const selectedWorkspaceIds = [
-    ...new Set(
-      selectedProjects?.flatMap((group) => {
-        const target =
-          projects?.targets?.[group.id] ??
-          (hasWorkspaceChoice ? undefined : personalDestination?.id)
-        return target ? [target] : []
-      }),
-    ),
-  ]
-  const workspaceLabels = selectedWorkspaceIds.map((id) => {
-    const workspace = workspaces.find((candidate) => candidate.id === id)
-    return workspace ? cloudWorkspaceLabel(workspace) : "Selected workspace unavailable"
-  })
-  const workspaceUnavailable = selectedWorkspaceIds.some(
+  const selectedWorkspaceCounts = new Map<string, number>()
+  for (const group of selectedProjects ?? []) {
+    const target =
+      projects?.targets?.[group.id] ??
+      (hasWorkspaceChoice ? undefined : personalDestination?.id)
+    if (target)
+      selectedWorkspaceCounts.set(target, (selectedWorkspaceCounts.get(target) ?? 0) + 1)
+  }
+  const workspaceUnavailable = Array.from(selectedWorkspaceCounts.keys()).some(
     (id) => !workspaces.some((workspace) => workspace.id === id),
   )
-  const workspaceConflict = selectedWorkspaceIds.length > 1
   const workspaceSummary =
-    projects?.error || !personalDestination
-      ? "Workspace availability could not be confirmed"
-      : !projects?.loaded
-        ? "Checking workspace destinations…"
-        : needsWorkspaceChoice
-          ? "Choose a sync destination"
-          : workspaceLabels.length
-            ? `Sync ${workspaceConflict ? "destinations" : "destination"}: ${workspaceLabels.join(" · ")}`
-            : hasWorkspaceChoice
-              ? "No sync destination selected"
-              : `Available destination: ${cloudWorkspaceLabel(personalDestination)}`
+    !projects?.loaded || projects.workspaceCheckFailed
+      ? ""
+      : needsWorkspaceChoice
+        ? "Choose a sync destination"
+        : workspaceUnavailable
+          ? "Selected workspace unavailable"
+          : workspaces
+              .flatMap((workspace) => {
+                const count = selectedWorkspaceCounts.get(workspace.id)
+                if (!count) return []
+                return `${count} to ${cloudOnboardingDestinationLabel(workspace)}`
+              })
+              .join(" · ")
   const workspaceNote = workspaceUnavailable
     ? "A selected workspace can’t receive uploads. Choose another destination or Don't sync."
     : needsWorkspaceChoice
       ? "Choose a workspace or Don't sync for each marked folder before starting."
-      : hasWorkspaceChoice
-        ? "Each folder uploads only to its selected workspace."
-        : null
+      : null
   const showWorkspaceNote = grouped && projects?.loaded && !projects.loading && !projects.error
+  const emptyPartialListing =
+    projects?.loaded &&
+    !projects.loading &&
+    !projects.hasMore &&
+    projects.partial &&
+    selectableGroups.every((group) => savedDestinations.has(group.id))
+  const canRetryFolderCheck =
+    grouped &&
+    value.cloud.captureEnabled &&
+    (value.cloud.setupError || projects?.error || emptyPartialListing)
+  const folderStatusRef = useRef<HTMLSpanElement>(null)
+  const retryingFolderCheck = projects?.loading && projects.retrying
+  const folderError = projects?.error
+    ? projects.workspaceCheckFailed
+      ? "Workspace availability could not be confirmed."
+      : selectableGroups.length
+        ? "Couldn’t finish checking folders."
+        : "Couldn’t check folders."
+    : null
   const folderMessage =
     error ??
-    value.error ??
+    (projects?.error ? null : sessionError) ??
     (grouped
-      ? (projects?.error ??
-        value.cloud.setupError ??
+      ? (folderError ??
+        setupError ??
         (!value.cloud.captureEnabled
           ? "Uploads are unavailable on this device."
           : projects?.needsChoiceReview
             ? "Review your folders before starting sync."
-            : projects?.loaded &&
-                !projects.loading &&
-                !projects.hasMore &&
-                !projects.partial &&
-                projects.groups.some((group) => group.captureSupported === false)
-              ? "Could not check uploads for some folders."
+            : emptyPartialListing
+              ? "Some folders couldn’t be checked."
               : ""))
       : captureEnabled
         ? "Upload unavailable. You can save a capture request on this device."
         : value.cloud.syncEnabled
           ? ""
-          : "Cloud sync is coming soon. Nothing will upload.")
+          : "Session sync is coming soon. Nothing will upload.")
   const projectListComplete =
     projects?.loaded &&
     !projects.loading &&
@@ -208,11 +228,16 @@ export function CloudOnboarding({
     !value.cloud.setupError &&
     !value.error &&
     !error
-  const emptyProjectMessage = folderMessage
-    ? "No folders loaded."
-    : !projects?.loaded || projects.loading
-      ? "Loading project folders…"
-      : "Folder discovery is incomplete."
+  const showFolderLoading =
+    grouped && !folderMessage && (!projects?.loaded || projects.loading || projects.hasMore)
+  const folderStatusMessage = showFolderLoading
+    ? selectableGroups.length
+      ? `Checking more folders · ${selectableGroups.length} found`
+      : retryingFolderCheck
+        ? "Checking folders…"
+        : initialFolderStatus
+    : folderMessage
+  const retryUnavailable = disabled || !!projects?.loading
   const toolsPhase = value.localTools?.phase ?? "pending"
   const toolsReady = !value.localToolsError && toolsPhase === "ready"
   const toolsTitle = value.localToolsError
@@ -244,11 +269,11 @@ export function CloudOnboarding({
   }
   const back = async () => {
     if (disabled) return
-    if (value.screen === "handoff" || value.screen === "identity") {
+    if (["handoff", "identity", "folders"].includes(value.screen)) {
       if (analytics) noteCloudAction(value.screen, "back")
       if (waiting && !(await session.cancelSilently())) return
       onBack()
-    } else await session.go(value.screen === "folders" ? "identity" : "handoff", "back")
+    } else await session.go("handoff", "back")
   }
   return (
     <main
@@ -256,21 +281,15 @@ export function CloudOnboarding({
       data-paused={!visible || !documentVisible}
       data-auth-enabled={value.cloud.authEnabled}
       className={`onboarding-shell cloud-shell cloud-screen-${value.screen}${value.screen === "folders" ? " flex! flex-col!" : ""}`}
-      aria-label="Antiburn Cloud setup"
+      aria-label="Antiburn sync setup"
     >
       <div className="onboarding-drag-region" data-tauri-drag-region />
-      <span className="cloud-badge type-caption">
-        <Cloud size={14} aria-hidden />
-        antiburn cloud
-      </span>
       {value.screen === "handoff" ? (
-        <section className="cloud-setup" aria-label="Cloud connection">
+        <section className="cloud-setup" aria-label="Account connection">
           <div className="cloud-connection">
             <img className="cloud-app-icon" src={appIcon} alt="" />
             <h1 className="type-onboarding-title" tabIndex={-1} ref={focusHeading}>
-              {value.cloud.authEnabled
-                ? "Sign in to Antiburn Cloud"
-                : "Antiburn Cloud is coming soon"}
+              {value.cloud.authEnabled ? "Sign in to Antiburn" : "Session sync is coming soon"}
             </h1>
             <p className="type-onboarding-body text-onboarding-muted">
               {value.cloud.authEnabled
@@ -317,12 +336,12 @@ export function CloudOnboarding({
               {value.loaded
                 ? cleanupPending
                   ? value.cloud.localResetAvailable
-                    ? "Open Cloud in Settings to reset sign-in on this device."
+                    ? "Reset sign-in on this device in Settings."
                     : cloudSignOutBeforeSignIn
                   : value.cloud.authEnabled || value.cloud.status === "browser_failed"
                     ? cloudStatusMessage(value.cloud.status)
                     : ""
-                : "Checking Cloud availability…"}
+                : "Checking sign-in availability…"}
             </p>
             {invitationWarning}
           </div>
@@ -359,8 +378,7 @@ export function CloudOnboarding({
             {value.cloud.setupError && (
               <>
                 <p className="type-callout text-onboarding-muted" role="status">
-                  {value.cloud.setupError} You can continue locally and manage Cloud in
-                  Settings.
+                  {setupError} You can continue locally and manage sync in Settings.
                 </p>
                 <button
                   className="onboarding-secondary"
@@ -374,7 +392,7 @@ export function CloudOnboarding({
             {value.error && (
               <>
                 <p className="type-callout text-onboarding-muted" role="alert">
-                  {value.error}
+                  {sessionError}
                 </p>
                 <button
                   className="onboarding-primary"
@@ -391,33 +409,41 @@ export function CloudOnboarding({
           </div>
         </section>
       ) : value.screen === "folders" ? (
-        <section className="cloud-folder-content min-h-0 flex-1 overflow-hidden pb-0!">
-          <h1 className="type-cloud-folder-title" tabIndex={-1} ref={focusHeading}>
-            {captureEnabled ? "Choose sources for " : "Choose what to sync to "}
-            <span className="text-brand">antiburn cloud</span>
-          </h1>
-          <p id="cloud-sync-description" className="type-onboarding-body text-onboarding-muted">
-            {grouped
-              ? "Sync full sessions from selected folders and their worktrees."
-              : captureEnabled
-                ? "Choose the folders where Claude saves sessions, or choose an OpenCode V2 database."
-                : "Choose folders to sync their existing and future coding sessions across your devices."}
-          </p>
-          <div className="flex flex-wrap items-center justify-between gap-2 type-callout text-onboarding-muted">
-            <span id="cloud-sync-selection">
-              {selectedFolders} {selectedFolders === 1 ? "folder" : "folders"} selected
-            </span>
-            {(grouped || (value.cloud.identity && destination)) && (
-              <span
-                id="cloud-sync-destination"
-                className="min-w-0 wrap-anywhere rounded-control bg-surface-card px-2 py-1 type-footnote"
-                aria-live="polite"
-              >
-                {grouped ? workspaceSummary : destination?.name}
-                {value.cloud.identity && ` · ${value.cloud.identity.login}`}
+        <section
+          className={`cloud-folder-content min-h-0 flex-1 overflow-hidden${grouped ? " gap-2!" : ""}`}
+        >
+          <header className={grouped ? "flex flex-col gap-1 pb-4" : "contents"}>
+            <h1 className="type-cloud-folder-title" tabIndex={-1} ref={focusHeading}>
+              {captureEnabled ? "Choose sources for " : "Choose what to sync to "}
+              <span className="text-brand">antiburn</span>
+            </h1>
+            <p
+              id="cloud-sync-description"
+              className="type-onboarding-body text-onboarding-muted"
+            >
+              {grouped
+                ? "Sync full sessions from selected folders and their linked worktrees."
+                : captureEnabled
+                  ? "Choose the folders where Claude saves sessions, or choose an OpenCode V2 database."
+                  : "Choose folders to sync their existing and future coding sessions across your devices."}
+            </p>
+          </header>
+          {!grouped && (
+            <div className="flex flex-wrap items-center justify-between gap-2 type-callout text-onboarding-muted">
+              <span id="cloud-sync-selection">
+                {selectedFolders} {selectedFolders === 1 ? "folder" : "folders"} selected
               </span>
-            )}
-          </div>
+              {value.cloud.identity && destination && (
+                <span
+                  id="cloud-sync-destination"
+                  className="min-w-0 wrap-anywhere rounded-control bg-surface-card px-2 py-1 type-footnote"
+                  aria-live="polite"
+                >
+                  {destination.name} · {value.cloud.identity.login}
+                </span>
+              )}
+            </div>
+          )}
           {showWorkspaceNote && workspaceNote && (
             <p
               id="cloud-workspace-note"
@@ -428,14 +454,17 @@ export function CloudOnboarding({
             </p>
           )}
           {grouped ? (
-            projects && (projects.groups.length > 0 || projectListComplete) ? (
+            projects && (selectableGroups.length > 0 || projectListComplete) ? (
               <CloudProjectFolders
-                groups={projects.groups}
+                groups={
+                  projects.loaded && !projects.loading && !projects.hasMore && !projects.error
+                    ? orderOnboardingProjectGroups(selectableGroups, workspaces)
+                    : selectableGroups
+                }
                 choices={folderChoices ?? {}}
                 disabled={
                   disabled ||
-                  projects.loading ||
-                  !!projects.error ||
+                  (projects.loading && !projects.loaded) ||
                   !!value.cloud.setupError ||
                   !personalDestination
                 }
@@ -443,7 +472,9 @@ export function CloudOnboarding({
                 workspaces={workspaces}
                 destinationId={personalDestination?.id}
                 targets={projects.targets}
+                suggestedProjectIds={projects.suggestedProjectIds}
                 savedDestinations={savedDestinations}
+                onOpenFolder={onOpenFolder}
                 onSelect={(id, selected, workspace) =>
                   session.selectProject(
                     id,
@@ -453,16 +484,15 @@ export function CloudOnboarding({
                 }
               />
             ) : (
-              <div className="cloud-folder-list min-h-0! max-h-none! flex-1">
-                <p className="cloud-empty type-body text-onboarding-muted">
-                  {emptyProjectMessage}
-                </p>
-              </div>
+              <div className="cloud-folder-list flex-1" />
             )
           ) : (
-            <div
-              className="cloud-folder-list min-h-0! max-h-none! flex-1"
-              aria-label="Cloud folders"
+            <ScrollPane
+              className="cloud-folder-list"
+              viewportLabel="Sync folders"
+              viewportTabIndex={0}
+              topEdgeFade
+              bottomEdgeFade
             >
               {value.cloud.draft.folders.length ? (
                 value.cloud.draft.folders.map((folder) => (
@@ -505,16 +535,7 @@ export function CloudOnboarding({
                     : "No folders added. Add a folder to choose what to sync."}
                 </p>
               )}
-            </div>
-          )}
-          {grouped && projects?.hasMore && (
-            <button
-              className="onboarding-secondary cloud-add"
-              disabled={disabled || projects.loading}
-              onClick={() => void session.loadMoreProjects()}
-            >
-              Load more folders
-            </button>
+            </ScrollPane>
           )}
           {!grouped && (
             <>
@@ -538,30 +559,74 @@ export function CloudOnboarding({
               )}
             </>
           )}
-          {folderMessage && (
-            <div
-              className="flex items-center gap-2 type-callout text-onboarding-muted"
-              role="status"
-            >
-              <Info size={12} className="shrink-0" aria-hidden />
-              <span>{folderMessage}</span>
-              {grouped && value.cloud.captureEnabled && (
-                <button
-                  className="min-h-0! border-0! bg-transparent p-0! underline underline-offset-4"
-                  disabled={disabled || projects?.loading}
-                  onClick={() =>
-                    void (value.cloud.setupError ? session.load() : session.loadProjects())
-                  }
-                >
-                  Refresh folders
-                </button>
-              )}
-            </div>
+          {!grouped && folderMessage && (
+            <p role="status" className="type-callout text-onboarding-muted">
+              {folderMessage}
+            </p>
           )}
           {grouped && value.sync.status === "starting" && (
             <p className="type-callout text-onboarding-muted" role="status">
               Confirming folder sync…
             </p>
+          )}
+          {grouped && (
+            <div className="cloud-folder-footer">
+              <div className="flex min-w-0 items-center gap-3">
+                <span
+                  id="cloud-folder-status"
+                  ref={folderStatusRef}
+                  role="status"
+                  tabIndex={-1}
+                  className="min-w-0 wrap-anywhere type-callout text-onboarding-muted tabular-nums"
+                >
+                  {folderStatusMessage === initialFolderStatus ? (
+                    <span
+                      className="cloud-folder-loading activity-row-active activity-row-title-shimmer inline-block"
+                      data-text={initialFolderStatus}
+                    >
+                      {initialFolderStatus}
+                    </span>
+                  ) : (
+                    folderStatusMessage
+                  )}
+                </span>
+                {canRetryFolderCheck && (
+                  <button
+                    type="button"
+                    className="cloud-folder-retry"
+                    aria-disabled={retryUnavailable}
+                    onClick={(event) => {
+                      if (retryUnavailable) return
+                      if (event.detail === 0)
+                        folderStatusRef.current?.focus({ preventScroll: true })
+                      void (value.cloud.setupError
+                        ? session.load()
+                        : session.retryFolderCheck())
+                    }}
+                  >
+                    {value.cloud.setupError ? "Retry" : "Retry folder check"}
+                  </button>
+                )}
+              </div>
+              {(projects?.loaded || selectableGroups.length > 0) && (
+                <div
+                  id="cloud-sync-selection"
+                  role="status"
+                  aria-label="Sync selection"
+                  className="flex min-w-0 flex-wrap items-baseline justify-end gap-x-3 gap-y-1 wrap-anywhere text-right type-callout text-onboarding-muted tabular-nums"
+                >
+                  <strong className="font-medium text-onboarding-ink">
+                    {selectedFolders} {selectedFolders === 1 ? "folder" : "folders"} selected
+                  </strong>
+                  {workspaceSummary && (
+                    <>
+                      {" "}
+                      <span>{workspaceSummary}</span>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
           )}
         </section>
       ) : (
@@ -624,16 +689,14 @@ export function CloudOnboarding({
             </h1>
             <p className="type-onboarding-body">
               {grouped ? (
-                "Manage Cloud uploads in Settings. You can pause uploads and review saved work there."
+                "Manage uploads in Settings. You can pause uploads and review saved work there."
               ) : captureEnabled ? (
                 "Upload is unavailable. Saving a request does not confirm that any content was read or captured."
               ) : !value.cloud.syncEnabled ? (
-                (value.cloud.setupError ??
-                "Cloud uploads are unavailable. Continue using Antiburn locally.")
+                (setupError ?? "Uploads are unavailable. Continue using Antiburn locally.")
               ) : (
                 <>
-                  Continue using Antiburn while your sessions sync. Manage Cloud uploads in
-                  Settings.
+                  Continue using Antiburn while your sessions sync. Manage uploads in Settings.
                 </>
               )}
             </p>
@@ -658,10 +721,10 @@ export function CloudOnboarding({
                       : value.sync.status === "starting"
                         ? "Starting background sync"
                         : value.sync.status === "ambiguous"
-                          ? "Cloud sync not confirmed"
+                          ? "Sync not confirmed"
                           : ongoing
                             ? cloudOngoingStatusMessage(ongoing)
-                            : "Cloud sync not confirmed"
+                            : "Sync not confirmed"
                     : captureEnabled
                       ? "Upload unavailable"
                       : accepted || syncing
@@ -674,7 +737,7 @@ export function CloudOnboarding({
                           ? "Sync status unavailable"
                           : value.sync.status === "starting"
                             ? "Starting background sync"
-                            : "Cloud sync not started"}
+                            : "Sync not started"}
                 </strong>
                 <span className="type-callout text-onboarding-muted">
                   {grouped
@@ -696,8 +759,8 @@ export function CloudOnboarding({
                         : syncUncertain
                           ? "Your folder selection is kept"
                           : selectedFolders
-                            ? "Cloud sync has not started"
-                            : "No folders selected for Cloud sync"}
+                            ? "Sync has not started"
+                            : "No folders selected for sync"}
                 </span>
               </div>
               <div>
@@ -723,7 +786,7 @@ export function CloudOnboarding({
             {value.screen !== "folders" &&
               (error || (value.screen !== "complete" && value.error)) && (
                 <span className="type-footnote" role="alert">
-                  {error ?? value.error}
+                  {error ?? sessionError}
                 </span>
               )}
             {value.screen === "handoff" && !value.cloud.authEnabled && (
@@ -745,7 +808,7 @@ export function CloudOnboarding({
               (value.screen === "identity" && !value.cloud.setupError) ||
               value.screen === "folders") && (
               <button
-                className="border-0! bg-transparent text-onboarding-muted underline underline-offset-4"
+                className="onboarding-secondary"
                 disabled={disabled}
                 onClick={() => void finish()}
               >
@@ -760,7 +823,7 @@ export function CloudOnboarding({
                   disabled={disabled}
                   onClick={() => void session.go("folders")}
                 >
-                  Continue Cloud setup
+                  Continue to folders
                 </button>
               )}
             {value.screen === "folders" && (
@@ -781,6 +844,7 @@ export function CloudOnboarding({
                       ? !projects?.loaded ||
                         cloudUploadStatusUnknown(value.ongoing) ||
                         projects.loading ||
+                        projects.hasMore ||
                         !!projects.error ||
                         needsWorkspaceChoice ||
                         workspaceUnavailable ||
@@ -789,9 +853,9 @@ export function CloudOnboarding({
                   }
                   aria-describedby={[
                     "cloud-sync-description",
-                    "cloud-sync-selection",
-                    (grouped || (value.cloud.identity && destination)) &&
-                      "cloud-sync-destination",
+                    grouped && folderStatusMessage && "cloud-folder-status",
+                    grouped && projects?.loaded && "cloud-sync-selection",
+                    !grouped && value.cloud.identity && destination && "cloud-sync-destination",
                     showWorkspaceNote && workspaceNote && "cloud-workspace-note",
                   ]
                     .filter(Boolean)

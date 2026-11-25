@@ -834,6 +834,33 @@ pub async fn remote_url_at(repo: &Path, remote: &str) -> Result<Option<String>> 
     remote_url_at_with_access(repo, remote, &|_| true).await
 }
 
+/// Read the only configured origin URL. Multiple URLs are ambiguous. Read the
+/// config value directly so transport URL rewrites do not change the identity.
+pub async fn unique_origin_url_at(repo: &Path) -> Result<Option<String>> {
+    let output = guarded_run_git_output_at(
+        repo,
+        &[
+            "config",
+            "--local",
+            "--null",
+            "--get-all",
+            "remote.origin.url",
+        ],
+        &[],
+        &|_| true,
+    )
+    .await
+    .context("failed to read Git origin")?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let values = String::from_utf8(output.stdout).context("Git origin was not valid UTF-8")?;
+    Ok(values
+        .strip_suffix('\0')
+        .filter(|url| !url.is_empty() && !url.contains('\0'))
+        .map(str::to_owned))
+}
+
 pub async fn remote_url_at_with_access(
     repo: &Path,
     remote: &str,
@@ -872,6 +899,34 @@ pub async fn remote_urls_at(repo: &Path) -> Result<Vec<String>> {
         }
     }
     Ok(urls.into_iter().collect())
+}
+
+/// Read exact registered worktree paths. A failed listing cannot be used for
+/// approval of a repository's full set of working directories.
+pub async fn registered_worktree_paths_at(repo: &Path) -> Result<Vec<PathBuf>> {
+    let output = guarded_run_git_output_at(
+        repo,
+        &["worktree", "list", "--porcelain", "-z"],
+        &[],
+        &|_| true,
+    )
+    .await
+    .context("failed to list registered Git worktrees")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "failed to list registered Git worktrees"
+    );
+    let records = String::from_utf8(output.stdout).context("Git worktrees were not valid UTF-8")?;
+    let paths: Vec<_> = records
+        .split('\0')
+        .filter_map(|field| field.strip_prefix("worktree "))
+        .map(PathBuf::from)
+        .collect();
+    anyhow::ensure!(
+        paths.iter().any(|path| path == repo),
+        "Git did not list the main checkout"
+    );
+    Ok(paths)
 }
 
 /// Return the canonical repo root plus linked worktree roots for a repository.

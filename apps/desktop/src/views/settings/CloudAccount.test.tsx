@@ -148,7 +148,7 @@ it("keeps the invitation warning when account cleanup unmounts the panel", async
   })
   render(<Account session={session} />)
   await screen.findByRole("region", { name: "Workspace invitations" })
-  const warning = /Check your Cloud workspaces before trying again/
+  const warning = /Check your workspaces before trying again/
   expect(screen.queryByText(warning)).toBeNull()
   act(() =>
     emit({

@@ -3153,12 +3153,13 @@ pub(crate) async fn cloud_enable_sync(
             super::projects::confirm_project_choices(
                 &store,
                 &mut *controller
-                    .project_cache
-                    .lock()
-                    .map_err(|_| "Project discovery is unavailable.")?,
+                    .project_listing_cache
+                    .try_lock()
+                    .map_err(|_| super::work::BUSY)?,
                 &anchor,
                 &consent.project_choices,
                 &consent.projects.iter().cloned().collect(),
+                &[],
                 &current,
             )?;
             let team = if personal {
@@ -3356,12 +3357,13 @@ pub(crate) async fn cloud_reapprove_team_sync(
                 super::projects::confirm_project_choices(
                     &store,
                     &mut *controller
-                        .project_cache
-                        .lock()
-                        .map_err(|_| "Project discovery is unavailable.")?,
+                        .project_listing_cache
+                        .try_lock()
+                        .map_err(|_| super::work::BUSY)?,
                     &anchor,
                     &choices,
                     &projects,
+                    &[],
                     &current,
                 )?;
                 let capabilities = upload::capabilities(
@@ -3598,6 +3600,7 @@ pub(crate) async fn cloud_set_sync_project(
                     &anchor,
                     &[(change.group_id.clone(), true)].into(),
                     &projects,
+                    &policy.projects,
                     &current,
                 )?;
                 let clear_source_hold = policy.paused
@@ -3639,7 +3642,7 @@ pub(crate) async fn cloud_set_sync_project(
                 (projects, content_generation + 1, clear_source_hold)
             } else {
                 (
-                    project_removals(&policy, &change)?,
+                    project_removals(&store, &policy, &change)?,
                     content_generation,
                     false,
                 )
@@ -3767,7 +3770,7 @@ fn disable_team_folder(
     {
         return Err("Reload the saved team folder and try turning it off again.".into());
     }
-    let removals = project_removals(policy, change)?;
+    let removals = project_removals(store, policy, change)?;
     store
         .set_cloud_sync_project(policy, &change.group_id, false, &removals, false, current)
         .map_err(|_| "Could not turn off team folder uploads. Reload folders and try again.".into())
@@ -3775,6 +3778,7 @@ fn disable_team_folder(
 
 /// Remove an exact saved path without access to its provider or Git metadata.
 fn project_removals(
+    store: &Store,
     policy: &Policy,
     change: &ProjectChange,
 ) -> Result<BTreeSet<ProjectSelection>, String> {
@@ -3801,6 +3805,9 @@ fn project_removals(
             &change.group_id,
             &change.folder_paths,
             &policy.projects,
+            &store
+                .granted_dirs()
+                .map_err(|_| "Could not check folder access.")?,
         )?
     };
     if removals.is_empty() {

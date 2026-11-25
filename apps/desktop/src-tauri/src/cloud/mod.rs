@@ -112,7 +112,7 @@ pub struct Draft {
 }
 
 /// Untrusted renderer intent that must match the engine's current personal grant.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DestinationBinding {
     account_id: String,
@@ -169,6 +169,9 @@ pub(crate) struct Controller {
     capture: Mutex<capture::Host>,
     sync: sync::Scheduler,
     project_cache: Mutex<projects::Cache>,
+    // Folder discovery has its own slot and cache so it cannot hold up account or capture work.
+    project_discovery_work: BlockingWork,
+    project_listing_cache: Mutex<projects::Cache>,
     attempt_generation: AtomicU64,
     account_generation: AtomicU64,
     invitations: Mutex<Option<invitations::Pending>>,
@@ -393,6 +396,8 @@ pub fn initialize(
         capture: Mutex::new(capture::Host::new(directory)),
         sync: sync::Scheduler::default(),
         project_cache: Mutex::new(projects::Cache::default()),
+        project_discovery_work: BlockingWork::default(),
+        project_listing_cache: Mutex::new(projects::Cache::default()),
         engine: Mutex::new(
             Engine::new(
                 Config::from_build(),
@@ -468,7 +473,7 @@ pub async fn cloud_status(app: tauri::AppHandle) -> Result<Snapshot, String> {
 pub async fn cloud_workspaces(
     app: tauri::AppHandle,
     binding: DestinationBinding,
-) -> Result<Vec<Workspace>, String> {
+) -> Result<Vec<auth::EligibleWorkspace>, String> {
     let controller = app.state::<Controller>();
     let generation = controller.account_generation.load(Ordering::Acquire);
     let work = controller.blocking.clone();
@@ -484,9 +489,7 @@ pub async fn cloud_workspaces(
         }
         let result = engine.eligible_workspaces(&binding, &current);
         emit_snapshot(&app, snapshot(&app, &engine));
-        result
-            .map(|items| items.into_iter().map(|item| item.workspace).collect())
-            .map_err(|_| "Could not verify Cloud workspaces.".into())
+        result.map_err(|_| "Could not verify Cloud workspaces.".into())
     })
     .await
 }

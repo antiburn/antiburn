@@ -118,6 +118,7 @@ fn privacy_session(kind: AgentKind, session_id: &str) -> SessionRecord {
         title: Some("Fixture session (no sentinel here)".into()),
         title_source: Some("explicit".into()),
         cwd: Some("/home/avery/code/widgets".into()),
+        recorded_cwd: Some(String::new()),
         surface: "cli".into(),
         updated_at_epoch: Some(1_000),
         activity_cursor: String::new(),

@@ -84,7 +84,8 @@ class InvitationView {
       } else {
         this.publish({
           busy: false,
-          error: "Could not check Cloud invitations. Try again or continue without joining.",
+          error:
+            "Could not check workspace invitations. Try again or continue without joining.",
         })
         if (isWaiting(attempt)) this.schedule(attempt.id)
         return
@@ -194,14 +195,14 @@ function AccountInvitations({
           : "Account verified. Finish checking for invitations."
         : attemptMessage[reply.state]
       : reply?.kind === "uncertain"
-        ? "Cloud has not confirmed the result. Check the same attempt before trying again."
+        ? "The invitation result is still unconfirmed. Check the same attempt before trying again."
         : reply?.kind === "reauth_required"
           ? reply.uncertain
-            ? "Cloud has not confirmed the result. Check your Cloud workspaces before trying again."
-            : "Reconnect to Cloud to check workspace invitations."
+            ? "The invitation result is still unconfirmed. Check your workspaces before trying again."
+            : "Sign in again to check workspace invitations."
           : reply?.kind === "expired"
             ? reply.uncertain
-              ? "Verification timed out before Cloud confirmed the result. Check your workspaces and invitations before trying again."
+              ? "Verification timed out before the result was confirmed. Check your workspaces and invitations before trying again."
               : "Verification timed out. You can try again."
             : listing?.state === "check_required"
               ? "Verify your account in your browser to check for invitations."

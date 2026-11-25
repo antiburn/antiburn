@@ -7,7 +7,7 @@ const headings = [
   "See your limits—and when they reset",
   "Stay informed without losing focus",
   "See what you could improve",
-  "Upload all your sessions, across devices",
+  "Sync all your sessions",
 ] as const
 const steps = ["welcome", "sessions", "limits", "hud", "checks", "cloud"]
 for (const theme of ["light", "dark"] as const) {
@@ -16,7 +16,7 @@ for (const theme of ["light", "dark"] as const) {
     await page.emulateMedia({ colorScheme: theme, reducedMotion: "reduce" })
     const errors: string[] = []
     page.on("pageerror", (error) => errors.push(error.message))
-    await page.goto(`/tests/visual/?surface=onboarding&theme=${theme}`)
+    await page.goto(`/tests/visual/?surface=onboarding&theme=${theme}&cloud-enabled=true`)
     for (const [i, heading] of headings.entries()) {
       await expect(page.getByRole("heading", { name: heading, exact: true })).toBeVisible()
       if (i > 0)
@@ -40,9 +40,9 @@ for (const theme of ["light", "dark"] as const) {
           .getByRole("button", { name: i === 0 ? "Get started" : "Continue", exact: true })
           .click()
     }
-    await page.getByRole("button", { name: "Set up Cloud", exact: true }).click()
+    await page.getByRole("button", { name: "Set up Sync", exact: true }).click()
     await expect(
-      page.getByRole("heading", { name: "Antiburn Cloud is coming soon" }),
+      page.getByRole("heading", { name: "Session sync is coming soon" }),
     ).toBeVisible()
     await expect(page.getByRole("button", { name: "Learn more" })).toBeVisible()
     await expect(
@@ -66,12 +66,14 @@ for (const theme of ["light", "dark"] as const) {
       commands?.filter(
         (name) =>
           ![
+            "app_info",
             "get_onboarding_state",
             "set_onboarding_state",
             "get_onboarding_window_visible",
             "hud_island_available",
             "note_interaction",
             "cloud_status",
+            "get_local_tools_status",
             "get_agent_integrations",
           ].includes(name),
       ),
@@ -149,7 +151,7 @@ for (const theme of ["light", "dark"] as const) {
         original.call(this, options)
       }
     })
-    await page.goto(`/tests/visual/?surface=onboarding&theme=${theme}`)
+    await page.goto(`/tests/visual/?surface=onboarding&theme=${theme}&cloud-enabled=true`)
     const marks = page.locator(".onboarding-agent-marks img")
     await expect(marks.first()).toHaveCSS(
       "filter",

@@ -588,6 +588,7 @@ impl AuthTransport for Arc<Authority> {
         let mut entries = vec![auth::EligibleWorkspace {
             workspace: Authority::session(self).workspace,
             membership_generation: None,
+            github_organization: None,
         }];
         if self.workspace.kind == WorkspaceKind::Team {
             entries.push(auth::EligibleWorkspace {
@@ -596,6 +597,7 @@ impl AuthTransport for Arc<Authority> {
                     "membership-{}",
                     self.membership.load(Ordering::Acquire)
                 )),
+                github_organization: None,
             });
         }
         if self.other_team.load(Ordering::Acquire) {
@@ -609,6 +611,7 @@ impl AuthTransport for Arc<Authority> {
                     "membership-{}",
                     self.membership.load(Ordering::Acquire)
                 )),
+                github_organization: None,
             });
         }
         Ok(entries)

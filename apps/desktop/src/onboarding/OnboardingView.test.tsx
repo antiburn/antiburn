@@ -37,7 +37,11 @@ it("navigates from welcome and offers local completion without a Cloud operation
       onComplete={onComplete}
     />,
   )
-  fireEvent.click(screen.getByRole("button", { name: /set up cloud/i }))
+  expect(screen.getByRole("heading", { name: "Sync all your sessions" })).toBeVisible()
+  expect(
+    screen.getByText("Syncing is optional. You can keep using Antiburn locally."),
+  ).toBeVisible()
+  fireEvent.click(screen.getByRole("button", { name: "Set up Sync" }))
   expect(onStepChange).toHaveBeenCalledWith("cloudUnavailable")
   fireEvent.click(screen.getByRole("button", { name: /use locally/i }))
   expect(onComplete).toHaveBeenCalledOnce()

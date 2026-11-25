@@ -26,12 +26,16 @@ export function cloudFixture(name: string): CloudPort {
   const dev = name.startsWith("dev-") ? name.slice(4) : null
   if (isCloudDevScenario(dev)) return createCloudDevPort(dev)
   const settingsFolders = ["settings-folders", "settings-attention"].includes(name)
+  const autoTeam = name === "folders-auto-selected"
+  const discoveringFolders = name === "folders-discovering"
   const homePaths =
     name === "folders-long-paths" || settingsFolders || name === "settings-missing-sources"
   const authenticated = [
     "identity",
     "identity_error",
     "folders",
+    "folders-auto-selected",
+    "folders-discovering",
     "folders-unchecked",
     "folders-many",
     "folders-long-paths",
@@ -105,7 +109,7 @@ export function cloudFixture(name: string): CloudPort {
               ]
             : []),
           ...(name === "folders-long-paths" ? [{ label: "API", count: 23 }] : []),
-          ...(name === "folders-many"
+          ...(name === "folders-many" || discoveringFolders
             ? [
                 { label: "Desktop", count: 42 },
                 { label: "Documentation preview and integrations", count: 9 },
@@ -136,6 +140,7 @@ export function cloudFixture(name: string): CloudPort {
             sessionCount: count,
             captureSessionCount: count,
             captureSupported: name !== "folders-unchecked",
+            ...(autoTeam && label === "Studio" && { githubOrganization: "studio" }),
             groupingComplete: true,
             projects: folderPaths.map((projectPath) => ({
               sourceKind: "claude_jsonl" as const,
@@ -291,11 +296,16 @@ export function cloudFixture(name: string): CloudPort {
   let failTeamSave = params.get("saveFailure") === "1"
   return {
     displayHome: async () => "/Users/avery",
-    ...(name === "settings-team-confirmation"
+    ...(name === "settings-team-confirmation" || autoTeam
       ? {
           workspaces: async () => [
             { id: "synthetic-personal", name: "Personal", kind: "personal" as const },
-            { id: "synthetic-team", name: teamName, kind: "team" as const },
+            {
+              id: "synthetic-team",
+              name: autoTeam ? "Studio Team" : teamName,
+              kind: "team" as const,
+              ...(autoTeam && { githubOrganization: "studio" }),
+            },
           ],
         }
       : {}),
@@ -314,6 +324,14 @@ export function cloudFixture(name: string): CloudPort {
         return () => window.removeEventListener(event, finish)
       },
       groups: async (_binding, after) => {
+        if (discoveringFolders && after) {
+          await new Promise<void>((resolve) => {
+            window.addEventListener("cloud-fixture:finish-discovery", () => resolve(), {
+              once: true,
+            })
+            document.body.dataset.discoveryPending = "true"
+          })
+        }
         const emptyPage =
           ["folders-empty-partial", "folders-empty-paged"].includes(name) && !after
         return {
@@ -328,7 +346,7 @@ export function cloudFixture(name: string): CloudPort {
                   })),
                 ),
           nextCursor:
-            name === "folders-empty-paged" && !after
+            (name === "folders-empty-paged" || discoveringFolders) && !after
               ? { environment: "native", cwd: "/Example/Next" }
               : null,
           partial: name === "folders-empty-partial",

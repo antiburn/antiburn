@@ -178,11 +178,17 @@ impl Workspace {
 }
 
 /// One destination in the server's current eligible list.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EligibleWorkspace {
+    #[serde(flatten)]
     pub workspace: Workspace,
     /// Opaque membership fence for Team; Personal has no membership generation.
+    #[serde(skip_serializing)]
     pub membership_generation: Option<String>,
+    /// Verified GitHub organization for destination suggestions, when supplied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub github_organization: Option<String>,
 }
 
 /// Account session plus the local Personal anchor used by older desktop adapters.
@@ -651,6 +657,7 @@ impl Transport for HttpTransport {
     fn workspaces(&self, config: &Config, access: &str) -> Result<Vec<EligibleWorkspace>, Failure> {
         let response = client(&config.workspaces)?
             .get(config.workspaces.clone())
+            .header("Antiburn-Workspace-Metadata", "github-organization")
             .bearer_auth(access)
             .send()
             .map_err(|_| Failure::Offline)?;
@@ -689,6 +696,20 @@ struct WorkspaceEntry {
     // This field is required, including when its value is null.
     #[serde(deserialize_with = "Option::deserialize")]
     membership_generation: Option<String>,
+    github_organization: Option<serde_json::Value>,
+}
+
+/// Accept a single GitHub account slug without aliases or path components.
+pub(super) fn github_organization_slug(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    (bytes.len() <= 39
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+        && !value.contains("--"))
+    .then(|| value.to_ascii_lowercase())
 }
 
 impl TryFrom<WorkspaceResponse> for Vec<EligibleWorkspace> {
@@ -726,9 +747,16 @@ impl TryFrom<WorkspaceResponse> for Vec<EligibleWorkspace> {
                 {
                     return Err(Failure::InvalidResponse);
                 }
+                let github_organization = entry
+                    .github_organization
+                    .as_ref()
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|_| workspace.kind == WorkspaceKind::Team)
+                    .and_then(github_organization_slug);
                 Ok(EligibleWorkspace {
                     workspace,
                     membership_generation: entry.membership_generation,
+                    github_organization,
                 })
             })
             .collect()

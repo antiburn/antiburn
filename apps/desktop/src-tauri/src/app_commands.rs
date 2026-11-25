@@ -35,6 +35,8 @@ macro_rules! with_app_commands {
             #[cfg(feature = "cloud")]
             cloud::projects::cloud_project_groups => "cloud_project_groups",
             #[cfg(feature = "cloud")]
+            cloud::projects::cloud_open_project_folder => "cloud_open_project_folder",
+            #[cfg(feature = "cloud")]
             cloud::sync::cloud_sync_projects => "cloud_sync_projects",
             #[cfg(feature = "cloud")]
             cloud::sync::cloud_sync_status => "cloud_sync_status",

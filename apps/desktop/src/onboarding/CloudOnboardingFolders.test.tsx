@@ -57,6 +57,52 @@ it("does not infer the current home from a provider path", () => {
   expect(screen.queryByText("~/dev/Studio")).not.toBeInTheDocument()
 })
 
+it.each([
+  [true, "Git repository"],
+  [false, "Folder with sessions"],
+] as const)("labels the leading icon when isRepository is %s", async (isRepository, label) => {
+  render(
+    <CloudProjectFolders
+      groups={[{ ...group, isRepository }]}
+      choices={{}}
+      onSelect={vi.fn()}
+    />,
+  )
+  const icon = screen.getByRole("img", { name: label })
+  expect(icon).toHaveAttribute("tabindex", "0")
+  expect(screen.queryByRole("tooltip")).not.toBeInTheDocument()
+  fireEvent.focus(icon)
+  expect(await screen.findByRole("tooltip")).toHaveTextContent(label)
+  fireEvent.blur(icon)
+  expect(screen.queryByRole("tooltip")).not.toBeInTheDocument()
+})
+
+it("shows count details on keyboard focus without expanding the folder row", async () => {
+  render(
+    <CloudProjectFolders
+      groups={[group]}
+      choices={{}}
+      homeDirectory="/Users/avery"
+      onSelect={vi.fn()}
+    />,
+  )
+  expect(screen.queryByRole("tooltip")).not.toBeInTheDocument()
+  const sessions = screen.getByText("47 sessions").parentElement!
+  expect(sessions).toHaveAttribute("tabindex", "0")
+  fireEvent.focus(sessions)
+  expect(await screen.findByRole("tooltip")).toHaveTextContent(
+    "Sessions Antiburn found for this project.",
+  )
+  fireEvent.blur(sessions)
+  const worktrees = screen.getByText("2 worktrees")
+  expect(worktrees).toHaveAttribute("tabindex", "0")
+  fireEvent.focus(worktrees)
+  const paths = await screen.findByRole("tooltip")
+  expect(paths).toHaveTextContent("~/dev/worktrees/studio-documentation-preview")
+  expect(paths).toHaveTextContent("/Users/jordan/shared/studio-review")
+  expect(paths).not.toHaveTextContent("~/dev/Studio")
+})
+
 it("can wrap the path above the counts without changing its accessible description", () => {
   render(<CloudProjectFolderSummary group={group} stackPath />)
   const path = screen.getByText(group.path)

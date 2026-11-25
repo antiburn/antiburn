@@ -30,6 +30,7 @@ export interface CloudWorkspace {
   id: string
   name: string
   kind: "personal" | "team"
+  githubOrganization?: string
 }
 /** Nested setup view, separate from the host's persisted onboarding step. */
 export type CloudScreen = "handoff" | "identity" | "folders" | "complete"
@@ -48,6 +49,12 @@ export interface CloudProjectGroup {
   memberPaths: readonly string[]
   sessionCount: number | null
   worktreeCount: number
+  cloneCount?: number
+  isRepository?: boolean
+  canOpen?: boolean
+  legacyGroupIds?: readonly string[]
+  githubOrganization?: string
+  captureUnavailableReason?: string
   captureSupported?: boolean
   /** Freeze this group's exact paths and source bindings, including when unchecked. */
   confirmationKey?: string
@@ -142,6 +149,11 @@ export interface DesktopCloudProjectGroup {
   label: string
   folderPaths: string[]
   worktreeCount: number
+  cloneCount?: number
+  isRepository?: boolean
+  canOpen?: boolean
+  legacyGroupIds?: readonly string[]
+  githubOrganization?: string
   agents: string[]
   sessionCount: number
   captureSessionCount: number
@@ -149,16 +161,14 @@ export interface DesktopCloudProjectGroup {
   groupingComplete: boolean
   projects: CloudProjectSelection[]
 }
-/** Desktop keyset position. Keep execution environments separate. */
-export interface CloudProjectCursor {
-  environment: string
-  cwd: string
-}
+/** Opaque desktop discovery page. Legacy example fixtures use a path cursor. */
+export type CloudProjectCursor = { revision: number } | { environment: string; cwd: string }
 /** One desktop metadata page, never authority to upload source content. */
 interface CloudProjectDiscovery {
   groups: DesktopCloudProjectGroup[]
   sourceRoots: CloudSourceSelection[]
   nextCursor: CloudProjectCursor | null
+  replaceGroups?: boolean
   partial: boolean
 }
 /** Merge desktop pages by stable group ID without making new membership claims.
@@ -167,12 +177,20 @@ interface CloudProjectDiscovery {
 export function mergeCloudProjectGroups(
   previous: readonly DesktopCloudProjectGroup[],
   next: readonly DesktopCloudProjectGroup[],
+  replaceGroups = false,
 ): DesktopCloudProjectGroup[] {
   const groups = new Map(previous.map((group) => [group.id, group]))
   for (const group of next) {
     const existing = groups.get(group.id)
     if (!existing) {
       groups.set(group.id, group)
+      continue
+    }
+    if (replaceGroups) {
+      groups.set(group.id, {
+        ...group,
+        captureSessionCount: Math.max(existing.captureSessionCount, group.captureSessionCount),
+      })
       continue
     }
     const projects = new Map(
@@ -207,7 +225,14 @@ export function cloudProjectChoices(
   return Object.fromEntries(
     groups.map((group) => {
       if (Object.hasOwn(current, group.id)) return [group.id, current[group.id]!]
-      return [group.id, Object.hasOwn(saved, group.id) ? saved[group.id]! : defaultSelected]
+      return [
+        group.id,
+        Object.hasOwn(saved, group.id)
+          ? saved[group.id]!
+          : group.legacyGroupIds?.some((id) => Object.hasOwn(saved, id))
+            ? false
+            : defaultSelected,
+      ]
     }),
   )
 }
@@ -309,6 +334,7 @@ export interface CloudOngoingPort {
   groups(
     binding: CloudDestinationBinding,
     after: CloudProjectCursor | null,
+    selectableOnly?: boolean,
   ): Promise<CloudProjectDiscovery>
   status(): Promise<CloudOngoingStatus | null>
   watch(listener: (value: CloudOngoingStatus) => void): Promise<() => void>
@@ -399,6 +425,8 @@ export interface CloudPort {
   displayHome?(): Promise<string | null>
   /** List verified destinations for this account. Listing does not grant folder consent. */
   workspaces?(binding: CloudDestinationBinding): Promise<CloudWorkspace[] | null>
+  /** Open a local onboarding row in the platform file manager. */
+  openProjectFolder?(binding: CloudDestinationBinding, groupId: string): Promise<void>
   /** Clear an old Team connection locally. This does not close its remote grant. */
   resetWorkspace?(binding: CloudDestinationBinding, workspaceId: string): Promise<CloudStatus>
   /** Observe cleanup for old Team connections only. */
@@ -497,6 +525,10 @@ export const desktopCloudPort: CloudPort = {
     (await cloudBuildEnabled())
       ? invoke<CloudWorkspace[] | null>("cloud_workspaces", { binding })
       : null,
+  openProjectFolder: async (binding, groupId) => {
+    if (!(await cloudBuildEnabled())) throw new Error("Folder opening is unavailable.")
+    return invoke("cloud_open_project_folder", { binding, groupId })
+  },
   resetWorkspace: async (binding, workspaceId) => {
     if (!(await cloudBuildEnabled())) return "unavailable"
     return invoke<CloudStatus>("cloud_reset_workspace", { binding, workspaceId })
@@ -508,10 +540,14 @@ export const desktopCloudPort: CloudPort = {
         )
       : () => {},
   ongoing: {
-    groups: async (binding, after) => {
+    groups: async (binding, after, selectableOnly) => {
       if (!(await cloudBuildEnabled()))
         return { groups: [], sourceRoots: [], nextCursor: null, partial: false }
-      return invoke<CloudProjectDiscovery>("cloud_project_groups", { binding, after })
+      return invoke<CloudProjectDiscovery>("cloud_project_groups", {
+        binding,
+        after,
+        selectableOnly,
+      })
     },
     status: async () =>
       (await cloudBuildEnabled()) ? invoke<CloudOngoingStatus>("cloud_sync_status") : null,

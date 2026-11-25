@@ -93,6 +93,7 @@ fn publish_fixture(store: &Store, project: &str, fixture: Fixture) -> Result<Too
     );
     store.upsert_sessions(
         &[SessionRecord {
+            recorded_cwd: Some(String::new()),
             key: key.clone(),
             source_kind: "file".into(),
             source_label: "synthetic-session-evidence".into(),

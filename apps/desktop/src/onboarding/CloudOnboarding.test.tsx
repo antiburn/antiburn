@@ -224,6 +224,7 @@ it("allows local completion while configured Cloud is offline", async () => {
   const { port } = fixture({ status: "offline", identity: null, destination: null })
   const done = vi.fn()
   render(<CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={done} />)
+  expect(await screen.findByText(/Could not connect to Antiburn/)).toBeVisible()
   fireEvent.click(await screen.findByRole("button", { name: "Continue locally" }))
   expect(done).toHaveBeenCalledOnce()
   expect(port.prepareSync).not.toHaveBeenCalled()
@@ -263,8 +264,11 @@ it("waits for sign-in verification after the browser returns", async () => {
     <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
   )
   expect(await screen.findByText("Browser step complete. Checking your sign-in…")).toBeVisible()
+  expect(screen.getByRole("heading", { name: "Sign in to Antiburn" })).toBeVisible()
   expect(screen.queryByRole("button", { name: "Sign in with GitHub" })).not.toBeInTheDocument()
-  expect(screen.getByRole("button", { name: "Continue locally" })).toBeEnabled()
+  const continueLocally = screen.getByRole("button", { name: "Continue locally" })
+  expect(continueLocally).toBeEnabled()
+  expect(continueLocally).toHaveClass("onboarding-secondary")
 })
 
 it("requires sign-out and keeps the invitation warning through a new sign-in", async () => {
@@ -296,7 +300,7 @@ it("requires sign-out and keeps the invitation warning through a new sign-in", a
     <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
   )
   fireEvent.click(await screen.findByRole("button", { name: "Join workspace" }))
-  const warning = /Check your Cloud workspaces before trying again/
+  const warning = /Check your workspaces before trying again/
   expect(await screen.findByText(warning)).toBeVisible()
   expect(screen.queryByRole("region", { name: "Workspace invitations" })).toBeNull()
   expect(screen.queryByRole("button", { name: "Sign in with GitHub" })).toBeNull()

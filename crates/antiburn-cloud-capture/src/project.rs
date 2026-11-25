@@ -35,6 +35,7 @@ const PROJECT_SCAN_TIME: Duration = Duration::from_secs(30);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectEvidence {
     paths: Vec<PathBuf>,
+    initial_path: Option<PathBuf>,
     complete: bool,
     source_digest: Option<String>,
 }
@@ -46,6 +47,12 @@ impl ProjectEvidence {
     /// The set can still help local discovery when other records are unreadable.
     pub fn project_paths(&self) -> &[PathBuf] {
         &self.paths
+    }
+
+    /// Return the first owned recorded CWD in source order for folder suggestions.
+    /// OpenCode supplies its recorded session directory without a CWD history.
+    pub fn initial_project_path(&self) -> Option<&Path> {
+        self.initial_path.as_deref()
     }
 
     /// Return the first proved CWD only when the metadata scan is complete.
@@ -79,12 +86,10 @@ impl ProjectEvidence {
 
     /// Build evidence from a provider's proved recorded directory.
     pub(crate) fn recorded(path: &str) -> Self {
+        let initial_path = valid_project_path(path).then(|| PathBuf::from(path));
         Self {
-            paths: if valid_project_path(path) {
-                vec![PathBuf::from(path)]
-            } else {
-                Vec::new()
-            },
+            paths: initial_path.iter().cloned().collect(),
+            initial_path,
             complete: true,
             source_digest: None,
         }
@@ -94,6 +99,7 @@ impl ProjectEvidence {
     pub(crate) fn unknown() -> Self {
         Self {
             paths: Vec::new(),
+            initial_path: None,
             complete: true,
             source_digest: None,
         }
@@ -379,6 +385,7 @@ pub(crate) struct ClaudeProjectScan {
     invalid: bool,
     oversized: bool,
     paths: BTreeSet<PathBuf>,
+    initial_path: Option<PathBuf>,
 }
 
 impl ClaudeProjectScan {
@@ -390,6 +397,7 @@ impl ClaudeProjectScan {
             invalid: false,
             oversized: false,
             paths: BTreeSet::new(),
+            initial_path: None,
         }
     }
 
@@ -433,7 +441,9 @@ impl ClaudeProjectScan {
             if !valid_project_path(&cwd) {
                 self.invalid = true;
             } else {
-                self.paths.insert(PathBuf::from(cwd));
+                let path = PathBuf::from(cwd);
+                self.initial_path.get_or_insert_with(|| path.clone());
+                self.paths.insert(path);
                 if self.paths.len() > MAX_PROJECT_PATHS {
                     return Err(Error::Limit);
                 }
@@ -445,6 +455,7 @@ impl ClaudeProjectScan {
     fn evidence(&self) -> ProjectEvidence {
         ProjectEvidence {
             paths: self.paths.iter().cloned().collect(),
+            initial_path: self.initial_path.clone(),
             complete: !self.invalid && !self.oversized && self.line.is_empty(),
             source_digest: None,
         }

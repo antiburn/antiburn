@@ -1,5 +1,5 @@
 //! Bounded Cloud project suggestions from all retained local session metadata.
-//! Cached CWD values can be inferred or stale. They are suggestions, never native
+//! Recorded CWD values can be stale. They are suggestions, never native
 //! upload proof. Queries do not read or copy cached messages or source bodies.
 
 use crate::store::Store;
@@ -36,7 +36,7 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<String>> {
         ensure!(
-            cwds.len() <= 32
+            cwds.len() <= 128
                 && cwds.iter().all(|cwd| cwd.len() <= 4096)
                 && limit > 0
                 && limit <= 512,
@@ -50,7 +50,7 @@ impl Store {
                AND source_format='\"open_code_v2_sqlite\"'
                AND source_label='opencode:' || session_id || ':open_code_v2_sqlite'
                AND length(CAST(session_id AS BLOB)) BETWEEN 1 AND 128
-               AND cwd=?1
+               AND (recorded_cwd=?1 OR (recorded_cwd IS NULL AND cwd=?1))
              ORDER BY session_id COLLATE BINARY LIMIT ?2",
         )?;
         let per_project = limit.div_ceil(cwds.len().max(1));
@@ -82,12 +82,13 @@ impl Store {
         });
         let connection = self.lock();
         let mut statement = connection.prepare(
-            "SELECT environment_key, cwd, json_group_array(DISTINCT agent), count(*)
+            "SELECT environment_key, recorded_cwd, json_group_array(DISTINCT agent), count(*)
              FROM session
-             WHERE cwd IS NOT NULL AND cwd <> '' AND length(CAST(cwd AS BLOB)) <= 4096
-               AND (environment_key, cwd) > (?1, ?2)
-             GROUP BY environment_key, cwd
-             ORDER BY environment_key, cwd
+             WHERE recorded_cwd IS NOT NULL AND recorded_cwd <> ''
+               AND length(CAST(recorded_cwd AS BLOB)) <= 4096
+               AND (environment_key, recorded_cwd) > (?1, ?2)
+             GROUP BY environment_key, recorded_cwd
+             ORDER BY environment_key, recorded_cwd
              LIMIT ?3",
         )?;
         let rows = statement.query_map(params![environment, cwd, limit as u32], |row| {

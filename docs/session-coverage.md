@@ -9,6 +9,13 @@ This is a living contract. A discovered path does not prove that its contents
 are understood. A parsed field can support a scoped result without proving full
 historical coverage.
 
+
+Desktop Cloud folder discovery uses explicit session working directory metadata
+and current provider-source evidence. Legacy cached workspace hints do not
+establish recorded CWD provenance. Existing retained records gain provenance
+when the session is read again. Cloud upload support is tracked separately in
+[the desktop contract](cloud/desktop-contract.md#project-suggestions-and-worktrees).
+
 ## Optional Cloud native capture
 
 The explicit non-default `cloud` feature in

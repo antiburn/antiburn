@@ -364,17 +364,7 @@ const ACTIVITY_AGENTS_SQL: &str = "
 
 fn recent_sessions_sql(origin_filter: &str, exclusion_filter: &str, continuation: &str) -> String {
     format!(
-        "SELECT environment_key, agent, session_id, source_kind,
-                source_label, wsl_distro, title, title_source, cwd, surface, updated_at_epoch,
-                activity_cursor, activity_source, subagent_count,
-                (SELECT related_id FROM session_relation r
-                   WHERE r.environment_key = s.environment_key
-                     AND r.agent = s.agent
-                     AND r.session_id = s.session_id
-                     AND r.kind = 'forkParent'
-                   LIMIT 1),
-                s.source_fingerprint
-           FROM session s
+        "{SESSION_SELECT_SQL}
           WHERE COALESCE(updated_at_epoch, 0) >= :since_epoch{origin_filter}{exclusion_filter}{continuation}
           ORDER BY COALESCE(updated_at_epoch, 0) DESC, session_id DESC, environment_key DESC, agent DESC
           LIMIT :limit"

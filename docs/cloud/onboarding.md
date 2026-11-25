@@ -27,8 +27,29 @@ Check whether the workspace appears in Cloud before you try again.
 ## Choose folders
 
 After you sign in, continue locally or review the folders you want to sync.
-Signing in and accepting an invitation do not start uploads. If you have more
-than one workspace, choose a destination for each folder or choose **Don't sync**.
+Signing in and accepting an invitation do not start uploads. With only a
+Personal workspace, eligible folders start selected. Use the switches to
+exclude folders. If you have more than one workspace, choose a destination for
+each folder or choose **Don't sync**.
+Desktop can suggest a Team when its verified GitHub organization matches a
+repository. The GitHub badge beside the repository name shows the matched team.
+Its tooltip explains the match and any active automatic selection.
+**Back** returns to the Cloud intro, then
+to Checks. Desktop keeps unconfirmed choices in memory while you navigate the
+intro.
+
+Standalone folders come from the first working directory recorded for each
+session. Git repositories can also qualify through a working directory recorded
+later in a session. Folders for the same Git repository share a destination.
+Hover or focus the inline clone and
+worktree count to see which paths the row includes. Desktop checks local
+session sources automatically and shows how many selectable folders it has
+found. You can edit your choices or continue locally while it checks. When
+discovery finishes, Desktop puts repositories with a matching Team first and
+sorts both groups alphabetically by folder name. If a check fails, choose
+**Retry folder check** to try again with your choices intact. Select an available folder path to open it in your
+system file manager. To include protected folders such as Documents, grant
+folder access in Antiburn Settings first.
 Choose **Start syncing** to approve the selected folders. If Desktop cannot
 confirm a workspace's folders, review the remaining choices and try again.
 Desktop does not resubmit folders it has confirmed.

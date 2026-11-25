@@ -150,7 +150,9 @@ describe("Cloud workspace invitations", () => {
     await click("Join workspace")
     await act(() => vi.advanceTimersByTimeAsync(30_000))
     expect(port).toHaveBeenCalledTimes(2)
-    expect(screen.getByRole("status")).toHaveTextContent("Cloud has not confirmed the result.")
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "The invitation result is still unconfirmed.",
+    )
     expect(screen.queryByRole("button")).toBeNull()
     expect(onJoined).not.toHaveBeenCalled()
   })
