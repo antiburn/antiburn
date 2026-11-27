@@ -1102,10 +1102,43 @@ impl Store {
     /// The extra directories the user pointed the scanner at, oldest first.
     pub fn scan_roots(&self) -> Result<Vec<String>> {
         let connection = self.lock();
-        let mut statement =
-            connection.prepare("SELECT path FROM scan_root ORDER BY added_at, path")?;
+        let mut statement = connection
+            .prepare("SELECT path FROM scan_root WHERE enabled = 1 ORDER BY added_at, path")?;
         let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn scan_root_entries(&self) -> Result<Vec<crate::dto::ScanRootItem>> {
+        let connection = self.lock();
+        let mut statement =
+            connection.prepare("SELECT path, enabled FROM scan_root ORDER BY added_at, path")?;
+        let rows = statement.query_map([], |row| {
+            Ok(crate::dto::ScanRootItem {
+                path: row.get(0)?,
+                enabled: row.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn set_scan_root_enabled(&self, path: &str, enabled: bool) -> Result<()> {
+        let mut connection = self.lock();
+        let tx = connection.transaction()?;
+        let changed = tx.execute(
+            "UPDATE scan_root SET enabled = ?2 WHERE path = ?1 AND enabled <> ?2",
+            params![path.trim_end_matches(['/', '\\']), enabled],
+        )?;
+        if changed > 0 {
+            if !enabled {
+                reconcile_project_deferrals(&tx)?;
+            }
+            bump_repository_policy_generation_in(&tx)?;
+        }
+        tx.commit()?;
+        if changed > 0 {
+            self.destructive_write_epoch.fetch_add(1, Ordering::Release);
+        }
+        Ok(())
     }
 
     /// Record a scan root. Idempotent, and a no-op for an empty path.
@@ -3783,6 +3816,52 @@ impl Store {
         Ok(RepositoryPolicyPublishOutcome::Published)
     }
 
+    pub fn indexed_session_folders(&self) -> Result<Vec<(String, u32, bool)>> {
+        let connection = self.lock();
+        let mut statement = connection.prepare(
+            "SELECT cwd, COUNT(*), 1 FROM session
+              WHERE environment_key = 'native' AND cwd <> ''
+                AND length(CAST(cwd AS BLOB)) <= 4096
+                AND NOT EXISTS (SELECT 1 FROM excluded_session_folder WHERE path = cwd)
+              GROUP BY cwd
+             UNION ALL SELECT path, 0, 0 FROM excluded_session_folder
+             ORDER BY 1",
+        )?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn excluded_session_folders(&self) -> Result<HashSet<String>> {
+        let connection = self.lock();
+        let mut statement = connection.prepare("SELECT path FROM excluded_session_folder")?;
+        let rows = statement.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<HashSet<_>>>()?)
+    }
+
+    pub fn set_session_folder_enabled(&self, path: &str, enabled: bool) -> Result<()> {
+        let mut connection = self.lock();
+        let tx = connection.transaction()?;
+        let changed = if enabled {
+            tx.execute(
+                "DELETE FROM excluded_session_folder WHERE path = ?1",
+                [path],
+            )?
+        } else {
+            tx.execute(
+                "INSERT OR IGNORE INTO excluded_session_folder (path) VALUES (?1)",
+                [path],
+            )?
+        };
+        if changed > 0 {
+            bump_repository_policy_generation_in(&tx)?;
+        }
+        tx.commit()?;
+        if changed > 0 {
+            self.destructive_write_epoch.fetch_add(1, Ordering::Release);
+        }
+        Ok(())
+    }
+
     /// Every known repository, by owner-qualified name.
     pub fn repositories(&self) -> Result<Vec<RepositoryRecord>> {
         let connection = self.lock();
@@ -4025,7 +4104,7 @@ fn replace_repositories_in(
 
 pub(crate) fn ignored_repository_paths_in(connection: &Connection) -> Result<HashSet<String>> {
     let mut statement = connection
-        .prepare("SELECT COALESCE(repo_root, suspected_path) FROM repository WHERE enabled = 0")?;
+        .prepare("SELECT COALESCE(repo_root, suspected_path) FROM repository WHERE enabled = 0 UNION SELECT path FROM excluded_session_folder")?;
     let paths = statement
         .query_map([], |row| row.get::<_, Option<String>>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;

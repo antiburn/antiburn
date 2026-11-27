@@ -4,12 +4,14 @@ import {
   addScanRoot,
   getConsentDiagnostics,
   getFolderPermissions,
-  listRepositories,
+  listSessionFolders,
   listScanRoots,
   recheckFolderPermissions,
   refreshRepositories,
   removeScanRoot,
   setRepositoryEnabled,
+  setScanRootEnabled,
+  type ScanRootItem,
   type RepositoryItemPayload,
 } from "../../../../lib/ipc"
 import type {
@@ -25,7 +27,8 @@ const EMPTY_PERMISSIONS: FolderPermissions = {
 
 export type SourcesSnapshot = {
   repositories: LocalRepositoryItem[]
-  scanRoots: string[]
+  scanRoots: ScanRootItem[]
+  folderError?: string | undefined
   permissions: FolderPermissions
   /** True while the repository list is being (re)built from disk. */
   scanning: boolean
@@ -56,6 +59,7 @@ function toItems(payloads: readonly RepositoryItemPayload[]): LocalRepositoryIte
     sessionCount: payload.sessionCount,
     wslDistro: payload.wslDistro,
     enabled: payload.enabled,
+    isRepository: payload.isRepository ?? true,
   }))
 }
 
@@ -101,9 +105,15 @@ export class SourcesSession {
    */
   refresh = async (): Promise<void> => {
     this.update({ scanning: true })
-    const repos = await refreshRepositories().catch(() => [])
+    await refreshRepositories().catch(() => [])
+    const repos = await listSessionFolders().catch(() => [])
     this.update({ repositories: toItems(repos), scanning: false })
     await this.loadPermissions()
+  }
+
+  readFolders = async (): Promise<void> => {
+    const repos = await listSessionFolders()
+    this.update({ repositories: toItems(repos), folderError: undefined })
   }
 
   loadPermissions = async (): Promise<void> => {
@@ -112,10 +122,12 @@ export class SourcesSession {
   }
 
   toggleRepository = async (item: LocalRepositoryItem, enabled: boolean): Promise<void> => {
-    const repos = await setRepositoryEnabled(item.key, enabled).catch(
-      () => [] as RepositoryItemPayload[],
-    )
-    if (repos.length > 0) this.update({ repositories: toItems(repos) })
+    try {
+      await setRepositoryEnabled(item.key, enabled)
+      await this.readFolders()
+    } catch {
+      this.update({ folderError: "Could not update scan folders. Try again." })
+    }
   }
 
   /**
@@ -127,12 +139,24 @@ export class SourcesSession {
   locate = async (): Promise<void> => {
     const picked = await open({ directory: true, multiple: false })
     if (typeof picked !== "string") return
-    this.update({ scanRoots: await addScanRoot(picked) })
+    await this.editScanRoots(() => addScanRoot(picked))
     await this.refresh()
   }
 
   removeRoot = async (path: string): Promise<void> => {
-    this.update({ scanRoots: await removeScanRoot(path) })
+    await this.editScanRoots(() => removeScanRoot(path))
+  }
+
+  toggleRoot = async (path: string, enabled: boolean): Promise<void> => {
+    await this.editScanRoots(() => setScanRootEnabled(path, enabled))
+  }
+
+  private async editScanRoots(change: () => Promise<ScanRootItem[]>) {
+    try {
+      this.update({ scanRoots: await change(), folderError: undefined })
+    } catch {
+      this.update({ folderError: "Could not update scan folders. Try again." })
+    }
   }
 
   /**
@@ -161,7 +185,7 @@ export class SourcesSession {
     this.started = true
     const generation = ++this.generation
     const [repos, scanRoots, permissions] = await Promise.all([
-      listRepositories().catch(() => []),
+      listSessionFolders().catch(() => []),
       listScanRoots().catch(() => []),
       getFolderPermissions()
         .then((value) => value ?? EMPTY_PERMISSIONS)

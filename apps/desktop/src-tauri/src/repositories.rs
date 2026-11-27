@@ -159,7 +159,9 @@ async fn refresh_once(
         .map(|repo| to_record(repo, &sessions, &known, &ignored))
         .collect();
     retain_disabled(&mut records, known);
-    surface_orphaned_opt_outs(&mut records, &ignored, &access).await;
+    let folder_exclusions = store.excluded_session_folders()?;
+    let repository_exclusions = ignored.difference(&folder_exclusions).cloned().collect();
+    surface_orphaned_opt_outs(&mut records, &repository_exclusions, &access).await;
     store.publish_repository_refresh(policy.generation, &records, deferred)
 }
 
@@ -336,8 +338,102 @@ pub fn list(store: &Store) -> anyhow::Result<Vec<RepositoryItem>> {
             session_count: record.session_count,
             wsl_distro: record.wsl_distro,
             enabled: record.enabled,
+            is_repository: true,
         })
         .collect())
+}
+
+pub async fn list_session_folders(store: &Store) -> anyhow::Result<Vec<RepositoryItem>> {
+    let store = store.clone();
+    let (mut rows, standalone, grants) = tauri::async_runtime::spawn_blocking(move || {
+        Ok::<_, anyhow::Error>((
+            list(&store)?,
+            if store.settings_snapshot().include_non_repo_folders {
+                store.indexed_session_folders()?
+            } else {
+                Vec::new()
+            },
+            store.granted_dirs()?,
+        ))
+    })
+    .await??;
+
+    let managed = home_dir().map(|home| home.join(".codex"));
+    let mut covered: Vec<_> = rows
+        .iter()
+        .filter(|row| row.wsl_distro.is_none())
+        .filter_map(|row| row.repo_root.clone().or_else(|| row.suspected_path.clone()))
+        .collect();
+    let candidates: Vec<_> = standalone
+        .into_iter()
+        .filter(|(path, _, _)| {
+            let folder = Path::new(path);
+            folder.is_absolute()
+                && folder.parent().is_some()
+                && !managed
+                    .as_ref()
+                    .is_some_and(|root| folder.starts_with(root))
+                && !covered.iter().any(|root| under(path, root))
+                && protected::project_access_decision(folder, &grants).is_allowed()
+        })
+        .collect();
+
+    if !candidates.is_empty() {
+        let mut worktrees = tokio::task::JoinSet::new();
+        for repo in rows
+            .iter()
+            .filter(|row| row.wsl_distro.is_none() && row.worktree_count > 1)
+            .filter_map(|row| row.repo_root.as_deref())
+            .map(Path::new)
+            .filter(|repo| protected::git_project_access(repo, &grants).is_allowed())
+            .take(MAX_NEW_ROOTS_PER_PASS)
+        {
+            if worktrees.len() == 8
+                && let Some(Ok(Ok(paths))) = worktrees.join_next().await
+            {
+                covered.extend(paths);
+            }
+            let repo = repo.to_path_buf();
+            worktrees.spawn(async move {
+                git::registered_worktree_paths_at(&repo).await.map(|paths| {
+                    paths
+                        .into_iter()
+                        .take(100)
+                        .filter_map(|p| p.into_os_string().into_string().ok())
+                        .collect::<Vec<_>>()
+                })
+            });
+        }
+        while let Some(result) = worktrees.join_next().await {
+            if let Ok(Ok(paths)) = result {
+                covered.extend(paths);
+            }
+        }
+    }
+
+    for row in &mut rows {
+        row.worktree_count = row.worktree_count.saturating_sub(1);
+    }
+    rows.extend(candidates.into_iter().filter_map(|(path, count, enabled)| {
+        if covered.iter().any(|root| under(&path, root)) {
+            return None;
+        }
+        let name = Path::new(&path).file_name()?.to_str()?.to_owned();
+        Some(RepositoryItem {
+            key: format!("session-folder:{path}"),
+            repo_name: name.clone(),
+            full_name: name,
+            status: if enabled { "accessible" } else { "disabled" }.into(),
+            repo_root: Some(path),
+            suspected_path: None,
+            worktree_count: 0,
+            session_count: count,
+            wsl_distro: None,
+            enabled,
+            is_repository: false,
+        })
+    }));
+    Ok(rows)
 }
 
 /// Include or ignore one repository.
@@ -346,6 +442,20 @@ pub fn list(store: &Store) -> anyhow::Result<Vec<RepositoryItem>> {
 /// Repeat the request to retry a failed file update or session purge.
 pub async fn set_enabled(store: &Store, key: &str, enabled: bool) -> anyhow::Result<bool> {
     let _guard = REPOSITORY_POLICY_LOCK.lock().await;
+    if let Some(path) = key.strip_prefix("session-folder:") {
+        if !list_session_folders(store)
+            .await?
+            .iter()
+            .any(|row| row.key == key && !row.is_repository)
+        {
+            return Ok(false);
+        }
+        store.set_session_folder_enabled(path, enabled)?;
+        if !enabled {
+            purge_ignored_sessions(store)?;
+        }
+        return Ok(true);
+    }
     let Some(record) = store
         .repositories()?
         .into_iter()

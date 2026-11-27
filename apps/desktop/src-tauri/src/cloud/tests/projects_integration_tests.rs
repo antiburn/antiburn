@@ -1100,7 +1100,7 @@ fn onboarding_omits_folders_without_verified_upload_scope() {
     .unwrap();
     assert_eq!(result.groups.len(), 1);
     assert!(result.groups[0].capture_supported);
-    let locations = &fixture.cache.listings[&true].folder_locations;
+    let locations = &fixture.cache.listings[&("onboarding", true)].folder_locations;
     assert_eq!(locations[&result.groups[0].id], result.groups[0].path);
     assert_eq!(locations.len(), 1);
 }

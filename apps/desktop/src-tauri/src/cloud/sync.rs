@@ -2838,8 +2838,10 @@ fn status_for_destination(
 #[tauri::command]
 pub(crate) async fn cloud_sync_status(app: tauri::AppHandle) -> Result<Status, String> {
     let work = app.state::<Controller>().blocking.clone();
-    work.run(Priority::Normal, move || read_sync_status(&app, true))
-        .await
+    work.run(Priority::Read(Duration::from_millis(750)), move || {
+        read_sync_status(&app, true)
+    })
+    .await
 }
 
 /// Read the saved view under the shared Cloud permit. Device controls do not

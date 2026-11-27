@@ -2,6 +2,7 @@ import { Check, ChevronDown, Folder, FolderGit2, GitBranch, MessageSquare } from
 import { useState } from "react"
 import { siGithub } from "simple-icons"
 import { detectPlatform } from "../lib/platform"
+import { MiddleTruncatedPath } from "../components/presentation/MiddleTruncatedPath"
 import { Tooltip } from "../components/presentation/Tooltip"
 import { ScrollPane } from "../components/ui/ScrollPane"
 import { ToggleSwitch } from "../components/ui/ToggleSwitch"
@@ -51,15 +52,17 @@ export function CloudProjectFolderSummary({
   homeDirectory,
   id,
   stackPath = false,
+  compact = false,
   showCountTooltips = false,
   onOpenFolder,
 }: {
   group: CloudProjectGroup
   homeDirectory?: string | null | undefined
   /** Connect the row's selection control to its path and counts. */
-  id?: string
+  id?: string | undefined
   /** Give the full path a wrapping line above the counts. */
   stackPath?: boolean
+  compact?: boolean
   /** Explain the counts and reveal worktree paths during onboarding. */
   showCountTooltips?: boolean
   /** Open the displayed path only when desktop discovery authorizes it. */
@@ -107,7 +110,7 @@ export function CloudProjectFolderSummary({
   return (
     <div
       id={id}
-      className={`cloud-folder-summary flex min-w-0 items-center gap-1 type-callout text-label-secondary${stackPath ? " flex-wrap" : ""}`}
+      className={`cloud-folder-summary flex min-w-0 items-center gap-1 text-label-secondary${compact ? " overflow-hidden type-footnote" : stackPath ? " flex-wrap type-callout" : " type-callout"}`}
       aria-description={[group.path, sessionLabel, linkedFoldersLabel]
         .filter(Boolean)
         .join(" · ")}
@@ -117,6 +120,11 @@ export function CloudProjectFolderSummary({
           path={group.path}
           displayPath={cloudDisplayPath(group.path, homeDirectory)}
           onOpen={onOpenFolder}
+        />
+      ) : compact ? (
+        <MiddleTruncatedPath
+          path={group.path}
+          displayPath={cloudDisplayPath(group.path, homeDirectory)}
         />
       ) : (
         <span
@@ -180,6 +188,7 @@ export function CloudFolderSyncControl({
   destinationId,
   selectedWorkspace,
   typedWorkspaceLabels = false,
+  forceWorkspacePicker = false,
   wrapWorkspaceLabel = false,
   workspaceLabel,
   needsWorkspaceChoice = false,
@@ -195,6 +204,7 @@ export function CloudFolderSyncControl({
   selectedWorkspace?: string | undefined
   /** Show the workspace type and limit dropdown width without changing selection behavior. */
   typedWorkspaceLabels?: boolean
+  forceWorkspacePicker?: boolean
   /** Wrap the selected label while keeping the native select as the only control. */
   wrapWorkspaceLabel?: boolean
   /** Use the caller's destination labels in both the native menu and the selected value. */
@@ -208,7 +218,8 @@ export function CloudFolderSyncControl({
     selectedWorkspace && !workspaces?.some((workspace) => workspace.id === selectedWorkspace)
   if (
     alwaysChooseWorkspace ||
-    (destinationId && ((workspaces?.length ?? 0) > 1 || unavailableChoice))
+    (destinationId &&
+      (forceWorkspacePicker || (workspaces?.length ?? 0) > 1 || unavailableChoice))
   ) {
     const value = needsWorkspaceChoice
       ? chooseWorkspace
@@ -234,10 +245,11 @@ export function CloudFolderSyncControl({
       <select
         aria-label={label}
         aria-describedby={descriptionId}
+        title={forceWorkspacePicker ? options.find(({ id }) => id === value)?.label : undefined}
         className={
           wrapWorkspaceLabel
             ? "absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-default"
-            : `rounded-control bg-surface-card px-2 py-1 type-footnote text-label${typedWorkspaceLabels ? " min-h-8 min-w-0 max-w-[min(100%,12rem)] truncate" : ""}`
+            : `rounded-control bg-surface-card px-2 py-1 type-footnote text-label${forceWorkspacePicker ? " max-w-36 truncate" : typedWorkspaceLabels ? " min-h-8 min-w-0 max-w-[min(100%,12rem)] truncate" : ""}`
         }
         value={value}
         disabled={disabled}
@@ -292,6 +304,97 @@ export function cloudOnboardingDestinationLabel({ kind, name }: CloudWorkspace) 
   return kind === "team" ? `Team: ${name}` : "Personal"
 }
 
+export function SessionFolderIdentity({
+  group,
+  homeDirectory,
+  descriptionId,
+  workspaces,
+  autoSelected = false,
+  stackPath = false,
+  compact = false,
+  showCountTooltips = false,
+  onOpenFolder,
+}: {
+  group: CloudProjectGroup
+  homeDirectory?: string | null | undefined
+  descriptionId?: string
+  workspaces?: readonly CloudWorkspace[] | undefined
+  autoSelected?: boolean
+  stackPath?: boolean
+  compact?: boolean
+  showCountTooltips?: boolean
+  onOpenFolder?: (() => Promise<void>) | undefined
+}) {
+  const ProjectIcon = group.isRepository || group.githubOrganization ? FolderGit2 : Folder
+  const projectType = ProjectIcon === FolderGit2 ? "Git repository" : "Folder with sessions"
+  const matchingTeam = matchingCloudTeam(group.githubOrganization, workspaces)
+  return (
+    <>
+      <Tooltip label={projectType}>
+        <span
+          className="inline-flex shrink-0 text-label-secondary"
+          role="img"
+          aria-label={projectType}
+          tabIndex={0}
+        >
+          <ProjectIcon size={20} aria-hidden />
+        </span>
+      </Tooltip>
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-2">
+          <strong
+            className={
+              compact
+                ? "min-w-0 truncate type-callout font-medium"
+                : stackPath
+                  ? "min-w-0 wrap-anywhere type-callout font-medium"
+                  : "min-w-0 truncate type-title-3 font-medium!"
+            }
+            title={compact ? group.name : undefined}
+          >
+            {group.name}
+          </strong>
+          {matchingTeam && (
+            <Tooltip
+              label={
+                `This repository is in ${matchingTeam.name}’s GitHub organization.` +
+                (autoSelected
+                  ? ` We selected ${cloudOnboardingDestinationLabel(matchingTeam)} for this repository. You can change it before syncing.`
+                  : "")
+              }
+              interactive
+            >
+              <button
+                type="button"
+                aria-label={`${matchingTeam.name} GitHub organization for ${group.name}`}
+                className="inline-flex h-4.5 min-h-0! max-w-[50%] min-w-0 items-center gap-1! rounded-full! bg-surface-card px-1.5! py-0! type-footnote text-label-secondary hover:text-label focus-visible:text-label"
+              >
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 24 24"
+                  className="cloud-folder-organization-icon size-3 shrink-0 fill-current"
+                >
+                  <path d={siGithub.path} />
+                </svg>
+                <span className="min-w-0 truncate">{matchingTeam.name}</span>
+              </button>
+            </Tooltip>
+          )}
+        </div>
+        <CloudProjectFolderSummary
+          id={descriptionId}
+          group={group}
+          homeDirectory={homeDirectory}
+          stackPath={stackPath}
+          compact={compact}
+          showCountTooltips={showCountTooltips}
+          onOpenFolder={onOpenFolder}
+        />
+      </div>
+    </>
+  )
+}
+
 /** Show one local choice per project. Only Start saves the current selection.
  * Pass an empty list only after a complete, successful discovery.
  */
@@ -339,67 +442,21 @@ export function CloudProjectFolders({
             const selectedForSync =
               choices[group.id] === true && group.captureSupported === true
             const savedDestination = savedDestinations?.get(group.id)
-            const ProjectIcon =
-              group.isRepository || group.githubOrganization ? FolderGit2 : Folder
-            const projectType =
-              ProjectIcon === FolderGit2 ? "Git repository" : "Folder with sessions"
-            const matchingTeam = matchingCloudTeam(group.githubOrganization, workspaces)
             const autoSelected =
               !savedDestination && suggestedProjectIds?.has(group.id) === true
             return (
               <div key={group.id} className="cloud-folder-row cloud-folder-project-row">
-                <Tooltip label={projectType}>
-                  <span
-                    className="inline-flex shrink-0 text-label-secondary"
-                    role="img"
-                    aria-label={projectType}
-                    tabIndex={0}
-                  >
-                    <ProjectIcon size={20} aria-hidden />
-                  </span>
-                </Tooltip>
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2">
-                    <strong className="min-w-0 truncate type-title-3 font-medium!">
-                      {group.name}
-                    </strong>
-                    {matchingTeam && (
-                      <Tooltip
-                        label={
-                          `This repository is in ${matchingTeam.name}’s GitHub organization.` +
-                          (autoSelected
-                            ? ` We selected ${cloudOnboardingDestinationLabel(matchingTeam)} for this repository. You can change it before syncing.`
-                            : "")
-                        }
-                        interactive
-                      >
-                        <button
-                          type="button"
-                          aria-label={`${matchingTeam.name} GitHub organization for ${group.name}`}
-                          className="h-4.5 min-h-0! min-w-0 max-w-[50%] gap-1! rounded-full! bg-surface-card px-1.5! py-0! type-footnote text-onboarding-muted hover:text-onboarding-ink focus-visible:text-onboarding-ink"
-                        >
-                          <svg
-                            aria-hidden="true"
-                            viewBox="0 0 24 24"
-                            className="cloud-folder-organization-icon size-3 shrink-0 fill-current"
-                          >
-                            <path d={siGithub.path} />
-                          </svg>
-                          <span className="min-w-0 truncate">{matchingTeam.name}</span>
-                        </button>
-                      </Tooltip>
-                    )}
-                  </div>
-                  <CloudProjectFolderSummary
-                    id={descriptionId}
-                    group={group}
-                    homeDirectory={homeDirectory}
-                    showCountTooltips
-                    onOpenFolder={
-                      group.canOpen && onOpenFolder ? () => onOpenFolder(group.id) : undefined
-                    }
-                  />
-                </div>
+                <SessionFolderIdentity
+                  group={group}
+                  homeDirectory={homeDirectory}
+                  descriptionId={descriptionId}
+                  workspaces={workspaces}
+                  autoSelected={autoSelected}
+                  showCountTooltips
+                  onOpenFolder={
+                    group.canOpen && onOpenFolder ? () => onOpenFolder(group.id) : undefined
+                  }
+                />
                 {savedDestination ? (
                   <span className="cloud-folder-destination type-callout text-onboarding-muted">
                     {(group.cloneCount ?? 0) > 1

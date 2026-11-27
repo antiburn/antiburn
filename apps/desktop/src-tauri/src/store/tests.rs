@@ -2451,6 +2451,61 @@ fn scan_roots_dedup_and_ignore_a_trailing_separator() {
 }
 
 #[test]
+fn disabled_scan_root_stays_listed_and_is_excluded_from_discovery() {
+    let store = store();
+    let path = "/home/avery/work";
+    store.add_scan_root(path).unwrap();
+    store.set_scan_root_enabled(path, false).unwrap();
+    assert!(store.scan_roots().unwrap().is_empty());
+    let roots = store.scan_root_entries().unwrap();
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0].path, path);
+    assert!(!roots[0].enabled);
+    store.add_scan_root(path).unwrap();
+    assert!(store.scan_roots().unwrap().is_empty());
+    store.set_scan_root_enabled(path, true).unwrap();
+    assert_eq!(store.scan_roots().unwrap(), vec![path]);
+    store.remove_scan_root(path).unwrap();
+    assert!(store.scan_root_entries().unwrap().is_empty());
+}
+
+#[test]
+fn a_disabled_session_folder_is_retained_as_a_choice_after_purge() {
+    let store = store();
+    let item = session("folder", 2_000);
+    let path = item.cwd.clone().unwrap();
+    store.upsert_sessions(&[item], &[]).unwrap();
+    assert_eq!(
+        store.indexed_session_folders().unwrap(),
+        vec![(path.clone(), 1, true)]
+    );
+
+    store.set_session_folder_enabled(&path, false).unwrap();
+    assert_eq!(store.purge_ignored_sessions().unwrap(), 1);
+    assert_eq!(
+        store.indexed_session_folders().unwrap(),
+        vec![(path.clone(), 0, false)]
+    );
+    assert!(
+        store
+            .repository_policy_snapshot()
+            .unwrap()
+            .ignored_paths
+            .contains(&path)
+    );
+
+    store.set_session_folder_enabled(&path, true).unwrap();
+    assert!(store.indexed_session_folders().unwrap().is_empty());
+    assert!(
+        !store
+            .repository_policy_snapshot()
+            .unwrap()
+            .ignored_paths
+            .contains(&path)
+    );
+}
+
+#[test]
 fn a_rescan_refreshes_repositories_but_keeps_the_users_include_choice() {
     let store = store();
     let located = |session_count: u32| RepositoryRecord {

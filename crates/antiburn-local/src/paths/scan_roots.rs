@@ -111,6 +111,28 @@ pub async fn add_scan_root(state_dir: &Path, path: &str) -> Result<()> {
     Ok(())
 }
 
+/// Replace the active scan roots in one write.
+pub async fn replace_scan_roots<'a>(
+    state_dir: &Path,
+    paths: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    let _guard = SCAN_ROOTS_LOCK.lock().await;
+    let mut state = ScanRootsState::default();
+    for path in paths {
+        let path = normalize(path);
+        if !path.is_empty()
+            && !is_too_broad(&path)
+            && !state.roots.iter().any(|entry| entry.path == path)
+        {
+            state.roots.push(ScanRootEntry {
+                path,
+                added_at: now_rfc3339(),
+            });
+        }
+    }
+    save_state(state_dir, &state).await
+}
+
 /// Clear all scan roots.
 pub async fn clear(state_dir: &Path) -> Result<()> {
     match tokio::fs::remove_file(state_path(state_dir)).await {

@@ -2274,6 +2274,13 @@ pub async fn list_repositories(app: tauri::AppHandle) -> CommandResult<Vec<Repos
     run_blocking(move || repositories::list(&app.state::<Store>()).map_err(fail)).await
 }
 
+#[tauri::command]
+pub async fn list_session_folders(app: tauri::AppHandle) -> CommandResult<Vec<RepositoryItem>> {
+    repositories::list_session_folders(&app.state::<Store>())
+        .await
+        .map_err(fail)
+}
+
 /// Include or ignore one repository.
 #[tauri::command]
 pub async fn set_repository_enabled(
@@ -2340,15 +2347,18 @@ pub async fn refresh_repositories(app: tauri::AppHandle) -> CommandResult<Vec<Re
     list_repositories(app).await
 }
 
-/// The extra directories the reader pointed the scanner at.
+static SCAN_ROOT_EDIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// List the extra scan roots, including disabled roots.
 #[tauri::command]
-pub async fn list_scan_roots(app: tauri::AppHandle) -> CommandResult<Vec<String>> {
+pub async fn list_scan_roots(
+    app: tauri::AppHandle,
+) -> CommandResult<Vec<crate::dto::ScanRootItem>> {
     let store = app.state::<Store>().inner().clone();
-    run_blocking(move || store.scan_roots().map_err(fail)).await
+    run_blocking(move || store.scan_root_entries().map_err(fail)).await
 }
 
-/// The directories the engine already searches without being asked, shown in
-/// onboarding so a reader can see that the common cases are covered.
+/// List the default directories the engine searches.
 #[tauri::command]
 pub fn default_scan_roots() -> Vec<String> {
     let Some(home) = antiburn_local::paths::home_dir() else {
@@ -2361,46 +2371,64 @@ pub fn default_scan_roots() -> Vec<String> {
         .collect()
 }
 
-/// Add a directory to scan, and mirror the list into the engine's own store.
 #[tauri::command]
-pub async fn add_scan_root(app: tauri::AppHandle, path: String) -> CommandResult<Vec<String>> {
-    let store = app.state::<Store>().inner().clone();
-    let roots = run_blocking(move || {
-        store.add_scan_root(&path).map_err(fail)?;
-        store.scan_roots().map_err(fail)
-    })
-    .await?;
-    mirror_scan_roots(&app, &roots).await.map_err(fail)?;
+pub async fn add_scan_root(
+    app: tauri::AppHandle,
+    path: String,
+) -> CommandResult<Vec<crate::dto::ScanRootItem>> {
+    let roots = change_scan_roots(&app, move |store| store.add_scan_root(&path)).await?;
     app.state::<ScanController>()
         .request(ScanTrigger::ScanRootAdded);
     Ok(roots)
 }
 
-/// Stop scanning a directory, and mirror the list into the engine's own store.
 #[tauri::command]
-pub async fn remove_scan_root(app: tauri::AppHandle, path: String) -> CommandResult<Vec<String>> {
-    let store = app.state::<Store>().inner().clone();
-    let roots = run_blocking(move || {
-        store.remove_scan_root(&path).map_err(fail)?;
-        store.scan_roots().map_err(fail)
+pub async fn set_scan_root_enabled(
+    app: tauri::AppHandle,
+    path: String,
+    enabled: bool,
+) -> CommandResult<Vec<crate::dto::ScanRootItem>> {
+    let roots = change_scan_roots(&app, move |store| {
+        store.set_scan_root_enabled(&path, enabled)
     })
     .await?;
-    mirror_scan_roots(&app, &roots).await.map_err(fail)?;
+    if enabled {
+        app.state::<ScanController>()
+            .request(ScanTrigger::ScanRootAdded);
+    }
     Ok(roots)
 }
 
-/// Rewrite the engine's `scan-roots.json` from the store's list.
-///
-/// The store is the source of truth because it can order and *remove* a root;
-/// the engine's file is append-or-clear only, so the two are kept in step by
-/// rewriting it wholesale rather than by editing it in place.
-async fn mirror_scan_roots(app: &tauri::AppHandle, roots: &[String]) -> anyhow::Result<()> {
-    let state_dir: PathBuf = app.state::<Store>().state_dir().to_path_buf();
-    engine_scan_roots::clear(&state_dir).await?;
-    for root in roots {
-        engine_scan_roots::add_scan_root(&state_dir, root).await?;
-    }
-    Ok(())
+#[tauri::command]
+pub async fn remove_scan_root(
+    app: tauri::AppHandle,
+    path: String,
+) -> CommandResult<Vec<crate::dto::ScanRootItem>> {
+    change_scan_roots(&app, move |store| store.remove_scan_root(&path)).await
+}
+
+async fn change_scan_roots(
+    app: &tauri::AppHandle,
+    change: impl FnOnce(&Store) -> anyhow::Result<()> + Send + 'static,
+) -> CommandResult<Vec<crate::dto::ScanRootItem>> {
+    let _guard = SCAN_ROOT_EDIT.lock().await;
+    let store = app.state::<Store>().inner().clone();
+    let state_dir = store.state_dir().to_path_buf();
+    let roots = run_blocking(move || {
+        change(&store).map_err(fail)?;
+        store.scan_root_entries().map_err(fail)
+    })
+    .await?;
+    engine_scan_roots::replace_scan_roots(
+        &state_dir,
+        roots
+            .iter()
+            .filter(|root| root.enabled)
+            .map(|root| root.path.as_str()),
+    )
+    .await
+    .map_err(fail)?;
+    Ok(roots)
 }
 
 /* -------------------------------------------------------------------------

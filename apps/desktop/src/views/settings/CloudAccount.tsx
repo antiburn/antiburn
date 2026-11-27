@@ -176,6 +176,7 @@ export function CloudAccount({
   value,
   children,
   folderRowId,
+  unifiedFolders = false,
 }: {
   session: CloudSession
   value: CloudViewSnapshot
@@ -183,6 +184,7 @@ export function CloudAccount({
   children?: ReactNode
   /** Lets the upload control guide the user to folder setup. */
   folderRowId?: string
+  unifiedFolders?: boolean
 }) {
   const [confirmReset, setConfirmReset] = useState(false)
   const waitingForBrowser = value.cloud.status === "opening" || value.cloud.status === "waiting"
@@ -200,6 +202,10 @@ export function CloudAccount({
     value.cloud.status === "signed_in" && !value.projects?.error
       ? value.projects?.workspaces?.length
       : undefined
+  const workspaceNames =
+    value.projects?.workspaces
+      ?.filter((workspace) => workspace.kind === "team")
+      .map((workspace) => workspace.name) ?? []
   const accountMessage = value.error
     ? value.error === CLOUD_BUSY_MESSAGE
       ? "Cloud is busy."
@@ -231,9 +237,23 @@ export function CloudAccount({
           </p>
           {value.cloud.identity && workspaceCount !== undefined && (
             <p className="mt-1 type-footnote text-label-secondary">
-              {workspaceCount} {workspaceCount === 1 ? "workspace" : "workspaces"}
+              {unifiedFolders && workspaceCount === 1
+                ? "Personal workspace"
+                : unifiedFolders && workspaceNames.length === 1
+                  ? `Personal and ${workspaceNames[0]}`
+                  : `${workspaceCount} ${workspaceCount === 1 ? "workspace" : "workspaces"}`}
             </p>
           )}
+          {unifiedFolders &&
+            value.loaded &&
+            value.cloud.authEnabled &&
+            !needsSignOut &&
+            ["idle", "signed_out"].includes(value.cloud.status) &&
+            !accountMessage && (
+              <p className="mt-1 type-footnote text-label-secondary">
+                Sessions are kept on this device.
+              </p>
+            )}
           {accountMessage && (
             <p
               className={`type-footnote ${value.error ? "text-system-red-text" : "text-label-secondary"}`}
@@ -372,7 +392,12 @@ export function CloudAccount({
       )}
       {children && <div className="border-t border-separator">{children}</div>}
       {session.projectSyncSupported ? (
-        <CloudProjectsAccount session={session} value={value} folderRowId={folderRowId} />
+        <CloudProjectsAccount
+          session={session}
+          value={value}
+          folderRowId={folderRowId}
+          unifiedFolders={unifiedFolders}
+        />
       ) : (
         <>
           <SettingsRow
@@ -559,10 +584,12 @@ function CloudProjectsAccount({
   session,
   value,
   folderRowId,
+  unifiedFolders = false,
 }: {
   session: CloudSession
   value: CloudViewSnapshot
   folderRowId?: string | undefined
+  unifiedFolders?: boolean
 }) {
   const fallbackFolderRowId = useId()
   const uploadWarningId = useId()
@@ -789,48 +816,160 @@ function CloudProjectsAccount({
       .map(([id, team]) => [id, teamName(id, team), id, team] as const),
   ]
   const focusUploadSwitch = () => {
-    const folders = document.getElementById(foldersId)
-    const switchControl = folders?.parentElement?.querySelector<HTMLElement>(
+    const switchControl = document.querySelector<HTMLElement>(
       '[data-settings-control="cloudUpload"] [role="switch"]',
     )
     switchControl?.focus()
   }
+  if (
+    unifiedFolders &&
+    !error &&
+    !needDeviceSwitch &&
+    !confirmableTeams.length &&
+    !policy?.sourceConfirmationRequired &&
+    !backfillDestinations.length &&
+    !uploading &&
+    !teamPolicies.some(([, team]) => team.sourceConfirmationRequired)
+  )
+    return null
   return (
     <>
-      <SettingsRow
-        searchId="cloudFolders"
-        id={foldersId}
-        role="group"
-        aria-label="Cloud folders"
-        className="border-t border-separator focus:outline-2 focus:-outline-offset-2 focus:outline-accent-fill"
-        description="Uploads include full sessions from each folder and its worktrees."
-      >
-        <div className="@container mt-3 flex flex-col divide-y divide-separator">
-          {projects?.groups.map((group) => {
-            const teams = savedTeams(group.id)
-            const displayedTeams = teams.filter(
-              ([, team]) =>
-                !team.savedFolders ||
-                (team.status !== "reauth_required" &&
-                  team.savedFolders.some((folder) =>
-                    showsSavedTeamFolder(group, team, folder.path),
-                  )),
-            )
-            const savedPersonal = session.projectHasSavedPermission(group.id, undefined, true)
-            const showChoice = teams.length === 0 || savedPersonal
-            if (!showChoice && displayedTeams.length === 0) return null
-            const showPersonal = savedPersonal && (teams.length > 0 || multipleWorkspaces)
-            const draftTarget = projects.targets?.[group.id]
-            const pickWorkspace =
-              !savedPersonal &&
-              (multipleWorkspaces || (!!draftTarget && draftTarget !== personalId))
-            const label = `Sync ${group.name}: ${group.path}`
-            const controlLabel = showPersonal ? `${label} to Personal` : label
-            const descriptionId = `cloud-settings-folder-${encodeURIComponent(group.id)}`
-            return (
+      {!unifiedFolders && (
+        <SettingsRow
+          searchId="cloudFolders"
+          id={foldersId}
+          role="group"
+          aria-label="Cloud folders"
+          className="border-t border-separator focus:outline-2 focus:-outline-offset-2 focus:outline-accent-fill"
+          description="Uploads include full sessions from each folder and its worktrees."
+        >
+          <div className="@container mt-3 flex flex-col divide-y divide-separator">
+            {projects?.groups.map((group) => {
+              const teams = savedTeams(group.id)
+              const displayedTeams = teams.filter(
+                ([, team]) =>
+                  !team.savedFolders ||
+                  (team.status !== "reauth_required" &&
+                    team.savedFolders.some((folder) =>
+                      showsSavedTeamFolder(group, team, folder.path),
+                    )),
+              )
+              const savedPersonal = session.projectHasSavedPermission(group.id, undefined, true)
+              const showChoice = teams.length === 0 || savedPersonal
+              if (!showChoice && displayedTeams.length === 0) return null
+              const showPersonal = savedPersonal && (teams.length > 0 || multipleWorkspaces)
+              const draftTarget = projects.targets?.[group.id]
+              const pickWorkspace =
+                !savedPersonal &&
+                (multipleWorkspaces || (!!draftTarget && draftTarget !== personalId))
+              const label = `Sync ${group.name}: ${group.path}`
+              const controlLabel = showPersonal ? `${label} to Personal` : label
+              const descriptionId = `cloud-settings-folder-${encodeURIComponent(group.id)}`
+              return (
+                <div
+                  key={group.id}
+                  data-cloud-folder={group.id}
+                  className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 gap-y-2 py-2 @min-[30rem]:grid-cols-[auto_minmax(0,1fr)_minmax(0,12rem)]"
+                >
+                  <Folder
+                    size={16}
+                    className="mt-0.5 shrink-0 text-label-secondary"
+                    aria-hidden
+                  />
+                  <div className="min-w-0 type-callout text-label">
+                    <strong className="block wrap-anywhere">{group.name}</strong>
+                    <CloudProjectFolderSummary
+                      id={descriptionId}
+                      group={group}
+                      homeDirectory={value.homeDirectory}
+                      stackPath
+                    />
+                  </div>
+                  <div className="col-start-2 flex min-w-0 max-w-full flex-col items-start gap-2 @min-[30rem]:col-start-3 @min-[30rem]:items-end">
+                    {displayedTeams.map(([team, teamPolicy]) =>
+                      savedTeamControl(group.id, label, team, teamPolicy, descriptionId),
+                    )}
+                    {showChoice && (
+                      <div className="flex min-w-0 max-w-full items-center gap-2">
+                        {showPersonal && (
+                          <span className="type-footnote text-label-secondary">Personal</span>
+                        )}
+                        <CloudFolderSyncControl
+                          label={controlLabel}
+                          descriptionId={descriptionId}
+                          selected={selected(group.id)}
+                          typedWorkspaceLabels
+                          wrapWorkspaceLabel
+                          workspaces={pickWorkspace ? projects.workspaces : undefined}
+                          destinationId={personalId}
+                          selectedWorkspace={pickWorkspace ? draftTarget : undefined}
+                          disabled={
+                            value.busy ||
+                            starting ||
+                            storageUnknown ||
+                            projects.loading ||
+                            (!selected(group.id) &&
+                              (!!value.cloud.setupError ||
+                                !!projects.error ||
+                                !group.captureSupported))
+                          }
+                          onSelect={(next, workspace) => {
+                            if (savedPersonal) {
+                              const active = document.activeElement
+                              void changeFolderWithFocus(
+                                active?.getAttribute("aria-label") === controlLabel
+                                  ? active
+                                  : null,
+                                foldersId,
+                                group.id,
+                                () => session.setSavedProject(value, group.id, next),
+                              )
+                            } else
+                              session.selectProject(
+                                group.id,
+                                next,
+                                next ? (workspace ?? personalId) : undefined,
+                                true,
+                              )
+                          }}
+                        />
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )
+            })}
+            {exactPersonalFolders.map(({ groupId, path }) => (
+              <div key={`personal:${groupId}`} className="flex items-center gap-3 py-2">
+                <Folder size={16} className="shrink-0 text-label-secondary" aria-hidden />
+                <span
+                  className="min-w-0 flex-1 type-callout text-label wrap-anywhere"
+                  title={path}
+                >
+                  {cloudDisplayPath(path, value.homeDirectory)}
+                </span>
+                {hasTeamFolders && (
+                  <span className="type-footnote text-label-secondary">Personal</span>
+                )}
+                <ToggleSwitch
+                  aria-label={`Sync ${path} to Personal`}
+                  checked
+                  disabled={value.busy || starting || storageUnknown || !policy?.policyRevision}
+                  onCheckedChange={(next) => {
+                    if (next) return
+                    void changeFolderWithFocus(
+                      document.activeElement,
+                      foldersId,
+                      undefined,
+                      () => session.setSavedProject(value, groupId, false),
+                    )
+                  }}
+                />
+              </div>
+            ))}
+            {exactTeamFolders.map(({ groupId, path, team, policy }) => (
               <div
-                key={group.id}
-                data-cloud-folder={group.id}
+                key={`${team}:${groupId}`}
                 className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 gap-y-2 py-2 @min-[30rem]:grid-cols-[auto_minmax(0,1fr)_minmax(0,12rem)]"
               >
                 <Folder
@@ -838,140 +977,47 @@ function CloudProjectsAccount({
                   className="mt-0.5 shrink-0 text-label-secondary"
                   aria-hidden
                 />
-                <div className="min-w-0 type-callout text-label">
-                  <strong className="block wrap-anywhere">{group.name}</strong>
-                  <CloudProjectFolderSummary
-                    id={descriptionId}
-                    group={group}
-                    homeDirectory={value.homeDirectory}
-                    stackPath
-                  />
-                </div>
-                <div className="col-start-2 flex min-w-0 max-w-full flex-col items-start gap-2 @min-[30rem]:col-start-3 @min-[30rem]:items-end">
-                  {displayedTeams.map(([team, teamPolicy]) =>
-                    savedTeamControl(group.id, label, team, teamPolicy, descriptionId),
-                  )}
-                  {showChoice && (
-                    <div className="flex min-w-0 max-w-full items-center gap-2">
-                      {showPersonal && (
-                        <span className="type-footnote text-label-secondary">Personal</span>
-                      )}
-                      <CloudFolderSyncControl
-                        label={controlLabel}
-                        descriptionId={descriptionId}
-                        selected={selected(group.id)}
-                        typedWorkspaceLabels
-                        wrapWorkspaceLabel
-                        workspaces={pickWorkspace ? projects.workspaces : undefined}
-                        destinationId={personalId}
-                        selectedWorkspace={pickWorkspace ? draftTarget : undefined}
-                        disabled={
-                          value.busy ||
-                          starting ||
-                          storageUnknown ||
-                          projects.loading ||
-                          (!selected(group.id) &&
-                            (!!value.cloud.setupError ||
-                              !!projects.error ||
-                              !group.captureSupported))
-                        }
-                        onSelect={(next, workspace) => {
-                          if (savedPersonal) {
-                            const active = document.activeElement
-                            void changeFolderWithFocus(
-                              active?.getAttribute("aria-label") === controlLabel
-                                ? active
-                                : null,
-                              foldersId,
-                              group.id,
-                              () => session.setSavedProject(value, group.id, next),
-                            )
-                          } else
-                            session.selectProject(
-                              group.id,
-                              next,
-                              next ? (workspace ?? personalId) : undefined,
-                              true,
-                            )
-                        }}
-                      />
-                    </div>
-                  )}
+                <span className="min-w-0 type-callout text-label wrap-anywhere" title={path}>
+                  {cloudDisplayPath(path, value.homeDirectory)}
+                </span>
+                <div className="col-start-2 min-w-0 @min-[30rem]:col-start-3 @min-[30rem]:justify-self-end">
+                  {savedTeamControl(groupId, `Sync ${path}`, team, policy)}
                 </div>
               </div>
-            )
-          })}
-          {exactPersonalFolders.map(({ groupId, path }) => (
-            <div key={`personal:${groupId}`} className="flex items-center gap-3 py-2">
-              <Folder size={16} className="shrink-0 text-label-secondary" aria-hidden />
-              <span
-                className="min-w-0 flex-1 type-callout text-label wrap-anywhere"
-                title={path}
-              >
-                {cloudDisplayPath(path, value.homeDirectory)}
-              </span>
-              {hasTeamFolders && (
-                <span className="type-footnote text-label-secondary">Personal</span>
-              )}
-              <ToggleSwitch
-                aria-label={`Sync ${path} to Personal`}
-                checked
-                disabled={value.busy || starting || storageUnknown || !policy?.policyRevision}
-                onCheckedChange={(next) => {
-                  if (next) return
-                  void changeFolderWithFocus(document.activeElement, foldersId, undefined, () =>
-                    session.setSavedProject(value, groupId, false),
-                  )
-                }}
-              />
-            </div>
-          ))}
-          {exactTeamFolders.map(({ groupId, path, team, policy }) => (
-            <div
-              key={`${team}:${groupId}`}
-              className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 gap-y-2 py-2 @min-[30rem]:grid-cols-[auto_minmax(0,1fr)_minmax(0,12rem)]"
-            >
-              <Folder size={16} className="mt-0.5 shrink-0 text-label-secondary" aria-hidden />
-              <span className="min-w-0 type-callout text-label wrap-anywhere" title={path}>
-                {cloudDisplayPath(path, value.homeDirectory)}
-              </span>
-              <div className="col-start-2 min-w-0 @min-[30rem]:col-start-3 @min-[30rem]:justify-self-end">
-                {savedTeamControl(groupId, `Sync ${path}`, team, policy)}
-              </div>
-            </div>
-          ))}
-          {!projects?.loaded && !projects?.error && !value.cloud.setupError && (
-            <p className="type-footnote text-label-secondary" role="status">
-              Loading folders…
-            </p>
-          )}
-          {empty && exactTeamFolders.length === 0 && exactPersonalFolders.length === 0 && (
-            <div className="flex flex-wrap items-center gap-2 py-2">
-              <p className="type-footnote text-label-secondary">
-                No session folders found. Start a session in a supported coding tool, then check
-                again.
+            ))}
+            {!projects?.loaded && !projects?.error && !value.cloud.setupError && (
+              <p className="type-footnote text-label-secondary" role="status">
+                Loading folders…
               </p>
-              <button
-                className="ui-push-button"
-                disabled={value.busy}
-                onClick={() => void session.loadProjects()}
-              >
-                Check folders again
-              </button>
-            </div>
+            )}
+            {empty && exactTeamFolders.length === 0 && exactPersonalFolders.length === 0 && (
+              <div className="flex flex-wrap items-center gap-2 py-2">
+                <p className="type-footnote text-label-secondary">
+                  No session folders found. Start a session in a supported coding tool, then
+                  check again.
+                </p>
+                <button
+                  className="ui-push-button"
+                  disabled={value.busy}
+                  onClick={() => void session.loadProjects()}
+                >
+                  Check folders again
+                </button>
+              </div>
+            )}
+          </div>
+          {projects?.hasMore && (
+            <button
+              className="ui-push-button mt-3"
+              disabled={value.busy || starting || projects.loading}
+              onClick={() => void session.loadMoreProjects()}
+            >
+              Load more folders
+            </button>
           )}
-        </div>
-        {projects?.hasMore && (
-          <button
-            className="ui-push-button mt-3"
-            disabled={value.busy || starting || projects.loading}
-            onClick={() => void session.loadMoreProjects()}
-          >
-            Load more folders
-          </button>
-        )}
-      </SettingsRow>
-      <footer className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 gap-y-2 border-t border-separator px-4 py-2">
+        </SettingsRow>
+      )}
+      <footer className="empty:hidden grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 gap-y-2 border-t border-separator px-4 py-2">
         <div className="min-h-[var(--control-height-regular)] min-w-0 type-footnote text-label-secondary wrap-anywhere">
           {needDeviceSwitch && !value.uploadActionError && !folderError && (
             <button
@@ -984,7 +1030,7 @@ function CloudProjectsAccount({
           )}
           {!draftFolders.length && showTeamChoice && confirmableTeams.length > 0 && (
             <label className="flex flex-wrap items-center gap-1">
-              Save folders for
+              {unifiedFolders ? "Confirm folders for" : "Save folders for"}
               <select
                 className="max-w-full rounded-control bg-surface-card text-label"
                 disabled={value.busy || starting}
@@ -1011,7 +1057,9 @@ function CloudProjectsAccount({
             <p>
               {draftFolders.length
                 ? "Save listed and new Team folders."
-                : "Save the listed Team folders."}
+                : unifiedFolders
+                  ? "Confirm the saved Team folders to resume uploads."
+                  : "Save the listed Team folders."}
             </p>
           ) : unavailableTarget ? (
             <p>
@@ -1026,7 +1074,11 @@ function CloudProjectsAccount({
               teamPolicies.some(([, team]) => team.sourceConfirmationRequired)) && (
               <p role="status">
                 {savedSourceToReview || draftFolders.length ? (
-                  "Save to check changed sources."
+                  unifiedFolders ? (
+                    "Review the saved sources to continue uploading."
+                  ) : (
+                    "Save to check changed sources."
+                  )
                 ) : (
                   <button
                     type="button"
@@ -1123,36 +1175,44 @@ function CloudProjectsAccount({
             </p>
           )}
         </div>
-        <button
-          className="ui-push-button enabled:bg-accent-fill enabled:text-white enabled:hover:bg-accent-hover disabled:opacity-50 aria-disabled:opacity-50"
-          disabled={!value.busy && !starting && !canSave}
-          aria-disabled={value.busy || starting || undefined}
-          aria-description={
-            confirmTeam
-              ? `Save full-session uploads for the listed folders and their worktrees for ${teamName(...confirmTeam)}.`
-              : `Save full-session uploads for the selected folders and their worktrees for ${identity.login}.`
-          }
-          onClick={(event) => {
-            if (value.busy || starting || !canSave) return
-            void changeFolderWithFocus(
-              event.currentTarget,
-              foldersId,
-              draftFolders.length === 1 ? draftFolders[0]?.id : undefined,
-              () =>
-                session.startPendingProjects(
-                  value,
-                  hasSavedPolicy,
-                  confirmTeam?.[0],
-                  savedSourceToReview ? savedSourceToReview.id : undefined,
-                ),
-            ).then(() => {
-              if (session.getSnapshot().uploadActionError)
-                document.getElementById(uploadWarningId)?.scrollIntoView?.({ block: "nearest" })
-            })
-          }}
-        >
-          Save
-        </button>
+        {(!unifiedFolders || confirmTeam || savedSourceToReview) && (
+          <button
+            className="ui-push-button enabled:bg-accent-fill enabled:text-white enabled:hover:bg-accent-hover disabled:opacity-50 aria-disabled:opacity-50"
+            disabled={!value.busy && !starting && !canSave}
+            aria-disabled={value.busy || starting || undefined}
+            aria-description={
+              confirmTeam
+                ? `Save full-session uploads for the listed folders and their worktrees for ${teamName(...confirmTeam)}.`
+                : `Save full-session uploads for the selected folders and their worktrees for ${identity.login}.`
+            }
+            onClick={(event) => {
+              if (value.busy || starting || !canSave) return
+              void changeFolderWithFocus(
+                event.currentTarget,
+                foldersId,
+                draftFolders.length === 1 ? draftFolders[0]?.id : undefined,
+                () =>
+                  session.startPendingProjects(
+                    value,
+                    hasSavedPolicy,
+                    confirmTeam?.[0],
+                    savedSourceToReview ? savedSourceToReview.id : undefined,
+                  ),
+              ).then(() => {
+                if (session.getSnapshot().uploadActionError)
+                  document
+                    .getElementById(uploadWarningId)
+                    ?.scrollIntoView?.({ block: "nearest" })
+              })
+            }}
+          >
+            {unifiedFolders
+              ? confirmTeam
+                ? "Confirm Team folders"
+                : "Review saved sources"
+              : "Save"}
+          </button>
+        )}
         {error && (
           <div className="col-span-2">
             <UploadWarning

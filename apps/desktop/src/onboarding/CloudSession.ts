@@ -139,17 +139,20 @@ export class CloudSession {
   private readonly analytics: boolean
   private readonly holdIdentity: boolean
   private readonly onboarding: boolean
+  private readonly unifiedSettingsFolders: boolean
   /** Inject isolated previews/tests explicitly. Production uses the desktop capability gate. */
   constructor(
     port: CloudPort = desktopCloudPort,
     analytics = true,
     holdIdentity = false,
     onboarding = false,
+    unifiedSettingsFolders = false,
   ) {
     this.port = port
     this.analytics = analytics
     this.holdIdentity = holdIdentity
     this.onboarding = onboarding
+    this.unifiedSettingsFolders = unifiedSettingsFolders
   }
   /** Return the stable snapshot expected by useSyncExternalStore. */
   getSnapshot = () => this.snapshot
@@ -691,9 +694,10 @@ export class CloudSession {
         }
       }
       const cursor = more ? this.projectCursor : null
-      const page = this.onboarding
-        ? await port.groups(binding, cursor, true)
-        : await port.groups(binding, cursor)
+      const page =
+        this.onboarding || this.unifiedSettingsFolders
+          ? await port.groups(binding, cursor, true)
+          : await port.groups(binding, cursor)
       if (!current()) return
       if (page.nextCursor && JSON.stringify(page.nextCursor) === JSON.stringify(cursor))
         throw new Error("Project discovery repeated a page.")
@@ -878,6 +882,7 @@ export class CloudSession {
     selected: boolean,
     team?: string,
     reviewSavedSource = false,
+    reportInline = false,
   ) => {
     const port = this.port.ongoing
     const anchor = this.projectBinding(!selected)
@@ -946,7 +951,8 @@ export class CloudSession {
           : revision === this.ongoingRevision)
       )
         this.receiveOngoing(status)
-    } catch {
+    } catch (error) {
+      if (reportInline) throw error
       if (
         this.active &&
         generation === this.generation &&
@@ -1443,6 +1449,85 @@ export class CloudSession {
     )
   }
 
+  settingsFolderDestinations(id: string): string[] {
+    const personal = this.snapshot.cloud.destination?.id
+    return [
+      ...(personal && this.projectHasSavedPermission(id, undefined, true) ? [personal] : []),
+      ...Object.entries(this.snapshot.teamStatuses ?? {}).flatMap(([destination, policy]) =>
+        this.projectHasSavedPermission(id, policy, true) ? [destination] : [],
+      ),
+    ]
+  }
+
+  /** Apply one confirmed folder choice. Revoke the previous destinations first. */
+  changeSettingsFolder = async (
+    context: CloudViewSnapshot,
+    id: string,
+    destination: string | null,
+  ) => {
+    const group = context.projects?.groups.find((row) => row.id === id)
+    const binding = this.projectBinding(!destination)
+    const current = this.snapshot
+    if (
+      !group ||
+      !binding ||
+      !this.isCurrentConfirmation(context) ||
+      current.busy ||
+      current.projects?.loading ||
+      this.syncInFlight
+    )
+      return
+
+    const saved = this.settingsFolderDestinations(id)
+    const generation = this.generation
+    const stillBound = () =>
+      this.generation === generation && this.snapshot.cloud.identity?.id === binding.accountId
+    const canGrant = () => {
+      const now = this.snapshot
+      return (
+        !!group.captureSupported &&
+        now.cloud.captureEnabled &&
+        !now.cloud.setupError &&
+        !now.projects?.loading &&
+        !now.projects?.error &&
+        !cloudUploadStatusUnknown(now.ongoing) &&
+        (destination === binding.destinationId ||
+          (!!destination &&
+            now.projects?.workspaces?.some(
+              (workspace) => workspace.id === destination && workspace.kind === "team",
+            ) &&
+            !teamFoldersToConfirm(now, destination))) &&
+        now.projects?.groups.find((row) => row.id === id)?.confirmationKey ===
+          group.confirmationKey
+      )
+    }
+    if (destination && !canGrant()) return
+    if (destination && saved.length === 1 && saved.includes(destination)) return
+
+    try {
+      for (const previous of saved) {
+        if (!stillBound()) return
+        if (previous === destination) continue
+        await this.setSavedProject(
+          this.snapshot,
+          id,
+          false,
+          previous === binding.destinationId ? undefined : previous,
+          false,
+          true,
+        )
+        if (this.settingsFolderDestinations(id).includes(previous)) return
+      }
+
+      if (!destination || saved.includes(destination) || !stillBound() || !canGrant()) return
+      this.selectProject(id, true, destination, true)
+      await this.startProjectSync(true, true, id)
+    } catch (error) {
+      if (stillBound()) await this.load()
+      throw error
+    }
+  }
+
   /** Save new choices and renew a stale saved selection only for the same Team. */
   startPendingProjects = async (
     context: CloudViewSnapshot,
@@ -1498,7 +1583,7 @@ export class CloudSession {
   /** Commit the exact current group members through desktop ongoing consent. The
    * completion screen stays available while desktop acceptance is still unknown.
    */
-  private async startProjectSync(pendingOnly = false, settings = false) {
+  private async startProjectSync(pendingOnly = false, settings = false, onlyProject?: string) {
     const port = this.port.ongoing
     const binding = this.projectBinding()
     const projects = this.snapshot.projects
@@ -1514,12 +1599,15 @@ export class CloudSession {
       )
     )
       return
-    const { choicesForStart, explicitOnly } = projectSyncChoices(
+    const { choicesForStart: allChoices, explicitOnly } = projectSyncChoices(
       this.snapshot,
       this.projectTargets,
       pendingOnly,
       (id) => this.hasSavedProject(id, settings),
     )
+    const choicesForStart = onlyProject
+      ? { [onlyProject]: allChoices[onlyProject] === true }
+      : allChoices
     const selected = this.selectedProjects(choicesForStart)
     if (
       !port ||
@@ -1582,6 +1670,7 @@ export class CloudSession {
       isTeam &&
       !projects.workspaces?.some(({ id, kind }) => id === destinationId && kind === "team")
     ) {
+      if (onlyProject) return
       this.publish({
         [errorField]: "A selected team is unavailable. Check the folder choices.",
       })
@@ -1638,6 +1727,10 @@ export class CloudSession {
       if (stillBound() && this.snapshot.sync === starting)
         this.publish({ sync: { status: "idle" } })
     } catch (error) {
+      if (onlyProject) {
+        if (stillBound()) this.publish({ sync: { status: "ambiguous" } })
+        throw error
+      }
       const message = error instanceof Error ? error.message : error
       if (stillBound() && (pendingOnly || current()))
         this.publish({

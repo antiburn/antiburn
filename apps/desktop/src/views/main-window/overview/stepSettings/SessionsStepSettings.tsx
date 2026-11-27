@@ -12,16 +12,11 @@ import { SegmentedControl } from "../../../../components/ui/SegmentedControl"
 import { appInfoStore } from "../../../../lib/appInfoStore"
 import { openFolderAccessSettings, type AppInfo } from "../../../../lib/ipc"
 import { byteLabel } from "../../../../lib/presentation/scanStatusCopy"
-import type { LocalRepositoryItem } from "../../../../lib/types/repository"
 import { useFolderPermissionFlow } from "../../../../lib/useFolderPermissionFlow"
 import { SettingsRow, SettingsToggleRow } from "../../../settings/SettingsSearchRows"
 import { useAppSettings, type AppSettingsController } from "../../../settings/useAppSettings"
-import {
-  MonitoringSection,
-  RepositoriesSection,
-  ScanFoldersSection,
-  ScanningSection,
-} from "./SessionSourcesSections"
+import { MonitoringSection, ScanningSection } from "./SessionSourcesSections"
+import { SessionFoldersSection } from "./SessionFoldersSection"
 import { SourcesSession } from "./SourcesSession"
 
 /**
@@ -151,7 +146,7 @@ function RetentionSection({
 
 export function SessionsStepSettings() {
   const { settings, update, loaded } = useAppSettings()
-  const [cloudSession] = useState(() => new CloudSession(undefined, false, true))
+  const [cloudSession] = useState(() => new CloudSession(undefined, false, true, false, true))
   const cloud = useSyncExternalStore(
     cloudSession.subscribe,
     cloudSession.getSnapshot,
@@ -177,10 +172,9 @@ export function SessionsStepSettings() {
     cloud.busy && !(cloud.canPauseBackfill && hasSavedFolders && deviceUploadsEnabled)
   const info = useSyncExternalStore(appInfoStore.subscribe, appInfoStore.getSnapshot)
   const [session] = useState(() => new SourcesSession())
-  const { repositories, scanRoots, permissions, scanning } = useSyncExternalStore(
-    session.subscribe,
-    session.getSnapshot,
-  )
+  const local = useSyncExternalStore(session.subscribe, session.getSnapshot)
+
+  const { permissions } = local
 
   // Granting is the one path that can add repositories the reader is waiting
   // for, so each grant refreshes the list rather than making them wait for the
@@ -198,83 +192,78 @@ export function SessionsStepSettings() {
 
   const handleCopyDiagnostics = useCallback(() => session.copyDiagnostics(), [session])
 
-  const handleToggle = useCallback(
-    (item: LocalRepositoryItem, enabled: boolean) => session.toggleRepository(item, enabled),
-    [session],
-  )
-
-  const handleLocate = useCallback(() => session.locate(), [session])
-
-  const handleRemoveRoot = useCallback((path: string) => session.removeRoot(path), [session])
-
   const sections = (
     <>
       {info?.cloudEnabled && (
         <SectionGroup title="Antiburn Cloud">
           <Card divided={false}>
-            <CloudAccount session={cloudSession} value={cloud} folderRowId={cloudFolderRowId}>
-              <SettingsToggleRow
-                searchId="cloudUpload"
-                description={
-                  !hasSavedFolders && canSetUpCloud
-                    ? "Choose folders and confirm before uploading."
-                    : hasSavedFolders && !deviceUploadsEnabled && !uploadControlUnavailable
-                      ? "Uploads are paused on this device."
-                      : undefined
-                }
-                checked={hasSavedFolders && deviceUploadsEnabled}
-                disabled={
-                  !loaded || !cloud.loaded || uploadControlBusy || uploadControlUnavailable
-                }
-                dimmed={cloudUnavailable}
-                disabledTooltip={
-                  !cloud.loaded
-                    ? "Checking Cloud availability…"
-                    : cloudStorageUnknown
-                      ? "Check disk space and file permissions, then check saved uploads."
-                      : cloudUnavailable
-                        ? "Uploads are unavailable in this build. You can turn this on when Antiburn Cloud becomes available."
-                        : !hasSavedFolders && !canSetUpCloud
-                          ? "Sign in to set up uploads."
-                          : undefined
-                }
-                onChange={(next) => {
-                  if (
-                    loaded &&
-                    cloud.loaded &&
-                    !uploadControlBusy &&
-                    !uploadControlUnavailable
-                  ) {
-                    if (hasSavedFolders) {
-                      void cloudSession.controlSync(!next)
-                    } else if (next && canSetUpCloud) {
-                      const row = document.getElementById(cloudFolderRowId)
-                      const firstChoice = row?.querySelector<HTMLElement>(
-                        "select:not(:disabled), button[role=switch]:not(:disabled)",
-                      )
-                      const focusTarget = firstChoice ?? row
-                      focusTarget?.focus()
-                    }
+            <CloudAccount
+              session={cloudSession}
+              value={cloud}
+              folderRowId={cloudFolderRowId}
+              unifiedFolders
+            >
+              {(!cloud.cloud.authEnabled || !!cloud.cloud.identity) && (
+                <SettingsToggleRow
+                  searchId="cloudUpload"
+                  description={
+                    !hasSavedFolders && canSetUpCloud
+                      ? "Choose folders and confirm before uploading."
+                      : hasSavedFolders && !deviceUploadsEnabled && !uploadControlUnavailable
+                        ? "Uploads are paused on this device."
+                        : undefined
                   }
-                }}
-              />
+                  checked={hasSavedFolders && deviceUploadsEnabled}
+                  disabled={
+                    !loaded || !cloud.loaded || uploadControlBusy || uploadControlUnavailable
+                  }
+                  dimmed={cloudUnavailable}
+                  disabledTooltip={
+                    !cloud.loaded
+                      ? "Checking Cloud availability…"
+                      : cloudStorageUnknown
+                        ? "Check disk space and file permissions, then check saved uploads."
+                        : cloudUnavailable
+                          ? "Uploads are unavailable in this build. You can turn this on when Antiburn Cloud becomes available."
+                          : !hasSavedFolders && !canSetUpCloud
+                            ? "Sign in to set up uploads."
+                            : undefined
+                  }
+                  onChange={(next) => {
+                    if (
+                      loaded &&
+                      cloud.loaded &&
+                      !uploadControlBusy &&
+                      !uploadControlUnavailable
+                    ) {
+                      if (hasSavedFolders) {
+                        void cloudSession.controlSync(!next)
+                      } else if (next && canSetUpCloud) {
+                        const row = document.getElementById(cloudFolderRowId)
+                        const firstChoice =
+                          row?.querySelector<HTMLElement>("select:not(:disabled)")
+                        const focusTarget = firstChoice ?? row
+                        focusTarget?.focus()
+                      }
+                    }
+                  }}
+                />
+              )}
             </CloudAccount>
           </Card>
         </SectionGroup>
       )}
 
-      <RepositoriesSection
-        repositories={repositories}
-        scanning={scanning}
-        onToggleRepository={(item, enabled) => void handleToggle(item, enabled)}
-        onLocate={() => void handleLocate()}
+      <SessionFoldersSection
+        id={cloudFolderRowId}
+        sources={session}
+        local={local}
+        cloud={cloudSession}
+        value={info?.cloudEnabled ? cloud : null}
         includeNonRepoFolders={settings.includeNonRepoFolders}
-        onIncludeNonRepoFoldersChange={(next) => void update({ includeNonRepoFolders: next })}
-      />
-      <ScanFoldersSection
-        scanRoots={scanRoots}
-        onAddFolder={() => void handleLocate()}
-        onRemoveFolder={(path) => void handleRemoveRoot(path)}
+        onIncludeNonRepoFoldersChange={(next) => {
+          void update({ includeNonRepoFolders: next }).then(() => session.refresh())
+        }}
       />
 
       <MonitoringSection settings={settings} update={update} />

@@ -48,7 +48,7 @@ pub(super) struct Cache {
     scan_bytes: u64,
     context_bytes: usize,
     context_policy_generation: Option<u64>,
-    listings: BTreeMap<bool, Listing>,
+    listings: BTreeMap<(&'static str, bool), Listing>,
     listing_revision: u64,
 }
 
@@ -1282,6 +1282,7 @@ fn collect_project_groups(
 }
 
 /// Advance the local listing without deriving any approval from discovery.
+#[cfg(test)]
 fn discover_projects(
     store: &Store,
     cache: &mut Cache,
@@ -1291,7 +1292,28 @@ fn discover_projects(
     options: ((Vec<SourceSelection>, bool), bool),
     current: &dyn Fn() -> bool,
 ) -> Result<Discovery, String> {
-    let ((known, known_partial), selectable_only) = options;
+    let surface = if options.1 { "onboarding" } else { "settings" };
+    discover_projects_for_surface(
+        store,
+        cache,
+        session,
+        binding,
+        after,
+        (options.0, (surface, options.1)),
+        current,
+    )
+}
+
+fn discover_projects_for_surface(
+    store: &Store,
+    cache: &mut Cache,
+    session: &Session,
+    binding: &DestinationBinding,
+    after: Option<&ProjectCursor>,
+    options: ((Vec<SourceSelection>, bool), (&'static str, bool)),
+    current: &dyn Fn() -> bool,
+) -> Result<Discovery, String> {
+    let ((known, known_partial), listing_key @ (_, selectable_only)) = options;
     if !current() || !binding.matches(session) {
         return Err("Cloud account changed.".into());
     }
@@ -1301,7 +1323,7 @@ fn discover_projects(
     let paths = ProjectPaths::new(&policy.granted_dirs);
     cache.use_context_policy(policy.generation);
     let mut listing = if let Some(after) = after {
-        let stored = cache.listings.get(&selectable_only).filter(|listing| {
+        let stored = cache.listings.get(&listing_key).filter(|listing| {
             listing.matches(binding)
                 && listing.revision.as_ref() == Some(after)
                 && listing.folder_policy_generation == policy.generation
@@ -1311,7 +1333,7 @@ fn discover_projects(
         }
         cache
             .listings
-            .remove(&selectable_only)
+            .remove(&listing_key)
             .expect("verified listing")
     } else {
         let saved = store
@@ -1401,7 +1423,7 @@ fn discover_projects(
     }
     let next_cursor = listing.revision;
     let partial = listing.partial;
-    cache.listings.insert(selectable_only, listing);
+    cache.listings.insert(listing_key, listing);
     Ok(Discovery {
         groups,
         source_roots,
@@ -1442,7 +1464,7 @@ pub(crate) async fn cloud_open_project_folder(
             .try_lock()
             .map_err(|_| "Couldn’t open the folder while discovery is running.")?
             .listings
-            .get(&true)
+            .get(&("onboarding", true))
             .filter(|listing| listing.matches(&binding))
             .and_then(|listing| listing.folder_locations.get(&group_id))
             .cloned()
@@ -1467,10 +1489,17 @@ pub(crate) async fn cloud_open_project_folder(
 #[tauri::command]
 pub(crate) async fn cloud_project_groups(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     binding: DestinationBinding,
     after: Option<ProjectCursor>,
     selectable_only: Option<bool>,
 ) -> Result<Discovery, String> {
+    let surface = match window.label() {
+        "onboarding" => "onboarding",
+        "settings" => "settings",
+        "main" => "main",
+        _ => return Err("This window cannot check Cloud folders.".into()),
+    };
     let controller = app.state::<Controller>();
     let generation = controller.account_generation.load(Ordering::Acquire);
     let work = controller.blocking.clone();
@@ -1529,13 +1558,16 @@ pub(crate) async fn cloud_project_groups(
             if after.is_none() {
                 known.extend(super::file_sources::roots());
             }
-            discover_projects(
+            discover_projects_for_surface(
                 &store,
                 &mut cache,
                 &session,
                 &binding,
                 after.as_ref(),
-                ((known, partial), selectable_only.unwrap_or(false)),
+                (
+                    (known, partial),
+                    (surface, selectable_only.unwrap_or(false)),
+                ),
                 &current,
             )
         })

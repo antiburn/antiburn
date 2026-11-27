@@ -76,18 +76,20 @@ export const APP_SEARCH_CATALOG: readonly AppSearchResult[] = [
     aliases: [pane],
     target: { kind: "setting" as const, pane },
   })),
-  ...Object.entries(SETTINGS_SEARCH_TARGETS).map(([control, entry]) => ({
-    id: `settings:${entry.pane}:${control}`,
-    label: entry.label,
-    detail: `Settings · ${settingsPaneLabel(entry.pane)}`,
-    aliases: entry.aliases,
-    target: {
-      kind: "setting" as const,
-      control: control as SettingsControlId,
-    },
-    ...("platform" in entry ? { platform: entry.platform } : {}),
-    ...("feature" in entry ? { feature: entry.feature } : {}),
-  })),
+  ...Object.entries(SETTINGS_SEARCH_TARGETS)
+    .filter(([, entry]) => !("legacy" in entry))
+    .map(([control, entry]) => ({
+      id: `settings:${entry.pane}:${control}`,
+      label: entry.label,
+      detail: `Settings · ${settingsPaneLabel(entry.pane)}`,
+      aliases: entry.aliases,
+      target: {
+        kind: "setting" as const,
+        control: control as SettingsControlId,
+      },
+      ...("platform" in entry ? { platform: entry.platform } : {}),
+      ...("feature" in entry ? { feature: entry.feature } : {}),
+    })),
   ...Object.entries(CHECK_DEFINITIONS).map(([check, { label, aliases }]) => ({
     id: `check:${check}`,
     label,
