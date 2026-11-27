@@ -105,6 +105,16 @@
   border-radius: var(--radius-popover);
   background: var(--cloud-folder-list-fill);
 }
+/* Lift the compact status group above the optical center of the empty list. */
+.cloud-folder-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 0 16px 24px;
+  text-align: center;
+}
 /* Only the first empty load uses the session shimmer. */
 .cloud-shell .cloud-folder-loading.activity-row-title-shimmer {
   --activity-row-shimmer-highlight: color-mix(
@@ -449,11 +459,12 @@
   border-radius: inherit;
 }
 
-.cloud-screen-identity {
-  grid-template-rows: 1fr;
+.cloud-identity .cloud-invitation-card p {
+  text-wrap: pretty;
 }
-.cloud-screen-identity .cloud-footer {
-  display: none;
+
+.cloud-screen-identity .cloud-footer:has(.onboarding-actions:empty) {
+  visibility: hidden;
 }
 .cloud-identity-icon {
   border-radius: var(--radius-full);

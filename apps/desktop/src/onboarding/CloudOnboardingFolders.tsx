@@ -183,6 +183,7 @@ export function CloudFolderSyncControl({
   wrapWorkspaceLabel = false,
   workspaceLabel,
   needsWorkspaceChoice = false,
+  alwaysChooseWorkspace = false,
   onSelect,
 }: {
   label: string
@@ -200,11 +201,15 @@ export function CloudFolderSyncControl({
   workspaceLabel?: (workspace: CloudWorkspace) => string
   /** Ask for a destination when a checked draft has no workspace binding. */
   needsWorkspaceChoice?: boolean
+  alwaysChooseWorkspace?: boolean
   onSelect: (selected: boolean, destination?: string) => void
 }) {
   const unavailableChoice =
     selectedWorkspace && !workspaces?.some((workspace) => workspace.id === selectedWorkspace)
-  if (destinationId && ((workspaces?.length ?? 0) > 1 || unavailableChoice)) {
+  if (
+    alwaysChooseWorkspace ||
+    (destinationId && ((workspaces?.length ?? 0) > 1 || unavailableChoice))
+  ) {
     const value = needsWorkspaceChoice
       ? chooseWorkspace
       : selected
@@ -331,9 +336,8 @@ export function CloudProjectFolders({
             const target = targets?.[group.id]
             const unavailable =
               !!target && !workspaces?.some((workspace) => workspace.id === target)
-            const showPicker = !!destinationId && ((workspaces?.length ?? 0) > 1 || unavailable)
-            const selected = choices[group.id] ?? !showPicker
-            const selectedForSync = selected && (!showPicker || group.captureSupported === true)
+            const selectedForSync =
+              choices[group.id] === true && group.captureSupported === true
             const savedDestination = savedDestinations?.get(group.id)
             const ProjectIcon =
               group.isRepository || group.githubOrganization ? FolderGit2 : Folder
@@ -403,35 +407,26 @@ export function CloudProjectFolders({
                       : `Sync is already set up for ${savedDestination}. Manage it in Settings.`}
                   </span>
                 ) : (
-                  <div
-                    className={
-                      showPicker
-                        ? "cloud-folder-destination cloud-folder-picker relative"
-                        : "flex shrink-0 items-center"
-                    }
-                  >
-                    {showPicker && (
-                      <span
-                        className="cloud-folder-selection-check pointer-events-none absolute inset-y-0 left-0 grid w-3.5 place-items-center text-brand"
-                        data-selected={selectedForSync && !!target && !unavailable}
-                        aria-hidden
-                      >
-                        <Check size={14} />
-                      </span>
-                    )}
+                  <div className="cloud-folder-destination cloud-folder-picker relative">
+                    <span
+                      className="cloud-folder-selection-check pointer-events-none absolute inset-y-0 left-0 grid w-3.5 place-items-center text-brand"
+                      data-selected={selectedForSync && !!target && !unavailable}
+                      aria-hidden
+                    >
+                      <Check size={14} />
+                    </span>
                     <CloudFolderSyncControl
-                      label={`${showPicker ? "Sync destination for" : "Sync"} ${group.name}: ${group.path}`}
+                      label={`Sync destination for ${group.name}: ${group.path}`}
                       descriptionId={descriptionId}
                       selected={selectedForSync}
-                      disabled={disabled || (showPicker && !group.captureSupported)}
+                      disabled={disabled || !group.captureSupported}
                       workspaces={workspaces}
                       destinationId={destinationId}
                       selectedWorkspace={target}
                       workspaceLabel={cloudOnboardingDestinationLabel}
                       wrapWorkspaceLabel
-                      needsWorkspaceChoice={
-                        showPicker && selected && group.captureSupported === true && !target
-                      }
+                      alwaysChooseWorkspace
+                      needsWorkspaceChoice={selectedForSync && !target}
                       onSelect={(enabled, workspace) => onSelect(group.id, enabled, workspace)}
                     />
                   </div>

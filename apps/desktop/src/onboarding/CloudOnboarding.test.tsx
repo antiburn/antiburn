@@ -9,6 +9,7 @@ import {
   type CloudSnapshot,
 } from "../lib/cloud"
 import { CloudOnboarding, CloudProjectFolders } from "./CloudOnboarding"
+import type { InvitationReply } from "./cloudInvitationPort"
 import { localToolsFixture } from "./__tests__/cloudProjectFixtures"
 
 const analytics = vi.hoisted(() => ({ action: vi.fn(), view: vi.fn() }))
@@ -144,9 +145,7 @@ it("keeps sync wording for simulated accepted operations", async () => {
   )
   const sync = await screen.findByRole("button", { name: "Start syncing" })
   fireEvent.click(sync)
-  expect(
-    await screen.findByRole("heading", { name: "Sessions sync in the background" }),
-  ).toBeVisible()
+  expect(await screen.findByRole("heading", { name: "Syncing your sessions" })).toBeVisible()
   expect(screen.getByText("Syncing 1 folder")).toBeVisible()
   expect(screen.queryByText("Upload unavailable")).not.toBeInTheDocument()
   expect(screen.queryByText(/not repositories/)).not.toBeInTheDocument()
@@ -271,6 +270,53 @@ it("waits for sign-in verification after the browser returns", async () => {
   expect(continueLocally).toHaveClass("onboarding-secondary")
 })
 
+it.each<[string, Extract<InvitationReply, { kind: "list" }>["listing"], boolean]>([
+  ["verification required", { state: "check_required" }, false],
+  ["no matches", { state: "checked", invitations: [] }, false],
+  [
+    "confirmed invite",
+    {
+      state: "checked",
+      invitations: [
+        { id: "invite-1", workspace_name: "Acme Engineering", workspace_slug: "acme" },
+      ],
+    },
+    true,
+  ],
+])(
+  "looks up invitations automatically during Personal onboarding with %s",
+  async (_, listing, hasInvite) => {
+    const { port } = fixture({
+      invitationEnabled: true,
+      draft: { screen: "identity", folders: [] },
+    })
+    const invitationPort = vi.fn(async () => ({ kind: "list" as const, listing }))
+    await act(async () => {
+      render(
+        <CloudOnboarding
+          port={port}
+          invitationPort={invitationPort}
+          analytics={false}
+          onBack={vi.fn()}
+          onComplete={vi.fn()}
+        />,
+      )
+    })
+    expect(invitationPort).toHaveBeenCalledExactlyOnceWith("synthetic", { action: "list" })
+    expect(screen.getByRole("button", { name: "Select folders to sync" })).toBeEnabled()
+    expect(
+      screen.queryByRole("button", { name: /Check (for workspace invitations|in browser)/i }),
+    ).toBeNull()
+    if (hasInvite) {
+      expect(
+        screen.getByRole("button", { name: "Join workspace Acme Engineering" }),
+      ).toBeEnabled()
+    } else {
+      expect(screen.queryByRole("region", { name: "Workspace invitations" })).toBeNull()
+    }
+  },
+)
+
 it("requires sign-out and keeps the invitation warning through a new sign-in", async () => {
   const { port, emit } = fixture({
     invitationEnabled: true,
@@ -289,6 +335,7 @@ it("requires sign-out and keeps the invitation warning through a new sign-in", a
     kind: "attempt",
     id: "old-attempt",
     join: true,
+    invitation_id: "old-invite",
     state: "ready",
     workspace_id: null,
   })
@@ -325,7 +372,9 @@ it("requires sign-out and keeps the invitation warning through a new sign-in", a
       invitationEnabled: true,
     }),
   )
-  expect(await screen.findByRole("heading", { name: "You’re signed in" })).toBeVisible()
+  expect(
+    await screen.findByRole("heading", { name: "You’re signed in to antiburn" }),
+  ).toBeVisible()
   expect(screen.getByText(warning)).toBeVisible()
   await waitFor(() =>
     expect(invitationRequest).toHaveBeenCalledExactlyOnceWith("synthetic", { action: "list" }),
@@ -373,6 +422,7 @@ const projectGroups: readonly CloudProjectGroup[] = [
     ],
     sessionCount: 12,
     worktreeCount: 2,
+    captureSupported: true,
   },
   {
     id: "website",
@@ -381,35 +431,54 @@ const projectGroups: readonly CloudProjectGroup[] = [
     memberPaths: ["/Example/Website"],
     sessionCount: 1,
     worktreeCount: 0,
+    captureSupported: true,
   },
 ]
 
 it("keeps one existing-style row and selection control per project group", () => {
   const select = vi.fn()
-  render(<CloudProjectFolders groups={projectGroups} choices={{}} onSelect={select} />)
+  render(
+    <CloudProjectFolders
+      groups={projectGroups}
+      choices={{}}
+      workspaces={[{ id: "personal", name: "Personal", kind: "personal" }]}
+      destinationId="personal"
+      onSelect={select}
+    />,
+  )
   expect(screen.getByText("Studio")).toBeVisible()
   expect(screen.getByText("/Example/Studio")).toBeVisible()
   expect(screen.getByText(/12 sessions/)).toBeVisible()
   expect(screen.getByText("2 worktrees")).toBeVisible()
   expect(screen.getByText("1 session")).toBeVisible()
-  expect(screen.getAllByRole("switch")).toHaveLength(2)
-  for (const control of screen.getAllByRole("switch")) expect(control).toBeChecked()
+  expect(screen.getAllByRole("combobox")).toHaveLength(2)
+  for (const control of screen.getAllByRole("combobox"))
+    expect(control).toHaveDisplayValue("Don't sync")
   expect(select).not.toHaveBeenCalled()
   expect(screen.queryByText(/database|Claude source|OpenCode/i)).not.toBeInTheDocument()
   expect(screen.getByText("/Example/Studio")).toHaveAttribute("title", projectGroups[0]!.path)
-  fireEvent.click(screen.getByRole("switch", { name: "Sync Studio: /Example/Studio" }))
-  expect(select).toHaveBeenCalledExactlyOnceWith("studio", false, undefined)
+  fireEvent.change(
+    screen.getByRole("combobox", { name: "Sync destination for Studio: /Example/Studio" }),
+    {
+      target: { value: "personal" },
+    },
+  )
+  expect(select).toHaveBeenCalledExactlyOnceWith("studio", true, "personal")
 })
 
-it("preserves an explicit group opt-out while new groups show selected without a write", () => {
+it("preserves an explicit group opt-out while new groups default to Don't sync without a write", () => {
   const select = vi.fn()
   const choices = { studio: false }
   const { rerender } = render(
     <CloudProjectFolders groups={[projectGroups[0]!]} choices={choices} onSelect={select} />,
   )
   rerender(<CloudProjectFolders groups={projectGroups} choices={choices} onSelect={select} />)
-  expect(screen.getByRole("switch", { name: /Sync Studio:/ })).not.toBeChecked()
-  expect(screen.getByRole("switch", { name: /Sync Website:/ })).toBeChecked()
+  expect(
+    screen.getByRole("combobox", { name: /Sync destination for Studio:/ }),
+  ).toHaveDisplayValue("Don't sync")
+  expect(
+    screen.getByRole("combobox", { name: /Sync destination for Website:/ }),
+  ).toHaveDisplayValue("Don't sync")
   expect(select).not.toHaveBeenCalled()
 })
 
@@ -428,7 +497,7 @@ it("does not create child controls when worktrees or recorded CWD members change
       : project,
   )
   rerender(<CloudProjectFolders groups={updated} choices={{}} onSelect={select} />)
-  expect(screen.getAllByRole("switch")).toHaveLength(2)
+  expect(screen.getAllByRole("combobox")).toHaveLength(2)
   expect(screen.getByText("13 sessions")).toBeVisible()
   expect(screen.getByText("/Example/Studio")).toHaveAttribute("title", updated[0]!.path)
   expect(select).not.toHaveBeenCalled()

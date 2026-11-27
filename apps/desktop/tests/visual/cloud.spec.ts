@@ -5,16 +5,15 @@ async function openCloud(page: Page, state: string, theme = "light", scale = 100
   await page.setViewportSize({ width: 860, height: 620 })
   await page.emulateMedia({ colorScheme: theme as "light" | "dark", reducedMotion: "reduce" })
   await page.goto(`/tests/visual/?surface=cloud&cloud=${state}&theme=${theme}&scale=${scale}`)
-  await expect(page.getByRole("main", { name: "Antiburn sync setup" })).toBeVisible()
+  await expect(page.getByRole("main", { name: "Antiburn sync setup" })).toBeVisible({
+    timeout: 15_000,
+  })
   await expect(page.getByText("Checking sign-in availability…")).toHaveCount(0)
   await expect(page.locator(".cloud-shell")).toHaveCSS(
     "display",
     (await page.locator(".cloud-screen-folders").count()) ? "flex" : "grid",
   )
-  await expect(page.locator(".cloud-footer")).toHaveCSS(
-    "display",
-    ["identity", "identity_error"].includes(state) ? "none" : "flex",
-  )
+  await expect(page.locator(".cloud-footer")).toHaveCSS("display", "flex")
 }
 
 async function capture(page: Page, name: string) {
@@ -60,7 +59,9 @@ for (const theme of ["light", "dark"] as const) {
     await expect(page.getByRole("status")).toContainText("browser could not open")
     await page.getByRole("button", { name: "Learn more", exact: true }).click()
     await expect(page.getByRole("status")).toBeEmpty()
-    await expect(page.getByRole("heading", { name: "You’re signed in" })).toHaveCount(0)
+    await expect(
+      page.getByRole("heading", { name: "You’re signed in to antiburn" }),
+    ).toHaveCount(0)
     for (const state of [
       "auth",
       "opening",
@@ -72,7 +73,9 @@ for (const theme of ["light", "dark"] as const) {
       "credential_failed",
     ]) {
       await openCloud(page, state, theme)
-      await expect(page.getByRole("heading", { name: "You’re signed in" })).toHaveCount(0)
+      await expect(
+        page.getByRole("heading", { name: "You’re signed in to antiburn" }),
+      ).toHaveCount(0)
       await expect(
         page.getByRole("button", { name: "Start syncing", exact: true }),
       ).toHaveCount(0)
@@ -103,18 +106,36 @@ for (const theme of ["light", "dark"] as const) {
 
   test(`verified identity and local folder choice in ${theme}`, async ({ page }) => {
     await openCloud(page, "identity", theme)
-    await expect(page.getByRole("heading", { name: "You’re signed in" })).toBeVisible()
+    await expect(
+      page.getByRole("heading", { name: "You’re signed in to antiburn" }),
+    ).toBeVisible()
+    const primary = page.getByRole("button", { name: "Select folders to sync", exact: true })
+    await expect(primary).toBeVisible()
+    await expect(page.getByRole("button", { name: "Back", exact: true })).toBeVisible()
+    await expect(page.getByText("Next, select which folders to sync")).toHaveCount(0)
+    await expect(page.getByText("Uploads begin when you click Start syncing.")).toHaveCount(0)
+    await expect(page.getByRole("region", { name: "Workspace invitations" })).toHaveCount(0)
+    await expect(
+      page.getByRole("button", { name: "Check for workspace invitations" }),
+    ).toBeVisible()
+    await expect(page.locator(".cloud-identity-icon img")).toBeVisible()
+    expect((await primary.boundingBox())!.x + (await primary.boundingBox())!.width).toBeCloseTo(
+      820,
+      0,
+    )
     await capture(page, `${theme}-identity`)
     await openCloud(page, "folders", theme)
-    await expect(page.getByRole("switch")).toHaveCount(2)
-    await expect(page.getByRole("switch").first()).toBeChecked()
+    const destinations = page.getByRole("combobox", { name: /Sync destination for/ })
+    await expect(destinations).toHaveCount(2)
+    await expect(destinations.first()).toHaveValue("")
+    await expect(destinations.last()).toHaveValue("")
     await expect(page.locator(".cloud-folder-count").first()).toContainText("128 sessions")
-    await expect(page.getByRole("button", { name: "Start syncing", exact: true })).toBeEnabled()
-    await page.getByRole("switch").first().click()
-    await expect(page.getByRole("switch").first()).not.toBeChecked()
-    await expect(page.getByRole("button", { name: "Start syncing", exact: true })).toBeEnabled()
-    await expect(page.getByRole("switch")).toHaveCount(2)
-    await expect(page.getByRole("switch").last()).toBeChecked()
+    const start = page.getByRole("button", { name: "Start syncing", exact: true })
+    await expect(start).toBeDisabled()
+    await destinations.first().selectOption({ label: "Personal" })
+    await expect(start).toBeEnabled()
+    await destinations.first().selectOption({ label: "Don't sync" })
+    await expect(start).toBeDisabled()
     await expect(page.getByRole("button", { name: "Not now", exact: true })).toHaveCount(0)
     await capture(page, `${theme}-folders`)
     await openCloud(page, "complete", theme)
@@ -127,7 +148,7 @@ for (const theme of ["light", "dark"] as const) {
     await page.getByRole("button", { name: "Done", exact: true }).click()
     await expect(page.locator("body")).toHaveAttribute("data-completed", "true")
     await openCloud(page, "empty", theme)
-    await expect(page.getByText(/No project folders found/)).toBeVisible()
+    await expect(page.getByText("No folders available to sync", { exact: true })).toBeVisible()
     await expect(
       page.getByRole("button", { name: "Start syncing", exact: true }),
     ).toBeDisabled()
@@ -138,6 +159,7 @@ for (const theme of ["light", "dark"] as const) {
     for (const state of ["accepted", "partial", "syncing", "failed", "ambiguous"] as const) {
       await openCloud(page, state, theme)
       await expect(page.getByRole("checkbox")).toHaveCount(0)
+      await page.getByRole("combobox").first().selectOption({ label: "Personal" })
       await page.getByRole("button", { name: "Start syncing", exact: true }).click()
       await expect(page.locator(".cloud-screen-complete")).toBeVisible()
       await expect(page.getByRole("button", { name: "Check status", exact: true })).toHaveCount(
@@ -218,19 +240,19 @@ test("Cloud Dev walkthrough signs in and syncs simulated folders", async ({ page
   await openCloud(page, "dev-walkthrough")
   await page.getByRole("button", { name: "Sign in with GitHub", exact: true }).click()
   await expect(page.getByRole("button", { name: "Cancel sign-in", exact: true })).toBeVisible()
-  await expect(page.getByRole("heading", { name: "You’re signed in" })).toBeVisible()
   await expect(
-    page.getByRole("heading", { name: "Choose what to sync", exact: true }),
+    page.getByRole("heading", { name: "You’re signed in to antiburn" }),
   ).toBeVisible()
-  await expect(page.getByRole("switch").first()).toBeChecked()
+  await expect(
+    page.getByRole("heading", { name: "Choose what to sync to antiburn", exact: true }),
+  ).toBeVisible()
+  const destination = page.getByRole("combobox").first()
+  await expect(destination).toHaveValue("")
+  await destination.selectOption({ label: "Personal" })
   await expect(page.getByRole("checkbox")).toHaveCount(0)
   await page.getByRole("button", { name: "Start syncing", exact: true }).click()
-  await expect(
-    page.getByRole("heading", { name: "Sessions sync in the background" }),
-  ).toBeVisible()
-  await expect(
-    page.getByText(/Background sync enabled|Sessions syncing/, { exact: true }),
-  ).toBeVisible()
+  await expect(page.getByRole("heading", { name: "Syncing your sessions" })).toBeVisible()
+  await expect(page.getByText("Syncing to Personal", { exact: true })).toBeVisible()
   await expect(page.getByText("Local tools ready", { exact: true })).toBeVisible()
   await expect(page.getByText("CLI tested · Skill installed", { exact: true })).toBeVisible()
   await expect(page.locator(".cloud-sync-dot.is-syncing")).toHaveCount(1)
@@ -243,14 +265,13 @@ test("prototype completion indicators pulse only for active sync", async ({ page
   for (const theme of ["light", "dark"]) {
     await openCloud(page, "dev-walkthrough", theme)
     await page.getByRole("button", { name: "Sign in with GitHub", exact: true }).click()
+    await page.getByRole("combobox").first().selectOption({ label: "Personal" })
     await page.getByRole("button", { name: "Start syncing", exact: true }).click()
     await page.emulateMedia({ reducedMotion: "no-preference" })
     const dot = page.locator(".cloud-sync-dot")
     await expect(dot).toHaveCSS("animation-name", "cloud-sync-pulse")
     await expect(dot).toHaveCSS("animation-duration", "2s")
-    await expect(
-      page.getByText(/Background sync enabled|Sessions syncing/, { exact: true }),
-    ).toBeVisible()
+    await expect(page.getByText("Syncing to Personal", { exact: true })).toBeVisible()
     await expect(page.locator(".cloud-agent-tick")).toBeVisible()
     await capture(page, `${theme}-prototype-syncing`)
     await page.emulateMedia({ reducedMotion: "reduce" })
@@ -265,7 +286,7 @@ test("failed identity handoff remains retryable", async ({ page }) => {
   await openCloud(page, "identity_error")
   await expect(page.getByRole("alert")).toBeVisible()
   await page.getByRole("button", { name: "Try again", exact: true }).click()
-  await expect(page.getByRole("switch")).toHaveCount(2)
+  await expect(page.getByRole("combobox")).toHaveCount(2)
 })
 
 test("grouped folders and full-content consent fit the desktop setup window", async ({
@@ -283,12 +304,39 @@ test("grouped folders and full-content consent fit the desktop setup window", as
   ).toBeInViewport()
   await expect(page.locator("footer p")).toHaveCount(0)
   const selection = page.getByRole("status", { name: "Sync selection" })
-  await expect(selection).toContainText(/\d+ folders? selected \d+ to Personal/)
+  await expect(selection).toHaveText("0 folders selected")
+  await page.getByRole("combobox").first().selectOption({ label: "Personal" })
+  await expect(selection).toContainText("1 folder selected")
+  await expect(selection).toContainText("1 to Personal")
   expect((await selection.boundingBox())!.y).toBeLessThan(
     (await page.locator("footer").boundingBox())!.y,
   )
   await expect(page.getByRole("button", { name: "Start syncing", exact: true })).toBeEnabled()
   await expect(page.getByRole("button", { name: /Remove/ })).toHaveCount(0)
+})
+
+test("Team sync keeps the folder list and primary button bounds during confirmation", async ({
+  page,
+}) => {
+  await openCloud(page, "dev-folders", "dark")
+  const folders = page.getByRole("region", { name: "Project folders" })
+  const start = page.getByRole("button", { name: "Start syncing", exact: true })
+  await expect(page.getByRole("combobox", { name: /Sync destination for Studio/ })).toHaveValue(
+    "cloud-dev-team",
+  )
+  await expect(start).toBeEnabled()
+  const folderBounds = await folders.boundingBox()
+  const buttonBounds = await start.boundingBox()
+  expect(folderBounds).not.toBeNull()
+  expect(buttonBounds).not.toBeNull()
+
+  await start.click()
+  const starting = page.getByRole("button", { name: "Starting sync…", exact: true })
+  await expect(starting).toBeDisabled()
+  await expect(starting.locator("svg")).toBeVisible()
+  await expect(page.getByText("Confirming folder sync…")).toHaveCount(0)
+  expect(await folders.boundingBox()).toEqual(folderBounds)
+  expect(await starting.boundingBox()).toEqual(buttonBounds)
 })
 
 test("sync footer actions align with the Cloud intro", async ({ page }) => {
@@ -328,9 +376,41 @@ test("ongoing discovery shows one status below the list at each window height", 
   await expect(status).toBeInViewport()
   await expect(status).toHaveCount(1)
 
+  await page.getByRole("combobox").first().selectOption({ label: "Personal" })
   await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:finish-discovery")))
   await expect(status).toHaveCount(0)
   await expect(page.getByRole("button", { name: "Start syncing", exact: true })).toBeEnabled()
+})
+
+test("all empty folder states use one centered panel", async ({ page }) => {
+  await openCloud(page, "dev-folders-checking")
+  const panel = page.locator(".cloud-folder-empty")
+  const heading = panel.getByRole("status")
+  await expect(heading).toHaveText("Checking folders…")
+  await expect(heading.locator(".cloud-folder-loading")).toHaveCount(1)
+  const initialPanel = (await panel.boundingBox())!
+  const status = (await heading.boundingBox())!
+  expect(status.x + status.width / 2).toBeCloseTo(initialPanel.x + initialPanel.width / 2, 0)
+  expect(status.y + status.height / 2).toBeLessThan(initialPanel.y + initialPanel.height / 2)
+  const back = (await page.getByRole("button", { name: "Back", exact: true }).boundingBox())!
+
+  await openCloud(page, "dev-folders-retry-empty")
+  await expect(heading).toHaveText("Couldn’t check folders.")
+  const retry = panel.getByRole("button", { name: "Retry folder check", exact: true })
+  await expect(retry).toBeEnabled()
+  await retry.click()
+  await expect(heading).toHaveText("Checking folders…")
+  await expect(heading.locator(".cloud-folder-loading")).toHaveCount(0)
+  await expect(retry).toHaveCount(0)
+  expect(await panel.boundingBox()).toEqual(initialPanel)
+
+  await openCloud(page, "dev-empty")
+  await expect(heading).toHaveText("No folders available to sync")
+  await expect(page.getByRole("button", { name: "Start syncing" })).toBeDisabled()
+  expect(await panel.boundingBox()).toEqual(initialPanel)
+  expect(await page.getByRole("button", { name: "Back", exact: true }).boundingBox()).toEqual(
+    back,
+  )
 })
 
 test("the orange folder retry uses hover color and leaves a single progress message", async ({
@@ -468,7 +548,7 @@ test("the sync check animates once each time a folder becomes selected", async (
   expect(opacity[3]).toBe(1)
 })
 
-test("keyboard folder choices stay local until an explicit Start", async ({ page }) => {
+test("folder destination choices stay local until an explicit Start", async ({ page }) => {
   await openCloud(page, "folders")
   await expect(
     page.locator(".cloud-folder-row details, .cloud-folder-row summary"),
@@ -483,12 +563,11 @@ test("keyboard folder choices stay local until an explicit Start", async ({ page
   await expect(page.locator(".ui-tooltip")).toHaveAttribute("data-side", "bottom")
   await page.keyboard.press("Escape")
   await expect(tooltip).toHaveCount(0)
-  const folder = page.getByRole("switch").first()
-  await folder.focus()
-  await folder.press("Space")
-  await expect(folder).not.toBeChecked()
+  const folder = page.getByRole("combobox", { name: /Sync destination for Studio/ })
+  await expect(folder).toHaveValue("")
+  await folder.selectOption({ label: "Personal" })
   await expect(folder).toHaveAccessibleDescription(/128 sessions/)
-  await expect(page.getByRole("switch")).toHaveCount(2)
+  await expect(page.getByRole("combobox")).toHaveCount(2)
   await expect(page.getByRole("checkbox")).toHaveCount(0)
   await expect(page.getByRole("button", { name: "Start syncing", exact: true })).toBeEnabled()
 })
@@ -800,8 +879,8 @@ for (const theme of ["light", "dark"] as const) {
       await capture(page, `${theme}-${state}`)
       if (state === "folders-empty-paged") {
         await page.getByRole("button", { name: "Load more folders" }).click()
-        await expect(page.getByRole("switch")).toHaveCount(2)
-        await expect(page.getByRole("button", { name: "Start syncing" })).toBeEnabled()
+        await expect(page.getByRole("combobox")).toHaveCount(2)
+        await expect(page.getByRole("button", { name: "Start syncing" })).toBeDisabled()
       }
     }
   })
@@ -930,17 +1009,17 @@ for (const theme of ["light", "dark"] as const) {
       expect((await rows.first().boundingBox())!.height).toBeLessThanOrEqual(74)
       const row = rows.nth(1)
       const rowBox = (await row.boundingBox())!
-      const switchBox = (await row.getByRole("switch").boundingBox())!
+      const pickerBox = (await row.getByRole("combobox").boundingBox())!
       const inset = await row.evaluate((element) =>
         parseFloat(getComputedStyle(element, "::before").insetInlineEnd),
       )
-      expect(rowBox.x + rowBox.width - switchBox.x - switchBox.width).toBeCloseTo(inset, 0)
-      expect(switchBox.y + switchBox.height / 2).toBeCloseTo(rowBox.y + rowBox.height / 2, 0)
+      expect(rowBox.x + rowBox.width - pickerBox.x - pickerBox.width).toBeCloseTo(inset, 0)
+      expect(pickerBox.y + pickerBox.height / 2).toBeCloseTo(rowBox.y + rowBox.height / 2, 0)
       const metadata = rows.first().locator("[id^='cloud-folder-']")
       await expect(metadata).toContainText("~/dev/API")
       await expect(rows.locator("details, summary, ul")).toHaveCount(0)
-      await expect(page.getByRole("status", { name: "Sync selection" })).toContainText(
-        "8 folders selected 8 to Personal",
+      await expect(page.getByRole("status", { name: "Sync selection" })).toHaveText(
+        "0 folders selected",
       )
       const name = rows.first().locator("strong")
       const path = metadata.locator("span[title]").first()

@@ -11,8 +11,9 @@ use crate::store::{
     cloud_capture::{
         SourceKind, SourceSelection,
         sync::{
-            Job, JobState, MAX_RECORDED_PROJECT_PATH_BYTES, ONGOING_CONSENT_VERSION, Policy,
-            ProjectSelection, SourceObservation,
+            Job, JobState, MAX_RECORDED_PROJECT_PATH_BYTES, MAX_SYNC_PROJECT_BINDINGS,
+            MAX_SYNC_PROJECT_PATHS, MAX_SYNC_SOURCE_ROOTS, ONGOING_CONSENT_VERSION, Policy,
+            ProjectSelection, SourceObservation, check_project_binding_limits,
         },
     },
 };
@@ -2920,7 +2921,10 @@ fn read_sync_status(app: &tauri::AppHandle, verify_teams: bool) -> Result<Status
 
 fn selected_sources(folders: &[Folder]) -> Result<Vec<SourceSelection>, String> {
     let roots = capture::selected_roots(folders);
-    if roots.is_empty() || roots.len() > 100 || roots.windows(2).any(|pair| pair[0] == pair[1]) {
+    if roots.is_empty()
+        || roots.len() > MAX_SYNC_SOURCE_ROOTS
+        || roots.windows(2).any(|pair| pair[0] == pair[1])
+    {
         return Err("Choose valid session sources before confirming Cloud sync.".into());
     }
     let provider_roots = if roots.iter().any(|root| root.source_kind.is_codex_or_pi()) {
@@ -3096,14 +3100,17 @@ pub(crate) async fn cloud_enable_sync(
             let personal = engine
                 .session()
                 .is_some_and(|session| binding.matches(session));
+            if consent.selected_sources.len() > MAX_SYNC_SOURCE_ROOTS
+                || check_project_binding_limits(consent.projects.iter()).is_err()
+            {
+                return Err("This selection includes too many folders and linked worktrees. Select fewer folders and try again.".into());
+            }
             if consent.version != ONGOING_CONSENT_VERSION
                 || !consent.full_content
                 || !consent.ongoing
                 || consent.attachments
                 || consent.selected_sources.is_empty()
-                || consent.selected_sources.len() > 100
                 || consent.projects.is_empty()
-                || consent.projects.len() > 100
                 || serde_json::to_vec(&consent.project_choices)
                     .map_err(|_| "Could not read confirmed project choices.")?
                     .len()
@@ -3119,7 +3126,10 @@ pub(crate) async fn cloud_enable_sync(
                 consent
                     .projects
                     .iter()
-                    .map(|project| Path::new(&project.project_path).to_owned())
+                    .map(|project| &project.project_path)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .map(|path| Path::new(path).to_owned())
                     .collect(),
             )
             .map_err(|_| "Choose existing project directories without path aliases.")?;
@@ -3285,7 +3295,7 @@ pub(crate) async fn cloud_reapprove_team_sync(
         additions,
     } = confirmation;
     if folder_paths.is_empty()
-        || folder_paths.len() > 100
+        || folder_paths.len() > MAX_SYNC_PROJECT_PATHS
         || !folder_paths
             .iter()
             .all(|path| crate::store::cloud_capture::sync::valid_project_path(path))
@@ -3297,9 +3307,9 @@ pub(crate) async fn cloud_reapprove_team_sync(
     if confirmed_paths.len() != count {
         return Err("Reload the saved Team folders before confirming.".into());
     }
-    if additions.len() > 100
+    if additions.len() > MAX_SYNC_PROJECT_PATHS
         || additions.values().any(Vec::is_empty)
-        || additions.values().map(Vec::len).sum::<usize>() > 100
+        || additions.values().map(Vec::len).sum::<usize>() > MAX_SYNC_PROJECT_BINDINGS
     {
         return Err("Choose fewer Team folders and try again.".into());
     }
@@ -3346,7 +3356,10 @@ pub(crate) async fn cloud_reapprove_team_sync(
                 antiburn_cloud_capture::ProjectSelection::new(
                     projects
                         .iter()
-                        .map(|project| Path::new(&project.project_path).to_owned())
+                        .map(|project| &project.project_path)
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .map(|path| Path::new(path).to_owned())
                         .collect(),
                 )
                 .map_err(|_| "Choose existing project directories without path aliases.")?;
@@ -3458,8 +3471,8 @@ pub(crate) async fn cloud_set_sync_project(
         || !group_key
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-        || change.projects.len() > 100
-        || change.folder_paths.len() > 100
+        || check_project_binding_limits(change.projects.iter()).is_err()
+        || change.folder_paths.len() > MAX_SYNC_PROJECT_PATHS
         || !change
             .folder_paths
             .iter()
@@ -3587,7 +3600,10 @@ pub(crate) async fn cloud_set_sync_project(
                 antiburn_cloud_capture::ProjectSelection::new(
                     projects
                         .iter()
-                        .map(|project| Path::new(&project.project_path).to_owned())
+                        .map(|project| &project.project_path)
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .map(|path| Path::new(path).to_owned())
                         .collect(),
                 )
                 .map_err(|_| "Choose existing project directories without path aliases.")?;

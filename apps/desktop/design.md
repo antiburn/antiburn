@@ -1107,6 +1107,28 @@ Notes for what isn't expressible as a token:
   links and an Agent settings action. Memories shows a file count once known; omit it
   before the first successful read and until onboarding completes. Settings stays
   disabled during onboarding, including its keyboard shortcut.
+- **Cloud sign-in confirmation** — align Back to the leading edge of the shared
+  onboarding footer and the completion actions to the trailing edge. Let the
+  primary action name the next step. Use a quiet `surface-card` with
+  `rounded-popover` and a common width for discovery, join, verification, and
+  success. Look up invitations automatically in signed-in onboarding. Show
+  Join workspace for confirmed invitations. If a lookup needs verification
+  to discover invitations, keep the manual check in Cloud Settings.
+  In Cloud Dev discovery previews, center the invitation check and its
+  external-link icon in a titleless card. Show the spinner and plain waiting
+  text in the same row. Show a spinner and browser verification status in
+  the Join workspace button if verification is needed for the selected invite.
+  Resume the selected join after proof and keep a cancel action during verification.
+  Keep the rounded-square workspace initials, workspace name, and trailing
+  action in a shared row. Align supporting copy and text actions to the card inset.
+  Restore focus when an invitation action disappears. Show the account icon
+  until the GitHub avatar loads.
+- **Folder sync confirmation** — put the pending label and spinner inside the
+  Start button for Personal, Team, and mixed selections. Reserve the button width
+  in both states and keep the folder list in place. Show the Personal limit in
+  the folder status while the selection exceeds it. After Personal choices are
+  saved, show the destination alongside the independent local tools status in
+  the completion footer.
 - **Onboarding docking** — completed step cards share a view-transition name with their
   sidebar destination and shrink into that row. Checks and its result dock into Checks.
   Each step after Welcome has Back; Back changes the visible step without restarting
@@ -2075,9 +2097,11 @@ Grouped Cloud folder rows use a 52px minimum height, 6px vertical padding, a 20p
 folder icon, session count, and a destination control. The list fills the available height and
 scrolls above pinned actions. It has no per-row remove button or Not now footer
 action. Desktop counts use known repository metadata; unavailable counts are
-explicit. Start syncing moves directly to completion without waiting for
-acceptance. Done stays available during background preparation, submission and
-reconciliation; no separate sync or recovery screen is shown.
+explicit. Start syncing shows completion when at least one destination confirms
+the folder choices. Uploads continue in the background. If another destination
+fails, completion names it and offers Review remaining folders. The picker keeps
+the failed choices and shows saved destinations as read-only. Done is available
+on completion.
 
 Project selection uses one row and one selection control per desktop project group.
 The row shows its name, main path, distinct-session count, and worktree count.
@@ -2095,9 +2119,8 @@ Desktop evidence owns
 grouping and recorded project/CWD paths, including CWD changes during a session;
 provider database paths and file paths in tool calls are not project membership.
 Desktop captures preserve the provider's native session format, such as Claude JSONL.
-New onboarding groups default to selected with only Personal available. With
-multiple destinations, a fresh group can suggest Team when there is one
-verified GitHub organization match. A compact pill beside the repository name
+New onboarding groups default to “Don’t sync.” A fresh group can suggest a Team
+when there is one verified GitHub organization match. A compact pill beside the repository name
 pairs the GitHub mark with the uniquely matched team's name. The mark sits
 0.5px below geometric center to align optically with the text. The tooltip
 explains the organization match and, while the automatic choice is active,
@@ -2113,12 +2136,14 @@ and Checks. Restoring these choices never uses
 provider-file preferences or grants access to new paths. A policy without saved
 choice history requires one review before the user updates it.
 
-Onboarding checks bounded pages automatically. A stable footer beneath the list
-shows the initial loading shimmer, then steady progress text and the number of
-selectable folders found. Retry folder check is an orange text action with a
-color change on hover and a 40px minimum hit area. Only the folder discovery
-status appears while a retry runs. Folder errors preserve the confirmed
-destination summary. Newly verified rows appear while existing choices remain
+Onboarding checks bounded pages automatically. An empty list centers its status
+slightly above the midpoint. Checking folders… shimmers on the initial check
+and uses steady text during a retry. The same space shows a first-check error
+with its retry action, or a completed empty result. Once rows appear, the
+footer shows steady progress and the number of selectable folders found.
+Retry folder check is an orange text action with a color change on hover and
+a 40px minimum hit area. Folder errors preserve the confirmed destination
+summary. Newly verified rows appear while existing choices remain
 editable.
 The session count uses the MessageSquare icon. Openable local paths act as
 file-manager controls with a color fade after a 100ms hover delay and immediate
@@ -2139,7 +2164,9 @@ and the list starts 24px below the header copy. The recessed list mixes 65%
 `onboarding-paper` with 12% black in
 dark mode, with rounded corners and no outer stroke. Row
 dividers use 65% onboarding-edge and align with the 16px content insets.
-Personal-only switches use their intrinsic width and align with the trailing row inset.
+Editable onboarding rows always use the destination dropdown, including when Personal
+is the only workspace. A destination that becomes unavailable stays visible until the
+user chooses an eligible destination or “Don’t sync.”
 Each scroll edge fades only while more rows
 extend past that edge. Each destination control has an accessible label.
 Pickers and the selection summary use Personal and

@@ -20,6 +20,12 @@ pub(crate) const ONGOING_CONSENT_VERSION: &str = "desktop-project-sync-v1";
 pub(crate) const MAX_ACTIVE_JOBS: usize = 128;
 /// Keep frozen routing evidence within the existing job and discovery budgets.
 pub(crate) const MAX_RECORDED_PROJECT_PATH_BYTES: usize = 8192;
+/// Bound the provider roots in a saved policy.
+pub(crate) const MAX_SYNC_SOURCE_ROOTS: usize = 100;
+/// Match the capture limit for distinct exact project directories.
+pub(crate) const MAX_SYNC_PROJECT_PATHS: usize = 100;
+/// Bound exact provider-root and project-directory pairs in a saved policy.
+pub(crate) const MAX_SYNC_PROJECT_BINDINGS: usize = 512;
 const MAX_SOURCES: u64 = 16_384;
 const MAX_JOBS: u64 = 32_768;
 
@@ -57,6 +63,31 @@ pub(crate) struct ProjectSelection {
     pub source_kind: SourceKind,
     pub source_path: String,
     pub project_path: String,
+}
+
+/// Check the exact bindings and distinct paths without normalizing path aliases.
+pub(crate) fn check_project_binding_limits<'a>(
+    projects: impl ExactSizeIterator<Item = &'a ProjectSelection>,
+) -> Result<()> {
+    ensure!(
+        projects.len() <= MAX_SYNC_PROJECT_BINDINGS,
+        "Cloud project bindings exceed the policy limit"
+    );
+    let mut paths = BTreeSet::new();
+    let mut roots = BTreeSet::new();
+    for project in projects {
+        paths.insert(&project.project_path);
+        roots.insert((project.source_kind, &project.source_path));
+    }
+    ensure!(
+        paths.len() <= MAX_SYNC_PROJECT_PATHS,
+        "Cloud project directories exceed the policy limit"
+    );
+    ensure!(
+        roots.len() <= MAX_SYNC_SOURCE_ROOTS,
+        "Cloud source roots exceed the policy limit"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -250,7 +281,7 @@ impl Job {
                 && self.identity.source_id.len() <= 512
                 && !self.identity.source_id.chars().any(char::is_control)
                 && valid_project_path(&self.project_path)
-                && self.project_folders.len() <= 100
+                && self.project_folders.len() <= MAX_SYNC_PROJECT_PATHS
                 && self
                     .project_folders
                     .iter()
@@ -518,10 +549,7 @@ fn append_cloud_projects(
     policy.projects.extend(projects.iter().cloned());
     policy.projects.sort();
     policy.projects.dedup();
-    ensure!(
-        policy.projects.len() <= 100,
-        "Choose bounded Cloud projects"
-    );
+    check_project_binding_limits(policy.projects.iter())?;
     let roots: BTreeSet<_> = projects
         .iter()
         .map(|project| SourceSelection {
@@ -535,7 +563,10 @@ fn append_cloud_projects(
             .iter()
             .any(|existing| existing.source_kind == root.source_kind && existing.path == root.path)
         {
-            ensure!(policy.roots.len() < 100, "Choose bounded Cloud sources");
+            ensure!(
+                policy.roots.len() < MAX_SYNC_SOURCE_ROOTS,
+                "Choose bounded Cloud sources"
+            );
             policy.roots.push(source_scope(
                 transaction,
                 &policy.account_id,
@@ -645,7 +676,8 @@ impl Store {
                         .as_deref()
                         .is_none_or(valid_membership_generation)
                     && policy.team_grant_id.as_deref().is_none_or(safe_id)
-                    && policy.projects.len() <= 100
+                    && policy.roots.len() <= MAX_SYNC_SOURCE_ROOTS
+                    && check_project_binding_limits(policy.projects.iter()).is_ok()
                     && policy
                         .projects
                         .iter()
@@ -759,7 +791,8 @@ impl Store {
                 && valid_resource_origin(issuer)
                 && policy.needs_team_membership(generation)
                 && !confirmed_paths.is_empty()
-                && policy.projects.len() <= 100
+                && policy.roots.len() <= MAX_SYNC_SOURCE_ROOTS
+                && check_project_binding_limits(policy.projects.iter()).is_ok()
                 && policy
                     .projects
                     .iter()
@@ -823,13 +856,11 @@ impl Store {
             "Cloud service origin is invalid"
         );
         ensure!(
-            !roots.is_empty() && roots.len() <= 100,
+            !roots.is_empty() && roots.len() <= MAX_SYNC_SOURCE_ROOTS,
             "Choose bounded Cloud sources"
         );
-        ensure!(
-            !projects.is_empty() && projects.len() <= 100,
-            "Choose bounded Cloud projects"
-        );
+        ensure!(!projects.is_empty(), "Choose bounded Cloud projects");
+        check_project_binding_limits(projects.iter())?;
         ensure!(
             roots.windows(2).all(|pair| pair[0] < pair[1]),
             "Cloud sources must be unique and sorted"

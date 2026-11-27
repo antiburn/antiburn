@@ -1,4 +1,5 @@
 /** Isolated synthetic Cloud views for browser evidence, with no desktop credentials or source I/O. */
+import avatar from "../../src/assets/cloud-dev-avatar.jpg"
 import { createCloudDevPort, isCloudDevScenario } from "../../src/onboarding/cloudDevPort"
 import { CloudOnboarding } from "../../src/onboarding/CloudOnboarding"
 import { useState, useSyncExternalStore } from "react"
@@ -77,7 +78,10 @@ export function cloudFixture(name: string): CloudPort {
         : name === "marketing_failed"
           ? "browser_failed"
           : (name as CloudSnapshot["status"]),
-    identity: authenticated ? { id: "synthetic", login: "example" } : null,
+    identity: authenticated
+      ? { id: "synthetic", login: "example", ...(name === "identity" && { avatar }) }
+      : null,
+    invitationEnabled: name === "identity",
     destination: authenticated
       ? { id: "synthetic-personal", name: "Personal", kind: "personal" }
       : null,

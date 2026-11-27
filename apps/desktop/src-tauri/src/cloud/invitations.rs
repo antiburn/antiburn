@@ -135,6 +135,7 @@ pub(crate) enum Reply {
     Attempt {
         id: String,
         join: bool,
+        invitation_id: Option<String>,
         state: State,
         workspace_id: Option<String>,
         workspace_name: Option<String>,
@@ -157,7 +158,7 @@ pub(crate) enum Reply {
 pub(super) struct Pending {
     id: String,
     generation: u64,
-    join: bool,
+    invitation_id: Option<String>,
     workspace_name: Option<String>,
     workspace_slug: Option<String>,
     deadline: Instant,
@@ -175,12 +176,13 @@ impl Pending {
         if self.uncertain {
             return Reply::Uncertain {
                 id: self.id.clone(),
-                join: self.join,
+                join: self.invitation_id.is_some(),
             };
         }
         Reply::Attempt {
             id: self.id.clone(),
-            join: self.join,
+            join: self.invitation_id.is_some(),
+            invitation_id: self.invitation_id.clone(),
             state: self.state,
             workspace_id: self.workspace_id.clone(),
             workspace_name: self.workspace_name.clone(),
@@ -242,7 +244,8 @@ pub(crate) async fn cloud_invitations(
         let uncertain = pending
             .as_ref()
             .filter(|attempt| attempt.generation == generation && attempt.uncertain);
-        let warn = reauth_required && uncertain.is_some_and(|attempt| attempt.join);
+        let warn =
+            reauth_required && uncertain.is_some_and(|attempt| attempt.invitation_id.is_some());
         let warning_changed = warn && !engine.invitation_result_unconfirmed;
         engine.invitation_result_unconfirmed |= warn;
         let uncertain = uncertain.is_some();
@@ -331,12 +334,12 @@ fn run_action(
             let attempt = Pending {
                 id: created.id,
                 generation,
-                join: invitation_id.is_some(),
                 // Display labels cannot change the invitation ID sent to the service.
                 workspace_name: workspace_name
                     .filter(|name| invitation_id.is_some() && valid_workspace_name(name)),
                 workspace_slug: workspace_slug
                     .filter(|slug| invitation_id.is_some() && valid_label(slug, 256)),
+                invitation_id,
                 deadline,
                 state: State::Waiting,
                 workspace_id: None,

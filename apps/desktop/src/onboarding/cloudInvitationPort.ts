@@ -36,6 +36,7 @@ export type InvitationReply =
       kind: "attempt"
       id: string
       join: boolean
+      invitation_id: string | null
       state: InvitationState
       workspace_id: string | null
       workspace_name?: string | null

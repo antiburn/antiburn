@@ -24,6 +24,8 @@ it("keeps path and counts below the repository name with exact raw path descript
       groups={[group]}
       choices={{}}
       homeDirectory="/Users/avery"
+      workspaces={[{ id: "personal", kind: "personal", name: "Personal" }]}
+      destinationId="personal"
       onSelect={select}
     />,
   )
@@ -36,7 +38,7 @@ it("keeps path and counts below the repository name with exact raw path descript
   expect(summary).toHaveTextContent("2 worktrees")
   expect(path).toHaveAttribute("title", group.path)
   expect(summary).toHaveAccessibleDescription(`${group.path} · 47 sessions · 2 worktrees`)
-  expect(screen.getByRole("switch")).toHaveAccessibleDescription(
+  expect(screen.getByRole("combobox")).toHaveAccessibleDescription(
     expect.stringContaining("47 sessions"),
   )
   expect(document.querySelector("details, summary")).toBeNull()
@@ -47,8 +49,8 @@ it("keeps path and counts below the repository name with exact raw path descript
   ).not.toBeInTheDocument()
   expect(screen.queryByText("/Users/jordan/shared/studio-review")).not.toBeInTheDocument()
   expect(select).not.toHaveBeenCalled()
-  fireEvent.click(screen.getByRole("switch"))
-  expect(select).toHaveBeenCalledExactlyOnceWith("studio", false, undefined)
+  fireEvent.change(screen.getByRole("combobox"), { target: { value: "personal" } })
+  expect(select).toHaveBeenCalledExactlyOnceWith("studio", true, "personal")
 })
 
 it("does not infer the current home from a provider path", () => {

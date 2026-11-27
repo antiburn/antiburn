@@ -25,9 +25,13 @@ import {
 import { noteCloudAction, noteCloudScreenViewed } from "../lib/onboardingAnalytics"
 import { personalCloudDestination } from "../lib/cloudDestination"
 import {
+  folderStartError,
   isCurrentProjectFolderRoute,
   projectFolderRoutes,
   projectSyncConsent,
+  maxSyncProjectPaths,
+  projectSyncSelectionExceedsLimit,
+  projectSyncLimitMessage,
 } from "./cloudProjectRoutes"
 import {
   accountViewPatch,
@@ -112,6 +116,7 @@ export class CloudSession {
   private needsChoiceReview = false
   private ongoingRevision = 0
   private projectSyncStarted = false
+  private reviewingFolderRetry = false
   private timer: ReturnType<typeof setTimeout> | undefined
   private identityTimer = false
   private generation = 0
@@ -233,6 +238,7 @@ export class CloudSession {
       this.confirmedProjectChoices = {}
       this.needsChoiceReview = false
       this.projectSyncStarted = false
+      this.reviewingFolderRetry = false
     } else if (value.setupError && value.setupError !== this.snapshot.cloud.setupError) {
       this.projectGeneration++
     }
@@ -243,6 +249,7 @@ export class CloudSession {
       projectSyncStarted: this.projectSyncStarted,
       preparedRequestId: this.preparedRequestId,
     })
+    if (this.reviewingFolderRetry && patch.screen === "complete") patch.screen = "folders"
     if (contextChanged) {
       this.requestId = null
       this.preparedRequestId = null
@@ -527,9 +534,10 @@ export class CloudSession {
   private projectBinding(allowSetupError = false): CloudDestinationBinding | null {
     return projectBinding(this.snapshot.cloud, allowSetupError)
   }
-  /** Keep destination choices explicit when a team policy already exists. */
+  /** Keep onboarding choices explicit. Keep the Settings default for a single workspace. */
   private defaultProjectSelection(workspaces?: readonly CloudWorkspace[]) {
     return (
+      !this.onboarding &&
       !this.needsChoiceReview &&
       (workspaces?.length ?? 0) <= 1 &&
       Object.keys(this.snapshot.teamStatuses ?? {}).length === 0
@@ -567,11 +575,7 @@ export class CloudSession {
     if (!this.onboarding) return
     const choices = { ...this.projectChoices }
     const targets = { ...this.projectTargets }
-    for (const id of this.suggestedProjectIds) {
-      delete choices[id]
-      delete targets[id]
-    }
-    const suggestions = new Set<string>()
+    const suggestions = new Set(this.suggestedProjectIds)
     const teamPolicies = this.snapshot.teamStatuses ?? {}
     const savedChoices = [
       this.confirmedProjectChoices,
@@ -781,6 +785,7 @@ export class CloudSession {
       !group ||
       (selected &&
         (!group.captureSupported ||
+          (this.onboarding && !target) ||
           this.hasSavedProject(id, settings) ||
           (target &&
             target !== binding.destinationId &&
@@ -796,6 +801,7 @@ export class CloudSession {
     this.suggestedProjectIds.delete(id)
     const choices = { ...projects.choices, [id]: selected }
     this.publish({
+      ...(this.snapshot.error === projectSyncLimitMessage ? { error: null } : {}),
       projects: {
         ...projects,
         choices,
@@ -804,6 +810,28 @@ export class CloudSession {
         selectionKey: this.projectSelectionKey(projects.groups, choices),
       },
     })
+  }
+
+  personalSelectionExceedsLimit(groups: CloudProjectGroup[]) {
+    const ids = new Set(groups.map(({ id }) => id))
+    const selected = this.routeProjectSelections(ids)
+    const saved = this.snapshot.ongoing
+    if (saved?.consentVersion !== "desktop-project-sync-v1")
+      return projectSyncSelectionExceedsLimit(selected)
+    return (
+      projectSyncSelectionExceedsLimit([...saved.projects, ...selected]) ||
+      this.desktopProjects.some(
+        (group) => ids.has(group.id) && group.folderPaths.length > maxSyncProjectPaths,
+      )
+    )
+  }
+
+  private routeProjectSelections(ids: Set<string>) {
+    return selectedProjects(
+      this.desktopProjects.filter(({ id }) => ids.has(id)),
+      this.projectSources,
+      {},
+    )
   }
 
   /** Keep saved local grants visible when discovery loses a folder. Show grants
@@ -1232,6 +1260,14 @@ export class CloudSession {
     if (screen === "folders" && this.port.ongoing && !this.snapshot.projects?.loaded)
       await this.loadProjects()
   }
+  /** Reopen the folder picker with the remaining choices and refresh its listing. */
+  reviewRemainingFolders = () => {
+    if (!this.snapshot.folderRetryMessage || !this.projectBinding() || this.snapshot.busy)
+      return
+    this.reviewingFolderRetry = true
+    this.publish({ screen: "folders", error: null })
+    void this.loadProjects(false, true)
+  }
   /** Discard picker results after account changes and clear consent before source edits. */
   addFolders = async (sourceKind: CloudSourceKind = "claude_jsonl") => {
     const generation = this.generation
@@ -1466,6 +1502,18 @@ export class CloudSession {
     const port = this.port.ongoing
     const binding = this.projectBinding()
     const projects = this.snapshot.projects
+    if (
+      this.onboarding &&
+      !settings &&
+      projects?.groups.some(
+        (group) =>
+          group.captureSupported &&
+          projects.choices[group.id] &&
+          !this.hasSavedProject(group.id) &&
+          !this.projectTargets[group.id],
+      )
+    )
+      return
     const { choicesForStart, explicitOnly } = projectSyncChoices(
       this.snapshot,
       this.projectTargets,
@@ -1490,9 +1538,11 @@ export class CloudSession {
     const groups = projects.groups.filter(
       (group) => group.captureSupported && choicesForStart[group.id],
     )
-    const destinations = [
-      ...new Set(groups.map(({ id }) => this.projectTargets[id] ?? binding.destinationId)),
-    ]
+    const destinationFor = (id: string) =>
+      this.projectTargets[id] ??
+      (this.onboarding && !settings ? undefined : binding.destinationId)
+    const destinations = [...new Set(groups.map(({ id }) => destinationFor(id)))]
+    if (destinations.some((id) => id === undefined)) return
     if (!settings) {
       // Keep failed routes as explicit drafts after the user presses Start.
       this.suggestedProjectIds = new Set(this.suggestedProjectIds)
@@ -1502,11 +1552,19 @@ export class CloudSession {
           ? Object.fromEntries(
               Object.entries(choicesForStart).filter(
                 ([id]) =>
-                  (this.projectTargets[id] ?? binding.destinationId) === destinations[0],
+                  destinationFor(id) === destinations[0] ||
+                  (this.onboarding && !choicesForStart[id] && !destinationFor(id)),
               ),
             )
           : undefined
-      return this.startFolderRoutes(port, binding, groups, destinations, singleWorkspaceChoices)
+      return this.startFolderRoutes(
+        port,
+        binding,
+        groups,
+        destinations.filter((id) => id !== undefined),
+        destinationFor,
+        singleWorkspaceChoices,
+      )
     }
     const errorField = settings ? "uploadActionError" : "error"
     if (destinations.length > 1) {
@@ -1612,9 +1670,9 @@ export class CloudSession {
     binding: CloudDestinationBinding,
     groups: CloudProjectGroup[],
     destinations: string[],
+    destinationFor: (id: string) => string | undefined,
     singleWorkspaceChoices?: CloudProjectChoices,
   ) {
-    const destinationFor = (id: string) => this.projectTargets[id] ?? binding.destinationId
     const routes = projectFolderRoutes(this.snapshot, groups, destinations, destinationFor)
     if (!routes) return
     const generation = this.generation
@@ -1628,10 +1686,11 @@ export class CloudSession {
       target: CloudDestinationBinding
       name: string
       selected: CloudProjectSelection[]
+      reason?: string
     }[] = []
     this.syncInFlight = true
     const starting: SyncResult = { status: "starting" }
-    this.publish({ busy: true, error: null, sync: starting })
+    this.publish({ busy: true, error: null, folderRetryMessage: null, sync: starting })
     if (this.analytics) noteCloudAction(this.snapshot.screen, "start_sync")
     try {
       for (const route of routes) {
@@ -1640,11 +1699,7 @@ export class CloudSession {
         const target = { ...binding, destinationId: id }
         const ids = groups.map((group) => group.id)
         const choices = Object.fromEntries(ids.map((id) => [id, true]))
-        const selected = selectedProjects(
-          this.desktopProjects.filter((group) => ids.includes(group.id)),
-          this.projectSources,
-          choices,
-        )
+        const selected = this.routeProjectSelections(new Set(ids))
         try {
           if (
             !isCurrentProjectFolderRoute(this.snapshot, route, destinationFor, (id) =>
@@ -1677,9 +1732,15 @@ export class CloudSession {
             throw new Error("Cloud did not confirm these folders.")
           if (id !== binding.destinationId)
             this.publish({ lastTeamSync: this.projectPolicy(id) ?? null })
-        } catch {
+        } catch (error) {
           if (!current()) return
-          failed.push({ target, name: workspace?.name ?? "Personal", selected })
+          const reason = folderStartError(error)
+          failed.push({
+            target,
+            name: workspace?.kind === "personal" ? "Personal" : (workspace?.name ?? "Personal"),
+            selected,
+            ...(reason ? { reason } : {}),
+          })
         }
       }
       if (!current()) return
@@ -1691,14 +1752,20 @@ export class CloudSession {
             !folderRouteConfirmed(this.projectPolicy(target.destinationId), target, selected),
         )
         if (remaining.length) {
-          this.publish({
-            error: `Could not confirm folder sync for ${remaining.map(({ name }) => name).join(", ")}. Review the remaining choices and try again.`,
-          })
+          const error =
+            routes.length === 1 && routes[0]?.workspace?.kind === "personal"
+              ? (remaining[0]?.reason ??
+                "Couldn’t verify that sync started. Review your selection and try Start syncing again.")
+              : `Could not confirm folder sync for ${remaining.map(({ name }) => name).join(", ")}. Review the remaining choices and try again.`
+          if (remaining.length === routes.length) {
+            this.publish({ error })
+            return
+          }
+          this.completeFolderSync(error)
           return
         }
       }
-      this.projectSyncStarted = true
-      this.publish({ screen: "complete", sync: { status: "idle" } })
+      this.completeFolderSync(null)
     } finally {
       this.syncInFlight = false
       if (this.active && generation === this.generation)
@@ -1707,6 +1774,12 @@ export class CloudSession {
           ...(this.snapshot.sync === starting ? { sync: { status: "idle" } } : {}),
         })
     }
+  }
+
+  private completeFolderSync(folderRetryMessage: string | null) {
+    this.reviewingFolderRetry = false
+    this.projectSyncStarted = true
+    this.publish({ screen: "complete", sync: { status: "idle" }, folderRetryMessage })
   }
 
   /** Add groups one at a time so a failed group cannot replace any saved policy. */
@@ -1726,7 +1799,7 @@ export class CloudSession {
         !member ||
         group.confirmationKey !== this.projectConfirmationKey(member) ||
         (this.projectTargets[group.id] ??
-          (verify ? this.snapshot.cloud.destination?.id : undefined)) !==
+          (verify && !this.onboarding ? this.snapshot.cloud.destination?.id : undefined)) !==
           binding.destinationId ||
         this.hasSavedProject(group.id, settings) ||
         !policy?.policyRevision ||

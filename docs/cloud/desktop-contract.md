@@ -412,7 +412,8 @@ See [project folder selection](capture.md#project-folder-selection) for the sour
 
 Listings are bounded and can report partial results. Successful source listings
 contain at most 512 candidates across up to 100 source roots. A saved policy
-permits at most 100 source/project path bindings. Missing access, unsupported
+permits up to 512 source/project path bindings across at most 100 distinct
+project directories and 100 source roots. Missing access, unsupported
 schemas, and exceeded bounds do not become a complete empty listing or permission
 to upload an excluded source. Restore access or retry discovery in Settings.
 Setup failures do not hide account cleanup controls.

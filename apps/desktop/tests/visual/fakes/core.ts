@@ -397,6 +397,11 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
     }
     case "hud_island_available":
       return new URLSearchParams(window.location.search).get("hud") !== "floating"
+    case "cloud_invitations":
+      return {
+        kind: "list",
+        listing: { state: "check_required" },
+      } as T
     case "cloud_status":
       return emptyCloudSnapshot
     case "cloud_begin":

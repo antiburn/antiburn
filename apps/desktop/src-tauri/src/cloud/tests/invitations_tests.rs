@@ -264,10 +264,11 @@ fn finish_requires_ready_and_recovers_a_lost_reply_on_the_same_attempt() {
         send(Action::Status { id: id.clone() }).unwrap(),
         Reply::Attempt {
             state: State::Ready,
+            invitation_id: Some(invitation_id),
             workspace_name: Some(workspace_name),
             workspace_slug: Some(workspace_slug),
             ..
-        } if workspace_name == name && workspace_slug == "example-team"
+        } if invitation_id == "invitation-1" && workspace_name == name && workspace_slug == "example-team"
     ));
     assert!(matches!(
         send(Action::Finish { id: id.clone() }).unwrap(),
@@ -512,7 +513,7 @@ fn ready_attempt(deadline: Instant) -> Pending {
     Pending {
         id: "attempt-1".into(),
         generation: 1,
-        join: true,
+        invitation_id: Some("invitation-1".into()),
         workspace_name: Some("Example Team".into()),
         workspace_slug: Some("example-team".into()),
         deadline,

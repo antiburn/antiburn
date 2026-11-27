@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { createRef } from "react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { CloudInvitations } from "./CloudInvitations"
 import type {
@@ -25,6 +26,7 @@ const attempt = (
   kind: "attempt",
   id: "attempt-1",
   join,
+  invitation_id: join ? "invite-1" : null,
   state,
   workspace_id: state === "joined" ? "team-1" : null,
 })
@@ -50,24 +52,159 @@ describe("Cloud workspace invitations", () => {
     vi.useRealTimers()
   })
 
-  it("hides an empty onboarding list but keeps browser verification available", async () => {
+  it("discovers invitations, cancels verification, and resumes an explicit join after proof", async () => {
     const port = vi.fn<CloudInvitationPort>().mockResolvedValue({
       kind: "list",
       listing: { state: "checked", invitations: [] },
     })
     await act(async () => {
       render(
-        <CloudInvitations accountId="account-1" port={port} onJoined={vi.fn()} hideEmpty />,
+        <CloudInvitations accountId="account-1" port={port} onJoined={vi.fn()} onboarding />,
       )
     })
     expect(screen.queryByRole("region", { name: "Workspace invitations" })).toBeNull()
-    port.mockResolvedValue({ kind: "list", listing: { state: "check_required" } })
+    port
+      .mockResolvedValueOnce({ kind: "list", listing: { state: "check_required" } })
+      .mockResolvedValueOnce(attempt("waiting", false))
+      .mockResolvedValueOnce(attempt("checked", false))
+      .mockResolvedValueOnce({
+        kind: "list",
+        listing: {
+          state: "checked",
+          invitations: [
+            { id: "invite-1", workspace_name: "Acme Engineering", workspace_slug: "acme" },
+          ],
+        },
+      })
+      .mockResolvedValueOnce({ ...attempt("waiting"), workspace_name: "Acme Engineering" })
+      .mockResolvedValueOnce(attempt("canceled"))
+      .mockResolvedValueOnce({
+        kind: "list",
+        listing: {
+          state: "checked",
+          invitations: [
+            { id: "invite-1", workspace_name: "Acme Engineering", workspace_slug: "acme" },
+          ],
+        },
+      })
+      .mockResolvedValueOnce({ ...attempt("waiting"), workspace_name: "Acme Engineering" })
+      .mockResolvedValueOnce({ ...attempt("ready"), workspace_name: "Acme Engineering" })
+    const nextStep = createRef<HTMLButtonElement>()
+    let finishRefresh!: () => void
+    const onJoined = () => new Promise<void>((resolve) => (finishRefresh = resolve))
     await act(async () => {
       render(
-        <CloudInvitations accountId="account-2" port={port} onJoined={vi.fn()} hideEmpty />,
+        <>
+          <CloudInvitations
+            accountId="account-2"
+            port={port}
+            onJoined={onJoined}
+            onboarding
+            previewInvitationCheck
+            nextStepRef={nextStep}
+          />
+          <button ref={nextStep}>Select folders to sync</button>
+        </>,
       )
     })
-    expect(screen.getByRole("button", { name: "Check in browser" })).toBeVisible()
+    const card = () => screen.queryByRole("region", { name: "Workspace invitations" })
+    expect(card()).toBeVisible()
+    expect(card()?.querySelector("h2")).toBeNull()
+    const check = screen.getByRole("button", { name: "Check for workspace invitations" })
+    expect(check.querySelector("svg")).toHaveAttribute("aria-hidden", "true")
+    await click("Check for workspace invitations")
+    expect(port).toHaveBeenLastCalledWith("account-2", { action: "start", invitation_id: null })
+    expect(card()).toBeVisible()
+    expect(card()?.querySelector("h2")).toBeNull()
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Finish in your browser, then return here.",
+    )
+    expect(check).not.toHaveClass("underline")
+    expect(check).toHaveAccessibleName("Waiting for GitHub…")
+    expect(check).toHaveAttribute("aria-disabled", "true")
+    expect(check.querySelector("svg")).toHaveClass("motion-safe:animate-spin")
+    await act(() => vi.advanceTimersByTimeAsync(2_000))
+    expect(port).toHaveBeenLastCalledWith("account-2", { action: "dismiss", id: "attempt-1" })
+    expect(card()).toBeVisible()
+    expect(
+      screen.getByRole("heading", { name: "You have a workspace invitation" }),
+    ).toBeVisible()
+    expect(screen.getByText("Acme Engineering", { exact: true })).toBeVisible()
+    expect(screen.queryByRole("button", { name: "Refresh invitations" })).toBeNull()
+    expect(screen.queryByText("acme", { exact: true })).toBeNull()
+    const join = "Join workspace Acme Engineering"
+    act(() => screen.getByRole("button", { name: join }).focus())
+    await click(join)
+    const waiting = screen.getByRole("button", { name: "Waiting for GitHub…" })
+    expect(waiting).toHaveFocus()
+    expect(waiting).toHaveAttribute("aria-disabled", "true")
+    expect(waiting.querySelector("svg")).toHaveAttribute("aria-hidden", "true")
+    act(() => screen.getByRole("button", { name: "Cancel verification" }).focus())
+    await click("Cancel verification")
+    expect(port).toHaveBeenCalledWith("account-2", { action: "cancel", id: "attempt-1" })
+    expect(port).not.toHaveBeenCalledWith("account-2", { action: "finish", id: "attempt-1" })
+    expect(port).toHaveBeenLastCalledWith("account-2", { action: "dismiss", id: "attempt-1" })
+    expect(screen.getByRole("button", { name: join })).toHaveFocus()
+
+    await click(join)
+    let finish!: (reply: InvitationReply) => void
+    port.mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)))
+    await act(() => vi.advanceTimersByTimeAsync(2_000))
+    expect(port).toHaveBeenLastCalledWith("account-2", { action: "finish", id: "attempt-1" })
+    expect(screen.getByRole("button", { name: "Joining…" })).toBeDisabled()
+    const nextButton = screen.getByRole("button", { name: "Select folders to sync" })
+    nextButton.setAttribute("disabled", "")
+    await act(async () => finish({ ...attempt("joined"), workspace_name: "Acme Engineering" }))
+    const status = screen.getByRole("status")
+    expect(status).toHaveTextContent("Joined Acme Engineering")
+    expect(status).toHaveFocus()
+    nextButton.removeAttribute("disabled")
+    await act(async () => {
+      finishRefresh()
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+    })
+    expect(nextButton).toHaveFocus()
+    expect(screen.queryByRole("button", { name: "Not now" })).toBeNull()
+  })
+
+  it("does not auto-join an existing attempt for a different invitation", async () => {
+    const port = vi
+      .fn<CloudInvitationPort>()
+      .mockResolvedValueOnce(checked)
+      .mockResolvedValueOnce(attempt("waiting"))
+      .mockResolvedValueOnce({
+        ...attempt("ready"),
+        workspace_name: "Example Team",
+        workspace_slug: "example",
+      })
+    await act(async () => {
+      render(
+        <CloudInvitations accountId="account-1" port={port} onJoined={vi.fn()} onboarding />,
+      )
+    })
+    await click("Join workspace Example Team (example-other)")
+    await act(() => vi.advanceTimersByTimeAsync(2_000))
+    expect(port).toHaveBeenLastCalledWith("account-1", { action: "status", id: "attempt-1" })
+    expect(
+      screen.getByRole("button", { name: "Join workspace Example Team (example)" }),
+    ).toBeEnabled()
+  })
+
+  it("shows handles for matching workspace names in the onboarding card", async () => {
+    const port = vi.fn<CloudInvitationPort>().mockResolvedValue(checked)
+    await act(async () => {
+      render(
+        <CloudInvitations accountId="account-1" port={port} onJoined={vi.fn()} onboarding />,
+      )
+    })
+    expect(screen.getAllByText("Example Team", { exact: true })).toHaveLength(2)
+    expect(screen.getByText("example", { exact: true })).toBeVisible()
+    expect(screen.getByText("example-other", { exact: true })).toBeVisible()
+    expect(
+      screen.getByRole("button", {
+        name: "Join workspace Example Team (example-other)",
+      }),
+    ).toBeVisible()
   })
 
   it("distinguishes teams with the same name and joins only after an explicit click", async () => {

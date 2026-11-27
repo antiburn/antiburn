@@ -17,6 +17,62 @@ fn selections() -> (Vec<SourceSelection>, Vec<ProjectSelection>) {
     )
 }
 
+#[test]
+fn cloud_sync_policy_saves_512_bindings_with_independent_path_and_root_limits() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    store.initialize_cloud_setup().unwrap();
+    let roots: Vec<_> = (0..8)
+        .map(|root| SourceSelection {
+            source_kind: SourceKind::ClaudeJsonl,
+            path: format!("/Example/source-{root}"),
+        })
+        .collect();
+    let mut projects: Vec<_> = roots
+        .iter()
+        .flat_map(|root| {
+            (0..64).map(move |path| ProjectSelection {
+                source_kind: root.source_kind,
+                source_path: root.path.clone(),
+                project_path: format!("/Example/project-{path:02}"),
+            })
+        })
+        .collect();
+    let policy = store
+        .save_cloud_sync_policy(
+            "account",
+            "personal",
+            ORIGIN,
+            &roots,
+            &projects,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    assert_eq!(policy.projects.len(), 512);
+    assert_eq!(
+        store
+            .cloud_sync_policy("account", "personal", ORIGIN)
+            .unwrap(),
+        Some(policy)
+    );
+    projects.push(ProjectSelection {
+        source_kind: roots[0].source_kind,
+        source_path: roots[0].path.clone(),
+        project_path: "/Example/extra".into(),
+    });
+    assert!(check_project_binding_limits(projects.iter()).is_err());
+    let mut paths = projects[..101].to_vec();
+    for (index, project) in paths.iter_mut().enumerate() {
+        project.project_path = format!("/Example/distinct-{index}");
+    }
+    assert!(check_project_binding_limits(paths.iter()).is_err());
+    for (index, project) in paths.iter_mut().enumerate() {
+        project.project_path = "/Example/project".into();
+        project.source_path = format!("/Example/distinct-source-{index}");
+    }
+    assert!(check_project_binding_limits(paths.iter()).is_err());
+}
+
 fn policy(store: &Store) -> Policy {
     let (roots, projects) = selections();
     store

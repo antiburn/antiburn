@@ -11,7 +11,7 @@ use crate::store::{
     cloud_capture::{
         SourceKind, SourceSelection,
         projects::{Cursor, Suggestion},
-        sync::ProjectSelection,
+        sync::{MAX_SYNC_PROJECT_BINDINGS, ProjectSelection},
     },
 };
 use antiburn_local::paths::protected;
@@ -1210,7 +1210,8 @@ fn collect_project_groups(
                             if !listing.witnesses.contains_key(&key) {
                                 let count = source_counts.entry(group.id.clone()).or_default();
                                 if listing.witnesses.len() >= REVIEW_WITNESS_LIMIT
-                                    || group.folder_paths.len() * (*count + 1) > 100
+                                    || group.folder_paths.len() * (*count + 1)
+                                        > MAX_SYNC_PROJECT_BINDINGS
                                 {
                                     listing.partial = true;
                                     continue;
@@ -1255,7 +1256,8 @@ fn collect_project_groups(
         }
         finalize_members(&mut group, &paths, inventory_partial);
         if let Some(sources) = by_group.get(group.id.as_str()) {
-            let exceeds_limit = group.folder_paths.len() * sources.len() > 100;
+            let exceeds_limit =
+                group.folder_paths.len() * sources.len() > MAX_SYNC_PROJECT_BINDINGS;
             listing.partial |= exceeds_limit;
             group.grouping_complete &= !exceeds_limit;
             if group.grouping_complete && !group.folder_paths.is_empty() {
@@ -1360,7 +1362,7 @@ fn discover_projects(
         .take(PROJECT_PAGE)
         .take_while(|group| {
             bindings += group.projects.len();
-            bindings <= 512
+            bindings <= MAX_SYNC_PROJECT_BINDINGS
         })
         .count();
     let mut groups: Vec<_> = listing.queued.drain(..count).collect();

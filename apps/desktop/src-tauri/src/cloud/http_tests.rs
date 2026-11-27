@@ -269,6 +269,10 @@ fn cloud_http_session_sends_only_the_access_bearer() {
     assert_eq!(request.line, "GET /v1/devices/session HTTP/1.1");
     request.native_only();
     assert_eq!(
+        request.header("antiburn-device-metadata"),
+        Some("github-avatar")
+    );
+    assert_eq!(
         request.header("authorization"),
         Some("Bearer synthetic-access")
     );

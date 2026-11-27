@@ -39,6 +39,7 @@ export interface CloudViewSnapshot {
   /** Pause is the only Cloud change allowed while the backfill request waits. */
   canPauseBackfill?: boolean
   error: string | null
+  folderRetryMessage?: string | null
   /** Settings upload changes report errors with the folder controls, not sign-in. */
   uploadActionError?: string | null
   loaded: boolean
@@ -365,6 +366,7 @@ export function accountViewPatch(
     ...(resetProjects
       ? {
           projects: null,
+          folderRetryMessage: null,
           ongoing: null,
           lastTeamSync: null,
           teamStatuses: {},
