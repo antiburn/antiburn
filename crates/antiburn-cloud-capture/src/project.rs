@@ -192,10 +192,23 @@ impl ProjectSelection {
         candidate: &Candidate,
         limits: &Limits,
     ) -> Result<Option<(Candidate, Vec<PathBuf>)>> {
+        self.admit_for_routing_with_paths(candidate, limits, |_| true)
+    }
+
+    /// Check every recorded path before probing directories for routing.
+    pub fn admit_for_routing_with_paths(
+        &self,
+        candidate: &Candidate,
+        limits: &Limits,
+        allows_path: impl Fn(&Path) -> bool,
+    ) -> Result<Option<(Candidate, Vec<PathBuf>)>> {
         if self.folders.is_empty() {
             return Ok(None);
         }
         let evidence = candidate.project_evidence_with_limits(limits)?;
+        if !evidence.paths.iter().all(|path| allows_path(path)) {
+            return Ok(None);
+        }
         let mut selection = self.clone();
         selection.frozen_paths = Some(evidence.paths.clone());
         Ok(selection

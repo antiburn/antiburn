@@ -447,7 +447,7 @@ fn notify_remote_logout_failure(app: tauri::AppHandle) {
 #[tauri::command]
 pub async fn cloud_status(app: tauri::AppHandle) -> Result<Snapshot, String> {
     let work = app.state::<Controller>().blocking.clone();
-    work.run(Priority::Read(Duration::from_millis(750)), move || {
+    work.run(Priority::Timed(Duration::from_millis(750)), move || {
         let controller = app.state::<Controller>();
         let generation = controller.account_generation.load(Ordering::Acquire);
         let mut engine = controller
@@ -478,7 +478,7 @@ pub async fn cloud_workspaces(
     let controller = app.state::<Controller>();
     let generation = controller.account_generation.load(Ordering::Acquire);
     let work = controller.blocking.clone();
-    work.run(Priority::Read(Duration::from_millis(750)), move || {
+    work.run(Priority::Timed(Duration::from_millis(750)), move || {
         let controller = app.state::<Controller>();
         let current = || controller.account_generation.load(Ordering::Acquire) == generation;
         let mut engine = controller

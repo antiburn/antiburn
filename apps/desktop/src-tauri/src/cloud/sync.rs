@@ -4,7 +4,7 @@
 
 use super::{
     Controller, DestinationBinding, Folder, auth, capture, engine::Engine, ensure_cloud_setup,
-    file_sources, now, upload, work::Priority,
+    file_sources, now, projects::UploadPaths, upload, work::Priority,
 };
 use crate::store::{
     Store,
@@ -43,6 +43,7 @@ mod git_checkout;
 
 use backfill_progress::{BackfillProgress, UploadProgress};
 
+const FOLDER_CONFIRM_ADMISSION_WAIT: Duration = Duration::from_secs(5);
 const RESERVATION_RETRY_DELAY: Duration = Duration::from_secs(15);
 const INTEGRITY_POLL_DELAY: Duration = Duration::from_secs(5);
 const FINALIZATION_PROBE_LIMIT: u8 = 3;
@@ -925,6 +926,7 @@ impl Runner {
         policy: &Policy,
         current: &dyn Fn() -> bool,
         cache: &mut super::projects::Cache,
+        paths: &UploadPaths<'_>,
     ) -> bool {
         if !current() {
             return false;
@@ -967,7 +969,7 @@ impl Runner {
             self.unsupported_format = false;
         }
         let cursor = self.discovery_cursor.clone().unwrap_or_default();
-        match discover_policy_page(policy, current, cache, &cursor) {
+        match discover_policy_page(policy, current, cache, &cursor, paths) {
             Ok((candidates, next_cursor, coverage)) => {
                 self.backfill_page = self.backfill_revision.is_some();
                 if self.backfill_page
@@ -1223,6 +1225,27 @@ impl Runner {
             self.state = State::Paused;
             return Ok(());
         }
+        let repository_policy = store
+            .repository_policy_snapshot()
+            .map_err(|_| "Could not check folder access.")?;
+        let paths = UploadPaths::new(&repository_policy.granted_dirs);
+        let folder_access_current = || {
+            current()
+                && store
+                    .repository_policy_is_current(repository_policy.generation)
+                    .unwrap_or(false)
+        };
+        let job_allowed = |job: &Job| {
+            job.allowed(&policy)
+                && job.recorded_project_paths.as_ref().is_some_and(|recorded| {
+                    recorded.iter().all(|recorded| {
+                        paths.allows(
+                            Path::new(recorded),
+                            job.project_folders.iter().map(Path::new),
+                        )
+                    })
+                })
+        };
         let mut jobs = store
             .cloud_sync_jobs(
                 &policy.account_id,
@@ -1243,7 +1266,7 @@ impl Runner {
         // one per turn without treating other missing entries as empty captures.
         if let Some(job) = jobs.iter().find(|job| {
             job.state == JobState::Recovering
-                && job.allowed(&policy)
+                && job_allowed(job)
                 && saved_retry(
                     job,
                     entries.iter().find(|entry| entry.identity == job.identity),
@@ -1273,7 +1296,7 @@ impl Runner {
                         CaptureState::Queued | CaptureState::AwaitingIntegrity
                     )
                 })
-                && job.allowed(&policy)
+                && job_allowed(job)
             {
                 JobState::Queued
             } else {
@@ -1339,7 +1362,7 @@ impl Runner {
                         !matches!(job.state, JobState::Recovering | JobState::Interrupted)
                             && self.can_probe_saved_upload(&job.identity.capture_id, now_instant)
                             && job.identity == entry.identity
-                            && job.allowed(&policy)
+                            && job_allowed(job)
                     })
             })
             .collect::<Vec<_>>();
@@ -1395,9 +1418,14 @@ impl Runner {
                 }
                 self.retry_deadlines.remove(&job.identity.capture_id);
             }
-            let mut transport =
-                upload::HttpTransport::new(engine, account_current, current, origin, None)
-                    .with_membership_generation(job.membership_generation.as_deref());
+            let mut transport = upload::HttpTransport::new(
+                engine,
+                account_current,
+                &folder_access_current,
+                origin,
+                None,
+            )
+            .with_membership_generation(job.membership_generation.as_deref());
             let started = Instant::now();
             let mut result = host.spool()?.resume_step(&entry.identity, &mut transport);
             let saved_replay_attempts = self
@@ -1591,7 +1619,7 @@ impl Runner {
             }
             return Ok(());
         }
-        if self.refresh_candidates(&policy, current, cache)
+        if self.refresh_candidates(&policy, current, cache, &paths)
             && self.backfill_page
             && let Some(progress) = &mut self.backfill_progress
         {
@@ -1611,7 +1639,7 @@ impl Runner {
         }
         self.next_reservation = None;
         for job in &mut jobs {
-            if !job.allowed(&policy) && job.state != JobState::Fenced {
+            if !job_allowed(job) && job.state != JobState::Fenced {
                 store
                     .set_cloud_sync_job_state(job, JobState::Fenced)
                     .map_err(|_| "Could not save fenced capture state.")?;
@@ -1666,7 +1694,7 @@ impl Runner {
                 .iter()
                 .find(|job| job.identity.source_id == selection.candidate.source_id());
             if saved.is_some_and(|job| {
-                !job.allowed(&policy)
+                !job_allowed(job)
                     || !matches!(
                         job.state,
                         JobState::Pending
@@ -1766,7 +1794,7 @@ impl Runner {
                     JobState::WaitingForCapacity | JobState::WaitingForLocalCapacity
                 )
             });
-            let folders = if let Some(job) = waiting {
+            let folders: Vec<std::path::PathBuf> = if let Some(job) = waiting {
                 job.project_folders
                     .iter()
                     .map(Path::new)
@@ -1787,13 +1815,21 @@ impl Runner {
                     .map(|project| Path::new(&project.project_path).to_owned())
                     .collect()
             };
-            let project_selection = antiburn_cloud_capture::ProjectSelection::new(folders);
+            let allowed =
+                |path: &Path| paths.allows(path, folders.iter().map(|folder| folder.as_path()));
+            let project_selection = antiburn_cloud_capture::ProjectSelection::new(
+                folders
+                    .iter()
+                    .filter(|folder| allowed(folder))
+                    .cloned()
+                    .collect(),
+            );
             let projects = project_selection
                 .as_ref()
                 .map_err(|_| ())
                 .and_then(|projects| {
                     projects
-                        .admit_for_routing(&selection.candidate, &limits)
+                        .admit_for_routing_with_paths(&selection.candidate, &limits, allowed)
                         .map_err(|_| ())
                 });
             if !current() {
@@ -1929,10 +1965,13 @@ impl Runner {
                     return Ok(());
                 }
             }
-            let sections = git_checkout::capture_sections(&candidate, current, &|root| {
-                root.to_str()
-                    .is_some_and(|root| policy.allows(&selection.scope, root))
-            });
+            let sections =
+                git_checkout::capture_sections(&candidate, &folder_access_current, &|root| {
+                    allowed(root)
+                        && root
+                            .to_str()
+                            .is_some_and(|root| policy.allows(&selection.scope, root))
+                });
             if !current() {
                 self.candidates.push_front(selection);
                 self.state = State::Paused;
@@ -1955,7 +1994,7 @@ impl Runner {
             let mut transport = upload::HttpTransport::new(
                 engine,
                 account_current,
-                current,
+                &folder_access_current,
                 job.resource_origin
                     .as_deref()
                     .ok_or("Confirm Cloud sync for this service.")?,
@@ -2063,13 +2102,12 @@ impl Runner {
             return Ok(());
         }
         self.state = if jobs.iter().any(|job| {
-            job.allowed(&policy)
-                && matches!(job.state, JobState::Interrupted | JobState::Recovering)
+            job_allowed(job) && matches!(job.state, JobState::Interrupted | JobState::Recovering)
         }) {
             State::Interrupted
         } else if self.unsupported_format
             || jobs.iter().any(|job| {
-                job.allowed(&policy)
+                job_allowed(job)
                     && self
                         .retry_deadlines
                         .get(&job.identity.capture_id)
@@ -2080,7 +2118,7 @@ impl Runner {
         } else if self.discovery_blocked
             || jobs
                 .iter()
-                .any(|job| job.allowed(&policy) && job.state == JobState::Fenced)
+                .any(|job| job_allowed(job) && job.state == JobState::Fenced)
         {
             State::Fenced
         } else if !can_poll_integrity
@@ -2088,10 +2126,10 @@ impl Runner {
                 entry.state == CaptureState::AwaitingIntegrity
                     && jobs
                         .iter()
-                        .any(|job| job.identity == entry.identity && job.allowed(&policy))
+                        .any(|job| job.identity == entry.identity && job_allowed(job))
             })
             || jobs.iter().any(|job| {
-                job.allowed(&policy)
+                job_allowed(job)
                     && matches!(
                         job.state,
                         JobState::WaitingForCapacity | JobState::WaitingForLocalCapacity
@@ -2346,6 +2384,7 @@ fn discover_policy(policy: &Policy, current: &dyn Fn() -> bool) -> Result<Vec<Se
         current,
         &mut super::projects::Cache::default(),
         &DiscoveryCursor::default(),
+        &UploadPaths::new(&Default::default()),
     )
     .map(|(candidates, _, _)| candidates)
 }
@@ -2365,6 +2404,7 @@ fn discover_policy_page(
     current: &dyn Fn() -> bool,
     cache: &mut super::projects::Cache,
     cursor: &DiscoveryCursor,
+    paths: &UploadPaths<'_>,
 ) -> Result<(Vec<Selection>, Option<DiscoveryCursor>, DiscoveryCoverage), String> {
     cache.begin_scan();
     let mut selected = Vec::new();
@@ -2392,14 +2432,19 @@ fn discover_policy_page(
         };
         coverage.partial |= page.partial;
         discovered += page.candidates.len();
+        let folders = policy
+            .projects
+            .iter()
+            .filter(|project| {
+                project.source_kind == root.source_kind && project.source_path == root.path
+            })
+            .map(|project| Path::new(&project.project_path))
+            .collect::<Vec<_>>();
         let projects = antiburn_cloud_capture::ProjectSelection::new(
-            policy
-                .projects
+            folders
                 .iter()
-                .filter(|project| {
-                    project.source_kind == root.source_kind && project.source_path == root.path
-                })
-                .map(|project| Path::new(&project.project_path).to_owned())
+                .filter(|folder| paths.allows(folder, folders.iter().copied()))
+                .map(|path| path.to_path_buf())
                 .collect(),
         )
         .map_err(|_| "A selected project directory is unavailable. Saved captures are kept.")?;
@@ -2430,6 +2475,13 @@ fn discover_policy_page(
                 }
             };
             coverage.partial |= !evidence.scan_complete();
+            if !evidence
+                .project_paths()
+                .iter()
+                .all(|path| paths.allows(path, folders.iter().copied()))
+            {
+                continue;
+            }
             if evidence
                 .project_paths()
                 .iter()
@@ -2838,7 +2890,7 @@ fn status_for_destination(
 #[tauri::command]
 pub(crate) async fn cloud_sync_status(app: tauri::AppHandle) -> Result<Status, String> {
     let work = app.state::<Controller>().blocking.clone();
-    work.run(Priority::Read(Duration::from_millis(750)), move || {
+    work.run(Priority::Timed(Duration::from_millis(750)), move || {
         read_sync_status(&app, true)
     })
     .await
@@ -3074,7 +3126,7 @@ pub(crate) async fn cloud_enable_sync(
     let generation = controller.account_generation.load(Ordering::Acquire);
     let content_generation = controller.sync.generation.load(Ordering::Acquire);
     let result = work
-        .run(Priority::Normal, move || {
+        .run(Priority::Timed(FOLDER_CONFIRM_ADMISSION_WAIT), move || {
             let controller = app.state::<Controller>();
             let account_current =
                 || controller.account_generation.load(Ordering::Acquire) == generation;
@@ -3166,8 +3218,8 @@ pub(crate) async fn cloud_enable_sync(
                 &store,
                 &mut *controller
                     .project_listing_cache
-                    .try_lock()
-                    .map_err(|_| super::work::BUSY)?,
+                    .lock()
+                    .map_err(|_| "Project discovery is unavailable.")?,
                 &anchor,
                 &consent.project_choices,
                 &consent.projects.iter().cloned().collect(),
@@ -3493,7 +3545,7 @@ pub(crate) async fn cloud_set_sync_project(
         controller.sync.generation.fetch_add(1, Ordering::AcqRel) + 1
     };
     let priority = if change.selected {
-        Priority::Normal
+        Priority::Timed(FOLDER_CONFIRM_ADMISSION_WAIT)
     } else {
         Priority::Cleanup
     };
@@ -3612,7 +3664,7 @@ pub(crate) async fn cloud_set_sync_project(
                 let allowed_roots = confirm_project_choices(
                     &store,
                     &mut *controller
-                        .project_cache
+                        .project_listing_cache
                         .lock()
                         .map_err(|_| "Project discovery is unavailable.")?,
                     &anchor,

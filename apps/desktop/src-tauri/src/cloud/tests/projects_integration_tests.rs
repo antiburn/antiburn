@@ -325,6 +325,7 @@ fn managed_provider_outputs_are_excluded_by_ancestry_and_regular_outputs_are_eli
         .join("local-agent-mode-sessions/synthetic/outputs");
     let grants = HashSet::new();
     let paths = ProjectPaths {
+        homes: Vec::new(),
         managed_roots: roots,
         grants: &grants,
     };
@@ -398,6 +399,7 @@ fn managed_session_cwds_do_not_consume_the_project_inventory() {
     record_project(&fixture, "ordinary", ordinary);
     let grants = HashSet::new();
     let paths = ProjectPaths {
+        homes: Vec::new(),
         managed_roots: vec![managed],
         grants: &grants,
     };
@@ -419,7 +421,7 @@ fn repository_identity_rejects_unverified_aliases_and_preserves_other_host_case(
                 .key
     );
     for invalid in [
-        "https://user:secret@github.com/example/repo",
+        "https://reader@github.com/example/repo",
         "https://github.com/example/../other/repo",
         "https://github.com/example%2forg/repo",
         "ssh://git@github.com:2222/example/repo",
@@ -427,6 +429,9 @@ fn repository_identity_rejects_unverified_aliases_and_preserves_other_host_case(
     ] {
         assert!(repository_origin(invalid).is_none(), "{invalid}");
     }
+    let mut with_password = url::Url::parse("https://github.com/example/repo").unwrap();
+    with_password.set_password(Some("example")).unwrap();
+    assert!(repository_origin(with_password.as_str()).is_none());
     let other = repository_origin("git@git.example:Example/Studio.git").unwrap();
     assert_eq!(other.key, "git.example/Example/Studio");
     assert_eq!(other.github_organization, None);
@@ -1124,4 +1129,69 @@ fn cloud_project_discovery_excludes_protected_cwds_until_granted() {
             grants.contains("Documents")
         );
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cloud_project_discovery_excludes_generated_codex_folders_even_with_documents_access() {
+    let fixture = Fixture::new();
+    let profile_home = PathBuf::from("/Example/AppProfile");
+    let account_home = PathBuf::from("/Example/Account");
+    let codex = account_home.join("Documents/Codex");
+    let generated = codex.join("2026-10-28/i/nested");
+    let project = codex.join("a-project");
+    let date_prefixed_project = codex.join("2026-10-28-notes");
+    record_project(&fixture, "generated", &generated);
+    record_project(&fixture, "project", &project);
+    record_project(&fixture, "date-prefixed-project", &date_prefixed_project);
+
+    for grants in [HashSet::new(), HashSet::from(["Documents".to_owned()])] {
+        let paths = ProjectPaths {
+            homes: vec![profile_home.clone(), account_home.clone()],
+            managed_roots: Vec::new(),
+            grants: &grants,
+        };
+        let (suggestions, partial) =
+            recorded_suggestions(&fixture.store, &paths, &|| true).unwrap();
+        assert!(!partial);
+        assert!(
+            suggestions
+                .iter()
+                .all(|item| Path::new(&item.cwd) != generated)
+        );
+        for expected in [&project, &date_prefixed_project] {
+            assert_eq!(
+                suggestions
+                    .iter()
+                    .any(|item| Path::new(&item.cwd) == expected),
+                grants.contains("Documents")
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn upload_paths_require_a_protected_binding_and_exclude_dated_codex() {
+    let home = PathBuf::from("/Users/example/profile");
+    let documents = home.join("Documents");
+    let project = documents.join("project");
+    let regular = home.join("work/project");
+    let dated = home.join("documents/codex/2026-11-27/project");
+    let grants = HashSet::from(["Documents".to_owned()]);
+    let paths = UploadPaths {
+        homes: vec![home.clone()],
+        grants: &grants,
+    };
+
+    assert!(paths.allows(&regular, std::iter::once(home.as_path())));
+    assert!(!paths.allows(&project, std::iter::once(home.as_path())));
+    assert!(paths.allows(&project, std::iter::once(project.as_path())));
+    assert!(!paths.allows(&dated, std::iter::once(dated.as_path())));
+    let no_grants = HashSet::new();
+    let paths = UploadPaths {
+        grants: &no_grants,
+        ..paths
+    };
+    assert!(!paths.allows(&project, std::iter::once(project.as_path())));
 }

@@ -163,7 +163,9 @@ impl Cache {
         {
             return context.clone();
         }
-        let value = context(environment, cwd, paths.grants, &paths.managed_roots);
+        let value = context(environment, cwd, paths.grants, |path| {
+            paths.includes_path(path)
+        });
         let bytes = value.main.len()
             + value.folders.iter().map(String::len).sum::<usize>()
             + value.folders.len() * std::mem::size_of::<String>()
@@ -371,7 +373,7 @@ fn context(
     environment: &str,
     cwd: &str,
     grants: &HashSet<String>,
-    managed_roots: &[PathBuf],
+    can_resolve: impl Fn(&Path) -> bool + Sync,
 ) -> Context {
     let fallback = || Context {
         main: cwd.into(),
@@ -384,7 +386,8 @@ fn context(
         return fallback();
     }
     let path = Path::new(cwd);
-    if !protected::git_project_access(path, grants).is_allowed()
+    if !can_resolve(path)
+        || !protected::git_project_access(path, grants).is_allowed()
         || !path.is_dir()
         || path.canonicalize().ok().as_deref() != Some(path)
     {
@@ -402,8 +405,7 @@ fn context(
         match git::repo_root_if_any_at(path).await {
             Ok(Some(repo)) => {
                 let Some(main) = git::canonical_main_repo_root_with_access(&repo, &|path| {
-                    !managed_roots.iter().any(|root| path.starts_with(root))
-                        && protected::git_project_access(path, grants).is_allowed()
+                    can_resolve(path) && protected::git_project_access(path, grants).is_allowed()
                 })
                 .await
                 else {
@@ -425,7 +427,8 @@ fn context(
                     .into_iter()
                     .take(100)
                     .filter(|path| {
-                        protected::project_path_access(path, grants).is_allowed()
+                        can_resolve(path)
+                            && protected::project_path_access(path, grants).is_allowed()
                             && path.is_dir()
                             && path.canonicalize().ok().as_ref() == Some(path)
                     })
@@ -777,12 +780,18 @@ pub(super) fn group_projects_to_remove(
     grants: &HashSet<String>,
 ) -> Result<BTreeSet<ProjectSelection>, String> {
     let mut folders: BTreeSet<_> = folder_paths.iter().cloned().collect();
+    let paths = ProjectPaths::new(grants);
     let contexts: BTreeMap<_, _> = saved
         .iter()
         .map(|project| &project.project_path)
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .map(|path| (path, context("native", path, grants, &[])))
+        .map(|path| {
+            (
+                path,
+                context("native", path, grants, |p| paths.access_allowed(p)),
+            )
+        })
         .collect();
     for (path, member) in &contexts {
         if group_id("native", path) == id
@@ -840,15 +849,131 @@ fn managed_project_roots(home: &Path) -> Vec<PathBuf> {
     .collect()
 }
 
+/// Resolve the account home when HOME points to a separate app profile.
+#[cfg(target_os = "macos")]
+fn account_home() -> Option<&'static Path> {
+    use std::{ffi::CStr, os::unix::ffi::OsStrExt, sync::OnceLock};
+
+    static ACCOUNT_HOME: OnceLock<Option<PathBuf>> = OnceLock::new();
+    ACCOUNT_HOME
+        .get_or_init(|| {
+            let mut record = std::mem::MaybeUninit::uninit();
+            let mut result = std::ptr::null_mut();
+            let mut buffer = vec![0u8; 16 * 1024];
+            // SAFETY: The output pointers refer to writable storage for this call.
+            let status = unsafe {
+                libc::getpwuid_r(
+                    libc::getuid(),
+                    record.as_mut_ptr(),
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                    &mut result,
+                )
+            };
+            if status != 0 || result.is_null() {
+                return None;
+            }
+            // SAFETY: A successful lookup returns a record backed by the live buffer.
+            let directory = unsafe { (*result).pw_dir };
+            if directory.is_null() {
+                return None;
+            }
+            // SAFETY: The directory is a null-terminated string in the live buffer.
+            let directory = unsafe { CStr::from_ptr(directory) };
+            let home = PathBuf::from(std::ffi::OsStr::from_bytes(directory.to_bytes()));
+            home.is_absolute().then_some(home)
+        })
+        .as_deref()
+}
+
+fn codex_generated_project(path: &Path, home: &Path) -> bool {
+    let generated = home.join("Documents/Codex");
+    let mut parts = path.components();
+    if !generated.components().all(|expected| {
+        parts.next().is_some_and(|actual| {
+            actual == expected
+                || (cfg!(any(target_os = "macos", windows))
+                    && actual
+                        .as_os_str()
+                        .to_str()
+                        .zip(expected.as_os_str().to_str())
+                        .is_some_and(|(actual, expected)| actual.eq_ignore_ascii_case(expected)))
+        })
+    }) {
+        return false;
+    }
+    let Some(date) = parts.next().and_then(|part| part.as_os_str().to_str()) else {
+        return false;
+    };
+    let mut parts = date.split('-');
+    let (Some(year), Some(month), Some(day), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    [year, month, day]
+        .into_iter()
+        .zip([4, 2, 2])
+        .all(|(part, width)| part.len() == width && part.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn native_project_homes() -> Vec<PathBuf> {
+    let profile_home = antiburn_local::paths::home_dir();
+    #[cfg(target_os = "macos")]
+    let native_home = account_home().filter(|home| Some(*home) != profile_home.as_deref());
+    #[cfg(not(target_os = "macos"))]
+    let native_home: Option<&Path> = None;
+    profile_home
+        .into_iter()
+        .chain(native_home.map(Path::to_path_buf))
+        .collect()
+}
+
+pub(super) struct UploadPaths<'a> {
+    homes: Vec<PathBuf>,
+    grants: &'a HashSet<String>,
+}
+
+impl<'a> UploadPaths<'a> {
+    pub(super) fn new(grants: &'a HashSet<String>) -> Self {
+        Self {
+            homes: native_project_homes(),
+            grants,
+        }
+    }
+
+    pub(super) fn allows<'p>(
+        &self,
+        path: &Path,
+        approved: impl Iterator<Item = &'p Path> + Clone,
+    ) -> bool {
+        !protected::cwd_resolution_blocked(path, self.grants)
+            && self.homes.iter().all(|home| {
+                !codex_generated_project(path, home)
+                    && !protected::cwd_resolution_blocked_in(home, path, self.grants)
+                    && protected::protected_dir_name_in(home, path).is_none_or(|dir| {
+                        approved.clone().any(|folder| {
+                            path.starts_with(folder)
+                                && protected::protected_dir_name_in(home, folder).as_ref()
+                                    == Some(&dir)
+                        })
+                    })
+            })
+    }
+}
+
 struct ProjectPaths<'a> {
+    homes: Vec<PathBuf>,
     managed_roots: Vec<PathBuf>,
     grants: &'a HashSet<String>,
 }
 
 impl<'a> ProjectPaths<'a> {
     fn new(grants: &'a HashSet<String>) -> Self {
+        let homes = native_project_homes();
         Self {
-            managed_roots: managed_roots(),
+            managed_roots: managed_roots(&homes),
+            homes,
             grants,
         }
     }
@@ -857,10 +982,25 @@ impl<'a> ProjectPaths<'a> {
         if environment != "native" {
             return true;
         }
-        let path = Path::new(cwd);
         crate::store::cloud_capture::sync::valid_project_path(cwd)
-            && protected::project_access_decision(path, self.grants).is_allowed()
+            && self.includes_path(Path::new(cwd))
+    }
+
+    fn includes_path(&self, path: &Path) -> bool {
+        self.access_allowed(path)
+            && !self
+                .homes
+                .iter()
+                .any(|home| codex_generated_project(path, home))
             && !self.managed_roots.iter().any(|root| path.starts_with(root))
+    }
+
+    fn access_allowed(&self, path: &Path) -> bool {
+        !protected::cwd_resolution_blocked(path, self.grants)
+            && !self
+                .homes
+                .iter()
+                .any(|home| protected::cwd_resolution_blocked_in(home, path, self.grants))
     }
 }
 
@@ -1044,10 +1184,11 @@ fn record_evidence_path<'a>(
     ))
 }
 
-fn managed_roots() -> Vec<PathBuf> {
-    let roots = antiburn_local::discovery::home_dir()
-        .map(|home| managed_project_roots(&home))
-        .unwrap_or_default();
+fn managed_roots(homes: &[PathBuf]) -> Vec<PathBuf> {
+    let roots: Vec<_> = homes
+        .iter()
+        .flat_map(|home| managed_project_roots(home))
+        .collect();
     #[cfg(target_os = "macos")]
     let roots = {
         // SAFETY: getuid has no arguments and does not modify memory.
@@ -1393,6 +1534,7 @@ fn discover_projects_for_surface(
             let path = Path::new(&group.path);
             group.can_open = group.capture_supported
                 && group.environment == "native"
+                && paths.includes_path(path)
                 && protected::project_path_access(path, paths.grants).is_allowed()
                 && path.is_dir();
             if group.can_open {
@@ -1508,7 +1650,7 @@ pub(crate) async fn cloud_project_groups(
     let authority_binding = binding.clone();
     // Release account admission before reading local session sources.
     let session = work
-        .run(Priority::Read(Duration::from_millis(750)), move || {
+        .run(Priority::Timed(Duration::from_millis(750)), move || {
             let app = authority_app;
             let controller = app.state::<Controller>();
             let current = || controller.account_generation.load(Ordering::Acquire) == generation;
