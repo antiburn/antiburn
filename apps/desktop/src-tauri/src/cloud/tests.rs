@@ -900,6 +900,40 @@ fn cloud_browser_denial_is_confirmed_but_native_pending_logout_is_not() {
 }
 
 #[test]
+fn cloud_sign_in_action_restores_expired_access_without_browser_approval() {
+    let mut fixture = Fixture::new();
+    let clock = Arc::new(std::sync::atomic::AtomicI64::new(100));
+    let engine_clock = clock.clone();
+    fixture.engine = fixture
+        .reopen()
+        .with_clock(move || engine_clock.load(Ordering::Acquire));
+    fixture.sign_in();
+    assert!(!restore_expired_access(&mut fixture.engine, 102, || true));
+
+    clock.store(162, Ordering::Release);
+    assert!(fixture.engine.session().is_none());
+    assert_eq!(fixture.engine.status, AuthStatus::SignedIn);
+    fixture
+        .transport
+        .fail_before_send
+        .store(true, Ordering::Release);
+    assert!(restore_expired_access(&mut fixture.engine, 162, || true));
+    assert_eq!(fixture.engine.status, AuthStatus::Offline);
+
+    fixture
+        .transport
+        .fail_before_send
+        .store(false, Ordering::Release);
+    assert!(restore_expired_access(&mut fixture.engine, 162, || true));
+    assert_eq!(fixture.engine.status, AuthStatus::SignedIn);
+    assert!(fixture.engine.session().is_some());
+    assert_eq!(
+        *fixture.transport.seen.lock().unwrap(),
+        ["code", "synthetic-refresh-0"]
+    );
+}
+
+#[test]
 fn cloud_rotates_under_shared_state_and_keeps_access_only_in_memory() {
     let mut fixture = Fixture::new();
     fixture.sign_in();

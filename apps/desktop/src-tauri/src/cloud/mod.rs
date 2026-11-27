@@ -494,6 +494,26 @@ pub async fn cloud_workspaces(
     .await
 }
 
+/// Restore expired access before the sign-in action can replace an active grant.
+fn restore_expired_access(
+    engine: &mut Engine,
+    started_at: i64,
+    current: impl Fn() -> bool,
+) -> bool {
+    if !matches!(
+        engine.status,
+        AuthStatus::SignedIn | AuthStatus::Offline | AuthStatus::Unavailable
+    ) || engine.session().is_some()
+    {
+        return false;
+    }
+    if let Err(error) = engine.refresh(started_at, current) {
+        engine.status = error.into();
+        return true;
+    }
+    engine.session().is_some() || engine.cleanup.blocks_connection()
+}
+
 /// Open explicit browser approval after normal admission. A busy rejection leaves
 /// the existing attempt intact. Cleanup can invalidate an admitted replacement
 /// before its blocking closure starts, so it must claim the observed generation.
@@ -537,6 +557,17 @@ pub async fn cloud_begin(app: tauri::AppHandle) -> Result<Snapshot, String> {
             } else {
                 AuthStatus::BrowserFailed
             };
+            return Ok(publish(&app, &engine));
+        }
+        let current = || {
+            controller.attempt_generation.load(Ordering::Acquire) == generation
+                && controller.account_generation.load(Ordering::Acquire) == account_generation
+        };
+        let restored = restore_expired_access(&mut engine, now(), current);
+        if !current() {
+            return Ok(snapshot(&app, &engine));
+        }
+        if restored {
             return Ok(publish(&app, &engine));
         }
         let (url, listener, attempt) = match engine.begin(now(), generation) {
