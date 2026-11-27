@@ -86,10 +86,11 @@ pub(super) fn show_without_activation(
 ) -> tauri::Result<()> {
     let window = window.clone();
     window.clone().run_on_main_thread(move || {
-        if !window
-            .app_handle()
-            .try_state::<super::PopoverState>()
-            .is_some_and(|state| state.owns_renderer(generation))
+        if !crate::onboarding_window::is_completed(window.app_handle())
+            || !window
+                .app_handle()
+                .try_state::<super::PopoverState>()
+                .is_some_and(|state| state.owns_renderer(generation))
         {
             return;
         }
@@ -109,7 +110,9 @@ pub(super) fn focus_without_activation(window: &WebviewWindow) -> tauri::Result<
         .clone()
         .with_webview(move |webview| {
             // A dismissal can occur while the focus request waits for the main thread.
-            if !window.is_visible().unwrap_or(false) {
+            if !crate::onboarding_window::is_completed(window.app_handle())
+                || !window.is_visible().unwrap_or(false)
+            {
                 return;
             }
             match configured_panel(&window) {

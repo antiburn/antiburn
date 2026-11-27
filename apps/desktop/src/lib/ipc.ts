@@ -332,7 +332,10 @@ export async function getOnboardingState(): Promise<OnboardingState> {
 
 export async function setOnboardingState(state: OnboardingState): Promise<OnboardingState> {
   if (!hasShell()) return state
-  return invoke<OnboardingState>("set_onboarding_state", { state })
+  return invoke<OnboardingState>("set_onboarding_state", {
+    state,
+    generation: window.__ANTIBURN_WINDOW_GENERATION__,
+  })
 }
 
 /** Change only interface size using the shell's atomic preference update. */

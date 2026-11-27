@@ -135,6 +135,9 @@ fn on_action(app: &AppHandle, event: NudgeActionEvent) {
     crate::popover::clear_nudge_yield(app);
     // Show the visible application entry point described by the notification.
     if event.kind == NudgeKind::MenuBarLocation {
+        if crate::popover::resume_setup_if_needed(app) {
+            return;
+        }
         let tray_visible = app
             .try_state::<Store>()
             .map(|store| store.settings_snapshot())

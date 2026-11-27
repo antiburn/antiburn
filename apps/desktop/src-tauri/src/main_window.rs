@@ -927,7 +927,14 @@ pub async fn open_main_window_session(
     target: SessionTarget,
     session_visit: Option<crate::analytics::session::SessionVisitId>,
 ) -> Result<(), String> {
+    let completion = crate::onboarding_window::completion_revision(&app);
     on_main_value(&app, move |app| {
+        if !crate::onboarding_window::is_completed(app) {
+            return crate::onboarding_window::open(app).map_err(|error| error.to_string());
+        }
+        if crate::onboarding_window::completion_revision(app) != completion {
+            return Ok(());
+        }
         route_session_target(app, target, SessionEntry::Popover, session_visit)
     })
     .await?
@@ -1246,7 +1253,14 @@ pub async fn open_main_window_section(
     section: MainWindowSection,
 ) -> Result<(), String> {
     let destination = section_navigation_destination(window.label(), section)?;
+    let completion = crate::onboarding_window::completion_revision(&app);
     on_main_value(&app, move |app| {
+        if !crate::onboarding_window::is_completed(app) {
+            return crate::onboarding_window::open(app).map_err(|error| error.to_string());
+        }
+        if crate::onboarding_window::completion_revision(app) != completion {
+            return Ok(());
+        }
         route_section_target(app, destination, "popover_section").map(|_| ())
     })
     .await?
@@ -1635,6 +1649,9 @@ fn reveal(window: Option<&WebviewWindow>) -> tauri::Result<()> {
     let Some(window) = window else {
         return Ok(());
     };
+    if !crate::onboarding_window::is_completed(window.app_handle()) {
+        return Ok(());
+    }
     antiburn_main_window::reveal(window)?;
     let state = window.app_handle().state::<MainWindowState>();
     let ready_generation = state.readiness().ready_generation();
@@ -1931,6 +1948,18 @@ fn handle_dialog_result(app: &AppHandle, token: u64, try_again: bool) {
 fn begin_terminal_retry_build(state: &MainWindowState, now: Instant) -> Option<u64> {
     let mut readiness = state.readiness();
     readiness.begin_deferred_build(now)
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn reset_for_onboarding(app: &AppHandle) {
+    let state = app.state::<MainWindowState>();
+    *lock(&state.navigation_target) = NavigationTargetState::default();
+    if let Some(window) = app.get_webview_window(LABEL) {
+        close(&window);
+    } else {
+        state.readiness().cancel_pending_reveal();
+    }
+    crate::onboarding_window::notify_main_presentation_changed(app);
 }
 
 /// Cancel pending reveal and verification requests, then hide the renderer.

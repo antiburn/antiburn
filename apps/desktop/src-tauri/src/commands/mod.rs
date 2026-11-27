@@ -416,38 +416,39 @@ pub async fn get_promotion_readiness(
 pub async fn set_onboarding_state(
     app: tauri::AppHandle,
     state: OnboardingState,
+    generation: u64,
 ) -> CommandResult<OnboardingState> {
+    let onboarding = app.state::<crate::onboarding_window::OnboardingWindowState>();
+    onboarding.check_renderer(generation).map_err(fail)?;
     let store = app.state::<Store>().inner().clone();
     #[cfg(feature = "cloud")]
     if let Ok(true) = crate::cloud::onboarding_requires_cancel(app.clone(), state).await {
+        onboarding.check_renderer(generation).map_err(fail)?;
         let _ = crate::cloud::cloud_cancel(app.clone()).await;
     }
     let record_app = app.clone();
-    let saved = run_blocking(move || {
-        let (previous, saved) = store.set_onboarding_state(state).map_err(fail)?;
-        if saved == OnboardingState::Completed {
-            record_app
-                .state::<crate::onboarding_window::OnboardingWindowState>()
-                .mark_completed();
-            if previous != OnboardingState::Completed {
-                crate::analytics::record_onboarding_completed(&record_app);
-                #[cfg(target_os = "macos")]
+    let (saved, completion) = run_blocking(move || {
+        let onboarding = record_app.state::<crate::onboarding_window::OnboardingWindowState>();
+        let (previous, saved, completion) =
+            onboarding.save(&store, generation, state).map_err(fail)?;
+        if saved == OnboardingState::Completed && previous != OnboardingState::Completed {
+            crate::analytics::record_onboarding_completed(&record_app);
+            #[cfg(target_os = "macos")]
+            {
+                let hud_app = record_app.clone();
+                if let Err(error) =
+                    record_app.run_on_main_thread(move || crate::hud::restore_if_enabled(&hud_app))
                 {
-                    let hud_app = record_app.clone();
-                    if let Err(error) = record_app
-                        .run_on_main_thread(move || crate::hud::restore_if_enabled(&hud_app))
-                    {
-                        ::tracing::warn!(event = "hud_onboarding_restore_failed", error = %error);
-                    }
+                    ::tracing::warn!(event = "hud_onboarding_restore_failed", error = %error);
                 }
             }
         }
-        Ok(saved)
+        Ok((saved, completion))
     })
     .await?;
     app.emit("onboarding:changed", ()).map_err(fail)?;
     if state == OnboardingState::Completed {
-        crate::onboarding_window::finish(&app).await?;
+        crate::onboarding_window::finish(&app, completion).await?;
     }
     Ok(saved)
 }
