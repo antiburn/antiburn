@@ -318,6 +318,55 @@ fn matching_clones_and_worktrees_share_review_and_require_current_exact_members(
 }
 
 #[test]
+fn repository_metadata_is_shared_per_inventory_pass() {
+    let mut fixture = Fixture::new();
+    let main = PathBuf::from(&fixture.project);
+    let nested = main.join("nested");
+    fs::create_dir(&nested).unwrap();
+    git_project(&main, &["init", "-q"]);
+    git_project(
+        &main,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/first",
+        ],
+    );
+
+    let grants = HashSet::new();
+    let paths = ProjectPaths::new(&grants);
+    fixture.cache = Cache {
+        repositories: Some(RepositoryCache::default()),
+        ..Cache::default()
+    };
+    let first = fixture.cache.context("native", &fixture.project, &paths);
+    assert!(first.is_repository);
+    let first_id = context_group_id("native", &first);
+
+    git_project(
+        &main,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/example/second",
+        ],
+    );
+    let nested = nested.to_str().unwrap();
+    let same_pass = fixture.cache.context("native", nested, &paths);
+    assert!(same_pass.is_repository);
+    assert_eq!(context_group_id("native", &same_pass), first_id);
+    assert_eq!(same_pass.folders, first.folders);
+
+    record_project(&fixture, "nested", Path::new(nested));
+    let (groups, _, _) =
+        index_project_groups(&fixture.store, &mut Cache::default(), &paths, &|| true).unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_ne!(groups.into_values().next().unwrap().id, first_id);
+}
+
+#[test]
 fn managed_provider_outputs_are_excluded_by_ancestry_and_regular_outputs_are_eligible() {
     let home = Path::new("/Example/home");
     let roots = managed_project_roots(home);

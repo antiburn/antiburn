@@ -47,6 +47,7 @@ pub(super) struct Cache {
     bytes: usize,
     scan_bytes: u64,
     context_bytes: usize,
+    repositories: Option<RepositoryCache>,
     context_policy_generation: Option<u64>,
     listings: BTreeMap<(&'static str, bool), Listing>,
     listing_revision: u64,
@@ -163,9 +164,13 @@ impl Cache {
         {
             return context.clone();
         }
-        let value = context(environment, cwd, paths.grants, |path| {
-            paths.includes_path(path)
-        });
+        let value = context(
+            environment,
+            cwd,
+            paths.grants,
+            self.repositories.as_mut(),
+            |path| paths.includes_path(path),
+        );
         let bytes = value.main.len()
             + value.folders.iter().map(String::len).sum::<usize>()
             + value.folders.len() * std::mem::size_of::<String>()
@@ -279,6 +284,62 @@ struct Context {
     remote: Option<RepositoryOrigin>,
 }
 
+#[derive(Default)]
+struct RepositoryCache {
+    entries: BTreeMap<String, RepositoryMetadata>,
+    bytes: usize,
+}
+
+#[derive(Clone)]
+struct RepositoryMetadata {
+    roots: Vec<PathBuf>,
+    complete: bool,
+    remote: Option<RepositoryOrigin>,
+}
+
+impl RepositoryCache {
+    /// Share Git results within one inventory pass. Check member access for each context.
+    async fn read(cache: Option<&mut Self>, main: &str) -> Option<RepositoryMetadata> {
+        if let Some(metadata) = cache.as_ref().and_then(|cache| cache.entries.get(main)) {
+            return Some(metadata.clone());
+        }
+        use antiburn_local::platform::git;
+        let path = Path::new(main);
+        let roots = git::registered_worktree_paths_at(path).await.ok()?;
+        let complete = roots.len() <= 100;
+        let roots: Vec<_> = roots.into_iter().take(100).collect();
+        let origin = git::unique_origin_url_at(path).await;
+        let metadata = RepositoryMetadata {
+            roots,
+            complete,
+            remote: origin
+                .as_ref()
+                .ok()
+                .and_then(|url| url.as_deref())
+                .and_then(repository_origin),
+        };
+        let bytes = main.len()
+            + metadata
+                .roots
+                .iter()
+                .map(|root| root.as_os_str().len() + size_of::<PathBuf>())
+                .sum::<usize>()
+            + metadata.remote.as_ref().map_or(0, |remote| {
+                remote.key.len() + remote.github_organization.as_ref().map_or(0, String::len)
+            })
+            + 128;
+        if let Some(cache) = cache
+            && origin.is_ok()
+            && cache.entries.len() < RECORDED_CWD_LIMIT
+            && bytes <= CACHE_BYTES.saturating_sub(cache.bytes)
+        {
+            cache.entries.insert(main.to_owned(), metadata.clone());
+            cache.bytes += bytes;
+        }
+        Some(metadata)
+    }
+}
+
 #[derive(Clone)]
 struct RepositoryOrigin {
     key: String,
@@ -373,6 +434,7 @@ fn context(
     environment: &str,
     cwd: &str,
     grants: &HashSet<String>,
+    repositories: Option<&mut RepositoryCache>,
     can_resolve: impl Fn(&Path) -> bool + Sync,
 ) -> Context {
     let fallback = || Context {
@@ -414,18 +476,16 @@ fn context(
                 let Some(main) = main.to_str().map(str::to_owned) else {
                     return ungrouped();
                 };
-                let Ok(roots) = git::registered_worktree_paths_at(Path::new(&main)).await else {
+                let Some(RepositoryMetadata {
+                    roots,
+                    mut complete,
+                    remote,
+                }) = RepositoryCache::read(repositories, &main).await
+                else {
                     return ungrouped();
                 };
-                let remote = git::unique_origin_url_at(Path::new(&main))
-                    .await
-                    .ok()
-                    .flatten()
-                    .and_then(|url| repository_origin(&url));
-                let complete = roots.len() <= 100;
                 let mut folders: Vec<String> = roots
                     .into_iter()
-                    .take(100)
                     .filter(|path| {
                         can_resolve(path)
                             && protected::project_path_access(path, grants).is_allowed()
@@ -434,7 +494,6 @@ fn context(
                     })
                     .filter_map(|path| path.into_os_string().into_string().ok())
                     .collect();
-                let mut complete = complete;
                 if folders.iter().map(String::len).sum::<usize>() > 64 * 1024 {
                     folders.clear();
                     complete = false;
@@ -789,7 +848,7 @@ pub(super) fn group_projects_to_remove(
         .map(|path| {
             (
                 path,
-                context("native", path, grants, |p| paths.access_allowed(p)),
+                context("native", path, grants, None, |p| paths.access_allowed(p)),
             )
         })
         .collect();
@@ -1502,7 +1561,8 @@ fn discover_projects_for_surface(
     };
     let mut source_roots = Vec::new();
     if listing.queued.is_empty() {
-        let (groups, sources) = collect_project_groups(
+        cache.repositories = Some(RepositoryCache::default());
+        let batch = collect_project_groups(
             store,
             cache,
             binding,
@@ -1510,7 +1570,9 @@ fn discover_projects_for_surface(
             after.is_none(),
             &paths,
             current,
-        )?;
+        );
+        cache.repositories = None;
+        let (groups, sources) = batch?;
         listing.queued.extend(
             groups
                 .into_iter()
