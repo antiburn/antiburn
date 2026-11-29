@@ -2272,45 +2272,71 @@ pub(super) fn discover_root_page(
     if remaining == 0 {
         return Err("Session discovery is still loading.".into());
     }
+    provider_page(
+        kind,
+        path,
+        after,
+        Limits {
+            discovery_sessions: remaining,
+            ..Limits::default()
+        },
+    )
+}
+
+/// Limit directory entries and candidate attempts without changing the full inventory.
+pub(super) fn preview_root_candidates(
+    kind: SourceKind,
+    path: &str,
+    candidates: usize,
+    current: &dyn Fn() -> bool,
+) -> Result<Vec<Candidate>, String> {
+    let limits = Limits {
+        discovery_entries: 256,
+        discovery_sessions: candidates,
+        ..metadata_limits()
+    };
     match kind {
-        SourceKind::ClaudeJsonl => discover_claude_page(
-            Path::new(path),
-            after,
-            &Limits {
-                discovery_sessions: remaining,
-                ..Limits::default()
-            },
-        )
-        .map(|page| file_sources::Page {
-            candidates: page.candidates,
-            next_cursor: page.next_cursor,
-            partial: false,
-        })
-        .map_err(|_| "Could not list the selected Claude source.".into()),
-        SourceKind::OpenCodeSqliteV2 => discover_opencode_page(
-            Path::new(path),
-            after,
-            &Limits {
-                discovery_sessions: remaining,
-                ..Limits::default()
-            },
-        )
-        .map(|page| file_sources::Page {
-            candidates: page.candidates,
-            next_cursor: page.next_cursor,
-            partial: false,
-        })
-        .map_err(|_| {
-            "Could not list the selected session source. Check its access and supported format."
-                .into()
-        }),
+        SourceKind::CodexJsonl | SourceKind::PiJsonl => {
+            file_sources::preview_candidates(kind, Path::new(path), &limits, current)
+                .map_err(|_| "Could not preview the selected session source.".into())
+        }
+        SourceKind::ClaudeJsonl | SourceKind::OpenCodeSqliteV2 => {
+            provider_page(kind, path, None, limits).map(|page| page.candidates)
+        }
+    }
+}
+
+fn provider_page(
+    kind: SourceKind,
+    path: &str,
+    after: Option<&str>,
+    limits: Limits,
+) -> Result<file_sources::Page, String> {
+    match kind {
+        SourceKind::ClaudeJsonl => discover_claude_page(Path::new(path), after, &limits)
+            .map(|page| file_sources::Page {
+                candidates: page.candidates,
+                next_cursor: page.next_cursor,
+                partial: false,
+            })
+            .map_err(|_| "Could not list the selected Claude source.".into()),
+        SourceKind::OpenCodeSqliteV2 => discover_opencode_page(Path::new(path), after, &limits)
+            .map(|page| file_sources::Page {
+                candidates: page.candidates,
+                next_cursor: page.next_cursor,
+                partial: false,
+            })
+            .map_err(|_| {
+                "Could not list the selected session source. Check its access and supported format."
+                    .into()
+            }),
         SourceKind::CodexJsonl | SourceKind::PiJsonl => file_sources::discover_page(
             kind,
             Path::new(path),
             after,
             &Limits {
-                discovery_sessions: remaining,
-                ..metadata_limits()
+                source_bytes: metadata_limits().source_bytes,
+                ..limits
             },
         )
         .map_err(|_| {

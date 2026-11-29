@@ -1,5 +1,13 @@
-import { Check, ChevronDown, Folder, FolderGit2, GitBranch, MessageSquare } from "lucide-react"
-import { useState } from "react"
+import {
+  Check,
+  ChevronDown,
+  Folder,
+  FolderGit2,
+  GitBranch,
+  LoaderCircle,
+  MessageSquare,
+} from "lucide-react"
+import { useCallback, useState } from "react"
 import { siGithub } from "simple-icons"
 import { detectPlatform } from "../lib/platform"
 import { MiddleTruncatedPath } from "../components/presentation/MiddleTruncatedPath"
@@ -401,6 +409,8 @@ export function SessionFolderIdentity({
 export function CloudProjectFolders({
   groups,
   choices,
+  checkingMore = false,
+  onCheckingMoreVisibility,
   disabled = false,
   homeDirectory,
   workspaces,
@@ -413,6 +423,8 @@ export function CloudProjectFolders({
 }: {
   groups: readonly CloudProjectGroup[]
   choices: CloudProjectChoices
+  checkingMore?: boolean
+  onCheckingMoreVisibility?: (visible: boolean) => void
   disabled?: boolean
   homeDirectory?: string | null | undefined
   workspaces?: readonly CloudWorkspace[] | undefined
@@ -424,6 +436,28 @@ export function CloudProjectFolders({
   onOpenFolder?: ((projectId: string) => Promise<void>) | undefined
   onSelect: (projectId: string, selected: boolean, destination?: string) => void
 }) {
+  const observeCheckingMore = useCallback(
+    (cue: HTMLDivElement | null) => {
+      const viewport = cue?.closest(".ui-scroll-viewport")
+      if (!cue || !viewport || !onCheckingMoreVisibility) return
+      if (typeof IntersectionObserver === "undefined") {
+        onCheckingMoreVisibility(false)
+        return
+      }
+      const bounds = cue.getBoundingClientRect()
+      const clip = viewport.getBoundingClientRect()
+      onCheckingMoreVisibility(
+        clip.height === 0 || (bounds.top >= clip.top && bounds.bottom <= clip.bottom),
+      )
+      const observer = new IntersectionObserver(
+        (entries) => onCheckingMoreVisibility(entries.at(-1)?.intersectionRatio === 1),
+        { root: viewport, threshold: 1 },
+      )
+      observer.observe(cue)
+      return () => observer.disconnect()
+    },
+    [onCheckingMoreVisibility],
+  )
   return (
     <ScrollPane
       className="cloud-folder-list"
@@ -497,6 +531,18 @@ export function CloudProjectFolders({
           </p>
         )}
       </div>
+      {checkingMore && (
+        <div className="cloud-folder-loading-row px-4 py-2 type-callout text-onboarding-muted">
+          <div
+            ref={observeCheckingMore}
+            aria-hidden="true"
+            className="flex w-fit max-w-full items-center gap-2"
+          >
+            <LoaderCircle size={14} className="shrink-0 motion-safe:animate-spin" />
+            <span>Checking more folders…</span>
+          </div>
+        </div>
+      )}
     </ScrollPane>
   )
 }

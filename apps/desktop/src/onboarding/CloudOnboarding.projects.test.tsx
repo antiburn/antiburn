@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
-import { expect, it, vi } from "vitest"
+import { expect, it, onTestFinished, vi } from "vitest"
 import { CLOUD_BUSY_MESSAGE, type CloudOngoingStatus, type CloudWorkspace } from "../lib/cloud"
 import { CloudOnboarding } from "./CloudOnboarding"
 import { CloudSession } from "./CloudSession"
@@ -464,7 +464,9 @@ it("keeps Start disabled while workspace availability is loading or missing", as
   )
   const loading = await screen.findByText("Checking folders…")
   expect(loading).toHaveClass("activity-row-title-shimmer")
-  expect(loading.closest('[role="status"]')).not.toBeNull()
+  expect(loading.closest(".cloud-folder-list")).toBeVisible()
+  expect(screen.getByText("Checking folders")).toHaveClass("sr-only")
+  expect(screen.getByText("0 found")).toBeVisible()
   expect(screen.queryByRole("status", { name: "Sync selection" })).not.toBeInTheDocument()
   expect(screen.queryByText(/Checking workspace destinations/)).not.toBeInTheDocument()
   const start = screen.getByRole("button", { name: "Start syncing" })
@@ -718,7 +720,8 @@ it("checks pages automatically while keeping manual choices available", async ()
   )
 
   const picker = await screen.findByRole("combobox", { name: /Sync destination for Studio/ })
-  expect(screen.getByText("Checking more folders · 1 found")).toBeVisible()
+  expect(screen.getByText("Checking more folders")).toBeVisible()
+  expect(screen.getByText("1 found")).toBeVisible()
   expect(screen.queryByRole("button", { name: "Check more folders" })).not.toBeInTheDocument()
   expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument()
   expect(screen.getByRole("button", { name: "Start syncing" })).toBeDisabled()
@@ -735,7 +738,7 @@ it("checks pages automatically while keeping manual choices available", async ()
     }),
   )
   expect(await screen.findByText("2 worktrees")).toBeVisible()
-  expect(screen.queryByText("Checking more folders · 1 found")).not.toBeInTheDocument()
+  expect(screen.queryByText("Checking more folders")).not.toBeInTheDocument()
   expect(screen.getByRole("combobox", { name: /Sync destination for Studio/ })).toHaveValue(
     personal.id,
   )
@@ -787,7 +790,7 @@ it("resumes a busy page and preserves the current destination choices", async ()
   expect(screen.getByRole("button", { name: "Continue locally" })).toBeEnabled()
   retry.focus()
   fireEvent.click(retry)
-  expect(screen.getByText("Checking more folders · 1 found")).toHaveFocus()
+  expect(screen.getByText("Checking more folders").closest('[role="status"]')).toHaveFocus()
   expect(
     screen.queryByRole("button", { name: /Retry folder check|Checking…/ }),
   ).not.toBeInTheDocument()
@@ -848,7 +851,8 @@ it("sorts Team matches first and each group by name only when discovery finishes
       .map((control) =>
         control.getAttribute("aria-label")?.replace("Sync destination for ", ""),
       )
-  expect(screen.getByText("Checking more folders · 3 found")).toBeVisible()
+  expect(screen.getByText("Checking more folders")).toBeVisible()
+  expect(screen.getByText("3 found")).toBeVisible()
   expect(labels()).toEqual([
     "Zebra: /Example/first",
     "Zulu: /Example/team-z",
@@ -869,7 +873,7 @@ it("sorts Team matches first and each group by name only when discovery finishes
       partial: false,
     }),
   )
-  expect(screen.queryByText("Checking more folders · 3 found")).not.toBeInTheDocument()
+  expect(screen.queryByText("Checking more folders")).not.toBeInTheDocument()
   expect(labels()).toEqual([
     "alpha: /Example/team-a",
     "Alpha: /Example/team-b",
@@ -965,7 +969,7 @@ it("shows a complete empty result only after its pending discovery finishes", as
   )
   const checking = await screen.findByText("Checking folders…")
   expect(checking).toHaveClass("activity-row-title-shimmer")
-  expect(checking.closest(".cloud-folder-empty")).toBeVisible()
+  expect(checking.closest(".cloud-folder-list")).toBeVisible()
   expect(screen.queryByText(/No folders available to sync/)).not.toBeInTheDocument()
   await waitFor(() => expect(ongoing.groups).toHaveBeenCalledOnce())
   await act(async () =>
@@ -977,7 +981,7 @@ it("shows a complete empty result only after its pending discovery finishes", as
     }),
   )
   expect(
-    (await screen.findByText("No folders available to sync")).closest(".cloud-folder-empty"),
+    (await screen.findByText("No folders available to sync")).closest(".cloud-folder-footer"),
   ).toBeVisible()
   expect(screen.getByRole("button", { name: "Start syncing" })).toBeDisabled()
   expect(ongoing.enable).not.toHaveBeenCalled()
@@ -998,16 +1002,16 @@ it("offers failure recovery instead of claiming an empty folder result", async (
     <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
   )
   const failure = await screen.findByText("Couldn’t check folders.")
-  const panel = failure.closest(".cloud-folder-empty")
+  const panel = failure.closest(".cloud-folder-footer")
   expect(panel).toBeVisible()
   expect(screen.queryByText(/No folders available to sync/)).not.toBeInTheDocument()
   const retry = screen.getByRole("button", { name: "Retry folder check" })
   expect(panel).toContainElement(retry)
   fireEvent.click(retry)
   const checking = await screen.findByText("Checking folders…")
-  expect(panel).toContainElement(checking)
+  expect(checking.closest(".cloud-folder-list")).toBeVisible()
   expect(checking).not.toHaveClass("activity-row-title-shimmer")
-  expect(checking).toHaveFocus()
+  expect(screen.getByText("Checking folders").closest('[role="status"]')).toHaveFocus()
   expect(screen.queryByRole("button", { name: "Retry folder check" })).not.toBeInTheDocument()
   await act(async () =>
     completeRetry({ groups: [], sourceRoots: [], nextCursor: null, partial: false }),
@@ -1067,7 +1071,7 @@ it("omits unavailable folders after a complete check", async () => {
     <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
   )
   expect(
-    (await screen.findByText("No folders available to sync")).closest(".cloud-folder-empty"),
+    (await screen.findByText("No folders available to sync")).closest(".cloud-folder-footer"),
   ).toBeVisible()
   expect(screen.queryByText("Studio")).not.toBeInTheDocument()
   expect(screen.queryByRole("button", { name: /Other folders/ })).not.toBeInTheDocument()
@@ -1075,6 +1079,169 @@ it("omits unavailable folders after a complete check", async () => {
   expect(screen.getByRole("button", { name: "Start syncing" })).toBeDisabled()
   expect(document.querySelector("footer")?.querySelectorAll("p")).toHaveLength(0)
 })
+
+it.each(["same", "expanded", "excluded", "removed", "retried"] as const)(
+  "reconciles a %s verified preview without granting consent",
+  async (outcome) => {
+    const { port, ongoing } = cloudProjectFixture()
+    let reportIntersection!: (ratio: number) => void
+    const observe = vi.fn()
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        constructor(callback: IntersectionObserverCallback) {
+          reportIntersection = (intersectionRatio) =>
+            callback(
+              [{ intersectionRatio } as IntersectionObserverEntry],
+              this as unknown as IntersectionObserver,
+            )
+        }
+        observe(target: Element) {
+          observe(target)
+        }
+        disconnect() {}
+      },
+    )
+    onTestFinished(() => {
+      vi.unstubAllGlobals()
+    })
+    const source = {
+      sourceKind: "claude_jsonl" as const,
+      path: "/Example/claude/projects/studio",
+    }
+    const studio = projectGroup({ canOpen: false, sessionCount: 0, captureSessionCount: 1 })
+    const extra = "/Example/StudioClone"
+    let showPreview!: () => void
+    let finish!: (page: Awaited<ReturnType<typeof ongoing.groups>>) => void
+    let rejectPage!: (error: string) => void
+    const nextPage = () =>
+      new Promise<Awaited<ReturnType<typeof ongoing.groups>>>((resolve, reject) => {
+        finish = resolve
+        rejectPage = reject
+      })
+    ongoing.groups
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            showPreview = () =>
+              resolve({
+                groups: [studio],
+                sourceRoots: [source],
+                nextCursor: { revision: 1 },
+                partial: false,
+                preview: true,
+              })
+          }),
+      )
+      .mockImplementationOnce(nextPage)
+      .mockImplementationOnce(nextPage)
+    render(
+      <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+    )
+
+    const initialCue = await screen.findByText("Checking folders…")
+    expect(initialCue.closest(".cloud-folder-list")).toBeVisible()
+    const initialStatus = screen.getByText("Checking folders")
+    expect(initialStatus).toHaveClass("sr-only")
+    expect(screen.getByText("0 found")).toBeVisible()
+    const status = initialStatus.closest<HTMLElement>('[role="status"]')
+    const footer = status?.closest(".cloud-folder-footer")
+    expect(footer).toBeVisible()
+    await waitFor(() => expect(ongoing.groups).toHaveBeenCalledOnce())
+    await act(async () => showPreview())
+    const picker = await screen.findByRole("combobox", { name: /Sync destination for Studio/ })
+    const start = screen.getByRole("button", { name: "Start syncing" })
+    expect(picker).toBeEnabled()
+    const footerLoading = screen.getByText("Checking more folders")
+    const count = screen.getByText("1 found")
+    expect(status).toContainElement(footerLoading)
+    expect(footerLoading).toHaveClass("sr-only")
+    expect(count).toBeVisible()
+    expect(footer).toContainElement(status)
+    expect(status).toBeVisible()
+    const list = screen.getByRole("region", { name: "Project folders" })
+    const loadingCue = screen.getByText("Checking more folders…")
+    expect(list).toContainElement(loadingCue)
+    expect(loadingCue).toBeVisible()
+    const cueContent = loadingCue.parentElement
+    const cueRow = cueContent?.parentElement
+    expect(cueContent).toHaveAttribute("aria-hidden", "true")
+    expect(cueContent?.querySelector("svg")).toBeVisible()
+    expect(cueRow).toHaveClass("cloud-folder-loading-row")
+    expect(cueRow?.previousElementSibling).toContainElement(picker)
+    expect(observe).toHaveBeenLastCalledWith(cueContent)
+    act(() => reportIntersection(1))
+    expect(footerLoading).toHaveClass("sr-only")
+    expect(count).toBeVisible()
+    act(() => reportIntersection(0.75))
+    expect(footerLoading).not.toHaveClass("sr-only")
+    expect(count).toBeVisible()
+    act(() => reportIntersection(1))
+    expect(footerLoading).toHaveClass("sr-only")
+    expect(count).toBeVisible()
+    fireEvent.change(picker, { target: { value: personal.id } })
+    if (outcome === "excluded") fireEvent.change(picker, { target: { value: "" } })
+    expect(start).toBeDisabled()
+    expect(ongoing.enable).not.toHaveBeenCalled()
+
+    if (outcome === "retried") {
+      await act(async () => rejectPage(CLOUD_BUSY_MESSAGE))
+      expect(status).not.toHaveClass("sr-only")
+      expect(start).toBeDisabled()
+      fireEvent.click(screen.getByRole("button", { name: "Retry folder check" }))
+      expect(ongoing.groups.mock.calls.map(([, cursor]) => cursor)).toEqual([
+        null,
+        { revision: 1 },
+        { revision: 1 },
+      ])
+      expect(picker).toHaveValue(personal.id)
+      expect(start).toBeDisabled()
+    }
+
+    const finalGroup =
+      outcome === "expanded" || outcome === "excluded"
+        ? projectGroup({
+            folderPaths: [...studio.folderPaths, extra],
+            projects: [
+              ...studio.projects,
+              { sourceKind: source.sourceKind, sourcePath: source.path, projectPath: extra },
+            ],
+          })
+        : projectGroup()
+    await act(async () =>
+      finish({
+        groups: outcome === "removed" ? [] : [finalGroup],
+        sourceRoots: [source],
+        nextCursor: null,
+        partial: false,
+        replaceGroups: true,
+      }),
+    )
+    expect(screen.queryByText("Checking more folders")).not.toBeInTheDocument()
+    expect(loadingCue).not.toBeInTheDocument()
+    expect(status).not.toHaveClass("sr-only")
+    expect(footer).toContainElement(status)
+    expect(screen.getByText(outcome === "removed" ? "0 found" : "1 found")).toBeVisible()
+    if (outcome === "removed") {
+      expect(picker).not.toBeInTheDocument()
+    } else {
+      expect(screen.getByRole("combobox", { name: /Sync destination for Studio/ })).toBe(picker)
+      if (outcome === "same" || outcome === "retried") {
+        expect(picker).toHaveValue(personal.id)
+        expect(start).toBeEnabled()
+      } else if (outcome === "excluded") {
+        expect(picker).toHaveValue("")
+        expect(start).toBeDisabled()
+      } else {
+        expect(start).toBeDisabled()
+        expect(screen.getByText(/Choose a workspace or Don't sync/)).toBeVisible()
+        fireEvent.change(picker, { target: { value: personal.id } })
+        expect(start).toBeEnabled()
+      }
+    }
+    expect(ongoing.enable).not.toHaveBeenCalled()
+  },
+)
 
 it("shows an initially unavailable folder only after discovery verifies it", async () => {
   const { port, ongoing } = cloudProjectFixture()

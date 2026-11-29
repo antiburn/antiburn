@@ -104,6 +104,22 @@ fn open(kind: SourceKind, path: &Path, id: &str, limits: &Limits) -> Result<Cand
     }
 }
 
+/// Apply the preview limit to file attempts, including headers that fail.
+pub(super) fn preview_candidates(
+    kind: SourceKind,
+    root: &Path,
+    limits: &Limits,
+    current: &dyn Fn() -> bool,
+) -> Result<Vec<Candidate>, Error> {
+    Ok(paths(kind, root, limits)?
+        .into_iter()
+        .rev()
+        .take(limits.discovery_sessions)
+        .take_while(|_| current())
+        .filter_map(|(id, path)| open(kind, &path?, &id, limits).ok())
+        .collect())
+}
+
 /// One provider page. Unknown project membership prevents a complete count.
 pub(super) struct Page {
     pub(super) candidates: Vec<Candidate>,

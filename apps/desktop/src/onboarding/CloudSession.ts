@@ -82,6 +82,9 @@ export const cloudGithubSignInLabel = "Sign in with GitHub"
 export class CloudSession extends CloudSessionLifecycle {
   private projectGeneration = 0
   private desktopProjects: DesktopCloudProjectGroup[] = []
+  private previewProjects: DesktopCloudProjectGroup[] = []
+  private previewSources: CloudSourceSelection[] = []
+  private previewChoiceBindings = new Map<string, string>()
   private projectSources: CloudSourceSelection[] = []
   private projectCursor: CloudProjectCursor | null = null
   private projectChoices: CloudProjectChoices = {}
@@ -128,6 +131,9 @@ export class CloudSession extends CloudSessionLifecycle {
     if (resetProjects) {
       this.projectGeneration++
       this.desktopProjects = []
+      this.previewProjects = []
+      this.previewSources = []
+      this.previewChoiceBindings.clear()
       this.projectSources = []
       this.projectCursor = null
       this.projectChoices = {}
@@ -294,6 +300,35 @@ export class CloudSession extends CloudSessionLifecycle {
     this.suggestedProjectIds = suggestions
   }
 
+  private projectBindingsKey(selections: CloudProjectSelection[]) {
+    return JSON.stringify(
+      selections
+        .map(({ sourceKind, sourcePath, projectPath }) =>
+          JSON.stringify([sourceKind, sourcePath, projectPath]),
+        )
+        .sort(),
+    )
+  }
+
+  private reconcilePreviewChoices() {
+    if (!this.previewChoiceBindings.size) return
+    const choices = { ...this.projectChoices }
+    const targets = { ...this.projectTargets }
+    for (const [id, bindings] of this.previewChoiceBindings) {
+      const group = this.desktopProjects.find((candidate) => candidate.id === id)
+      const selections = group ? this.supportedProjectSelections(group) : []
+      if (!selections.length) delete choices[id]
+      if (
+        !selections.length ||
+        (choices[id] && this.projectBindingsKey(selections) !== bindings)
+      )
+        delete targets[id]
+    }
+    this.projectChoices = choices
+    this.projectTargets = targets
+    this.previewChoiceBindings.clear()
+  }
+
   /** Read one bounded page. Onboarding advances while the account stays current.
    * Keep reviewed rows and draft choices available during the next check.
    */
@@ -380,19 +415,41 @@ export class CloudSession extends CloudSessionLifecycle {
       if (!current()) return
       if (page.nextCursor && JSON.stringify(page.nextCursor) === JSON.stringify(cursor))
         throw new Error("Project discovery repeated a page.")
-      const groups = mergeCloudProjectGroups(
-        more ? this.desktopProjects : [],
-        page.groups,
-        page.replaceGroups,
-      )
-      this.desktopProjects = groups
-      this.projectSources = mergeProjectSources(
-        more ? this.projectSources : [],
-        page.sourceRoots,
-      )
+      const preview = this.onboarding && page.preview === true
+      if (!more) {
+        this.desktopProjects = []
+        this.projectSources = []
+        this.previewProjects = []
+        this.previewSources = []
+      }
+      if (preview) {
+        if (more || !page.nextCursor) throw new Error("Invalid folder preview.")
+        this.previewProjects = page.groups
+        this.previewSources = page.sourceRoots
+      } else {
+        this.desktopProjects = mergeCloudProjectGroups(
+          this.desktopProjects,
+          page.groups,
+          page.replaceGroups,
+        )
+        this.projectSources = mergeProjectSources(this.projectSources, page.sourceRoots)
+      }
       this.projectCursor = page.nextCursor
-      const viewGroups = projectViewGroups(groups, this.projectSources)
-      this.stageTeamSuggestions(viewGroups, workspaces)
+      const authoritative = projectViewGroups(this.desktopProjects, this.projectSources)
+      if (!page.nextCursor) {
+        this.reconcilePreviewChoices()
+        this.previewProjects = []
+        this.previewSources = []
+      }
+      this.stageTeamSuggestions(authoritative, workspaces)
+      const visible = new Map(
+        projectViewGroups(this.previewProjects, this.previewSources).map((group) => [
+          group.id,
+          group,
+        ]),
+      )
+      for (const group of authoritative) visible.set(group.id, group)
+      const viewGroups = [...visible.values()]
       const choices = cloudProjectChoices(
         viewGroups,
         this.confirmedProjectChoices,
@@ -475,6 +532,16 @@ export class CloudSession extends CloudSessionLifecycle {
             !projects.workspaces?.some(({ id, kind }) => id === target && kind === "team"))))
     )
       return
+    const preview = this.previewProjects.find((candidate) => candidate.id === id)
+    if (preview || this.previewChoiceBindings.has(id)) {
+      const authoritative = this.desktopProjects.find((candidate) => candidate.id === id)
+      const bindings = authoritative
+        ? this.supportedProjectSelections(authoritative)
+        : preview
+          ? supportedProjectSelections(preview, this.previewSources)
+          : []
+      this.previewChoiceBindings.set(id, this.projectBindingsKey(bindings))
+    }
     this.invalidateContentConfirmation()
     this.projectTargets = { ...this.projectTargets }
     delete this.projectTargets[id]
@@ -526,7 +593,8 @@ export class CloudSession extends CloudSessionLifecycle {
     exact = false,
   ) => {
     return hasSavedProjectPermission(
-      this.desktopProjects.find((item) => item.id === id),
+      this.desktopProjects.find((item) => item.id === id) ??
+        this.previewProjects.find((item) => item.id === id),
       policy,
       exact,
     )

@@ -231,6 +231,7 @@ export function CloudOnboarding({
     (value.cloud.setupError || projects?.error || emptyPartialListing)
   const folderStatusRef = useRef<HTMLSpanElement>(null)
   const selectFoldersRef = useRef<HTMLButtonElement>(null)
+  const [inlineFolderStatusVisible, setInlineFolderStatusVisible] = useState(true)
   const retryingFolderCheck = projects?.loading && projects.retrying
   const folderError = projects?.error
     ? projects.workspaceCheckFailed
@@ -270,11 +271,12 @@ export function CloudOnboarding({
   const showFolderLoading =
     grouped && !folderMessage && (!projects?.loaded || projects.loading || projects.hasMore)
   const showProjectRows = selectableGroups.length > 0
+  const hideFooterLoading = showFolderLoading && (!showProjectRows || inlineFolderStatusVisible)
   const showInitialFolderShimmer = showFolderLoading && !showProjectRows && !retryingFolderCheck
   const folderStatusMessage = showFolderLoading
     ? showProjectRows
-      ? `Checking more folders · ${selectableGroups.length} found`
-      : emptyFolderCheckStatus
+      ? "Checking more folders"
+      : "Checking folders"
     : folderMessage ||
       (projectListComplete && !showProjectRows ? "No folders available to sync" : "")
   const retryUnavailable = disabled || !!projects?.loading
@@ -287,16 +289,15 @@ export function CloudOnboarding({
         tabIndex={-1}
         className="min-w-0 wrap-anywhere text-onboarding-muted tabular-nums"
       >
-        {showInitialFolderShimmer ? (
-          <span
-            className="cloud-folder-loading activity-row-active activity-row-title-shimmer inline-block"
-            data-text={emptyFolderCheckStatus}
-          >
-            {emptyFolderCheckStatus}
-          </span>
-        ) : (
-          folderStatusMessage
+        {folderStatusMessage && (
+          <>
+            <span className={hideFooterLoading ? "sr-only" : undefined}>
+              {folderStatusMessage}
+            </span>{" "}
+            {!hideFooterLoading && <span aria-hidden="true">· </span>}
+          </>
         )}
+        <span>{selectableGroups.length} found</span>
       </span>
       {canRetryFolderCheck && (
         <button
@@ -527,6 +528,8 @@ export function CloudOnboarding({
                     : selectableGroups
                 }
                 choices={projects.choices}
+                checkingMore={showFolderLoading}
+                onCheckingMoreVisibility={setInlineFolderStatusVisible}
                 disabled={
                   disabled ||
                   (projects.loading && !projects.loaded) ||
@@ -543,8 +546,21 @@ export function CloudOnboarding({
                 onSelect={session.selectProject}
               />
             ) : (
-              <div className="cloud-folder-list cloud-folder-empty flex-1 type-body">
-                {folderStatus}
+              <div aria-hidden="true" className="cloud-folder-list flex-1">
+                {showFolderLoading && (
+                  <div className="px-4 py-2 type-callout text-onboarding-muted">
+                    <span
+                      className={
+                        showInitialFolderShimmer
+                          ? "cloud-folder-loading activity-row-active activity-row-title-shimmer inline-block"
+                          : undefined
+                      }
+                      data-text={showInitialFolderShimmer ? emptyFolderCheckStatus : undefined}
+                    >
+                      {emptyFolderCheckStatus}
+                    </span>
+                  </div>
+                )}
               </div>
             )
           ) : (
@@ -627,11 +643,7 @@ export function CloudOnboarding({
           )}
           {grouped && (
             <div className="cloud-folder-footer">
-              {showProjectRows && (
-                <div className="flex min-w-0 items-center gap-3 type-callout">
-                  {folderStatus}
-                </div>
-              )}
+              <div className="flex min-w-0 items-center gap-3 type-callout">{folderStatus}</div>
               {showProjectRows && (
                 <div
                   id="cloud-sync-selection"

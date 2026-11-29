@@ -44,9 +44,11 @@ later in a session. Folders for the same Git repository share a destination.
 Hover or focus the inline clone and
 worktree count to see which paths the row includes. Desktop checks local
 session sources automatically and shows how many selectable folders it has
-found. You can edit your choices or continue locally while it checks. When
-discovery finishes, Desktop puts repositories with a matching Team first and
-sorts both groups alphabetically by folder name. If a check fails, choose
+found. You can choose a destination for a verified folder or continue locally
+while Desktop checks the remaining folders. If discovery changes which folders
+or session sources belong to a group, choose its destination again. You can
+start syncing after the check finishes. Desktop then puts repositories with a
+matching Team first and sorts both groups alphabetically by folder name. If a check fails, choose
 **Retry folder check** to try again with your choices intact. Select an available folder path to open it in your
 system file manager. To include protected folders such as Documents, grant
 folder access in Antiburn Settings first.

@@ -219,6 +219,7 @@ struct Listing {
     revision: Option<ProjectCursor>,
     folder_policy_generation: u64,
     selectable_only: bool,
+    awaiting_inventory: bool,
     roots: Vec<SourceSelection>,
     position: SourcePosition,
     queued: VecDeque<Group>,
@@ -270,6 +271,8 @@ pub(crate) struct Discovery {
     source_roots: Vec<SourceSelection>,
     next_cursor: Option<ProjectCursor>,
     replace_groups: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    preview: bool,
     /// An inspection failed or exceeded a supported source/selection bound.
     /// Normal provider pages and per-request scan budgets do not set this flag.
     partial: bool,
@@ -1318,6 +1321,112 @@ fn finalize_members(group: &mut Group, paths: &ProjectPaths<'_>, inventory_parti
         && group.folder_paths.iter().map(String::len).sum::<usize>() <= 64 * 1024;
 }
 
+/// Publish one verified group before reading the recorded directory inventory.
+fn preview_project_group(
+    cache: &mut Cache,
+    binding: &DestinationBinding,
+    roots: &[SourceSelection],
+    paths: &ProjectPaths<'_>,
+    current: &dyn Fn() -> bool,
+) -> Option<(Group, SourceSelection)> {
+    const CANDIDATE_LIMIT: usize = 8;
+    const ROOT_LIMIT: usize = 2;
+    const PATH_LIMIT: usize = 8;
+    let mut paths_left = PATH_LIMIT;
+    let roots = &roots[..roots.len().min(ROOT_LIMIT)];
+    let limit = CANDIDATE_LIMIT / roots.len().max(1);
+    let mut preview_cache = Cache {
+        repositories: Some(RepositoryCache::default()),
+        ..Cache::default()
+    };
+    cache.begin_scan();
+    for root in roots {
+        if !current() {
+            return None;
+        }
+        let Ok(candidates) =
+            sync::preview_root_candidates(root.source_kind, &root.path, limit, current)
+        else {
+            continue;
+        };
+        for candidate in candidates {
+            if !current() {
+                return None;
+            }
+            let Ok(Some(evidence)) = cache.evidence(
+                &binding.account_id,
+                &binding.destination_id,
+                root,
+                &candidate,
+                &sync::metadata_limits(),
+            ) else {
+                continue;
+            };
+            if !evidence.scan_complete() {
+                continue;
+            }
+            let initial = evidence.initial_project_path();
+            let secondary = evidence
+                .project_paths()
+                .iter()
+                .map(PathBuf::as_path)
+                .filter(|path| Some(*path) != initial);
+            for project_path in initial.into_iter().chain(secondary) {
+                paths_left = paths_left.checked_sub(1)?;
+                if !current() {
+                    return None;
+                }
+                let Some(path) = project_path.to_str() else {
+                    continue;
+                };
+                if !paths.includes("native", path) {
+                    continue;
+                }
+                let mut groups = BTreeMap::new();
+                let Some(group) =
+                    record_evidence_path(&mut preview_cache, &mut groups, root, path, paths)
+                else {
+                    continue;
+                };
+                if initial != Some(project_path) && !group.is_repository {
+                    continue;
+                }
+                finalize_members(group, paths, false);
+                if group.grouping_complete
+                    && !group.folder_paths.is_empty()
+                    && group.folder_paths.len() <= MAX_SYNC_PROJECT_BINDINGS
+                {
+                    group.capture_session_count = 1;
+                    bind_group(group, &[root]);
+                    return groups
+                        .into_values()
+                        .next()
+                        .map(|group| (group, root.clone()));
+                }
+            }
+            if paths_left == 0 {
+                return None;
+            }
+        }
+    }
+    None
+}
+
+fn bind_group(group: &mut Group, sources: &[&SourceSelection]) {
+    group.projects = sources
+        .iter()
+        .flat_map(|source| {
+            group.folder_paths.iter().map(|path| ProjectSelection {
+                source_kind: source.source_kind,
+                source_path: source.path.clone(),
+                project_path: path.clone(),
+            })
+        })
+        .collect();
+    group.projects.sort();
+    group.capture_supported = true;
+}
+
 /// Read one bounded batch and advance the native provider position. Retain a
 /// small, account-bound locator per group and source for approval-time checks.
 fn collect_project_groups(
@@ -1496,18 +1605,7 @@ fn collect_project_groups(
             listing.partial |= exceeds_limit;
             group.grouping_complete &= !exceeds_limit;
             if group.grouping_complete && !group.folder_paths.is_empty() {
-                group.projects = sources
-                    .iter()
-                    .flat_map(|source| {
-                        group.folder_paths.iter().map(|path| ProjectSelection {
-                            source_kind: source.source_kind,
-                            source_path: source.path.clone(),
-                            project_path: path.clone(),
-                        })
-                    })
-                    .collect();
-                group.projects.sort();
-                group.capture_supported = true;
+                bind_group(&mut group, sources);
             }
         }
         result.push(group);
@@ -1528,7 +1626,7 @@ fn discover_projects(
     current: &dyn Fn() -> bool,
 ) -> Result<Discovery, String> {
     let surface = if options.1 { "onboarding" } else { "settings" };
-    discover_projects_for_surface(
+    let page = discover_projects_for_surface(
         store,
         cache,
         session,
@@ -1536,7 +1634,19 @@ fn discover_projects(
         after,
         (options.0, (surface, options.1)),
         current,
-    )
+    )?;
+    if page.preview {
+        return discover_projects_for_surface(
+            store,
+            cache,
+            session,
+            binding,
+            page.next_cursor.as_ref(),
+            ((Vec::new(), false), (surface, options.1)),
+            current,
+        );
+    }
+    Ok(page)
 }
 
 fn discover_projects_for_surface(
@@ -1585,6 +1695,7 @@ fn discover_projects_for_surface(
             revision: None,
             folder_policy_generation: policy.generation,
             selectable_only,
+            awaiting_inventory: false,
             roots,
             position: SourcePosition::default(),
             queued: VecDeque::new(),
@@ -1594,15 +1705,26 @@ fn discover_projects_for_surface(
             partial: known_partial || partial,
         }
     };
+    let preview_group = if listing_key == ("onboarding", true) && after.is_none() {
+        preview_project_group(cache, binding, &listing.roots, &paths, current)
+    } else {
+        None
+    };
+    let preview = preview_group.is_some();
+    let first_inventory = after.is_none() || std::mem::take(&mut listing.awaiting_inventory);
     let mut source_roots = Vec::new();
-    if listing.queued.is_empty() {
+    if let Some((group, root)) = preview_group {
+        listing.awaiting_inventory = true;
+        listing.queued.push_back(group);
+        source_roots.push(root);
+    } else if listing.queued.is_empty() {
         cache.repositories = Some(RepositoryCache::default());
         let batch = collect_project_groups(
             store,
             cache,
             binding,
             &mut listing,
-            after.is_none(),
+            first_inventory,
             &paths,
             current,
         );
@@ -1611,7 +1733,7 @@ fn discover_projects_for_surface(
         listing.queued.extend(
             groups
                 .into_iter()
-                .filter(|group| !selectable_only || after.is_some() || group.capture_supported),
+                .filter(|group| !selectable_only || !first_inventory || group.capture_supported),
         );
         source_roots = sources;
     }
@@ -1626,7 +1748,7 @@ fn discover_projects_for_surface(
         })
         .count();
     let mut groups: Vec<_> = listing.queued.drain(..count).collect();
-    if selectable_only {
+    if selectable_only && !preview {
         for group in &mut groups {
             let path = Path::new(&group.path);
             group.can_open = group.capture_supported
@@ -1668,7 +1790,8 @@ fn discover_projects_for_surface(
         source_roots,
         next_cursor,
         replace_groups: true,
-        partial,
+        preview,
+        partial: !preview && partial,
     })
 }
 

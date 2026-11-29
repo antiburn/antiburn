@@ -2136,11 +2136,13 @@ and Checks. Restoring these choices never uses
 provider-file preferences or grants access to new paths. A policy without saved
 choice history requires one review before the user updates it.
 
-Onboarding checks bounded pages automatically. An empty list centers its status
-slightly above the midpoint. Checking folders… shimmers on the initial check
-and uses steady text during a retry. The same space shows a first-check error
-with its retry action, or a completed empty result. Once rows appear, the
-footer shows steady progress and the number of selectable folders found.
+Onboarding checks bounded pages automatically. Checking folders… appears inside
+the list, with shimmer on the initial check and steady text during a retry.
+Once rows appear, show a loading label with a spinner immediately after them.
+Use the same inset separator above the loading label as between folder rows.
+Keep the folder count visible in the footer throughout. Add loading text to
+the footer if the inline label is clipped. The footer announces progress to
+assistive technology and shows folder check errors, retry actions, and empty results.
 Retry folder check is an orange text action with a color change on hover and
 a 40px minimum hit area. Folder errors preserve the confirmed destination
 summary. Newly verified rows appear while existing choices remain
