@@ -491,10 +491,23 @@ pub async fn canonical_main_repo_root_with_access(
     repo_root: &Path,
     access: &(impl Fn(&Path) -> bool + Sync + ?Sized),
 ) -> Option<PathBuf> {
+    canonical_main_repo_root_with_lookup(repo_root, access, async || {
+        git_common_dir_at(repo_root).await.ok().flatten()
+    })
+    .await
+}
+
+/// Check checkout access before reading its common directory.
+/// Check main-root access before and after canonicalization.
+pub async fn canonical_main_repo_root_with_lookup(
+    repo_root: &Path,
+    access: &(impl Fn(&Path) -> bool + Sync + ?Sized),
+    common_dir: impl AsyncFnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
     if !access(repo_root) {
         return None;
     }
-    if let Ok(Some(common_dir)) = git_common_dir_at(repo_root).await
+    if let Some(common_dir) = common_dir().await
         && common_dir.file_name().and_then(|name| name.to_str()) == Some(".git")
         && let Some(main_root) = common_dir.parent()
     {

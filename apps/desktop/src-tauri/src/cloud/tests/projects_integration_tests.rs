@@ -233,6 +233,118 @@ fn git_project(path: &Path, args: &[&str]) {
 }
 
 #[test]
+fn checkout_common_directory_is_shared_by_siblings_and_refreshed_between_batches() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let main = root.join("main");
+    let submodule_source = root.join("module-source");
+    for path in [&main, &submodule_source] {
+        fs::create_dir(path).unwrap();
+        git_project(path, &["init", "-q"]);
+        git_project(path, &["commit", "--allow-empty", "-qm", "Synthetic"]);
+    }
+    git_project(
+        &main,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            submodule_source.to_str().unwrap(),
+            "module",
+        ],
+    );
+    let linked = root.join("linked");
+    git_project(
+        &main,
+        &["worktree", "add", "--detach", linked.to_str().unwrap()],
+    );
+    let sibling_paths = [linked.join("first"), linked.join("second")];
+    let nested = linked.join("nested");
+    for path in sibling_paths.iter().chain([&nested]) {
+        fs::create_dir(path).unwrap();
+    }
+    git_project(&nested, &["init", "-q"]);
+    git_project(&nested, &["commit", "--allow-empty", "-qm", "Synthetic"]);
+
+    let grants = HashSet::new();
+    let mut repository_cache = RepositoryCache::default();
+    let mut resolve = |path: &Path| {
+        context(
+            "native",
+            path.to_str().unwrap(),
+            &grants,
+            Some(&mut repository_cache),
+            |_| true,
+        )
+    };
+    for path in &sibling_paths {
+        let result = resolve(path);
+        assert!(result.is_repository);
+        assert_eq!(Path::new(&result.main), main);
+    }
+    assert_eq!(Path::new(&resolve(&nested).main), nested);
+    let submodule = main.join("module");
+    let submodule_context = resolve(&submodule);
+    assert_eq!(Path::new(&submodule_context.main), submodule);
+    assert!(!submodule_context.is_repository);
+    assert_eq!(repository_cache.common_dir_reads, 2);
+
+    let denied = context(
+        "native",
+        sibling_paths[0].to_str().unwrap(),
+        &grants,
+        Some(&mut repository_cache),
+        |path| path != main,
+    );
+    assert!(!denied.is_repository);
+    assert!(!denied.complete);
+    assert_eq!(repository_cache.common_dir_reads, 2);
+
+    let mut next_batch = RepositoryCache::default();
+    let denied_checkout = context(
+        "native",
+        sibling_paths[0].to_str().unwrap(),
+        &grants,
+        Some(&mut next_batch),
+        |path| path != linked,
+    );
+    assert!(!denied_checkout.is_repository);
+    assert_eq!(next_batch.common_dir_reads, 0);
+    let result = context(
+        "native",
+        sibling_paths[0].to_str().unwrap(),
+        &grants,
+        Some(&mut next_batch),
+        |_| true,
+    );
+    assert_eq!(Path::new(&result.main), main);
+    assert_eq!(next_batch.common_dir_reads, 1);
+}
+
+#[test]
+fn checkout_common_directory_retries_an_unsuccessful_lookup() {
+    let directory = tempfile::tempdir().unwrap();
+    let checkout = directory.path().canonicalize().unwrap();
+    let mut cache = RepositoryCache::default();
+    tauri::async_runtime::block_on(async {
+        assert_eq!(
+            RepositoryCache::common_dir(Some(&mut cache), &checkout).await,
+            None
+        );
+        assert!(cache.common_dirs.is_empty());
+        git_project(&checkout, &["init", "-q"]);
+        for _ in 0..2 {
+            assert_eq!(
+                RepositoryCache::common_dir(Some(&mut cache), &checkout).await,
+                Some(checkout.join(".git")),
+            );
+        }
+    });
+    assert_eq!(cache.common_dir_reads, 2);
+}
+
+#[test]
 fn matching_clones_and_worktrees_share_review_and_require_current_exact_members() {
     let mut fixture = Fixture::new();
     fixture.cache = Cache::default();
@@ -266,6 +378,7 @@ fn matching_clones_and_worktrees_share_review_and_require_current_exact_members(
         );
     }
     let discovery = fixture.discover(Vec::new());
+    assert!(fixture.cache.repositories.is_none());
     let group = discovery
         .groups
         .iter()

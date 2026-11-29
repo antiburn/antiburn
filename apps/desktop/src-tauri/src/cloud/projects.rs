@@ -286,6 +286,9 @@ struct Context {
 
 #[derive(Default)]
 struct RepositoryCache {
+    common_dirs: BTreeMap<PathBuf, PathBuf>,
+    #[cfg(test)]
+    common_dir_reads: usize,
     entries: BTreeMap<String, RepositoryMetadata>,
     bytes: usize,
 }
@@ -298,6 +301,34 @@ struct RepositoryMetadata {
 }
 
 impl RepositoryCache {
+    fn can_insert(&self, bytes: usize) -> bool {
+        self.common_dirs.len() + self.entries.len() < RECORDED_CWD_LIMIT
+            && bytes <= CACHE_BYTES.saturating_sub(self.bytes)
+    }
+
+    async fn common_dir(cache: Option<&mut Self>, checkout: &Path) -> Option<PathBuf> {
+        use antiburn_local::platform::git;
+        let Some(cache) = cache else {
+            return git::git_common_dir_at(checkout).await.ok().flatten();
+        };
+        if let Some(common_dir) = cache.common_dirs.get(checkout) {
+            return Some(common_dir.clone());
+        }
+        #[cfg(test)]
+        {
+            cache.common_dir_reads += 1;
+        }
+        let common_dir = git::git_common_dir_at(checkout).await.ok().flatten()?;
+        let bytes = checkout.as_os_str().len() + common_dir.as_os_str().len() + 128;
+        if cache.can_insert(bytes) {
+            cache
+                .common_dirs
+                .insert(checkout.to_owned(), common_dir.clone());
+            cache.bytes += bytes;
+        }
+        Some(common_dir)
+    }
+
     /// Share Git results within one inventory pass. Check member access for each context.
     async fn read(cache: Option<&mut Self>, main: &str) -> Option<RepositoryMetadata> {
         if let Some(metadata) = cache.as_ref().and_then(|cache| cache.entries.get(main)) {
@@ -330,8 +361,7 @@ impl RepositoryCache {
             + 128;
         if let Some(cache) = cache
             && origin.is_ok()
-            && cache.entries.len() < RECORDED_CWD_LIMIT
-            && bytes <= CACHE_BYTES.saturating_sub(cache.bytes)
+            && cache.can_insert(bytes)
         {
             cache.entries.insert(main.to_owned(), metadata.clone());
             cache.bytes += bytes;
@@ -434,7 +464,7 @@ fn context(
     environment: &str,
     cwd: &str,
     grants: &HashSet<String>,
-    repositories: Option<&mut RepositoryCache>,
+    mut repositories: Option<&mut RepositoryCache>,
     can_resolve: impl Fn(&Path) -> bool + Sync,
 ) -> Context {
     let fallback = || Context {
@@ -466,9 +496,14 @@ fn context(
     tauri::async_runtime::block_on(async {
         match git::repo_root_if_any_at(path).await {
             Ok(Some(repo)) => {
-                let Some(main) = git::canonical_main_repo_root_with_access(&repo, &|path| {
-                    can_resolve(path) && protected::git_project_access(path, grants).is_allowed()
-                })
+                let Some(main) = git::canonical_main_repo_root_with_lookup(
+                    &repo,
+                    &|path| {
+                        can_resolve(path)
+                            && protected::git_project_access(path, grants).is_allowed()
+                    },
+                    async || RepositoryCache::common_dir(repositories.as_deref_mut(), &repo).await,
+                )
                 .await
                 else {
                     return ungrouped();
