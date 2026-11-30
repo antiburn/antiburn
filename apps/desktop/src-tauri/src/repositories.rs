@@ -351,7 +351,16 @@ pub fn list(store: &Store) -> anyhow::Result<Vec<RepositoryItem>> {
         .collect())
 }
 
+struct SessionFolderListing {
+    rows: Vec<RepositoryItem>,
+    enabled_worktrees: Vec<String>,
+}
+
 pub async fn list_session_folders(store: &Store) -> anyhow::Result<Vec<RepositoryItem>> {
+    Ok(session_folder_listing(store).await?.rows)
+}
+
+async fn session_folder_listing(store: &Store) -> anyhow::Result<SessionFolderListing> {
     let store = store.clone();
     let (mut rows, standalone, grants) = tauri::async_runtime::spawn_blocking(move || {
         Ok::<_, anyhow::Error>((
@@ -388,13 +397,13 @@ pub async fn list_session_folders(store: &Store) -> anyhow::Result<Vec<Repositor
         .collect();
 
     let mut worktrees_complete = true;
+    let mut enabled_worktrees = Vec::new();
     if candidates.iter().any(|(_, _, enabled)| *enabled) {
         let mut worktrees = tokio::task::JoinSet::new();
-        for repo in rows
+        for (repo, enabled) in rows
             .iter()
             .filter(|row| row.wsl_distro.is_none() && row.worktree_count > 1)
-            .filter_map(|row| row.repo_root.as_deref())
-            .map(Path::new)
+            .filter_map(|row| Some((Path::new(row.repo_root.as_deref()?), row.enabled)))
         {
             if !protected::git_project_access(repo, &grants).is_allowed() {
                 worktrees_complete = false;
@@ -403,13 +412,18 @@ pub async fn list_session_folders(store: &Store) -> anyhow::Result<Vec<Repositor
             if worktrees.len() == 8
                 && let Some(result) = worktrees.join_next().await
             {
-                worktrees_complete &= collect_worktree_paths(&mut covered, result);
+                worktrees_complete &=
+                    collect_worktree_paths(&mut covered, &mut enabled_worktrees, result);
             }
             let repo = repo.to_path_buf();
-            worktrees.spawn(async move { git::registered_worktree_paths_at(&repo).await });
+            worktrees.spawn(async move {
+                let paths = git::registered_worktree_paths_at(&repo).await?;
+                Ok::<_, anyhow::Error>((paths, enabled))
+            });
         }
         while let Some(result) = worktrees.join_next().await {
-            worktrees_complete &= collect_worktree_paths(&mut covered, result);
+            worktrees_complete &=
+                collect_worktree_paths(&mut covered, &mut enabled_worktrees, result);
         }
     }
 
@@ -469,23 +483,42 @@ pub async fn list_session_folders(store: &Store) -> anyhow::Result<Vec<Repositor
             is_repository: false,
         })
     }));
-    Ok(rows)
+    Ok(SessionFolderListing {
+        rows,
+        enabled_worktrees,
+    })
 }
 
 fn collect_worktree_paths(
     covered: &mut Vec<String>,
-    result: Result<anyhow::Result<Vec<PathBuf>>, tokio::task::JoinError>,
+    enabled_worktrees: &mut Vec<String>,
+    result: Result<anyhow::Result<(Vec<PathBuf>, bool)>, tokio::task::JoinError>,
 ) -> bool {
-    let Ok(Ok(paths)) = result else {
+    let Ok(Ok((paths, enabled))) = result else {
         return false;
     };
-    covered.extend(
-        paths
-            .into_iter()
-            .filter_map(|path| path.into_os_string().into_string().ok()),
-    );
+    for path in paths
+        .into_iter()
+        .filter_map(|path| path.into_os_string().into_string().ok())
+    {
+        if enabled {
+            enabled_worktrees.push(path.clone());
+        }
+        covered.push(path);
+    }
     true
 }
+
+#[derive(Debug)]
+pub(crate) struct ScanFolderPolicyError(pub(crate) String);
+
+impl std::fmt::Display for ScanFolderPolicyError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ScanFolderPolicyError {}
 
 /// Include or ignore one repository.
 ///
@@ -510,22 +543,25 @@ pub async fn set_enabled(store: &Store, key: &str, enabled: bool) -> anyhow::Res
                 }));
                 anyhow::ensure!(
                     !project_path_is_ignored(&exclusions, &path),
-                    "Another scan exclusion still covers this folder."
+                    ScanFolderPolicyError(
+                        "Another scan exclusion still covers this folder.".into()
+                    )
                 );
-                owned_store.set_session_folder_enabled(&path, true)?;
+                owned_store.set_session_folder_enabled(&path, true, &[])?;
                 Ok(true)
             })
             .await?;
         }
-        if !list_session_folders(store)
-            .await?
+        let listing = session_folder_listing(store).await?;
+        if !listing
+            .rows
             .iter()
             .any(|row| row.key == key && !row.is_repository)
         {
             return Ok(false);
         }
         return tauri::async_runtime::spawn_blocking(move || {
-            owned_store.set_session_folder_enabled(&path, false)?;
+            owned_store.set_session_folder_enabled(&path, false, &listing.enabled_worktrees)?;
             purge_ignored_sessions(&owned_store)?;
             Ok(true)
         })
@@ -888,36 +924,39 @@ fn under(path: &str, root: &str) -> bool {
     path == root || path.starts_with(&format!("{root}/"))
 }
 
-pub(crate) fn project_path_is_ignored(ignored: &HashSet<String>, path: &str) -> bool {
-    fn identity(path: &str) -> String {
-        let path = repo_root_identity(Path::new(path));
-        #[cfg(target_os = "macos")]
-        {
-            let path = path.to_lowercase();
-            for alias in ["/var", "/tmp", "/etc"] {
-                if path == alias
-                    || path
-                        .strip_prefix(alias)
-                        .is_some_and(|part| part.starts_with('/'))
-                {
-                    return format!("/private{path}");
-                }
+pub(crate) fn project_path_identity(path: &str) -> String {
+    let path = repo_root_identity(Path::new(path));
+    #[cfg(target_os = "macos")]
+    {
+        let path = path.to_lowercase();
+        for alias in ["/var", "/tmp", "/etc"] {
+            if path == alias
+                || path
+                    .strip_prefix(alias)
+                    .is_some_and(|part| part.starts_with('/'))
+            {
+                return format!("/private{path}");
             }
-            path
         }
-        #[cfg(not(target_os = "macos"))]
         path
     }
+    #[cfg(not(target_os = "macos"))]
+    path
+}
+
+pub(crate) fn is_project_descendant(path: &str, root: &str) -> bool {
+    path.strip_prefix(root)
+        .is_some_and(|part| part.starts_with('/'))
+}
+
+pub(crate) fn project_path_is_ignored(ignored: &HashSet<String>, path: &str) -> bool {
     if ignored.is_empty() {
         return false;
     }
-    let path = identity(path);
+    let path = project_path_identity(path);
     ignored.iter().any(|root| {
-        let root = identity(root);
-        path == root
-            || path
-                .strip_prefix(&root)
-                .is_some_and(|part| part.starts_with('/'))
+        let root = project_path_identity(root);
+        path == root || is_project_descendant(&path, &root)
     })
 }
 
@@ -1225,7 +1264,7 @@ mod tests {
         let mut repository = repo_record("project", true);
         repository.repo_root = Some(parent.to_str().unwrap().into());
         store.replace_repositories(&[repository]).unwrap();
-        store.set_session_folder_enabled(child, false).unwrap();
+        store.set_session_folder_enabled(child, false, &[]).unwrap();
 
         let rows = list_session_folders(&store).await.unwrap();
         assert!(rows.iter().any(|row| row.key == key && !row.enabled));
@@ -1247,9 +1286,17 @@ mod tests {
 
         let parent = dir.path().to_str().unwrap();
         assert!(!child.exists());
-        assert!(store.set_session_folder_enabled(parent, false).is_err());
+        assert!(
+            store
+                .set_session_folder_enabled(parent, false, &[])
+                .is_err()
+        );
         std::fs::create_dir(child).unwrap();
-        assert!(store.set_session_folder_enabled(parent, false).is_err());
+        assert!(
+            store
+                .set_session_folder_enabled(parent, false, &[])
+                .is_err()
+        );
         assert!(store.excluded_session_folders().unwrap().is_empty());
         assert!(store.repositories().unwrap()[0].enabled);
     }
@@ -1263,8 +1310,10 @@ mod tests {
         let parent = parent.to_str().unwrap();
         let child = child.to_str().unwrap();
         let key = format!("session-folder:{child}");
-        store.set_session_folder_enabled(parent, false).unwrap();
-        store.set_session_folder_enabled(child, false).unwrap();
+        store
+            .set_session_folder_enabled(parent, false, &[])
+            .unwrap();
+        store.set_session_folder_enabled(child, false, &[]).unwrap();
 
         assert!(set_enabled(&store, &key, true).await.is_err());
         assert!(store.excluded_session_folders().unwrap().contains(child));
