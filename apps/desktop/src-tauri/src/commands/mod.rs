@@ -416,38 +416,39 @@ pub async fn get_promotion_readiness(
 pub async fn set_onboarding_state(
     app: tauri::AppHandle,
     state: OnboardingState,
+    generation: u64,
 ) -> CommandResult<OnboardingState> {
+    let onboarding = app.state::<crate::onboarding_window::OnboardingWindowState>();
+    onboarding.check_renderer(generation).map_err(fail)?;
     let store = app.state::<Store>().inner().clone();
     #[cfg(feature = "cloud")]
     if let Ok(true) = crate::cloud::onboarding_requires_cancel(app.clone(), state).await {
+        onboarding.check_renderer(generation).map_err(fail)?;
         let _ = crate::cloud::cloud_cancel(app.clone()).await;
     }
     let record_app = app.clone();
-    let saved = run_blocking(move || {
-        let (previous, saved) = store.set_onboarding_state(state).map_err(fail)?;
-        if saved == OnboardingState::Completed {
-            record_app
-                .state::<crate::onboarding_window::OnboardingWindowState>()
-                .mark_completed();
-            if previous != OnboardingState::Completed {
-                crate::analytics::record_onboarding_completed(&record_app);
-                #[cfg(target_os = "macos")]
+    let (saved, completion) = run_blocking(move || {
+        let onboarding = record_app.state::<crate::onboarding_window::OnboardingWindowState>();
+        let (previous, saved, completion) =
+            onboarding.save(&store, generation, state).map_err(fail)?;
+        if saved == OnboardingState::Completed && previous != OnboardingState::Completed {
+            crate::analytics::record_onboarding_completed(&record_app);
+            #[cfg(target_os = "macos")]
+            {
+                let hud_app = record_app.clone();
+                if let Err(error) =
+                    record_app.run_on_main_thread(move || crate::hud::restore_if_enabled(&hud_app))
                 {
-                    let hud_app = record_app.clone();
-                    if let Err(error) = record_app
-                        .run_on_main_thread(move || crate::hud::restore_if_enabled(&hud_app))
-                    {
-                        ::tracing::warn!(event = "hud_onboarding_restore_failed", error = %error);
-                    }
+                    ::tracing::warn!(event = "hud_onboarding_restore_failed", error = %error);
                 }
             }
         }
-        Ok(saved)
+        Ok((saved, completion))
     })
     .await?;
     app.emit("onboarding:changed", ()).map_err(fail)?;
     if state == OnboardingState::Completed {
-        crate::onboarding_window::finish(&app).await?;
+        crate::onboarding_window::finish(&app, completion).await?;
     }
     Ok(saved)
 }
@@ -2273,20 +2274,38 @@ pub async fn list_repositories(app: tauri::AppHandle) -> CommandResult<Vec<Repos
     run_blocking(move || repositories::list(&app.state::<Store>()).map_err(fail)).await
 }
 
+#[tauri::command]
+pub async fn list_session_folders(app: tauri::AppHandle) -> CommandResult<Vec<RepositoryItem>> {
+    repositories::list_session_folders(&app.state::<Store>())
+        .await
+        .map_err(fail)
+}
+
 /// Include or ignore one repository.
 #[tauri::command]
 pub async fn set_repository_enabled(
     app: tauri::AppHandle,
     key: String,
     enabled: bool,
-) -> CommandResult<Vec<RepositoryItem>> {
+) -> Result<Vec<RepositoryItem>, serde_json::Value> {
     let revision = {
         let store = app.state::<Store>();
         // Propagate policy, file, and purge failures before reporting removal.
         // A repeated request retries incomplete file and purge work.
         repositories::set_enabled(&store, &key, enabled)
             .await
-            .map_err(fail)?;
+            .map_err(|error| {
+                if let Some(policy_error) =
+                    error.downcast_ref::<repositories::ScanFolderPolicyError>()
+                {
+                    serde_json::json!({
+                        "code": "scan_folder_policy",
+                        "message": policy_error.to_string()
+                    })
+                } else {
+                    serde_json::Value::String(fail(error))
+                }
+            })?;
         // Read a revision that covers the completed purge before reporting the removal.
         store.revision()
     };
@@ -2313,7 +2332,9 @@ pub async fn set_repository_enabled(
         app.state::<ScanController>()
             .request(ScanTrigger::RepositoryToggle);
     }
-    list_repositories(app).await
+    list_repositories(app)
+        .await
+        .map_err(serde_json::Value::String)
 }
 
 /// Only the projection bridge emits this lifecycle scope with canonical sequences.
@@ -2339,15 +2360,18 @@ pub async fn refresh_repositories(app: tauri::AppHandle) -> CommandResult<Vec<Re
     list_repositories(app).await
 }
 
-/// The extra directories the reader pointed the scanner at.
+static SCAN_ROOT_EDIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// List the extra scan roots, including disabled roots.
 #[tauri::command]
-pub async fn list_scan_roots(app: tauri::AppHandle) -> CommandResult<Vec<String>> {
-    let store = app.state::<Store>().inner().clone();
-    run_blocking(move || store.scan_roots().map_err(fail)).await
+pub async fn list_scan_roots(
+    app: tauri::AppHandle,
+) -> CommandResult<Vec<crate::dto::ScanRootItem>> {
+    let _guard = SCAN_ROOT_EDIT.lock().await;
+    sync_scan_root_mirror(app.state::<Store>().inner().clone()).await
 }
 
-/// The directories the engine already searches without being asked, shown in
-/// onboarding so a reader can see that the common cases are covered.
+/// List the default directories the engine searches.
 #[tauri::command]
 pub fn default_scan_roots() -> Vec<String> {
     let Some(home) = antiburn_local::paths::home_dir() else {
@@ -2360,46 +2384,79 @@ pub fn default_scan_roots() -> Vec<String> {
         .collect()
 }
 
-/// Add a directory to scan, and mirror the list into the engine's own store.
 #[tauri::command]
-pub async fn add_scan_root(app: tauri::AppHandle, path: String) -> CommandResult<Vec<String>> {
-    let store = app.state::<Store>().inner().clone();
-    let roots = run_blocking(move || {
-        store.add_scan_root(&path).map_err(fail)?;
-        store.scan_roots().map_err(fail)
-    })
-    .await?;
-    mirror_scan_roots(&app, &roots).await.map_err(fail)?;
+pub async fn add_scan_root(
+    app: tauri::AppHandle,
+    path: String,
+) -> CommandResult<Vec<crate::dto::ScanRootItem>> {
+    let roots = change_scan_roots(&app, move |store| store.add_scan_root(&path)).await?;
     app.state::<ScanController>()
         .request(ScanTrigger::ScanRootAdded);
     Ok(roots)
 }
 
-/// Stop scanning a directory, and mirror the list into the engine's own store.
 #[tauri::command]
-pub async fn remove_scan_root(app: tauri::AppHandle, path: String) -> CommandResult<Vec<String>> {
-    let store = app.state::<Store>().inner().clone();
-    let roots = run_blocking(move || {
-        store.remove_scan_root(&path).map_err(fail)?;
-        store.scan_roots().map_err(fail)
+pub async fn set_scan_root_enabled(
+    app: tauri::AppHandle,
+    path: String,
+    enabled: bool,
+) -> CommandResult<Vec<crate::dto::ScanRootItem>> {
+    let roots = change_scan_roots(&app, move |store| {
+        store.set_scan_root_enabled(&path, enabled)
     })
     .await?;
-    mirror_scan_roots(&app, &roots).await.map_err(fail)?;
+    if enabled {
+        app.state::<ScanController>()
+            .request(ScanTrigger::ScanRootAdded);
+    }
     Ok(roots)
 }
 
-/// Rewrite the engine's `scan-roots.json` from the store's list.
-///
-/// The store is the source of truth because it can order and *remove* a root;
-/// the engine's file is append-or-clear only, so the two are kept in step by
-/// rewriting it wholesale rather than by editing it in place.
-async fn mirror_scan_roots(app: &tauri::AppHandle, roots: &[String]) -> anyhow::Result<()> {
-    let state_dir: PathBuf = app.state::<Store>().state_dir().to_path_buf();
-    engine_scan_roots::clear(&state_dir).await?;
-    for root in roots {
-        engine_scan_roots::add_scan_root(&state_dir, root).await?;
+#[tauri::command]
+pub async fn remove_scan_root(
+    app: tauri::AppHandle,
+    path: String,
+) -> CommandResult<Vec<crate::dto::ScanRootItem>> {
+    change_scan_roots(&app, move |store| store.remove_scan_root(&path)).await
+}
+
+async fn change_scan_roots(
+    app: &tauri::AppHandle,
+    change: impl FnOnce(&Store) -> anyhow::Result<()> + Send + 'static,
+) -> CommandResult<Vec<crate::dto::ScanRootItem>> {
+    let _guard = SCAN_ROOT_EDIT.lock().await;
+    let store = app.state::<Store>().inner().clone();
+    let editing_store = store.clone();
+    run_blocking(move || change(&editing_store).map_err(fail)).await?;
+    sync_scan_root_mirror(store).await
+}
+
+async fn sync_scan_root_mirror(store: Store) -> CommandResult<Vec<crate::dto::ScanRootItem>> {
+    let state_dir = store.state_dir().to_path_buf();
+    let (roots, mirror) = run_blocking(move || {
+        let roots = store.scan_root_entries().map_err(fail)?;
+        let mirror = engine_scan_roots::load_scan_roots(store.state_dir());
+        Ok((roots, mirror))
+    })
+    .await?;
+    if roots
+        .iter()
+        .filter(|root| root.enabled)
+        .map(|root| std::path::Path::new(&root.path))
+        .eq(mirror.iter().map(|path| path.as_path()))
+    {
+        return Ok(roots);
     }
-    Ok(())
+    engine_scan_roots::replace_scan_roots(
+        &state_dir,
+        roots
+            .iter()
+            .filter(|root| root.enabled)
+            .map(|root| root.path.as_str()),
+    )
+    .await
+    .map_err(fail)?;
+    Ok(roots)
 }
 
 /* -------------------------------------------------------------------------
@@ -2868,7 +2925,8 @@ fn is_remote_cache_path(target: &Path, remote_root: &Path) -> bool {
     presentable(target.to_path_buf()).starts_with(presentable(remote_root.to_path_buf()))
 }
 
-fn authorized_project_directory(store: &Store, path: &str) -> CommandResult<PathBuf> {
+/// Resolve a current local project path under the desktop folder access policy.
+pub(crate) fn authorized_project_directory(store: &Store, path: &str) -> CommandResult<PathBuf> {
     let policy = store.repository_policy_snapshot().map_err(fail)?;
     if protected::project_path_access(Path::new(path), &policy.granted_dirs)
         != protected::ProjectAccessDecision::Allowed
@@ -3512,6 +3570,7 @@ mod project_folder_tests {
 
     fn session_record(source_kind: &str, source_label: &str) -> SessionRecord {
         SessionRecord {
+            recorded_cwd: Some(String::new()),
             key: SessionKey::for_session("claude-code", "session-1", None),
             source_kind: source_kind.into(),
             source_label: source_label.into(),
@@ -3534,6 +3593,7 @@ mod project_folder_tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open_in_memory(dir.path()).unwrap();
         let mut local = SessionRecord {
+            recorded_cwd: Some(String::new()),
             key: SessionKey::new("native", "claude-code", "same"),
             source_kind: "file".into(),
             source_label: "/synthetic/local.jsonl".into(),

@@ -13,6 +13,7 @@ mod admission_tests {
             title: None,
             title_source: None,
             cwd: Some("/synthetic".into()),
+            recorded_cwd: Some(String::new()),
             surface: "cli".into(),
             updated_at_epoch: Some(1000),
             activity_cursor: "opencode-admission-v1:database-one:revision-one".into(),
@@ -357,12 +358,13 @@ fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<
              title, title_source, cwd, surface, updated_at_epoch,
              activity_cursor, activity_source, subagent_count,
              first_seen_at, last_seen_at, source_fingerprint, source_generation,
-               incarnation, admission_revision, strict_fingerprint_pending, fingerprint_source_path, source_format)
+               incarnation, admission_revision, strict_fingerprint_pending, fingerprint_source_path,
+               source_format, recorded_cwd)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7,
                  CASE WHEN ?7 IS NOT NULL THEN ?8 ELSE NULL END,
                  ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15, ?16,
                  CASE WHEN ?16 IS NOT NULL THEN 1 ELSE 0 END,
-                   ?17, ?18, CASE WHEN ?18 IS NOT NULL THEN 1 ELSE 0 END, ?19, ?20)
+                   ?17, ?18, CASE WHEN ?18 IS NOT NULL THEN 1 ELSE 0 END, ?19, ?20, ?21)
          ON CONFLICT(environment_key, agent, session_id) DO UPDATE SET
              source_kind = excluded.source_kind,
               source_label = excluded.source_label,
@@ -375,6 +377,7 @@ fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<
                  ELSE NULL
              END,
              cwd = COALESCE(excluded.cwd, session.cwd),
+             recorded_cwd = COALESCE(excluded.recorded_cwd, session.recorded_cwd),
              surface = excluded.surface,
              updated_at_epoch = CASE
                  WHEN session.activity_source = 'event'
@@ -474,6 +477,7 @@ fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<
             admission_revision,
             source_path,
             source_format,
+            record.recorded_cwd,
         ],
     )?;
 
@@ -797,7 +801,7 @@ pub(super) const SESSION_SELECT_SQL: &str =
                          AND r.session_id = s.session_id
                          AND r.kind = 'forkParent'
                        LIMIT 1),
-                    s.source_fingerprint
+                    s.source_fingerprint, s.recorded_cwd
                FROM session s";
 
 pub(super) fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
@@ -820,6 +824,7 @@ pub(super) fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sess
         subagent_count: row.get(13)?,
         fork_parent_session_id: row.get(14)?,
         source_fingerprint: row.get(15)?,
+        recorded_cwd: row.get(16)?,
     })
 }
 

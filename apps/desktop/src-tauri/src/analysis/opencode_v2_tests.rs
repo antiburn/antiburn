@@ -143,6 +143,7 @@ async fn publish_fixture_with_prompts(
                 title: None,
                 title_source: None,
                 cwd: Some("/repo".to_owned()),
+                recorded_cwd: Some(String::new()),
                 surface: "cli".to_owned(),
                 updated_at_epoch: Some(4),
                 activity_cursor: String::new(),

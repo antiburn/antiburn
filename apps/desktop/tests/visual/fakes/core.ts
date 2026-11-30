@@ -44,6 +44,21 @@ function fixtureFault(): FixtureFault | null {
     : null
 }
 
+function hasUnifiedSettingsFixture(): boolean {
+  return new URLSearchParams(window.location.search).get("unifiedSettings") === "1"
+}
+
+function unifiedSettingsRepository() {
+  if (!new URLSearchParams(window.location.search).has("unifiedLongNames"))
+    return { name: "antiburn", path: "/Users/fixture/antiburn" }
+  const name =
+    "Editorial notes and session experiments for the research archive and working group"
+  return {
+    name,
+    path: `/Users/fixture/Projects/A long parent folder used to check the available space/${name}`,
+  }
+}
+
 const usageWindow = {
   tokensIn: 1_280_000,
   tokensOut: 184_000,
@@ -398,10 +413,105 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
     case "hud_island_available":
       return new URLSearchParams(window.location.search).get("hud") !== "floating"
     case "cloud_status":
+      return hasUnifiedSettingsFixture()
+        ? {
+            ...emptyCloudSnapshot,
+            authEnabled: true,
+            captureEnabled: true,
+            syncEnabled: true,
+            status: "signed_in",
+            identity: { id: "fixture-account", login: "fixture" },
+            destination: { id: "fixture-personal", name: "Personal", kind: "personal" },
+            draft: { screen: "folders", folders: [] },
+          }
+        : {
+            ...emptyCloudSnapshot,
+            authEnabled:
+              new URLSearchParams(window.location.search).get("onboardingCloud") === "enabled",
+          }
+    case "cloud_workspaces":
+      return hasUnifiedSettingsFixture()
+        ? [
+            { id: "fixture-personal", name: "Personal", kind: "personal" },
+            ...(!new URLSearchParams(window.location.search).has("unifiedPersonalOnly")
+              ? [{ id: "fixture-team", name: "Example Team", kind: "team" }]
+              : []),
+          ]
+        : null
+    case "cloud_project_groups": {
+      if (!hasUnifiedSettingsFixture()) return { groups: [], sourceRoots: [], nextCursor: null }
+      const { name, path } = unifiedSettingsRepository()
+      const sourcePath = "/Users/fixture/.claude/projects/fixture-antiburn"
+      const discovery = {
+        groups: [
+          {
+            id: "fixture-repo",
+            environment: "native",
+            label: name,
+            path,
+            folderPaths: [path],
+            worktreeCount: 0,
+            agents: ["claude-code"],
+            sessionCount: 48,
+            captureSessionCount: 48,
+            captureSupported: true,
+            groupingComplete: true,
+            projects: [{ sourceKind: "claude_jsonl", sourcePath, projectPath: path }],
+          },
+        ],
+        sourceRoots: [{ sourceKind: "claude_jsonl", path: sourcePath }],
+        nextCursor: null,
+        partial: false,
+      }
+      if (new URLSearchParams(window.location.search).has("unifiedProjectsLoading"))
+        return new Promise((resolve) => {
+          window.addEventListener(
+            "fixture:release-unified-projects",
+            () => resolve(discovery),
+            {
+              once: true,
+            },
+          )
+        })
+      return discovery
+    }
+    case "cloud_sync_status":
+      if (!hasUnifiedSettingsFixture()) return null
       return {
-        ...emptyCloudSnapshot,
-        authEnabled:
-          new URLSearchParams(window.location.search).get("onboardingCloud") === "enabled",
+        storageKnown: true,
+        status: "ready",
+        accountId: "fixture-account",
+        destinationId: "fixture-personal",
+        consentVersion: "desktop-project-sync-v1",
+        policyRevision: "fixture-settings-policy",
+        deviceUploadEnabled: true,
+        paused: false,
+        selectedSources: [
+          {
+            sourceKind: "claude_jsonl",
+            path: "/Users/fixture/.claude/projects/fixture-antiburn",
+          },
+        ],
+        projects: [
+          {
+            sourceKind: "claude_jsonl",
+            sourcePath: "/Users/fixture/.claude/projects/fixture-antiburn",
+            projectPath: unifiedSettingsRepository().path,
+          },
+        ],
+        projectChoices: { "fixture-repo": true },
+        queuedCount: 0,
+        interruptedCount: 0,
+        fencedCount: 0,
+        acceptedCount: 0,
+        suppressedCount: 0,
+        progress: {
+          negotiated: false,
+          totalCompressedBytes: 0,
+          requiredTransferBytes: 0,
+          reusedBytes: 0,
+          confirmedUploadBytes: 0,
+        },
       }
     case "cloud_begin":
       return emptyCloudSnapshot
@@ -451,12 +561,14 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
       return {
         appVersion: "0.5.2",
         cloudEnabled:
-          new URLSearchParams(window.location.search).get("onboardingCloud") === "enabled",
+          new URLSearchParams(window.location.search).get("onboardingCloud") === "enabled" ||
+          hasUnifiedSettingsFixture(),
         debugBuild: true,
         arch: "arm64",
         pricingCatalogVersion: "fixture",
         schemaVersion: 1,
         dataDir: "/fixture",
+        ...(hasUnifiedSettingsFixture() && { homeDirectory: "/Users/fixture" }),
         indexedSessions: 128,
         databaseBytes: 58_720_256,
         updatesSupported: false,
@@ -600,8 +712,39 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
     case "default_scan_roots":
       return ["/Users/fixture/.codex", "/Users/fixture/.claude"]
     case "list_scan_roots":
-      return ["/Users/fixture/projects"]
+    case "set_scan_root_enabled":
+      return [{ path: "/Users/fixture/projects", enabled: true }]
+    case "list_session_folders":
     case "list_repositories":
+      if (command === "list_session_folders" && hasUnifiedSettingsFixture()) {
+        const { name, path } = unifiedSettingsRepository()
+        return [
+          {
+            key: "fixture-repo",
+            repoName: name,
+            fullName: `fixture/${name}`,
+            status: "ready",
+            repoRoot: path,
+            suspectedPath: null,
+            worktreeCount: 0,
+            sessionCount: 48,
+            wslDistro: null,
+            enabled: true,
+          },
+          {
+            key: "fixture-local-notes",
+            repoName: "research-notes",
+            fullName: "fixture/research-notes",
+            status: "ready",
+            repoRoot: "/Users/fixture/research-notes",
+            suspectedPath: null,
+            worktreeCount: 0,
+            sessionCount: 12,
+            wslDistro: null,
+            enabled: true,
+          },
+        ]
+      }
       return empty
         ? []
         : [

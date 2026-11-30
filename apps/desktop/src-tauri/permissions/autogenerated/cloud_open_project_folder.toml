@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cloud-open-project-folder"
+description = "Enables the cloud_open_project_folder command without any pre-configured scope."
+commands.allow = ["cloud_open_project_folder"]
+
+[[permission]]
+identifier = "deny-cloud-open-project-folder"
+description = "Denies the cloud_open_project_folder command without any pre-configured scope."
+commands.deny = ["cloud_open_project_folder"]

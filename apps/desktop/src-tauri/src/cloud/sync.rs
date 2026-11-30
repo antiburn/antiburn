@@ -6,6 +6,7 @@ use super::{
     Controller, DestinationBinding, Folder, auth, capture, engine::Engine, ensure_cloud_setup,
     file_sources, now, upload, work::Priority,
 };
+use crate::session_folder_paths::SessionFolderPaths;
 #[cfg(test)]
 use crate::store::cloud_capture::SourceKind;
 use crate::store::{
@@ -1186,6 +1187,10 @@ impl Runner {
             self.next_reservation = None;
             return Ok(());
         }
+        let path_policy = store
+            .repository_policy_snapshot()
+            .map_err(|_| "Could not check folder access.")?;
+        let session_paths = SessionFolderPaths::new(&path_policy.granted_dirs);
         if let Some(generation) = policy.membership_generation.as_deref()
             && !team_proof.is_some_and(|proof| proof.matches(&session, engine.generation, &policy))
             && !eligible_team(
@@ -1322,6 +1327,7 @@ impl Runner {
                             && self.can_probe_saved_upload(&job.identity.capture_id, now_instant)
                             && job.identity == entry.identity
                             && job.allowed(&policy)
+                            && saved_job_paths_allowed(job, &session_paths)
                     })
             })
             .collect::<Vec<_>>();
@@ -1339,6 +1345,17 @@ impl Runner {
             let Some(job) = jobs.iter().find(|job| job.identity == entry.identity) else {
                 return Err("Saved capture binding is unavailable.".into());
             };
+            if !saved_job_paths_allowed(job, &session_paths)
+                || !store
+                    .repository_policy_is_current(path_policy.generation)
+                    .unwrap_or(false)
+            {
+                store
+                    .set_cloud_sync_job_state(job, JobState::Fenced)
+                    .map_err(|_| "Could not save the changed capture folder state.")?;
+                self.state = State::Fenced;
+                return Ok(());
+            }
             if entry.state == CaptureState::Queued
                 && !repository_capture::saved_job_origin_current(job)
             {
@@ -1993,6 +2010,18 @@ impl Runner {
                     continue;
                 }
             };
+            if !session_paths.includes_path(Path::new(&selection.project))
+                || !recorded_paths
+                    .iter()
+                    .all(|path| session_paths.includes_path(path))
+                || !store
+                    .repository_policy_is_current(path_policy.generation)
+                    .unwrap_or(false)
+            {
+                self.discovery_blocked = true;
+                self.observe_backfill_problem(candidate.source_id(), Some(SourceProblem::Blocked));
+                continue;
+            }
             if recorded_paths
                 .iter()
                 .map(|path| path.as_os_str().len())
@@ -2529,6 +2558,17 @@ fn waiting_project_directories(job: &Job) -> Vec<PathBuf> {
     } else {
         exact_project_directories(job.project_folders.iter().map(String::as_str))
     }
+}
+
+fn saved_job_paths_allowed(job: &Job, paths: &SessionFolderPaths<'_>) -> bool {
+    let Some(recorded) = job.recorded_project_paths.as_ref() else {
+        return false;
+    };
+    let approved = job.project_folders.iter().map(Path::new);
+    recorded.iter().all(|path| {
+        paths.allows_upload(Path::new(path), approved.clone())
+            && paths.includes_path(Path::new(path))
+    })
 }
 
 fn transport_state<T>(

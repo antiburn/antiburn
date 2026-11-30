@@ -448,7 +448,7 @@ fn exact_git_listing_does_not_start_after_its_deadline() {
     );
     assert!(listing.context("native", path).complete);
     let expired = Some(tokio::time::Instant::now());
-    let checked = context_for_path(path, Ok(Some(&checkout)), expired);
+    let checked = context_for_path(path, Ok(Some(&checkout)), expired, None);
     assert!(checked.inspection_incomplete);
     assert!(checked.folders.is_empty());
 }
@@ -556,9 +556,19 @@ fn origin_group_uses_one_observed_checkout_per_source_and_requires_explicit_choi
     let separate = separate.to_str().unwrap();
     assert_eq!(group.id, repository_group_id(origin));
     assert_ne!(group.id, group_id("native", linked));
-    assert!(group.path == linked || group.path == separate);
-    assert_eq!(group.folder_paths, [linked, separate]);
-    assert_eq!(group.worktree_count, 0);
+    assert!(group.path == main.to_str().unwrap() || group.path == separate);
+    assert_eq!(
+        group.folder_paths,
+        [
+            linked,
+            main.to_str().unwrap(),
+            separate,
+            unobserved.to_str().unwrap(),
+        ]
+    );
+    assert_eq!(group.worktree_count, 2);
+    assert_eq!(group.clone_count, 2);
+    assert_eq!(group.github_organization.as_deref(), Some("team"));
     assert_eq!(group.repository_wide, Some(true));
     assert!(group.legacy_opt_out_id.is_none());
     assert_eq!(group.agents, ["codex", "opencode"]);
@@ -681,7 +691,10 @@ fn origin_group_uses_one_observed_checkout_per_source_and_requires_explicit_choi
     assert_eq!(
         paths,
         [
-            (repository_group_id("github.com/team/changed"), linked),
+            (
+                repository_group_id("github.com/team/changed"),
+                main.to_str().unwrap(),
+            ),
             (repository_group_id(origin), separate),
         ]
         .into()
@@ -773,7 +786,7 @@ fn project_discovery_reports_git_inspection_failure_without_selecting_the_folder
         std::io::Error::from(std::io::ErrorKind::PermissionDenied),
         std::io::Error::from(std::io::ErrorKind::Other),
     ] {
-        let checked = context_for_path(&fixture.project, Err(error), None);
+        let checked = context_for_path(&fixture.project, Err(error), None, None);
         assert!(checked.inspection_incomplete);
         assert!(!checked.complete);
         assert!(checked.folders.is_empty());
@@ -803,6 +816,20 @@ fn project_discovery_reports_git_inspection_failure_without_selecting_the_folder
         let checked = context("native", broken);
         assert!(checked.inspection_incomplete);
         assert!(checked.folders.is_empty());
+        let policy = fixture.store.repository_policy_snapshot().unwrap();
+        let session_paths = SessionFolderPaths::new(&policy.granted_dirs);
+        assert!(session_paths.includes("native", broken), "{broken}");
+        assert!(!crate::repositories::project_path_is_ignored(
+            &policy.ignored_paths,
+            broken
+        ));
+        let mut lookups = ListingLookups::new(
+            None,
+            [0; 32],
+            tokio::time::Instant::now() + PROJECT_ORIGIN_LOOKUP_BUDGET,
+        );
+        let listed = lookups.context("native", broken);
+        assert!(listed.inspection_incomplete, "{broken}");
         rusqlite::Connection::open(&fixture.source.path)
             .unwrap()
             .execute("UPDATE session_v2 SET directory=?1", [broken])
@@ -938,6 +965,32 @@ impl Fixture {
         )
         .unwrap()
     }
+}
+
+#[test]
+fn onboarding_preview_matches_full_bindings_without_saving_choices() {
+    let mut fixture = Fixture::new();
+    let binding = fixture.binding();
+    let sources = vec![fixture.source.clone()];
+    let preview = discover_project_preview(
+        &fixture.store,
+        &binding,
+        sources.clone(),
+        tokio::time::Instant::now() + Duration::from_secs(5),
+        &|| true,
+    )
+    .unwrap();
+    let full = fixture.discover(sources);
+    assert_eq!(preview.groups.len(), 1);
+    assert_eq!(preview.groups[0].id, full.groups[0].id);
+    assert_eq!(preview.groups[0].projects, full.groups[0].projects);
+    assert!(
+        fixture
+            .store
+            .cloud_draft(&binding.account_id, &binding.destination_id)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]

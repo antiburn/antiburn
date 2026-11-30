@@ -28,6 +28,7 @@ import {
 } from "./cloudProjectRoutes"
 import type { ProjectPages } from "./cloudProjectPages"
 import { CloudProjectReader } from "./cloudProjectReader"
+import { matchingCloudTeam } from "./CloudOnboardingFolders"
 import { cloudReadScopeMessage, retryCloudRead } from "./cloudReadRetry"
 import {
   cloudFolderReadChanged,
@@ -108,8 +109,11 @@ export class CloudSession {
   private accountRead: AbortController | undefined
   private workspaceRead: AbortController | undefined
   private projectPages: ProjectPages | undefined
+  private previewPages: ProjectPages | undefined
+  private discoveryChoices = new Map<string, string>()
+  private suggestedProjectIds = new Set<string>()
   private readonly projectReader: CloudProjectReader
-  private projectChoices: CloudProjectChoices = {}
+  private projectChoices: Record<string, boolean> = {}
   private projectTargets: Record<string, string> = {}
   private confirmedProjectChoices: CloudProjectChoices = {}
   private needsChoiceReview = false
@@ -129,18 +133,24 @@ export class CloudSession {
   private readonly port: CloudPort
   private readonly analytics: boolean
   private readonly holdIdentity: boolean
-  /** Keep onboarding paging manual. Settings uses automatic paging. */
+  private readonly onboardingProjectPicker: boolean
+  private readonly requireOnboardingDestination: boolean
+  /** Set folder paging and consent defaults for the caller. */
   constructor(
     port: CloudPort = desktopCloudPort,
     analytics = true,
     holdIdentity = false,
-    projectPaging: "manual" | "automatic" = "manual",
+    projectMode: "manual" | "automatic" | "onboarding" = "manual",
   ) {
     this.port = port
     this.analytics = analytics
     this.holdIdentity = holdIdentity
+    this.onboardingProjectPicker = projectMode !== "automatic"
+    this.requireOnboardingDestination =
+      projectMode === "onboarding" ||
+      (this.onboardingProjectPicker && !!port.ongoing?.previewGroups)
     this.projectReader = new CloudProjectReader(port, {
-      automaticPaging: projectPaging === "automatic",
+      automaticPaging: projectMode === "automatic",
       getSnapshot: this.getSnapshot,
       accountRevision: () => this.revision,
       policyRevision: () => this.ongoingRevision,
@@ -267,7 +277,20 @@ export class CloudSession {
       value,
     )
     const setupFailed = !!value.setupError && !this.snapshot.cloud.setupError
-    if (resetProjects || sourcesChanged || setupFailed) this.projectReader.abort()
+    if (resetProjects || sourcesChanged || setupFailed) {
+      this.projectReader.abort()
+      this.previewPages = undefined
+      for (const id of this.discoveryChoices.keys()) {
+        delete this.projectChoices[id]
+        delete this.projectTargets[id]
+      }
+      this.discoveryChoices.clear()
+      for (const id of this.suggestedProjectIds) {
+        delete this.projectChoices[id]
+        delete this.projectTargets[id]
+      }
+      this.suggestedProjectIds = new Set()
+    }
     if (resetProjects || sourcesChanged) this.onboardingSavedRoutes = []
     if (resetProjects) {
       if (this.snapshot.cloud.identity) this.projectReader.forgetCachedPages()
@@ -286,6 +309,7 @@ export class CloudSession {
     if (!resetProjects && (sourcesChanged || setupFailed) && this.snapshot.projects)
       patch.projects = {
         ...this.snapshot.projects,
+        preview: false,
         loaded: sourcesChanged ? false : this.snapshot.projects.loaded,
         loading: false,
         retrying: false,
@@ -576,6 +600,7 @@ export class CloudSession {
   /** Keep destination choices explicit when a team policy already exists. */
   private defaultProjectSelection(workspaces?: readonly CloudWorkspace[]) {
     return (
+      !this.requireOnboardingDestination &&
       !this.needsChoiceReview &&
       (workspaces?.length ?? 0) <= 1 &&
       Object.keys(this.snapshot.teamStatuses ?? {}).length === 0
@@ -613,11 +638,67 @@ export class CloudSession {
   private publishProjectGroups(
     pages: ProjectPages,
     workspaces: readonly CloudWorkspace[] | undefined,
-    state?: "provisional" | "refreshing" | "paging",
+    state?: "provisional" | "preview" | "refreshing" | "paging",
   ) {
     const provisional = state === "provisional"
-    if (!provisional) this.projectPages = pages
+    const preview = state === "preview"
+    if (preview) this.previewPages = pages
+    else if (!provisional) this.projectPages = pages
     const { groups, hasMore } = this.projectReader.viewProjects(pages, provisional)
+    if (!provisional && !preview && !hasMore && state === undefined) {
+      for (const [id, binding] of this.discoveryChoices) {
+        const group = pages.groups.find((item) => item.id === id)
+        if (group?.captureSupported && this.projectConfirmationKey(group) === binding) continue
+        delete this.projectTargets[id]
+        if (group) this.projectChoices[id] = false
+        else delete this.projectChoices[id]
+      }
+      this.previewPages = undefined
+      this.discoveryChoices.clear()
+      if (this.port.ongoing?.previewGroups && this.onboardingProjectPicker && !pages.partial) {
+        const suggested = new Set<string>()
+        const previousSuggestions = this.suggestedProjectIds
+        const savedChoices = [
+          this.confirmedProjectChoices,
+          ...Object.values(this.snapshot.teamStatuses ?? {}).map(
+            (policy) => policy.projectChoices ?? {},
+          ),
+        ]
+        for (const group of groups) {
+          const team = matchingCloudTeam(group.githubOrganization, workspaces)
+          const automaticallySelected = previousSuggestions.has(group.id)
+          if (automaticallySelected) {
+            delete this.projectChoices[group.id]
+            delete this.projectTargets[group.id]
+          }
+          if (
+            !team ||
+            !group.captureSupported ||
+            this.needsChoiceReview ||
+            cloudUploadStatusUnknown(this.snapshot.ongoing) ||
+            this.hasSavedProject(group.id) ||
+            Object.hasOwn(this.projectChoices, group.id) ||
+            savedChoices.some(
+              (saved) =>
+                Object.hasOwn(saved, group.id) ||
+                (!!group.legacyOptOutId && Object.hasOwn(saved, group.legacyOptOutId)),
+            ) ||
+            !!teamFoldersToConfirm(this.snapshot, team.id)
+          )
+            continue
+          this.projectChoices[group.id] = true
+          this.projectTargets[group.id] = team.id
+          suggested.add(group.id)
+        }
+        for (const id of previousSuggestions) {
+          if (!suggested.has(id) && !groups.some((group) => group.id === id)) {
+            delete this.projectChoices[id]
+            delete this.projectTargets[id]
+          }
+        }
+        this.suggestedProjectIds = suggested
+      }
+    }
     const choices = provisional
       ? Object.fromEntries(groups.map(({ id }) => [id, false]))
       : cloudProjectChoices(
@@ -637,8 +718,10 @@ export class CloudSession {
         choices,
         workspaces,
         targets: provisional ? undefined : this.projectTargets,
-        loaded: !provisional,
-        loading: provisional,
+        loaded: !provisional && !preview,
+        loading: provisional || preview,
+        preview,
+        suggestedProjectIds: this.suggestedProjectIds,
         retrying: state === "refreshing",
         paging:
           state === "paging" || (state === "refreshing" && hasMore) ? "pending" : undefined,
@@ -650,6 +733,20 @@ export class CloudSession {
         selectionKey,
       },
     })
+  }
+  get usesContinuousFolderDiscovery() {
+    return !!this.port.ongoing?.previewGroups
+  }
+  get waitingForFolderInventory() {
+    return this.usesContinuousFolderDiscovery && !!this.snapshot.projects?.hasMore
+  }
+  openProjectFolder = async (id: string) => {
+    const binding = this.projectBinding()
+    const group = this.snapshot.projects?.groups.find((item) => item.id === id)
+    const open = this.port.ongoing?.openProjectFolder
+    if (!binding || !group?.canOpen || !group.captureSupported || group.discoveryStale || !open)
+      throw new Error("The folder is no longer available.")
+    await open(binding, id)
   }
   /** Read folder evidence without saving draft choices. */
   loadProjects = (more = false, retryInBackground = true) =>
@@ -666,7 +763,8 @@ export class CloudSession {
     if (
       !binding ||
       !projects ||
-      !this.projectReader.canUseChoices ||
+      (!projects.preview && !this.projectReader.canUseChoices) ||
+      !!projects.error ||
       this.snapshot.busy ||
       !group ||
       (selected &&
@@ -677,7 +775,24 @@ export class CloudSession {
             !projects.workspaces?.some(({ id, kind }) => id === target && kind === "team"))))
     )
       return
+    if (
+      !settings &&
+      this.port.ongoing?.previewGroups &&
+      (projects.preview || projects.hasMore)
+    ) {
+      const pages = projects.preview ? this.previewPages : this.projectPages
+      const row = pages?.groups.find((item) => item.id === id)
+      if (row && pages)
+        this.discoveryChoices.set(
+          id,
+          projectConfirmationKey(row, supportedProjectSelections(row, pages.sources)),
+        )
+    }
     this.invalidateContentConfirmation()
+    if (this.suggestedProjectIds.has(id)) {
+      this.suggestedProjectIds = new Set(this.suggestedProjectIds)
+      this.suggestedProjectIds.delete(id)
+    }
     this.projectTargets = { ...this.projectTargets }
     delete this.projectTargets[id]
     if (selected && target) this.projectTargets[id] = target
@@ -688,6 +803,7 @@ export class CloudSession {
         ...projects,
         choices,
         targets: this.projectTargets,
+        suggestedProjectIds: this.suggestedProjectIds,
         selectionKey: this.projectSelectionKey(projects.groups, choices),
       },
     })
@@ -1143,6 +1259,47 @@ export class CloudSession {
     )
   }
 
+  settingsFolderDestinations(id: string): string[] {
+    const personal = this.snapshot.cloud.destination?.id
+    return [
+      ...(personal && this.projectHasSavedPermission(id, undefined, true) ? [personal] : []),
+      ...Object.entries(this.snapshot.teamStatuses ?? {}).flatMap(([destination, policy]) =>
+        this.projectHasSavedPermission(id, policy, true) ? [destination] : [],
+      ),
+    ]
+  }
+
+  /** Apply the exact folder choice confirmed in Settings. */
+  changeSettingsFolder = async (
+    context: CloudViewSnapshot,
+    id: string,
+    destination: string | null,
+  ) => {
+    if (!this.isCurrentConfirmation(context) || this.snapshot.busy || this.syncInFlight) return
+    const personal = this.projectBinding(!destination)?.destinationId
+    if (!personal) return
+    const saved = this.settingsFolderDestinations(id)
+    if (destination) {
+      if (saved.length === 1 && saved[0] !== destination)
+        return this.moveSavedProject(context, id, saved[0]!, destination)
+      if (saved.length) return
+      this.selectProject(id, true, destination, true)
+      if (this.projectChoices[id] === true && this.projectTargets[id] === destination)
+        return this.startProjectSync(true, true, id)
+      return
+    }
+    for (const previous of saved) {
+      if (this.snapshot.cloud.identity?.id !== context.cloud.identity?.id) return
+      await this.setSavedProject(
+        this.snapshot,
+        id,
+        false,
+        previous === personal ? undefined : previous,
+      )
+      if (this.settingsFolderDestinations(id).includes(previous)) return
+    }
+  }
+
   /** Save new choices and renew a stale saved selection only for the same Team. */
   startPendingProjects = async (
     context: CloudViewSnapshot,
@@ -1195,7 +1352,7 @@ export class CloudSession {
   /** Commit the exact current group members through desktop ongoing consent. The
    * completion screen stays available while desktop acceptance is still unknown.
    */
-  private async startProjectSync(pendingOnly = false, settings = false) {
+  private async startProjectSync(pendingOnly = false, settings = false, onlyId?: string) {
     const port = this.port.ongoing
     const binding = this.projectBinding()
     const projects = this.snapshot.projects
@@ -1204,7 +1361,11 @@ export class CloudSession {
       this.projectTargets,
       pendingOnly,
       (id) => this.hasSavedProject(id, settings),
+      !settings && this.requireOnboardingDestination,
     )
+    if (onlyId)
+      for (const id of Object.keys(choicesForStart))
+        if (id !== onlyId) choicesForStart[id] = false
     const selected = this.selectedProjects(choicesForStart)
     if (
       !port ||
@@ -1214,6 +1375,7 @@ export class CloudSession {
       cloudUploadStatusUnknown(this.snapshot.ongoing) ||
       !this.snapshot.cloud.captureEnabled ||
       !projects ||
+      (!settings && !!port.previewGroups && (projects.preview || projects.hasMore)) ||
       !this.projectReader.canUseChoices ||
       !selected.length
     )

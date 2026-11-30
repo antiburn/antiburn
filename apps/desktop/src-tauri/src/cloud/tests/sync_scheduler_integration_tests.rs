@@ -574,6 +574,7 @@ impl Authority {
             user: auth::User {
                 id: "account".into(),
                 display_name: "Example".into(),
+                github_avatar_id: None,
             },
             grant_id: format!("grant-{}", self.grant.load(Ordering::Acquire)),
             device_name: "Example desktop".into(),
@@ -637,10 +638,12 @@ impl AuthTransport for Arc<Authority> {
         let mut entries = vec![auth::EligibleWorkspace {
             workspace: Authority::session(self).workspace,
             membership_generation: None,
+            github_organization: None,
         }];
         if self.workspace.kind == WorkspaceKind::Team {
             entries.push(auth::EligibleWorkspace {
                 workspace: self.workspace.clone(),
+                github_organization: None,
                 membership_generation: Some(format!(
                     "membership-{}",
                     self.membership.load(Ordering::Acquire)
@@ -654,6 +657,7 @@ impl AuthTransport for Arc<Authority> {
                     name: "Team".into(),
                     kind: WorkspaceKind::Team,
                 },
+                github_organization: None,
                 membership_generation: Some(format!(
                     "membership-{}",
                     self.membership.load(Ordering::Acquire)

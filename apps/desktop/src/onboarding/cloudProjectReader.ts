@@ -49,7 +49,7 @@ interface ProjectReaderObserver extends ProjectScopeObserver {
   publishGroups: (
     pages: ProjectPages,
     workspaces: readonly CloudWorkspace[] | undefined,
-    state?: "provisional" | "refreshing" | "paging",
+    state?: "provisional" | "preview" | "refreshing" | "paging",
   ) => void
 }
 
@@ -114,16 +114,20 @@ export class CloudProjectReader {
     )
   }
 
+  private get automaticPaging() {
+    return this.observer.automaticPaging || !!this.port.ongoing?.previewGroups
+  }
+
   /** Follow fresh replies even when cached pages already complete their cursor chain. */
   private get nextCursor() {
-    return this.observer.automaticPaging && this.automaticCursor !== undefined
+    return this.automaticPaging && this.automaticCursor !== undefined
       ? this.automaticCursor
       : nextProjectCursor(this.observer.getPages())
   }
 
   /** Keep counts incomplete until Settings has checked every page in this refresh. */
   private get hasUnreadAutomaticPages() {
-    return this.observer.automaticPaging && this.nextCursor !== undefined
+    return this.automaticPaging && this.nextCursor !== undefined
   }
 
   /** Resume unread Settings pages without replacing the first page on return. */
@@ -442,7 +446,7 @@ export class CloudProjectReader {
           : mergeProjectPage(previous, cursor, page)
       const continuing =
         page.retrySamePage && remainingPageContinuations > 0 && !retrySignal.aborted
-      if (this.observer.automaticPaging && current())
+      if (this.automaticPaging && current())
         this.automaticCursor = page.retrySamePage ? cursor : (page.nextCursor ?? undefined)
       if (current() && (!more ? latest.groups.length : continuing)) publish(latest)
       return page
@@ -471,8 +475,13 @@ export class CloudProjectReader {
       )
     try {
       // Folder discovery uses a separate local worker. It does not need the workspace list.
-      const speculative = !more && !observer.getSnapshot().cloud.setupError
+      const previewGroups = observer.automaticPaging ? undefined : port.previewGroups
+      const previewing = !more && !!previewGroups && !usableChoices && !previous?.groups.length
+      const speculative = !more && !previewing && !observer.getSnapshot().cloud.setupError
       let page = more || speculative ? readPage() : undefined
+      const preview = previewing
+        ? this.folderLane.request(() => previewGroups(binding), signal).catch(() => undefined)
+        : undefined
       if (!more) {
         const verified = await readCloudProjectScope(
           this.port,
@@ -503,6 +512,16 @@ export class CloudProjectReader {
         workspaces = verified
         const display = latest ?? (!existing?.scopeInvalid ? previous : undefined)
         if (display?.groups.length) publish(display)
+        if (preview) {
+          const early = await preview
+          if (!current()) return
+          if (!retrySignal.aborted && early?.groups.length)
+            observer.publishGroups(
+              mergeProjectPage(undefined, null, early),
+              workspaces,
+              "preview",
+            )
+        }
       }
       page ??= readPage()
       const result = await page

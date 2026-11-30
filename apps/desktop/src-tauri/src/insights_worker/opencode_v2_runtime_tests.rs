@@ -418,6 +418,7 @@ fn record(session: &str) -> SessionRecord {
         title: Some("Synthetic V2 runtime session".into()),
         title_source: Some("explicit".into()),
         cwd: Some("/repo".into()),
+        recorded_cwd: Some(String::new()),
         surface: "cli".into(),
         updated_at_epoch: Some(unix_now()),
         activity_cursor: format!(

@@ -1044,7 +1044,7 @@ fn live_yaml_state_is_preserved_and_legacy_unknown_work_cannot_resume() {
                     row.extend([SqlValue::Text("tool_result".into()), SqlValue::Null]);
                 }
             }
-            "native_file_delivery" | "burn_check_decision_usage" => {
+            "session" | "native_file_delivery" | "burn_check_decision_usage" => {
                 for row in &mut before {
                     row.push(SqlValue::Null);
                 }

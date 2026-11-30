@@ -1,13 +1,13 @@
 //! Keep bounded Git progress for one listing page. Never use it for consent.
 
 use super::{
-    CACHE_BYTES, CheckoutOriginCache, Context, Cursor, Folder, ListingAuthority, ProjectOrigin,
-    REQUEST_CONTEXT_ENTRIES, SourceSelection, classify_unverified_path, context_before,
-    inspect_origin,
+    CACHE_BYTES, CheckoutOriginCache, Context, Cursor, Folder, ListingAuthority, ListingWorktrees,
+    ProjectOrigin, REQUEST_CONTEXT_ENTRIES, SourceSelection, classify_unverified_path,
+    context_before, has_git_marker, inspect_origin,
 };
 use crate::store::cloud_capture::sync::valid_project_path;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 use tokio::{sync::Semaphore, time::Instant};
 
 const PROGRESS_TTL: Duration = Duration::from_secs(20);
@@ -53,7 +53,9 @@ impl ListingProgress {
 pub(super) struct ListingLookups {
     progress: ListingProgress,
     checkouts: CheckoutOriginCache,
+    worktrees: Arc<ListingWorktrees>,
     start_before: Instant,
+    path_deadline: Option<Instant>,
     advanced: bool,
     deferred: bool,
 }
@@ -76,10 +78,17 @@ impl ListingLookups {
                     bytes: 0,
                 }),
             checkouts: CheckoutOriginCache::default(),
+            worktrees: Arc::new(ListingWorktrees::default()),
             start_before,
+            path_deadline: None,
             advanced: false,
             deferred: false,
         }
+    }
+
+    pub(super) fn limit_path_deadline(mut self, deadline: Instant) -> Self {
+        self.path_deadline = Some(deadline);
+        self
     }
 
     /// Inspect native paths only. A deferred path has no cached result.
@@ -87,7 +96,10 @@ impl ListingLookups {
         if environment != "native" {
             return Context::unavailable(path, false);
         }
-        self.inspect(path, inspect_context)
+        let worktrees = Arc::clone(&self.worktrees);
+        self.inspect(path, |checkouts, path, deadline| {
+            inspect_context(checkouts, path, deadline, worktrees)
+        })
     }
 
     fn inspect(
@@ -113,7 +125,11 @@ impl ListingLookups {
             return Context::unavailable(path, true);
         }
         // The page limits when work can start. A started check has its own limit.
-        let context = check(&mut self.checkouts, path, now + PATH_LOOKUP_LIMIT);
+        let path_deadline = now + PATH_LOOKUP_LIMIT;
+        let deadline = self
+            .path_deadline
+            .map_or(path_deadline, |cap| cap.min(path_deadline));
+        let context = check(&mut self.checkouts, path, deadline);
         let bytes = path.len()
             + context.main.len()
             + context.origin.as_ref().map_or(0, String::len)
@@ -151,25 +167,39 @@ impl ListingLookups {
     }
 }
 
-fn inspect_context(checkouts: &mut CheckoutOriginCache, path: &str, deadline: Instant) -> Context {
+fn inspect_context(
+    checkouts: &mut CheckoutOriginCache,
+    path: &str,
+    deadline: Instant,
+    worktrees: Arc<ListingWorktrees>,
+) -> Context {
     match inspect_origin(checkouts, path, deadline, || {
         filesystem_before(path, deadline, |path| {
             classify_unverified_path(&path, Some(Path::new(&path).canonicalize()))
         })
         .unwrap_or(ProjectOrigin::Incomplete)
     }) {
-        ProjectOrigin::Repository(checkout, origin) => Context {
-            main: checkout.clone(),
-            folders: vec![checkout],
-            origin: Some(origin),
-            complete: true,
-            inspection_incomplete: false,
-        },
-        ProjectOrigin::Plain => Context::plain(path),
+        ProjectOrigin::Repository(checkout, origin) => {
+            let mut context = filesystem_before(&checkout, deadline, move |path| {
+                context_before("native", &path, Some(deadline), Some(&worktrees))
+            })
+            .unwrap_or_else(|| Context::unavailable(&checkout, true));
+            context.origin = Some(origin);
+            context
+        }
+        ProjectOrigin::Plain => {
+            if filesystem_before(path, deadline, |path| has_git_marker(Path::new(&path)))
+                .unwrap_or(true)
+            {
+                Context::unavailable(path, true)
+            } else {
+                Context::plain(path)
+            }
+        }
         ProjectOrigin::Unavailable => Context::unavailable(path, false),
         ProjectOrigin::Incomplete => Context::unavailable(path, true),
         ProjectOrigin::ExactGit => filesystem_before(path, deadline, move |path| {
-            context_before("native", &path, Some(deadline))
+            context_before("native", &path, Some(deadline), Some(&worktrees))
         })
         .unwrap_or_else(|| Context::unavailable(path, true)),
     }

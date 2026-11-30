@@ -332,7 +332,10 @@ export async function getOnboardingState(): Promise<OnboardingState> {
 
 export async function setOnboardingState(state: OnboardingState): Promise<OnboardingState> {
   if (!hasShell()) return state
-  return invoke<OnboardingState>("set_onboarding_state", { state })
+  return invoke<OnboardingState>("set_onboarding_state", {
+    state,
+    generation: window.__ANTIBURN_WINDOW_GENERATION__,
+  })
 }
 
 /** Change only interface size using the shell's atomic preference update. */
@@ -868,22 +871,36 @@ export async function refreshRepositories(): Promise<RepositoryItemPayload[]> {
   return invoke<RepositoryItemPayload[]>("refresh_repositories")
 }
 
-/** The extra directories the reader pointed the scanner at. */
-export async function listScanRoots(): Promise<string[]> {
+export async function listSessionFolders(): Promise<RepositoryItemPayload[]> {
   if (!hasShell()) return []
-  return invoke<string[]>("list_scan_roots")
+  return (await invoke<RepositoryItemPayload[]>("list_session_folders")) ?? []
 }
 
-/** Add a directory to scan. */
-export async function addScanRoot(path: string): Promise<string[]> {
-  if (!hasShell()) return []
-  return invoke<string[]>("add_scan_root", { path })
+export interface ScanRootItem {
+  path: string
+  enabled: boolean
 }
 
-/** Stop scanning a directory. */
-export async function removeScanRoot(path: string): Promise<string[]> {
+async function scanRootCommand(command: string, args?: Record<string, unknown>) {
   if (!hasShell()) return []
-  return invoke<string[]>("remove_scan_root", { path })
+  const roots = await invoke<(ScanRootItem | string)[]>(command, args)
+  return roots.map((root) => (typeof root === "string" ? { path: root, enabled: true } : root))
+}
+
+export function listScanRoots() {
+  return scanRootCommand("list_scan_roots")
+}
+
+export function addScanRoot(path: string) {
+  return scanRootCommand("add_scan_root", { path })
+}
+
+export function removeScanRoot(path: string) {
+  return scanRootCommand("remove_scan_root", { path })
+}
+
+export function setScanRootEnabled(path: string, enabled: boolean) {
+  return scanRootCommand("set_scan_root_enabled", { path, enabled })
 }
 
 /** Open the project directory through the native file manager. */

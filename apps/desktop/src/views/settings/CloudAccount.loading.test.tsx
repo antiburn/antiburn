@@ -20,14 +20,25 @@ function deferred<T>() {
   return { promise, resolve, reject }
 }
 
-function Account({ session }: { session: CloudSession }) {
+function Account({
+  session,
+  unifiedFolders = false,
+}: {
+  session: CloudSession
+  unifiedFolders?: boolean
+}) {
   const value = useSyncExternalStore(
     session.subscribe,
     session.getSnapshot,
     session.getSnapshot,
   )
   return (
-    <CloudAccount session={session} value={value} folderRowId="cloud-loading-folders">
+    <CloudAccount
+      session={session}
+      value={value}
+      folderRowId="cloud-loading-folders"
+      unifiedFolders={unifiedFolders}
+    >
       <p role="status">Saved upload settings</p>
     </CloudAccount>
   )
@@ -116,6 +127,27 @@ it("keeps provisional folders hidden while the first upload-policy read is pendi
   expect(container.querySelector("[data-placeholder]")).toBeNull()
   expect(ongoing.enable).not.toHaveBeenCalled()
   expect(ongoing.setProject).not.toHaveBeenCalled()
+})
+
+it("leaves folder loading to the unified Session folders section", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const healthy = await port.read()
+  const account = deferred<CloudSnapshot>()
+  const policy = deferred<CloudOngoingStatus | null>()
+  port.read = vi.fn(() => account.promise)
+  ongoing.status.mockReturnValue(policy.promise)
+  render(<Account session={new CloudSession(port, false, true)} unifiedFolders />)
+
+  loadingStatus()
+  expect(screen.queryByRole("group", { name: "Cloud folders" })).not.toBeInTheDocument()
+
+  await act(async () => account.resolve(healthy))
+  expect(await screen.findByText("Signed in as Example")).toBeVisible()
+  loadingStatus()
+  expect(screen.queryByRole("group", { name: "Cloud folders" })).not.toBeInTheDocument()
+
+  await act(async () => policy.resolve(ongoingStatus()))
+  expect(await screen.findByText("Saved upload settings")).toBeVisible()
 })
 
 it("replaces account placeholders with an error and a working account retry", async () => {

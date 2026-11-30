@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { beforeEach, expect, it, vi } from "vitest"
 import { emptyCloudSnapshot, type CloudOngoingStatus } from "../../../../lib/cloud"
-import { DEFAULT_SETTINGS } from "../../../../lib/ipc"
+import { DEFAULT_SETTINGS, type RepositoryItemPayload } from "../../../../lib/ipc"
 import { CloudSession } from "../../../../onboarding/CloudSession"
 import {
   cloudProjectFixture,
@@ -13,7 +13,7 @@ import { SessionsStepSettings } from "./SessionsStepSettings"
 
 const invoke = vi.hoisted(() => vi.fn())
 const uploadLabel = "Upload sessions to Antiburn Cloud"
-const studioLabel = "Sync Studio: /Example/Studio"
+const studioLabel = "Sync destination for Studio: /Example/Studio"
 const personalBinding = { accountId: "synthetic-account", destinationId: "synthetic-personal" }
 vi.mock("@tauri-apps/api/core", () => ({ invoke, isTauri: () => true }))
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }))
@@ -25,6 +25,7 @@ function mockCloud(
   statusPatch: Partial<CloudOngoingStatus> = {},
   currentTeamRevision?: string,
   groups = [projectGroup()],
+  localFolders: RepositoryItemPayload[] = [],
 ) {
   let status = ongoingStatus({
     deviceUploadEnabled: true,
@@ -43,6 +44,7 @@ function mockCloud(
       command: string,
       args?: {
         enabled?: boolean
+        key?: string
         binding?: { accountId: string; destinationId: string }
         expectedPolicyRevision?: string
         confirmation?: {
@@ -171,6 +173,13 @@ function mockCloud(
           }
         case "get_folder_permissions":
           return { supported: false, deferred: [], granted: [] }
+        case "set_repository_enabled":
+          localFolders = localFolders.map((folder) =>
+            folder.key === args?.key ? { ...folder, enabled: !!args.enabled } : folder,
+          )
+          return null
+        case "list_session_folders":
+          return localFolders
         case "list_scan_roots":
         case "list_repositories":
         case "refresh_repositories":
@@ -241,20 +250,20 @@ it("focuses the first folder with an upload choice without saving or enabling up
     }),
   ])
   render(<SessionsStepSettings />)
-  const folder = await screen.findByRole("switch", { name: studioLabel })
-  const folders = within(screen.getByRole("group", { name: "Cloud folders" }))
+  const folder = await screen.findByRole("combobox", { name: studioLabel })
+  const folders = within(screen.getByRole("group", { name: "Session folders" }))
   expect(folders.queryByText("Inaccessible")).not.toBeInTheDocument()
   expect(folders.queryByText("/Example/Inaccessible")).not.toBeInTheDocument()
-  expect(folders.getByText("No sessions ready to upload")).toBeVisible()
-  expect(folders.getAllByRole("switch")).toEqual([
+  expect(folders.queryByText("Local only")).not.toBeInTheDocument()
+  expect(folders.getAllByRole("combobox")).toEqual([
     folder,
-    folders.getByRole("switch", { name: "Sync Website: /Example/Website" }),
+    folders.getByRole("combobox", { name: "Sync destination for Website: /Example/Website" }),
   ])
   expect(screen.queryByRole("switch", { name: uploadLabel })).not.toBeInTheDocument()
   expect(screen.getByText("Uploads have not started on this device.")).toBeVisible()
   expect(screen.queryByRole("checkbox")).not.toBeInTheDocument()
   expect(screen.queryByRole("button", { name: "Choose folders" })).not.toBeInTheDocument()
-  expect(screen.getByRole("button", { name: "Start syncing" })).toBeEnabled()
+  expect(screen.queryByRole("button", { name: "Start syncing" })).not.toBeInTheDocument()
   expect(screen.queryByRole("switch", { name: uploadLabel })).not.toBeInTheDocument()
   expect(
     invoke.mock.calls.filter(([command]) =>
@@ -267,6 +276,18 @@ it("focuses the first folder with an upload choice without saving or enabling up
     ),
   ).toEqual([])
   expect(screen.getByRole("switch", { name: "Include folders without Git" })).not.toBeChecked()
+})
+
+it.each([
+  { discoveryStale: true, groupingComplete: true },
+  { discoveryStale: false, groupingComplete: false },
+])("hides unqualified Cloud-only folders from sync choices", async (qualification) => {
+  mockCloud(false, false, {}, undefined, [projectGroup(qualification)])
+  render(<SessionsStepSettings />)
+
+  const folders = within(await screen.findByRole("group", { name: "Session folders" }))
+  expect(folders.queryByRole("combobox", { name: studioLabel })).not.toBeInTheDocument()
+  expect(folders.queryByText("Studio")).not.toBeInTheDocument()
 })
 
 it.each(["pause", "scan"])(
@@ -303,11 +324,11 @@ it.each(["pause", "scan"])(
     await screen.findByRole("switch", { name: uploadLabel })
     const sync = await screen.findByRole("button", { name: "Sync now" })
     const upload = () => screen.getByRole("switch", { name: uploadLabel })
-    const folder = screen.getByRole("switch", { name: studioLabel })
+    const folder = screen.getByRole("combobox", { name: studioLabel })
     const expectDisabledFolderSwitch = () => {
-      expect(screen.getByRole("switch", { name: studioLabel })).toBe(folder)
-      expect(folder).toBeChecked()
-      expect(folder).toHaveAttribute("aria-disabled", "true")
+      expect(screen.getByRole("combobox", { name: studioLabel })).toBe(folder)
+      expect(folder).toHaveValue(personalBinding.destinationId)
+      expect(folder).toBeDisabled()
     }
     fireEvent.click(sync)
     expect(screen.getByText("Starting sync", { exact: true })).toBeVisible()
@@ -331,9 +352,9 @@ it.each(["pause", "scan"])(
 
     expect(upload()).not.toBeChecked()
     expect(upload()).toBeEnabled()
-    expect(screen.getByRole("switch", { name: studioLabel })).toBe(folder)
-    expect(folder).toBeChecked()
-    expect(folder).not.toHaveAttribute("aria-disabled")
+    expect(screen.getByRole("combobox", { name: studioLabel })).toBe(folder)
+    expect(folder).toHaveValue(personalBinding.destinationId)
+    expect(folder).toBeEnabled()
     expect(screen.queryByText("Scanning folders…")).not.toBeInTheDocument()
     expect(screen.queryByText(/Could not start sync/)).not.toBeInTheDocument()
     expect(screen.getByText("Uploads are paused on this device.")).toBeVisible()
@@ -355,7 +376,7 @@ it("pauses and resumes Team uploads without requiring Personal folders", async (
   const { container } = render(<SessionsStepSettings />)
   const upload = () => screen.getByRole("switch", { name: uploadLabel })
   const teamFolder = await screen.findByRole("combobox", {
-    name: "Sync Studio: /Example/Studio",
+    name: "Sync destination for Studio: /Example/Studio",
   })
   const sync = screen.getByRole("button", { name: "Sync now" })
   await waitFor(() => expect(upload()).toBeChecked())
@@ -405,7 +426,46 @@ it("pauses and resumes Team uploads without requiring Personal folders", async (
   const controls = [...container.querySelectorAll("[data-settings-control]")].map((node) =>
     node.getAttribute("data-settings-control"),
   )
-  expect(controls.indexOf("cloudUpload")).toBeLessThan(controls.indexOf("sourceRepositories"))
+  expect(controls.indexOf("cloudUpload")).toBeLessThan(controls.indexOf("sessionFolders"))
+})
+
+it("shows local scan and Cloud sync on the same folder row without changing upload consent", async () => {
+  mockCloud(
+    false,
+    false,
+    {},
+    undefined,
+    [projectGroup()],
+    [
+      {
+        key: "local-studio",
+        repoName: "Studio",
+        fullName: "example/Studio",
+        status: "accessible",
+        repoRoot: "/Example/Studio",
+        suspectedPath: null,
+        worktreeCount: 0,
+        sessionCount: 3,
+        wslDistro: null,
+        enabled: true,
+      },
+    ],
+  )
+  render(<SessionsStepSettings />)
+
+  await screen.findByRole("combobox", { name: studioLabel })
+  const folders = within(screen.getByRole("group", { name: "Session folders" }))
+  const scan = await folders.findByRole("switch", { name: "Scan Studio locally" })
+  expect(folders.getByRole("combobox", { name: studioLabel })).toBeInTheDocument()
+  expect(screen.getAllByRole("switch", { name: "Scan Studio locally" })).toEqual([scan])
+  expect(scan).toBeChecked()
+  fireEvent.click(scan)
+  await waitFor(() => expect(scan).not.toBeChecked())
+  expect(invoke).toHaveBeenCalledWith("set_repository_enabled", {
+    key: "local-studio",
+    enabled: false,
+  })
+  expect(invoke.mock.calls.some(([command]) => command === "cloud_enable_sync")).toBe(false)
 })
 
 it("can pause and revoke during a setup error but cannot resume or approve new folders", async () => {
@@ -436,16 +496,19 @@ it("can pause and revoke during a setup error but cannot resume or approve new f
 
   const pause = screen.getByRole("switch", { name: uploadLabel })
   expect(pause).toBeChecked()
-  expect(screen.queryByRole("combobox", { name: studioLabel })).not.toBeInTheDocument()
-  expect(screen.getByRole("switch", { name: /Sync Studio: .* to Personal/ })).toBeChecked()
-  const sync = screen.getByRole("button", { name: "Sync now" })
-  expect(sync.matches(":disabled") || sync.getAttribute("aria-disabled") === "true").toBe(true)
+  const savedDestination = screen.getByRole("combobox", { name: studioLabel })
+  expect(savedDestination).toHaveValue(personalBinding.destinationId)
+  expect(
+    within(savedDestination).queryByRole("option", { name: "Team: Example Team" }),
+  ).not.toBeInTheDocument()
   fireEvent.click(pause)
   await waitFor(() => expect(session.getSnapshot().deviceUploadEnabled).toBe(false))
   expect(screen.queryByRole("switch", { name: uploadLabel })).not.toBeInTheDocument()
   expect(ongoing.setEnabled).toHaveBeenCalledExactlyOnceWith(false)
 
-  fireEvent.click(screen.getByRole("switch", { name: /Sync Studio: .* to Personal/ }))
+  const currentDestination = screen.getByRole("combobox", { name: studioLabel })
+  expect(currentDestination).toBeEnabled()
+  fireEvent.change(currentDestination, { target: { value: "" } })
   await waitFor(() => expect(ongoing.setProject).toHaveBeenCalledOnce())
   expect(ongoing.setProject).toHaveBeenCalledWith(expect.objectContaining({ selected: false }))
   expect(ongoing.enable).not.toHaveBeenCalled()
@@ -492,17 +555,13 @@ it.each([
     })
     const upload = () => screen.getByRole("switch", { name: uploadLabel })
     expect(upload()).toHaveAttribute("aria-checked", String(enabled))
-    const manageSaved = screen.getByText("Manage other saved folders")
-    const disclosure = manageSaved.closest("details")
-    expect(disclosure).not.toHaveAttribute("open")
-    for (const path of folderPaths)
-      expect(within(disclosure!).getByText(path)).not.toBeVisible()
-    fireEvent.click(manageSaved)
-    expect(disclosure).toHaveAttribute("open")
-    for (const path of folderPaths)
-      expect(
-        within(disclosure!).getByRole("switch", { name: `Sync ${path} to Example Team` }),
-      ).toBeChecked()
+    const studio = screen.getByRole("combobox", { name: studioLabel })
+    expect(studio).toHaveValue("synthetic-team")
+    expect(
+      screen.getByRole("button", {
+        name: "Stop syncing /Example/Unavailable to Team: Example Team",
+      }),
+    ).toBeEnabled()
     const writes = () =>
       invoke.mock.calls.filter(([command]) =>
         [
@@ -553,10 +612,12 @@ it.each([
       )
       expect(confirmation).toHaveFocus()
       expect(confirmation).toBeEnabled()
-      for (const path of folderPaths)
-        expect(
-          screen.getByRole("switch", { name: `Sync ${path} to Example Team` }),
-        ).toBeChecked()
+      expect(screen.getByRole("combobox", { name: studioLabel })).toHaveValue("synthetic-team")
+      expect(
+        screen.getByRole("button", {
+          name: "Stop syncing /Example/Unavailable to Team: Example Team",
+        }),
+      ).toBeEnabled()
     } else {
       if (enabled) {
         await waitFor(() => expect(confirmation).toBeEnabled())
@@ -564,7 +625,7 @@ it.each([
       } else {
         await waitFor(() => expect(confirmation).toBeDisabled())
         await waitFor(() =>
-          expect(screen.getByRole("group", { name: "Cloud folders" })).toHaveFocus(),
+          expect(screen.getByRole("group", { name: "Session folders" })).toHaveFocus(),
         )
       }
     }
@@ -607,7 +668,7 @@ it("retries only the chosen verified Team and only on explicit activation", asyn
   fireEvent.click(retry)
   await waitFor(() => expect(retry).not.toBeInTheDocument())
   await waitFor(() =>
-    expect(screen.getByRole("group", { name: "Cloud folders" })).toHaveFocus(),
+    expect(screen.getByRole("group", { name: "Session folders" })).toHaveFocus(),
   )
   expect(
     screen.getByRole("button", { name: "Retry saved uploads to Other Team" }),
@@ -701,9 +762,9 @@ it("keeps unreadable saved-upload state visible without extra status paragraphs"
     await screen.findByText("Could not read saved uploads. Saved files are kept."),
   ).toBeVisible()
   expect(screen.getByText("Could not check saved uploads on this device.")).toBeVisible()
-  const folders = within(screen.getByRole("group", { name: "Cloud folders" }))
+  const folders = within(screen.getByRole("group", { name: "Session folders" }))
   expect(folders.getByText("Sync status unavailable")).toBeVisible()
-  expect(folders.queryByRole("switch")).not.toBeInTheDocument()
+  expect(folders.queryByRole("switch", { name: /sync/i })).not.toBeInTheDocument()
   expect(screen.queryByRole("switch", { name: uploadLabel })).not.toBeInTheDocument()
   expect(screen.queryByRole("button", { name: "Choose folders" })).not.toBeInTheDocument()
   expect(screen.getByRole("button", { name: "Sign out" })).toBeEnabled()
@@ -731,7 +792,7 @@ it("keeps blocked saved work visible after Retry without claiming acceptance", a
   mockCloud(true, false, { status: "syncing", fencedCount: 2, retryAvailable: true })
   render(<SessionsStepSettings />)
   expect(await screen.findByText("Some saved uploads are blocked.")).toBeVisible()
-  await screen.findByRole("switch", { name: "Sync Studio: /Example/Studio" })
+  await screen.findByRole("combobox", { name: studioLabel })
   fireEvent.click(screen.getByRole("button", { name: "Retry saved uploads" }))
   await waitFor(() =>
     expect(invoke).toHaveBeenCalledWith("cloud_retry_sync", {

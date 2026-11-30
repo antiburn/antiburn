@@ -1256,6 +1256,18 @@ pub async fn session_log_read(log: &SessionLog) -> Option<SourceRead> {
                 .to_string(),
         );
     }
+    if let DiscoveryEnvironment::Wsl { distribution, .. } = log.environment()
+        && let Some(cwd) = read
+            .metadata
+            .recorded_cwd
+            .as_deref()
+            .filter(|cwd| cwd.starts_with('/'))
+    {
+        read.metadata.recorded_cwd =
+            crate::platform::environment::wsl_to_windows_path(&distribution, cwd)
+                .ok()
+                .map(|path| path.to_string_lossy().into_owned());
+    }
     Some(read)
 }
 
@@ -1296,6 +1308,7 @@ async fn session_source_read(
                 .pointer("/location/directory")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned);
+            metadata.recorded_cwd = metadata.cwd.clone();
             metadata.title = info
                 .get("title")
                 .and_then(serde_json::Value::as_str)

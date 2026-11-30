@@ -105,6 +105,7 @@ mod retention;
 mod runtime_pricing;
 mod runtime_pricing_config;
 mod scan;
+mod session_folder_paths;
 mod session_lifecycle;
 mod session_projection;
 mod settings;
@@ -836,6 +837,8 @@ mod tests {
             "allow-add-scan-root",
             "allow-remove-scan-root",
             "allow-list-scan-roots",
+            "allow-list-session-folders",
+            "allow-set-scan-root-enabled",
             "allow-list-repositories",
             "allow-refresh-repositories",
             "allow-set-repository-enabled",
@@ -929,6 +932,8 @@ mod tests {
             "\"allow-get-folder-permissions\"",
             "\"allow-list-repositories\"",
             "\"allow-list-scan-roots\"",
+            "\"allow-list-session-folders\"",
+            "\"allow-set-scan-root-enabled\"",
             "\"allow-recheck-folder-permissions\"",
             "\"allow-refresh-repositories\"",
             "\"allow-remove-scan-root\"",
@@ -952,6 +957,7 @@ mod tests {
         "cloud_cancel",
         "cloud_enable_sync",
         "cloud_open_dashboard",
+        "cloud_open_project_folder",
         "cloud_project_groups",
         "cloud_reapprove_team_sync",
         "cloud_reset_local",
@@ -1125,6 +1131,7 @@ mod tests {
                     title: None,
                     title_source: None,
                     cwd: None,
+                    recorded_cwd: Some(String::new()),
                     surface: "cli".into(),
                     updated_at_epoch: Some(100),
                     activity_cursor: String::new(),

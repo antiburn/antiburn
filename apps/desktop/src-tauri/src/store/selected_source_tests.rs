@@ -13,6 +13,7 @@ fn record(id: &str, format: SourceFormat) -> SessionRecord {
         title: None,
         title_source: None,
         cwd: Some("/synthetic".into()),
+        recorded_cwd: Some(String::new()),
         surface: "cli".into(),
         updated_at_epoch: Some(1000),
         activity_cursor: format!(

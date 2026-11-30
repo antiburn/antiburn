@@ -719,6 +719,7 @@ pub(super) fn db_session_metadata_blocking(
     let title_source = row.title.as_ref().map(|_| TitleSource::Explicit);
     Some(crate::discovery::scanner::SessionMetadata {
         session_id: Some(row.session_id),
+        recorded_cwd: row.directory.clone(),
         cwd: row.directory,
         agent_type: Some(AgentKind::OpenCode),
         title: row.title,

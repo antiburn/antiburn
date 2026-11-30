@@ -67,6 +67,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
     "settings-attention",
     "settings-team-confirmation",
     "settings-missing-sources",
+    "native-preview",
   ].includes(name)
   let value: CloudSnapshot = {
     ...emptyCloudSnapshot,
@@ -133,7 +134,16 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
               ]
             : []),
         ].map(({ label, count }) => {
-          const path = homePaths ? `/Users/avery/dev/${label}` : `/Example/${label}`
+          const displayLabel =
+            name === "folders-long-paths" && label === "Studio"
+              ? "Desktop automation integration reviews, session archive, cross-platform quality assurance, privacy and performance validation for workspace indexing and session discovery"
+              : label
+          const path =
+            name === "folders-long-paths" && label === "Studio"
+              ? "/Users/avery/dev/team-projects/technical-documentation/shared-workspaces/integration-reviews/archive-and-release-preparation/Studio"
+              : homePaths
+                ? `/Users/avery/dev/${label}`
+                : `/Example/${label}`
           const folderPaths =
             label !== "Studio"
               ? [path]
@@ -145,10 +155,10 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
                   ]
                 : [path, "/Example/worktrees/studio-menu-fix"]
           return {
-            id: label,
+            id: displayLabel,
             environment: "native",
             path,
-            label,
+            label: displayLabel,
             folderPaths,
             worktreeCount: folderPaths.length - 1,
             agents: ["claude"],
@@ -369,6 +379,13 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
             : []),
         ],
       }),
+    ...(name === "native-preview"
+      ? {
+          workspaces: async () => [
+            { id: "synthetic-personal", name: "Personal", kind: "personal" as const },
+          ],
+        }
+      : {}),
     ...(name === "settings-team-confirmation"
       ? {
           workspaces: async () => [
@@ -539,6 +556,19 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
           partial: name === "folders-empty-partial" || partialSettingsPage,
         }
       },
+      ...(name === "native-preview" && {
+        previewGroups: async () => ({
+          groups,
+          sourceRoots: groups.flatMap((group) =>
+            group.projects.map((project) => ({
+              sourceKind: project.sourceKind,
+              path: project.sourcePath,
+            })),
+          ),
+          nextCursor: null,
+          partial: false,
+        }),
+      }),
       status: async () => {
         if (params.has("deferStatus"))
           await new Promise<void>((resolve) =>

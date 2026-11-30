@@ -193,6 +193,8 @@ pub enum Failure {
 pub struct User {
     pub id: String,
     pub display_name: String,
+    #[serde(skip)]
+    pub github_avatar_id: Option<u64>,
 }
 
 /// The kind of a verified workspace or an available destination in its list.
@@ -220,11 +222,17 @@ impl Workspace {
 }
 
 /// One destination in the server's current eligible list.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EligibleWorkspace {
+    #[serde(flatten)]
     pub workspace: Workspace,
     /// Opaque membership fence for Team; Personal has no membership generation.
+    #[serde(skip_serializing)]
     pub membership_generation: Option<String>,
+    /// Verified GitHub organization for destination suggestions, when supplied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub github_organization: Option<String>,
 }
 
 /// Account session plus the local Personal anchor used by older desktop adapters.
@@ -296,6 +304,8 @@ impl Session {
 pub struct Identity {
     pub id: String,
     pub login: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
 }
 
 impl From<&Session> for Identity {
@@ -303,6 +313,10 @@ impl From<&Session> for Identity {
         Self {
             id: value.user.id.clone(),
             login: value.user.display_name.clone(),
+            avatar: value
+                .user
+                .github_avatar_id
+                .map(|id| format!("https://avatars.githubusercontent.com/u/{id}?s=128")),
         }
     }
 }
@@ -393,6 +407,8 @@ impl Tokens {
 pub struct AccountSession {
     pub user_id: String,
     pub display_name: Option<String>,
+    #[serde(skip)]
+    pub github_avatar_id: Option<u64>,
     pub grant_id: String,
     pub device_name: String,
     pub scope: String,
@@ -409,6 +425,7 @@ impl AccountSession {
             user: User {
                 id: self.user_id,
                 display_name: self.display_name.unwrap_or_else(|| "Cloud account".into()),
+                github_avatar_id: self.github_avatar_id,
             },
             grant_id: self.grant_id,
             device_name: self.device_name,
@@ -434,6 +451,7 @@ impl From<Session> for AccountSession {
         Self {
             user_id: session.user.id,
             display_name: Some(session.user.display_name),
+            github_avatar_id: session.user.github_avatar_id,
             grant_id: session.grant_id,
             device_name: session.device_name,
             scope: session.scope,
@@ -717,13 +735,20 @@ impl Transport for HttpTransport {
         Ok(tokens)
     }
     fn session(&self, config: &Config, access: &str) -> Result<AccountSession, Failure> {
-        let session: AccountSession = decode(
-            client(&config.session)?
-                .get(config.session.clone())
-                .bearer_auth(access)
-                .send()
-                .map_err(|_| Failure::Offline)?,
-        )?;
+        let response = client(&config.session)?
+            .get(config.session.clone())
+            .header("Antiburn-Device-Metadata", "github-avatar")
+            .bearer_auth(access)
+            .send()
+            .map_err(|_| Failure::Offline)?;
+        let avatar = response
+            .headers()
+            .get("Antiburn-GitHub-Avatar-Id")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|id| *id != 0);
+        let mut session: AccountSession = decode(response)?;
+        session.github_avatar_id = avatar;
         deadline(&session.grant_expires_at)?;
         deadline(&session.access_expires_at)?;
         Ok(session)
@@ -731,6 +756,7 @@ impl Transport for HttpTransport {
     fn workspaces(&self, config: &Config, access: &str) -> Result<Vec<EligibleWorkspace>, Failure> {
         let response = client(&config.workspaces)?
             .get(config.workspaces.clone())
+            .header("Antiburn-Workspace-Metadata", "github-organization")
             .bearer_auth(access)
             .send()
             .map_err(|_| Failure::Offline)?;
@@ -772,6 +798,20 @@ struct WorkspaceEntry {
     // This field is required, including when its value is null.
     #[serde(deserialize_with = "Option::deserialize")]
     membership_generation: Option<String>,
+    github_organization: Option<serde_json::Value>,
+}
+
+/// Accept a single GitHub account slug without aliases or path components.
+pub(super) fn github_organization_slug(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    (bytes.len() <= 39
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+        && !value.contains("--"))
+    .then(|| value.to_ascii_lowercase())
 }
 
 impl TryFrom<WorkspaceResponse> for Vec<EligibleWorkspace> {
@@ -809,9 +849,16 @@ impl TryFrom<WorkspaceResponse> for Vec<EligibleWorkspace> {
                 {
                     return Err(Failure::InvalidResponse);
                 }
+                let github_organization = entry
+                    .github_organization
+                    .as_ref()
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|_| workspace.kind == WorkspaceKind::Team)
+                    .and_then(github_organization_slug);
                 Ok(EligibleWorkspace {
                     workspace,
                     membership_generation: entry.membership_generation,
+                    github_organization,
                 })
             })
             .collect()

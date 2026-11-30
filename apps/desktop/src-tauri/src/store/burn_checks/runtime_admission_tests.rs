@@ -109,6 +109,7 @@ impl FileFixture {
         store
             .upsert_sessions(
                 &[SessionRecord {
+                    recorded_cwd: Some(String::new()),
                     key: key.clone(),
                     source_kind: "file".into(),
                     source_label: path.to_string_lossy().into_owned(),
