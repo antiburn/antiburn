@@ -105,16 +105,6 @@
   border-radius: var(--radius-popover);
   background: var(--cloud-folder-list-fill);
 }
-/* Lift the compact status group above the optical center of the empty list. */
-.cloud-folder-empty {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  padding: 0 16px 24px;
-  text-align: center;
-}
 /* Only the first empty load uses the session shimmer. */
 .cloud-shell .cloud-folder-loading.activity-row-title-shimmer {
   --activity-row-shimmer-highlight: color-mix(
@@ -166,16 +156,20 @@
     grid-row: 2;
   }
 }
-.cloud-folder-row {
+.cloud-folder-row,
+.cloud-folder-loading-row {
   --cloud-folder-row-inset: 16px;
   position: relative;
+}
+.cloud-folder-row {
   min-height: 72px;
   display: flex;
   align-items: center;
   padding: 12px var(--cloud-folder-row-inset);
   gap: 12px;
 }
-.cloud-folder-row + .cloud-folder-row::before {
+.cloud-folder-row + .cloud-folder-row::before,
+.cloud-folder-loading-row::before {
   content: "";
   position: absolute;
   inset: 0 var(--cloud-folder-row-inset) auto;

@@ -2065,9 +2065,12 @@ fn cloud_scheduler_removing_an_unrelated_folder_does_not_fence_saved_bytes() {
 fn cloud_scheduler_accepted_opencode_observation_matches_captured_bytes_not_discovery() {
     let mut fixture = Fixture::new(READY, 0);
     let database = fixture.select_opencode(1);
-    fixture
-        .runner
-        .refresh_candidates(&fixture.policy, &|| true, &mut fixture.cache);
+    fixture.runner.refresh_candidates(
+        &fixture.policy,
+        &|| true,
+        &mut fixture.cache,
+        &UploadPaths::new(&Default::default()),
+    );
     let original = fixture.runner.candidates[0].observation.clone();
     let connection = rusqlite::Connection::open(&database).unwrap();
     connection.execute("INSERT INTO session_message VALUES ('message','session-0000','user',1,'{\"text\":\"new content\"}')", []).unwrap();

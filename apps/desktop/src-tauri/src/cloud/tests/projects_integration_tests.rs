@@ -233,6 +233,428 @@ fn git_project(path: &Path, args: &[&str]) {
 }
 
 #[test]
+fn onboarding_previews_a_verified_folder_before_the_inventory() {
+    let mut fixture = Fixture::new();
+    let binding = fixture.binding();
+    let known = vec![fixture.source.clone()];
+    let session = fixture.engine.session().unwrap();
+    let preview = discover_projects_for_surface(
+        &fixture.store,
+        &mut fixture.cache,
+        session,
+        &binding,
+        None,
+        ((known.clone(), false), ("onboarding", true)),
+        &|| true,
+    )
+    .unwrap();
+    assert!(preview.preview);
+    assert!(!preview.partial);
+    let group = &preview.groups[0];
+    assert!(group.capture_supported);
+    assert!(!group.can_open);
+    assert_eq!(group.projects.len(), 1);
+    let listing = &fixture.cache.listings[&("onboarding", true)];
+    assert!(listing.witnesses.is_empty());
+    assert!(listing.members.is_empty());
+    assert!(listing.folder_locations.is_empty());
+    assert_eq!(listing.position.root, 0);
+    assert!(listing.position.after.is_none());
+
+    let wrong = DestinationBinding {
+        account_id: "another-account".into(),
+        destination_id: binding.destination_id.clone(),
+    };
+    assert!(
+        discover_projects_for_surface(
+            &fixture.store,
+            &mut fixture.cache,
+            session,
+            &wrong,
+            preview.next_cursor.as_ref(),
+            ((Vec::new(), false), ("onboarding", true)),
+            &|| true,
+        )
+        .is_err()
+    );
+    let final_page = discover_projects_for_surface(
+        &fixture.store,
+        &mut fixture.cache,
+        session,
+        &binding,
+        preview.next_cursor.as_ref(),
+        ((Vec::new(), false), ("onboarding", true)),
+        &|| true,
+    )
+    .unwrap();
+    assert!(!final_page.preview);
+    assert!(final_page.next_cursor.is_none());
+    let final_group = &final_page.groups[0];
+    assert_eq!(final_group.id, group.id);
+    assert_eq!(final_group.projects, group.projects);
+    assert!(final_group.capture_session_count > group.capture_session_count);
+    assert!(final_group.can_open);
+    assert!(
+        discover_projects_for_surface(
+            &fixture.store,
+            &mut fixture.cache,
+            session,
+            &binding,
+            preview.next_cursor.as_ref(),
+            ((Vec::new(), false), ("onboarding", true)),
+            &|| true,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn onboarding_preview_cursor_expires_when_folder_policy_changes() {
+    let mut fixture = Fixture::new();
+    let binding = fixture.binding();
+    let session = fixture.engine.session().unwrap();
+    let path = fixture.project.as_str();
+    fixture.store.add_scan_root(path).unwrap();
+    let preview = discover_projects_for_surface(
+        &fixture.store,
+        &mut fixture.cache,
+        session,
+        &binding,
+        None,
+        ((vec![fixture.source.clone()], false), ("onboarding", true)),
+        &|| true,
+    )
+    .unwrap();
+    assert!(preview.preview);
+
+    fixture.store.set_scan_root_enabled(path, false).unwrap();
+    assert!(
+        discover_projects_for_surface(
+            &fixture.store,
+            &mut fixture.cache,
+            session,
+            &binding,
+            preview.next_cursor.as_ref(),
+            ((Vec::new(), false), ("onboarding", true)),
+            &|| true,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn onboarding_with_no_preview_candidate_runs_the_full_inventory() {
+    let mut fixture = Fixture::new();
+    let binding = fixture.binding();
+    let page = discover_projects_for_surface(
+        &fixture.store,
+        &mut fixture.cache,
+        fixture.engine.session().unwrap(),
+        &binding,
+        None,
+        ((Vec::new(), false), ("onboarding", true)),
+        &|| true,
+    )
+    .unwrap();
+    assert!(!page.preview);
+    assert!(!page.partial);
+    assert!(page.next_cursor.is_none());
+    assert!(page.groups.is_empty());
+}
+
+fn write_preview_codex_session(root: &Path, id: &str, header: &str) {
+    fs::write(
+        root.join(format!("rollout-2026-11-19T12-00-00-{id}.jsonl")),
+        format!("{header}\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn onboarding_preview_counts_invalid_file_opens_against_its_budget() {
+    let fixture = Fixture::new();
+    let root = fixture
+        .directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("codex");
+    fs::create_dir(&root).unwrap();
+    let id = "10000000-1234-1234-1234-123456789abc";
+    write_preview_codex_session(
+        &root,
+        id,
+        &serde_json::json!({"type":"session_meta", "payload":{"id":id,"cwd":fixture.project}})
+            .to_string(),
+    );
+    for id in [
+        "20000000-1234-1234-1234-123456789abc",
+        "30000000-1234-1234-1234-123456789abc",
+    ] {
+        write_preview_codex_session(&root, id, "{}");
+    }
+    let root = root.to_str().unwrap();
+    let kind = SourceKind::CodexJsonl;
+    assert!(
+        sync::preview_root_candidates(kind, root, 2, &|| true)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        sync::preview_root_candidates(kind, root, 3, &|| true)
+            .unwrap()
+            .len(),
+        1
+    );
+    let full = sync::discover_root_page(kind, root, None, 2).unwrap();
+    assert!(full.partial);
+    assert_eq!(full.candidates.len(), 1);
+}
+
+#[test]
+fn onboarding_previews_a_folder_from_a_large_codex_date_tree() {
+    let mut fixture = Fixture::new();
+    let root = fixture
+        .directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("codex");
+    fs::create_dir(&root).unwrap();
+    for index in 0..300 {
+        let day = root.join(format!("2026/11/{:02}", index / 30 + 1));
+        fs::create_dir_all(&day).unwrap();
+        let id = format!("10000000-1234-1234-1234-{index:012x}");
+        write_preview_codex_session(
+            &day,
+            &id,
+            &serde_json::json!({"type":"session_meta", "payload":{"id":id,"cwd":fixture.project}})
+                .to_string(),
+        );
+    }
+    let binding = fixture.binding();
+    let source = SourceSelection {
+        source_kind: SourceKind::CodexJsonl,
+        path: root.to_str().unwrap().into(),
+    };
+    let page = discover_projects_for_surface(
+        &fixture.store,
+        &mut fixture.cache,
+        fixture.engine.session().unwrap(),
+        &binding,
+        None,
+        ((vec![source], false), ("onboarding", true)),
+        &|| true,
+    )
+    .unwrap();
+    assert!(page.preview);
+    assert!(!page.partial);
+    assert!(page.next_cursor.is_some());
+    assert_eq!(page.groups.len(), 1);
+    assert!(page.groups[0].capture_supported);
+}
+
+#[test]
+fn onboarding_preview_checks_the_initial_path_first_and_limits_secondary_paths() {
+    let fixture = Fixture::new();
+    let base = fixture.directory.path().canonicalize().unwrap();
+    let source_path = base.join("claude");
+    let repository = base.join("zz-repository");
+    let initial = base.join("zzz-initial");
+    for path in [&source_path, &repository, &initial] {
+        fs::create_dir(path).unwrap();
+    }
+    git_project(&repository, &["init", "-q"]);
+    git_project(
+        &repository,
+        &["commit", "--allow-empty", "-qm", "Synthetic"],
+    );
+    let secondary: Vec<_> = (0..8)
+        .map(|index| {
+            let path = base.join(format!("a-secondary-{index}"));
+            fs::create_dir(&path).unwrap();
+            path
+        })
+        .collect();
+    let source = SourceSelection {
+        source_kind: SourceKind::ClaudeJsonl,
+        path: source_path.to_str().unwrap().into(),
+    };
+    let binding = fixture.binding();
+
+    for (initial_path, expect_preview) in [(&initial, true), (&base.join("missing"), false)] {
+        let transcript: String = std::iter::once(initial_path)
+            .chain(secondary.iter())
+            .chain(std::iter::once(&repository))
+            .map(|cwd| {
+                format!(
+                    "{}\n",
+                    serde_json::json!({"type":"user", "sessionId":"synthetic-claude", "cwd":cwd})
+                )
+            })
+            .collect();
+        fs::write(source_path.join("synthetic-claude.jsonl"), transcript).unwrap();
+        let discovery = discover_projects_for_surface(
+            &fixture.store,
+            &mut Cache::default(),
+            fixture.engine.session().unwrap(),
+            &binding,
+            None,
+            ((vec![source.clone()], false), ("onboarding", true)),
+            &|| true,
+        )
+        .unwrap();
+        assert_eq!(discovery.preview, expect_preview);
+        assert!(!discovery.partial);
+        assert_eq!(discovery.next_cursor.is_some(), expect_preview);
+        assert_eq!(discovery.groups.len(), 1);
+        let expected = if expect_preview {
+            &initial
+        } else {
+            &repository
+        };
+        assert_eq!(Path::new(&discovery.groups[0].path), expected);
+        assert!(discovery.groups[0].capture_supported);
+    }
+}
+
+#[test]
+fn onboarding_preview_checks_account_between_empty_provider_roots() {
+    let mut fixture = Fixture::new();
+    let base = fixture.directory.path().canonicalize().unwrap();
+    let roots = ["first", "second"].map(|name| {
+        let path = base.join(name);
+        fs::create_dir(&path).unwrap();
+        SourceSelection {
+            source_kind: SourceKind::CodexJsonl,
+            path: path.to_str().unwrap().into(),
+        }
+    });
+    let binding = fixture.binding();
+    let checks = std::cell::Cell::new(0);
+    let grants = HashSet::new();
+    let paths = ProjectPaths::new(&grants);
+    let preview = preview_project_group(&mut fixture.cache, &binding, &roots, &paths, &|| {
+        let previous = checks.replace(checks.get() + 1);
+        previous == 0
+    });
+    assert!(preview.is_none());
+    assert_eq!(checks.get(), 2);
+}
+
+#[test]
+fn checkout_common_directory_is_shared_by_siblings_and_refreshed_between_batches() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let main = root.join("main");
+    let submodule_source = root.join("module-source");
+    for path in [&main, &submodule_source] {
+        fs::create_dir(path).unwrap();
+        git_project(path, &["init", "-q"]);
+        git_project(path, &["commit", "--allow-empty", "-qm", "Synthetic"]);
+    }
+    git_project(
+        &main,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            submodule_source.to_str().unwrap(),
+            "module",
+        ],
+    );
+    let linked = root.join("linked");
+    git_project(
+        &main,
+        &["worktree", "add", "--detach", linked.to_str().unwrap()],
+    );
+    let sibling_paths = [linked.join("first"), linked.join("second")];
+    let nested = linked.join("nested");
+    for path in sibling_paths.iter().chain([&nested]) {
+        fs::create_dir(path).unwrap();
+    }
+    git_project(&nested, &["init", "-q"]);
+    git_project(&nested, &["commit", "--allow-empty", "-qm", "Synthetic"]);
+
+    let grants = HashSet::new();
+    let mut repository_cache = RepositoryCache::default();
+    let mut resolve = |path: &Path| {
+        context(
+            "native",
+            path.to_str().unwrap(),
+            &grants,
+            Some(&mut repository_cache),
+            |_| true,
+        )
+    };
+    for path in &sibling_paths {
+        let result = resolve(path);
+        assert!(result.is_repository);
+        assert_eq!(Path::new(&result.main), main);
+    }
+    assert_eq!(Path::new(&resolve(&nested).main), nested);
+    let submodule = main.join("module");
+    let submodule_context = resolve(&submodule);
+    assert_eq!(Path::new(&submodule_context.main), submodule);
+    assert!(!submodule_context.is_repository);
+    assert_eq!(repository_cache.common_dir_reads, 2);
+
+    let denied = context(
+        "native",
+        sibling_paths[0].to_str().unwrap(),
+        &grants,
+        Some(&mut repository_cache),
+        |path| path != main,
+    );
+    assert!(!denied.is_repository);
+    assert!(!denied.complete);
+    assert_eq!(repository_cache.common_dir_reads, 2);
+
+    let mut next_batch = RepositoryCache::default();
+    let denied_checkout = context(
+        "native",
+        sibling_paths[0].to_str().unwrap(),
+        &grants,
+        Some(&mut next_batch),
+        |path| path != linked,
+    );
+    assert!(!denied_checkout.is_repository);
+    assert_eq!(next_batch.common_dir_reads, 0);
+    let result = context(
+        "native",
+        sibling_paths[0].to_str().unwrap(),
+        &grants,
+        Some(&mut next_batch),
+        |_| true,
+    );
+    assert_eq!(Path::new(&result.main), main);
+    assert_eq!(next_batch.common_dir_reads, 1);
+}
+
+#[test]
+fn checkout_common_directory_retries_an_unsuccessful_lookup() {
+    let directory = tempfile::tempdir().unwrap();
+    let checkout = directory.path().canonicalize().unwrap();
+    let mut cache = RepositoryCache::default();
+    tauri::async_runtime::block_on(async {
+        assert_eq!(
+            RepositoryCache::common_dir(Some(&mut cache), &checkout).await,
+            None
+        );
+        assert!(cache.common_dirs.is_empty());
+        git_project(&checkout, &["init", "-q"]);
+        for _ in 0..2 {
+            assert_eq!(
+                RepositoryCache::common_dir(Some(&mut cache), &checkout).await,
+                Some(checkout.join(".git")),
+            );
+        }
+    });
+    assert_eq!(cache.common_dir_reads, 2);
+}
+
+#[test]
 fn matching_clones_and_worktrees_share_review_and_require_current_exact_members() {
     let mut fixture = Fixture::new();
     fixture.cache = Cache::default();
@@ -266,6 +688,7 @@ fn matching_clones_and_worktrees_share_review_and_require_current_exact_members(
         );
     }
     let discovery = fixture.discover(Vec::new());
+    assert!(fixture.cache.repositories.is_none());
     let group = discovery
         .groups
         .iter()
@@ -317,6 +740,97 @@ fn matching_clones_and_worktrees_share_review_and_require_current_exact_members(
     assert!(confirm(&full, &[]).is_err());
 }
 
+#[tokio::test]
+async fn common_dir_cache_cannot_exhaust_metadata_cache_slots() {
+    let fixture = Fixture::new();
+    let main = &fixture.project;
+    git_project(Path::new(main), &["init", "-q"]);
+    let mut cache = RepositoryCache {
+        common_dirs: (0..RECORDED_CWD_LIMIT)
+            .map(|index| {
+                (
+                    PathBuf::from(format!("checkout-{index}")),
+                    PathBuf::from("common"),
+                )
+            })
+            .collect(),
+        common_dir_bytes: CACHE_BYTES / 4,
+        ..RepositoryCache::default()
+    };
+
+    assert!(
+        RepositoryCache::read(Some(&mut cache), main)
+            .await
+            .is_some()
+    );
+    assert!(matches!(cache.entries.get(main), Some(Some(_))));
+}
+
+#[tokio::test]
+async fn repository_metadata_failures_are_shared_only_within_a_pass() {
+    let fixture = Fixture::new();
+    let main = &fixture.project;
+    let mut pass = RepositoryCache::default();
+    assert!(RepositoryCache::read(Some(&mut pass), main).await.is_none());
+
+    git_project(Path::new(main), &["init", "-q"]);
+    assert!(RepositoryCache::read(Some(&mut pass), main).await.is_none());
+    assert!(
+        RepositoryCache::read(Some(&mut RepositoryCache::default()), main)
+            .await
+            .is_some()
+    );
+}
+
+#[test]
+fn repository_metadata_is_shared_per_inventory_pass() {
+    let mut fixture = Fixture::new();
+    let main = PathBuf::from(&fixture.project);
+    let nested = main.join("nested");
+    fs::create_dir(&nested).unwrap();
+    git_project(&main, &["init", "-q"]);
+    git_project(
+        &main,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/first",
+        ],
+    );
+
+    let grants = HashSet::new();
+    let paths = ProjectPaths::new(&grants);
+    fixture.cache = Cache {
+        repositories: Some(RepositoryCache::default()),
+        ..Cache::default()
+    };
+    let first = fixture.cache.context("native", &fixture.project, &paths);
+    assert!(first.is_repository);
+    let first_id = context_group_id("native", &first);
+
+    git_project(
+        &main,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/example/second",
+        ],
+    );
+    let nested = nested.to_str().unwrap();
+    let same_pass = fixture.cache.context("native", nested, &paths);
+    assert!(same_pass.is_repository);
+    assert_eq!(context_group_id("native", &same_pass), first_id);
+    assert_eq!(same_pass.folders, first.folders);
+
+    record_project(&fixture, "nested", Path::new(nested));
+    let (groups, _, _) =
+        index_project_groups(&fixture.store, &mut Cache::default(), &paths, &|| true).unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_ne!(groups.into_values().next().unwrap().id, first_id);
+}
+
 #[test]
 fn managed_provider_outputs_are_excluded_by_ancestry_and_regular_outputs_are_eligible() {
     let home = Path::new("/Example/home");
@@ -325,6 +839,7 @@ fn managed_provider_outputs_are_excluded_by_ancestry_and_regular_outputs_are_eli
         .join("local-agent-mode-sessions/synthetic/outputs");
     let grants = HashSet::new();
     let paths = ProjectPaths {
+        homes: Vec::new(),
         managed_roots: roots,
         grants: &grants,
     };
@@ -398,6 +913,7 @@ fn managed_session_cwds_do_not_consume_the_project_inventory() {
     record_project(&fixture, "ordinary", ordinary);
     let grants = HashSet::new();
     let paths = ProjectPaths {
+        homes: Vec::new(),
         managed_roots: vec![managed],
         grants: &grants,
     };
@@ -419,7 +935,7 @@ fn repository_identity_rejects_unverified_aliases_and_preserves_other_host_case(
                 .key
     );
     for invalid in [
-        "https://user:secret@github.com/example/repo",
+        "https://reader@github.com/example/repo",
         "https://github.com/example/../other/repo",
         "https://github.com/example%2forg/repo",
         "ssh://git@github.com:2222/example/repo",
@@ -427,6 +943,9 @@ fn repository_identity_rejects_unverified_aliases_and_preserves_other_host_case(
     ] {
         assert!(repository_origin(invalid).is_none(), "{invalid}");
     }
+    let mut with_password = url::Url::parse("https://github.com/example/repo").unwrap();
+    with_password.set_password(Some("example")).unwrap();
+    assert!(repository_origin(with_password.as_str()).is_none());
     let other = repository_origin("git@git.example:Example/Studio.git").unwrap();
     assert_eq!(other.key, "git.example/Example/Studio");
     assert_eq!(other.github_organization, None);
@@ -1100,7 +1619,7 @@ fn onboarding_omits_folders_without_verified_upload_scope() {
     .unwrap();
     assert_eq!(result.groups.len(), 1);
     assert!(result.groups[0].capture_supported);
-    let locations = &fixture.cache.listings[&true].folder_locations;
+    let locations = &fixture.cache.listings[&("onboarding", true)].folder_locations;
     assert_eq!(locations[&result.groups[0].id], result.groups[0].path);
     assert_eq!(locations.len(), 1);
 }
@@ -1124,4 +1643,69 @@ fn cloud_project_discovery_excludes_protected_cwds_until_granted() {
             grants.contains("Documents")
         );
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cloud_project_discovery_excludes_generated_codex_folders_even_with_documents_access() {
+    let fixture = Fixture::new();
+    let profile_home = PathBuf::from("/Example/AppProfile");
+    let account_home = PathBuf::from("/Example/Account");
+    let codex = account_home.join("Documents/Codex");
+    let generated = codex.join("2026-10-28/i/nested");
+    let project = codex.join("a-project");
+    let date_prefixed_project = codex.join("2026-10-28-notes");
+    record_project(&fixture, "generated", &generated);
+    record_project(&fixture, "project", &project);
+    record_project(&fixture, "date-prefixed-project", &date_prefixed_project);
+
+    for grants in [HashSet::new(), HashSet::from(["Documents".to_owned()])] {
+        let paths = ProjectPaths {
+            homes: vec![profile_home.clone(), account_home.clone()],
+            managed_roots: Vec::new(),
+            grants: &grants,
+        };
+        let (suggestions, partial) =
+            recorded_suggestions(&fixture.store, &paths, &|| true).unwrap();
+        assert!(!partial);
+        assert!(
+            suggestions
+                .iter()
+                .all(|item| Path::new(&item.cwd) != generated)
+        );
+        for expected in [&project, &date_prefixed_project] {
+            assert_eq!(
+                suggestions
+                    .iter()
+                    .any(|item| Path::new(&item.cwd) == expected),
+                grants.contains("Documents")
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn upload_paths_require_a_protected_binding_and_exclude_dated_codex() {
+    let home = PathBuf::from("/Users/example/profile");
+    let documents = home.join("Documents");
+    let project = documents.join("project");
+    let regular = home.join("work/project");
+    let dated = home.join("documents/codex/2026-11-27/project");
+    let grants = HashSet::from(["Documents".to_owned()]);
+    let paths = UploadPaths {
+        homes: vec![home.clone()],
+        grants: &grants,
+    };
+
+    assert!(paths.allows(&regular, std::iter::once(home.as_path())));
+    assert!(!paths.allows(&project, std::iter::once(home.as_path())));
+    assert!(paths.allows(&project, std::iter::once(project.as_path())));
+    assert!(!paths.allows(&dated, std::iter::once(dated.as_path())));
+    let no_grants = HashSet::new();
+    let paths = UploadPaths {
+        grants: &no_grants,
+        ..paths
+    };
+    assert!(!paths.allows(&project, std::iter::once(project.as_path())));
 }

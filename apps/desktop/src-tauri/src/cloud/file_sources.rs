@@ -59,6 +59,7 @@ fn paths(
     kind: SourceKind,
     root: &Path,
     limits: &Limits,
+    allow_truncated: bool,
 ) -> Result<BTreeMap<String, Option<PathBuf>>, Error> {
     if !root.is_absolute() || root.canonicalize().ok().as_deref() != Some(root) {
         return Err(Error::InvalidSource);
@@ -74,7 +75,11 @@ fn paths(
     while let Some((directory, depth)) = directories.pop() {
         for entry in std::fs::read_dir(directory).map_err(|_| Error::InvalidSource)? {
             if entries >= limits.discovery_entries {
-                return Err(Error::Limit);
+                return if allow_truncated {
+                    Ok(files)
+                } else {
+                    Err(Error::Limit)
+                };
             }
             entries += 1;
             let entry = entry.map_err(|_| Error::InvalidSource)?;
@@ -104,6 +109,22 @@ fn open(kind: SourceKind, path: &Path, id: &str, limits: &Limits) -> Result<Cand
     }
 }
 
+/// Apply the preview limit to file attempts, including headers that fail.
+pub(super) fn preview_candidates(
+    kind: SourceKind,
+    root: &Path,
+    limits: &Limits,
+    current: &dyn Fn() -> bool,
+) -> Result<Vec<Candidate>, Error> {
+    Ok(paths(kind, root, limits, true)?
+        .into_iter()
+        .rev()
+        .take(limits.discovery_sessions)
+        .take_while(|_| current())
+        .filter_map(|(id, path)| open(kind, &path?, &id, limits).ok())
+        .collect())
+}
+
 /// One provider page. Unknown project membership prevents a complete count.
 pub(super) struct Page {
     pub(super) candidates: Vec<Candidate>,
@@ -122,7 +143,7 @@ pub(super) fn discover_page(
     let mut candidates = Vec::new();
     let mut cursor = None;
     let mut partial = false;
-    for (id, path) in paths(kind, root, limits)?.into_iter().rev() {
+    for (id, path) in paths(kind, root, limits, false)?.into_iter().rev() {
         if after.is_some_and(|after| id.as_str() >= after) {
             continue;
         }
@@ -161,7 +182,7 @@ pub(super) fn reopen(
         .strip_prefix(kind.upload_names().0)
         .and_then(|key| key.strip_prefix('/'))
         .ok_or(Error::InvalidIdentity)?;
-    let path = paths(kind, root, limits)?
+    let path = paths(kind, root, limits, false)?
         .remove(id)
         .flatten()
         .ok_or(Error::SourceChanged)?;

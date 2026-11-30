@@ -207,6 +207,9 @@ fn explicit_scan_root_removal_and_refresh_reconcile_project_deferrals() {
         )
         .unwrap();
     assert_eq!(store.deferred_permission_dirs().unwrap().len(), 2);
+    store.set_scan_root_enabled(desktop, false).unwrap();
+    assert_eq!(store.deferred_permission_dirs().unwrap().len(), 1);
+    assert_eq!(store.scan_root_entries().unwrap().len(), 2);
     store.remove_scan_root(desktop).unwrap();
     assert_eq!(
         store.deferred_permission_dirs().unwrap()[0].dir,

@@ -272,6 +272,7 @@ pub struct RepositoryItem {
     pub session_count: u32,
     pub wsl_distro: Option<String>,
     pub enabled: bool,
+    pub is_repository: bool,
 }
 
 /// What one agent's last pass saw.
@@ -3460,3 +3461,10 @@ pub struct MemoryFactsDto {
 
 #[cfg(test)]
 mod tests;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanRootItem {
+    pub path: String,
+    pub enabled: bool,
+}

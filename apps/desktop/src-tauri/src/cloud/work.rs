@@ -7,11 +7,11 @@ use tokio::sync::Semaphore;
 /// Safe renderer error for work that has not started and can be retried.
 pub(super) const BUSY: &str = "Cloud is busy. Try again.";
 
-/// Normal work fails fast. Reads that follow an event can wait briefly.
+/// Normal work fails fast. Timed work waits until its admission deadline.
 /// Cleanup and one explicit backfill request can wait for admission.
 pub(super) enum Priority {
     Normal,
-    Read(Duration),
+    Timed(Duration),
     Backfill,
     Cleanup,
 }
@@ -48,7 +48,7 @@ impl BlockingWork {
                 .clone()
                 .try_acquire_owned()
                 .map_err(|_| BUSY.to_owned())?,
-            Priority::Read(wait) => {
+            Priority::Timed(wait) => {
                 let deadline = tokio::time::Instant::now() + wait;
                 let permit =
                     tokio::time::timeout_at(deadline, self.admission.clone().acquire_owned())
@@ -110,7 +110,7 @@ mod tests {
         let limit = Duration::from_millis(750);
         let started = tokio::time::Instant::now();
         let result = work
-            .run::<(), _>(Priority::Read(limit), || {
+            .run::<(), _>(Priority::Timed(limit), || {
                 panic!("a timed-out read must not start")
             })
             .await;
@@ -118,6 +118,21 @@ mod tests {
         assert!(started.elapsed() >= limit);
         drop(held);
         work.run(Priority::Normal, || Ok(())).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cloud_timed_admission_proceeds_after_background_work_releases() {
+        let work = BlockingWork::default();
+        let held = work.admission.try_acquire().unwrap();
+        let save = work.run(Priority::Timed(Duration::from_secs(5)), || Ok("saved"));
+        tokio::pin!(save);
+        tokio::select! {
+            biased;
+            result = &mut save => panic!("save finished before admission: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        drop(held);
+        assert_eq!(save.await, Ok("saved"));
     }
 
     #[tokio::test(flavor = "current_thread")]

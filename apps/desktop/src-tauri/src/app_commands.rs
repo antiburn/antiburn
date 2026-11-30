@@ -136,6 +136,8 @@ macro_rules! with_app_commands {
             commands::list_repositories => "list_repositories",
             installed_checks::directories::list_installed_check_directories => "list_installed_check_directories",
             commands::list_scan_roots => "list_scan_roots",
+            commands::list_session_folders => "list_session_folders",
+            commands::set_scan_root_enabled => "set_scan_root_enabled",
             commands::main_window_content_ready => "main_window_content_ready",
             commands::main_window_ready => "main_window_ready",
             main_window::acknowledge_main_window_navigation_target => "acknowledge_main_window_navigation_target",

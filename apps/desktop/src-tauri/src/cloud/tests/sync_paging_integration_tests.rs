@@ -60,12 +60,22 @@ fn cloud_scheduler_pages_wait_for_queue_drain_and_use_current_recorded_cwds() {
     let (_directory, policy, _project, outside) = fixture();
     let mut runner = Runner::default();
     let mut cache = super::super::projects::Cache::default();
-    runner.refresh_candidates(&policy, &|| true, &mut cache);
+    runner.refresh_candidates(
+        &policy,
+        &|| true,
+        &mut cache,
+        &UploadPaths::new(&Default::default()),
+    );
     assert_eq!(runner.candidates.len(), 512);
     let cursor = runner.discovery_cursor.clone().unwrap();
     assert_eq!(cursor.after.as_deref(), Some("session-0511"));
     runner.next_reconcile = None;
-    runner.refresh_candidates(&policy, &|| true, &mut cache);
+    runner.refresh_candidates(
+        &policy,
+        &|| true,
+        &mut cache,
+        &UploadPaths::new(&Default::default()),
+    );
     assert_eq!(runner.discovery_cursor.as_ref(), Some(&cursor));
     assert_eq!(runner.candidates.len(), 512);
     runner.candidates.clear();
@@ -76,7 +86,12 @@ fn cloud_scheduler_pages_wait_for_queue_drain_and_use_current_recorded_cwds() {
             [outside.to_str().unwrap()],
         )
         .unwrap();
-    runner.refresh_candidates(&policy, &|| true, &mut cache);
+    runner.refresh_candidates(
+        &policy,
+        &|| true,
+        &mut cache,
+        &UploadPaths::new(&Default::default()),
+    );
     assert_eq!(runner.candidates.len(), 511);
     assert_eq!(
         runner
@@ -92,16 +107,31 @@ fn cloud_scheduler_pages_wait_for_queue_drain_and_use_current_recorded_cwds() {
         Some("session-1023")
     );
     runner.candidates.clear();
-    runner.refresh_candidates(&policy, &|| true, &mut cache);
+    runner.refresh_candidates(
+        &policy,
+        &|| true,
+        &mut cache,
+        &UploadPaths::new(&Default::default()),
+    );
     assert_eq!(runner.candidates.len(), 1);
     assert!(runner.discovery_cursor.is_none());
     assert!(runner.next_reconcile.unwrap() > Instant::now());
     let source_id = runner.candidates[0].candidate.source_id().to_owned();
     runner.candidates.clear();
-    runner.refresh_candidates(&policy, &|| true, &mut cache);
+    runner.refresh_candidates(
+        &policy,
+        &|| true,
+        &mut cache,
+        &UploadPaths::new(&Default::default()),
+    );
     assert!(runner.candidates.is_empty());
     runner.next_reconcile = None;
-    runner.refresh_candidates(&policy, &|| true, &mut cache);
+    runner.refresh_candidates(
+        &policy,
+        &|| true,
+        &mut cache,
+        &UploadPaths::new(&Default::default()),
+    );
     assert_eq!(runner.candidates.len(), 512);
     let last = antiburn_cloud_capture::reopen_opencode(
         Path::new(&policy.roots[0].path),
@@ -119,9 +149,19 @@ fn cloud_scheduler_backfill_starts_over_and_retains_its_own_page_position() {
     let (_directory, policy, _, _) = fixture();
     let mut runner = Runner::default();
     let mut cache = super::super::projects::Cache::default();
-    runner.refresh_candidates(&policy, &|| true, &mut cache);
+    runner.refresh_candidates(
+        &policy,
+        &|| true,
+        &mut cache,
+        &UploadPaths::new(&Default::default()),
+    );
     runner.candidates.clear();
-    runner.refresh_candidates(&policy, &|| true, &mut cache);
+    runner.refresh_candidates(
+        &policy,
+        &|| true,
+        &mut cache,
+        &UploadPaths::new(&Default::default()),
+    );
     assert_eq!(
         runner.discovery_cursor.as_ref().unwrap().after.as_deref(),
         Some("session-1023")
@@ -133,7 +173,12 @@ fn cloud_scheduler_backfill_starts_over_and_retains_its_own_page_position() {
         ("session-0512", 512),
         ("session-1024", 1),
     ] {
-        runner.refresh_candidates(&policy, &|| true, &mut cache);
+        runner.refresh_candidates(
+            &policy,
+            &|| true,
+            &mut cache,
+            &UploadPaths::new(&Default::default()),
+        );
         assert!(runner.backfill_page);
         assert_eq!(
             runner
@@ -147,7 +192,12 @@ fn cloud_scheduler_backfill_starts_over_and_retains_its_own_page_position() {
         assert_eq!(runner.candidates.len(), count);
         runner.candidates.clear();
     }
-    runner.refresh_candidates(&policy, &|| true, &mut cache);
+    runner.refresh_candidates(
+        &policy,
+        &|| true,
+        &mut cache,
+        &UploadPaths::new(&Default::default()),
+    );
     assert!(!runner.backfill_page);
     assert!(runner.backfill_revision.is_none());
     assert!(runner.candidates.is_empty());
@@ -190,12 +240,24 @@ fn cloud_scheduler_pages_multiple_claude_roots_without_discarding_earlier_select
         });
     }
     let mut cache = super::super::projects::Cache::default();
-    let (first, cursor, coverage) =
-        discover_policy_page(&policy, &|| true, &mut cache, &DiscoveryCursor::default()).unwrap();
+    let (first, cursor, coverage) = discover_policy_page(
+        &policy,
+        &|| true,
+        &mut cache,
+        &DiscoveryCursor::default(),
+        &UploadPaths::new(&Default::default()),
+    )
+    .unwrap();
     assert_eq!(first.len(), 512);
     assert!(!coverage.blocked && !coverage.partial);
-    let (second, cursor, coverage) =
-        discover_policy_page(&policy, &|| true, &mut cache, &cursor.unwrap()).unwrap();
+    let (second, cursor, coverage) = discover_policy_page(
+        &policy,
+        &|| true,
+        &mut cache,
+        &cursor.unwrap(),
+        &UploadPaths::new(&Default::default()),
+    )
+    .unwrap();
     assert_eq!(second.len(), 88);
     assert!(!coverage.blocked && !coverage.partial);
     assert!(cursor.is_none());
@@ -214,18 +276,36 @@ fn cloud_scheduler_content_observation_errors_do_not_discard_healthy_pages() {
     connection.execute("INSERT INTO session_message VALUES ('broken','session-0001','user',1,?1)",
         [r#"{"files":[{"uri":"media:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}"#]).unwrap();
     let mut cache = super::super::projects::Cache::default();
-    let (first, cursor, coverage) =
-        discover_policy_page(&policy, &|| true, &mut cache, &DiscoveryCursor::default()).unwrap();
+    let (first, cursor, coverage) = discover_policy_page(
+        &policy,
+        &|| true,
+        &mut cache,
+        &DiscoveryCursor::default(),
+        &UploadPaths::new(&Default::default()),
+    )
+    .unwrap();
     assert!(coverage.blocked);
     assert_eq!(first.len(), 511);
     assert_eq!(first[0].candidate.native_session_id(), "session-0000");
     assert_eq!(first[1].candidate.native_session_id(), "session-0002");
-    let (second, cursor, coverage) =
-        discover_policy_page(&policy, &|| true, &mut cache, &cursor.unwrap()).unwrap();
+    let (second, cursor, coverage) = discover_policy_page(
+        &policy,
+        &|| true,
+        &mut cache,
+        &cursor.unwrap(),
+        &UploadPaths::new(&Default::default()),
+    )
+    .unwrap();
     assert!(!coverage.blocked && !coverage.partial);
     assert_eq!(second.len(), 512);
-    let (last, cursor, coverage) =
-        discover_policy_page(&policy, &|| true, &mut cache, &cursor.unwrap()).unwrap();
+    let (last, cursor, coverage) = discover_policy_page(
+        &policy,
+        &|| true,
+        &mut cache,
+        &cursor.unwrap(),
+        &UploadPaths::new(&Default::default()),
+    )
+    .unwrap();
     assert!(!coverage.blocked && !coverage.partial);
     assert!(cursor.is_none());
     assert_eq!(last.len(), 1);
@@ -240,7 +320,13 @@ fn cloud_scheduler_pause_before_content_observation_stops_discovery() {
         calls.get() < 3
     };
     let mut cache = super::super::projects::Cache::default();
-    let result = discover_policy_page(&policy, &current, &mut cache, &DiscoveryCursor::default());
+    let result = discover_policy_page(
+        &policy,
+        &current,
+        &mut cache,
+        &DiscoveryCursor::default(),
+        &UploadPaths::new(&Default::default()),
+    );
     assert!(result.is_err());
     assert_eq!(calls.get(), 3);
 }
@@ -251,11 +337,26 @@ fn cloud_scheduler_page_cursors_reset_for_each_authority_and_policy_binding() {
     let mut runner = Runner::default();
     let mut cache = super::super::projects::Cache::default();
     for changed in 0..4 {
-        runner.refresh_candidates(&policy, &|| true, &mut cache);
+        runner.refresh_candidates(
+            &policy,
+            &|| true,
+            &mut cache,
+            &UploadPaths::new(&Default::default()),
+        );
         runner.candidates.clear();
-        runner.refresh_candidates(&policy, &|| true, &mut cache);
+        runner.refresh_candidates(
+            &policy,
+            &|| true,
+            &mut cache,
+            &UploadPaths::new(&Default::default()),
+        );
         let cursor = runner.discovery_cursor.clone();
-        runner.refresh_candidates(&policy, &|| false, &mut cache);
+        runner.refresh_candidates(
+            &policy,
+            &|| false,
+            &mut cache,
+            &UploadPaths::new(&Default::default()),
+        );
         assert_eq!(runner.discovery_cursor, cursor);
         let mut next = policy.clone();
         match changed {
@@ -264,7 +365,12 @@ fn cloud_scheduler_page_cursors_reset_for_each_authority_and_policy_binding() {
             2 => next.resource_origin = Some("https://other.example".into()),
             _ => next.revision = "another-revision".into(),
         }
-        runner.refresh_candidates(&next, &|| true, &mut cache);
+        runner.refresh_candidates(
+            &next,
+            &|| true,
+            &mut cache,
+            &UploadPaths::new(&Default::default()),
+        );
         assert_eq!(
             runner
                 .candidates

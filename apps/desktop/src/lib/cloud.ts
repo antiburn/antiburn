@@ -169,6 +169,7 @@ interface CloudProjectDiscovery {
   sourceRoots: CloudSourceSelection[]
   nextCursor: CloudProjectCursor | null
   replaceGroups?: boolean
+  preview?: boolean
   partial: boolean
 }
 /** Merge desktop pages by stable group ID without making new membership claims.

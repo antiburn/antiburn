@@ -1147,7 +1147,7 @@ impl Store {
             project_path,
             source_id,
             SourceObservation::ChangedOnly(observation_key),
-            None,
+            Some(&[project_path.to_owned()]),
         )
     }
 

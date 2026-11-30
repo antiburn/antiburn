@@ -1,30 +1,18 @@
-import { FolderPlus, RefreshCw, X } from "lucide-react"
+import { RefreshCw } from "lucide-react"
 import { useCallback, useSyncExternalStore, type ReactNode } from "react"
 
-import { pluralize } from "../../../../lib/presentation/text"
-import { LocalRepositoryList } from "../../../../components/repositories/LocalRepositoryList"
-import { ToggleListIntro } from "../../../../components/ui/ToggleList"
 import { Card } from "../../../../components/ui/Card"
 import { PushButton } from "../../../../components/ui/PushButton"
 import { SectionGroup } from "../../../../components/ui/SectionGroup"
-import { StatusText } from "../../../../components/ui/StatusText"
 import { cancelScan, scanHistory, scanNow } from "../../../../lib/ipc"
 import { olderSessionsStatus } from "../../../../lib/presentation/scanStatusCopy"
 import { scanStatusStore, withKnownAgents } from "../../../../lib/scanStatusStore"
-import type { LocalRepositoryItem } from "../../../../lib/types/repository"
 import { scanStatusLabel } from "../../../popover/ScanStatusBar"
-import {
-  SettingsRow,
-  SettingsSectionGroup,
-  SettingsToggleRow,
-} from "../../../settings/SettingsSearchRows"
+import { SettingsRow, SettingsToggleRow } from "../../../settings/SettingsSearchRows"
 import type { AppSettingsController } from "../../../settings/useAppSettings"
 
 /**
- * The Sessions step's source sections: Monitoring, Scanning, Scan folders,
- * and Repositories. `SessionsStepSettings` owns the one `SourcesSession`
- * that Scan folders and Repositories read from. It renders these sections
- * below Activity.
+ * Render session monitoring and scan actions.
  */
 
 /** The "Keep looking for new sessions" row. */
@@ -133,109 +121,5 @@ function ScanRowText({ children, status }: { children: ReactNode; status: string
       <span>{children}</span>
       <span className="shrink-0">{status}</span>
     </div>
-  )
-}
-
-/** The extra scan-folder list, beyond the agent stores and usual code directories. */
-export function ScanFoldersSection({
-  scanRoots,
-  onAddFolder,
-  onRemoveFolder,
-}: {
-  scanRoots: string[]
-  onAddFolder: () => void
-  onRemoveFolder: (path: string) => void
-}) {
-  return (
-    <SettingsSectionGroup
-      searchId="sourceFolders"
-      trailing={
-        <StatusText tone="secondary">
-          {scanRoots.length === 0
-            ? "Defaults only"
-            : `${scanRoots.length} extra ${pluralize(scanRoots.length, "folder", "folders")}`}
-        </StatusText>
-      }
-    >
-      <Card>
-        <div className="space-y-2 px-4 py-3">
-          <p className="type-footnote text-label-secondary">
-            Agent session stores and the usual code directories are searched automatically. Add
-            a folder only if you keep repositories somewhere else.
-          </p>
-          {scanRoots.length > 0 && (
-            <ul className="space-y-1">
-              {scanRoots.map((root) => (
-                <li key={root} className="flex items-center gap-2">
-                  <span
-                    dir="rtl"
-                    title={root}
-                    className="min-w-0 flex-1 truncate text-left type-footnote text-label"
-                  >
-                    <bdi>{root}</bdi>
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => onRemoveFolder(root)}
-                    aria-label={`Stop scanning ${root}`}
-                    className="shrink-0 rounded p-0.5 text-label-tertiary hover:bg-surface-hover hover:text-label-secondary"
-                  >
-                    <X size={12} strokeWidth={2.5} aria-hidden="true" />
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-          <PushButton className="gap-1.5" onClick={onAddFolder}>
-            <FolderPlus size={12} aria-hidden="true" />
-            Add a folder…
-          </PushButton>
-        </div>
-      </Card>
-    </SettingsSectionGroup>
-  )
-}
-
-/** The repository list, plus the "include folders without git" switch. */
-export function RepositoriesSection({
-  repositories,
-  scanning,
-  onToggleRepository,
-  onLocate,
-  includeNonRepoFolders,
-  onIncludeNonRepoFoldersChange,
-}: {
-  repositories: LocalRepositoryItem[]
-  scanning: boolean
-  onToggleRepository: (item: LocalRepositoryItem, enabled: boolean) => void
-  onLocate: () => void
-  includeNonRepoFolders: boolean
-  onIncludeNonRepoFoldersChange: (next: boolean) => void
-}) {
-  return (
-    <SettingsSectionGroup searchId="sourceRepositories">
-      <Card>
-        <ToggleListIntro>
-          Switching off a repository deletes the sessions read from it and stops reading new
-          ones.
-        </ToggleListIntro>
-        <div className="h-[280px]">
-          <LocalRepositoryList
-            repositories={repositories}
-            loading={scanning}
-            onToggleRepository={onToggleRepository}
-            onLocate={onLocate}
-          />
-        </div>
-      </Card>
-      <Card>
-        <SettingsToggleRow
-          searchId="sourceNonRepoFolders"
-          description="Counts sessions started in a folder that isn't a repository. Burn checks still need a repository."
-          checked={includeNonRepoFolders}
-          onChange={onIncludeNonRepoFoldersChange}
-        />
-      </Card>
-    </SettingsSectionGroup>
   )
 }

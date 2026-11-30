@@ -80,6 +80,7 @@ export interface LocalRepositoryItem {
   wslDistro?: string | null
   /** Whether the user has this repository included. Selection is opt-out. */
   enabled: boolean
+  isRepository?: boolean
 }
 
 /**

@@ -159,7 +159,17 @@ async fn refresh_once(
         .map(|repo| to_record(repo, &sessions, &known, &ignored))
         .collect();
     retain_disabled(&mut records, known);
-    surface_orphaned_opt_outs(&mut records, &ignored, &access).await;
+    let store_for_exclusions = store.clone();
+    let folder_exclusions = tauri::async_runtime::spawn_blocking(move || {
+        store_for_exclusions.excluded_session_folders()
+    })
+    .await??;
+    let folder_exclusions = folder_exclusions
+        .iter()
+        .map(|path| ignored_paths::normalize(path))
+        .collect();
+    let repository_exclusions = ignored.difference(&folder_exclusions).cloned().collect();
+    surface_orphaned_opt_outs(&mut records, &repository_exclusions, &access).await;
     store.publish_repository_refresh(policy.generation, &records, deferred)
 }
 
@@ -336,9 +346,179 @@ pub fn list(store: &Store) -> anyhow::Result<Vec<RepositoryItem>> {
             session_count: record.session_count,
             wsl_distro: record.wsl_distro,
             enabled: record.enabled,
+            is_repository: true,
         })
         .collect())
 }
+
+struct SessionFolderListing {
+    rows: Vec<RepositoryItem>,
+    enabled_worktrees: Vec<String>,
+}
+
+pub async fn list_session_folders(store: &Store) -> anyhow::Result<Vec<RepositoryItem>> {
+    Ok(session_folder_listing(store).await?.rows)
+}
+
+async fn session_folder_listing(store: &Store) -> anyhow::Result<SessionFolderListing> {
+    let store = store.clone();
+    let (mut rows, standalone, grants) = tauri::async_runtime::spawn_blocking(move || {
+        Ok::<_, anyhow::Error>((
+            list(&store)?,
+            if store.settings_snapshot().include_non_repo_folders {
+                store.indexed_session_folders()?
+            } else {
+                Vec::new()
+            },
+            store.granted_dirs()?,
+        ))
+    })
+    .await??;
+
+    let managed = home_dir().map(|home| home.join(".codex"));
+    let mut covered: Vec<_> = rows
+        .iter()
+        .filter(|row| row.wsl_distro.is_none())
+        .filter_map(|row| row.repo_root.clone().or_else(|| row.suspected_path.clone()))
+        .collect();
+    let candidates: Vec<_> = standalone
+        .into_iter()
+        .filter(|(path, _, enabled)| {
+            let folder = Path::new(path);
+            folder.is_absolute()
+                && folder.parent().is_some()
+                && !managed
+                    .as_ref()
+                    .is_some_and(|root| folder.starts_with(root))
+                && (!enabled
+                    || (!covered.iter().any(|root| under(path, root))
+                        && protected::project_access_decision(folder, &grants).is_allowed()))
+        })
+        .collect();
+
+    let mut worktrees_complete = true;
+    let mut enabled_worktrees = Vec::new();
+    if candidates.iter().any(|(_, _, enabled)| *enabled) {
+        let mut worktrees = tokio::task::JoinSet::new();
+        for (repo, enabled) in rows
+            .iter()
+            .filter(|row| row.wsl_distro.is_none() && row.worktree_count > 1)
+            .filter_map(|row| Some((Path::new(row.repo_root.as_deref()?), row.enabled)))
+        {
+            if !protected::git_project_access(repo, &grants).is_allowed() {
+                worktrees_complete = false;
+                continue;
+            }
+            if worktrees.len() == 8
+                && let Some(result) = worktrees.join_next().await
+            {
+                worktrees_complete &=
+                    collect_worktree_paths(&mut covered, &mut enabled_worktrees, result);
+            }
+            let repo = repo.to_path_buf();
+            worktrees.spawn(async move {
+                let paths = git::registered_worktree_paths_at(&repo).await?;
+                Ok::<_, anyhow::Error>((paths, enabled))
+            });
+        }
+        while let Some(result) = worktrees.join_next().await {
+            worktrees_complete &=
+                collect_worktree_paths(&mut covered, &mut enabled_worktrees, result);
+        }
+    }
+
+    let mut candidates: Vec<_> = candidates
+        .into_iter()
+        .filter(|(path, _, enabled)| !enabled || !covered.iter().any(|root| under(path, root)))
+        .collect();
+    if !worktrees_complete {
+        let mut checks = tokio::task::JoinSet::new();
+        for candidate in std::mem::take(&mut candidates) {
+            let (path, _, enabled) = &candidate;
+            if !enabled {
+                candidates.push(candidate);
+                continue;
+            }
+            if !protected::git_project_access(Path::new(path), &grants).is_allowed() {
+                continue;
+            }
+            if checks.len() == 8
+                && let Some(Ok(Some(folder))) = checks.join_next().await
+            {
+                candidates.push(folder);
+            }
+            checks.spawn(async move {
+                let path = Path::new(&candidate.0);
+                let missing = tokio::fs::symlink_metadata(path)
+                    .await
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+                (missing || matches!(git::repo_root_if_any_at(path).await, Ok(None)))
+                    .then_some(candidate)
+            });
+        }
+        while let Some(result) = checks.join_next().await {
+            if let Ok(Some(folder)) = result {
+                candidates.push(folder);
+            }
+        }
+        candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    }
+
+    for row in &mut rows {
+        row.worktree_count = row.worktree_count.saturating_sub(1);
+    }
+    rows.extend(candidates.into_iter().filter_map(|(path, count, enabled)| {
+        let name = Path::new(&path).file_name()?.to_str()?.to_owned();
+        Some(RepositoryItem {
+            key: format!("session-folder:{path}"),
+            repo_name: name.clone(),
+            full_name: name,
+            status: if enabled { "accessible" } else { "disabled" }.into(),
+            repo_root: Some(path),
+            suspected_path: None,
+            worktree_count: 0,
+            session_count: count,
+            wsl_distro: None,
+            enabled,
+            is_repository: false,
+        })
+    }));
+    Ok(SessionFolderListing {
+        rows,
+        enabled_worktrees,
+    })
+}
+
+fn collect_worktree_paths(
+    covered: &mut Vec<String>,
+    enabled_worktrees: &mut Vec<String>,
+    result: Result<anyhow::Result<(Vec<PathBuf>, bool)>, tokio::task::JoinError>,
+) -> bool {
+    let Ok(Ok((paths, enabled))) = result else {
+        return false;
+    };
+    for path in paths
+        .into_iter()
+        .filter_map(|path| path.into_os_string().into_string().ok())
+    {
+        if enabled {
+            enabled_worktrees.push(path.clone());
+        }
+        covered.push(path);
+    }
+    true
+}
+
+#[derive(Debug)]
+pub(crate) struct ScanFolderPolicyError(pub(crate) String);
+
+impl std::fmt::Display for ScanFolderPolicyError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ScanFolderPolicyError {}
 
 /// Include or ignore one repository.
 ///
@@ -346,6 +526,47 @@ pub fn list(store: &Store) -> anyhow::Result<Vec<RepositoryItem>> {
 /// Repeat the request to retry a failed file update or session purge.
 pub async fn set_enabled(store: &Store, key: &str, enabled: bool) -> anyhow::Result<bool> {
     let _guard = REPOSITORY_POLICY_LOCK.lock().await;
+    if let Some(path) = key.strip_prefix("session-folder:") {
+        let owned_store = store.clone();
+        let path = path.to_owned();
+        if enabled {
+            return tauri::async_runtime::spawn_blocking(move || {
+                let mut exclusions = owned_store.excluded_session_folders()?;
+                if !exclusions.remove(&path) {
+                    return Ok(false);
+                }
+                exclusions.extend(load_ignored_paths(owned_store.state_dir())?);
+                exclusions.extend(owned_store.repositories()?.into_iter().filter_map(|repo| {
+                    (!repo.enabled)
+                        .then_some(repo.repo_root.or(repo.suspected_path))
+                        .flatten()
+                }));
+                anyhow::ensure!(
+                    !project_path_is_ignored(&exclusions, &path),
+                    ScanFolderPolicyError(
+                        "Another scan exclusion still covers this folder.".into()
+                    )
+                );
+                owned_store.set_session_folder_enabled(&path, true, &[])?;
+                Ok(true)
+            })
+            .await?;
+        }
+        let listing = session_folder_listing(store).await?;
+        if !listing
+            .rows
+            .iter()
+            .any(|row| row.key == key && !row.is_repository)
+        {
+            return Ok(false);
+        }
+        return tauri::async_runtime::spawn_blocking(move || {
+            owned_store.set_session_folder_enabled(&path, false, &listing.enabled_worktrees)?;
+            purge_ignored_sessions(&owned_store)?;
+            Ok(true)
+        })
+        .await?;
+    }
     let Some(record) = store
         .repositories()?
         .into_iter()
@@ -703,36 +924,39 @@ fn under(path: &str, root: &str) -> bool {
     path == root || path.starts_with(&format!("{root}/"))
 }
 
-pub(crate) fn project_path_is_ignored(ignored: &HashSet<String>, path: &str) -> bool {
-    fn identity(path: &str) -> String {
-        let path = repo_root_identity(Path::new(path));
-        #[cfg(target_os = "macos")]
-        {
-            let path = path.to_lowercase();
-            for alias in ["/var", "/tmp", "/etc"] {
-                if path == alias
-                    || path
-                        .strip_prefix(alias)
-                        .is_some_and(|part| part.starts_with('/'))
-                {
-                    return format!("/private{path}");
-                }
+pub(crate) fn project_path_identity(path: &str) -> String {
+    let path = repo_root_identity(Path::new(path));
+    #[cfg(target_os = "macos")]
+    {
+        let path = path.to_lowercase();
+        for alias in ["/var", "/tmp", "/etc"] {
+            if path == alias
+                || path
+                    .strip_prefix(alias)
+                    .is_some_and(|part| part.starts_with('/'))
+            {
+                return format!("/private{path}");
             }
-            path
         }
-        #[cfg(not(target_os = "macos"))]
         path
     }
+    #[cfg(not(target_os = "macos"))]
+    path
+}
+
+pub(crate) fn is_project_descendant(path: &str, root: &str) -> bool {
+    path.strip_prefix(root)
+        .is_some_and(|part| part.starts_with('/'))
+}
+
+pub(crate) fn project_path_is_ignored(ignored: &HashSet<String>, path: &str) -> bool {
     if ignored.is_empty() {
         return false;
     }
-    let path = identity(path);
+    let path = project_path_identity(path);
     ignored.iter().any(|root| {
-        let root = identity(root);
-        path == root
-            || path
-                .strip_prefix(&root)
-                .is_some_and(|part| part.starts_with('/'))
+        let root = project_path_identity(root);
+        path == root || is_project_descendant(&path, &root)
     })
 }
 
@@ -1022,6 +1246,85 @@ mod tests {
         let remaining = store.recent_sessions(0, 10).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].key.session_id, "in-gadgets");
+    }
+
+    #[tokio::test]
+    async fn a_covered_standalone_exclusion_remains_visible_and_can_be_cleared_by_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory(dir.path()).unwrap();
+        let mut settings = store.settings_snapshot();
+        settings.include_non_repo_folders = true;
+        store.save_settings(&settings).unwrap();
+
+        let parent = dir.path().join("project");
+        let child = parent.join("notes");
+        std::fs::create_dir_all(&child).unwrap();
+        let child = child.to_str().unwrap();
+        let key = format!("session-folder:{child}");
+        let mut repository = repo_record("project", true);
+        repository.repo_root = Some(parent.to_str().unwrap().into());
+        store.replace_repositories(&[repository]).unwrap();
+        store.set_session_folder_enabled(child, false, &[]).unwrap();
+
+        let rows = list_session_folders(&store).await.unwrap();
+        assert!(rows.iter().any(|row| row.key == key && !row.enabled));
+
+        settings.include_non_repo_folders = false;
+        store.save_settings(&settings).unwrap();
+        assert!(set_enabled(&store, &key, true).await.unwrap());
+        assert!(store.excluded_session_folders().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_new_standalone_exclusion_cannot_cover_an_enabled_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory(dir.path()).unwrap();
+        let mut repository = repo_record("project", true);
+        let child = dir.path().join("project");
+        repository.repo_root = Some(child.to_str().unwrap().into());
+        store.replace_repositories(&[repository]).unwrap();
+
+        let parent = dir.path().to_str().unwrap();
+        assert!(!child.exists());
+        assert!(
+            store
+                .set_session_folder_enabled(parent, false, &[])
+                .is_err()
+        );
+        std::fs::create_dir(child).unwrap();
+        assert!(
+            store
+                .set_session_folder_enabled(parent, false, &[])
+                .is_err()
+        );
+        assert!(store.excluded_session_folders().unwrap().is_empty());
+        assert!(store.repositories().unwrap()[0].enabled);
+    }
+
+    #[tokio::test]
+    async fn a_parent_exclusion_blocks_enabling_its_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory(dir.path()).unwrap();
+        let parent = dir.path().join("project");
+        let child = parent.join("notes");
+        let parent = parent.to_str().unwrap();
+        let child = child.to_str().unwrap();
+        let key = format!("session-folder:{child}");
+        store
+            .set_session_folder_enabled(parent, false, &[])
+            .unwrap();
+        store.set_session_folder_enabled(child, false, &[]).unwrap();
+
+        assert!(set_enabled(&store, &key, true).await.is_err());
+        assert!(store.excluded_session_folders().unwrap().contains(child));
+
+        assert!(
+            set_enabled(&store, &format!("session-folder:{parent}"), true)
+                .await
+                .unwrap()
+        );
+        assert!(set_enabled(&store, &key, true).await.unwrap());
+        assert!(store.excluded_session_folders().unwrap().is_empty());
     }
 
     #[tokio::test]

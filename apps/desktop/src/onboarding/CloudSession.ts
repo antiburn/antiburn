@@ -1,5 +1,4 @@
 import {
-  emptyCloudSnapshot,
   CLOUD_BUSY_MESSAGE,
   desktopCloudPort,
   cloudSourceKind,
@@ -7,7 +6,6 @@ import {
   mergeCloudProjectGroups,
   type CloudDraft,
   type CloudPort,
-  type CloudScreen,
   type CloudSnapshot,
   type CloudSourceKind,
   type SyncResult,
@@ -20,10 +18,10 @@ import {
   type CloudProjectCursor,
   type CloudSourceSelection,
   type CloudWorkspace,
-  type CloudWorkspaceRecovery,
 } from "../lib/cloud"
-import { noteCloudAction, noteCloudScreenViewed } from "../lib/onboardingAnalytics"
+import { noteCloudAction } from "../lib/onboardingAnalytics"
 import { personalCloudDestination } from "../lib/cloudDestination"
+import { CloudSessionLifecycle } from "./CloudSessionLifecycle"
 import {
   folderStartError,
   isCurrentProjectFolderRoute,
@@ -46,7 +44,6 @@ import {
   matchesUploadPolicy,
   mergeProjectSources,
   ongoingDestination,
-  projectBinding,
   projectConfirmationKey,
   projectSelectionKey,
   projectSyncChoices,
@@ -57,10 +54,10 @@ import {
   selectedProjects,
   supportedProjectSelections,
   teamFoldersToConfirm,
+  sortedProjectBindings,
   teamStatusPatch,
   uploadActionError,
   uploadPolicy,
-  workspaceRecoveryPatch,
   type CloudViewSnapshot,
 } from "./cloudSessionState"
 
@@ -83,30 +80,12 @@ export const cloudGithubSignInLabel = "Sign in with GitHub"
  * IPC replies; revisions reject late replies, and context changes clear consent.
  * Unsubscribing stops observation, not saved requests or desktop byte retention.
  */
-export class CloudSession {
-  private snapshot: CloudViewSnapshot = {
-    contextRevision: 0,
-    homeDirectory: null,
-    cloud: emptyCloudSnapshot,
-    screen: "handoff",
-    sync: { status: "unavailable" },
-    localTools: null,
-    localToolsError: false,
-    busy: false,
-    error: null,
-    loaded: false,
-    sourceListingNeedsRetry: false,
-  }
-  private listeners = new Set<() => void>()
-  private stop: (() => void) | undefined
-  private stopOngoing: (() => void) | undefined
-  private stopWorkspace: (() => void) | undefined
-  private stopLocalTools: (() => void) | undefined
-  private localToolsLoading = false
-  private localToolsEventGeneration = 0
-  private localToolsStatusRevision = -1
+export class CloudSession extends CloudSessionLifecycle {
   private projectGeneration = 0
   private desktopProjects: DesktopCloudProjectGroup[] = []
+  private previewProjects: DesktopCloudProjectGroup[] = []
+  private previewSources: CloudSourceSelection[] = []
+  private discoveryChoiceBindings = new Map<string, string>()
   private projectSources: CloudSourceSelection[] = []
   private projectCursor: CloudProjectCursor | null = null
   private projectChoices: CloudProjectChoices = {}
@@ -117,15 +96,6 @@ export class CloudSession {
   private ongoingRevision = 0
   private projectSyncStarted = false
   private reviewingFolderRetry = false
-  private timer: ReturnType<typeof setTimeout> | undefined
-  private identityTimer = false
-  private generation = 0
-  private revision = 0
-  private active = false
-  private visible = true
-  private viewed: CloudScreen | null = null
-  private requestId: string | null = null
-  private preparedRequestId: string | null = null
   private syncInFlight = false
   private syncControlOperation:
     | {
@@ -134,102 +104,37 @@ export class CloudSession {
         pauseRequested: boolean
       }
     | undefined
-  private consentRevision = 0
-  private readonly port: CloudPort
-  private readonly analytics: boolean
-  private readonly holdIdentity: boolean
-  private readonly onboarding: boolean
+  private readonly unifiedSettingsFolders: boolean
   /** Inject isolated previews/tests explicitly. Production uses the desktop capability gate. */
   constructor(
     port: CloudPort = desktopCloudPort,
     analytics = true,
     holdIdentity = false,
     onboarding = false,
+    unifiedSettingsFolders = false,
   ) {
-    this.port = port
-    this.analytics = analytics
-    this.holdIdentity = holdIdentity
-    this.onboarding = onboarding
+    super(port, analytics, holdIdentity, onboarding)
+    this.unifiedSettingsFolders = unifiedSettingsFolders
   }
-  /** Return the stable snapshot expected by useSyncExternalStore. */
-  getSnapshot = () => this.snapshot
-  /** Distinguish current desktop ongoing sync from legacy saved-request fixtures. */
-  get projectSyncSupported() {
-    return this.port.ongoing !== undefined
+  protected stopProjectObservation() {
+    this.projectGeneration++
+    if (this.snapshot.projects?.loading)
+      this.publish({ projects: { ...this.snapshot.projects, loading: false } })
   }
-  /** Start observation for the first reader; the last unsubscribe fences late replies. */
-  subscribe = (listener: () => void) => {
-    this.listeners.add(listener)
-    if (!this.active) {
-      this.active = true
-      document.addEventListener("visibilitychange", this.visibility)
-      void this.load()
-    }
-    return () => {
-      this.listeners.delete(listener)
-      if (this.listeners.size === 0) {
-        this.active = false
-        this.generation++
-        this.stop?.()
-        this.stop = undefined
-        this.stopOngoing?.()
-        this.stopOngoing = undefined
-        this.stopWorkspace?.()
-        this.stopWorkspace = undefined
-        this.stopLocalTools?.()
-        this.stopLocalTools = undefined
-        this.localToolsLoading = false
-        this.projectGeneration++
-        if (this.snapshot.projects?.loading)
-          this.publish({ projects: { ...this.snapshot.projects, loading: false } })
-        clearTimeout(this.timer)
-        document.removeEventListener("visibilitychange", this.visibility)
-        this.viewed = null
-      }
-    }
-  }
-  /** Suspend timers and screen analytics while the host surface is hidden. */
-  setVisible = (visible: boolean) => {
-    if (this.visible === visible) return
-    this.visible = visible
-    this.visibility()
-  }
-  private visibility = () => {
-    if (!this.visible || document.hidden) this.viewed = null
-    this.schedule()
-    this.recordView()
-  }
-  /** Count visible entries only, not state events or repeated renders. */
-  private recordView() {
-    if (
-      this.analytics &&
-      this.active &&
-      this.visible &&
-      !document.hidden &&
-      this.snapshot.loaded &&
-      this.viewed !== this.snapshot.screen
-    ) {
-      this.viewed = this.snapshot.screen
-      noteCloudScreenViewed(this.snapshot.screen)
-    }
-  }
-  /** Replace view state and notify subscribers without changing desktop authority. */
-  private publish(patch: Partial<CloudViewSnapshot>) {
-    this.snapshot = { ...this.snapshot, ...patch, contextRevision: this.consentRevision }
-    this.listeners.forEach((listener) => listener())
-    this.recordView()
-    this.schedule()
-  }
+
   /** Desktop state owns bindings. Clear consent on authority/root changes and let
    * completed desktop work clear a transient admission warning, not a real failure.
    * Setup failures fence pending discovery and keep cached choices available.
    */
-  private receive(value: CloudSnapshot) {
+  protected receive(value: CloudSnapshot) {
     this.revision++
     const { resetProjects, contextChanged } = cloudContextChange(this.snapshot.cloud, value)
     if (resetProjects) {
       this.projectGeneration++
       this.desktopProjects = []
+      this.previewProjects = []
+      this.previewSources = []
+      this.discoveryChoiceBindings.clear()
       this.projectSources = []
       this.projectCursor = null
       this.projectChoices = {}
@@ -261,221 +166,8 @@ export class CloudSession {
     }
     this.publish(patch)
   }
-  /** Schedule only visible identity handoff or browser expiry; never poll signed-in accounts. */
-  private schedule() {
-    const handoff =
-      this.active &&
-      this.visible &&
-      !document.hidden &&
-      !this.snapshot.busy &&
-      this.snapshot.screen === "identity" &&
-      !this.holdIdentity &&
-      !this.snapshot.cloud.invitationEnabled &&
-      !this.snapshot.cloud.setupError &&
-      !this.snapshot.error
-    if (handoff && this.identityTimer) return
-    clearTimeout(this.timer)
-    this.identityTimer = false
-    if (handoff) {
-      this.identityTimer = true
-      const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches
-      const token = reduced ? "--cloud-identity-handoff-reduced" : "--cloud-identity-handoff"
-      const delay = Number.parseFloat(
-        getComputedStyle(document.documentElement).getPropertyValue(token),
-      )
-      this.timer = setTimeout(
-        () => {
-          this.identityTimer = false
-          void this.go("folders")
-        },
-        Number.isFinite(delay) ? delay : reduced ? 2400 : 2960,
-      )
-      return
-    }
-    if (
-      this.active &&
-      this.visible &&
-      !document.hidden &&
-      !this.snapshot.busy &&
-      this.snapshot.cloud.authEnabled &&
-      ["opening", "waiting"].includes(this.snapshot.cloud.status)
-    ) {
-      const expiresAt = this.snapshot.cloud.expiresAt
-      if (expiresAt) {
-        const delay = expiresAt * 1000 - Date.now() + 100
-        // Desktop code owns expiry. An elapsed timer must not turn busy replies into polling.
-        if (delay > 0) this.timer = setTimeout(() => void this.refresh(), delay)
-      }
-    }
-  }
-  /** Discard reads superseded by a desktop event or a later subscription generation. */
-  private async refresh() {
-    const generation = this.generation
-    const revision = this.revision
-    try {
-      const value = await this.port.read()
-      if (this.active && generation === this.generation && revision === this.revision)
-        this.receive(value)
-    } catch (error) {
-      if (generation === this.generation)
-        this.publish({
-          error: isCloudBusy(error)
-            ? CLOUD_BUSY_MESSAGE
-            : this.onboarding
-              ? "Could not check your connection. Try again."
-              : "Could not check Cloud. Try again.",
-        })
-    }
-  }
-  /** Observe tools without blocking account or folder reads. Order successful
-   * results by native revision. Later events take priority over query errors,
-   * which have no revision.
-   */
-  private async loadLocalTools() {
-    if (!this.active || this.localToolsLoading) return
-    const generation = this.generation
-    const current = () => this.active && generation === this.generation
-    this.localToolsLoading = true
-    let eventGeneration = this.localToolsEventGeneration
-    try {
-      if (!this.stopLocalTools) {
-        this.publish({ localTools: null, localToolsError: false })
-        const stop = await this.port.localTools.watch((localTools) => {
-          if (current() && localTools.revision >= this.localToolsStatusRevision) {
-            this.localToolsEventGeneration++
-            this.localToolsStatusRevision = localTools.revision
-            this.publish({ localTools, localToolsError: false })
-          }
-        })
-        if (!current()) {
-          stop()
-          return
-        }
-        this.stopLocalTools = stop
-      }
-      eventGeneration = this.localToolsEventGeneration
-      const localTools = await this.port.localTools.read()
-      if (current() && localTools.revision >= this.localToolsStatusRevision) {
-        this.localToolsStatusRevision = localTools.revision
-        this.publish({ localTools, localToolsError: false })
-      }
-    } catch {
-      if (current() && eventGeneration === this.localToolsEventGeneration)
-        this.publish({ localToolsError: true })
-    } finally {
-      if (current()) this.localToolsLoading = false
-    }
-  }
-  /** Attach events before independent account/tool reads. Restore saved IDs
-   * without starting a request; neither status path blocks the other.
-   */
-  load = async () => {
-    const generation = this.generation
-    this.publish({ busy: true, canPauseBackfill: false, error: null })
-    void this.loadLocalTools()
-    try {
-      if (!this.stop) {
-        const stop = await this.port.watch((value) => {
-          if (this.active && generation === this.generation) {
-            const setupRecovered = !!this.snapshot.cloud.setupError && !value.setupError
-            this.receive(value)
-            if (
-              this.port.ongoing &&
-              this.projectBinding() &&
-              !this.snapshot.busy &&
-              (!this.snapshot.projects || setupRecovered)
-            )
-              void this.loadProjects()
-          }
-        })
-        if (!this.active || generation !== this.generation) {
-          stop()
-          return
-        }
-        this.stop = stop
-      }
-      if (this.port.ongoing && !this.stopOngoing) {
-        const stop = await this.port.ongoing.watch((status) => {
-          if (this.active && generation === this.generation) this.receiveOngoing(status, true)
-        })
-        if (!this.active || generation !== this.generation) {
-          stop()
-          return
-        }
-        this.stopOngoing = stop
-      }
-      if (this.port.watchWorkspace && !this.stopWorkspace) {
-        const stop = await this.port.watchWorkspace((connection) => {
-          if (this.active && generation === this.generation) this.receiveWorkspace(connection)
-        })
-        if (!this.active || generation !== this.generation) {
-          stop()
-          return
-        }
-        this.stopWorkspace = stop
-      }
-      if (this.port.displayHome) {
-        void this.port
-          .displayHome()
-          .then((homeDirectory) => {
-            if (this.active && generation === this.generation) this.publish({ homeDirectory })
-          })
-          .catch(() => {
-            // A failed display lookup leaves raw paths visible without blocking setup.
-            if (this.active && generation === this.generation)
-              this.publish({ homeDirectory: null })
-          })
-      }
-      const revision = this.revision
-      const value = await this.port.read()
-      if (!this.active || generation !== this.generation) return
-      const appliedRead = revision === this.revision
-      if (appliedRead) this.receive(value)
-      if (!this.port.ongoing && appliedRead && value.identity && value.pendingSync) {
-        this.requestId = value.pendingSync.requestId
-        this.publish({
-          screen: "complete",
-          busy: false,
-          sync: value.pendingSync.result,
-        })
-        const reconcileRevision = this.revision
-        const sync = await this.port.reconcile(this.requestId)
-        if (!this.active || generation !== this.generation) return
-        if (reconcileRevision !== this.revision) {
-          this.publish({ busy: false })
-          return
-        }
-        this.publish({ sync, screen: "complete" })
-      }
-      this.publish({ busy: false })
-      if (this.port.ongoing && this.snapshot.cloud.identity) await this.loadProjects()
-    } catch (error) {
-      if (this.active && generation === this.generation)
-        this.publish({
-          busy: false,
-          loaded: true,
-          error: isCloudBusy(error)
-            ? CLOUD_BUSY_MESSAGE
-            : this.onboarding
-              ? "Could not load sync setup. Try again or continue locally."
-              : "Could not load Cloud. Try again or continue locally.",
-        })
-    }
-  }
-  /** Apply legacy cleanup only to the active account. It does not change consent. */
-  private receiveWorkspace(recovery: CloudWorkspaceRecovery) {
-    const { accountId, workspaceId } = recovery
-    const binding = this.projectBinding(true)
-    if (binding?.accountId !== accountId || binding.destinationId === workspaceId) return
-    this.receiveWorkspaceRecovery(recovery)
-  }
-  /** Merge recovery from a status read or a newer cleanup event. */
-  private receiveWorkspaceRecovery(recovery: CloudWorkspaceRecovery) {
-    const patch = workspaceRecoveryPatch(this.snapshot, recovery)
-    if (patch) this.publish(patch)
-  }
   /** Accept only the observed account's policy. No status event grants new consent. */
-  private receiveOngoing(status: CloudOngoingStatus, includeTeams = false) {
+  protected receiveOngoing(status: CloudOngoingStatus, includeTeams = false) {
     const destination = ongoingDestination(this.snapshot.cloud, status)
     const device =
       status.deviceUploadEnabled === undefined
@@ -530,9 +222,6 @@ export class CloudSession {
         },
       })
     } else this.publish({ ...device, ongoing: status })
-  }
-  private projectBinding(allowSetupError = false): CloudDestinationBinding | null {
-    return projectBinding(this.snapshot.cloud, allowSetupError)
   }
   /** Keep onboarding choices explicit. Keep the Settings default for a single workspace. */
   private defaultProjectSelection(workspaces?: readonly CloudWorkspace[]) {
@@ -610,6 +299,25 @@ export class CloudSession {
     this.projectChoices = choices
     this.projectTargets = targets
     this.suggestedProjectIds = suggestions
+  }
+
+  private reconcileDiscoveryChoices() {
+    if (!this.discoveryChoiceBindings.size) return
+    const choices = { ...this.projectChoices }
+    const targets = { ...this.projectTargets }
+    for (const [id, bindings] of this.discoveryChoiceBindings) {
+      const group = this.desktopProjects.find((candidate) => candidate.id === id)
+      const selections = group ? this.supportedProjectSelections(group) : []
+      if (!selections.length) delete choices[id]
+      if (
+        !selections.length ||
+        (choices[id] && JSON.stringify(sortedProjectBindings(selections)) !== bindings)
+      )
+        delete targets[id]
+    }
+    this.projectChoices = choices
+    this.projectTargets = targets
+    this.discoveryChoiceBindings.clear()
   }
 
   /** Read one bounded page. Onboarding advances while the account stays current.
@@ -691,25 +399,48 @@ export class CloudSession {
         }
       }
       const cursor = more ? this.projectCursor : null
-      const page = this.onboarding
-        ? await port.groups(binding, cursor, true)
-        : await port.groups(binding, cursor)
+      const page =
+        this.onboarding || this.unifiedSettingsFolders
+          ? await port.groups(binding, cursor, true)
+          : await port.groups(binding, cursor)
       if (!current()) return
       if (page.nextCursor && JSON.stringify(page.nextCursor) === JSON.stringify(cursor))
         throw new Error("Project discovery repeated a page.")
-      const groups = mergeCloudProjectGroups(
-        more ? this.desktopProjects : [],
-        page.groups,
-        page.replaceGroups,
-      )
-      this.desktopProjects = groups
-      this.projectSources = mergeProjectSources(
-        more ? this.projectSources : [],
-        page.sourceRoots,
-      )
+      const preview = this.onboarding && page.preview === true
+      if (preview && (more || !page.nextCursor)) throw new Error("Invalid folder preview.")
+      if (!more) {
+        this.desktopProjects = []
+        this.projectSources = []
+        this.previewProjects = []
+        this.previewSources = []
+      }
+      if (preview) {
+        this.previewProjects = page.groups
+        this.previewSources = page.sourceRoots
+      } else {
+        this.desktopProjects = mergeCloudProjectGroups(
+          this.desktopProjects,
+          page.groups,
+          page.replaceGroups,
+        )
+        this.projectSources = mergeProjectSources(this.projectSources, page.sourceRoots)
+      }
       this.projectCursor = page.nextCursor
-      const viewGroups = projectViewGroups(groups, this.projectSources)
-      this.stageTeamSuggestions(viewGroups, workspaces)
+      const authoritative = projectViewGroups(this.desktopProjects, this.projectSources)
+      if (!page.nextCursor) {
+        this.reconcileDiscoveryChoices()
+        this.previewProjects = []
+        this.previewSources = []
+      }
+      this.stageTeamSuggestions(authoritative, workspaces)
+      const visible = new Map(
+        projectViewGroups(this.previewProjects, this.previewSources).map((group) => [
+          group.id,
+          group,
+        ]),
+      )
+      for (const group of authoritative) visible.set(group.id, group)
+      const viewGroups = [...visible.values()]
       const choices = cloudProjectChoices(
         viewGroups,
         this.confirmedProjectChoices,
@@ -792,6 +523,16 @@ export class CloudSession {
             !projects.workspaces?.some(({ id, kind }) => id === target && kind === "team"))))
     )
       return
+    const preview = this.previewProjects.find((candidate) => candidate.id === id)
+    if (this.onboarding && this.projectCursor) {
+      const authoritative = this.desktopProjects.find((candidate) => candidate.id === id)
+      const bindings = authoritative
+        ? this.supportedProjectSelections(authoritative)
+        : preview
+          ? supportedProjectSelections(preview, this.previewSources)
+          : []
+      this.discoveryChoiceBindings.set(id, JSON.stringify(sortedProjectBindings(bindings)))
+    }
     this.invalidateContentConfirmation()
     this.projectTargets = { ...this.projectTargets }
     delete this.projectTargets[id]
@@ -843,7 +584,8 @@ export class CloudSession {
     exact = false,
   ) => {
     return hasSavedProjectPermission(
-      this.desktopProjects.find((item) => item.id === id),
+      this.desktopProjects.find((item) => item.id === id) ??
+        this.previewProjects.find((item) => item.id === id),
       policy,
       exact,
     )
@@ -878,6 +620,7 @@ export class CloudSession {
     selected: boolean,
     team?: string,
     reviewSavedSource = false,
+    reportInline = false,
   ) => {
     const port = this.port.ongoing
     const anchor = this.projectBinding(!selected)
@@ -946,7 +689,8 @@ export class CloudSession {
           : revision === this.ongoingRevision)
       )
         this.receiveOngoing(status)
-    } catch {
+    } catch (error) {
+      if (reportInline) throw error
       if (
         this.active &&
         generation === this.generation &&
@@ -1140,104 +884,6 @@ export class CloudSession {
           this.publish({ busy: false, canPauseBackfill: false })
       }
     }
-  }
-  /** Serialize surface actions and reject replies superseded by desktop events. */
-  private async run(
-    action: Parameters<typeof noteCloudAction>[1] | null,
-    task: () => Promise<CloudSnapshot>,
-  ) {
-    if (this.snapshot.busy) return false
-    if (this.analytics && action) noteCloudAction(this.snapshot.screen, action)
-    const generation = this.generation
-    this.publish({ busy: true, error: null })
-    const revision = this.revision
-    try {
-      const value = await task()
-      if (!this.active || generation !== this.generation) return false
-      const fresh = revision === this.revision
-      if (fresh) this.receive(value)
-      this.publish({ busy: false })
-      const consistent = fresh || JSON.stringify(this.snapshot.cloud) === JSON.stringify(value)
-      return consistent && value.status !== "credential_failed"
-    } catch (error) {
-      if (this.active && generation === this.generation)
-        this.publish({
-          busy: false,
-          error: isCloudBusy(error)
-            ? CLOUD_BUSY_MESSAGE
-            : this.onboarding
-              ? "Could not complete that action. Try again."
-              : "Cloud could not complete that action. Try again.",
-        })
-      return false
-    }
-  }
-  /** Start explicit browser approval; authentication alone never starts capture. */
-  begin = () =>
-    this.run(this.snapshot.cloud.authEnabled ? "sign_in" : "learn_more", this.port.begin)
-  retry = () =>
-    !this.snapshot.cloud.authEnabled ? this.begin() : this.run("retry", this.port.begin)
-  /** Record explicit browser cancellation without cancelling saved source requests. */
-  cancel = () => this.run("cancel", this.port.cancel)
-  /** Cancel while navigating away without adding a second action event. */
-  cancelSilently = () => this.run(null, this.port.cancel)
-  /** Close the account connection and let desktop code clean up old Team grants. */
-  signOut = () => {
-    this.invalidateContentConfirmation()
-    return this.run("sign_out", this.port.signOut)
-  }
-  /** Run only after the UI's separate reset confirmation; keep the remote warning. */
-  resetLocal = () => this.run(null, this.port.resetLocal)
-  /** Clear an old Team connection without changing the account or folder consent. */
-  resetWorkspace = async (workspaceId: string) => {
-    const binding = this.projectBinding(true)
-    const connection = this.snapshot.workspaceConnections?.[workspaceId]
-    const reset = this.port.resetWorkspace
-    if (
-      !this.active ||
-      !binding ||
-      connection?.accountId !== binding.accountId ||
-      !connection.localResetAvailable ||
-      !reset ||
-      this.snapshot.busy
-    )
-      return false
-    const generation = this.generation
-    const current = () =>
-      this.active &&
-      generation === this.generation &&
-      this.projectBinding(true)?.accountId === binding.accountId &&
-      this.projectBinding(true)?.destinationId === binding.destinationId
-    this.publish({ busy: true, error: null })
-    try {
-      const status = await reset(binding, workspaceId)
-      if (!current()) return false
-      if (status !== "signed_out") {
-        this.publish({ error: "Could not clear the old Team connection. Try again." })
-        return false
-      }
-      if (this.snapshot.workspaceConnections?.[workspaceId] === connection)
-        this.receiveWorkspace({
-          ...connection,
-          localResetAvailable: false,
-          remoteRevocationUnconfirmed: true,
-        })
-      return true
-    } catch (error) {
-      if (current())
-        this.publish({
-          error: isCloudBusy(error)
-            ? CLOUD_BUSY_MESSAGE
-            : "Could not clear the old Team connection. Try again.",
-        })
-      return false
-    } finally {
-      if (this.active && generation === this.generation) this.publish({ busy: false })
-    }
-  }
-  /** Fence in-flight work when its account, sources, or selected folders change. */
-  private invalidateContentConfirmation() {
-    this.consentRevision++
   }
   /** Bind every preference write to the currently observed personal destination. */
   private saveDraft(draft: CloudDraft, foldersEdited = true) {
@@ -1443,6 +1089,85 @@ export class CloudSession {
     )
   }
 
+  settingsFolderDestinations(id: string): string[] {
+    const personal = this.snapshot.cloud.destination?.id
+    return [
+      ...(personal && this.projectHasSavedPermission(id, undefined, true) ? [personal] : []),
+      ...Object.entries(this.snapshot.teamStatuses ?? {}).flatMap(([destination, policy]) =>
+        this.projectHasSavedPermission(id, policy, true) ? [destination] : [],
+      ),
+    ]
+  }
+
+  /** Apply one confirmed folder choice. Revoke the previous destinations first. */
+  changeSettingsFolder = async (
+    context: CloudViewSnapshot,
+    id: string,
+    destination: string | null,
+  ) => {
+    const group = context.projects?.groups.find((row) => row.id === id)
+    const binding = this.projectBinding(!destination)
+    const current = this.snapshot
+    if (
+      !group ||
+      !binding ||
+      !this.isCurrentConfirmation(context) ||
+      current.busy ||
+      current.projects?.loading ||
+      this.syncInFlight
+    )
+      return
+
+    const saved = this.settingsFolderDestinations(id)
+    const generation = this.generation
+    const stillBound = () =>
+      this.generation === generation && this.snapshot.cloud.identity?.id === binding.accountId
+    const canGrant = () => {
+      const now = this.snapshot
+      return (
+        !!group.captureSupported &&
+        now.cloud.captureEnabled &&
+        !now.cloud.setupError &&
+        !now.projects?.loading &&
+        !now.projects?.error &&
+        !cloudUploadStatusUnknown(now.ongoing) &&
+        (destination === binding.destinationId ||
+          (!!destination &&
+            now.projects?.workspaces?.some(
+              (workspace) => workspace.id === destination && workspace.kind === "team",
+            ) &&
+            !teamFoldersToConfirm(now, destination))) &&
+        now.projects?.groups.find((row) => row.id === id)?.confirmationKey ===
+          group.confirmationKey
+      )
+    }
+    if (destination && !canGrant()) return
+    if (destination && saved.length === 1 && saved.includes(destination)) return
+
+    try {
+      for (const previous of saved) {
+        if (!stillBound()) return
+        if (previous === destination) continue
+        await this.setSavedProject(
+          this.snapshot,
+          id,
+          false,
+          previous === binding.destinationId ? undefined : previous,
+          false,
+          true,
+        )
+        if (this.settingsFolderDestinations(id).includes(previous)) return
+      }
+
+      if (!destination || saved.includes(destination) || !stillBound() || !canGrant()) return
+      this.selectProject(id, true, destination, true)
+      await this.startProjectSync(true, true, id)
+    } catch (error) {
+      if (stillBound()) await this.load()
+      throw error
+    }
+  }
+
   /** Save new choices and renew a stale saved selection only for the same Team. */
   startPendingProjects = async (
     context: CloudViewSnapshot,
@@ -1498,7 +1223,7 @@ export class CloudSession {
   /** Commit the exact current group members through desktop ongoing consent. The
    * completion screen stays available while desktop acceptance is still unknown.
    */
-  private async startProjectSync(pendingOnly = false, settings = false) {
+  private async startProjectSync(pendingOnly = false, settings = false, onlyProject?: string) {
     const port = this.port.ongoing
     const binding = this.projectBinding()
     const projects = this.snapshot.projects
@@ -1514,12 +1239,20 @@ export class CloudSession {
       )
     )
       return
-    const { choicesForStart, explicitOnly } = projectSyncChoices(
+    const { choicesForStart: allChoices, explicitOnly } = projectSyncChoices(
       this.snapshot,
       this.projectTargets,
       pendingOnly,
       (id) => this.hasSavedProject(id, settings),
     )
+    const choicesForStart = onlyProject
+      ? Object.fromEntries(
+          this.desktopProjects.map(({ id }) => [
+            id,
+            id === onlyProject && allChoices[id] === true,
+          ]),
+        )
+      : allChoices
     const selected = this.selectedProjects(choicesForStart)
     if (
       !port ||
@@ -1582,6 +1315,7 @@ export class CloudSession {
       isTeam &&
       !projects.workspaces?.some(({ id, kind }) => id === destinationId && kind === "team")
     ) {
+      if (onlyProject) return
       this.publish({
         [errorField]: "A selected team is unavailable. Check the folder choices.",
       })
@@ -1638,6 +1372,10 @@ export class CloudSession {
       if (stillBound() && this.snapshot.sync === starting)
         this.publish({ sync: { status: "idle" } })
     } catch (error) {
+      if (onlyProject) {
+        if (stillBound()) this.publish({ sync: { status: "ambiguous" } })
+        throw error
+      }
       const message = error instanceof Error ? error.message : error
       if (stillBound() && (pendingOnly || current()))
         this.publish({

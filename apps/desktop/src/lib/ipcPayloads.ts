@@ -223,6 +223,7 @@ export interface RepositoryItemPayload {
   sessionCount: number
   wslDistro: string | null
   enabled: boolean
+  isRepository?: boolean
 }
 
 /** What one agent's last pass saw. */
