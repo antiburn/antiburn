@@ -106,14 +106,19 @@ export class SourcesSession {
   refresh = async (): Promise<void> => {
     this.update({ scanning: true })
     await refreshRepositories().catch(() => [])
-    const repos = await listSessionFolders().catch(() => [])
-    this.update({ repositories: toItems(repos), scanning: false })
-    await this.loadPermissions()
+    try {
+      await this.readFolders()
+    } catch {
+      this.update({ folderError: "Could not refresh scan folders. Try again." })
+    } finally {
+      this.update({ scanning: false })
+      await this.loadPermissions()
+    }
   }
 
-  readFolders = async (): Promise<void> => {
+  private async readFolders(folderError?: string): Promise<void> {
     const repos = await listSessionFolders()
-    this.update({ repositories: toItems(repos), folderError: undefined })
+    this.update({ repositories: toItems(repos), folderError })
   }
 
   loadPermissions = async (): Promise<void> => {
@@ -121,12 +126,32 @@ export class SourcesSession {
     if (next) this.update({ permissions: next })
   }
 
-  toggleRepository = async (item: LocalRepositoryItem, enabled: boolean): Promise<void> => {
+  toggleRepositories = async (
+    items: LocalRepositoryItem[],
+    enabled: boolean,
+  ): Promise<void> => {
+    const fallback = "Could not update scan folders. Try again."
+    const scanErrors = [
+      "Another scan exclusion still covers this folder.",
+      "Choose a more specific folder to stop scanning.",
+      "This folder contains other scanned folders. Turn those off first.",
+    ]
+    let folderError: string | undefined
+    for (const item of items) {
+      if (item.enabled === enabled) continue
+      try {
+        await setRepositoryEnabled(item.key, enabled)
+      } catch (error) {
+        folderError =
+          typeof error === "string" && scanErrors.includes(error)
+            ? error
+            : (folderError ?? fallback)
+      }
+    }
     try {
-      await setRepositoryEnabled(item.key, enabled)
-      await this.readFolders()
+      await this.readFolders(folderError)
     } catch {
-      this.update({ folderError: "Could not update scan folders. Try again." })
+      this.update({ folderError: folderError ?? fallback })
     }
   }
 
@@ -185,8 +210,8 @@ export class SourcesSession {
     this.started = true
     const generation = ++this.generation
     const [repos, scanRoots, permissions] = await Promise.all([
-      listSessionFolders().catch(() => []),
-      listScanRoots().catch(() => []),
+      listSessionFolders().catch(() => undefined),
+      listScanRoots().catch(() => undefined),
       getFolderPermissions()
         .then((value) => value ?? EMPTY_PERMISSIONS)
         .catch(() => EMPTY_PERMISSIONS),
@@ -194,8 +219,12 @@ export class SourcesSession {
     if (generation !== this.generation) return
 
     this.update({
-      repositories: toItems(repos),
-      scanRoots,
+      repositories: repos ? toItems(repos) : this.snapshot.repositories,
+      scanRoots: scanRoots ?? this.snapshot.scanRoots,
+      folderError:
+        repos && scanRoots
+          ? undefined
+          : "Could not load scan folders. Reopen Settings to try again.",
       permissions,
       scanning: false,
     })
