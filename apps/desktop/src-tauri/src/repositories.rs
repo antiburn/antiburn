@@ -354,13 +354,17 @@ pub fn list(store: &Store) -> anyhow::Result<Vec<RepositoryItem>> {
 struct SessionFolderListing {
     rows: Vec<RepositoryItem>,
     enabled_worktrees: Vec<String>,
+    worktrees_complete: bool,
 }
 
 pub async fn list_session_folders(store: &Store) -> anyhow::Result<Vec<RepositoryItem>> {
-    Ok(session_folder_listing(store).await?.rows)
+    Ok(session_folder_listing(store, false).await?.rows)
 }
 
-async fn session_folder_listing(store: &Store) -> anyhow::Result<SessionFolderListing> {
+async fn session_folder_listing(
+    store: &Store,
+    verify_exclusion: bool,
+) -> anyhow::Result<SessionFolderListing> {
     let store = store.clone();
     let (mut rows, standalone, grants) = tauri::async_runtime::spawn_blocking(move || {
         Ok::<_, anyhow::Error>((
@@ -398,13 +402,19 @@ async fn session_folder_listing(store: &Store) -> anyhow::Result<SessionFolderLi
 
     let mut worktrees_complete = true;
     let mut enabled_worktrees = Vec::new();
-    if candidates.iter().any(|(_, _, enabled)| *enabled) {
+    if (verify_exclusion && !candidates.is_empty())
+        || candidates.iter().any(|(_, _, enabled)| *enabled)
+    {
         let mut worktrees = tokio::task::JoinSet::new();
-        for (repo, enabled) in rows
+        for row in rows
             .iter()
             .filter(|row| row.wsl_distro.is_none() && row.worktree_count > 1)
-            .filter_map(|row| Some((Path::new(row.repo_root.as_deref()?), row.enabled)))
         {
+            let Some(repo) = row.repo_root.as_deref().map(Path::new) else {
+                worktrees_complete &= !row.enabled;
+                continue;
+            };
+            let enabled = row.enabled;
             if !protected::git_project_access(repo, &grants).is_allowed() {
                 worktrees_complete = false;
                 continue;
@@ -486,6 +496,7 @@ async fn session_folder_listing(store: &Store) -> anyhow::Result<SessionFolderLi
     Ok(SessionFolderListing {
         rows,
         enabled_worktrees,
+        worktrees_complete,
     })
 }
 
@@ -552,7 +563,7 @@ pub async fn set_enabled(store: &Store, key: &str, enabled: bool) -> anyhow::Res
             })
             .await?;
         }
-        let listing = session_folder_listing(store).await?;
+        let listing = session_folder_listing(store, true).await?;
         if !listing
             .rows
             .iter()
@@ -560,6 +571,12 @@ pub async fn set_enabled(store: &Store, key: &str, enabled: bool) -> anyhow::Res
         {
             return Ok(false);
         }
+        anyhow::ensure!(
+            listing.worktrees_complete,
+            ScanFolderPolicyError(
+                "Could not check linked worktrees. Check folder access and try again.".into()
+            )
+        );
         return tauri::async_runtime::spawn_blocking(move || {
             owned_store.set_session_folder_enabled(&path, false, &listing.enabled_worktrees)?;
             purge_ignored_sessions(&owned_store)?;
@@ -1215,9 +1232,12 @@ mod tests {
             fork_parent_session_id: None,
             source_fingerprint: None,
         };
+        let mut recorded_in_widgets = session("recorded-in-widgets", "/home/avery/code/gadgets");
+        recorded_in_widgets.recorded_cwd = Some("/home/avery/code/widgets/tools".into());
         store
             .upsert_sessions(
                 &[
+                    recorded_in_widgets,
                     session("in-widgets", "/home/avery/code/widgets"),
                     session("in-widgets-sub", "/home/avery/code/widgets/src"),
                     session("in-gadgets", "/home/avery/code/gadgets"),
@@ -1242,7 +1262,7 @@ mod tests {
             .unwrap();
         let removed = purge_ignored_sessions(&store).unwrap();
 
-        assert_eq!(removed, 2);
+        assert_eq!(removed, 3);
         let remaining = store.recent_sessions(0, 10).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].key.session_id, "in-gadgets");
@@ -1299,6 +1319,52 @@ mod tests {
         );
         assert!(store.excluded_session_folders().unwrap().is_empty());
         assert!(store.repositories().unwrap()[0].enabled);
+    }
+
+    #[tokio::test]
+    async fn a_standalone_exclusion_requires_complete_worktree_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let store = Store::open_in_memory(&root).unwrap();
+        let mut settings = store.settings_snapshot();
+        settings.include_non_repo_folders = true;
+        store.save_settings(&settings).unwrap();
+
+        let checkout = root.join("checkout");
+        std::fs::create_dir(&checkout).unwrap();
+        let mut repository = repo_record("project", true);
+        repository.repo_root = Some(checkout.to_str().unwrap().into());
+        repository.worktree_count = 2;
+        store.replace_repositories(&[repository]).unwrap();
+
+        let folder = root.join("notes");
+        std::fs::create_dir(&folder).unwrap();
+        let folder = folder.to_str().unwrap();
+        let session = crate::store::SessionRecord {
+            key: crate::store::SessionKey::new("native", "claude-code", "standalone"),
+            source_kind: "file".into(),
+            source_label: "file:standalone".into(),
+            wsl_distro: None,
+            title: None,
+            title_source: None,
+            cwd: Some(folder.into()),
+            recorded_cwd: Some(folder.into()),
+            surface: "cli".into(),
+            updated_at_epoch: Some(1),
+            activity_cursor: String::new(),
+            activity_source: "mtime".into(),
+            subagent_count: 0,
+            fork_parent_session_id: None,
+            source_fingerprint: None,
+        };
+        store.upsert_sessions(&[session], &[]).unwrap();
+
+        let key = format!("session-folder:{folder}");
+        let error = set_enabled(&store, &key, false).await.unwrap_err();
+
+        assert!(error.is::<ScanFolderPolicyError>());
+        assert!(store.excluded_session_folders().unwrap().is_empty());
+        assert_eq!(store.recent_sessions(0, 10).unwrap().len(), 1);
     }
 
     #[tokio::test]

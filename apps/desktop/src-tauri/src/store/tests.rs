@@ -1761,6 +1761,23 @@ fn an_event_timestamp_survives_a_newer_mtime_only_upsert() {
 }
 
 #[test]
+fn missing_recorded_cwd_does_not_overwrite_known_metadata() {
+    let store = store();
+    let mut item = session("recorded-path", 1_000);
+    let key = item.key.clone();
+
+    for recorded in ["/home/avery/code/project", ""] {
+        item.recorded_cwd = Some(recorded.into());
+        store.upsert_sessions(&[item.clone()], &[]).unwrap();
+        item.recorded_cwd = None;
+        store.upsert_sessions(&[item.clone()], &[]).unwrap();
+
+        let stored = store.session(&key).unwrap().unwrap();
+        assert_eq!(stored.recorded_cwd.as_deref(), Some(recorded));
+    }
+}
+
+#[test]
 fn activity_cursors_do_not_collide_across_environments() {
     let store = store();
     let native = session("shared", 1_000);

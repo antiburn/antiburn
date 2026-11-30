@@ -377,7 +377,7 @@ fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<
                  ELSE NULL
              END,
              cwd = COALESCE(excluded.cwd, session.cwd),
-             recorded_cwd = excluded.recorded_cwd,
+             recorded_cwd = COALESCE(excluded.recorded_cwd, session.recorded_cwd),
              surface = excluded.surface,
              updated_at_epoch = CASE
                  WHEN session.activity_source = 'event'

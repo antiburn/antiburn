@@ -53,8 +53,8 @@ export function useLocalFolderControls(
         <PushButton onClick={() => void sources.locate()}>Locate…</PushButton>
       ) : null
     }
-    const scanningAny = available.some((item) => item.enabled)
-    const scanningSome = scanningAny && available.some((item) => !item.enabled)
+    const scanningAll = available.every((item) => item.enabled)
+    const scanningSome = !scanningAll && available.some((item) => item.enabled)
     const scanStateId = `${descriptionId}-scan-state`
     return (
       <>
@@ -70,7 +70,7 @@ export function useLocalFolderControls(
               aria-describedby={
                 scanningSome ? `${descriptionId} ${scanStateId}` : descriptionId
               }
-              checked={scanningAny}
+              checked={scanningAll}
               disabled={scanPending}
               onCheckedChange={(enabled) =>
                 void runScan(() => sources.toggleRepositories(available, enabled))

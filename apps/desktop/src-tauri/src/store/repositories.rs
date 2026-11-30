@@ -22,7 +22,8 @@ impl Store {
         let ignored = ignored_repository_paths_in(&tx)?;
         let keys = {
             let mut statement = tx.prepare(
-                "SELECT environment_key, agent, session_id, cwd FROM session WHERE cwd IS NOT NULL",
+                "SELECT environment_key, agent, session_id, cwd, recorded_cwd FROM session
+                 WHERE cwd IS NOT NULL OR recorded_cwd IS NOT NULL",
             )?;
             let rows = statement.query_map([], |row| {
                 Ok((
@@ -31,16 +32,25 @@ impl Store {
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
                     ),
-                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             })?;
             let mut keys = Vec::new();
             for row in rows {
-                let (key, cwd) = row?;
+                let (key, cwd, recorded_cwd) = row?;
                 if key.remote_host_id().is_none()
-                    && (antiburn_local::paths::ignored_paths::set_contains(&ignored, &cwd)
-                        || (key.environment_key == "native"
-                            && project_path_is_ignored(&ignored, &cwd)))
+                    && cwd
+                        .as_deref()
+                        .into_iter()
+                        .chain(recorded_cwd.as_deref())
+                        .any(|path| {
+                            !path.is_empty()
+                                && (antiburn_local::paths::ignored_paths::set_contains(
+                                    &ignored, path,
+                                ) || (key.environment_key == "native"
+                                    && project_path_is_ignored(&ignored, path)))
+                        })
                 {
                     keys.push(key);
                 }

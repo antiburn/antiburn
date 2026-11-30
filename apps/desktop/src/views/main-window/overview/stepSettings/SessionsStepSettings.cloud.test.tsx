@@ -456,6 +456,37 @@ it("shows local scan and Cloud sync on the same folder row without changing uplo
   expect(invoke.mock.calls.some(([command]) => command === "cloud_enable_sync")).toBe(false)
 })
 
+it("enables the remaining folders on the first scan toggle for a mixed group", async () => {
+  const group = projectGroup()
+  const localFolders = group.folderPaths.map((path, index) => ({
+    key: path,
+    repoName: "Studio",
+    fullName: "example/Studio",
+    status: "accessible",
+    repoRoot: path,
+    suspectedPath: null,
+    worktreeCount: 0,
+    sessionCount: 3,
+    wslDistro: null,
+    enabled: index === 0,
+  }))
+  mockCloud(false, false, {}, undefined, [group], localFolders)
+  render(<SessionsStepSettings />)
+
+  await screen.findByRole("switch", { name: studioLabel })
+  const folders = within(screen.getByRole("group", { name: "Cloud folders" }))
+  const scan = folders.getByRole("switch", { name: "Scan Studio locally" })
+  expect(folders.getByText("Some folders scanned")).toBeVisible()
+  expect(scan).not.toBeChecked()
+
+  fireEvent.click(scan)
+
+  await waitFor(() => expect(scan).toBeChecked())
+  expect(invoke.mock.calls.filter(([command]) => command === "set_repository_enabled")).toEqual([
+    ["set_repository_enabled", { key: "/Example/worktrees/studio-fix", enabled: true }],
+  ])
+})
+
 it("can pause and revoke during a setup error but cannot resume or approve new folders", async () => {
   mockCloud(false, false)
   const { port, ongoing, emit } = cloudProjectFixture()

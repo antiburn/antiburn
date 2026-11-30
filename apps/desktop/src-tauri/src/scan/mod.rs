@@ -2622,7 +2622,14 @@ async fn describe_with_gate(
                     }
                 }
                 let cwd = record.cwd.as_deref().expect("the CWD was checked above");
-                if ignored_paths::set_contains(ignored, cwd) {
+                if ignored_paths::set_contains(ignored, cwd)
+                    || record.recorded_cwd.as_deref().is_some_and(|path| {
+                        !path.is_empty()
+                            && (ignored_paths::set_contains(ignored, path)
+                                || (record.key.environment_key == "native"
+                                    && repositories::project_path_is_ignored(ignored, path)))
+                    })
+                {
                     gate.ignored += 1;
                     if let Some(writer) = incremental.as_deref_mut() {
                         writer

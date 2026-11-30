@@ -451,6 +451,17 @@ describe("SessionsStepSettings scan folders", () => {
       screen.queryByRole("combobox", { name: /sync destination/i }),
     ).not.toBeInTheDocument()
   })
+
+  it("keeps an add-folder error visible without refreshing the list", async () => {
+    mockCommands({ add_scan_root: () => Promise.reject(new Error("folder unavailable")) })
+    openDialog.mockResolvedValue("/home/avery/work")
+    render(<SessionsStepSettings />)
+
+    fireEvent.click(await screen.findByRole("button", { name: "Add a folder…" }))
+
+    expect(await screen.findByText("Could not update scan folders. Try again.")).toBeVisible()
+    expect(invoke.mock.calls.some(([command]) => command === "refresh_repositories")).toBe(false)
+  })
 })
 
 describe("SessionsStepSettings Cloud preference", () => {
