@@ -821,6 +821,28 @@ function CloudProjectsAccount({
     )
     switchControl?.focus()
   }
+  const teamWarnings = teamPolicies.flatMap(([id, team]) => {
+    if (!team.projects.length) return []
+    const unavailable =
+      projects?.workspaces &&
+      !projects.workspaces.some(({ id: workspaceId }) => workspaceId === id)
+    const failure =
+      team.status === "reauth_required"
+        ? unavailable
+          ? "Uploads are unavailable."
+          : null
+        : (team.recoveryRequiredCount ?? 0) > 0
+          ? localRecoveryError
+          : (uploadErrors[team.status] ??
+            (team.fencedCount > 0
+              ? uploadErrors.fenced
+              : team.interruptedCount > 0
+                ? uploadErrors.interrupted
+                : null))
+    const retry = canRetryTeamUploads(value, id)
+    if (!failure && !retry) return []
+    return [{ id, team, failure, retry }]
+  })
   if (
     unifiedFolders &&
     !error &&
@@ -828,6 +850,7 @@ function CloudProjectsAccount({
     !confirmableTeams.length &&
     !policy?.sourceConfirmationRequired &&
     !backfillDestinations.length &&
+    !teamWarnings.length &&
     !uploading &&
     !teamPolicies.some(([, team]) => team.sourceConfirmationRequired)
   )
@@ -1255,26 +1278,7 @@ function CloudProjectsAccount({
             </UploadWarning>
           </div>
         )}
-        {teamPolicies.map(([id, team]) => {
-          if (!team.projects.length) return null
-          const unavailable =
-            projects?.workspaces &&
-            !projects.workspaces.some(({ id: workspaceId }) => workspaceId === id)
-          const failure =
-            team.status === "reauth_required"
-              ? unavailable
-                ? "Uploads are unavailable."
-                : null
-              : (team.recoveryRequiredCount ?? 0) > 0
-                ? localRecoveryError
-                : (uploadErrors[team.status] ??
-                  (team.fencedCount > 0
-                    ? uploadErrors.fenced
-                    : team.interruptedCount > 0
-                      ? uploadErrors.interrupted
-                      : null))
-          const retry = canRetryTeamUploads(value, id)
-          if (!failure && !retry) return null
+        {teamWarnings.map(({ id, team, failure, retry }) => {
           return (
             <div key={id} className="col-span-2">
               <UploadWarning

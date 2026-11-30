@@ -118,7 +118,7 @@ export function CloudProjectFolderSummary({
   return (
     <div
       id={id}
-      className={`cloud-folder-summary flex min-w-0 items-center gap-1 text-label-secondary${compact ? " overflow-hidden type-footnote" : stackPath ? " flex-wrap type-callout" : " type-callout"}`}
+      className={`cloud-folder-summary flex min-w-0 items-center gap-1 text-label-secondary${compact ? " flex-wrap type-footnote" : stackPath ? " flex-wrap type-callout" : " type-callout"}`}
       aria-description={[group.path, sessionLabel, linkedFoldersLabel]
         .filter(Boolean)
         .join(" · ")}

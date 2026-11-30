@@ -44,6 +44,7 @@ function mockCloud(
         change?: {
           destinationId: string
           selected: boolean
+          folderPaths: string[]
           projects: CloudOngoingStatus["projects"]
         }
         binding?: { accountId: string; destinationId: string }
@@ -115,7 +116,14 @@ function mockCloud(
             ...previous,
             consentVersion: "desktop-project-sync-v1",
             status: "ready" as const,
-            projects: args?.change?.selected === false ? [] : choice.projects,
+            projects: args?.change
+              ? [
+                  ...previous.projects.filter(
+                    (project) => !args.change?.folderPaths.includes(project.projectPath),
+                  ),
+                  ...(args.change.selected ? args.change.projects : []),
+                ]
+              : choice.projects,
             policyRevision: "next-policy",
           }
           status = personal
@@ -711,6 +719,106 @@ it("confirms an individual Personal choice, applies it without Save, and turns i
   expect(invoke).toHaveBeenCalledWith("cloud_set_sync_project", {
     change: expect.objectContaining({ selected: false, destinationId: "synthetic-personal" }),
   })
+})
+
+it("grants only the confirmed folder and preserves other approvals during later edits", async () => {
+  mockCloud(false, false)
+  const studio = projectGroup()
+  const archive = projectGroup({
+    id: "archive",
+    path: "/Example/Archive",
+    label: "Archive",
+    folderPaths: ["/Example/Archive"],
+    worktreeCount: 0,
+    projects: [{ ...studio.projects[0]!, projectPath: "/Example/Archive" }],
+  })
+  const invokeCloud = invoke.getMockImplementation()!
+  invoke.mockImplementation(async (command, args) => {
+    const result = await invokeCloud(command, args)
+    return command === "cloud_project_groups"
+      ? { ...result, groups: [studio, archive] }
+      : result
+  })
+
+  render(<SessionsStepSettings />)
+  const studioPicker = await screen.findByRole("combobox", {
+    name: "Sync destination for Studio",
+  })
+  const archivePicker = screen.getByRole("combobox", { name: "Sync destination for Archive" })
+  fireEvent.change(studioPicker, { target: { value: "synthetic-personal" } })
+  await waitFor(() => expect(studioPicker).toHaveValue("synthetic-personal"))
+  expect(invoke).toHaveBeenCalledWith("cloud_enable_sync", {
+    consent: expect.objectContaining({ projects: studio.projects }),
+  })
+  expect(archivePicker).toHaveValue("")
+
+  fireEvent.change(archivePicker, { target: { value: "synthetic-personal" } })
+  await waitFor(() => expect(archivePicker).toHaveValue("synthetic-personal"))
+  expect(studioPicker).toHaveValue("synthetic-personal")
+
+  fireEvent.change(studioPicker, { target: { value: "" } })
+  await waitFor(() => expect(studioPicker).toHaveValue(""))
+  expect(archivePicker).toHaveValue("synthetic-personal")
+})
+
+it("shows saved Team upload warnings while device uploads are paused", async () => {
+  mockCloud(false, false, {
+    deviceUploadEnabled: false,
+    teamStatuses: [
+      ongoingStatus({
+        destinationId: "synthetic-team",
+        workspaceName: "Example Team",
+        status: "offline",
+        consentVersion: "desktop-project-sync-v1",
+        projects: projectGroup().projects,
+      }),
+    ],
+  })
+
+  render(<SessionsStepSettings />)
+  expect(await screen.findByText(/Example Team: Cloud is offline/)).toBeInTheDocument()
+})
+
+it("retries only the still-enabled folder after a partial scan change", async () => {
+  mockCloud(false, false)
+  const invokeCloud = invoke.getMockImplementation()!
+  const folders = projectGroup().folderPaths.map((repoRoot, index) => ({
+    key: `synthetic-${index}`,
+    repoRoot,
+    repoName: "Studio",
+    fullName: "Studio",
+    enabled: true,
+    status: "accessible",
+  }))
+  let failFirst = true
+  invoke.mockImplementation(async (command, args) => {
+    if (command === "list_session_folders") return folders.map((folder) => ({ ...folder }))
+    if (command === "set_repository_enabled") {
+      const folder = folders.find(({ key }) => key === args?.key)
+      if (!folder || (folder === folders[0] && failFirst)) throw new Error("Fixture refused")
+      folder.enabled = args.enabled
+      return []
+    }
+    return invokeCloud(command, args)
+  })
+
+  render(<SessionsStepSettings />)
+  const scan = await screen.findByRole("switch", { name: "Scan Studio locally", checked: true })
+  fireEvent.click(scan)
+  expect(await screen.findByText("Could not update scan folders. Try again.")).toBeVisible()
+  expect(scan).toBeChecked()
+  expect(scan).toHaveAccessibleDescription(/Some folders scanned/)
+
+  failFirst = false
+  fireEvent.click(scan)
+  await waitFor(() => expect(scan).not.toBeChecked())
+  expect(invoke.mock.calls.filter(([command]) => command === "set_repository_enabled")).toEqual(
+    [
+      ["set_repository_enabled", { key: "synthetic-0", enabled: false }],
+      ["set_repository_enabled", { key: "synthetic-1", enabled: false }],
+      ["set_repository_enabled", { key: "synthetic-0", enabled: false }],
+    ],
+  )
 })
 
 it("moves a folder from Personal to Team while uploads are paused", async () => {

@@ -739,6 +739,48 @@ fn matching_clones_and_worktrees_share_review_and_require_current_exact_members(
     assert!(confirm(&full, &[]).is_err());
 }
 
+#[tokio::test]
+async fn common_dir_cache_cannot_exhaust_metadata_cache_slots() {
+    let fixture = Fixture::new();
+    let main = &fixture.project;
+    git_project(Path::new(main), &["init", "-q"]);
+    let mut cache = RepositoryCache {
+        common_dirs: (0..RECORDED_CWD_LIMIT)
+            .map(|index| {
+                (
+                    PathBuf::from(format!("checkout-{index}")),
+                    PathBuf::from("common"),
+                )
+            })
+            .collect(),
+        common_dir_bytes: CACHE_BYTES / 4,
+        ..RepositoryCache::default()
+    };
+
+    assert!(
+        RepositoryCache::read(Some(&mut cache), main)
+            .await
+            .is_some()
+    );
+    assert!(matches!(cache.entries.get(main), Some(Some(_))));
+}
+
+#[tokio::test]
+async fn repository_metadata_failures_are_shared_only_within_a_pass() {
+    let fixture = Fixture::new();
+    let main = &fixture.project;
+    let mut pass = RepositoryCache::default();
+    assert!(RepositoryCache::read(Some(&mut pass), main).await.is_none());
+
+    git_project(Path::new(main), &["init", "-q"]);
+    assert!(RepositoryCache::read(Some(&mut pass), main).await.is_none());
+    assert!(
+        RepositoryCache::read(Some(&mut RepositoryCache::default()), main)
+            .await
+            .is_some()
+    );
+}
+
 #[test]
 fn repository_metadata_is_shared_per_inventory_pass() {
     let mut fixture = Fixture::new();

@@ -2354,8 +2354,8 @@ static SCAN_ROOT_EDIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(()
 pub async fn list_scan_roots(
     app: tauri::AppHandle,
 ) -> CommandResult<Vec<crate::dto::ScanRootItem>> {
-    let store = app.state::<Store>().inner().clone();
-    run_blocking(move || store.scan_root_entries().map_err(fail)).await
+    let _guard = SCAN_ROOT_EDIT.lock().await;
+    sync_scan_root_mirror(app.state::<Store>().inner().clone()).await
 }
 
 /// List the default directories the engine searches.
@@ -2413,12 +2413,27 @@ async fn change_scan_roots(
 ) -> CommandResult<Vec<crate::dto::ScanRootItem>> {
     let _guard = SCAN_ROOT_EDIT.lock().await;
     let store = app.state::<Store>().inner().clone();
+    let editing_store = store.clone();
+    run_blocking(move || change(&editing_store).map_err(fail)).await?;
+    sync_scan_root_mirror(store).await
+}
+
+async fn sync_scan_root_mirror(store: Store) -> CommandResult<Vec<crate::dto::ScanRootItem>> {
     let state_dir = store.state_dir().to_path_buf();
-    let roots = run_blocking(move || {
-        change(&store).map_err(fail)?;
-        store.scan_root_entries().map_err(fail)
+    let (roots, mirror) = run_blocking(move || {
+        let roots = store.scan_root_entries().map_err(fail)?;
+        let mirror = engine_scan_roots::load_scan_roots(store.state_dir());
+        Ok((roots, mirror))
     })
     .await?;
+    if roots
+        .iter()
+        .filter(|root| root.enabled)
+        .map(|root| std::path::Path::new(&root.path))
+        .eq(mirror.iter().map(|path| path.as_path()))
+    {
+        return Ok(roots);
+    }
     engine_scan_roots::replace_scan_roots(
         &state_dir,
         roots
