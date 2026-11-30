@@ -69,7 +69,8 @@ function projectRows(local: LocalRepositoryItem[], discovered: CloudProjectGroup
 }
 
 const rowClass = "flex flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2"
-const actionClass = "ms-auto flex shrink-0 items-center justify-end gap-3"
+const actionClass = "ms-auto flex max-w-full flex-wrap items-center justify-end gap-3"
+const identityClass = "flex min-w-0 grow basis-48 items-start gap-3"
 
 export function SessionFoldersSection({
   id,
@@ -223,6 +224,9 @@ export function SessionFoldersSection({
             const hasError =
               actionError?.key === key && actionError.accountId === value?.cloud.identity?.id
             const availableLocal = items.filter((item) => item.status !== "not_cloned")
+            const scanningAny = availableLocal.some((item) => item.enabled)
+            const scanningSome = scanningAny && availableLocal.some((item) => !item.enabled)
+            const scanStateId = `${descriptionId}-scan-state`
             const target = discovered ? mergedDestinations.get(group.id) : undefined
             const savedDestinations = discovered
               ? cloud.settingsFolderDestinations(group.id)
@@ -234,7 +238,7 @@ export function SessionFoldersSection({
               (group.captureSupported || !!target)
             return (
               <li key={key} className={rowClass}>
-                <div className="flex min-w-0 flex-1 items-start gap-3">
+                <div className={identityClass}>
                   <SessionFolderIdentity
                     group={group}
                     descriptionId={descriptionId}
@@ -273,28 +277,32 @@ export function SessionFoldersSection({
                   {items.some((item) => item.wslDistro) && (
                     <WslOriginBadge distro={items[0]?.wslDistro} />
                   )}
+                  {scanningSome && (
+                    <span id={scanStateId} className="type-footnote text-label-secondary">
+                      Some folders scanned
+                    </span>
+                  )}
                   {availableLocal.length ? (
                     <Tooltip label="Include this folder in local session scanning. Turning it off removes its locally indexed sessions.">
                       <span className="inline-flex">
                         <ToggleSwitch
                           aria-label={`Scan ${group.name} locally`}
-                          aria-describedby={descriptionId}
-                          checked={availableLocal.every((item) => item.enabled)}
+                          aria-describedby={
+                            scanningSome ? `${descriptionId} ${scanStateId}` : descriptionId
+                          }
+                          checked={scanningAny}
                           disabled={scanPending !== null}
                           onCheckedChange={(enabled) =>
-                            void runScan(group.id, async () => {
-                              for (const item of availableLocal) {
-                                if (item.enabled !== enabled)
-                                  await sources.toggleRepository(item, enabled)
-                              }
-                            })
+                            void runScan(group.id, () =>
+                              sources.toggleRepositories(availableLocal, enabled),
+                            )
                           }
                         />
                       </span>
                     </Tooltip>
                   ) : items.length ? (
                     <PushButton onClick={() => void sources.locate()}>Locate…</PushButton>
-                  ) : (
+                  ) : !includeNonRepoFolders && group.isRepository === false ? null : (
                     <Tooltip label="This folder has not been indexed on this device.">
                       <span className="inline-flex">
                         <ToggleSwitch
@@ -323,7 +331,7 @@ export function SessionFoldersSection({
             const name = path.split(/[\\/]/).filter(Boolean).at(-1) ?? path
             return (
               <li key={`root:${path}`} className={rowClass}>
-                <div className="flex min-w-0 flex-1 items-start gap-3">
+                <div className={identityClass}>
                   <Folder size={20} aria-hidden className="shrink-0 text-label-secondary" />
                   <div className="min-w-0 flex-1">
                     <div className="flex min-w-0 items-center gap-2">
@@ -372,7 +380,7 @@ export function SessionFoldersSection({
           })}
           {remaining.map(({ groupId, path, destination, revision }) => (
             <li key={`saved:${destination}:${groupId}`} className={rowClass}>
-              <div className="flex min-w-0 flex-1 items-start gap-3">
+              <div className={identityClass}>
                 <Folder size={20} aria-hidden className="shrink-0 text-label-secondary" />
                 <div className="min-w-0 flex-1">
                   <MiddleTruncatedPath
@@ -409,11 +417,27 @@ export function SessionFoldersSection({
           ))}
         </ul>
         {rows.length === 0 && local.scanRoots.length === 0 && remaining.length === 0 && (
-          <p role="status" className="px-3 py-2 type-footnote text-label-secondary">
-            {local.scanning || projects?.loading
-              ? "Checking folders…"
-              : "No session folders found."}
-          </p>
+          <div className="flex flex-wrap items-center gap-2 px-3 py-2">
+            <p role="status" className="type-footnote text-label-secondary">
+              {local.scanning || projects?.loading
+                ? "Checking folders…"
+                : "No session folders found."}
+            </p>
+            {value?.cloud.captureEnabled &&
+              !value.cloud.setupError &&
+              !value.error &&
+              projects?.loaded &&
+              projects.groups.length === 0 &&
+              !projects.error &&
+              !projects.partial &&
+              !projects.hasMore &&
+              !projects.loading &&
+              !local.scanning && (
+                <PushButton disabled={syncBusy} onClick={() => void cloud.loadProjects()}>
+                  Check folders again
+                </PushButton>
+              )}
+          </div>
         )}
         {projects?.hasMore && (
           <div className="border-t border-separator px-3 py-2">

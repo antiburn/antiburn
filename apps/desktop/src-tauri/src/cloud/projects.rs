@@ -287,9 +287,10 @@ struct Context {
 #[derive(Default)]
 struct RepositoryCache {
     common_dirs: BTreeMap<PathBuf, PathBuf>,
+    common_dir_bytes: usize,
     #[cfg(test)]
     common_dir_reads: usize,
-    entries: BTreeMap<String, RepositoryMetadata>,
+    entries: BTreeMap<String, Option<RepositoryMetadata>>,
     bytes: usize,
 }
 
@@ -300,12 +301,19 @@ struct RepositoryMetadata {
     remote: Option<RepositoryOrigin>,
 }
 
-impl RepositoryCache {
-    fn can_insert(&self, bytes: usize) -> bool {
-        self.common_dirs.len() + self.entries.len() < RECORDED_CWD_LIMIT
-            && bytes <= CACHE_BYTES.saturating_sub(self.bytes)
+impl RepositoryMetadata {
+    fn bytes(&self) -> usize {
+        self.roots
+            .iter()
+            .map(|root| root.as_os_str().len() + size_of::<PathBuf>())
+            .sum::<usize>()
+            + self.remote.as_ref().map_or(0, |remote| {
+                remote.key.len() + remote.github_organization.as_ref().map_or(0, String::len)
+            })
     }
+}
 
+impl RepositoryCache {
     async fn common_dir(cache: Option<&mut Self>, checkout: &Path) -> Option<PathBuf> {
         use antiburn_local::platform::git;
         let Some(cache) = cache else {
@@ -320,11 +328,14 @@ impl RepositoryCache {
         }
         let common_dir = git::git_common_dir_at(checkout).await.ok().flatten()?;
         let bytes = checkout.as_os_str().len() + common_dir.as_os_str().len() + 128;
-        if cache.can_insert(bytes) {
+        if cache.common_dirs.len() < RECORDED_CWD_LIMIT
+            && bytes <= (CACHE_BYTES / 4).saturating_sub(cache.common_dir_bytes)
+            && bytes <= CACHE_BYTES.saturating_sub(cache.bytes + cache.common_dir_bytes)
+        {
             cache
                 .common_dirs
                 .insert(checkout.to_owned(), common_dir.clone());
-            cache.bytes += bytes;
+            cache.common_dir_bytes += bytes;
         }
         Some(common_dir)
     }
@@ -332,41 +343,29 @@ impl RepositoryCache {
     /// Share Git results within one inventory pass. Check member access for each context.
     async fn read(cache: Option<&mut Self>, main: &str) -> Option<RepositoryMetadata> {
         if let Some(metadata) = cache.as_ref().and_then(|cache| cache.entries.get(main)) {
-            return Some(metadata.clone());
+            return metadata.clone();
         }
         use antiburn_local::platform::git;
         let path = Path::new(main);
-        let roots = git::registered_worktree_paths_at(path).await.ok()?;
-        let complete = roots.len() <= 100;
-        let roots: Vec<_> = roots.into_iter().take(100).collect();
-        let origin = git::unique_origin_url_at(path).await;
-        let metadata = RepositoryMetadata {
-            roots,
-            complete,
-            remote: origin
-                .as_ref()
-                .ok()
-                .and_then(|url| url.as_deref())
-                .and_then(repository_origin),
-        };
-        let bytes = main.len()
-            + metadata
-                .roots
-                .iter()
-                .map(|root| root.as_os_str().len() + size_of::<PathBuf>())
-                .sum::<usize>()
-            + metadata.remote.as_ref().map_or(0, |remote| {
-                remote.key.len() + remote.github_organization.as_ref().map_or(0, String::len)
+        let metadata = if let Ok(roots) = git::registered_worktree_paths_at(path).await {
+            let origin = git::unique_origin_url_at(path).await;
+            Some(RepositoryMetadata {
+                complete: roots.len() <= 100 && origin.is_ok(),
+                roots: roots.into_iter().take(100).collect(),
+                remote: origin.ok().flatten().as_deref().and_then(repository_origin),
             })
-            + 128;
+        } else {
+            None
+        };
+        let bytes = main.len() + 128 + metadata.as_ref().map_or(0, RepositoryMetadata::bytes);
         if let Some(cache) = cache
-            && origin.is_ok()
-            && cache.can_insert(bytes)
+            && cache.entries.len() < RECORDED_CWD_LIMIT
+            && bytes <= CACHE_BYTES.saturating_sub(cache.bytes + cache.common_dir_bytes)
         {
             cache.entries.insert(main.to_owned(), metadata.clone());
             cache.bytes += bytes;
         }
-        Some(metadata)
+        metadata
     }
 }
 

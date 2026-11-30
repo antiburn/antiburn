@@ -908,17 +908,8 @@ impl Runner {
                     .repository_policy_is_current(repository_policy.generation)
                     .unwrap_or(false)
         };
-        let job_allowed = |job: &Job| {
-            job.allowed(&policy)
-                && job.recorded_project_paths.as_ref().is_some_and(|recorded| {
-                    recorded.iter().all(|recorded| {
-                        paths.allows(
-                            Path::new(recorded),
-                            job.project_folders.iter().map(Path::new),
-                        )
-                    })
-                })
-        };
+        let job_allowed =
+            |job: &Job| job.allowed(&policy) && job_paths_allowed(&policy, &paths, job);
         let mut jobs = store
             .cloud_sync_jobs(
                 &policy.account_id,
@@ -959,7 +950,11 @@ impl Runner {
                 && !matches!(
                     job.state,
                     JobState::Recovering | JobState::WaitingForLocalCapacity
-                ) {
+                )
+                && !(job.state == JobState::WaitingForCapacity
+                    && job.allowed(&policy)
+                    && !job_paths_allowed(&policy, &paths, job))
+            {
                 JobState::Interrupted
             } else if new_sign_in
                 && job.state == JobState::Interrupted
@@ -1312,7 +1307,14 @@ impl Runner {
         }
         self.next_reservation = None;
         for job in &mut jobs {
-            if !job_allowed(job) && job.state != JobState::Fenced {
+            let waiting_for_capacity = matches!(
+                job.state,
+                JobState::WaitingForCapacity | JobState::WaitingForLocalCapacity
+            );
+            if job.state != JobState::Fenced
+                && (!job.allowed(&policy)
+                    || (!waiting_for_capacity && !job_paths_allowed(&policy, &paths, job)))
+            {
                 store
                     .set_cloud_sync_job_state(job, JobState::Fenced)
                     .map_err(|_| "Could not save fenced capture state.")?;
@@ -1329,6 +1331,7 @@ impl Runner {
             ) && job
                 .reservation_retry_at
                 .is_some_and(|deadline| deadline <= now())
+                && job_allowed(job)
         }) {
             if !current() {
                 return Ok(());
@@ -1467,34 +1470,22 @@ impl Runner {
                     JobState::WaitingForCapacity | JobState::WaitingForLocalCapacity
                 )
             });
-            let folders: Vec<std::path::PathBuf> = if let Some(job) = waiting {
-                job.project_folders
-                    .iter()
-                    .map(Path::new)
-                    .map(Path::to_owned)
-                    .collect()
+            let approved = approved_source_folders(&policy, &selection.scope);
+            let folders: Vec<_> = if let Some(job) = waiting {
+                job.project_folders.iter().map(Path::new).collect()
             } else {
-                policy
-                    .projects
+                approved
                     .iter()
-                    .filter(|project| {
-                        Path::new(&selection.project).starts_with(&project.project_path)
-                            && policy.roots.iter().any(|root| {
-                                root.source_scope_id == selection.scope
-                                    && root.source_kind == project.source_kind
-                                    && root.path == project.source_path
-                            })
-                    })
-                    .map(|project| Path::new(&project.project_path).to_owned())
+                    .copied()
+                    .filter(|folder| Path::new(&selection.project).starts_with(folder))
                     .collect()
             };
-            let allowed =
-                |path: &Path| paths.allows(path, folders.iter().map(|folder| folder.as_path()));
+            let route_allowed = |path: &Path| paths.allows(path, folders.iter().copied());
             let project_selection = antiburn_cloud_capture::ProjectSelection::new(
                 folders
                     .iter()
-                    .filter(|folder| allowed(folder))
-                    .cloned()
+                    .filter(|folder| route_allowed(folder))
+                    .map(|folder| folder.to_path_buf())
                     .collect(),
             );
             let projects = project_selection
@@ -1502,7 +1493,9 @@ impl Runner {
                 .map_err(|_| ())
                 .and_then(|projects| {
                     projects
-                        .admit_for_routing_with_paths(&selection.candidate, &limits, allowed)
+                        .admit_for_routing_with_paths(&selection.candidate, &limits, |path| {
+                            paths.allows(path, approved.iter().copied())
+                        })
                         .map_err(|_| ())
                 });
             if !current() {
@@ -1640,7 +1633,7 @@ impl Runner {
             }
             let sections =
                 git_checkout::capture_sections(&candidate, &folder_access_current, &|root| {
-                    allowed(root)
+                    route_allowed(root)
                         && root
                             .to_str()
                             .is_some_and(|root| policy.allows(&selection.scope, root))
@@ -1817,6 +1810,33 @@ impl Runner {
     }
 }
 
+fn approved_source_folders<'a>(policy: &'a Policy, scope: &str) -> Vec<&'a Path> {
+    let Some(root) = policy
+        .roots
+        .iter()
+        .find(|root| root.source_scope_id == scope)
+    else {
+        return Vec::new();
+    };
+    policy
+        .projects
+        .iter()
+        .filter(|project| {
+            project.source_kind == root.source_kind && project.source_path == root.path
+        })
+        .map(|project| Path::new(&project.project_path))
+        .collect()
+}
+
+fn job_paths_allowed(policy: &Policy, paths: &UploadPaths<'_>, job: &Job) -> bool {
+    job.recorded_project_paths.as_ref().is_some_and(|recorded| {
+        let approved = approved_source_folders(policy, &job.source_scope_id);
+        recorded
+            .iter()
+            .all(|path| paths.allows(Path::new(path), approved.iter().copied()))
+    })
+}
+
 /// Reopen a saved locator only under its current approved source root.
 fn reopen_waiting_source(policy: &Policy, job: &Job) -> antiburn_cloud_capture::Result<Candidate> {
     use antiburn_cloud_capture::{Error, reopen_claude, reopen_opencode};
@@ -1922,6 +1942,10 @@ fn retry_saved_jobs(
     let entries = spool
         .entries()
         .map_err(|_| "Could not read saved captures.")?;
+    let grants = store
+        .granted_dirs()
+        .map_err(|_| "Could not check folder access.")?;
+    let paths = UploadPaths::new(&grants);
     let mut retried = BTreeSet::new();
     for mut job in store
         .cloud_sync_jobs(&policy.account_id, &policy.destination_id, origin)
@@ -1930,7 +1954,7 @@ fn retry_saved_jobs(
         if !current() {
             return Err("Cloud upload controls changed. Saved captures are kept.".into());
         }
-        if !job.allowed(policy) {
+        if !job.allowed(policy) || !job_paths_allowed(policy, &paths, &job) {
             continue;
         }
         let entry = entries.iter().find(|entry| entry.identity == job.identity);
@@ -2105,14 +2129,7 @@ fn discover_policy_page(
         };
         coverage.partial |= page.partial;
         discovered += page.candidates.len();
-        let folders = policy
-            .projects
-            .iter()
-            .filter(|project| {
-                project.source_kind == root.source_kind && project.source_path == root.path
-            })
-            .map(|project| Path::new(&project.project_path))
-            .collect::<Vec<_>>();
+        let folders = approved_source_folders(policy, &root.source_scope_id);
         let projects = antiburn_cloud_capture::ProjectSelection::new(
             folders
                 .iter()
@@ -2472,6 +2489,10 @@ fn status_for_destination(
     let can_offer_retry = !policy.paused
         && policy.team_grant_id.is_none()
         && !matches!(state, State::ReauthRequired | State::StorageUnavailable);
+    let grants = store
+        .granted_dirs()
+        .map_err(|_| "Could not check folder access.")?;
+    let paths = UploadPaths::new(&grants);
     let mut retryable = Vec::new();
     for job in &jobs {
         if !job.allowed(&policy) {
@@ -2479,6 +2500,7 @@ fn status_for_destination(
         }
         let entry = entries.iter().find(|entry| entry.identity == job.identity);
         if can_offer_retry
+            && job_paths_allowed(&policy, &paths, job)
             && saved_retry(job, entry).is_some_and(|retry| {
                 retry != SavedRetry::ClearDelay
                     || matches!(
@@ -2891,8 +2913,8 @@ pub(crate) async fn cloud_enable_sync(
                 &store,
                 &mut *controller
                     .project_listing_cache
-                    .lock()
-                    .map_err(|_| "Project discovery is unavailable.")?,
+                    .try_lock()
+                    .map_err(|_| super::work::BUSY)?,
                 &anchor,
                 &consent.project_choices,
                 &consent.projects.iter().cloned().collect(),
@@ -3338,8 +3360,8 @@ pub(crate) async fn cloud_set_sync_project(
                     &store,
                     &mut *controller
                         .project_listing_cache
-                        .lock()
-                        .map_err(|_| "Project discovery is unavailable.")?,
+                        .try_lock()
+                        .map_err(|_| super::work::BUSY)?,
                     &anchor,
                     &[(change.group_id.clone(), true)].into(),
                     &projects,

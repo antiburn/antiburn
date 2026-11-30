@@ -145,6 +145,7 @@ impl Store {
                 [path],
             )?
         } else {
+            validate_standalone_exclusion(&tx, path)?;
             tx.execute(
                 "INSERT OR IGNORE INTO excluded_session_folder (path) VALUES (?1)",
                 [path],
@@ -259,6 +260,42 @@ fn replace_repositories_in(
     )?;
     if previous_policy != ignored_repository_paths_in(transaction)? {
         bump_repository_policy_generation_in(transaction)?;
+    }
+    Ok(())
+}
+
+fn validate_standalone_exclusion(tx: &rusqlite::Transaction<'_>, path: &str) -> Result<()> {
+    use antiburn_local::paths::{home_dir, ignored_paths};
+
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM excluded_session_folder WHERE path = ?1)",
+        [path],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(());
+    }
+    let folder = std::path::Path::new(path);
+    let covered = HashSet::from([ignored_paths::normalize(path)]);
+    let hides_home = home_dir()
+        .is_some_and(|home| ignored_paths::set_contains(&covered, &home.to_string_lossy()));
+    anyhow::ensure!(
+        folder.is_absolute() && folder.parent().is_some() && !hides_home,
+        "Choose a more specific folder to stop scanning."
+    );
+    let mut statement = tx.prepare(
+        "SELECT COALESCE(repo_root, suspected_path) FROM repository
+         WHERE enabled = 1 AND wsl_distro IS NULL
+         UNION ALL SELECT DISTINCT cwd FROM session
+         WHERE environment_key = 'native' AND cwd IS NOT NULL",
+    )?;
+    let paths = statement.query_map([], |row| row.get::<_, Option<String>>(0))?;
+    for child in paths {
+        if let Some(child) = child?
+            && ignored_paths::normalize(&child) != ignored_paths::normalize(path)
+            && ignored_paths::set_contains(&covered, &child)
+        {
+            anyhow::bail!("This folder contains other scanned folders. Turn those off first.");
+        }
     }
     Ok(())
 }

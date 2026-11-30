@@ -1187,7 +1187,12 @@ export class CloudSession extends CloudSessionLifecycle {
       (id) => this.hasSavedProject(id, settings),
     )
     const choicesForStart = onlyProject
-      ? { [onlyProject]: allChoices[onlyProject] === true }
+      ? Object.fromEntries(
+          this.desktopProjects.map(({ id }) => [
+            id,
+            id === onlyProject && allChoices[id] === true,
+          ]),
+        )
       : allChoices
     const selected = this.selectedProjects(choicesForStart)
     if (
