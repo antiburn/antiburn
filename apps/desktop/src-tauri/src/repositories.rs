@@ -164,6 +164,10 @@ async fn refresh_once(
         store_for_exclusions.excluded_session_folders()
     })
     .await??;
+    let folder_exclusions = folder_exclusions
+        .iter()
+        .map(|path| ignored_paths::normalize(path))
+        .collect();
     let repository_exclusions = ignored.difference(&folder_exclusions).cloned().collect();
     surface_orphaned_opt_outs(&mut records, &repository_exclusions, &access).await;
     store.publish_repository_refresh(policy.generation, &records, deferred)
@@ -430,11 +434,12 @@ pub async fn list_session_folders(store: &Store) -> anyhow::Result<Vec<Repositor
                 candidates.push(folder);
             }
             checks.spawn(async move {
-                matches!(
-                    git::repo_root_if_any_at(Path::new(&candidate.0)).await,
-                    Ok(None)
-                )
-                .then_some(candidate)
+                let path = Path::new(&candidate.0);
+                let missing = tokio::fs::symlink_metadata(path)
+                    .await
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+                (missing || matches!(git::repo_root_if_any_at(path).await, Ok(None)))
+                    .then_some(candidate)
             });
         }
         while let Some(result) = checks.join_next().await {
@@ -1229,6 +1234,20 @@ mod tests {
         store.save_settings(&settings).unwrap();
         assert!(set_enabled(&store, &key, true).await.unwrap());
         assert!(store.excluded_session_folders().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_new_standalone_exclusion_cannot_cover_an_enabled_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory(dir.path()).unwrap();
+        let mut repository = repo_record("project", true);
+        repository.repo_root = Some(dir.path().join("project").to_str().unwrap().into());
+        store.replace_repositories(&[repository]).unwrap();
+
+        let result = store.set_session_folder_enabled(dir.path().to_str().unwrap(), false);
+        assert!(result.is_err());
+        assert!(store.excluded_session_folders().unwrap().is_empty());
+        assert!(store.repositories().unwrap()[0].enabled);
     }
 
     #[tokio::test]

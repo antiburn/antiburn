@@ -302,7 +302,7 @@ export function SessionFoldersSection({
                     </Tooltip>
                   ) : items.length ? (
                     <PushButton onClick={() => void sources.locate()}>Locate…</PushButton>
-                  ) : (
+                  ) : !includeNonRepoFolders && group.isRepository === false ? null : (
                     <Tooltip label="This folder has not been indexed on this device.">
                       <span className="inline-flex">
                         <ToggleSwitch

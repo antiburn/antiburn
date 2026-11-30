@@ -131,14 +131,21 @@ export class SourcesSession {
     enabled: boolean,
   ): Promise<void> => {
     const fallback = "Could not update scan folders. Try again."
-    const exclusionError = "Another scan exclusion still covers this folder."
+    const scanErrors = [
+      "Another scan exclusion still covers this folder.",
+      "Choose a more specific folder to stop scanning.",
+      "This folder contains other scanned folders. Turn those off first.",
+    ]
     let folderError: string | undefined
     for (const item of items) {
       if (item.enabled === enabled) continue
       try {
         await setRepositoryEnabled(item.key, enabled)
       } catch (error) {
-        folderError = error === exclusionError ? exclusionError : (folderError ?? fallback)
+        folderError =
+          typeof error === "string" && scanErrors.includes(error)
+            ? error
+            : (folderError ?? fallback)
       }
     }
     try {
