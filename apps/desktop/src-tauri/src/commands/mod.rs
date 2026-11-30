@@ -2287,14 +2287,25 @@ pub async fn set_repository_enabled(
     app: tauri::AppHandle,
     key: String,
     enabled: bool,
-) -> CommandResult<Vec<RepositoryItem>> {
+) -> Result<Vec<RepositoryItem>, serde_json::Value> {
     let revision = {
         let store = app.state::<Store>();
         // Propagate policy, file, and purge failures before reporting removal.
         // A repeated request retries incomplete file and purge work.
         repositories::set_enabled(&store, &key, enabled)
             .await
-            .map_err(fail)?;
+            .map_err(|error| {
+                if let Some(policy_error) =
+                    error.downcast_ref::<repositories::ScanFolderPolicyError>()
+                {
+                    serde_json::json!({
+                        "code": "scan_folder_policy",
+                        "message": policy_error.to_string()
+                    })
+                } else {
+                    serde_json::Value::String(fail(error))
+                }
+            })?;
         // Read a revision that covers the completed purge before reporting the removal.
         store.revision()
     };
@@ -2321,7 +2332,9 @@ pub async fn set_repository_enabled(
         app.state::<ScanController>()
             .request(ScanTrigger::RepositoryToggle);
     }
-    list_repositories(app).await
+    list_repositories(app)
+        .await
+        .map_err(serde_json::Value::String)
 }
 
 /// Only the projection bridge emits this lifecycle scope with canonical sequences.

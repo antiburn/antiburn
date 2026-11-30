@@ -779,47 +779,67 @@ it("shows saved Team upload warnings while device uploads are paused", async () 
   expect(await screen.findByText(/Example Team: Cloud is offline/)).toBeInTheDocument()
 })
 
-it("retries only the still-enabled folder after a partial scan change", async () => {
-  mockCloud(false, false)
-  const invokeCloud = invoke.getMockImplementation()!
-  const folders = projectGroup().folderPaths.map((repoRoot, index) => ({
-    key: `synthetic-${index}`,
-    repoRoot,
-    repoName: "Studio",
-    fullName: "Studio",
-    enabled: true,
-    status: "accessible",
-  }))
-  let failFirst = true
-  invoke.mockImplementation(async (command, args) => {
-    if (command === "list_session_folders") return folders.map((folder) => ({ ...folder }))
-    if (command === "set_repository_enabled") {
-      const folder = folders.find(({ key }) => key === args?.key)
-      if (!folder || (folder === folders[0] && failFirst)) throw new Error("Fixture refused")
-      folder.enabled = args.enabled
-      return []
-    }
-    return invokeCloud(command, args)
-  })
+it.each([
+  {
+    kind: "unexpected failure",
+    error: new Error("Fixture refused"),
+    message: "Could not update scan folders. Try again.",
+  },
+  {
+    kind: "folder policy failure",
+    error: {
+      code: "scan_folder_policy",
+      message: "This exclusion also covers /projects/studio/nested.",
+    },
+    message: "This exclusion also covers /projects/studio/nested.",
+  },
+])(
+  "retries only the still-enabled folder after a partial scan change with a $kind",
+  async ({ error, message }) => {
+    mockCloud(false, false)
+    const invokeCloud = invoke.getMockImplementation()!
+    const folders = projectGroup().folderPaths.map((repoRoot, index) => ({
+      key: `synthetic-${index}`,
+      repoRoot,
+      repoName: "Studio",
+      fullName: "Studio",
+      enabled: true,
+      status: "accessible",
+    }))
+    let failFirst = true
+    invoke.mockImplementation(async (command, args) => {
+      if (command === "list_session_folders") return folders.map((folder) => ({ ...folder }))
+      if (command === "set_repository_enabled") {
+        const folder = folders.find(({ key }) => key === args?.key)
+        if (!folder || (folder === folders[0] && failFirst)) throw error
+        folder.enabled = args.enabled
+        return []
+      }
+      return invokeCloud(command, args)
+    })
 
-  render(<SessionsStepSettings />)
-  const scan = await screen.findByRole("switch", { name: "Scan Studio locally", checked: true })
-  fireEvent.click(scan)
-  expect(await screen.findByText("Could not update scan folders. Try again.")).toBeVisible()
-  expect(scan).toBeChecked()
-  expect(scan).toHaveAccessibleDescription(/Some folders scanned/)
+    render(<SessionsStepSettings />)
+    const scan = await screen.findByRole("switch", {
+      name: "Scan Studio locally",
+      checked: true,
+    })
+    fireEvent.click(scan)
+    expect(await screen.findByText(message)).toBeVisible()
+    expect(scan).toBeChecked()
+    expect(scan).toHaveAccessibleDescription(/Some folders scanned/)
 
-  failFirst = false
-  fireEvent.click(scan)
-  await waitFor(() => expect(scan).not.toBeChecked())
-  expect(invoke.mock.calls.filter(([command]) => command === "set_repository_enabled")).toEqual(
-    [
+    failFirst = false
+    fireEvent.click(scan)
+    await waitFor(() => expect(scan).not.toBeChecked())
+    expect(
+      invoke.mock.calls.filter(([command]) => command === "set_repository_enabled"),
+    ).toEqual([
       ["set_repository_enabled", { key: "synthetic-0", enabled: false }],
       ["set_repository_enabled", { key: "synthetic-1", enabled: false }],
       ["set_repository_enabled", { key: "synthetic-0", enabled: false }],
-    ],
-  )
-})
+    ])
+  },
+)
 
 it("moves a folder from Personal to Team while uploads are paused", async () => {
   mockCloud(true, false, {

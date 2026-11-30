@@ -3,6 +3,10 @@ use std::{collections::HashSet, sync::atomic::Ordering};
 use anyhow::Result;
 use rusqlite::params;
 
+use crate::repositories::{
+    ScanFolderPolicyError, is_project_descendant, project_path_identity, project_path_is_ignored,
+};
+
 use super::{
     ProjectDeferrals, RepositoryDeferral, RepositoryPolicyPublishOutcome, RepositoryRecord,
     SessionKey, Store, bump_repository_policy_generation_in, delete_session_in,
@@ -34,7 +38,9 @@ impl Store {
             for row in rows {
                 let (key, cwd) = row?;
                 if key.remote_host_id().is_none()
-                    && antiburn_local::paths::ignored_paths::set_contains(&ignored, &cwd)
+                    && (antiburn_local::paths::ignored_paths::set_contains(&ignored, &cwd)
+                        || (key.environment_key == "native"
+                            && project_path_is_ignored(&ignored, &cwd)))
                 {
                     keys.push(key);
                 }
@@ -136,7 +142,12 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<HashSet<_>>>()?)
     }
 
-    pub fn set_session_folder_enabled(&self, path: &str, enabled: bool) -> Result<()> {
+    pub fn set_session_folder_enabled(
+        &self,
+        path: &str,
+        enabled: bool,
+        enabled_worktrees: &[String],
+    ) -> Result<()> {
         let mut connection = self.lock();
         let tx = connection.transaction()?;
         let changed = if enabled {
@@ -145,7 +156,7 @@ impl Store {
                 [path],
             )?
         } else {
-            validate_standalone_exclusion(&tx, path)?;
+            validate_standalone_exclusion(&tx, path, enabled_worktrees)?;
             tx.execute(
                 "INSERT OR IGNORE INTO excluded_session_folder (path) VALUES (?1)",
                 [path],
@@ -264,8 +275,13 @@ fn replace_repositories_in(
     Ok(())
 }
 
-fn validate_standalone_exclusion(tx: &rusqlite::Transaction<'_>, path: &str) -> Result<()> {
-    use antiburn_local::paths::{home_dir, ignored_paths};
+fn validate_standalone_exclusion(
+    tx: &rusqlite::Transaction<'_>,
+    path: &str,
+    enabled_worktrees: &[String],
+) -> Result<()> {
+    use antiburn_local::paths::home_dir;
+    use std::path::Path;
 
     if tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM excluded_session_folder WHERE path = ?1)",
@@ -274,29 +290,68 @@ fn validate_standalone_exclusion(tx: &rusqlite::Transaction<'_>, path: &str) -> 
     )? {
         return Ok(());
     }
-    let folder = std::path::Path::new(path);
-    let covered = HashSet::from([ignored_paths::normalize(path)]);
-    let hides_home = home_dir()
-        .is_some_and(|home| ignored_paths::set_contains(&covered, &home.to_string_lossy()));
+    let folder = Path::new(path);
+    let root = project_path_identity(path);
+    let canonical_root = canonical_project_path_identity(folder);
+    let covers = |candidate: &str, include_same: bool| {
+        let candidate_identity = project_path_identity(candidate);
+        if candidate_identity == root {
+            return include_same;
+        }
+        if is_project_descendant(&candidate_identity, &root) {
+            return true;
+        }
+        canonical_root
+            .as_ref()
+            .zip(canonical_project_path_identity(Path::new(candidate)))
+            .is_some_and(|(root, candidate)| {
+                (include_same && candidate == *root) || is_project_descendant(&candidate, root)
+            })
+    };
+    let hides_home = home_dir().is_some_and(|home| covers(&home.to_string_lossy(), true));
     anyhow::ensure!(
         folder.is_absolute() && folder.parent().is_some() && !hides_home,
-        "Choose a more specific folder to stop scanning."
+        ScanFolderPolicyError("Choose a more specific folder to stop scanning.".into())
     );
+
+    for worktree in enabled_worktrees {
+        if covers(worktree, true) {
+            return Err(ScanFolderPolicyError(format!(
+                "An enabled repository uses the worktree {worktree}. Turn off that repository or choose a more specific folder."
+            ))
+            .into());
+        }
+    }
+
     let mut statement = tx.prepare(
-        "SELECT COALESCE(repo_root, suspected_path) FROM repository
+        "SELECT COALESCE(repo_root, suspected_path), 1 FROM repository
          WHERE enabled = 1 AND wsl_distro IS NULL
-         UNION ALL SELECT DISTINCT cwd FROM session
+         UNION ALL SELECT DISTINCT cwd, 0 FROM session
          WHERE environment_key = 'native' AND cwd IS NOT NULL",
     )?;
-    let paths = statement.query_map([], |row| row.get::<_, Option<String>>(0))?;
+    let paths = statement.query_map([], |row| {
+        Ok((row.get::<_, Option<String>>(0)?, row.get::<_, bool>(1)?))
+    })?;
     for child in paths {
-        if let Some(child) = child?
-            && ignored_paths::normalize(&child) != ignored_paths::normalize(path)
-            && (crate::repositories::project_path_is_ignored(&covered, &child)
-                || ignored_paths::set_contains(&covered, &child))
+        let (child, is_repository) = child?;
+        if let Some(child) = child
+            && covers(&child, is_repository)
         {
-            anyhow::bail!("This folder contains other scanned folders. Turn those off first.");
+            return Err(ScanFolderPolicyError(format!(
+                "This exclusion also covers {child}. Turn off its scan folder or repository if listed, or choose a more specific folder."
+            ))
+            .into());
         }
     }
     Ok(())
+}
+
+fn canonical_project_path_identity(_path: &std::path::Path) -> Option<String> {
+    #[cfg(windows)]
+    return std::fs::canonicalize(_path)
+        .ok()
+        .map(|path| project_path_identity(&path.to_string_lossy()));
+
+    #[cfg(not(windows))]
+    None
 }
