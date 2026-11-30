@@ -203,8 +203,23 @@ pub fn discover_claude(project: &Path, limits: &Limits) -> Result<Vec<Candidate>
         Arc::new(Directory::source(project)?),
         limits,
         None,
-        false,
+        ClaudeDiscoveryMode::Full,
     )
+}
+
+/// Sample candidates within the entry budget for a provisional folder preview.
+/// Use full discovery to verify the inventory before saving any selection.
+pub fn preview_claude(project: &Path, limits: &Limits) -> Result<Vec<Candidate>> {
+    limits.validate()?;
+    let mut candidates = discover_directory(
+        project,
+        Arc::new(Directory::source(project)?),
+        limits,
+        None,
+        ClaudeDiscoveryMode::Preview,
+    )?;
+    candidates.truncate(limits.discovery_sessions);
+    Ok(candidates)
 }
 
 /// One bounded Claude filename page. A cursor grants no source or project access.
@@ -239,7 +254,7 @@ pub fn discover_claude_page(
         Arc::new(Directory::source(project)?),
         limits,
         after,
-        true,
+        ClaudeDiscoveryMode::Page,
     )?;
     let next_cursor = if candidates.len() > limits.discovery_sessions {
         candidates.pop();
@@ -449,14 +464,27 @@ pub fn reopen_opencode(
     }
 }
 
+enum ClaudeDiscoveryMode {
+    Full,
+    Page,
+    Preview,
+}
+
 fn discover_directory(
     project: &Path,
     root: Arc<Directory>,
     limits: &Limits,
     after: Option<&str>,
-    paged: bool,
+    mode: ClaudeDiscoveryMode,
 ) -> Result<Vec<Candidate>> {
-    let names = root.source_names(limits.discovery_entries)?;
+    let paged = !matches!(mode, ClaudeDiscoveryMode::Full);
+    let preview = matches!(mode, ClaudeDiscoveryMode::Preview);
+    let source_names = if preview {
+        Directory::source_names_for_preview
+    } else {
+        Directory::source_names
+    };
+    let names = source_names(&root, limits.discovery_entries)?;
     let mut visited = names.len();
     let mut candidates = Vec::new();
     for name in names {
@@ -493,7 +521,10 @@ fn discover_directory(
             }
             continue;
         }
-        if kind != EntryKind::Directory || !safe_id(&name) {
+        if kind != EntryKind::Directory
+            || !safe_id(&name)
+            || (preview && visited == limits.discovery_entries)
+        {
             continue;
         }
         let id = name.as_str();
@@ -503,7 +534,7 @@ fn discover_directory(
             Err(Error::Io(std::io::ErrorKind::NotFound)) => continue,
             Err(error) => return Err(error),
         };
-        let child_names = children.source_names(limits.discovery_entries - visited)?;
+        let child_names = source_names(&children, limits.discovery_entries - visited)?;
         visited += child_names.len();
         for child_name in child_names {
             let Ok(child_name) = child_name.into_string() else {
@@ -593,6 +624,30 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     #[test]
+    fn claude_preview_samples_a_large_directory_without_relaxing_full_discovery() {
+        let temporary = tempfile::tempdir().unwrap();
+        let project = temporary.path().canonicalize().unwrap();
+        for index in 0..300 {
+            fs::write(project.join(format!("session-{index:03}.jsonl")), b"{}\n").unwrap();
+        }
+        let limits = Limits {
+            discovery_entries: 256,
+            discovery_sessions: 4,
+            ..Limits::default()
+        };
+
+        assert_eq!(preview_claude(&project, &limits).unwrap().len(), 4);
+        assert!(matches!(
+            discover_claude_page(&project, None, &limits),
+            Err(Error::Limit)
+        ));
+        assert!(matches!(
+            discover_claude(&project, &limits),
+            Err(Error::Limit)
+        ));
+    }
+
+    #[test]
     fn discovery_enumerates_the_admitted_handle_after_ancestor_replacement() {
         let temporary = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let project = temporary.path().join("project");
@@ -604,8 +659,14 @@ mod tests {
         fs::create_dir(&decoy).unwrap();
         fs::write(decoy.join("outside.jsonl"), b"{}\n").unwrap();
         symlink(&decoy, &project).unwrap();
-        let candidates =
-            discover_directory(&project, admitted, &Limits::default(), None, false).unwrap();
+        let candidates = discover_directory(
+            &project,
+            admitted,
+            &Limits::default(),
+            None,
+            ClaudeDiscoveryMode::Full,
+        )
+        .unwrap();
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].source_id(), "original");
     }

@@ -382,35 +382,35 @@ test("ongoing discovery shows one status below the list at each window height", 
   await expect(page.getByRole("button", { name: "Start syncing", exact: true })).toBeEnabled()
 })
 
-test("all empty folder states use one centered panel", async ({ page }) => {
+test("empty folder states use the list and footer status", async ({ page }) => {
   await openCloud(page, "dev-folders-checking")
-  const panel = page.locator(".cloud-folder-empty")
-  const heading = panel.getByRole("status")
-  await expect(heading).toHaveText("Checking folders…")
-  await expect(heading.locator(".cloud-folder-loading")).toHaveCount(1)
-  const initialPanel = (await panel.boundingBox())!
-  const status = (await heading.boundingBox())!
-  expect(status.x + status.width / 2).toBeCloseTo(initialPanel.x + initialPanel.width / 2, 0)
-  expect(status.y + status.height / 2).toBeLessThan(initialPanel.y + initialPanel.height / 2)
-  const back = (await page.getByRole("button", { name: "Back", exact: true }).boundingBox())!
+  const list = page.locator(".cloud-folder-list")
+  const footer = page.locator(".cloud-folder-footer")
+  const status = footer.getByRole("status")
+  const checking = list.getByText("Checking folders…", { exact: true })
+  const back = page.getByRole("button", { name: "Back", exact: true })
+
+  await expect(checking).toBeVisible()
+  await expect(checking).toHaveClass(/cloud-folder-loading/)
+  await expect(status).toContainText("Checking folders")
+  const backPosition = await back.boundingBox()
 
   await openCloud(page, "dev-folders-retry-empty")
-  await expect(heading).toHaveText("Couldn’t check folders.")
-  const retry = panel.getByRole("button", { name: "Retry folder check", exact: true })
+  await expect(status).toContainText("Couldn’t check folders.")
+  await expect(checking).toHaveCount(0)
+  const retry = footer.getByRole("button", { name: "Retry folder check", exact: true })
   await expect(retry).toBeEnabled()
   await retry.click()
-  await expect(heading).toHaveText("Checking folders…")
-  await expect(heading.locator(".cloud-folder-loading")).toHaveCount(0)
+  await expect(checking).toBeVisible()
+  await expect(checking).not.toHaveClass(/cloud-folder-loading/)
+  await expect(status).toContainText("Checking folders")
   await expect(retry).toHaveCount(0)
-  expect(await panel.boundingBox()).toEqual(initialPanel)
 
   await openCloud(page, "dev-empty")
-  await expect(heading).toHaveText("No folders available to sync")
+  await expect(status).toContainText("No folders available to sync")
+  await expect(checking).toHaveCount(0)
   await expect(page.getByRole("button", { name: "Start syncing" })).toBeDisabled()
-  expect(await panel.boundingBox()).toEqual(initialPanel)
-  expect(await page.getByRole("button", { name: "Back", exact: true }).boundingBox()).toEqual(
-    back,
-  )
+  expect(await back.boundingBox()).toEqual(backPosition)
 })
 
 test("the orange folder retry uses hover color and leaves a single progress message", async ({

@@ -412,7 +412,7 @@ fn onboarding_preview_counts_invalid_file_opens_against_its_budget() {
 }
 
 #[test]
-fn onboarding_preview_entry_limit_falls_through_without_marking_inventory_partial() {
+fn onboarding_previews_a_folder_from_a_large_codex_date_tree() {
     let mut fixture = Fixture::new();
     let root = fixture
         .directory
@@ -421,16 +421,17 @@ fn onboarding_preview_entry_limit_falls_through_without_marking_inventory_partia
         .unwrap()
         .join("codex");
     fs::create_dir(&root).unwrap();
-    for index in 0..256 {
-        fs::write(root.join(format!("unrelated-{index}")), "").unwrap();
+    for index in 0..300 {
+        let day = root.join(format!("2026/11/{:02}", index / 30 + 1));
+        fs::create_dir_all(&day).unwrap();
+        let id = format!("10000000-1234-1234-1234-{index:012x}");
+        write_preview_codex_session(
+            &day,
+            &id,
+            &serde_json::json!({"type":"session_meta", "payload":{"id":id,"cwd":fixture.project}})
+                .to_string(),
+        );
     }
-    let id = "10000000-1234-1234-1234-123456789abc";
-    write_preview_codex_session(
-        &root,
-        id,
-        &serde_json::json!({"type":"session_meta", "payload":{"id":id,"cwd":fixture.project}})
-            .to_string(),
-    );
     let binding = fixture.binding();
     let source = SourceSelection {
         source_kind: SourceKind::CodexJsonl,
@@ -446,9 +447,9 @@ fn onboarding_preview_entry_limit_falls_through_without_marking_inventory_partia
         &|| true,
     )
     .unwrap();
-    assert!(!page.preview);
+    assert!(page.preview);
     assert!(!page.partial);
-    assert!(page.next_cursor.is_none());
+    assert!(page.next_cursor.is_some());
     assert_eq!(page.groups.len(), 1);
     assert!(page.groups[0].capture_supported);
 }

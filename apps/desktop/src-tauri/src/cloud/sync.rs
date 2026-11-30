@@ -2317,7 +2317,9 @@ pub(super) fn preview_root_candidates(
             file_sources::preview_candidates(kind, Path::new(path), &limits, current)
                 .map_err(|_| "Could not preview the selected session source.".into())
         }
-        SourceKind::ClaudeJsonl | SourceKind::OpenCodeSqliteV2 => {
+        SourceKind::ClaudeJsonl => antiburn_cloud_capture::preview_claude(Path::new(path), &limits)
+            .map_err(|_| "Could not preview the selected Claude source.".into()),
+        SourceKind::OpenCodeSqliteV2 => {
             provider_page(kind, path, None, limits).map(|page| page.candidates)
         }
     }
