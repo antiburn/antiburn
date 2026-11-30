@@ -460,7 +460,9 @@ describe("SessionsStepSettings scan folders", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Add a folder…" }))
 
     expect(await screen.findByText("Could not update scan folders. Try again.")).toBeVisible()
-    expect(invoke.mock.calls.some(([command]) => command === "refresh_repositories")).toBe(false)
+    expect(invoke.mock.calls.some(([command]) => command === "refresh_repositories")).toBe(
+      false,
+    )
   })
 })
 

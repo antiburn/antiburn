@@ -482,9 +482,9 @@ it("enables the remaining folders on the first scan toggle for a mixed group", a
   fireEvent.click(scan)
 
   await waitFor(() => expect(scan).toBeChecked())
-  expect(invoke.mock.calls.filter(([command]) => command === "set_repository_enabled")).toEqual([
-    ["set_repository_enabled", { key: "/Example/worktrees/studio-fix", enabled: true }],
-  ])
+  expect(invoke.mock.calls.filter(([command]) => command === "set_repository_enabled")).toEqual(
+    [["set_repository_enabled", { key: "/Example/worktrees/studio-fix", enabled: true }]],
+  )
 })
 
 it("can pause and revoke during a setup error but cannot resume or approve new folders", async () => {
