@@ -2472,8 +2472,10 @@ fn disabled_scan_root_stays_listed_and_is_excluded_from_discovery() {
 #[test]
 fn a_disabled_session_folder_is_retained_as_a_choice_after_purge() {
     let store = store();
-    let item = session("folder", 2_000);
-    let path = item.cwd.clone().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = antiburn_local::paths::ignored_paths::normalize(dir.path().to_str().unwrap());
+    let mut item = session("folder", 2_000);
+    item.cwd = Some(path.clone());
     store.upsert_sessions(&[item], &[]).unwrap();
     assert_eq!(
         store.indexed_session_folders().unwrap(),
