@@ -2741,20 +2741,25 @@ fn only_claude_desktop_manifest_claims_skip_full_discovery() {
         inline_claude_desktop,
     };
     assert_eq!(
-        evidence_lookup(&claim(true), None),
+        evidence_lookup(AgentKind::Claude, &claim(true), None),
         EvidenceLookup::PointQuery
     );
     assert_eq!(
-        evidence_lookup(&claim(true), Some("")),
+        evidence_lookup(AgentKind::Claude, &claim(true), Some("")),
         EvidenceLookup::PointQuery
     );
     assert_eq!(
-        evidence_lookup(&claim(false), None),
+        evidence_lookup(AgentKind::Claude, &claim(false), None),
         EvidenceLookup::FullDiscovery
     );
     assert_eq!(
-        evidence_lookup(&claim(true), Some("Ubuntu")),
+        evidence_lookup(AgentKind::Claude, &claim(true), Some("Ubuntu")),
         EvidenceLookup::FullDiscovery,
         "a WSL claim must search its distribution, not this computer's home"
+    );
+    assert_eq!(
+        evidence_lookup(AgentKind::Cursor, &claim(true), None),
+        EvidenceLookup::FullDiscovery,
+        "only Claude has the Desktop point query"
     );
 }

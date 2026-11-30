@@ -1876,7 +1876,8 @@ impl AdmissionIo {
 
 /// Tell if a session source that the evidence worker reported as missing is
 /// available again. A `true` result puts failed evidence back in the queue
-/// immediately, so return `true` only when the worker can read the source.
+/// immediately. It means that the source is not known to be missing, not that
+/// the worker can read it. Return `false` when a retry cannot find the source.
 ///
 /// A Claude Desktop manifest alone cannot confirm that its transcript is available.
 /// A scan requeues missing evidence after it confirms the transcript file.

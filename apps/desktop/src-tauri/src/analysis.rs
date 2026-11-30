@@ -2223,7 +2223,7 @@ pub async fn analyze_for_evidence(
     let source = match &claimed.path {
         Some(path) => SessionSource::File(path.clone()),
         None => {
-            let located = match evidence_lookup(&claimed, wsl_distro) {
+            let located = match evidence_lookup(agent, &claimed, wsl_distro) {
                 EvidenceLookup::PointQuery => {
                     Explorers::DISK
                         .locate_session_source_directly(&agent, session_id)
@@ -2285,11 +2285,16 @@ enum EvidenceLookup {
 /// transcript. A full discovery can find an interactive fork job with the same
 /// CLI id and no transcript, but that source has a different fingerprint, so
 /// the pass would stop with `SourceChanged` and publish no evidence. The point
-/// query reads only this computer's home, so a WSL
-/// claim always uses the full discovery in its distribution.
-fn evidence_lookup(claimed: &ClaimedSource, wsl_distro: Option<&str>) -> EvidenceLookup {
+/// query reads only this computer's home, so a WSL claim always uses the full
+/// discovery in its distribution. Only Claude has this point query, so a claim
+/// for another agent always uses the full discovery.
+fn evidence_lookup(
+    agent: AgentKind,
+    claimed: &ClaimedSource,
+    wsl_distro: Option<&str>,
+) -> EvidenceLookup {
     let in_wsl = wsl_distro.is_some_and(|distro| !distro.is_empty());
-    if claimed.inline_claude_desktop && !in_wsl {
+    if agent == AgentKind::Claude && claimed.inline_claude_desktop && !in_wsl {
         EvidenceLookup::PointQuery
     } else {
         EvidenceLookup::FullDiscovery
