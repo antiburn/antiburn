@@ -67,9 +67,10 @@ pub struct ClaimedSource {
     pub fingerprint: Option<String>,
     pub generation: i64,
     /// Discovery found this Claude session only as a Claude Desktop metadata
-    /// file. The worker then checks only for the transcript file. A full
-    /// discovery cannot find a better source, and it reads every Claude
-    /// transcript for each claim.
+    /// file. For a claim on this computer, the worker then checks only for
+    /// the transcript file. A full discovery cannot find a better source, and
+    /// it reads every Claude transcript for each claim. A WSL claim still uses
+    /// a full discovery in its distribution (see `evidence_lookup`).
     pub inline_claude_desktop: bool,
 }
 
