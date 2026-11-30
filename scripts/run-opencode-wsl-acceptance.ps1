@@ -52,9 +52,10 @@ dpkg-query --show ca-certificates curl python3
     $process = [System.Diagnostics.Process]::Start($start)
     $process.StandardInput.Write($setup.Replace("`r", '') + "`n")
     $process.StandardInput.Close()
-    if (-not $process.WaitForExit(300000)) {
+    $setupTimeoutMinutes = 10
+    if (-not $process.WaitForExit($setupTimeoutMinutes * 60 * 1000)) {
         $process.Kill()
-        throw 'Isolated WSL package setup exceeded five minutes.'
+        throw "Isolated WSL package setup exceeded $setupTimeoutMinutes minutes."
     }
     if ($process.ExitCode -ne 0) { throw 'Isolated WSL package setup failed.' }
 

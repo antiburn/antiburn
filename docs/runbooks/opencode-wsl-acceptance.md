@@ -88,8 +88,8 @@ promise.
 Provisioning downloads a `30,028,293`-byte Ubuntu base archive, the CA bootstrap,
 and the fixed curl/Python package closure. It uses runner disk for the extracted
 distro, package cache, and Rust build outputs. WSL 2 also starts its Linux VM.
-This is more work than the normal synthetic unit suite. Setup has a five-minute
-deadline; the CI step has a 15-minute deadline. The bridge has a 60-second batch
+This is more work than the normal synthetic unit suite. Setup has a ten-minute
+deadline. The CI step has a 15-minute deadline. The bridge has a 60-second batch
 deadline and the test waits at most 30 seconds for the service and 10 seconds for
 its shutdown.
 
