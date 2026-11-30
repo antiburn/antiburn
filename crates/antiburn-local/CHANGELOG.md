@@ -17,6 +17,24 @@ version and refuses the release if there is none.
 
 ## [Unreleased]
 
+## [0.15.4] - 2026-11-30
+
+### Added
+
+- Use `Explorers::locate_session_source_directly` to look up a session through
+  its agent's point query. The method returns no source if the agent lacks a
+  point query or the query finds no match.
+
+### Changed
+
+- Index Claude transcript paths once per discovery scan to reduce CPU use
+  when matching Claude Desktop manifests and fork jobs to transcripts.
+
+### Fixed
+
+- Match Claude transcript IDs regardless of letter case and prefer an exact
+  filename when multiple names match in the same folder.
+
 ## [0.15.3] - 2026-11-27
 
 ### Added

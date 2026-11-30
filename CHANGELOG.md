@@ -20,6 +20,16 @@ CI changes, and documentation that no user acts on stay out — see
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-11-30
+
+### Fixed
+
+- Reduce CPU spikes when scanning large Claude profiles by looking up
+  transcript paths once per scan.
+- Reduce repeated background work when Claude Desktop transcripts are missing.
+  Antiburn checks for individual transcripts without scanning every Claude
+  session for each lookup on the host.
+
 ## [0.12.1] - 2026-11-27
 
 ### Added
