@@ -1241,11 +1241,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open_in_memory(dir.path()).unwrap();
         let mut repository = repo_record("project", true);
-        repository.repo_root = Some(dir.path().join("project").to_str().unwrap().into());
+        let child = dir.path().join("project");
+        repository.repo_root = Some(child.to_str().unwrap().into());
         store.replace_repositories(&[repository]).unwrap();
 
-        let result = store.set_session_folder_enabled(dir.path().to_str().unwrap(), false);
-        assert!(result.is_err());
+        let parent = dir.path().to_str().unwrap();
+        assert!(!child.exists());
+        assert!(store.set_session_folder_enabled(parent, false).is_err());
+        std::fs::create_dir(child).unwrap();
+        assert!(store.set_session_folder_enabled(parent, false).is_err());
         assert!(store.excluded_session_folders().unwrap().is_empty());
         assert!(store.repositories().unwrap()[0].enabled);
     }
