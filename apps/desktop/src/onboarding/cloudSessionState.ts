@@ -514,6 +514,14 @@ export function projectSelectionKey(
   ])
 }
 
+export function sortedProjectBindings(selections: CloudProjectSelection[]) {
+  return selections
+    .map(({ sourceKind, sourcePath, projectPath }) =>
+      JSON.stringify([sourceKind, sourcePath, projectPath]),
+    )
+    .sort()
+}
+
 /** Fence one Settings confirmation even while its group is excluded from Start. */
 export function projectConfirmationKey(
   group: DesktopCloudProjectGroup,
@@ -525,11 +533,7 @@ export function projectConfirmationKey(
     group.path,
     group.groupingComplete,
     [...group.folderPaths].sort(),
-    selections
-      .map((project) =>
-        JSON.stringify([project.sourceKind, project.sourcePath, project.projectPath]),
-      )
-      .sort(),
+    sortedProjectBindings(selections),
   ])
 }
 

@@ -475,6 +475,7 @@ it("keeps Start disabled while workspace availability is loading or missing", as
   await waitFor(() => expect(port.workspaces).toHaveBeenCalledOnce())
   await act(async () => finish([team]))
   expect(screen.getByText(/Workspace availability could not be confirmed/)).toBeVisible()
+  expect(screen.queryByText("0 found")).not.toBeInTheDocument()
   expect(screen.getByRole("button", { name: "Retry folder check" })).toBeEnabled()
   expect(screen.getByRole("button", { name: "Continue locally" })).toBeEnabled()
   expect(start).toBeDisabled()
@@ -1080,8 +1081,8 @@ it("omits unavailable folders after a complete check", async () => {
   expect(document.querySelector("footer")?.querySelectorAll("p")).toHaveLength(0)
 })
 
-it.each(["same", "expanded", "excluded", "removed", "retried"] as const)(
-  "reconciles a %s verified preview without granting consent",
+it.each(["same", "expanded", "excluded", "removed", "retried", "intermediate"] as const)(
+  "reconciles a %s discovery choice without granting consent",
   async (outcome) => {
     const { port, ongoing } = cloudProjectFixture()
     let reportIntersection!: (ratio: number) => void
@@ -1129,7 +1130,7 @@ it.each(["same", "expanded", "excluded", "removed", "retried"] as const)(
                 sourceRoots: [source],
                 nextCursor: { revision: 1 },
                 partial: false,
-                preview: true,
+                preview: outcome !== "intermediate",
               })
           }),
       )
@@ -1170,7 +1171,7 @@ it.each(["same", "expanded", "excluded", "removed", "retried"] as const)(
     expect(cueRow).toHaveClass("cloud-folder-loading-row")
     expect(cueRow?.previousElementSibling).toContainElement(picker)
     expect(observe).toHaveBeenLastCalledWith(cueContent)
-    act(() => reportIntersection(1))
+    act(() => reportIntersection(0.999))
     expect(footerLoading).toHaveClass("sr-only")
     expect(count).toBeVisible()
     act(() => reportIntersection(0.75))
@@ -1199,7 +1200,7 @@ it.each(["same", "expanded", "excluded", "removed", "retried"] as const)(
     }
 
     const finalGroup =
-      outcome === "expanded" || outcome === "excluded"
+      outcome === "expanded" || outcome === "excluded" || outcome === "intermediate"
         ? projectGroup({
             folderPaths: [...studio.folderPaths, extra],
             projects: [

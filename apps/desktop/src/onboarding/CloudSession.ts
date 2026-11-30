@@ -54,6 +54,7 @@ import {
   selectedProjects,
   supportedProjectSelections,
   teamFoldersToConfirm,
+  sortedProjectBindings,
   teamStatusPatch,
   uploadActionError,
   uploadPolicy,
@@ -84,7 +85,7 @@ export class CloudSession extends CloudSessionLifecycle {
   private desktopProjects: DesktopCloudProjectGroup[] = []
   private previewProjects: DesktopCloudProjectGroup[] = []
   private previewSources: CloudSourceSelection[] = []
-  private previewChoiceBindings = new Map<string, string>()
+  private discoveryChoiceBindings = new Map<string, string>()
   private projectSources: CloudSourceSelection[] = []
   private projectCursor: CloudProjectCursor | null = null
   private projectChoices: CloudProjectChoices = {}
@@ -133,7 +134,7 @@ export class CloudSession extends CloudSessionLifecycle {
       this.desktopProjects = []
       this.previewProjects = []
       this.previewSources = []
-      this.previewChoiceBindings.clear()
+      this.discoveryChoiceBindings.clear()
       this.projectSources = []
       this.projectCursor = null
       this.projectChoices = {}
@@ -300,33 +301,23 @@ export class CloudSession extends CloudSessionLifecycle {
     this.suggestedProjectIds = suggestions
   }
 
-  private projectBindingsKey(selections: CloudProjectSelection[]) {
-    return JSON.stringify(
-      selections
-        .map(({ sourceKind, sourcePath, projectPath }) =>
-          JSON.stringify([sourceKind, sourcePath, projectPath]),
-        )
-        .sort(),
-    )
-  }
-
-  private reconcilePreviewChoices() {
-    if (!this.previewChoiceBindings.size) return
+  private reconcileDiscoveryChoices() {
+    if (!this.discoveryChoiceBindings.size) return
     const choices = { ...this.projectChoices }
     const targets = { ...this.projectTargets }
-    for (const [id, bindings] of this.previewChoiceBindings) {
+    for (const [id, bindings] of this.discoveryChoiceBindings) {
       const group = this.desktopProjects.find((candidate) => candidate.id === id)
       const selections = group ? this.supportedProjectSelections(group) : []
       if (!selections.length) delete choices[id]
       if (
         !selections.length ||
-        (choices[id] && this.projectBindingsKey(selections) !== bindings)
+        (choices[id] && JSON.stringify(sortedProjectBindings(selections)) !== bindings)
       )
         delete targets[id]
     }
     this.projectChoices = choices
     this.projectTargets = targets
-    this.previewChoiceBindings.clear()
+    this.discoveryChoiceBindings.clear()
   }
 
   /** Read one bounded page. Onboarding advances while the account stays current.
@@ -416,6 +407,7 @@ export class CloudSession extends CloudSessionLifecycle {
       if (page.nextCursor && JSON.stringify(page.nextCursor) === JSON.stringify(cursor))
         throw new Error("Project discovery repeated a page.")
       const preview = this.onboarding && page.preview === true
+      if (preview && (more || !page.nextCursor)) throw new Error("Invalid folder preview.")
       if (!more) {
         this.desktopProjects = []
         this.projectSources = []
@@ -423,7 +415,6 @@ export class CloudSession extends CloudSessionLifecycle {
         this.previewSources = []
       }
       if (preview) {
-        if (more || !page.nextCursor) throw new Error("Invalid folder preview.")
         this.previewProjects = page.groups
         this.previewSources = page.sourceRoots
       } else {
@@ -437,7 +428,7 @@ export class CloudSession extends CloudSessionLifecycle {
       this.projectCursor = page.nextCursor
       const authoritative = projectViewGroups(this.desktopProjects, this.projectSources)
       if (!page.nextCursor) {
-        this.reconcilePreviewChoices()
+        this.reconcileDiscoveryChoices()
         this.previewProjects = []
         this.previewSources = []
       }
@@ -533,14 +524,14 @@ export class CloudSession extends CloudSessionLifecycle {
     )
       return
     const preview = this.previewProjects.find((candidate) => candidate.id === id)
-    if (preview || this.previewChoiceBindings.has(id)) {
+    if (this.onboarding && this.projectCursor) {
       const authoritative = this.desktopProjects.find((candidate) => candidate.id === id)
       const bindings = authoritative
         ? this.supportedProjectSelections(authoritative)
         : preview
           ? supportedProjectSelections(preview, this.previewSources)
           : []
-      this.previewChoiceBindings.set(id, this.projectBindingsKey(bindings))
+      this.discoveryChoiceBindings.set(id, JSON.stringify(sortedProjectBindings(bindings)))
     }
     this.invalidateContentConfirmation()
     this.projectTargets = { ...this.projectTargets }

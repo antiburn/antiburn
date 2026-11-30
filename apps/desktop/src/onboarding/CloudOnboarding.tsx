@@ -280,6 +280,7 @@ export function CloudOnboarding({
     : folderMessage ||
       (projectListComplete && !showProjectRows ? "No folders available to sync" : "")
   const retryUnavailable = disabled || !!projects?.loading
+  const showFolderCount = showProjectRows || projectListComplete || showFolderLoading
   const folderStatus = (
     <>
       <span
@@ -294,10 +295,10 @@ export function CloudOnboarding({
             <span className={hideFooterLoading ? "sr-only" : undefined}>
               {folderStatusMessage}
             </span>{" "}
-            {!hideFooterLoading && <span aria-hidden="true">· </span>}
+            {!hideFooterLoading && showFolderCount && <span aria-hidden="true">· </span>}
           </>
         )}
-        <span>{selectableGroups.length} found</span>
+        {showFolderCount && <span>{selectableGroups.length} found</span>}
       </span>
       {canRetryFolderCheck && (
         <button

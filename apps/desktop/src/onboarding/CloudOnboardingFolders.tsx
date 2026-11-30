@@ -449,9 +449,13 @@ export function CloudProjectFolders({
       onCheckingMoreVisibility(
         clip.height === 0 || (bounds.top >= clip.top && bounds.bottom <= clip.bottom),
       )
+      const visibleThreshold = 0.99
       const observer = new IntersectionObserver(
-        (entries) => onCheckingMoreVisibility(entries.at(-1)?.intersectionRatio === 1),
-        { root: viewport, threshold: 1 },
+        (entries) =>
+          onCheckingMoreVisibility(
+            (entries.at(-1)?.intersectionRatio ?? 0) >= visibleThreshold,
+          ),
+        { root: viewport, threshold: visibleThreshold },
       )
       observer.observe(cue)
       return () => observer.disconnect()
