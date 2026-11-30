@@ -1878,10 +1878,9 @@ impl AdmissionIo {
 /// available again. A `true` result puts failed evidence back in the queue
 /// immediately, so return `true` only when the worker can read the source.
 ///
-/// A Claude Desktop manifest-only source returns `false`. It has no transcript
-/// on disk, so a retry fails again. When the manifest changes, the source
-/// generation changes, and that change enrolls the evidence again. Other inline
-/// sources return `true`, because a retry can recover from a temporary failure.
+/// A Claude Desktop manifest alone cannot confirm that its transcript is available.
+/// A scan requeues missing evidence after it confirms the transcript file.
+/// Other inline sources may recover from a temporary failure, so they return `true`.
 async fn source_is_available(source: &SessionSource, record: &SessionRecord) -> bool {
     if let SessionSource::ProviderDb {
         agent,

@@ -1,6 +1,94 @@
 use super::*;
 
 #[tokio::test]
+async fn claude_desktop_manifest_requeues_evidence_when_transcript_returns() {
+    use crate::insights_worker::EVIDENCE_ERROR_SOURCE_MISSING;
+    use crate::store::{EvidenceFailure, EvidenceStatus};
+    use antiburn_local::discovery::agents::claude::discover_recent_in_fixture_home;
+    use antiburn_local::discovery::app_config_dir_in;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let store = Store::open_in_memory(home).unwrap();
+    let session_id = "22222222-2222-4222-8222-222222222222";
+    let agent = AgentKind::Claude.slug();
+    let key = SessionKey::new("native", agent, session_id);
+    let manifest_dir = app_config_dir_in("Claude", home)
+        .join("claude-code-sessions")
+        .join("workspace")
+        .join("window");
+    tokio::fs::create_dir_all(&manifest_dir).await.unwrap();
+    tokio::fs::write(
+        manifest_dir.join("local_session.json"),
+        serde_json::json!({
+            "sessionId": "local-session",
+            "cliSessionId": session_id,
+            "cwd": home,
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+
+    let now = unix_now();
+    let logs = discover_recent_in_fixture_home(home, now, CURRENT_WINDOW_SECS).await;
+    let scanned = scan_without_watcher(&store, home, None, logs).await;
+    let [session] = scanned.records.as_slice() else {
+        panic!("expected one Claude Desktop session");
+    };
+    assert_eq!(session.key, key);
+    assert_eq!(session.source_kind, "inline");
+    let claim = store
+        .claim_next_evidence(&[agent], now, 60)
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.key, key);
+    assert!(
+        store
+            .fail_evidence(
+                &claim,
+                EvidenceFailure::Failed {
+                    revisions: crate::analysis::projection_revisions(),
+                },
+                EVIDENCE_ERROR_SOURCE_MISSING,
+            )
+            .unwrap()
+    );
+
+    for _ in 0..2 {
+        let logs = discover_recent_in_fixture_home(home, unix_now(), CURRENT_WINDOW_SECS).await;
+        scan_without_watcher(&store, home, None, logs).await;
+        let evidence = store.evidence(&key).unwrap().unwrap();
+        assert_eq!(evidence.status, EvidenceStatus::Failed);
+        assert_eq!(
+            evidence.last_error.as_deref(),
+            Some(EVIDENCE_ERROR_SOURCE_MISSING)
+        );
+        assert!(
+            store
+                .claim_next_evidence(&[agent], unix_now(), 60)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    let transcript = fixture_log(home, session_id);
+    let logs = discover_recent_in_fixture_home(home, unix_now(), CURRENT_WINDOW_SECS).await;
+    scan_without_watcher(&store, home, None, logs).await;
+    let sessions = store.session_records().unwrap();
+    assert_eq!(sessions.len(), 1);
+    let session = sessions.values().next().unwrap();
+    assert_eq!(session.key, key);
+    assert_eq!(session.source_kind, "file");
+    assert_eq!(session.source_label, transcript.source_label());
+    let retry = store
+        .claim_next_evidence(&[agent], unix_now(), 60)
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry.key, key);
+}
+
+#[tokio::test]
 async fn watcher_recovers_a_restored_historical_source_after_a_current_window_scan() {
     let now = unix_now();
     for (age_days, should_recover) in [(45, true), (91, false)] {

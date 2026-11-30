@@ -594,6 +594,16 @@ async fn discover_recent_in(home: &Path, now: i64, since_secs: i64) -> Vec<Sessi
     discover_recent_including_subagent_parents(home, now, since_secs).await
 }
 
+#[cfg(feature = "test-instrumentation")]
+#[doc(hidden)]
+pub async fn discover_recent_in_fixture_home(
+    home: &Path,
+    now: i64,
+    since_secs: i64,
+) -> Vec<SessionLog> {
+    discover_recent_in(home, now, since_secs).await
+}
+
 /// WSL entry point with the same parent-only and child-recency semantics as
 /// native Claude discovery. Child transcripts never become top-level sessions;
 /// their mtimes only promote the owning parent.
