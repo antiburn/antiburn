@@ -2282,7 +2282,10 @@ enum EvidenceLookup {
 /// manifest-only session uses the point query. Discovery stores the session
 /// under the CLI session id, and the manifest label does not contain that id,
 /// so a full discovery cannot match the manifest. It also reads every Claude
-/// transcript. The point query reads only this computer's home, so a WSL
+/// transcript. A full discovery can find an interactive fork job with the same
+/// CLI id and no transcript, but that source has a different fingerprint, so
+/// the pass would stop with `SourceChanged` and publish no evidence. The point
+/// query reads only this computer's home, so a WSL
 /// claim always uses the full discovery in its distribution.
 fn evidence_lookup(claimed: &ClaimedSource, wsl_distro: Option<&str>) -> EvidenceLookup {
     let in_wsl = wsl_distro.is_some_and(|distro| !distro.is_empty());

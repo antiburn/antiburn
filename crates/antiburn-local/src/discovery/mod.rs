@@ -2196,8 +2196,11 @@ impl Explorers {
     /// Resolve one session with the agent's point query only.
     ///
     /// This function never runs a full discovery. It returns `None` when the
-    /// agent has no point query or the point query finds no source. Use it when
-    /// a full discovery cannot give a better source than the caller has.
+    /// agent has no point query or the point query finds no source. It does
+    /// not use the label fallback of [`Self::locate_session_source`], so it
+    /// does not find an inline source whose label holds the id, for example a
+    /// Claude fork job with no transcript. Use it only when the caller accepts
+    /// that loss to avoid a full discovery.
     pub async fn locate_session_source_directly(
         &self,
         agent: &AgentKind,
