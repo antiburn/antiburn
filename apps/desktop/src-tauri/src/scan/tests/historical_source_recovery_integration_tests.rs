@@ -80,7 +80,14 @@ async fn claude_desktop_manifest_requeues_evidence_when_transcript_returns() {
     let session = sessions.values().next().unwrap();
     assert_eq!(session.key, key);
     assert_eq!(session.source_kind, "file");
-    assert_eq!(session.source_label, transcript.source_label());
+    assert_eq!(
+        tokio::fs::canonicalize(&session.source_label)
+            .await
+            .unwrap(),
+        tokio::fs::canonicalize(transcript.source_label())
+            .await
+            .unwrap()
+    );
     let retry = store
         .claim_next_evidence(&[agent], unix_now(), 60)
         .unwrap()
