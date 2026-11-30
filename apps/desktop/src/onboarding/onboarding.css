@@ -1,13 +1,9 @@
 .onboarding-shell {
-  --onboarding-footer-min-height: 80px;
   height: 100%;
   min-height: 0;
   overflow: auto;
   display: grid;
-  grid-template-rows:
-    minmax(360px, 1fr)
-    minmax(180px, auto)
-    minmax(var(--onboarding-footer-min-height), auto);
+  grid-template-rows: minmax(360px, 1fr) minmax(180px, auto) minmax(80px, auto);
   background: var(--color-onboarding-paper);
   color: var(--color-onboarding-ink);
 }

@@ -1,6 +1,83 @@
 use super::*;
 
 #[test]
+fn cloud_folder_queries_use_their_page_indexes() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory(directory.path()).unwrap();
+    store.initialize_cloud_setup().unwrap();
+    let connection = store.lock();
+    for (query, keys, index) in [
+        (SUGGESTION_PAGE, &["", "", "32"][..], "cloud_session_cwd"),
+        (
+            OPENCODE_HINTS,
+            &["/Example/project", "32"][..],
+            "cloud_opencode_cwd",
+        ),
+        (CLAUDE_SOURCE_PAGE, &["", "32"][..], "cloud_claude_source"),
+    ] {
+        let mut statement = connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+            .unwrap();
+        let steps = statement
+            .query_map(rusqlite::params_from_iter(keys), |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            steps.iter().any(|step| step.contains(index)),
+            "Expected {index}: {steps:?}"
+        );
+    }
+}
+
+#[test]
+fn cloud_suggestions_prefer_recorded_paths_and_count_legacy_sessions() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory(directory.path()).unwrap();
+    store
+        .lock()
+        .execute_batch(
+            "INSERT INTO session(environment_key,agent,session_id,source_kind,source_label,cwd,
+                             recorded_cwd,first_seen_at,last_seen_at)
+          VALUES('native','claude-code','recorded','file','recorded','/Example/inferred',
+                 '/Example/project','synthetic','synthetic'),
+                ('native','claude-code','legacy','file','legacy','/Example/project',
+                 NULL,'synthetic','synthetic'),
+                ('native','pi','no-proof','file','no-proof','/Example/other',
+                 '','synthetic','synthetic');",
+        )
+        .unwrap();
+    let suggestions = store.cloud_project_suggestions_page(None, 1).unwrap();
+    assert_eq!(suggestions.len(), 1);
+    assert_eq!(suggestions[0].cwd, "/Example/project");
+    assert_eq!(suggestions[0].agents, ["claude-code"]);
+    assert_eq!(suggestions[0].session_count, 2);
+}
+
+#[test]
+fn cloud_folder_queries_do_not_wait_for_the_writer_connection() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    store.initialize_cloud_setup().unwrap();
+    let writer = store.lock();
+    writer
+        .execute_batch(
+            "INSERT INTO session(environment_key,agent,session_id,source_kind,source_label,cwd,
+              first_seen_at,last_seen_at,updated_at_epoch)
+             VALUES('native','pi','synthetic','file','synthetic','/Example/project','synthetic','synthetic',1);",
+        )
+        .unwrap();
+    let reader = store
+        .open_reader(std::time::Duration::from_millis(100))
+        .unwrap();
+    let rows = reader.cloud_project_suggestions_page(None, 32).unwrap();
+    assert_eq!(rows[0].cwd, "/Example/project");
+    drop(writer);
+}
+
+#[test]
 fn cloud_project_pages_include_old_rows_all_agents_and_separate_environments() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open_in_memory(directory.path()).unwrap();
@@ -13,23 +90,13 @@ fn cloud_project_pages_include_old_rows_all_agents_and_separate_environments() {
         store
             .lock()
             .execute(
-                "INSERT INTO session(environment_key,agent,session_id,source_kind,source_label,cwd,recorded_cwd,
+                "INSERT INTO session(environment_key,agent,session_id,source_kind,source_label,cwd,
                 first_seen_at,last_seen_at,updated_at_epoch)
-             VALUES(?1,?2,?3,'file','/Example/native/session.jsonl',?4,?4,'synthetic','synthetic',1)",
+             VALUES(?1,?2,?3,'file','/Example/native/session.jsonl',?4,'synthetic','synthetic',1)",
                 params![environment, agent, format!("session-{index}"), cwd],
             )
             .unwrap();
     }
-    store
-        .lock()
-        .execute(
-            "INSERT INTO session(environment_key,agent,session_id,source_kind,source_label,cwd,
-            first_seen_at,last_seen_at,updated_at_epoch)
-         VALUES('native','claude-code','inferred','file','/Example/native/session.jsonl',
-            '/Example/inferred','synthetic','synthetic',1)",
-            [],
-        )
-        .unwrap();
     let first = store.cloud_project_suggestions_page(None, 1).unwrap();
     assert_eq!(first[0].cwd, "/Example/older");
     let cursor = Cursor {
@@ -137,9 +204,15 @@ fn cloud_project_native_id_hints_are_bounded_and_exclude_other_formats_and_envir
         .execute(
             "INSERT INTO session(environment_key,agent,session_id,source_kind,source_label,
             source_format,cwd,first_seen_at,last_seen_at,updated_at_epoch)
-         VALUES('native','opencode','z-last','providerDb',
-            'opencode:z-last:open_code_v2_sqlite','\"open_code_v2_sqlite\"',
-            '/Example/last','synthetic','synthetic',1)",
+             VALUES('native','opencode','z-last','providerDb',
+                 'opencode:z-last:open_code_v2_sqlite','\"open_code_v2_sqlite\"',
+                 '/Example/last','synthetic','synthetic',1),
+                ('native','opencode','middle-1','providerDb',
+                 'opencode:middle-1:open_code_v2_sqlite','\"open_code_v2_sqlite\"',
+                 '/Example/middle','synthetic','synthetic',1),
+                ('native','opencode','middle-2','providerDb',
+                 'opencode:middle-2:open_code_v2_sqlite','\"open_code_v2_sqlite\"',
+                 '/Example/middle','synthetic','synthetic',1)",
             [],
         )
         .unwrap();
@@ -148,4 +221,18 @@ fn cloud_project_native_id_hints_are_bounded_and_exclude_other_formats_and_envir
         .unwrap();
     assert!(shared.iter().any(|id| id == "z-last"));
     assert!(shared.len() <= 512);
+    let shared = store
+        .cloud_opencode_session_ids(
+            &[
+                "/Example/project".into(),
+                "/Example/middle".into(),
+                "/Example/last".into(),
+            ],
+            4,
+        )
+        .unwrap();
+    assert_eq!(
+        shared,
+        ["session-0000", "session-0001", "middle-1", "z-last"]
+    );
 }

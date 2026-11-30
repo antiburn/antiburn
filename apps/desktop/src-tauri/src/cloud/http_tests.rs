@@ -6,14 +6,14 @@ use std::{
     time::Duration,
 };
 
-struct Request {
-    line: String,
+pub(super) struct Request {
+    pub(super) line: String,
     headers: Vec<(String, String)>,
-    body: Vec<u8>,
+    pub(super) body: Vec<u8>,
 }
 
 impl Request {
-    fn header(&self, name: &str) -> Option<&str> {
+    pub(super) fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .find(|(key, _)| key == name)
@@ -26,7 +26,7 @@ impl Request {
     }
 }
 
-fn server(status: u16, body: &str) -> (Config, JoinHandle<Request>) {
+pub(super) fn server(status: u16, body: &str) -> (Config, JoinHandle<Request>) {
     server_with_reply(Some((status, body)))
 }
 
@@ -37,9 +37,9 @@ fn server_with_reply(reply: Option<(u16, &str)>) -> (Config, JoinHandle<Request>
     let mut config = Config::parse("https://api.example", "https://api.example").unwrap();
     config.authorization = origin.join("devices/authorize/account").unwrap();
     config.token = origin.join("v1/devices/token").unwrap();
-    config.session = origin.join("v1/devices/session").unwrap();
+    config.session = origin.join("v1/devices/grants/current").unwrap();
     config.workspaces = origin.join("v1/captures/destinations").unwrap();
-    config.revocation = origin.join("v1/devices/logout").unwrap();
+    config.revocation = origin.join("v1/devices/grants/current/revoke").unwrap();
     let reply = reply.map(|(status, body)| (status, body.to_owned()));
     let worker = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
@@ -88,31 +88,6 @@ fn server_with_reply(reply: Option<(u16, &str)>) -> (Config, JoinHandle<Request>
 }
 
 #[test]
-fn cloud_http_workspace_list_uses_only_valid_team_organization_metadata() {
-    let (config, worker) = server(
-        200,
-        r#"{"workspaces":[
-            {"workspace_id":"12345678-1234-1234-1234-123456789abc","name":"Team","type":"team","membership_generation":"opaque","github_organization":"Example-Org"},
-            {"workspace_id":"12345678-1234-1234-1234-123456789abd","name":"Personal","type":"personal","membership_generation":null,"github_organization":"example-org"},
-            {"workspace_id":"12345678-1234-1234-1234-123456789abe","name":"Other","type":"team","membership_generation":"opaque","github_organization":"https://github.com/example-org"}
-        ]}"#,
-    );
-    let workspaces = HttpTransport
-        .workspaces(&config, "synthetic-access")
-        .unwrap();
-    assert_eq!(
-        workspaces[0].github_organization.as_deref(),
-        Some("example-org")
-    );
-    assert_eq!(workspaces[1].github_organization, None);
-    assert_eq!(workspaces[2].github_organization, None);
-    let dto = serde_json::to_value(&workspaces[0]).unwrap();
-    assert_eq!(dto["githubOrganization"], "example-org");
-    assert!(dto.get("membershipGeneration").is_none());
-    worker.join().unwrap();
-}
-
-#[test]
 fn cloud_http_workspace_list_uses_only_the_current_bearer() {
     let (config, worker) = server(
         200,
@@ -133,26 +108,29 @@ fn cloud_http_workspace_list_uses_only_the_current_bearer() {
         workspaces[0].membership_generation.as_deref(),
         Some("opaque-generation")
     );
-    assert_eq!(workspaces[0].github_organization, None);
     let request = worker.join().unwrap();
     assert_eq!(request.line, "GET /v1/captures/destinations HTTP/1.1");
     assert_eq!(
         request.header("authorization"),
         Some("Bearer synthetic-access")
     );
-    assert_eq!(
-        request.header("antiburn-workspace-metadata"),
-        Some("github-organization")
-    );
     assert!(request.body.is_empty());
     request.native_only();
 
-    let (config, worker) = server(404, "{}");
-    assert_eq!(
-        HttpTransport.workspaces(&config, "synthetic-access"),
-        Err(Failure::Unavailable)
-    );
-    worker.join().unwrap();
+    for (status, failure) in [
+        (400, Failure::InvalidResponse),
+        (401, Failure::ReauthRequired),
+        (403, Failure::Rejected),
+        (404, Failure::Unavailable),
+        (503, Failure::Offline),
+    ] {
+        let (config, worker) = server(status, "{}");
+        assert_eq!(
+            HttpTransport.workspaces(&config, "synthetic-access"),
+            Err(failure)
+        );
+        worker.join().unwrap();
+    }
 
     let (config, worker) = server(
         200,
@@ -266,12 +244,8 @@ fn cloud_http_session_sends_only_the_access_bearer() {
         Err(Failure::Rejected)
     ));
     let request = worker.join().unwrap();
-    assert_eq!(request.line, "GET /v1/devices/session HTTP/1.1");
+    assert_eq!(request.line, "GET /v1/devices/grants/current HTTP/1.1");
     request.native_only();
-    assert_eq!(
-        request.header("antiburn-device-metadata"),
-        Some("github-avatar")
-    );
     assert_eq!(
         request.header("authorization"),
         Some("Bearer synthetic-access")
@@ -288,7 +262,10 @@ fn cloud_http_logout_sends_only_refresh_proof_and_requires_synchronous_204() {
             status == 204
         );
         let request = worker.join().unwrap();
-        assert_eq!(request.line, "POST /v1/devices/logout HTTP/1.1");
+        assert_eq!(
+            request.line,
+            "POST /v1/devices/grants/current/revoke HTTP/1.1"
+        );
         request.native_only();
         assert!(request.header("authorization").is_none());
         assert_eq!(request.header("content-type"), Some("application/json"));

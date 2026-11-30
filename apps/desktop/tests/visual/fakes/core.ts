@@ -397,15 +397,16 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
     }
     case "hud_island_available":
       return new URLSearchParams(window.location.search).get("hud") !== "floating"
-    case "cloud_invitations":
-      return {
-        kind: "list",
-        listing: { state: "check_required" },
-      } as T
     case "cloud_status":
-      return emptyCloudSnapshot
+      return {
+        ...emptyCloudSnapshot,
+        authEnabled:
+          new URLSearchParams(window.location.search).get("onboardingCloud") === "enabled",
+      }
     case "cloud_begin":
       return emptyCloudSnapshot
+    case "plugin:opener|open_url":
+      return null
     case "cloud_cancel":
       return { ...emptyCloudSnapshot, status: "cancelled" }
     case "get_promotion_readiness": {
@@ -450,7 +451,7 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
       return {
         appVersion: "0.5.2",
         cloudEnabled:
-          new URLSearchParams(window.location.search).get("cloud-enabled") === "true",
+          new URLSearchParams(window.location.search).get("onboardingCloud") === "enabled",
         debugBuild: true,
         arch: "arm64",
         pricingCatalogVersion: "fixture",
@@ -599,7 +600,9 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
     case "default_scan_roots":
       return ["/Users/fixture/.codex", "/Users/fixture/.claude"]
     case "list_scan_roots":
-      return ["/Users/fixture/projects"]
+    case "set_scan_root_enabled":
+      return [{ path: "/Users/fixture/projects", enabled: true }]
+    case "list_session_folders":
     case "list_repositories":
       return empty
         ? []

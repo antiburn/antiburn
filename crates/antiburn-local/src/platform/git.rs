@@ -491,23 +491,10 @@ pub async fn canonical_main_repo_root_with_access(
     repo_root: &Path,
     access: &(impl Fn(&Path) -> bool + Sync + ?Sized),
 ) -> Option<PathBuf> {
-    canonical_main_repo_root_with_lookup(repo_root, access, async || {
-        git_common_dir_at(repo_root).await.ok().flatten()
-    })
-    .await
-}
-
-/// Check checkout access before reading its common directory.
-/// Check main-root access before and after canonicalization.
-pub async fn canonical_main_repo_root_with_lookup(
-    repo_root: &Path,
-    access: &(impl Fn(&Path) -> bool + Sync + ?Sized),
-    common_dir: impl AsyncFnOnce() -> Option<PathBuf>,
-) -> Option<PathBuf> {
     if !access(repo_root) {
         return None;
     }
-    if let Some(common_dir) = common_dir().await
+    if let Ok(Some(common_dir)) = git_common_dir_at(repo_root).await
         && common_dir.file_name().and_then(|name| name.to_str()) == Some(".git")
         && let Some(main_root) = common_dir.parent()
     {
@@ -845,33 +832,6 @@ async fn resolve_push_remote() -> Result<Option<String>> {
 /// Return the URL for a named remote in a specific repository (if any).
 pub async fn remote_url_at(repo: &Path, remote: &str) -> Result<Option<String>> {
     remote_url_at_with_access(repo, remote, &|_| true).await
-}
-
-/// Read the only configured origin URL. Multiple URLs are ambiguous. Read the
-/// config value directly so transport URL rewrites do not change the identity.
-pub async fn unique_origin_url_at(repo: &Path) -> Result<Option<String>> {
-    let output = guarded_run_git_output_at(
-        repo,
-        &[
-            "config",
-            "--local",
-            "--null",
-            "--get-all",
-            "remote.origin.url",
-        ],
-        &[],
-        &|_| true,
-    )
-    .await
-    .context("failed to read Git origin")?;
-    if !output.status.success() {
-        return Ok(None);
-    }
-    let values = String::from_utf8(output.stdout).context("Git origin was not valid UTF-8")?;
-    Ok(values
-        .strip_suffix('\0')
-        .filter(|url| !url.is_empty() && !url.contains('\0'))
-        .map(str::to_owned))
 }
 
 pub async fn remote_url_at_with_access(

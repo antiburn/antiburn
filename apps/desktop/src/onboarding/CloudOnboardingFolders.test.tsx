@@ -24,8 +24,6 @@ it("keeps path and counts below the repository name with exact raw path descript
       groups={[group]}
       choices={{}}
       homeDirectory="/Users/avery"
-      workspaces={[{ id: "personal", kind: "personal", name: "Personal" }]}
-      destinationId="personal"
       onSelect={select}
     />,
   )
@@ -38,7 +36,7 @@ it("keeps path and counts below the repository name with exact raw path descript
   expect(summary).toHaveTextContent("2 worktrees")
   expect(path).toHaveAttribute("title", group.path)
   expect(summary).toHaveAccessibleDescription(`${group.path} · 47 sessions · 2 worktrees`)
-  expect(screen.getByRole("combobox")).toHaveAccessibleDescription(
+  expect(screen.getByRole("switch")).toHaveAccessibleDescription(
     expect.stringContaining("47 sessions"),
   )
   expect(document.querySelector("details, summary")).toBeNull()
@@ -49,60 +47,14 @@ it("keeps path and counts below the repository name with exact raw path descript
   ).not.toBeInTheDocument()
   expect(screen.queryByText("/Users/jordan/shared/studio-review")).not.toBeInTheDocument()
   expect(select).not.toHaveBeenCalled()
-  fireEvent.change(screen.getByRole("combobox"), { target: { value: "personal" } })
-  expect(select).toHaveBeenCalledExactlyOnceWith("studio", true, "personal")
+  fireEvent.click(screen.getByRole("switch"))
+  expect(select).toHaveBeenCalledExactlyOnceWith("studio", false, undefined)
 })
 
 it("does not infer the current home from a provider path", () => {
   render(<CloudProjectFolders groups={[group]} choices={{}} onSelect={vi.fn()} />)
   expect(screen.getByText(group.path)).toBeVisible()
   expect(screen.queryByText("~/dev/Studio")).not.toBeInTheDocument()
-})
-
-it.each([
-  [true, "Git repository"],
-  [false, "Folder with sessions"],
-] as const)("labels the leading icon when isRepository is %s", async (isRepository, label) => {
-  render(
-    <CloudProjectFolders
-      groups={[{ ...group, isRepository }]}
-      choices={{}}
-      onSelect={vi.fn()}
-    />,
-  )
-  const icon = screen.getByRole("img", { name: label })
-  expect(icon).toHaveAttribute("tabindex", "0")
-  expect(screen.queryByRole("tooltip")).not.toBeInTheDocument()
-  fireEvent.focus(icon)
-  expect(await screen.findByRole("tooltip")).toHaveTextContent(label)
-  fireEvent.blur(icon)
-  expect(screen.queryByRole("tooltip")).not.toBeInTheDocument()
-})
-
-it("shows count details on keyboard focus without expanding the folder row", async () => {
-  render(
-    <CloudProjectFolders
-      groups={[group]}
-      choices={{}}
-      homeDirectory="/Users/avery"
-      onSelect={vi.fn()}
-    />,
-  )
-  expect(screen.queryByRole("tooltip")).not.toBeInTheDocument()
-  const sessions = screen.getByText("47 sessions").parentElement!
-  expect(sessions).toHaveAttribute("tabindex", "0")
-  fireEvent.focus(sessions)
-  expect(await screen.findByRole("tooltip")).toHaveTextContent(
-    "Sessions Antiburn found for this project.",
-  )
-  fireEvent.blur(sessions)
-  const worktrees = screen.getByText("2 worktrees")
-  expect(worktrees).toHaveAttribute("tabindex", "0")
-  fireEvent.focus(worktrees)
-  const paths = await screen.findByRole("tooltip")
-  expect(paths).toHaveTextContent("~/dev/worktrees/studio-documentation-preview")
-  expect(paths).toHaveTextContent("/Users/jordan/shared/studio-review")
-  expect(paths).not.toHaveTextContent("~/dev/Studio")
 })
 
 it("can wrap the path above the counts without changing its accessible description", () => {

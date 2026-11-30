@@ -82,7 +82,7 @@ test("WSL provisioning and contract changes select their real engine acceptance"
   }
 });
 
-test("WSL setup bootstraps CA certificates before the HTTPS package snapshot", () => {
+test("WSL setup bootstraps CA certificates before installing tools over HTTPS", () => {
   const match = script.match(/\$setup = @'\r?\n([\s\S]*?)\r?\n'@/);
   assert.ok(match);
   const setup = match[1].replaceAll("\r\n", "\n");
@@ -90,43 +90,36 @@ test("WSL setup bootstraps CA certificates before the HTTPS package snapshot", (
     "apt-get install --yes --no-install-recommends ca-certificates=20240203\n",
   );
   assert.equal(stages.length, 2);
-  const [bootstrap, snapshot] = stages;
+  const [bootstrap, tools] = stages;
   assert.match(
     bootstrap,
     /cat > \/etc\/apt\/sources\.list <<'SOURCES'\ndeb http:\/\/archive\.ubuntu\.com\/ubuntu noble main\nSOURCES/,
   );
-  assert.ok(
-    bootstrap.includes(
-      [
-        "cat > /etc/apt/apt.conf.d/99-antiburn-acceptance <<'APT'",
-        'Acquire::Languages "none";',
-        'Acquire::Retries "2";',
-        "APT",
-        "apt-get -o APT::Update::Error-Mode=any update",
-      ].join("\n"),
-    ),
+  assert.match(
+    bootstrap,
+    /apt-get -o Acquire::Retries=2 -o APT::Update::Error-Mode=any update/,
   );
-  assert.match(snapshot, /^cat > \/etc\/apt\/sources\.list <<'SOURCES'\n/);
+  assert.match(tools, /^cat > \/etc\/apt\/sources\.list <<'SOURCES'\n/);
   assert.deepEqual(
-    snapshot.split("\n").filter((line) => line.startsWith("deb ")),
-    ["noble", "noble-updates", "noble-security"].map(
-      (suite) =>
-        `deb [check-valid-until=no] https://snapshot.ubuntu.com/ubuntu/20261020T000000Z ${suite} main`,
-    ),
+    tools.split("\n").filter((line) => line.startsWith("deb ")),
+    [
+      "deb https://archive.ubuntu.com/ubuntu noble main",
+      "deb https://archive.ubuntu.com/ubuntu noble-updates main",
+      "deb https://security.ubuntu.com/ubuntu noble-security main",
+    ],
   );
   assert.match(
-    snapshot,
-    /SOURCES\napt-get -o APT::Update::Error-Mode=any update\napt-get install --yes --no-install-recommends curl=8\.5\.0-2ubuntu10\.16 python3=3\.12\.3-0ubuntu2\.1/,
+    tools,
+    /SOURCES\napt-get -o Acquire::Retries=2 -o APT::Update::Error-Mode=any update\napt-get -o Acquire::Retries=2 install --yes --no-install-recommends curl python3/,
   );
   assert.doesNotMatch(
     setup,
-    /--allow-unauthenticated|--allow-insecure-repositories|trusted=yes|Verify-(?:Peer|Host).*false|AllowInsecureRepositories.*true|--insecure/,
+    /--allow-unauthenticated|--allow-insecure-repositories|trusted=yes|check-valid-until=no|Verify-(?:Peer|Host).*false|AllowInsecureRepositories.*true|--insecure/,
   );
 });
 
 test("WSL setup runs only the named ignored test and removes its own distro", () => {
   assert.match(script, /RUNNER_ENVIRONMENT -ne 'github-hosted'/);
-  assert.match(script, /\$process\.WaitForExit\(600000\)/);
   assert.match(script, /'AntiburnAcceptance-' \+ \[guid\]::NewGuid\(\)/);
   assert.match(script, /wsl\.exe --import \$name .* --version 2/);
   assert.match(

@@ -45,10 +45,6 @@ function Preview({ scenario }: { scenario: CloudDevScenario }) {
   return (
     <CloudOnboarding
       port={port}
-      invitationPort={port.invitations}
-      previewInvitationCheck={
-        scenario === "invitation-check" || scenario === "invitation-check-waiting"
-      }
       analytics={false}
       holdIdentity={scenario === "identity"}
       onBack={() => select("walkthrough")}

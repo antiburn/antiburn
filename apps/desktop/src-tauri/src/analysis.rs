@@ -66,6 +66,12 @@ pub struct ClaimedSource {
     pub path: Option<std::path::PathBuf>,
     pub fingerprint: Option<String>,
     pub generation: i64,
+    /// Discovery found this Claude session only as a Claude Desktop metadata
+    /// file. For a claim on this computer, the worker then checks only for
+    /// the transcript file. A full discovery cannot find a better source, and
+    /// it reads every Claude transcript for each claim. A WSL claim still uses
+    /// a full discovery in its distribution (see `evidence_lookup`).
+    pub inline_claude_desktop: bool,
 }
 
 // `CancelFlag` has no production caller left: `analyze_for_evidence` takes a
@@ -2217,7 +2223,15 @@ pub async fn analyze_for_evidence(
     let source = match &claimed.path {
         Some(path) => SessionSource::File(path.clone()),
         None => {
-            let Some(source) = locate(agent, session_id, wsl_distro).await else {
+            let located = match evidence_lookup(agent, &claimed, wsl_distro) {
+                EvidenceLookup::PointQuery => {
+                    Explorers::DISK
+                        .locate_session_source_directly(&agent, session_id)
+                        .await
+                }
+                EvidenceLookup::FullDiscovery => locate(agent, session_id, wsl_distro).await,
+            };
+            let Some(source) = located else {
                 return unavailable_evidence_pass(PassOutcome::SourceMissing, None, None);
             };
             source
@@ -2253,6 +2267,38 @@ pub async fn analyze_for_evidence(
         LocatedTranscripts { source, children },
     )
     .await
+}
+
+/// The lookup that finds the source for a claim that has no file path.
+#[derive(Debug, PartialEq, Eq)]
+enum EvidenceLookup {
+    /// Check only the agent's point query.
+    PointQuery,
+    /// Run a full discovery for the agent.
+    FullDiscovery,
+}
+
+/// Select the lookup for a claim that has no file path. A Claude Desktop
+/// manifest-only session uses the point query. Discovery stores the session
+/// under the CLI session id, and the manifest label does not contain that id,
+/// so a full discovery cannot match the manifest. It also reads every Claude
+/// transcript. A full discovery can find an interactive fork job with the same
+/// CLI id and no transcript, but that source has a different fingerprint, so
+/// the pass would stop with `SourceChanged` and publish no evidence. The point
+/// query reads only this computer's home, so a WSL claim always uses the full
+/// discovery in its distribution. Only Claude has this point query, so a claim
+/// for another agent always uses the full discovery.
+fn evidence_lookup(
+    agent: AgentKind,
+    claimed: &ClaimedSource,
+    wsl_distro: Option<&str>,
+) -> EvidenceLookup {
+    let in_wsl = wsl_distro.is_some_and(|distro| !distro.is_empty());
+    if agent == AgentKind::Claude && claimed.inline_claude_desktop && !in_wsl {
+        EvidenceLookup::PointQuery
+    } else {
+        EvidenceLookup::FullDiscovery
+    }
 }
 
 /// Evidence paths already admitted by an origin-specific adapter.

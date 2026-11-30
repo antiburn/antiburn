@@ -1,13 +1,12 @@
 import { useState, useSyncExternalStore } from "react"
-import { CloudOnboarding } from "./CloudOnboarding"
-import { CloudSession } from "./CloudSession"
+import { CloudOnboarding, CloudWaitlist } from "./CloudOnboarding"
 import appIcon from "../assets/app-icon.png"
 import { renderAgentIcon } from "../lib/agentIcon"
 import "./onboarding.css"
 
 type OnboardingStep =
   "welcome" | "sessions" | "limits" | "hud" | "checks" | "cloud" | "cloudUnavailable"
-/** Host-owned local progress and visibility. Only desktop build info can expose Cloud steps. */
+/** Host-owned local progress, visibility, and access to Cloud setup. */
 export interface OnboardingViewProps {
   step: OnboardingStep
   onStepChange: (step: OnboardingStep) => void
@@ -17,7 +16,7 @@ export interface OnboardingViewProps {
   hudSupported?: boolean
   hudVariant?: "notch" | "floating" | "unsupported"
   visible?: boolean
-  /** Desktop AppInfo.cloudEnabled only. Service availability must not hide this flow. */
+  /** Desktop build capability for Cloud setup. The waitlist needs no Cloud feature. */
   cloudEnabled?: boolean
 }
 
@@ -52,9 +51,9 @@ const slides = {
     duration: 4000,
   },
   cloud: {
-    title: "Sync all your sessions",
+    title: "Set up Antiburn Cloud",
     body: "Connect in your browser and choose project folders. Confirm full-content sync to upload existing and new sessions.",
-    support: "Syncing is optional. You can keep using Antiburn locally.",
+    support: "antiburn cloud is optional. You can keep using Antiburn locally.",
     times: [700, 1100, 1600, 2200, 2900],
     duration: 4200,
   },
@@ -313,7 +312,7 @@ function Demo({
 
 /** Render existing teaching/setup steps without completing or enabling Cloud on its own. */
 export function OnboardingView({
-  step: requestedStep,
+  step,
   onStepChange,
   onComplete,
   busy = false,
@@ -323,15 +322,19 @@ export function OnboardingView({
   visible = true,
   cloudEnabled = false,
 }: OnboardingViewProps) {
-  const [cloudSession] = useState(() => new CloudSession(undefined, true, false, true))
-  const step =
-    !cloudEnabled && (requestedStep === "cloud" || requestedStep === "cloudUnavailable")
-      ? "checks"
-      : requestedStep
+  if (!cloudEnabled && (step === "cloud" || step === "cloudUnavailable"))
+    return (
+      <CloudWaitlist
+        screen={step}
+        onBack={() => onStepChange("checks")}
+        onComplete={onComplete}
+        busy={busy}
+        error={error}
+      />
+    )
   if (step === "cloudUnavailable")
     return (
       <CloudOnboarding
-        session={cloudSession}
         onBack={() => onStepChange("cloud")}
         onComplete={onComplete}
         busy={busy}
@@ -429,18 +432,15 @@ export function OnboardingView({
             <button
               className="onboarding-primary"
               disabled={busy}
-              onClick={() => {
-                if (step === "checks" && !cloudEnabled) onComplete()
-                else onStepChange(step === "cloud" ? "cloudUnavailable" : order[index + 1]!)
-              }}
+              onClick={() =>
+                onStepChange(step === "cloud" ? "cloudUnavailable" : order[index + 1]!)
+              }
             >
               {step === "welcome"
                 ? "Get started"
                 : step === "cloud"
-                  ? "Set up Sync"
-                  : step === "checks" && !cloudEnabled
-                    ? "Done"
-                    : "Continue"}
+                  ? "Set up Cloud"
+                  : "Continue"}
             </button>
           }
         </div>

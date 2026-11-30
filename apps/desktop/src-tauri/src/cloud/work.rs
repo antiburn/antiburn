@@ -2,16 +2,17 @@
 //! The permit stays with a running closure even if its awaiting caller stops.
 
 use std::{sync::Arc, time::Duration};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Safe renderer error for work that has not started and can be retried.
 pub(super) const BUSY: &str = "Cloud is busy. Try again.";
+const BACKFILL_ADMISSION_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Normal work fails fast. Timed work waits until its admission deadline.
-/// Cleanup and one explicit backfill request can wait for admission.
+/// Normal work fails fast. Selected reads and saves can wait briefly.
+/// One explicit backfill request can wait briefly. Cleanup must finish.
 pub(super) enum Priority {
     Normal,
-    Timed(Duration),
+    Wait(Duration),
     Backfill,
     Cleanup,
 }
@@ -48,28 +49,13 @@ impl BlockingWork {
                 .clone()
                 .try_acquire_owned()
                 .map_err(|_| BUSY.to_owned())?,
-            Priority::Timed(wait) => {
-                let deadline = tokio::time::Instant::now() + wait;
-                let permit =
-                    tokio::time::timeout_at(deadline, self.admission.clone().acquire_owned())
-                        .await
-                        .map_err(|_| BUSY.to_owned())?
-                        .map_err(|_| "Cloud is unavailable.".to_owned())?;
-                if tokio::time::Instant::now() >= deadline {
-                    return Err(BUSY.to_owned());
-                }
-                permit
-            }
+            Priority::Wait(wait) => self.acquire_before(wait).await?,
             Priority::Backfill => {
                 let _waiter = self
                     .backfill_waiter
                     .try_acquire()
                     .map_err(|_| BUSY.to_owned())?;
-                self.admission
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| "Cloud is unavailable.".to_owned())?
+                self.acquire_before(BACKFILL_ADMISSION_TIMEOUT).await?
             }
             Priority::Cleanup => self
                 .admission
@@ -84,6 +70,19 @@ impl BlockingWork {
         })
         .await
         .map_err(|_| "Cloud is unavailable.".to_owned())?
+    }
+
+    /// Refuse work that was not admitted before its deadline.
+    async fn acquire_before(&self, wait: Duration) -> Result<OwnedSemaphorePermit, String> {
+        let deadline = tokio::time::Instant::now() + wait;
+        let permit = tokio::time::timeout_at(deadline, self.admission.clone().acquire_owned())
+            .await
+            .map_err(|_| BUSY.to_owned())?
+            .map_err(|_| "Cloud is unavailable.".to_owned())?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(BUSY.to_owned());
+        }
+        Ok(permit)
     }
 }
 
@@ -103,14 +102,28 @@ mod tests {
     };
     use tokio::sync::oneshot;
 
+    #[tokio::test]
+    async fn cloud_bounded_admission_runs_after_the_slot_is_released() {
+        let work = BlockingWork::default();
+        let permit = work.admission.clone().acquire_owned().await.unwrap();
+        let queued = tokio::spawn(async move {
+            work.run(Priority::Wait(Duration::from_secs(5)), || Ok("saved"))
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert!(!queued.is_finished());
+        drop(permit);
+        assert_eq!(queued.await.unwrap().unwrap(), "saved");
+    }
+
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn cloud_read_admission_times_out_without_starting_work() {
+    async fn cloud_bounded_admission_times_out_without_starting_work() {
         let work = BlockingWork::default();
         let held = work.admission.try_acquire().unwrap();
         let limit = Duration::from_millis(750);
         let started = tokio::time::Instant::now();
         let result = work
-            .run::<(), _>(Priority::Timed(limit), || {
+            .run::<(), _>(Priority::Wait(limit), || {
                 panic!("a timed-out read must not start")
             })
             .await;
@@ -118,21 +131,6 @@ mod tests {
         assert!(started.elapsed() >= limit);
         drop(held);
         work.run(Priority::Normal, || Ok(())).await.unwrap();
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn cloud_timed_admission_proceeds_after_background_work_releases() {
-        let work = BlockingWork::default();
-        let held = work.admission.try_acquire().unwrap();
-        let save = work.run(Priority::Timed(Duration::from_secs(5)), || Ok("saved"));
-        tokio::pin!(save);
-        tokio::select! {
-            biased;
-            result = &mut save => panic!("save finished before admission: {result:?}"),
-            _ = tokio::task::yield_now() => {}
-        }
-        drop(held);
-        assert_eq!(save.await, Ok("saved"));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -277,13 +275,14 @@ mod tests {
                 assert!(store.cloud_draft("account", "personal").is_err());
                 store
                     .lock()
-                    .execute_batch("CREATE TABLE cloud_capture_request (invalid INTEGER);")
+                    .execute_batch("CREATE TABLE cloud_sync_job (invalid INTEGER);")
                     .unwrap();
                 assert!(super::super::ensure_cloud_setup(&ready, &store).is_err());
                 assert!(!ready.load(Ordering::Acquire));
+                assert!(store.cloud_draft("account", "personal").is_err());
                 store
                     .lock()
-                    .execute_batch("DROP TABLE cloud_capture_request;")
+                    .execute_batch("DROP TABLE cloud_sync_job;")
                     .unwrap();
                 super::super::ensure_cloud_setup(&ready, &store)?;
                 assert!(ready.load(Ordering::Acquire));

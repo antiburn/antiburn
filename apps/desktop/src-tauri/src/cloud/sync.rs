@@ -4,29 +4,28 @@
 
 use super::{
     Controller, DestinationBinding, Folder, auth, capture, engine::Engine, ensure_cloud_setup,
-    file_sources, now, projects::UploadPaths, upload, work::Priority,
+    file_sources, now, upload, work::Priority,
 };
+#[cfg(test)]
+use crate::store::cloud_capture::SourceKind;
 use crate::store::{
     Store,
     cloud_capture::{
-        SourceKind, SourceSelection,
+        SourceSelection,
         sync::{
             Job, JobState, MAX_RECORDED_PROJECT_PATH_BYTES, MAX_SYNC_PROJECT_BINDINGS,
             MAX_SYNC_PROJECT_PATHS, MAX_SYNC_SOURCE_ROOTS, ONGOING_CONSENT_VERSION, Policy,
-            ProjectSelection, SourceObservation, check_project_binding_limits,
+            ProjectSelection,
         },
     },
 };
-#[cfg(test)]
-use antiburn_cloud_capture::MetadataSections;
-use antiburn_cloud_capture::{
-    Candidate, CaptureState, Limits, QueueEntry, TransferProgress, Transport as _, discover_claude,
-    discover_claude_page, discover_opencode, discover_opencode_page,
-};
+use antiburn_cloud_capture::{CaptureState, QueueEntry, Transport as _};
+#[cfg(all(test, unix))]
+use antiburn_cloud_capture::{Limits, MetadataSections, discover_claude, discover_opencode};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -38,23 +37,41 @@ use tokio::sync::Notify;
 
 #[path = "backfill_progress.rs"]
 mod backfill_progress;
+mod device_upload;
+mod discovery;
+mod folder_move;
 #[path = "git_checkout.rs"]
 mod git_checkout;
-mod team;
-
-use backfill_progress::{BackfillProgress, UploadProgress};
-#[cfg(test)]
-use team::verified_team_turns;
-use team::{
-    saved_folders, saved_team_folder_id, saved_team_statuses, team_policy_status,
-    turn_team_workspace,
+mod project_directories;
+mod repository_capture;
+mod repository_policy;
+mod runtime_progress;
+mod scheduler_tick;
+mod transfer_progress;
+use repository_policy::{
+    has_folders, revoke_repository, saved_folders, saved_team_folder_id, team_policy_status,
 };
 
-const FOLDER_CONFIRM_ADMISSION_WAIT: Duration = Duration::from_secs(5);
+use backfill_progress::{BackfillProgress, SourceProblem, UploadProgress};
+#[cfg(all(test, unix, debug_assertions))]
+use discovery::legacy_file_observation;
+use discovery::{
+    DiscoveryCursor, Selection, check_retry_observation, discover_policy_page,
+    reopen_waiting_source,
+};
+#[cfg(all(test, unix))]
+use discovery::{discover_policy, discover_root};
+pub(super) use discovery::{discover_root_page, metadata_limits, source_observation};
+use folder_move::{verify_project_move, verify_project_move_to_new_policy};
+use project_directories::{exact_project_directories, validate_project_directories};
+pub(super) use scheduler_tick::start;
+use transfer_progress::{Progress, UploadTransfer, saved_transfer_progress};
+
 const RESERVATION_RETRY_DELAY: Duration = Duration::from_secs(15);
 const INTEGRITY_POLL_DELAY: Duration = Duration::from_secs(5);
 const FINALIZATION_PROBE_LIMIT: u8 = 3;
 const ROUTE_DENIAL_RETRY_DELAY: Duration = Duration::from_secs(60);
+const SYNC_CONTROL_ADMISSION_WAIT: Duration = Duration::from_secs(5);
 
 /// Explicit full session content confirmation for initial and future sessions.
 /// Old source selections and upload preferences cannot deserialize as consent.
@@ -71,6 +88,7 @@ pub(crate) struct Consent {
     full_content: bool,
     ongoing: bool,
     attachments: bool,
+    move_from: Option<MoveFrom>,
 }
 
 /// One Settings change. Adding projects requires a new full session confirmation.
@@ -84,6 +102,17 @@ pub(crate) struct ProjectChange {
     projects: Vec<ProjectSelection>,
     folder_paths: Vec<String>,
     expected_policy_revision: String,
+    /// For a move, revoke only these exact saved selections.
+    expected_removals: Option<Vec<ProjectSelection>>,
+    move_from: Option<MoveFrom>,
+}
+
+/// The source workspace and its policy revision after the move's removal step.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MoveFrom {
+    destination_id: String,
+    policy_revision: String,
 }
 
 /// Confirm the exact saved folder list and any explicit additions for one Team.
@@ -117,27 +146,6 @@ pub(crate) enum State {
     StorageUnavailable,
 }
 
-/// Confirmed compressed-byte counters for the current account's saved entries.
-#[derive(Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct Progress {
-    negotiated: bool,
-    total_compressed_bytes: u64,
-    required_transfer_bytes: u64,
-    reused_bytes: u64,
-    confirmed_upload_bytes: u64,
-}
-
-impl Progress {
-    fn add(&mut self, value: TransferProgress) {
-        self.negotiated &= value.negotiated;
-        self.total_compressed_bytes += value.total_compressed_bytes;
-        self.required_transfer_bytes += value.required_transfer_bytes;
-        self.reused_bytes += value.reused_bytes;
-        self.confirmed_upload_bytes += value.confirmed_upload_bytes;
-    }
-}
-
 /// Account-bound renderer state. It contains no capture IDs, payload, signed
 /// URLs, service diagnostics, credentials, or authority to read content.
 #[derive(Clone, Default, Serialize)]
@@ -156,6 +164,12 @@ pub(crate) struct Status {
     workspace_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     saved_folders: Option<Vec<SavedFolder>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    repository_group_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    repository_folders: Vec<repository_policy::RepositoryFolder>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exact_projects: Option<Vec<ProjectSelection>>,
     /// Current Team eligibility is verified, but saved folder consent is stale.
     folder_confirmation_required: bool,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
@@ -167,14 +181,25 @@ pub(crate) struct Status {
     retry_available: bool,
     /// Desktop still has a requested sweep for this saved policy.
     backfill_in_progress: bool,
+    /// The explicit scan still has discovery, upload, or automatic verification work.
+    full_sync_in_progress: bool,
+    /// Normal discovery or resumable saved work remains, even without scan counters.
+    background_sync_in_progress: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     upload_progress: Option<UploadProgress>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    background_progress: Option<UploadProgress>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    upload_transfer: Option<UploadTransfer>,
     selected_sources: Vec<SourceSelection>,
     projects: Vec<ProjectSelection>,
     project_choices: BTreeMap<String, bool>,
     queued_count: u32,
     interrupted_count: u32,
     recovery_required_count: u32,
+    /// Saved jobs the current scheduler can advance without an explicit Retry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    automatic_recovery_count: Option<u32>,
     fenced_count: u32,
     accepted_count: u32,
     suppressed_count: u32,
@@ -191,8 +216,13 @@ impl Status {
         self.device_upload_enabled = enabled;
         self.retry_available &= enabled;
         self.backfill_in_progress &= enabled;
+        self.full_sync_in_progress &= enabled;
+        self.background_sync_in_progress &= enabled;
         if !enabled {
             self.upload_progress = None;
+            self.background_progress = None;
+            self.upload_transfer = None;
+            self.automatic_recovery_count = None;
         }
         if !enabled && self.consent_version.is_some() {
             self.paused = true;
@@ -217,23 +247,6 @@ struct SavedFolder {
     path: String,
 }
 
-/// Recorded project choices. Counts refer to native candidates, not acceptance.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ProjectChoice {
-    #[serde(flatten)]
-    selection: ProjectSelection,
-    session_count: u32,
-}
-
-/// One admitted candidate with only native recorded project evidence.
-struct Selection {
-    candidate: Candidate,
-    scope: String,
-    project: String,
-    observation: String,
-}
-
 /// Memory-only scheduling hints. Durable policy, jobs, and spool entries remain
 /// authoritative after restart. Each bounded discovery page stays until drained.
 #[derive(Default)]
@@ -246,6 +259,8 @@ struct Runner {
     route_denied_until: Option<Instant>,
     /// Bound retries of saved requests without delaying unrelated captures.
     retry_deadlines: BTreeMap<String, (Instant, upload::Failure)>,
+    /// A successful capability lookup did not advertise this saved job's format.
+    unsupported_saved_uploads: BTreeSet<String>,
     /// Rejections of both the saved request and its recovery. Stop probing a
     /// persistent fence until the user retries, signs in again, or restarts.
     conflict_attempts: BTreeMap<String, u8>,
@@ -258,8 +273,14 @@ struct Runner {
     retry_grant: Option<RetryGrant>,
     binding: Option<(String, String, Option<String>, String)>,
     discovery_cursor: Option<DiscoveryCursor>,
+    continue_discovery: bool,
     backfill_revision: Option<String>,
     backfill_progress: Option<BackfillProgress>,
+    /// Keep explicit run ownership until its scheduled uploads and verification drain.
+    full_sync_pending: bool,
+    background_progress: Option<BackfillProgress>,
+    /// The normal sweep has read a page that has not drained through its final cursor.
+    background_page: bool,
     backfill_page: bool,
     /// Give backfill a discovery turn before another integrity poll, even if the
     /// time between scheduler turns exceeds the poll delay.
@@ -267,24 +288,26 @@ struct Runner {
     cursor: Option<String>,
     next_integrity_poll: Option<Instant>,
     discovery_blocked: bool,
+    /// A failed provider read or capability lookup cannot advance discovery now.
+    /// This hint affects status only, not scheduling or upload admission.
+    discovery_unavailable: bool,
     unsupported_format: bool,
     state: State,
     last_status: Option<Status>,
     last_status_origin: Option<String>,
+    repository_migration: Option<(String, Instant)>,
+}
+
+enum DiscoveryRefresh {
+    Unchanged,
+    ReadPage,
+    YieldedOpenCodeSlice,
 }
 
 struct RetryGrant {
     account_id: String,
     destination_id: String,
     grant_id: String,
-}
-
-/// Memory-only position in the current policy's source sweep. A restart repeats
-/// the sweep; durable source keys and accepted state prevent duplicate jobs.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct DiscoveryCursor {
-    root: usize,
-    after: Option<String>,
 }
 
 /// Controller-owned wakeup and content fence. Pause invalidates sensitive work
@@ -317,8 +340,7 @@ impl Scheduler {
         previous.wrapping_add(2) | 1
     }
 
-    /// Release the in-memory fence only after a successful write. A more recent
-    /// OFF request still closes admission until its own write completes.
+    /// Release this fence only for the current request. A newer OFF replaces it.
     fn finish_device_change(&self, expected: u64) -> Result<(), String> {
         self.device_pause
             .compare_exchange(expected, expected & !1, Ordering::AcqRel, Ordering::Acquire)
@@ -337,109 +359,346 @@ impl Scheduler {
     }
 }
 
-/// Start once from Cloud initialization, regardless of renderer lifetime.
-/// Only one blocking closure may run at a time. Busy turns wait for the next tick.
-pub(super) fn start(app: tauri::AppHandle) {
-    tauri::async_runtime::spawn(async move {
-        loop {
-            let wake = app.state::<Controller>().sync.wake.clone();
-            tokio::select! {
-                _ = wake.notified() => {},
-                _ = tokio::time::sleep(Duration::from_secs(2)) => {},
-            }
-            let work = app.state::<Controller>().blocking.clone();
-            let content_generation = app
-                .state::<Controller>()
-                .sync
-                .generation
-                .load(Ordering::Acquire);
-            let worker_app = app.clone();
-            let _ = work
-                .run(Priority::Normal, move || {
-                    let controller = worker_app.state::<Controller>();
-                    let mut engine = controller
-                        .engine
-                        .lock()
-                        .map_err(|_| "Cloud is unavailable.")?;
-                    let mut runner = controller
-                        .sync
-                        .runner
-                        .lock()
-                        .map_err(|_| "Cloud sync is unavailable.")?;
-                    let store = worker_app.state::<Store>();
-                    let setup_failed = ensure_cloud_setup(&controller.setup_ready, &store).is_err();
-                    let account_generation = controller.account_generation.load(Ordering::Acquire);
-                    let engine_generation = engine.generation;
-                    let current = || {
-                        controller.account_generation.load(Ordering::Acquire) == account_generation
-                            && controller.sync.generation.load(Ordering::Acquire)
-                                == content_generation
-                    };
-                    let account_current = || {
-                        engine_generation == account_generation
-                            && controller.account_generation.load(Ordering::Acquire)
-                                == account_generation
-                    };
-                    let upload_current = || controller.sync.device_admission_open() && current();
-                    let device_enabled = if setup_failed {
-                        Err("Could not read Cloud upload controls.".into())
-                    } else {
-                        controller.sync.device_upload_enabled(&store)
-                    };
-                    let mut host = controller
-                        .capture
-                        .lock()
-                        .map_err(|_| "Session capture is unavailable.")?;
-                    let mut project_cache = controller
-                        .project_cache
-                        .lock()
-                        .map_err(|_| "Project discovery is unavailable.")?;
-                    let failed = device_enabled.is_err()
-                        || runner
-                            .turn(
-                                &store,
-                                &mut host,
-                                &mut engine,
-                                &upload_current,
-                                &account_current,
-                                &mut project_cache,
-                            )
-                            .is_err();
-                    if current() {
-                        runner.report_status(
-                            &store,
-                            &mut host,
-                            &engine,
-                            failed,
-                            &account_current,
-                            |status| {
-                                emit_status(
-                                    &worker_app,
-                                    status.with_device_upload_enabled(matches!(
-                                        device_enabled,
-                                        Ok(true)
-                                    )),
-                                );
-                            },
-                        );
-                        super::emit_snapshot(&worker_app, super::snapshot(&worker_app, &engine));
-                    }
-                    if matches!(device_enabled, Ok(true)) && upload_current() && account_current() {
-                        turn_team_workspace(
-                            &worker_app,
-                            &store,
-                            &mut engine,
-                            &mut host,
-                            &mut project_cache,
-                            &upload_current,
-                            &account_current,
-                        )?;
-                    }
-                    Ok(())
-                })
-                .await;
+/// Run one exact Team policy per tick. On a short tick, run only a pending
+/// discovery continuation and check fresh membership before using it.
+fn turn_team_workspace(
+    app: &tauri::AppHandle,
+    store: &Store,
+    engine: &mut Engine,
+    host: &mut capture::Host,
+    cache: &mut super::projects::Cache,
+    fences: (&dyn Fn() -> bool, &dyn Fn() -> bool),
+    regular_tick: bool,
+) -> Result<bool, String> {
+    let (current, account_current) = fences;
+    let controller = app.state::<Controller>();
+    let Some(session) = engine.session().cloned() else {
+        return Ok(false);
+    };
+    let mut runners = controller
+        .sync
+        .team_runners
+        .lock()
+        .map_err(|_| "Cloud sync is unavailable.")?;
+    if !regular_tick && !runners.values().any(Runner::discovery_continuation_due) {
+        return Ok(false);
+    }
+    let policies = store
+        .saved_team_sync_policies(
+            &session.user.id,
+            &session.workspace.id,
+            &session.resource,
+            &session.iss,
+        )
+        .map_err(|_| "Could not read team folder consent.")?;
+    if !policies.iter().any(|policy| {
+        policy.membership_generation.is_some() && !policy.paused && has_folders(policy)
+    }) {
+        runners.clear();
+        return Ok(false);
+    }
+    let binding = DestinationBinding {
+        account_id: session.user.id.clone(),
+        destination_id: session.workspace.id.clone(),
+    };
+    let engine_generation = engine.generation;
+    let eligible = engine.eligible_workspaces(&binding, account_current);
+    if !current() {
+        return Ok(false);
+    }
+    if eligible.is_err() {
+        // A Personal continuation must not repeat a failed Team proof.
+        for runner in runners.values_mut() {
+            runner.continue_discovery = false;
         }
+    }
+    let mut destinations = verified_team_turns(
+        &policies,
+        &session,
+        &mut runners,
+        eligible.as_deref().map_err(|error| *error),
+        |status| {
+            if current() {
+                emit_status(app, status.with_device_upload_enabled(true));
+            }
+        },
+    );
+    if !regular_tick {
+        destinations.retain(|policy| {
+            runners
+                .get(&(session.user.id.clone(), policy.destination_id.clone()))
+                .is_some_and(Runner::discovery_continuation_due)
+        });
+    }
+    if destinations.is_empty() {
+        return Ok(false);
+    }
+    let mut cursor = controller
+        .sync
+        .team_cursor
+        .lock()
+        .map_err(|_| "Cloud sync is unavailable.")?;
+    let policy = destinations
+        .iter()
+        .copied()
+        .find(|policy| {
+            cursor
+                .as_ref()
+                .is_none_or(|previous| &policy.destination_id > previous)
+        })
+        .unwrap_or(destinations[0]);
+    if regular_tick {
+        *cursor = Some(policy.destination_id.clone());
+    }
+    let Some(generation) = &policy.membership_generation else {
+        return Ok(false);
+    };
+    let runner = runners
+        .entry((session.user.id.clone(), policy.destination_id.clone()))
+        .or_default();
+    let team = (policy.destination_id.clone(), generation.clone());
+    if runner.team.as_ref() != Some(&team) {
+        *runner = Runner {
+            team: Some(team),
+            ..Runner::default()
+        };
+    }
+    let proof = eligible.as_deref().ok().and_then(|entries| {
+        TeamTurnProof::for_policy(&session, engine_generation, policy, entries)
     });
+    let failed = runner
+        .turn(
+            store,
+            host,
+            engine,
+            current,
+            (account_current, proof),
+            cache,
+        )
+        .is_err();
+    let live = runner.report_status(store, host, engine, failed, account_current, |_| {});
+    if current()
+        && engine
+            .session()
+            .is_some_and(|current_anchor| current_anchor.same_grant(&session))
+    {
+        emit_status(
+            app,
+            team_policy_status(policy, Some(live), eligible.as_deref().ok())
+                .with_device_upload_enabled(true),
+        );
+    }
+    Ok(!failed && runner.discovery_continuation_due())
+}
+
+/// A failed lookup is not evidence of removal. Keep scheduling state only for
+/// the saved Team binding, but do not return any Team to run without fresh proof.
+fn verified_team_turns<'a>(
+    policies: &'a [Policy],
+    session: &auth::Session,
+    runners: &mut BTreeMap<(String, String), Runner>,
+    eligible: Result<&[auth::EligibleWorkspace], auth::Failure>,
+    mut publish: impl FnMut(Status),
+) -> Vec<&'a Policy> {
+    let destinations = policies
+        .iter()
+        .filter(|policy| {
+            !policy.paused
+                && has_folders(policy)
+                && eligible.is_ok_and(|entries| team_has_proof(policy, entries))
+        })
+        .collect::<Vec<_>>();
+    runners.retain(|(account, id), runner| {
+        if account != &session.user.id {
+            return false;
+        }
+        if destinations
+            .iter()
+            .any(|policy| &policy.destination_id == id)
+        {
+            return true;
+        }
+        if let Some(policy) = policies.iter().find(|policy| &policy.destination_id == id) {
+            if let Err(error) = eligible
+                && !policy.paused
+                && has_folders(policy)
+                && runner.team.as_ref().is_some_and(|(team, generation)| {
+                    team == id && Some(generation) == policy.membership_generation.as_ref()
+                })
+            {
+                let live = runner.last_status.clone().filter(|_| {
+                    runner.last_status_origin.as_deref() == Some(&session.resource)
+                        && runner.has_retry_grant(session, id)
+                });
+                let status = runner.backfill_status(
+                    team_lookup_failed(policy, live, error),
+                    Some(&session.grant_id),
+                );
+                runner.last_status = Some(status.clone());
+                publish(status);
+                return true;
+            }
+            publish(team_policy_status(policy, None, eligible.ok()));
+        }
+        false
+    });
+    destinations
+}
+
+fn team_has_proof(policy: &Policy, entries: &[auth::EligibleWorkspace]) -> bool {
+    policy
+        .membership_generation
+        .as_ref()
+        .is_some_and(|generation| {
+            entries.iter().any(|entry| {
+                entry.workspace.kind == auth::WorkspaceKind::Team
+                    && entry.workspace.id == policy.destination_id
+                    && entry.membership_generation.as_ref() == Some(generation)
+            })
+        })
+}
+
+/// Reuse the selected Team's membership only within the turn that fetched it.
+struct TeamTurnProof<'a> {
+    session: &'a auth::Session,
+    engine_generation: u64,
+    policy: &'a Policy,
+}
+
+impl<'a> TeamTurnProof<'a> {
+    /// Create proof only for the selected destination and membership generation.
+    fn for_policy(
+        session: &'a auth::Session,
+        engine_generation: u64,
+        policy: &'a Policy,
+        entries: &[auth::EligibleWorkspace],
+    ) -> Option<Self> {
+        (policy.account_id == session.user.id
+            && policy.resource_origin.as_deref() == Some(session.resource.as_str())
+            && policy.issuer_origin.as_deref() == Some(session.iss.as_str())
+            && team_has_proof(policy, entries))
+        .then_some(Self {
+            session,
+            engine_generation,
+            policy,
+        })
+    }
+
+    /// Check the grant and exact route again after refresh and policy reload.
+    fn matches(&self, session: &auth::Session, engine_generation: u64, policy: &Policy) -> bool {
+        self.engine_generation == engine_generation
+            && self.session.same_grant(session)
+            && self.policy.account_id == policy.account_id
+            && self.policy.resource_origin == policy.resource_origin
+            && self.policy.issuer_origin == policy.issuer_origin
+            && self.policy.destination_id == policy.destination_id
+            && self.policy.membership_generation == policy.membership_generation
+    }
+}
+
+/// Do not present retained counters as authority to retry after a failed lookup.
+fn team_lookup_failed(policy: &Policy, live: Option<Status>, error: auth::Failure) -> Status {
+    let mut status = team_policy_status(policy, live, None);
+    status.status = match error {
+        auth::Failure::Offline | auth::Failure::OfflineBeforeSend => State::Offline,
+        _ => State::ReauthRequired,
+    };
+    status.retry_available = false;
+    status.backfill_in_progress = false;
+    status.full_sync_in_progress = false;
+    status.background_sync_in_progress = false;
+    status.upload_progress = None;
+    status.background_progress = None;
+    status.upload_transfer = None;
+    status
+}
+
+/// Read saved Team consent and recovery for the unexpired Personal principal.
+/// Explicit status reads can check eligibility. No provider files are read.
+fn saved_team_statuses(
+    store: &Store,
+    anchor: Option<&auth::Session>,
+    runners: &BTreeMap<(String, String), Runner>,
+    installation: (&mut Engine, &str),
+    current: Option<&dyn Fn() -> bool>,
+) -> Result<Vec<Status>, String> {
+    let Some(anchor) =
+        anchor.filter(|session| session.workspace.kind == auth::WorkspaceKind::Personal)
+    else {
+        return Ok(Vec::new());
+    };
+    let policies = store
+        .saved_team_sync_policies(
+            &anchor.user.id,
+            &anchor.workspace.id,
+            &anchor.resource,
+            &anchor.iss,
+        )
+        .map_err(|_| "Could not read saved team consent.")?;
+    let eligible = current
+        .filter(|_| policies.iter().any(has_folders))
+        .map(|current| {
+            let binding = DestinationBinding {
+                account_id: anchor.user.id.clone(),
+                destination_id: anchor.workspace.id.clone(),
+            };
+            installation.0.eligible_workspaces(&binding, current)
+        });
+    let registered = store
+        .cloud_workspace_slots(&anchor.iss, &anchor.resource)
+        .map_err(|_| "Could not read saved workspace connections.")?;
+    let mut statuses: Vec<_> = policies
+        .iter()
+        .map(|policy| {
+            let key = (policy.account_id.clone(), policy.destination_id.clone());
+            let live = runners
+                .get(&key)
+                .filter(|runner| {
+                    runner.last_status_origin.as_deref() == Some(&anchor.resource)
+                        && runner.has_retry_grant(anchor, &policy.destination_id)
+                        && runner.team.as_ref().is_some_and(|(id, generation)| {
+                            id == &policy.destination_id
+                                && Some(generation) == policy.membership_generation.as_ref()
+                        })
+                })
+                .and_then(|runner| runner.last_status.clone());
+            let mut status = match &eligible {
+                Some(Ok(entries)) => {
+                    let live = live.filter(|_| team_has_proof(policy, entries));
+                    team_policy_status(policy, live, Some(entries))
+                }
+                Some(Err(error)) => team_lookup_failed(policy, live, *error),
+                None => team_policy_status(policy, live, None),
+            };
+            status.recovery = Some(if registered.contains(&key) {
+                super::workspace_grants::recovery(installation.0, installation.1, &key)
+            } else {
+                Default::default()
+            });
+            status
+        })
+        .collect();
+    // The browser can lose its callback before the user saves any folder consent.
+    // Report recovery for that slot without creating or implying a policy.
+    for key in registered {
+        if key.0 != anchor.user.id
+            || key.1 == anchor.workspace.id
+            || policies.iter().any(|policy| policy.destination_id == key.1)
+        {
+            continue;
+        }
+        let recovery = super::workspace_grants::recovery(installation.0, installation.1, &key);
+        if recovery.local_reset_available || recovery.remote_revocation_unconfirmed {
+            statuses.push(Status {
+                status: State::ReauthRequired,
+                account_id: Some(key.0),
+                destination_id: Some(key.1),
+                recovery: Some(recovery),
+                ..Status::default()
+            });
+        }
+    }
+    Ok(statuses)
 }
 
 /// Notify only account surfaces. Other windows do not receive local project paths.
@@ -451,6 +710,15 @@ fn emit_status(app: &tauri::AppHandle, status: Status) -> Status {
 }
 
 impl Runner {
+    /// Continue only a drained slice with an unread source. A control change can
+    /// clear the cursor between the turn that requested this and the short tick.
+    fn discovery_continuation_due(&self) -> bool {
+        self.continue_discovery
+            && self.discovery_cursor.is_some()
+            && self.candidates.is_empty()
+            && self.state != State::StorageUnavailable
+    }
+
     fn has_retry_grant(&self, session: &auth::Session, destination: &str) -> bool {
         self.retry_grant.as_ref().is_some_and(|grant| {
             grant.account_id == session.user.id
@@ -517,6 +785,10 @@ impl Runner {
         }
         self.backfill_revision = Some(policy.revision.clone());
         self.backfill_progress = Some(BackfillProgress::new(policy, grant_id));
+        self.full_sync_pending = true;
+        self.background_progress = None;
+        self.background_page = false;
+        self.discovery_unavailable = false;
         self.backfill_page = false;
         self.backfill_discovery_due = false;
         self.candidates.clear();
@@ -524,48 +796,94 @@ impl Runner {
         self.next_reconcile = None;
     }
 
-    fn backfill_status(&self, mut status: Status, grant_id: Option<&str>) -> Status {
-        status.backfill_in_progress = !status.paused
-            && self.backfill_revision.is_some()
-            && self.backfill_revision == status.policy_revision;
-        status.upload_progress = self
-            .backfill_progress
-            .as_ref()
-            .filter(|progress| grant_id.is_some_and(|grant| progress.matches_grant(grant)))
-            .and_then(|progress| progress.status(&status));
-        status
-    }
-
     /// Return the current backfill progress without treating Retry as a new scan.
     fn retry_status(
         &mut self,
         saved: &BTreeSet<String>,
         grant_id: &str,
-        read_status: impl FnOnce(State) -> Result<Status, String>,
+        read_status: impl FnOnce(State, Option<&mut Self>) -> Result<Status, String>,
     ) -> Result<Status, String> {
         let state = self.retry(saved);
-        Ok(self.backfill_status(read_status(state)?, Some(grant_id)))
+        let status = read_status(state, Some(self))?;
+        Ok(self.backfill_status(status, Some(grant_id)))
     }
 
-    fn finish_backfill_scan(&mut self) {
-        if self.backfill_page && self.candidates.is_empty() && self.discovery_cursor.is_none() {
-            if let Some(progress) = &mut self.backfill_progress {
-                if self.discovery_blocked || self.unsupported_format {
-                    progress.mark_incomplete();
-                }
-                progress.finish();
-            }
-            self.backfill_revision = None;
-            self.backfill_page = false;
+    /// Start a full normal refresh so an unresolved source cannot be behind its cursor.
+    /// Keep the cursor of an explicit scan until it finishes.
+    fn request_backfill_refresh(&mut self) {
+        self.next_reconcile = None;
+        if self.backfill_revision.is_none() && !self.backfill_page {
+            self.discovery_cursor = None;
         }
     }
 
     fn can_probe_saved_upload(&self, capture_id: &str, now: Instant) -> bool {
-        self.conflict_attempts.get(capture_id).copied().unwrap_or(0) < 3
+        self.has_saved_probe_budget(capture_id)
             && self
                 .retry_deadlines
                 .get(capture_id)
                 .is_none_or(|(deadline, _)| *deadline <= now)
+    }
+
+    fn has_saved_probe_budget(&self, capture_id: &str) -> bool {
+        self.conflict_attempts.get(capture_id).copied().unwrap_or(0) < 3
+    }
+
+    /// Count saved work with an automatic recovery path, including future
+    /// retry deadlines. An ordinary queued capture is not recovery.
+    fn will_recover_automatically(
+        &self,
+        job: &Job,
+        entry: Option<&QueueEntry>,
+        state: State,
+    ) -> bool {
+        if job.state == JobState::Recovering {
+            return saved_retry(job, entry) == Some(SavedRetry::RecoverEmpty);
+        }
+        if matches!(state, State::RouteDenied | State::UploadUnavailable) {
+            return false;
+        }
+        let waiting_for_capacity = match job.state {
+            JobState::WaitingForCapacity => entry.is_some_and(|entry| {
+                entry.state == CaptureState::Preparing && empty_preparation(entry)
+            }),
+            JobState::WaitingForLocalCapacity => entry.is_none(),
+            _ => false,
+        };
+        if waiting_for_capacity
+            && job.reservation_retry_at.is_some()
+            && job.recorded_project_paths.is_some()
+        {
+            return true;
+        }
+        let Some(entry) = entry else { return false };
+        let capture_id = &job.identity.capture_id;
+        let retry = self
+            .retry_deadlines
+            .get(capture_id)
+            .map(|(_, reason)| *reason);
+        let transient = matches!(
+            retry,
+            Some(
+                upload::Failure::Offline
+                    | upload::Failure::Backpressure
+                    | upload::Failure::Conflict
+            )
+        );
+        job.state != JobState::Interrupted
+            && self.has_saved_probe_budget(capture_id)
+            && !self.unsupported_saved_uploads.contains(capture_id)
+            && !matches!(
+                retry,
+                Some(
+                    upload::Failure::Unavailable
+                        | upload::Failure::Unauthorized
+                        | upload::Failure::Rejected
+                )
+            )
+            && (entry.state == CaptureState::AwaitingIntegrity
+                || (entry.state == CaptureState::Queued
+                    && (job.state == JobState::Fenced || transient)))
     }
 
     fn defer_conflict(&mut self, capture_id: &str) {
@@ -599,10 +917,9 @@ impl Runner {
         policy: &Policy,
         current: &dyn Fn() -> bool,
         cache: &mut super::projects::Cache,
-        paths: &UploadPaths<'_>,
-    ) -> bool {
+    ) -> DiscoveryRefresh {
         if !current() {
-            return false;
+            return DiscoveryRefresh::Unchanged;
         }
         let binding = (
             policy.account_id.clone(),
@@ -616,6 +933,7 @@ impl Runner {
             self.backfill_page = false;
             self.next_reconcile = None;
             self.next_reservation = None;
+            self.discovery_unavailable = false;
             self.binding = Some(binding);
             if self
                 .backfill_progress
@@ -623,6 +941,15 @@ impl Runner {
                 .is_some_and(|progress| !progress.matches(policy))
             {
                 self.backfill_progress = None;
+                self.full_sync_pending = false;
+            }
+            if self
+                .background_progress
+                .as_ref()
+                .is_some_and(|progress| !progress.matches(policy))
+            {
+                self.background_progress = None;
+                self.background_page = false;
             }
         }
         if self.backfill_revision.as_deref() != Some(&policy.revision) {
@@ -635,22 +962,46 @@ impl Runner {
                 .next_reconcile
                 .is_some_and(|time| time > Instant::now())
         {
-            return false;
+            return DiscoveryRefresh::Unchanged;
         }
         if self.discovery_cursor.is_none() {
             self.discovery_blocked = false;
             self.unsupported_format = false;
+            self.start_background_scan(policy);
         }
         let cursor = self.discovery_cursor.clone().unwrap_or_default();
-        match discover_policy_page(policy, current, cache, &cursor, paths) {
+        match discover_policy_page(policy, current, cache, &cursor) {
             Ok((candidates, next_cursor, coverage)) => {
+                self.discovery_unavailable = false;
+                let slice_advanced = coverage.opencode_slice_yielded
+                    && next_cursor.as_ref().is_some_and(|next| next != &cursor);
                 self.backfill_page = self.backfill_revision.is_some();
+                self.background_page =
+                    !self.full_sync_pending && self.background_progress.is_some();
                 if self.backfill_page
-                    && coverage.partial
                     && let Some(progress) = &mut self.backfill_progress
+                {
+                    if coverage.partial || coverage.blocked {
+                        progress.record_decision("discovery_page_incomplete");
+                        progress.mark_incomplete();
+                    } else {
+                        progress.record_decision("discovery_page_complete");
+                    }
+                }
+                if self.background_page
+                    && let Some(progress) = &mut self.background_progress
+                    && (coverage.partial || coverage.blocked)
                 {
                     progress.mark_incomplete();
                 }
+                tracing::debug!(
+                    event = "cloud_sync_discovery_page",
+                    backfill = self.backfill_page,
+                    selected = candidates.len(),
+                    has_next_page = next_cursor.is_some(),
+                    blocked = coverage.blocked,
+                    partial = coverage.partial
+                );
                 self.candidates = candidates.into();
                 self.discovery_cursor = next_cursor;
                 self.discovery_blocked |= coverage.blocked;
@@ -658,111 +1009,36 @@ impl Runner {
                     .discovery_cursor
                     .is_none()
                     .then(|| Instant::now() + Duration::from_secs(60));
-                true
+                if slice_advanced {
+                    DiscoveryRefresh::YieldedOpenCodeSlice
+                } else {
+                    DiscoveryRefresh::ReadPage
+                }
             }
+            Err(_) if !current() => DiscoveryRefresh::Unchanged,
             Err(_) => {
+                self.discovery_unavailable = true;
                 self.backfill_revision = None;
                 self.backfill_page = false;
                 self.discovery_blocked = true;
+                if let Some(progress) = &mut self.backfill_progress {
+                    progress.abort("discovery_unavailable");
+                }
+                self.background_page = false;
+                if let Some(progress) = &mut self.background_progress {
+                    progress.abort("discovery_unavailable");
+                }
                 self.next_reconcile = Some(Instant::now() + Duration::from_secs(60));
-                false
+                DiscoveryRefresh::Unchanged
             }
         }
     }
 
-    /// Publish a closed failure without rereading failed storage. Retained
-    /// counters are last-known values for the same account and service only.
-    /// `storage_known: false` makes their current values explicitly unknown.
-    fn report_status(
-        &mut self,
-        store: &Store,
-        host: &mut capture::Host,
-        engine: &Engine,
-        failed: bool,
-        account_current: &dyn Fn() -> bool,
-        publish: impl FnOnce(Status),
-    ) -> Status {
-        if failed {
-            self.backfill_revision = None;
-            self.backfill_page = false;
-            self.backfill_progress = None;
-        } else {
-            self.finish_backfill_scan();
+    /// Record a problem only in runs that already counted the source.
+    fn observe_backfill_problem(&mut self, source_id: &str, problem: Option<SourceProblem>) {
+        for progress in self.progress_trackers() {
+            progress.observe_problem(source_id, problem);
         }
-        let read = if failed {
-            Err("Capture storage is unavailable.".to_owned())
-        } else if !account_current() {
-            Ok(Status {
-                status: State::ReauthRequired,
-                ..Status::default()
-            })
-        } else {
-            status_for_destination(
-                store,
-                host,
-                engine,
-                self.state,
-                self.team.as_ref().map(|(id, _)| id.as_str()),
-            )
-        };
-        let mut result = match read {
-            Ok(value) => {
-                let grant_id = engine.session().map(|session| session.grant_id.as_str());
-                let value = self.backfill_status(value, grant_id);
-                self.last_status = Some(value.clone());
-                self.last_status_origin = engine.resource_origin().map(str::to_owned);
-                value
-            }
-            Err(_) => {
-                self.state = State::StorageUnavailable;
-                self.backfill_revision = None;
-                self.backfill_page = false;
-                self.backfill_progress = None;
-                let previous = self.last_status.as_ref().filter(|previous| {
-                    account_current()
-                        && self.last_status_origin.as_deref() == engine.resource_origin()
-                        && engine.session().is_some_and(|session| {
-                            previous.account_id.as_deref() == Some(&session.user.id)
-                                && previous.destination_id.as_deref()
-                                    == Some(
-                                        self.team
-                                            .as_ref()
-                                            .map_or(session.workspace.id.as_str(), |(id, _)| id),
-                                    )
-                        })
-                });
-                let mut value = previous.cloned().unwrap_or_default();
-                if account_current()
-                    && let Some(session) = engine.session()
-                {
-                    value.account_id = Some(session.user.id.clone());
-                    value.destination_id = Some(
-                        self.team
-                            .as_ref()
-                            .map_or(&session.workspace.id, |(id, _)| id)
-                            .clone(),
-                    );
-                }
-                value.status = State::StorageUnavailable;
-                value.storage_known = false;
-                value.retry_available = false;
-                value.backfill_in_progress = false;
-                value.upload_progress = None;
-                value
-            }
-        };
-        if !account_current() {
-            result = Status {
-                status: if self.state == State::StorageUnavailable {
-                    State::StorageUnavailable
-                } else {
-                    State::ReauthRequired
-                },
-                ..Status::default()
-            };
-        }
-        publish(result.clone());
-        result
     }
 
     /// Reconcile receipts locally even after logout. Network and source work need
@@ -773,9 +1049,11 @@ impl Runner {
         host: &mut capture::Host,
         engine: &mut Engine,
         current: &dyn Fn() -> bool,
-        account_current: &dyn Fn() -> bool,
+        authority: (&dyn Fn() -> bool, Option<TeamTurnProof<'_>>),
         cache: &mut super::projects::Cache,
     ) -> Result<(), String> {
+        let (account_current, team_proof) = authority;
+        self.continue_discovery = false;
         let device_enabled = store
             .cloud_device_upload_enabled()
             .map_err(|_| "Could not read Cloud upload controls.")?;
@@ -795,16 +1073,20 @@ impl Runner {
                 store
                     .accept_cloud_sync(entry)
                     .map_err(|_| "Could not save accepted capture state.")?;
-                if let Some(progress) = &mut self.backfill_progress {
-                    progress.observe_outcome(store, &job);
-                }
+                self.observe_accepted_transfer(&job, entry)?;
+                self.observe_backfill_acceptance(store, &job);
                 host.spool()?
                     .acknowledge_accepted(&entry.identity)
                     .map_err(|_| "Could not acknowledge accepted capture state.")?;
             }
         }
-        if !account_current() || !current() {
-            self.state = State::ReauthRequired;
+        let account_is_current = account_current();
+        if !account_is_current || !current() {
+            self.state = if account_is_current {
+                State::Paused
+            } else {
+                State::ReauthRequired
+            };
             return Ok(());
         }
         if let Err(error) = engine.refresh(now(), account_current) {
@@ -826,6 +1108,22 @@ impl Runner {
                 .is_some_and(|progress| !progress.matches_grant(&session.grant_id))
         {
             self.backfill_progress = None;
+            self.full_sync_pending = false;
+            self.backfill_revision = None;
+            self.backfill_page = false;
+            self.backfill_discovery_due = false;
+            self.candidates.clear();
+            self.discovery_cursor = None;
+            self.next_reconcile = None;
+        }
+        if let Some(session) = &session
+            && self
+                .background_progress
+                .as_ref()
+                .is_some_and(|progress| !progress.matches_grant(&session.grant_id))
+        {
+            self.background_progress = None;
+            self.background_page = false;
         }
         // Auth and acknowledged receipts are independent of upload admission.
         if !device_enabled || !current() {
@@ -870,6 +1168,12 @@ impl Runner {
             self.candidates.clear();
             return Ok(());
         }
+        let policy = repository_policy::try_migration(
+            store,
+            policy,
+            &mut self.repository_migration,
+            current,
+        );
         if policy.paused || !current() {
             self.state = State::Paused;
             self.candidates.clear();
@@ -883,6 +1187,7 @@ impl Runner {
             return Ok(());
         }
         if let Some(generation) = policy.membership_generation.as_deref()
+            && !team_proof.is_some_and(|proof| proof.matches(&session, engine.generation, &policy))
             && !eligible_team(
                 engine,
                 &policy.account_id,
@@ -898,18 +1203,6 @@ impl Runner {
             self.state = State::Paused;
             return Ok(());
         }
-        let repository_policy = store
-            .repository_policy_snapshot()
-            .map_err(|_| "Could not check folder access.")?;
-        let paths = UploadPaths::new(&repository_policy.granted_dirs);
-        let folder_access_current = || {
-            current()
-                && store
-                    .repository_policy_is_current(repository_policy.generation)
-                    .unwrap_or(false)
-        };
-        let job_allowed =
-            |job: &Job| job.allowed(&policy) && job_paths_allowed(&policy, &paths, job);
         let mut jobs = store
             .cloud_sync_jobs(
                 &policy.account_id,
@@ -926,11 +1219,11 @@ impl Runner {
                 && job.team_grant_id.is_none()
         });
         restore_jobs(store, &mut jobs, &entries)?;
-        // A saved recovery decision already has explicit user approval. Finish
-        // one per turn without treating other missing entries as empty captures.
+        // Finish one saved recovery decision per turn. Do not treat other
+        // missing entries as empty captures.
         if let Some(job) = jobs.iter().find(|job| {
             job.state == JobState::Recovering
-                && job_allowed(job)
+                && job.allowed(&policy)
                 && saved_retry(
                     job,
                     entries.iter().find(|entry| entry.identity == job.identity),
@@ -950,11 +1243,7 @@ impl Runner {
                 && !matches!(
                     job.state,
                     JobState::Recovering | JobState::WaitingForLocalCapacity
-                )
-                && !(job.state == JobState::WaitingForCapacity
-                    && job.allowed(&policy)
-                    && !job_paths_allowed(&policy, &paths, job))
-            {
+                ) {
                 JobState::Interrupted
             } else if new_sign_in
                 && job.state == JobState::Interrupted
@@ -964,7 +1253,7 @@ impl Runner {
                         CaptureState::Queued | CaptureState::AwaitingIntegrity
                     )
                 })
-                && job_allowed(job)
+                && job.allowed(&policy)
             {
                 JobState::Queued
             } else {
@@ -996,6 +1285,8 @@ impl Runner {
         }
         self.retry_deadlines
             .retain(|id, _| jobs.iter().any(|job| &job.identity.capture_id == id));
+        self.unsupported_saved_uploads
+            .retain(|id| jobs.iter().any(|job| &job.identity.capture_id == id));
         self.conflict_attempts
             .retain(|id, _| jobs.iter().any(|job| &job.identity.capture_id == id));
         self.finalization_submissions
@@ -1030,7 +1321,7 @@ impl Runner {
                         !matches!(job.state, JobState::Recovering | JobState::Interrupted)
                             && self.can_probe_saved_upload(&job.identity.capture_id, now_instant)
                             && job.identity == entry.identity
-                            && job_allowed(job)
+                            && job.allowed(&policy)
                     })
             })
             .collect::<Vec<_>>();
@@ -1048,12 +1339,28 @@ impl Runner {
             let Some(job) = jobs.iter().find(|job| job.identity == entry.identity) else {
                 return Err("Saved capture binding is unavailable.".into());
             };
+            if entry.state == CaptureState::Queued
+                && !repository_capture::saved_job_origin_current(job)
+            {
+                store
+                    .set_cloud_sync_job_state(job, JobState::Fenced)
+                    .map_err(|_| "Could not save the changed repository state.")?;
+                self.retry_deadlines.insert(
+                    job.identity.capture_id.clone(),
+                    (
+                        now_instant + ROUTE_DENIAL_RETRY_DELAY,
+                        upload::Failure::Unavailable,
+                    ),
+                );
+                self.state = State::Fenced;
+                return Ok(());
+            }
             let origin = job
                 .resource_origin
                 .as_deref()
                 .ok_or("Confirm Cloud sync for this service.")?;
             if let Some(root) = policy.roots.iter().find(|root| {
-                root.source_scope_id == job.source_scope_id && root.source_kind.is_codex_or_pi()
+                root.source_scope_id == job.source_scope_id && root.source_kind.is_project_only()
             }) {
                 let capability = upload::capabilities(
                     engine,
@@ -1066,10 +1373,28 @@ impl Runner {
                     .as_ref()
                     .is_ok_and(|caps| caps.supports(root.source_kind))
                 {
+                    let unsupported = capability.is_ok();
+                    if unsupported {
+                        self.unsupported_saved_uploads
+                            .insert(job.identity.capture_id.clone());
+                    } else {
+                        self.unsupported_saved_uploads
+                            .remove(&job.identity.capture_id);
+                    }
                     let failure = capability.err();
                     let kind = failure
                         .as_ref()
                         .map_or(upload::Failure::Unavailable, |err| err.failure);
+                    if !unsupported
+                        && matches!(
+                            kind,
+                            upload::Failure::Unavailable
+                                | upload::Failure::Unauthorized
+                                | upload::Failure::Rejected
+                        )
+                    {
+                        self.discovery_unavailable = true;
+                    }
                     if kind == upload::Failure::RouteDenied {
                         self.defer_route_denial(failure.and_then(|err| err.retry_after));
                         return Ok(());
@@ -1081,21 +1406,33 @@ impl Runner {
                         job.identity.capture_id.clone(),
                         (Instant::now() + delay, kind),
                     );
+                    self.observe_backfill_problem(
+                        &job.identity.source_id,
+                        if unsupported {
+                            Some(SourceProblem::Unsupported)
+                        } else {
+                            (kind == upload::Failure::Unavailable).then_some(SourceProblem::Blocked)
+                        },
+                    );
                     self.state = transport_state(Some(kind), &Ok(()));
                     return Ok(());
                 }
                 self.retry_deadlines.remove(&job.identity.capture_id);
+                self.unsupported_saved_uploads
+                    .remove(&job.identity.capture_id);
             }
-            let mut transport = upload::HttpTransport::new(
-                engine,
-                account_current,
-                &folder_access_current,
-                origin,
-                None,
-            )
-            .with_membership_generation(job.membership_generation.as_deref());
+            let source_authority = || repository_capture::saved_job_origin_current(job);
+            let mut transport =
+                upload::HttpTransport::new(engine, account_current, current, origin, None)
+                    .with_source_authority(&source_authority)
+                    .with_membership_generation(job.membership_generation.as_deref());
             let started = Instant::now();
             let mut result = host.spool()?.resume_step(&entry.identity, &mut transport);
+            if result.is_err() && !current() {
+                // Keep the saved job resumable when local admission closes.
+                self.state = State::Paused;
+                return Ok(());
+            }
             let saved_replay_attempts = self
                 .conflict_finalization_replays
                 .get(&entry.identity.capture_id)
@@ -1106,6 +1443,14 @@ impl Runner {
                 step.entry.state == CaptureState::AwaitingIntegrity
                     && step.entry.completion_submitted
             });
+            if let Some(progress) = &mut self.backfill_progress {
+                if status_conflict {
+                    progress.record_decision("saved_status_and_renewal_conflict");
+                }
+                if status_pending {
+                    progress.record_decision("saved_integrity_pending");
+                }
+            }
             if backfill_active && (entry.state == CaptureState::AwaitingIntegrity || status_pending)
             {
                 self.backfill_discovery_due = true;
@@ -1118,6 +1463,13 @@ impl Runner {
                 && replay_attempts < FINALIZATION_PROBE_LIMIT
             {
                 let replay = transport.replay_saved_finalization(reservation, manifest, plan);
+                if let Some(progress) = &mut self.backfill_progress {
+                    progress.record_decision(if replay.is_ok() {
+                        "conflict_finalize_replay_submitted"
+                    } else {
+                        "conflict_finalize_replay_failed"
+                    });
+                }
                 let transient = matches!(
                     transport.failure,
                     Some(upload::Failure::Offline | upload::Failure::Backpressure)
@@ -1206,11 +1558,23 @@ impl Runner {
                     .insert(entry.identity.capture_id.clone());
             }
             self.state = transport_state(transport.failure, &result);
+            if result.is_err()
+                && let Some(progress) = &mut self.backfill_progress
+            {
+                progress.record_decision(match transport.failure {
+                    Some(upload::Failure::Offline) => "saved_upload_offline",
+                    Some(upload::Failure::Backpressure) => "saved_upload_capacity",
+                    Some(upload::Failure::Conflict) => "saved_upload_conflict",
+                    Some(upload::Failure::RouteDenied) => "saved_upload_denied",
+                    _ => "saved_upload_stopped",
+                });
+            }
             if transport.failure == Some(upload::Failure::RouteDenied) {
                 self.defer_route_denial(transport.retry_after);
                 return Ok(());
             }
             if result.is_ok() {
+                self.observe_backfill_problem(&job.identity.source_id, None);
                 self.conflict_attempts.remove(&job.identity.capture_id);
                 self.retry_deadlines.remove(&job.identity.capture_id);
                 if status_pending {
@@ -1232,6 +1596,10 @@ impl Runner {
                     .set_cloud_sync_job_state(job, JobState::Fenced)
                     .map_err(|_| "Could not save fenced capture state.")?;
                 self.defer_conflict(&job.identity.capture_id);
+                self.observe_backfill_problem(
+                    &job.identity.source_id,
+                    Some(SourceProblem::Blocked),
+                );
             }
             if result.is_err() && matches!(self.state, State::Offline | State::Syncing) {
                 let delay = transport.retry_after.unwrap_or(RESERVATION_RETRY_DELAY);
@@ -1251,6 +1619,10 @@ impl Runner {
                 store
                     .set_cloud_sync_job_state(job, JobState::Interrupted)
                     .map_err(|_| "Could not save interrupted capture state.")?;
+                self.observe_backfill_problem(
+                    &job.identity.source_id,
+                    Some(SourceProblem::Blocked),
+                );
             }
             if job.state == JobState::Fenced || result.is_err() {
                 tracing::info!(
@@ -1278,20 +1650,28 @@ impl Runner {
                 store
                     .accept_cloud_sync(&step.entry)
                     .map_err(|_| "Could not save accepted capture state.")?;
-                if let Some(progress) = &mut self.backfill_progress {
-                    progress.observe_outcome(store, job);
-                }
+                self.observe_accepted_transfer(job, &step.entry)?;
+                self.observe_backfill_acceptance(store, job);
                 host.spool()?
                     .acknowledge_accepted(&step.entry.identity)
                     .map_err(|_| "Could not acknowledge accepted capture state.")?;
             }
             return Ok(());
         }
-        if self.refresh_candidates(&policy, current, cache, &paths)
-            && self.backfill_page
+        let discovery = self.refresh_candidates(&policy, current, cache);
+        if !matches!(discovery, DiscoveryRefresh::Unchanged)
             && let Some(progress) = &mut self.backfill_progress
         {
-            progress.observe_page(store, &self.candidates);
+            progress.observe_page(store, &self.candidates, !self.backfill_page);
+            if !self.backfill_page && self.discovery_cursor.is_none() {
+                progress.finish_refresh();
+            }
+        }
+        if !matches!(discovery, DiscoveryRefresh::Unchanged)
+            && self.background_page
+            && let Some(progress) = &mut self.background_progress
+        {
+            progress.observe_page(store, &self.candidates, false);
         }
         if current() {
             self.backfill_discovery_due = false;
@@ -1307,14 +1687,7 @@ impl Runner {
         }
         self.next_reservation = None;
         for job in &mut jobs {
-            let waiting_for_capacity = matches!(
-                job.state,
-                JobState::WaitingForCapacity | JobState::WaitingForLocalCapacity
-            );
-            if job.state != JobState::Fenced
-                && (!job.allowed(&policy)
-                    || (!waiting_for_capacity && !job_paths_allowed(&policy, &paths, job)))
-            {
+            if !job.allowed(&policy) && job.state != JobState::Fenced {
                 store
                     .set_cloud_sync_job_state(job, JobState::Fenced)
                     .map_err(|_| "Could not save fenced capture state.")?;
@@ -1331,7 +1704,6 @@ impl Runner {
             ) && job
                 .reservation_retry_at
                 .is_some_and(|deadline| deadline <= now())
-                && job_allowed(job)
         }) {
             if !current() {
                 return Ok(());
@@ -1349,7 +1721,9 @@ impl Runner {
                         candidate,
                         scope: job.source_scope_id.clone(),
                         project: job.project_path.clone(),
+                        repository_origin: job.repository_origin.clone(),
                         observation: job.observation_key.clone(),
+                        folder_group_id: None,
                     });
                 }
                 Err(_) => {
@@ -1357,11 +1731,16 @@ impl Runner {
                         .set_cloud_sync_job_state(job, JobState::Interrupted)
                         .map_err(|_| "Could not save the changed capture source state.")?;
                     self.state = State::Interrupted;
+                    self.observe_backfill_problem(
+                        &job.identity.source_id,
+                        Some(SourceProblem::Blocked),
+                    );
                     return Ok(());
                 }
             }
         }
         let mut capabilities_for_turn = None;
+        let mut file_refresh_due = false;
         while let Some(selection) = self.candidates.pop_front() {
             if !current() {
                 return Ok(());
@@ -1369,15 +1748,50 @@ impl Runner {
             let saved = jobs
                 .iter()
                 .find(|job| job.identity.source_id == selection.candidate.source_id());
-            if saved.is_some_and(|job| {
-                !job_allowed(job)
+            if let Some(job) = saved
+                && (!job.allowed(&policy)
                     || !matches!(
                         job.state,
                         JobState::Pending
                             | JobState::WaitingForCapacity
                             | JobState::WaitingForLocalCapacity
-                    )
-            }) {
+                    ))
+            {
+                let allowed = job.allowed(&policy);
+                let blocked = matches!(
+                    job.state,
+                    JobState::Interrupted | JobState::Fenced | JobState::Recovering
+                ) || self
+                    .retry_deadlines
+                    .get(&job.identity.capture_id)
+                    .is_some_and(|(_, failure)| *failure == upload::Failure::Unavailable);
+                let problem = if !allowed {
+                    Some(SourceProblem::Blocked)
+                } else if self
+                    .unsupported_saved_uploads
+                    .contains(&job.identity.capture_id)
+                {
+                    Some(SourceProblem::Unsupported)
+                } else {
+                    blocked.then_some(SourceProblem::Blocked)
+                };
+                self.observe_backfill_problem(&job.identity.source_id, problem);
+                if self.backfill_page
+                    && let Some(progress) = &mut self.backfill_progress
+                {
+                    progress.record_decision(match problem {
+                        Some(SourceProblem::Blocked) => "saved_job_blocked",
+                        Some(SourceProblem::Unsupported) => "saved_job_unsupported",
+                        None => "saved_job_pending",
+                    });
+                }
+                tracing::debug!(
+                    event = "cloud_backfill_saved_job_decision",
+                    backfill = self.backfill_page,
+                    job_state = ?job.state,
+                    policy_allows_job = allowed,
+                    problem = ?problem,
+                );
                 continue;
             }
             if let Some(job) = saved
@@ -1393,6 +1807,12 @@ impl Runner {
                 self.state = State::Syncing;
                 return Ok(());
             }
+            let waiting = saved.filter(|job| {
+                matches!(
+                    job.state,
+                    JobState::WaitingForCapacity | JobState::WaitingForLocalCapacity
+                )
+            });
             if store
                 .cloud_sync_source(
                     &policy.account_id,
@@ -1406,14 +1826,7 @@ impl Runner {
                 .map_err(|_| "Could not read accepted source state.")?
                 .is_some_and(|source| {
                     source.suppressed
-                        || (!self.backfill_page
-                            && saved.is_none_or(|job| {
-                                !matches!(
-                                    job.state,
-                                    JobState::WaitingForCapacity
-                                        | JobState::WaitingForLocalCapacity
-                                )
-                            })
+                        || (waiting.is_none()
                             && source.observation_key.as_deref() == Some(&selection.observation))
                 })
             {
@@ -1431,7 +1844,10 @@ impl Runner {
                     account_current,
                     current,
                 ) {
-                    Ok(capabilities) => slot.insert(capabilities),
+                    Ok(capabilities) => {
+                        self.discovery_unavailable = false;
+                        slot.insert(capabilities)
+                    }
                     Err(failure) if failure.failure == upload::Failure::RouteDenied => {
                         self.defer_route_denial(failure.retry_after);
                         self.candidates.push_front(selection);
@@ -1450,8 +1866,20 @@ impl Runner {
                             _ => State::UploadUnavailable,
                         };
                         if matches!(self.state, State::UploadUnavailable | State::ReauthRequired) {
+                            self.discovery_unavailable = true;
                             self.backfill_revision = None;
                             self.backfill_page = false;
+                            if let Some(progress) = &mut self.backfill_progress {
+                                progress.abort(if self.state == State::ReauthRequired {
+                                    "capabilities_need_sign_in"
+                                } else {
+                                    "capabilities_unavailable"
+                                });
+                            }
+                            self.background_page = false;
+                            if let Some(progress) = &mut self.background_progress {
+                                progress.abort("capabilities_unavailable");
+                            }
                         }
                         self.candidates.push_front(selection);
                         return Ok(());
@@ -1460,42 +1888,41 @@ impl Runner {
             };
             if !capabilities.supports(selection.candidate.source_kind().into()) {
                 self.unsupported_format = true;
+                self.observe_backfill_problem(
+                    selection.candidate.source_id(),
+                    Some(SourceProblem::Unsupported),
+                );
                 continue;
             }
             let limits = capabilities.limits.clone();
             host.configure_limits(limits.clone())?;
-            let waiting = saved.filter(|job| {
-                matches!(
-                    job.state,
-                    JobState::WaitingForCapacity | JobState::WaitingForLocalCapacity
-                )
-            });
-            let approved = approved_source_folders(&policy, &selection.scope);
-            let folders: Vec<_> = if let Some(job) = waiting {
-                job.project_folders.iter().map(Path::new).collect()
+            let folders = if let Some(job) = waiting {
+                waiting_project_directories(job)
+            } else if selection.repository_origin.is_some() {
+                vec![Path::new(&selection.project).to_owned()]
             } else {
-                approved
-                    .iter()
-                    .copied()
-                    .filter(|folder| Path::new(&selection.project).starts_with(folder))
-                    .collect()
+                exact_project_directories(
+                    policy
+                        .projects
+                        .iter()
+                        .filter(|project| {
+                            Path::new(&selection.project).starts_with(&project.project_path)
+                                && policy.roots.iter().any(|root| {
+                                    root.source_scope_id == selection.scope
+                                        && root.source_kind == project.source_kind
+                                        && root.path == project.source_path
+                                })
+                        })
+                        .map(|project| project.project_path.as_str()),
+                )
             };
-            let route_allowed = |path: &Path| paths.allows(path, folders.iter().copied());
-            let project_selection = antiburn_cloud_capture::ProjectSelection::new(
-                folders
-                    .iter()
-                    .filter(|folder| route_allowed(folder))
-                    .map(|folder| folder.to_path_buf())
-                    .collect(),
-            );
+            let project_selection = antiburn_cloud_capture::ProjectSelection::new(folders);
             let projects = project_selection
                 .as_ref()
                 .map_err(|_| ())
                 .and_then(|projects| {
                     projects
-                        .admit_for_routing_with_paths(&selection.candidate, &limits, |path| {
-                            paths.allows(path, approved.iter().copied())
-                        })
+                        .admit_for_routing(&selection.candidate, &limits)
                         .map_err(|_| ())
                 });
             if !current() {
@@ -1509,19 +1936,61 @@ impl Runner {
                         .set_cloud_sync_job_state(job, JobState::Interrupted)
                         .map_err(|_| "Could not save the changed capture project state.")?;
                     self.state = State::Interrupted;
+                    self.observe_backfill_problem(
+                        &job.identity.source_id,
+                        Some(SourceProblem::Blocked),
+                    );
                     return Ok(());
                 }
                 (Ok(None), None) => {
+                    let excluded = selection
+                        .candidate
+                        .project_evidence_with_limits(&limits)
+                        .is_ok_and(|evidence| {
+                            evidence.scan_complete()
+                                && !evidence.project_paths().is_empty()
+                                && evidence.project_paths().iter().all(|path| {
+                                    path.to_str()
+                                        .is_some_and(|path| !policy.allows(&selection.scope, path))
+                                })
+                        });
+                    if !current() {
+                        self.state = State::Paused;
+                        return Ok(());
+                    }
+                    if excluded {
+                        for progress in self.progress_trackers() {
+                            progress.observe_exclusion(selection.candidate.source_id());
+                        }
+                        continue;
+                    }
                     if self.backfill_page
                         && let Some(progress) = &mut self.backfill_progress
                     {
                         progress.mark_incomplete();
                     }
-                    self.state = State::Fenced;
+                    if let Some(progress) = &mut self.background_progress {
+                        progress.mark_incomplete();
+                    }
+                    self.discovery_blocked = true;
+                    self.observe_backfill_problem(
+                        selection.candidate.source_id(),
+                        Some(SourceProblem::Blocked),
+                    );
                     continue;
                 }
                 (Err(_), None) => {
-                    return Err("Project admission failed. No session content was uploaded.".into());
+                    self.discovery_blocked = true;
+                    self.observe_backfill_problem(
+                        selection.candidate.source_id(),
+                        Some(SourceProblem::Blocked),
+                    );
+                    tracing::debug!(
+                        event = "cloud_sync_project_admission_failed",
+                        backfill = self.backfill_page,
+                        source_kind = ?selection.candidate.source_kind()
+                    );
+                    continue;
                 }
             };
             if recorded_paths
@@ -1531,6 +2000,25 @@ impl Runner {
                 > MAX_RECORDED_PROJECT_PATH_BYTES
             {
                 self.discovery_blocked = true;
+                self.observe_backfill_problem(candidate.source_id(), Some(SourceProblem::Blocked));
+                continue;
+            }
+            if let Some(origin) = &selection.repository_origin
+                && !repository_capture::recheck_repository_project(
+                    &policy,
+                    &selection.scope,
+                    origin,
+                    &selection.project,
+                    &recorded_paths,
+                )
+            {
+                if let Some(job) = waiting {
+                    store
+                        .set_cloud_sync_job_state(job, JobState::Interrupted)
+                        .map_err(|_| "Could not save the changed capture project state.")?;
+                }
+                self.discovery_blocked = true;
+                self.observe_backfill_problem(candidate.source_id(), Some(SourceProblem::Blocked));
                 continue;
             }
             let recorded_paths = recorded_paths
@@ -1545,6 +2033,10 @@ impl Runner {
                     .set_cloud_sync_job_state(job, JobState::Interrupted)
                     .map_err(|_| "Could not save the changed capture project state.")?;
                 self.state = State::Interrupted;
+                self.observe_backfill_problem(
+                    &job.identity.source_id,
+                    Some(SourceProblem::Blocked),
+                );
                 return Ok(());
             }
             if !current() {
@@ -1555,30 +2047,33 @@ impl Runner {
             let mut job = if let Some(job) = saved {
                 job.clone()
             } else {
-                let Some(job) = store
-                    .enqueue_cloud_sync_with_paths(
+                let queued = match &selection.repository_origin {
+                    Some(origin) => store.enqueue_cloud_sync_for_repository(
                         &policy,
                         &selection.scope,
                         &selection.project,
                         selection.candidate.source_id(),
-                        if self.backfill_page {
-                            SourceObservation::Backfill(&selection.observation)
-                        } else {
-                            SourceObservation::ChangedOnly(&selection.observation)
-                        },
+                        &selection.observation,
+                        (origin, &recorded_paths),
+                    ),
+                    None => store.enqueue_cloud_sync_with_paths(
+                        &policy,
+                        &selection.scope,
+                        &selection.project,
+                        selection.candidate.source_id(),
+                        &selection.observation,
                         Some(&recorded_paths),
-                    )
-                    .map_err(|_| "Could not save a capture job. Saved bytes are kept.")?
+                    ),
+                };
+                let Some(job) =
+                    queued.map_err(|_| "Could not save a capture job. Saved bytes are kept.")?
                 else {
                     continue;
                 };
                 job
             };
             let retry_reservation = job.state == JobState::WaitingForCapacity;
-            if matches!(
-                job.state,
-                JobState::WaitingForCapacity | JobState::WaitingForLocalCapacity
-            ) {
+            let retry_observation = if waiting.is_some() {
                 let root = policy
                     .roots
                     .iter()
@@ -1602,12 +2097,13 @@ impl Runner {
                                 if !current() {
                                     return Err("Cloud upload controls changed.".into());
                                 }
-                                candidate_observation(
+                                check_retry_observation(
                                     &selection.candidate,
                                     &evidence,
                                     project_selection
                                         .as_ref()
                                         .map_err(|_| "Cloud project selection changed.")?,
+                                    &job.observation_key,
                                 )
                             })
                             .transpose()
@@ -1621,35 +2117,41 @@ impl Runner {
                     self.state = State::Syncing;
                     return Ok(());
                 };
-                if job.identity.source_id != candidate.source_id()
-                    || observation.ok().flatten().as_deref() != Some(&job.observation_key)
+                if let Ok(Some(observation)) = observation
+                    && job.identity.source_id == candidate.source_id()
                 {
+                    Some(observation)
+                } else {
                     store
                         .set_cloud_sync_job_state(&job, JobState::Interrupted)
                         .map_err(|_| "Could not save the changed capture source state.")?;
                     self.state = State::Interrupted;
+                    self.observe_backfill_problem(
+                        &job.identity.source_id,
+                        Some(SourceProblem::Blocked),
+                    );
                     return Ok(());
                 }
-            }
-            let sections =
-                git_checkout::capture_sections(&candidate, &folder_access_current, &|root| {
-                    route_allowed(root)
-                        && root
-                            .to_str()
-                            .is_some_and(|root| policy.allows(&selection.scope, root))
-                });
+            } else {
+                None
+            };
+            let sections = git_checkout::capture_sections(&candidate, current, &|root| {
+                root.to_str()
+                    .is_some_and(|root| policy.allows(&selection.scope, root))
+            });
             if !current() {
                 self.candidates.push_front(selection);
                 self.state = State::Paused;
                 return Ok(());
             }
-            if waiting.is_some() {
+            if let Some(observation) = retry_observation {
                 // Flush away capacity-only retry permission before reserve can run.
                 store
-                    .set_cloud_sync_job_state(&job, JobState::Pending)
+                    .begin_cloud_sync_reservation_retry(&job, &observation)
                     .map_err(|_| "Could not save reservation retry intent.")?;
                 job.state = JobState::Pending;
                 job.reservation_retry_at = None;
+                job.observation_key = observation;
             }
             if !current() {
                 self.candidates.push_front(selection);
@@ -1657,16 +2159,19 @@ impl Runner {
                 return Ok(());
             }
             let source = upload::Source::from_candidate(&candidate);
+            let source_authority = || repository_capture::saved_job_origin_current(&job);
             let mut transport = upload::HttpTransport::new(
                 engine,
                 account_current,
-                &folder_access_current,
+                current,
                 job.resource_origin
                     .as_deref()
                     .ok_or("Confirm Cloud sync for this service.")?,
                 Some(source),
             )
-            .with_membership_generation(job.membership_generation.as_deref());
+            .with_membership_generation(job.membership_generation.as_deref())
+            .with_source_authority(&source_authority)
+            .with_expected_file_generation(&job.observation_key);
             let result = if retry_reservation {
                 host.spool()?.retry_reservation(
                     job.identity.clone(),
@@ -1678,12 +2183,49 @@ impl Runner {
                 host.spool()?
                     .capture(job.identity.clone(), &candidate, sections, &mut transport)
             };
+            if matches!(
+                result,
+                Err(antiburn_cloud_capture::Error::FileGenerationChanged)
+            ) {
+                if retry_reservation {
+                    // The spool checked the empty entry and stopped before reserve.
+                    let entry = entries
+                        .iter()
+                        .find(|entry| entry.identity == job.identity)
+                        .ok_or("The empty capture is unavailable.")?;
+                    store
+                        .set_cloud_sync_job_state(&job, JobState::Recovering)
+                        .map_err(|_| "Could not save empty capture recovery.")?;
+                    job.state = JobState::Recovering;
+                    finish_empty_recovery(store, host.spool()?, &job, Some(entry))?;
+                } else {
+                    store.abandon_cloud_sync_unreserved(&job).map_err(
+                        |_| "Could not retire a job whose source changed before reservation.",
+                    )?;
+                }
+                file_refresh_due = true;
+                if self.full_sync_pending
+                    && let Some(progress) = &mut self.backfill_progress
+                    && progress.refresh_changed_source(&job.identity.source_id)
+                {
+                    self.request_backfill_refresh();
+                }
+                if let Some(progress) = &mut self.background_progress {
+                    progress.refresh_changed_source(&job.identity.source_id);
+                }
+                tracing::debug!(
+                    event = "cloud_sync_capture_decision",
+                    backfill = self.backfill_page,
+                    outcome = "file_generation_changed_before_reservation"
+                );
+                continue;
+            }
             if transport.failure == Some(upload::Failure::SourceSuppressed) {
                 store.suppress_cloud_sync(&job).map_err(
                     |_| "Could not save the Cloud deletion outcome. Saved captures are kept.",
                 )?;
-                if let Some(progress) = &mut self.backfill_progress {
-                    progress.observe_outcome(store, &job);
+                for progress in self.progress_trackers() {
+                    progress.observe_suppression(&job);
                 }
                 host.spool()?.cancel(&job.identity).map_err(
                     |_| "Cloud deletion is saved, but its empty local entry needs cleanup.",
@@ -1735,6 +2277,9 @@ impl Runner {
                 None => JobState::Interrupted,
             };
             if state == JobState::WaitingForCapacity {
+                if let Some(progress) = &mut self.backfill_progress {
+                    progress.record_decision("reservation_capacity");
+                }
                 let delay = transport.retry_after.unwrap_or(RESERVATION_RETRY_DELAY);
                 self.next_reservation = Some(Instant::now() + delay);
                 self.candidates.push_front(selection);
@@ -1744,6 +2289,9 @@ impl Runner {
                     .defer_cloud_sync_reservation(&job, retry_at)
                     .map_err(|_| "Could not save reservation backpressure.")?;
             } else if state == JobState::WaitingForLocalCapacity {
+                if let Some(progress) = &mut self.backfill_progress {
+                    progress.record_decision("spool_capacity");
+                }
                 let delay = RESERVATION_RETRY_DELAY;
                 self.next_reservation = Some(Instant::now() + delay);
                 self.candidates.push_front(selection);
@@ -1765,15 +2313,27 @@ impl Runner {
             {
                 self.state = State::Interrupted;
             }
+            self.observe_backfill_problem(
+                &job.identity.source_id,
+                (state == JobState::Interrupted).then_some(SourceProblem::Blocked),
+            );
+            tracing::debug!(
+                event = "cloud_sync_capture_decision",
+                backfill = self.backfill_page,
+                job_state = ?state,
+                succeeded = result.is_ok(),
+                transport_failure = ?transport.failure
+            );
             return Ok(());
         }
         self.state = if jobs.iter().any(|job| {
-            job_allowed(job) && matches!(job.state, JobState::Interrupted | JobState::Recovering)
+            job.allowed(&policy)
+                && matches!(job.state, JobState::Interrupted | JobState::Recovering)
         }) {
             State::Interrupted
         } else if self.unsupported_format
             || jobs.iter().any(|job| {
-                job_allowed(job)
+                job.allowed(&policy)
                     && self
                         .retry_deadlines
                         .get(&job.identity.capture_id)
@@ -1784,18 +2344,19 @@ impl Runner {
         } else if self.discovery_blocked
             || jobs
                 .iter()
-                .any(|job| job_allowed(job) && job.state == JobState::Fenced)
+                .any(|job| job.allowed(&policy) && job.state == JobState::Fenced)
         {
             State::Fenced
-        } else if !can_poll_integrity
-            && entries.iter().any(|entry| {
-                entry.state == CaptureState::AwaitingIntegrity
-                    && jobs
-                        .iter()
-                        .any(|job| job.identity == entry.identity && job_allowed(job))
-            })
+        } else if file_refresh_due
+            || !can_poll_integrity
+                && entries.iter().any(|entry| {
+                    entry.state == CaptureState::AwaitingIntegrity
+                        && jobs
+                            .iter()
+                            .any(|job| job.identity == entry.identity && job.allowed(&policy))
+                })
             || jobs.iter().any(|job| {
-                job_allowed(job)
+                job.allowed(&policy)
                     && matches!(
                         job.state,
                         JobState::WaitingForCapacity | JobState::WaitingForLocalCapacity
@@ -1806,85 +2367,9 @@ impl Runner {
         } else {
             State::Ready
         };
+        self.continue_discovery = matches!(discovery, DiscoveryRefresh::YieldedOpenCodeSlice);
         Ok(())
     }
-}
-
-fn approved_source_folders<'a>(policy: &'a Policy, scope: &str) -> Vec<&'a Path> {
-    let Some(root) = policy
-        .roots
-        .iter()
-        .find(|root| root.source_scope_id == scope)
-    else {
-        return Vec::new();
-    };
-    policy
-        .projects
-        .iter()
-        .filter(|project| {
-            project.source_kind == root.source_kind && project.source_path == root.path
-        })
-        .map(|project| Path::new(&project.project_path))
-        .collect()
-}
-
-fn job_paths_allowed(policy: &Policy, paths: &UploadPaths<'_>, job: &Job) -> bool {
-    job.recorded_project_paths.as_ref().is_some_and(|recorded| {
-        let approved = approved_source_folders(policy, &job.source_scope_id);
-        recorded
-            .iter()
-            .all(|path| paths.allows(Path::new(path), approved.iter().copied()))
-    })
-}
-
-/// Reopen a saved locator only under its current approved source root.
-fn reopen_waiting_source(policy: &Policy, job: &Job) -> antiburn_cloud_capture::Result<Candidate> {
-    use antiburn_cloud_capture::{Error, reopen_claude, reopen_opencode};
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-
-    let root = policy
-        .roots
-        .iter()
-        .find(|root| root.source_scope_id == job.source_scope_id)
-        .ok_or(Error::InvalidIdentity)?;
-    let (scope, key) = job
-        .identity
-        .source_id
-        .split_once('/')
-        .ok_or(Error::InvalidIdentity)?;
-    if scope != root.source_scope_id {
-        return Err(Error::InvalidIdentity);
-    }
-    let path = Path::new(&root.path);
-    let limits = metadata_limits();
-    let candidate = match root.source_kind {
-        SourceKind::ClaudeJsonl => {
-            let (session, agent) = match key.split_once("/subagents/agent-") {
-                Some((session, agent)) => (session, Some(agent)),
-                None => (key, None),
-            };
-            reopen_claude(path, session, agent, &limits)?
-        }
-        SourceKind::OpenCodeSqliteV2 => {
-            let (_, encoded_id) = key
-                .strip_prefix("opencode/")
-                .and_then(|key| key.split_once('/'))
-                .ok_or(Error::InvalidIdentity)?;
-            let id = URL_SAFE_NO_PAD
-                .decode(encoded_id)
-                .map_err(|_| Error::InvalidIdentity)?;
-            let id = std::str::from_utf8(&id).map_err(|_| Error::InvalidIdentity)?;
-            reopen_opencode(path, id, &limits)?
-        }
-        SourceKind::CodexJsonl | SourceKind::PiJsonl => {
-            file_sources::reopen(root.source_kind, path, key, &limits)?
-        }
-    }
-    .in_source_scope(scope)?;
-    if candidate.source_id() != job.identity.source_id {
-        return Err(Error::SourceChanged);
-    }
-    Ok(candidate)
 }
 
 /// Recover a crash between spool publication and host progress. A preparing
@@ -1942,10 +2427,6 @@ fn retry_saved_jobs(
     let entries = spool
         .entries()
         .map_err(|_| "Could not read saved captures.")?;
-    let grants = store
-        .granted_dirs()
-        .map_err(|_| "Could not check folder access.")?;
-    let paths = UploadPaths::new(&grants);
     let mut retried = BTreeSet::new();
     for mut job in store
         .cloud_sync_jobs(&policy.account_id, &policy.destination_id, origin)
@@ -1954,7 +2435,7 @@ fn retry_saved_jobs(
         if !current() {
             return Err("Cloud upload controls changed. Saved captures are kept.".into());
         }
-        if !job.allowed(policy) || !job_paths_allowed(policy, &paths, &job) {
+        if !job.allowed(policy) {
             continue;
         }
         let entry = entries.iter().find(|entry| entry.identity == job.identity);
@@ -2041,6 +2522,15 @@ fn empty_preparation(entry: &QueueEntry) -> bool {
         && !entry.completion_submitted
 }
 
+/// Retry a waiting capture with the same project directory binding.
+fn waiting_project_directories(job: &Job) -> Vec<PathBuf> {
+    if job.repository_origin.is_some() {
+        vec![PathBuf::from(&job.project_path)]
+    } else {
+        exact_project_directories(job.project_folders.iter().map(String::as_str))
+    }
+}
+
 fn transport_state<T>(
     failure: Option<upload::Failure>,
     result: &Result<T, antiburn_cloud_capture::Error>,
@@ -2069,402 +2559,24 @@ fn transport_state<T>(
     }
 }
 
-/// Inspect only admitted native source candidates. Project matching uses directory components;
-/// paths in tool calls, attachments, and transcript text cannot grant access.
-#[cfg(test)]
-fn discover_policy(policy: &Policy, current: &dyn Fn() -> bool) -> Result<Vec<Selection>, String> {
-    if !current() {
-        return Ok(Vec::new());
-    }
-    discover_policy_page(
-        policy,
-        current,
-        &mut super::projects::Cache::default(),
-        &DiscoveryCursor::default(),
-        &UploadPaths::new(&Default::default()),
-    )
-    .map(|(candidates, _, _)| candidates)
-}
-
-pub(super) fn metadata_limits() -> Limits {
-    Limits {
-        source_bytes: 128 * 1024 * 1024,
-        ..Limits::default()
-    }
-}
-
-/// Inspect at most 512 candidates across the remaining roots in one sweep page.
-/// Use provider source keys, not file age or the desktop activity date range.
-/// Keep bad sessions visible without discarding healthy selections or the cursor.
-fn discover_policy_page(
-    policy: &Policy,
-    current: &dyn Fn() -> bool,
-    cache: &mut super::projects::Cache,
-    cursor: &DiscoveryCursor,
-    paths: &UploadPaths<'_>,
-) -> Result<(Vec<Selection>, Option<DiscoveryCursor>, DiscoveryCoverage), String> {
-    cache.begin_scan();
-    let mut selected = Vec::new();
-    let mut discovered = 0usize;
-    let mut coverage = DiscoveryCoverage::default();
-    for (index, root) in policy.roots.iter().enumerate().skip(cursor.root) {
-        if !current() {
-            return Err("Cloud account changed.".into());
-        }
-        let page = discover_root_page(
-            root.source_kind,
-            &root.path,
-            (index == cursor.root)
-                .then_some(cursor.after.as_deref())
-                .flatten(),
-            512usize.saturating_sub(discovered),
-        );
-        let page = match page {
-            Ok(page) => page,
-            Err(_) if root.source_kind.is_codex_or_pi() => {
-                coverage.blocked = true;
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-        coverage.partial |= page.partial;
-        discovered += page.candidates.len();
-        let folders = approved_source_folders(policy, &root.source_scope_id);
-        let projects = antiburn_cloud_capture::ProjectSelection::new(
-            folders
-                .iter()
-                .filter(|folder| paths.allows(folder, folders.iter().copied()))
-                .map(|path| path.to_path_buf())
-                .collect(),
-        )
-        .map_err(|_| "A selected project directory is unavailable. Saved captures are kept.")?;
-        for candidate in page.candidates {
-            if !current() {
-                return Err("Cloud account changed.".into());
-            }
-            let root_selection = SourceSelection {
-                source_kind: root.source_kind,
-                path: root.path.clone(),
-            };
-            let evidence = cache.evidence(
-                &policy.account_id,
-                &policy.destination_id,
-                &root_selection,
-                &candidate,
-                &metadata_limits(),
-            );
-            let evidence = match evidence {
-                Ok(Some(evidence)) => evidence,
-                Ok(None) => {
-                    coverage.partial = true;
-                    continue;
-                }
-                Err(_) => {
-                    coverage.blocked = true;
-                    continue;
-                }
-            };
-            coverage.partial |= !evidence.scan_complete();
-            if !evidence
-                .project_paths()
-                .iter()
-                .all(|path| paths.allows(path, folders.iter().copied()))
-            {
-                continue;
-            }
-            if evidence
-                .project_paths()
-                .iter()
-                .map(|path| path.as_os_str().len())
-                .sum::<usize>()
-                > MAX_RECORDED_PROJECT_PATH_BYTES
-            {
-                coverage.blocked = true;
-                continue;
-            }
-            match projects.matches(&evidence) {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(_) => {
-                    coverage.blocked = true;
-                    continue;
-                }
-            }
-            let project = evidence
-                .project_paths()
-                .iter()
-                .find(|path| {
-                    path.to_str()
-                        .is_some_and(|path| policy.allows(&root.source_scope_id, path))
-                })
-                .map(|path| path.as_path())
-                .and_then(Path::to_str)
-                .ok_or("Could not bind the recorded project.")?
-                .to_owned();
-            if !current() {
-                return Err("Cloud upload controls changed.".into());
-            }
-            let observation = match candidate_observation(&candidate, &evidence, &projects) {
-                Ok(observation) => observation,
-                Err(_) => {
-                    coverage.blocked = true;
-                    continue;
-                }
-            };
-            if policy.allows(&root.source_scope_id, &project) {
-                selected.push(Selection {
-                    candidate: candidate
-                        .in_source_scope(&root.source_scope_id)
-                        .map_err(|_| "Could not bind a session source.")?,
-                    scope: root.source_scope_id.clone(),
-                    project,
-                    observation,
-                });
-            }
-        }
-        if !current() {
-            return Err("Cloud account changed.".into());
-        }
-        if let Some(after) = page.next_cursor {
-            return Ok((
-                selected,
-                Some(DiscoveryCursor {
-                    root: index,
-                    after: Some(after),
-                }),
-                coverage,
-            ));
-        }
-        if discovered == 512 && index + 1 < policy.roots.len() {
-            return Ok((
-                selected,
-                Some(DiscoveryCursor {
-                    root: index + 1,
-                    after: None,
-                }),
-                coverage,
-            ));
-        }
-    }
-    Ok((selected, None, coverage))
-}
-
-/// Both flags prevent a complete count. Only `blocked` changes upload status.
-#[derive(Default)]
-struct DiscoveryCoverage {
-    blocked: bool,
-    partial: bool,
-}
-
-/// Compare a fresh source generation and bounded metadata digest with the fixed
-/// job hint. This hint never replaces full project admission or capture checks.
-fn candidate_observation(
-    candidate: &Candidate,
-    evidence: &antiburn_cloud_capture::ProjectEvidence,
-    projects: &antiburn_cloud_capture::ProjectSelection,
-) -> Result<String, String> {
-    use sha2::{Digest, Sha256};
-    if candidate.source_kind() == antiburn_cloud_capture::CaptureSourceKind::OpenCodeSqliteV2 {
-        return candidate
-            .opencode_content_digest(&metadata_limits(), projects)
-            .map(|digest| format!("opencode-native-v1:{digest}"))
-            .map_err(|_| "Could not check the approved session's native content.".into());
-    }
-    let observation = source_observation(candidate)?;
-    let bytes = serde_json::to_vec(&(observation, evidence.source_digest()))
-        .map_err(|_| "Could not record a source observation.")?;
-    Ok(Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
-}
-
-/// Read one bounded provider page using stable native keys and fresh source checks.
-pub(super) fn discover_root_page(
-    kind: SourceKind,
-    path: &str,
-    after: Option<&str>,
-    remaining: usize,
-) -> Result<file_sources::Page, String> {
-    if remaining == 0 {
-        return Err("Session discovery is still loading.".into());
-    }
-    provider_page(
-        kind,
-        path,
-        after,
-        Limits {
-            discovery_sessions: remaining,
-            ..Limits::default()
-        },
-    )
-}
-
-/// Limit directory entries and candidate attempts without changing the full inventory.
-pub(super) fn preview_root_candidates(
-    kind: SourceKind,
-    path: &str,
-    candidates: usize,
-    current: &dyn Fn() -> bool,
-) -> Result<Vec<Candidate>, String> {
-    let limits = Limits {
-        discovery_entries: 256,
-        discovery_sessions: candidates,
-        ..metadata_limits()
-    };
-    match kind {
-        SourceKind::CodexJsonl | SourceKind::PiJsonl => {
-            file_sources::preview_candidates(kind, Path::new(path), &limits, current)
-                .map_err(|_| "Could not preview the selected session source.".into())
-        }
-        SourceKind::ClaudeJsonl => antiburn_cloud_capture::preview_claude(Path::new(path), &limits)
-            .map_err(|_| "Could not preview the selected Claude source.".into()),
-        SourceKind::OpenCodeSqliteV2 => {
-            provider_page(kind, path, None, limits).map(|page| page.candidates)
-        }
-    }
-}
-
-fn provider_page(
-    kind: SourceKind,
-    path: &str,
-    after: Option<&str>,
-    limits: Limits,
-) -> Result<file_sources::Page, String> {
-    match kind {
-        SourceKind::ClaudeJsonl => discover_claude_page(Path::new(path), after, &limits)
-            .map(|page| file_sources::Page {
-                candidates: page.candidates,
-                next_cursor: page.next_cursor,
-                partial: false,
-            })
-            .map_err(|_| "Could not list the selected Claude source.".into()),
-        SourceKind::OpenCodeSqliteV2 => discover_opencode_page(Path::new(path), after, &limits)
-            .map(|page| file_sources::Page {
-                candidates: page.candidates,
-                next_cursor: page.next_cursor,
-                partial: false,
-            })
-            .map_err(|_| {
-                "Could not list the selected session source. Check its access and supported format."
-                    .into()
-            }),
-        SourceKind::CodexJsonl | SourceKind::PiJsonl => file_sources::discover_page(
-            kind,
-            Path::new(path),
-            after,
-            &Limits {
-                source_bytes: metadata_limits().source_bytes,
-                ..limits
-            },
-        )
-        .map_err(|_| {
-            "Could not list the selected Codex or Pi source. Check access and source limits.".into()
-        }),
-    }
-}
-
-pub(super) fn discover_root(
-    kind: SourceKind,
-    path: &str,
-    remaining: usize,
-) -> Result<Vec<Candidate>, String> {
-    let limits = Limits {
-        discovery_sessions: remaining.max(1),
-        ..Limits::default()
-    };
-    let candidates = match kind {
-        SourceKind::ClaudeJsonl => discover_claude(Path::new(path), &limits),
-        SourceKind::OpenCodeSqliteV2 => discover_opencode(Path::new(path), &limits),
-        SourceKind::CodexJsonl | SourceKind::PiJsonl => {
-            file_sources::discover_page(kind, Path::new(path), None, &limits).and_then(|page| {
-                if page.next_cursor.is_some() {
-                    Err(antiburn_cloud_capture::Error::Limit)
-                } else {
-                    Ok(page.candidates)
-                }
-            })
-        }
-    }
-    .map_err(
-        |_| "Could not list the selected session source. Check its access and supported format.",
-    )?;
-    if candidates.len() > remaining {
-        return Err("Choose fewer session sources.".into());
-    }
-    Ok(candidates)
-}
-
-/// Use file generations only as scheduling hints. A periodic full reconcile
-/// bounds stale hints; capture still checks admitted handles and exact bytes.
-pub(super) fn source_observation(candidate: &Candidate) -> Result<String, String> {
-    #[cfg(unix)]
-    {
-        use sha2::{Digest, Sha256};
-        use std::os::unix::fs::MetadataExt;
-        let mut paths = vec![candidate.source_path().to_owned()];
-        match candidate.source_kind() {
-            antiburn_cloud_capture::CaptureSourceKind::ClaudeJsonl
-                if candidate.native_agent_id().is_some() =>
-            {
-                paths.push(candidate.source_path().with_extension("meta.json"));
-            }
-            antiburn_cloud_capture::CaptureSourceKind::OpenCodeSqliteV2 => {
-                let mut wal = candidate.source_path().as_os_str().to_owned();
-                wal.push("-wal");
-                paths.push(wal.into());
-            }
-            _ => {}
-        }
-        let mut generations = Vec::new();
-        for (index, path) in paths.iter().enumerate() {
-            match std::fs::symlink_metadata(path) {
-                Ok(metadata) if metadata.is_file() && !metadata.is_symlink() => {
-                    generations.push(Some((
-                        metadata.dev(),
-                        metadata.ino(),
-                        metadata.len(),
-                        metadata.mtime(),
-                        metadata.mtime_nsec(),
-                        metadata.ctime(),
-                        metadata.ctime_nsec(),
-                    )));
-                }
-                Err(error) if index > 0 && error.kind() == std::io::ErrorKind::NotFound => {
-                    generations.push(None)
-                }
-                _ => return Err("Session source metadata is unavailable.".into()),
-            }
-        }
-        let bytes = serde_json::to_vec(&generations)
-            .map_err(|_| "Could not record a source observation.")?;
-        Ok(Sha256::digest(bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = candidate;
-        Err("Session capture is not supported on this platform.".into())
-    }
-}
-
 fn status(
     store: &Store,
     host: &mut capture::Host,
     engine: &Engine,
     state: State,
 ) -> Result<Status, String> {
-    status_for_destination(store, host, engine, state, None)
+    status_for_destination(store, host, engine, state, None, None)
 }
 
+/// Read one destination and refresh its scan counters from the same spool snapshot.
+/// An absent runner leaves scan state unchanged. This does not request upload work.
 fn status_for_destination(
     store: &Store,
     host: &mut capture::Host,
     engine: &Engine,
     state: State,
     team: Option<&str>,
+    runner: Option<&mut Runner>,
 ) -> Result<Status, String> {
     let Some(session) = engine.session() else {
         return Ok(Status {
@@ -2517,18 +2629,30 @@ fn status_for_destination(
     let can_offer_retry = !policy.paused
         && policy.team_grant_id.is_none()
         && !matches!(state, State::ReauthRequired | State::StorageUnavailable);
-    let grants = store
-        .granted_dirs()
-        .map_err(|_| "Could not check folder access.")?;
-    let paths = UploadPaths::new(&grants);
+    let recovery_runner = runner
+        .as_deref()
+        .filter(|_| can_offer_retry && state != State::Paused);
+    status.automatic_recovery_count = recovery_runner.map(|_| 0);
     let mut retryable = Vec::new();
+    let mut pending_upload = false;
     for job in &jobs {
         if !job.allowed(&policy) {
             continue;
         }
         let entry = entries.iter().find(|entry| entry.identity == job.identity);
+        pending_upload |= runner
+            .as_deref()
+            .is_some_and(|runner| runner.has_scheduled_upload(job, entry, state));
+        if recovery_runner
+            .is_some_and(|runner| runner.will_recover_automatically(job, entry, state))
+        {
+            if let Some(count) = &mut status.automatic_recovery_count {
+                *count += 1;
+            }
+            status.queued_count += 1;
+            continue;
+        }
         if can_offer_retry
-            && job_paths_allowed(&policy, &paths, job)
             && saved_retry(job, entry).is_some_and(|retry| {
                 retry != SavedRetry::ClearDelay
                     || matches!(
@@ -2572,32 +2696,28 @@ fn status_for_destination(
     status.retry_available = !retryable.is_empty();
     status.consent_version = Some(policy.consent_version.clone());
     status.policy_revision = Some(policy.revision.clone());
-    status.projects = policy.projects.clone();
+    repository_policy::apply_folder_status(&mut status, &policy);
     status.project_choices = policy.project_choices.clone();
     if team.is_none() {
         (status.accepted_count, status.suppressed_count) = store
             .cloud_sync_outcome_counts(&session.user.id, destination, &session.resource)
             .map_err(|_| "Could not read accepted source state.")?;
     }
-    status.progress.negotiated = true;
-    let mut has_progress = false;
-    for entry in entries {
-        if entry.identity.account_id == session.user.id
-            && entry.identity.destination_id == destination
-            && jobs
-                .iter()
-                .any(|job| job.identity == entry.identity && job.allowed(&policy))
-        {
-            has_progress = true;
-            status.progress.add(
-                entry
-                    .progress()
-                    .map_err(|_| "Could not read saved capture progress.")?,
-            );
-        }
+    let (progress, transfer) = saved_transfer_progress(&policy, &jobs, &entries)?;
+    status.progress = progress;
+    if !policy.paused && matches!(state, State::Ready | State::Syncing) {
+        status.upload_transfer = transfer;
     }
-    if !has_progress {
-        status.progress.negotiated = false;
+    if let Some(runner) = runner {
+        for progress in runner.progress_trackers() {
+            if progress.matches(&policy) && progress.matches_grant(&session.grant_id) {
+                progress.observe_transfers(&policy, &jobs, &entries)?;
+            }
+        }
+        status.storage_known = true;
+        let pending_upload = pending_upload
+            && (status.status != State::Offline || engine.status == super::AuthStatus::SignedIn);
+        runner.update_runtime_progress(&policy, &session.grant_id, pending_upload, &mut status);
     }
     if engine.session().is_none() {
         return Ok(Status {
@@ -2613,10 +2733,8 @@ fn status_for_destination(
 #[tauri::command]
 pub(crate) async fn cloud_sync_status(app: tauri::AppHandle) -> Result<Status, String> {
     let work = app.state::<Controller>().blocking.clone();
-    work.run(Priority::Timed(Duration::from_millis(750)), move || {
-        read_sync_status(&app, true)
-    })
-    .await
+    work.run(Priority::Normal, move || read_sync_status(&app, true))
+        .await
 }
 
 /// Read the saved view under the shared Cloud permit. Device controls do not
@@ -2704,8 +2822,8 @@ fn selected_sources(folders: &[Folder]) -> Result<Vec<SourceSelection>, String> 
     {
         return Err("Choose valid session sources before confirming Cloud sync.".into());
     }
-    let provider_roots = if roots.iter().any(|root| root.source_kind.is_codex_or_pi()) {
-        file_sources::roots()
+    let provider_roots = if roots.iter().any(|root| root.source_kind.is_project_only()) {
+        file_sources::roots().0
     } else {
         Vec::new()
     };
@@ -2715,7 +2833,7 @@ fn selected_sources(folders: &[Folder]) -> Result<Vec<SourceSelection>, String> 
             || root.path.len() > 4096
             || root.path.chars().any(char::is_control)
             || path.canonicalize().ok().as_deref() != Some(path)
-            || (root.source_kind.is_codex_or_pi() && !provider_roots.contains(root))
+            || (root.source_kind.is_project_only() && !provider_roots.contains(root))
             || if root.source_kind.is_directory() {
                 !path.is_dir()
             } else {
@@ -2759,80 +2877,6 @@ fn eligible_team(
         .ok_or_else(|| "The selected team workspace is not available.".into())
 }
 
-/// List bounded recorded project choices only after an explicit native source
-/// selection. This does not grant content consent or create upload jobs.
-#[tauri::command]
-pub(crate) async fn cloud_sync_projects(
-    app: tauri::AppHandle,
-    folders: Vec<Folder>,
-    binding: DestinationBinding,
-) -> Result<Vec<ProjectChoice>, String> {
-    let work = app.state::<Controller>().blocking.clone();
-    work.run(Priority::Normal, move || {
-        let controller = app.state::<Controller>();
-        let generation = controller.account_generation.load(Ordering::Acquire);
-        let current = || controller.account_generation.load(Ordering::Acquire) == generation;
-        let mut engine = controller
-            .engine
-            .lock()
-            .map_err(|_| "Cloud is unavailable.")?;
-        if engine.generation != generation {
-            return Err("Cloud account changed.".into());
-        }
-        let refreshed = engine.refresh(now(), current);
-        if let Err(error) = refreshed { engine.status = error.into(); }
-        super::emit_snapshot(&app, super::snapshot(&app, &engine));
-        refreshed.map_err(|_| "Connect to Cloud before choosing projects.")?;
-        if !engine
-            .session()
-            .is_some_and(|session| binding.matches(session))
-        {
-            return Err("Cloud account changed.".into());
-        }
-        let roots = selected_sources(&folders)?;
-        let mut projects = std::collections::BTreeMap::new();
-        let mut discovered = 0usize;
-        let mut cache = controller.project_cache.lock().map_err(|_| "Project discovery is unavailable.")?;
-        cache.begin_scan();
-        for root in roots {
-            if !current() {
-                return Err("Cloud account changed.".into());
-            }
-            let candidates = discover_root(
-                root.source_kind,
-                &root.path,
-                512usize.saturating_sub(discovered),
-            )?;
-            discovered += candidates.len();
-            for candidate in candidates {
-                if !current() { return Err("Cloud account changed.".into()); }
-                let evidence = cache.evidence(&binding.account_id, &binding.destination_id, &root,
-                    &candidate, &metadata_limits())?.ok_or("Project metadata is still loading. Retry discovery.")?;
-                if !evidence.scan_complete() { return Err("Some project metadata is unreadable. Restore access or use a supported source.".into()); }
-                for project_path in evidence.project_paths().iter().filter_map(|path| path.to_str()) {
-                    let selection = ProjectSelection {
-                        source_kind: root.source_kind,
-                        source_path: root.path.clone(),
-                        project_path: project_path.to_owned(),
-                    };
-                    *projects.entry(selection).or_insert(0u32) += 1;
-                }
-            }
-        }
-        if !current() || engine.session().is_none() {
-            return Err("Cloud account changed.".into());
-        }
-        Ok(projects
-            .into_iter()
-            .map(|(selection, session_count)| ProjectChoice {
-                selection,
-                session_count,
-            })
-            .collect())
-    })
-    .await
-}
-
 /// Persist separate ongoing content consent. The policy binds only selected
 /// native sources and recorded project/CWD directories, never touched files.
 #[tauri::command]
@@ -2849,7 +2893,7 @@ pub(crate) async fn cloud_enable_sync(
     let generation = controller.account_generation.load(Ordering::Acquire);
     let content_generation = controller.sync.generation.load(Ordering::Acquire);
     let result = work
-        .run(Priority::Timed(FOLDER_CONFIRM_ADMISSION_WAIT), move || {
+        .run(Priority::Wait(SYNC_CONTROL_ADMISSION_WAIT), move || {
             let controller = app.state::<Controller>();
             let account_current =
                 || controller.account_generation.load(Ordering::Acquire) == generation;
@@ -2877,16 +2921,12 @@ pub(crate) async fn cloud_enable_sync(
             let personal = engine
                 .session()
                 .is_some_and(|session| binding.matches(session));
-            if consent.selected_sources.len() > MAX_SYNC_SOURCE_ROOTS
-                || check_project_binding_limits(consent.projects.iter()).is_err()
-            {
-                return Err("This selection includes too many folders and linked worktrees. Select fewer folders and try again.".into());
-            }
             if consent.version != ONGOING_CONSENT_VERSION
                 || !consent.full_content
                 || !consent.ongoing
                 || consent.attachments
                 || consent.selected_sources.is_empty()
+                || consent.selected_sources.len() > MAX_SYNC_SOURCE_ROOTS
                 || consent.projects.is_empty()
                 || serde_json::to_vec(&consent.project_choices)
                     .map_err(|_| "Could not read confirmed project choices.")?
@@ -2899,17 +2939,7 @@ pub(crate) async fn cloud_enable_sync(
             }
             consent.selected_sources.sort();
             consent.projects.sort();
-            antiburn_cloud_capture::ProjectSelection::new(
-                consent
-                    .projects
-                    .iter()
-                    .map(|project| &project.project_path)
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .map(|path| Path::new(path).to_owned())
-                    .collect(),
-            )
-            .map_err(|_| "Choose existing project directories without path aliases.")?;
+            validate_project_directories(consent.projects.iter())?;
             let folders = consent
                 .selected_sources
                 .iter()
@@ -2937,16 +2967,15 @@ pub(crate) async fn cloud_enable_sync(
                     destination_id: session.workspace.id.clone(),
                 })
                 .ok_or("The selected workspace connection changed.")?;
-            super::projects::confirm_project_choices(
+            let (_, repository_anchors) = super::projects::confirm_project_choices_with_origins(
                 &store,
                 &mut *controller
-                    .project_listing_cache
-                    .try_lock()
-                    .map_err(|_| super::work::BUSY)?,
+                    .project_cache
+                    .lock()
+                    .map_err(|_| "Project discovery is unavailable.")?,
                 &anchor,
                 &consent.project_choices,
                 &consent.projects.iter().cloned().collect(),
-                &[],
                 &current,
             )?;
             let team = if personal {
@@ -2981,6 +3010,20 @@ pub(crate) async fn cloud_enable_sync(
                 .lock()
                 .map_err(|_| "Session capture is unavailable.")?
                 .configure_limits(capabilities.limits)?;
+            if let Some(move_from) = &consent.move_from {
+                let session = engine
+                    .session()
+                    .filter(|session| anchor.matches(session) && account_current())
+                    .ok_or("The selected workspace connection changed.")?;
+                verify_project_move_to_new_policy(
+                    &store,
+                    session,
+                    &binding.destination_id,
+                    move_from,
+                    &consent.projects,
+                    &repository_anchors,
+                )?;
+            }
             controller
                 .sync
                 .generation
@@ -2996,7 +3039,7 @@ pub(crate) async fn cloud_enable_sync(
                 .filter(|session| session.user.id == consent.account_id && account_current())
                 .ok_or("The selected workspace connection changed.")?;
             let saved = store
-                .save_cloud_sync_policy_for_membership(
+                .save_cloud_sync_policy_with_repositories(
                     (
                         &consent.account_id,
                         &consent.destination_id,
@@ -3008,6 +3051,7 @@ pub(crate) async fn cloud_enable_sync(
                     &roots,
                     &consent.projects,
                     &consent.project_choices,
+                    &repository_anchors,
                     || {
                         account_current()
                             && controller.sync.generation.load(Ordering::Acquire)
@@ -3037,6 +3081,7 @@ pub(crate) async fn cloud_enable_sync(
                 &engine,
                 State::Ready,
                 (!personal).then_some(consent.destination_id.as_str()),
+                None,
             )?;
             let result = if personal {
                 result
@@ -3088,7 +3133,7 @@ pub(crate) async fn cloud_reapprove_team_sync(
         || additions.values().any(Vec::is_empty)
         || additions.values().map(Vec::len).sum::<usize>() > MAX_SYNC_PROJECT_BINDINGS
     {
-        return Err("Choose fewer Team folders and try again.".into());
+        return Err("Reload projects and choose supported Team folders.".into());
     }
     let choices: BTreeMap<_, _> = additions.keys().map(|id| (id.clone(), true)).collect();
     let projects: BTreeSet<_> = additions.into_values().flatten().collect();
@@ -3098,7 +3143,7 @@ pub(crate) async fn cloud_reapprove_team_sync(
     let work = controller.blocking.clone();
     let wake = controller.sync.wake.clone();
     let result = work
-        .run(Priority::Normal, move || {
+        .run(Priority::Wait(SYNC_CONTROL_ADMISSION_WAIT), move || {
             let controller = app.state::<Controller>();
             let account_current =
                 || controller.account_generation.load(Ordering::Acquire) == account_generation;
@@ -3129,31 +3174,22 @@ pub(crate) async fn cloud_reapprove_team_sync(
                 .ok_or("The selected workspace connection changed.")?;
             let store = app.state::<Store>();
             ensure_cloud_setup(&controller.setup_ready, &store)?;
+            let mut repository_anchors = BTreeMap::new();
             if !projects.is_empty() {
-                antiburn_cloud_capture::ProjectSelection::new(
-                    projects
-                        .iter()
-                        .map(|project| &project.project_path)
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
-                        .map(|path| Path::new(path).to_owned())
-                        .collect(),
-                )
-                .map_err(|_| "Choose existing project directories without path aliases.")?;
+                validate_project_directories(projects.iter())?;
                 let anchor = DestinationBinding {
                     account_id: session.user.id.clone(),
                     destination_id: session.workspace.id.clone(),
                 };
-                super::projects::confirm_project_choices(
+                (_, repository_anchors) = super::projects::confirm_project_choices_with_origins(
                     &store,
                     &mut *controller
-                        .project_listing_cache
-                        .try_lock()
-                        .map_err(|_| super::work::BUSY)?,
+                        .project_cache
+                        .lock()
+                        .map_err(|_| "Project discovery is unavailable.")?,
                     &anchor,
                     &choices,
                     &projects,
-                    &[],
                     &current,
                 )?;
                 let capabilities = upload::capabilities(
@@ -3179,7 +3215,7 @@ pub(crate) async fn cloud_reapprove_team_sync(
                     .configure_limits(capabilities.limits)?;
             }
             let saved = store
-                .renew_cloud_team_sync_policy(
+                .renew_cloud_team_sync_policy_with_repositories(
                     (
                         &account_id,
                         &destination_id,
@@ -3189,7 +3225,7 @@ pub(crate) async fn cloud_reapprove_team_sync(
                     ),
                     &expected_policy_revision,
                     &confirmed_paths,
-                    (!projects.is_empty()).then_some((&projects, &choices)),
+                    (!projects.is_empty()).then_some((&projects, &choices, &repository_anchors)),
                     || {
                         current()
                             && engine
@@ -3231,11 +3267,20 @@ pub(crate) async fn cloud_reapprove_team_sync(
 #[tauri::command]
 pub(crate) async fn cloud_set_sync_project(
     app: tauri::AppHandle,
-    change: ProjectChange,
+    mut change: ProjectChange,
 ) -> Result<Status, String> {
-    use super::projects::confirm_project_choices;
+    use super::projects::confirm_project_choices_with_origins;
     use crate::store::cloud_capture::sync::valid_project_path;
 
+    if change.projects.len() > MAX_SYNC_PROJECT_BINDINGS
+        || change.folder_paths.len() > MAX_SYNC_PROJECT_PATHS
+        || change
+            .expected_removals
+            .as_ref()
+            .is_some_and(|removals| removals.len() > MAX_SYNC_PROJECT_BINDINGS)
+    {
+        return Err("Reload projects and choose a supported Cloud project.".into());
+    }
     let group_key = if !change.selected {
         change
             .group_id
@@ -3248,12 +3293,12 @@ pub(crate) async fn cloud_set_sync_project(
         || !group_key
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-        || check_project_binding_limits(change.projects.iter()).is_err()
-        || change.folder_paths.len() > MAX_SYNC_PROJECT_PATHS
         || !change
             .folder_paths
             .iter()
             .all(|path| valid_project_path(path))
+        || (change.selected && change.expected_removals.is_some())
+        || (change.move_from.is_some() && !change.selected)
         || (change.selected && change.projects.is_empty())
     {
         return Err("Reload projects and choose a supported Cloud project.".into());
@@ -3267,10 +3312,10 @@ pub(crate) async fn cloud_set_sync_project(
     } else {
         controller.sync.generation.fetch_add(1, Ordering::AcqRel) + 1
     };
-    let priority = if change.selected {
-        Priority::Timed(FOLDER_CONFIRM_ADMISSION_WAIT)
-    } else {
+    let priority = if !change.selected {
         Priority::Cleanup
+    } else {
+        Priority::Wait(SYNC_CONTROL_ADMISSION_WAIT)
     };
     let result = work
         .run(priority, move || {
@@ -3362,7 +3407,7 @@ pub(crate) async fn cloud_set_sync_project(
             let membership_generation = team.as_ref().map(|(generation, _)| generation.as_str());
             let reapprove = membership_generation
                 .is_some_and(|generation| policy.needs_team_membership(generation));
-            if reapprove && !policy.projects.is_empty() {
+             if reapprove && has_folders(&policy) {
                 return Err("Confirm the saved Team folders before adding more.".into());
             }
             if !current() {
@@ -3372,30 +3417,23 @@ pub(crate) async fn cloud_set_sync_project(
                 .capture
                 .lock()
                 .map_err(|_| "Session capture is unavailable.")?;
-            let (projects, fence, clear_source_hold) = if change.selected {
-                let projects: BTreeSet<_> = change.projects.into_iter().collect();
-                antiburn_cloud_capture::ProjectSelection::new(
-                    projects
-                        .iter()
-                        .map(|project| &project.project_path)
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
-                        .map(|path| Path::new(path).to_owned())
-                        .collect(),
-                )
-                .map_err(|_| "Choose existing project directories without path aliases.")?;
-                let allowed_roots = confirm_project_choices(
+             let mut repository_anchors = BTreeMap::new();
+             let remove_repository = !change.selected && policy.repository_rule_for_group(&change.group_id).is_some();
+             let (projects, fence, clear_source_hold) = if change.selected {
+                let projects: BTreeSet<_> = std::mem::take(&mut change.projects).into_iter().collect();
+                validate_project_directories(projects.iter())?;
+                 let (allowed_roots, verified_anchors) = confirm_project_choices_with_origins(
                     &store,
                     &mut *controller
-                        .project_listing_cache
-                        .try_lock()
-                        .map_err(|_| super::work::BUSY)?,
+                        .project_cache
+                        .lock()
+                        .map_err(|_| "Project discovery is unavailable.")?,
                     &anchor,
                     &[(change.group_id.clone(), true)].into(),
                     &projects,
-                    &policy.projects,
                     &current,
-                )?;
+                 )?;
+                 repository_anchors = verified_anchors;
                 let clear_source_hold = policy.paused
                     && policy.roots.iter().all(|root| {
                         allowed_roots.iter().any(|allowed| {
@@ -3422,6 +3460,13 @@ pub(crate) async fn cloud_set_sync_project(
                     return Err("Cloud does not support the session formats in this folder.".into());
                 }
                 host.configure_limits(capabilities.limits)?;
+                if let Some(move_from) = &change.move_from {
+                    let active = engine
+                        .session()
+                        .filter(|active| active.same_grant(&session))
+                        .ok_or("The selected workspace connection changed.")?;
+                     verify_project_move(&store, active, &binding.destination_id, move_from, &projects, &repository_anchors)?;
+                }
                 controller
                     .sync
                     .generation
@@ -3435,7 +3480,7 @@ pub(crate) async fn cloud_set_sync_project(
                 (projects, content_generation + 1, clear_source_hold)
             } else {
                 (
-                    project_removals(&store, &policy, &change)?,
+                     if remove_repository { BTreeSet::new() } else { project_removals(&policy, &change)? },
                     content_generation,
                     false,
                 )
@@ -3447,7 +3492,9 @@ pub(crate) async fn cloud_set_sync_project(
                         .session()
                         .is_some_and(|session| anchor.matches(session))
             };
-            let saved = if let Some((generation, name)) = team.as_ref().filter(|_| reapprove) {
+             let saved = if remove_repository {
+                 revoke_repository(&store, &policy, &change, &can_commit)
+             } else if let Some((generation, name)) = team.as_ref().filter(|_| reapprove) {
                 let roots = projects
                     .iter()
                     .map(|project| SourceSelection {
@@ -3458,7 +3505,7 @@ pub(crate) async fn cloud_set_sync_project(
                     .into_iter()
                     .collect::<Vec<_>>();
                 let projects = projects.into_iter().collect::<Vec<_>>();
-                store.reapprove_cloud_sync_policy_for_membership(
+                 store.reapprove_cloud_sync_policy_with_repositories(
                     &policy,
                     (
                         &binding.account_id,
@@ -3468,16 +3515,16 @@ pub(crate) async fn cloud_set_sync_project(
                         Some((generation, name)),
                     ),
                     &roots,
-                    &projects,
+                     (&projects, &repository_anchors),
                     &[(change.group_id, true)].into(),
                     can_commit,
                 )
             } else {
-                store.set_cloud_sync_project(
+                 store.set_cloud_sync_project_with_repositories(
                     &policy,
                     &change.group_id,
                     change.selected,
-                    &projects,
+                     (&projects, &repository_anchors),
                     clear_source_hold,
                     can_commit,
                 )
@@ -3497,6 +3544,7 @@ pub(crate) async fn cloud_set_sync_project(
                     &engine,
                     State::Ready,
                     Some(&saved.destination_id),
+                    None,
                 )?;
                 return Ok(emit_status(
                     &app,
@@ -3563,7 +3611,12 @@ fn disable_team_folder(
     {
         return Err("Reload the saved team folder and try turning it off again.".into());
     }
-    let removals = project_removals(store, policy, change)?;
+    if policy.repository_rule_for_group(&change.group_id).is_some() {
+        return revoke_repository(store, policy, change, current).map_err(|_| {
+            "Could not turn off team folder uploads. Reload folders and try again.".into()
+        });
+    }
+    let removals = project_removals(policy, change)?;
     store
         .set_cloud_sync_project(policy, &change.group_id, false, &removals, false, current)
         .map_err(|_| "Could not turn off team folder uploads. Reload folders and try again.".into())
@@ -3571,7 +3624,6 @@ fn disable_team_folder(
 
 /// Remove an exact saved path without access to its provider or Git metadata.
 fn project_removals(
-    store: &Store,
     policy: &Policy,
     change: &ProjectChange,
 ) -> Result<BTreeSet<ProjectSelection>, String> {
@@ -3598,30 +3650,35 @@ fn project_removals(
             &change.group_id,
             &change.folder_paths,
             &policy.projects,
-            &store
-                .granted_dirs()
-                .map_err(|_| "Could not check folder access.")?,
         )?
     };
     if removals.is_empty() {
         return Err("The saved folder changed. Reload it and try again.".into());
     }
+    if let Some(expected) = &change.expected_removals
+        && expected.iter().collect::<BTreeSet<_>>() != removals.iter().collect()
+    {
+        return Err("The saved folder paths changed. Reload folders before moving them.".into());
+    }
     Ok(removals)
 }
 
 /// Change upload admission for every destination on this device. OFF fences
-/// in-flight work before waiting. ON does not retry interrupted captures.
+/// in-flight work before waiting. ON requires the caller's current Personal
+/// connection and does not retry interrupted captures.
 #[tauri::command]
 pub(crate) async fn cloud_set_sync_enabled(
     app: tauri::AppHandle,
     enabled: bool,
+    binding: Option<DestinationBinding>,
 ) -> Result<Status, String> {
     let controller = app.state::<Controller>();
     let work = controller.blocking.clone();
     let wake = controller.sync.wake.clone();
+    let account_generation = controller.account_generation.load(Ordering::Acquire);
     let (priority, expected_pause) = if enabled {
         (
-            Priority::Normal,
+            Priority::Wait(SYNC_CONTROL_ADMISSION_WAIT),
             controller.sync.device_pause.load(Ordering::Acquire),
         )
     } else {
@@ -3630,16 +3687,16 @@ pub(crate) async fn cloud_set_sync_enabled(
     let result = work
         .run(priority, move || {
             let controller = app.state::<Controller>();
-            let pause = &controller.sync.device_pause;
-            if pause.load(Ordering::Acquire) != expected_pause {
-                return Err("Cloud upload controls changed. Try again.".into());
-            }
             let store = app.state::<Store>();
             ensure_cloud_setup(&controller.setup_ready, &store)?;
-            store
-                .set_cloud_device_upload_enabled(enabled)
-                .map_err(|_| "Could not save Cloud upload controls.")?;
-            controller.sync.finish_device_change(expected_pause)?;
+            device_upload::save_switch(
+                &controller,
+                &store,
+                enabled,
+                binding.as_ref(),
+                expected_pause,
+                account_generation,
+            )?;
             let result = read_sync_status(&app, false).unwrap_or_else(|_| Status {
                 status: State::StorageUnavailable,
                 device_upload_enabled: controller
@@ -3668,7 +3725,7 @@ pub(crate) async fn cloud_retry_sync(
 
 /// Start a fresh scan of one workspace's saved folders. This does not change
 /// consent, resume device uploads, retry failed jobs, or clear source outcomes.
-/// The service can reuse unchanged content; local deletion markers still apply.
+/// Skip matching acceptance receipts and keep local deletion markers.
 #[tauri::command]
 pub(crate) async fn cloud_backfill_sync(
     app: tauri::AppHandle,
@@ -3731,7 +3788,7 @@ async fn change_saved_upload_work(
             if policy.paused {
                 return Err("Confirm the changed Cloud folders first.".into());
             }
-            if action == SyncWork::Backfill && policy.projects.is_empty() {
+            if action == SyncWork::Backfill && !has_folders(&policy) {
                 return Err("Save folders before starting backfill.".into());
             }
             let team = if binding.matches(&session) {
@@ -3778,6 +3835,7 @@ async fn change_saved_upload_work(
                     &engine,
                     State::Ready,
                     team.as_ref().map(|(id, _)| id.as_str()),
+                    None,
                 )?;
                 if !still_authorized() {
                     return Err("Cloud upload controls changed.".into());
@@ -3819,13 +3877,14 @@ async fn change_saved_upload_work(
                 ));
             }
             let retried = retry_saved_jobs(&store, host.spool()?, &policy, &still_authorized)?;
-            let mut read_status = |state| {
+            let mut read_status = |state, runner: Option<&mut Runner>| {
                 status_for_destination(
                     &store,
                     &mut host,
                     &engine,
                     state,
                     team.as_ref().map(|(id, _)| id.as_str()),
+                    runner,
                 )
             };
             let result = if let Some(team) = &team {
@@ -3840,7 +3899,7 @@ async fn change_saved_upload_work(
                 {
                     runner.retry_status(&retried, &session.grant_id, read_status)?
                 } else {
-                    read_status(State::Ready)?
+                    read_status(State::Ready, None)?
                 }
             } else {
                 let mut runner = controller
@@ -3910,6 +3969,10 @@ mod scheduler_tests;
 #[cfg(test)]
 #[path = "tests/sync_consent_tests.rs"]
 mod consent_tests;
+
+#[cfg(test)]
+#[path = "tests/sync_capacity_tests.rs"]
+mod capacity_tests;
 
 #[cfg(test)]
 #[path = "tests/sync_workspace_status_integration_tests.rs"]
