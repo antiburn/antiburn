@@ -95,9 +95,16 @@ test("WSL setup bootstraps CA certificates before the HTTPS package snapshot", (
     bootstrap,
     /cat > \/etc\/apt\/sources\.list <<'SOURCES'\ndeb http:\/\/archive\.ubuntu\.com\/ubuntu noble main\nSOURCES/,
   );
-  assert.match(
-    bootstrap,
-    /apt-get -o Acquire::Retries=2 -o APT::Update::Error-Mode=any update/,
+  assert.ok(
+    bootstrap.includes(
+      [
+        "cat > /etc/apt/apt.conf.d/99-antiburn-acceptance <<'APT'",
+        'Acquire::Languages "none";',
+        'Acquire::Retries "2";',
+        "APT",
+        "apt-get -o APT::Update::Error-Mode=any update",
+      ].join("\n"),
+    ),
   );
   assert.match(snapshot, /^cat > \/etc\/apt\/sources\.list <<'SOURCES'\n/);
   assert.deepEqual(
@@ -109,7 +116,7 @@ test("WSL setup bootstraps CA certificates before the HTTPS package snapshot", (
   );
   assert.match(
     snapshot,
-    /SOURCES\napt-get -o Acquire::Retries=2 -o APT::Update::Error-Mode=any update\napt-get install --yes --no-install-recommends curl=8\.5\.0-2ubuntu10\.16 python3=3\.12\.3-0ubuntu2\.1/,
+    /SOURCES\napt-get -o APT::Update::Error-Mode=any update\napt-get install --yes --no-install-recommends curl=8\.5\.0-2ubuntu10\.16 python3=3\.12\.3-0ubuntu2\.1/,
   );
   assert.doesNotMatch(
     setup,
@@ -119,6 +126,7 @@ test("WSL setup bootstraps CA certificates before the HTTPS package snapshot", (
 
 test("WSL setup runs only the named ignored test and removes its own distro", () => {
   assert.match(script, /RUNNER_ENVIRONMENT -ne 'github-hosted'/);
+  assert.match(script, /\$process\.WaitForExit\(600000\)/);
   assert.match(script, /'AntiburnAcceptance-' \+ \[guid\]::NewGuid\(\)/);
   assert.match(script, /wsl\.exe --import \$name .* --version 2/);
   assert.match(
