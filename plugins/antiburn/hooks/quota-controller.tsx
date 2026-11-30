@@ -197,6 +197,7 @@ async function applyAccountResult(
 
 // Only a display read keeps the result as the shown account reading.
 // A limit check updates the backoff but does not replace the display cache.
+// The backoff applies to the account, so a newer native reading does not cancel it.
 function startAccountRequest(
   $: EngineInterface,
   state: typeof accountState,
@@ -206,21 +207,9 @@ function startAccountRequest(
   const promise = (async () => {
     const result = await fetchAccountUsage($)
     const observedAt = await $.clock.now()
-    if (state === accountState) {
-      if (result.status === "ready")
-        state.fiveHourAbsent = result.snapshot.fiveHourAbsent === true
-      else if (result.status === "unsupported") state.fiveHourAbsent ??= false
-      else
-        state.limitsRetryAt = Math.max(
-          state.limitsRetryAt,
-          observedAt + 60_000,
-          retryAfterTime(result.retryAfter, observedAt),
-        )
-    }
-    if (state !== accountState || epoch !== state.epoch) return result
-    if (display) state.lastResult = result
+    if (state !== accountState) return result
     if (result.status === "ready") {
-      if (display) state.snapshot = result.snapshot
+      state.fiveHourAbsent = result.snapshot.fiveHourAbsent === true
       state.failures = 0
       state.nextAttempt = observedAt + 60_000
     } else if (result.status === "error") {
@@ -231,8 +220,12 @@ function startAccountRequest(
       )
       state.limitsRetryAt = Math.max(state.limitsRetryAt, state.nextAttempt)
     } else {
+      state.fiveHourAbsent ??= false
       state.nextAttempt = observedAt + 60_000
     }
+    if (epoch !== state.epoch || !display) return result
+    state.lastResult = result
+    if (result.status === "ready") state.snapshot = result.snapshot
     return result
   })()
   const request = { state, epoch, display, promise }

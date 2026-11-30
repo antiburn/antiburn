@@ -3301,6 +3301,33 @@ test("a rate-limited limit check keeps its backoff when a new reading arrives", 
   expect(fake.requests.length).toBe(2)
 })
 
+test("a rate-limited limit check keeps its backoff for Desktop Refresh", async ($, on) => {
+  const fake = fakeEngine(on)
+  await start($)
+  fake.rateLimits = [{ kind: "seven_day", percentUsed: 7 }]
+  const response = deferred<HttpResponse>()
+  const fetching = deferred<void>()
+  fake.fetch = () => {
+    fetching.resolve()
+    return response.promise
+  }
+  const attaching = $.session.attach({ surface: "desktop", clientId: "desktop:limits" })
+  await fetching.promise
+  // A newer native reading advances the account epoch while the check waits.
+  await measure($, LIMITS)
+  response.resolve({ status: 429, ok: false, headers: { "retry-after": "600" }, text: "" } as HttpResponse)
+  await attaching
+  fake.fetch = undefined
+  fake.response = accountResponse(WEEKLY_ONLY_ACCOUNT)
+  fake.rateLimits = []
+  fake.now += 61_000
+  await $.command.run(command(PLUGIN, "refresh"))
+  expect(fake.requests.length).toBe(1)
+  fake.now += 600_000
+  await $.command.run(command(PLUGIN, "refresh"))
+  expect(fake.requests.length).toBe(2)
+})
+
 test("overlapping limit checks share one account request", async ($, on) => {
   const fake = fakeEngine(on)
   fake.response = accountResponse(WEEKLY_ONLY_ACCOUNT)
