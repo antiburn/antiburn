@@ -85,7 +85,7 @@ In Terminal, press **Ctrl+X**, then **Tab** to focus the usage strip. Use **Tab*
 
 ## Privacy
 
-The public Claude mod reads native host quota measurements first. In Desktop Code, if those readings are empty or unavailable, it can request account usage from Anthropic through Claude Code's authenticated HTTP API. Claude Code keeps the credential; the mod receives an opaque authorization handle.
+The public Claude mod reads native host quota measurements first. In Desktop Code, if those readings are empty or unavailable, it can request account usage from Anthropic through Claude Code's authenticated HTTP API. In Terminal and Claude Desktop’s Code tab, a Weekly reading without a 5-hour reading can also trigger an account usage request to check whether the account has a 5-hour limit. Claude Code keeps the credential; the mod receives an opaque authorization handle.
 
 - No model calls, prompt submissions, usage polling or automatic retry timers.
 - No reading of transcripts, project files, CLI caches or credentials files.
