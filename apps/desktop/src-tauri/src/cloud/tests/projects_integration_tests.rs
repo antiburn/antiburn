@@ -317,6 +317,22 @@ fn matching_clones_and_worktrees_share_review_and_require_current_exact_members(
     assert!(confirm(&full, &[]).is_err());
 }
 
+#[tokio::test]
+async fn repository_metadata_failures_are_shared_only_within_a_pass() {
+    let fixture = Fixture::new();
+    let main = &fixture.project;
+    let mut pass = RepositoryCache::default();
+    assert!(RepositoryCache::read(Some(&mut pass), main).await.is_none());
+
+    git_project(Path::new(main), &["init", "-q"]);
+    assert!(RepositoryCache::read(Some(&mut pass), main).await.is_none());
+    assert!(
+        RepositoryCache::read(Some(&mut RepositoryCache::default()), main)
+            .await
+            .is_some()
+    );
+}
+
 #[test]
 fn repository_metadata_is_shared_per_inventory_pass() {
     let mut fixture = Fixture::new();
