@@ -1,5 +1,6 @@
 use super::*;
 use antiburn_local::discovery::SessionLog;
+use antiburn_local::discovery::agents::claude::with_point_query_fixture_home;
 use antiburn_local::platform::environment::DiscoveryEnvironment;
 
 mod claude_parent_child;
@@ -2664,22 +2665,71 @@ async fn other_vendor_files_publish_from_the_selected_duplicate() {
 
 #[tokio::test]
 async fn missing_claude_desktop_inline_session_uses_only_the_point_query() {
-    let pass = analyze_for_evidence(
-        AgentKind::Claude,
-        "00000000-0000-4000-8000-00000000d351",
-        None,
-        ClaimedSource {
-            path: None,
-            fingerprint: None,
-            generation: 0,
-            inline_claude_desktop: true,
-        },
-        PassSignal::new(),
-        None,
-        None,
+    let home = tempfile::tempdir().unwrap();
+    let pass = with_point_query_fixture_home(
+        home.path(),
+        analyze_for_evidence(
+            AgentKind::Claude,
+            "00000000-0000-4000-8000-00000000d351",
+            None,
+            ClaimedSource {
+                path: None,
+                fingerprint: None,
+                generation: 0,
+                inline_claude_desktop: true,
+            },
+            PassSignal::new(),
+            None,
+            None,
+        ),
     )
     .await;
     assert_eq!(pass.outcome, PassOutcome::SourceMissing);
+}
+
+#[tokio::test]
+async fn claude_desktop_point_query_finds_transcript_and_rejects_manifest_fingerprint() {
+    let fixture = tempfile::tempdir().unwrap();
+    let home = fixture.path();
+    let session_id = "22222222-2222-4222-8222-222222222222";
+    let project = home.join(".claude").join("projects").join("fixture");
+    let transcript = project.join(format!("{session_id}.jsonl"));
+    tokio::fs::create_dir_all(&project).await.unwrap();
+    tokio::fs::write(&transcript, "{}\n").await.unwrap();
+    let manifest = serde_json::json!({
+        "sessionId": "local-session",
+        "cliSessionId": session_id,
+        "cwd": home,
+    });
+
+    let pass = with_point_query_fixture_home(
+        home,
+        analyze_for_evidence(
+            AgentKind::Claude,
+            session_id,
+            None,
+            ClaimedSource {
+                path: None,
+                fingerprint: Some(inline_fingerprint(&manifest.to_string())),
+                generation: 1,
+                inline_claude_desktop: true,
+            },
+            PassSignal::new(),
+            None,
+            None,
+        ),
+    )
+    .await;
+
+    assert_eq!(
+        tokio::fs::canonicalize(pass.analysis.source_path.unwrap())
+            .await
+            .unwrap(),
+        tokio::fs::canonicalize(transcript).await.unwrap()
+    );
+    assert_eq!(pass.outcome, PassOutcome::SourceChanged);
+    assert!(pass.source_fingerprint.is_none());
+    assert!(pass.evidence.is_none());
 }
 
 #[test]

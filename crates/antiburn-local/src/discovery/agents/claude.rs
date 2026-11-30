@@ -30,6 +30,22 @@ use serde::Deserialize;
 
 pub struct ClaudeExplorer;
 
+#[cfg(feature = "test-instrumentation")]
+tokio::task_local! {
+    static POINT_QUERY_FIXTURE_HOME: PathBuf;
+}
+
+#[cfg(feature = "test-instrumentation")]
+#[doc(hidden)]
+pub async fn with_point_query_fixture_home<T>(
+    home: &Path,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    POINT_QUERY_FIXTURE_HOME
+        .scope(home.to_path_buf(), future)
+        .await
+}
+
 const MAX_CLAUDE_JOB_COUNT: usize = 10_000;
 const MAX_CLAUDE_JOB_VALUE_BYTES: usize = 4096;
 
@@ -49,6 +65,11 @@ struct ClaudeForkJobState {
 #[async_trait]
 impl AgentExplorer for ClaudeExplorer {
     async fn discover_recent(&self, now: i64, since_secs: i64) -> Vec<SessionLog> {
+        #[cfg(feature = "test-instrumentation")]
+        assert!(
+            POINT_QUERY_FIXTURE_HOME.try_with(|_| ()).is_err(),
+            "Claude lookup ran full discovery in a point-query test"
+        );
         let home = match home_dir() {
             Some(h) => h,
             None => return Vec::new(),
@@ -82,7 +103,14 @@ impl AgentExplorer for ClaudeExplorer {
     /// at that path, so the caller must still fall back to the full
     /// discover to resolve it to its Inline source.
     async fn direct_session_source(&self, session_id: &str) -> DirectSessionSource {
-        if let Some(home) = home_dir()
+        #[cfg(feature = "test-instrumentation")]
+        let home = POINT_QUERY_FIXTURE_HOME
+            .try_with(PathBuf::clone)
+            .ok()
+            .or_else(home_dir);
+        #[cfg(not(feature = "test-instrumentation"))]
+        let home = home_dir();
+        if let Some(home) = home
             && let Some(path) = locate_transcript_in(&home, session_id).await
         {
             return DirectSessionSource::Found(SessionSource::File(path));
