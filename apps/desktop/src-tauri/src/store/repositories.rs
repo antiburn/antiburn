@@ -292,7 +292,8 @@ fn validate_standalone_exclusion(tx: &rusqlite::Transaction<'_>, path: &str) -> 
     for child in paths {
         if let Some(child) = child?
             && ignored_paths::normalize(&child) != ignored_paths::normalize(path)
-            && ignored_paths::set_contains(&covered, &child)
+            && (crate::repositories::project_path_is_ignored(&covered, &child)
+                || ignored_paths::set_contains(&covered, &child))
         {
             anyhow::bail!("This folder contains other scanned folders. Turn those off first.");
         }
