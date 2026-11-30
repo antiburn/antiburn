@@ -2472,6 +2472,7 @@ fn disabled_scan_root_stays_listed_and_is_excluded_from_discovery() {
 #[test]
 fn a_disabled_session_folder_is_retained_as_a_choice_after_purge() {
     let store = store();
+    // Windows requires a drive or UNC prefix for an absolute path.
     let dir = tempfile::tempdir().unwrap();
     let path = antiburn_local::paths::ignored_paths::normalize(dir.path().to_str().unwrap());
     let mut item = session("folder", 2_000);
@@ -2482,7 +2483,7 @@ fn a_disabled_session_folder_is_retained_as_a_choice_after_purge() {
         vec![(path.clone(), 1, true)]
     );
 
-    store.set_session_folder_enabled(&path, false).unwrap();
+    store.set_session_folder_enabled(&path, false, &[]).unwrap();
     assert_eq!(store.purge_ignored_sessions().unwrap(), 1);
     assert_eq!(
         store.indexed_session_folders().unwrap(),
@@ -2496,7 +2497,7 @@ fn a_disabled_session_folder_is_retained_as_a_choice_after_purge() {
             .contains(&path)
     );
 
-    store.set_session_folder_enabled(&path, true).unwrap();
+    store.set_session_folder_enabled(&path, true, &[]).unwrap();
     assert!(store.indexed_session_folders().unwrap().is_empty());
     assert!(
         !store
@@ -2505,6 +2506,124 @@ fn a_disabled_session_folder_is_retained_as_a_choice_after_purge() {
             .ignored_paths
             .contains(&path)
     );
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn a_session_folder_can_be_excluded_when_its_sessions_use_both_path_spellings() {
+    let store = store();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("project").to_str().unwrap().to_owned();
+    let mut original = session("original", 2_000);
+    original.cwd = Some(path.clone());
+    let mut alternate = session("alternate", 2_000);
+    alternate.cwd = Some(path.to_ascii_uppercase());
+    store.upsert_sessions(&[original, alternate], &[]).unwrap();
+
+    store.set_session_folder_enabled(&path, false, &[]).unwrap();
+    assert_eq!(store.purge_ignored_sessions().unwrap(), 2);
+    assert_eq!(
+        store.indexed_session_folders().unwrap(),
+        vec![(path, 0, false)]
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn exclusions_name_the_nested_folder_when_settings_cannot_show_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory(dir.path()).unwrap();
+    let mut settings = store.settings_snapshot();
+    settings.include_non_repo_folders = true;
+    store.save_settings(&settings).unwrap();
+
+    let parent = dir.path().to_str().unwrap();
+    let child = dir.path().join("CloudStorage").to_str().unwrap().to_owned();
+    let mut standalone = session("standalone", 2_000);
+    standalone.cwd = Some(parent.into());
+    let mut hidden = session("hidden", 2_000);
+    hidden.cwd = Some(child.clone());
+    store.upsert_sessions(&[standalone, hidden], &[]).unwrap();
+    let rows = crate::repositories::list_session_folders(&store)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].repo_root.as_deref(), Some(parent));
+
+    let error = crate::repositories::set_enabled(&store, &rows[0].key, false)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains(&child));
+    assert!(error.to_string().contains("choose a more specific folder"));
+    assert!(store.excluded_session_folders().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn excluding_a_folder_preserves_an_enabled_linked_worktree_without_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("main");
+    let folder = dir.path().join("other");
+    let linked = folder.join("linked");
+    std::fs::create_dir(&main).unwrap();
+    std::fs::create_dir(&folder).unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&main)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    git(&["init", "--quiet"]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.test",
+        "commit",
+        "--allow-empty",
+        "--no-gpg-sign",
+        "-m",
+        "Initial commit",
+    ]);
+    git(&["worktree", "add", "--detach", linked.to_str().unwrap()]);
+    let root = git(&["rev-parse", "--show-toplevel"]).trim().to_owned();
+
+    let store = Store::open_in_memory(dir.path()).unwrap();
+    let mut settings = store.settings_snapshot();
+    settings.include_non_repo_folders = true;
+    store.save_settings(&settings).unwrap();
+    let path = folder.to_str().unwrap();
+    let mut item = session("standalone", 2_000);
+    item.cwd = Some(path.into());
+    store.upsert_sessions(&[item], &[]).unwrap();
+    store
+        .replace_repositories(&[RepositoryRecord {
+            key: root.clone(),
+            repo_name: "main".into(),
+            full_name: "avery/main".into(),
+            status: "accessible".into(),
+            repo_root: Some(root),
+            suspected_path: None,
+            worktree_count: 2,
+            session_count: 0,
+            wsl_distro: None,
+            enabled: true,
+        }])
+        .unwrap();
+
+    let error = crate::repositories::set_enabled(&store, &format!("session-folder:{path}"), false)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("uses the worktree"));
+    assert!(error.to_string().contains("linked"));
+    assert!(store.excluded_session_folders().unwrap().is_empty());
+    assert!(store.repositories().unwrap()[0].enabled);
 }
 
 #[test]
