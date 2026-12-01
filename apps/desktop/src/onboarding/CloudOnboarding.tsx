@@ -252,6 +252,7 @@ export function CloudOnboarding({
         ? editedDestinations.get(id) !== null
         : savedDestinations.has(id),
     ).length
+  const savedOnly = !hasFolderEdits && selectedProjects.length === 0 && selectedFolders > 0
   const selectionNeedsReview = session.onboardingSelectionNeedsReview
   const needsWorkspaceChoice = selectedProjects.some((group) => !projects?.targets?.[group.id])
   const selectedWorkspaceIds = [
@@ -456,6 +457,14 @@ export function CloudOnboarding({
   }
   const saveFolderChoices = async () => {
     if (submittedEdits.current.size) return
+    if (savedOnly) {
+      if (
+        !session.continueWithSavedFolders(value) &&
+        session.getSnapshot().screen === "folders"
+      )
+        setFolderSaveError("Check your folder choices and try again.")
+      return
+    }
     if (!hasFolderEdits) {
       const confirmedRevision = choiceRevision.current
       const submitted = new Map(
@@ -953,17 +962,18 @@ export function CloudOnboarding({
                     !value.cloud.identity ||
                     value.cloud.destination?.kind !== "personal" ||
                     !value.cloud.destination.id ||
-                    !projects?.loaded ||
-                    cloudUploadStatusUnknown(value.ongoing) ||
-                    projects.loading ||
-                    projects.scopeInvalid ||
-                    !!projects.error ||
-                    (hasFolderEdits
-                      ? editUnavailable
-                      : needsWorkspaceChoice ||
-                        workspaceUnavailable ||
-                        selectionNeedsReview ||
-                        selectedFolders === 0)
+                    (!savedOnly &&
+                      (!projects?.loaded ||
+                        cloudUploadStatusUnknown(value.ongoing) ||
+                        projects.loading ||
+                        projects.scopeInvalid ||
+                        !!projects.error ||
+                        (hasFolderEdits
+                          ? editUnavailable
+                          : needsWorkspaceChoice ||
+                            workspaceUnavailable ||
+                            selectionNeedsReview ||
+                            selectedFolders === 0)))
                   }
                   aria-busy={startingSync || savingFolderEdits || undefined}
                   aria-describedby={[

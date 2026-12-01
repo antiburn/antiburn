@@ -595,11 +595,11 @@ it("does not treat a previously checked folder as a new Personal choice", async 
   expect(ongoing.enable).not.toHaveBeenCalled()
 })
 
-it("reopens an active Personal destination without saving folder choices", async () => {
+it("continues with a saved destination while workspace refresh is pending", async () => {
   const { port, ongoing, emit } = cloudProjectFixture()
   emit({ syncEnabled: true })
   port.workspaces = vi.fn(async () => [personal, team])
-  ongoing.status.mockResolvedValueOnce(
+  ongoing.status.mockResolvedValue(
     ongoingStatus({
       status: "ready",
       projects: projectGroup().projects,
@@ -607,8 +607,14 @@ it("reopens an active Personal destination without saving folder choices", async
       projectChoices: { studio: true },
     }),
   )
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
   render(
-    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+    <CloudOnboarding
+      session={session}
+      analytics={false}
+      onBack={vi.fn()}
+      onComplete={vi.fn()}
+    />,
   )
   const picker = await screen.findByRole("combobox", { name: /Sync destination for Studio/ })
   await waitFor(() => expect(picker).toHaveValue(personal.id))
@@ -617,10 +623,21 @@ it("reopens an active Personal destination without saving folder choices", async
     picker.closest(".cloud-folder-row")?.querySelector("[data-selected=true]"),
   ).not.toBeNull()
   expect(screen.getByText("1 folder selected")).toBeVisible()
+  let finishRefresh!: (workspaces: [typeof personal, typeof team]) => void
+  vi.mocked(port.workspaces!).mockReturnValueOnce(
+    new Promise((resolve) => {
+      finishRefresh = resolve
+    }),
+  )
+  act(() => {
+    void session.retryFolderScope()
+  })
+  await waitFor(() => expect(port.workspaces).toHaveBeenCalledTimes(2))
   const start = screen.getByRole("button", { name: "Start syncing" })
   expect(start).toBeEnabled()
   fireEvent.click(start)
   expect(await screen.findByRole("button", { name: "Done" })).toBeEnabled()
+  await act(async () => finishRefresh([personal, team]))
   expect(ongoing.enable).not.toHaveBeenCalled()
   expect(ongoing.setProject).not.toHaveBeenCalled()
   expect(ongoing.setEnabled).not.toHaveBeenCalled()

@@ -198,21 +198,16 @@ export function createFolderRouteWriter(session: FolderRouteSession) {
     return true
   }
 
-  /** Finish setup with the existing rules after the caller checks the account and folder read. */
+  /** Finish setup with the current account's saved rules while discovery runs. */
   function continueWithSavedFolders() {
-    const { ongoing, projects, teamStatuses } = session.getSnapshot()
-    if (!projects?.groups.some(({ id }) => session.hasSavedProject(id))) return
-    const team = !ongoing?.projects.length
-      ? Object.values(teamStatuses ?? {}).find(
-          (policy) =>
-            policy.storageKnown &&
-            policy.projects.length > 0 &&
-            (policy.status === "ready" || policy.status === "syncing"),
-        )
-      : undefined
+    const { ongoing, teamStatuses } = session.getSnapshot()
+    const saved = [ongoing, ...Object.values(teamStatuses ?? {})].find(
+      (policy) => policy?.projects.length,
+    )
+    if (!saved) return false
     session.recordStart()
     session.finishRead()
-    return completeOnboarding(team)
+    return completeOnboarding(saved === ongoing ? undefined : saved)
   }
 
   /** Keep a failed route staged and skip routes already confirmed. */

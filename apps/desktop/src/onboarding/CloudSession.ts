@@ -1293,6 +1293,14 @@ export class CloudSession {
     )
   }
 
+  /** Finish setup with saved rules without relying on a discovery revision. */
+  continueWithSavedFolders = (context: CloudViewSnapshot) =>
+    this.snapshot.screen === "folders" &&
+    !this.snapshot.busy &&
+    this.snapshot.cloud.captureEnabled &&
+    this.folderWriteScope(context, false)?.current() &&
+    this.folderRouteWriter.continueWithSavedFolders()
+
   settingsFolderDestinations(id: string, context = this.snapshot): string[] {
     const group = this.projectPages?.groups.find((item) => item.id === id)
     const policies = Object.entries(context.teamStatuses ?? {})
@@ -1481,11 +1489,10 @@ export class CloudSession {
       !this.snapshot.cloud.captureEnabled ||
       !projects ||
       (!settings && (projects.preview || this.onboardingSelectionNeedsReview)) ||
-      !this.projectReader.canUseChoices
+      !this.projectReader.canUseChoices ||
+      !selected.length
     )
       return
-    if (!selected.length)
-      return settings ? undefined : this.folderRouteWriter.continueWithSavedFolders()
     const groups = projects.groups.filter(
       (group) => group.captureSupported && choicesForStart[group.id],
     )

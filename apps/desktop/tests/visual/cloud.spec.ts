@@ -1044,7 +1044,7 @@ test("onboarding counts saved folders and can start without edits", async ({ pag
   await expect(page.getByText("2 folders selected", { exact: true })).toBeVisible()
   const start = page.getByRole("button", { name: "Start syncing" })
   await expect(start).toBeEnabled()
-  await start.press("Enter")
+  await start.click()
   await expect(page.getByRole("button", { name: "Done" })).toBeEnabled()
 })
 
