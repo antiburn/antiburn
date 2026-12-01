@@ -227,7 +227,9 @@ export function createFolderMove(session: FolderMoveSession) {
         groupId: id,
         selected: false,
         projects: [],
-        folderPaths: [...new Set([group.path, ...group.folderPaths])],
+        folderPaths: group.repositoryWide
+          ? []
+          : [...new Set([group.path, ...group.folderPaths])],
         expectedPolicyRevision: sourceRevision,
         expectedRemovals,
       })
@@ -259,7 +261,7 @@ export function createFolderMove(session: FolderMoveSession) {
               groupId: id,
               selected: true,
               projects,
-              folderPaths: group.folderPaths,
+              folderPaths: group.repositoryWide ? [] : group.folderPaths,
               expectedPolicyRevision: targetPolicy.policyRevision,
               moveFrom,
             })

@@ -391,7 +391,10 @@ it("moves only the repository when an exact rule shares its saved anchor", async
         projectGroup({
           id,
           path: checkout,
-          folderPaths: [checkout],
+          folderPaths: [
+            checkout,
+            ...Array.from({ length: 140 }, (_, index) => `/Example/worktrees/Studio-${index}`),
+          ],
           projects: [project],
           repositoryWide: true,
         }),
@@ -436,7 +439,7 @@ it("moves only the repository when an exact rule shares its saved anchor", async
       groupId: id,
       selected: false,
       projects: [],
-      folderPaths: [checkout],
+      folderPaths: [],
       expectedPolicyRevision: "repo-before",
       expectedRemovals: [anchor],
     })
@@ -446,6 +449,7 @@ it("moves only the repository when an exact rule shares its saved anchor", async
         destinationId: team,
         selected: true,
         projects: [project],
+        folderPaths: [],
         moveFrom: { destinationId: personal, policyRevision: "repo-removed" },
       }),
     )

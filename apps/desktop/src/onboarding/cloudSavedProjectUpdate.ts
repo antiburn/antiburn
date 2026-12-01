@@ -286,16 +286,22 @@ export function createSavedProjectUpdate({
         : supportedSelections(group)
       if (!projects.length) return
     }
+    // Repository writes use the group ID and source anchors. Only exact rules need the listed paths.
+    const repositoryRule = selected
+      ? group?.repositoryWide
+      : policy.repositoryGroupIds?.includes(id)
     const folderPaths =
       exactStopPath !== undefined
         ? [exactStopPath]
-        : group
-          ? selected
-            ? group.folderPaths
-            : [...new Set([group.path, ...group.folderPaths])]
-          : savedFolder
-            ? [savedFolder.path]
-            : []
+        : repositoryRule
+          ? []
+          : group
+            ? selected
+              ? group.folderPaths
+              : [...new Set([group.path, ...group.folderPaths])]
+            : savedFolder
+              ? [savedFolder.path]
+              : []
     const generation = getGeneration()
     const authority = getAuthority()
     const currentGeneration = () => generation !== undefined && generation === getGeneration()

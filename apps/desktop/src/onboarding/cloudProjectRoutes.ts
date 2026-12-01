@@ -165,7 +165,7 @@ export function createFolderRouteWriter(session: FolderRouteSession) {
         groupId: group.id,
         selected: true,
         projects: selected,
-        folderPaths: member.folderPaths,
+        folderPaths: member.repositoryWide ? [] : member.folderPaths,
         expectedPolicyRevision: policy.policyRevision,
       })
       if (!stillBound()) return
