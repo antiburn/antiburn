@@ -98,7 +98,7 @@ it("returns from folders to sign-in when the account needs reauthentication", as
   act(() => emit({ status: "reauth_required" }))
   expect(screen.getByRole("button", { name: "Sign in with GitHub" })).toBeEnabled()
   act(() => emit({ status: "signed_in" }))
-  expect(screen.getByRole("heading", { name: "You’re signed in to antiburn" })).toBeFocused()
+  expect(screen.getByRole("heading", { name: "You’re signed in to antiburn" })).toHaveFocus()
   expect(screen.getByRole("button", { name: "Continue to folders" })).toBeEnabled()
   expect(onBack).not.toHaveBeenCalled()
   expect(port.save).not.toHaveBeenCalled()

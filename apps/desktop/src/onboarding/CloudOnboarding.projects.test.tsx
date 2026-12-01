@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { expect, it, vi } from "vitest"
 import type { CloudOngoingStatus, CloudWorkspace } from "../lib/cloud"
 import { CloudOnboarding } from "./CloudOnboarding"
+import { CloudSession } from "./CloudSession"
 import {
   cloudProjectFixture,
   ongoingStatus,
@@ -137,7 +138,7 @@ it.each([false, true])(
   },
 )
 
-it("shows only selectable folders and puts the matching Team first", async () => {
+it("orders folders by name and path even when refresh changes their arrival order", async () => {
   const { port, ongoing } = cloudProjectFixture()
   const anchor = projectGroup().projects[0]!
   const source = { sourceKind: anchor.sourceKind, path: anchor.sourcePath }
@@ -156,6 +157,7 @@ it("shows only selectable folders and puts the matching Team first", async () =>
       group("Zulu"),
       group("Hidden", false),
       group("Alpha"),
+      { ...group("Alpha"), id: "second-alpha", path: "/Example/second/Alpha" },
       {
         ...group("Studio"),
         githubOrganization: "example-org",
@@ -168,8 +170,14 @@ it("shows only selectable folders and puts the matching Team first", async () =>
   port.ongoing!.previewGroups = vi.fn(async () => ({ ...listing, groups: [] }))
   port.workspaces = vi.fn(async () => [personal, workspace])
   ongoing.groups.mockResolvedValue(listing)
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
   render(
-    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+    <CloudOnboarding
+      session={session}
+      analytics={false}
+      onBack={vi.fn()}
+      onComplete={vi.fn()}
+    />,
   )
 
   const picker = await screen.findByRole("combobox", {
@@ -180,13 +188,19 @@ it("shows only selectable folders and puts the matching Team first", async () =>
     screen.getByRole("button", { name: "Example Team GitHub organization for Studio" }),
   ).toBeVisible()
   expect(screen.queryByText("Hidden")).not.toBeInTheDocument()
-  expect(
-    screen.getAllByRole("combobox").map((choice) => choice.getAttribute("aria-label")),
-  ).toEqual([
-    "Sync destination for Studio: /Example/Studio",
+  const labels = () =>
+    screen.getAllByRole("combobox").map((choice) => choice.getAttribute("aria-label"))
+  const expected = [
     "Sync destination for Alpha: /Example/Alpha",
+    "Sync destination for Alpha: /Example/second/Alpha",
+    "Sync destination for Studio: /Example/Studio",
     "Sync destination for Zulu: /Example/Zulu",
-  ])
+  ]
+  expect(labels()).toEqual(expected)
+  ongoing.groups.mockResolvedValue({ ...listing, groups: listing.groups.toReversed() })
+  await act(async () => session.loadProjects())
+  expect(labels()).toEqual(expected)
+  expect(screen.getByRole("combobox", { name: /Sync destination for Studio/ })).toBe(picker)
   expect(ongoing.enable).not.toHaveBeenCalled()
 })
 
@@ -229,10 +243,12 @@ it("keeps the folder byline and recognizes a saved repository at a new checkout"
       }),
     ),
   )
-  expect(await screen.findByText(/Sync is already set up for Personal workspace/)).toBeVisible()
+  const saved = screen.getByRole("combobox", { name: `Sync destination for Studio: ${path}` })
+  expect(saved).toHaveValue(personal.id)
+  expect(saved).toBeDisabled()
   expect(
-    screen.queryByRole("combobox", { name: `Sync destination for Studio: ${path}` }),
-  ).not.toBeInTheDocument()
+    saved.closest(".cloud-folder-row")?.querySelector("[data-selected=true]"),
+  ).not.toBeNull()
   expect(screen.getByRole("button", { name: "Start syncing" })).toBeDisabled()
   expect(ongoing.enable).not.toHaveBeenCalled()
   expect(ongoing.setProject).not.toHaveBeenCalled()
@@ -433,9 +449,9 @@ it("confirms a mixed draft and retries only the folder route that failed", async
     2,
     expect.objectContaining({ destinationId: team.id, projects: [docsProject] }),
   )
-  expect(
-    screen.queryByRole("combobox", { name: /Sync destination for Studio/ }),
-  ).not.toBeInTheDocument()
+  const savedPicker = screen.getByRole("combobox", { name: /Sync destination for Studio/ })
+  expect(savedPicker).toHaveValue(personal.id)
+  expect(savedPicker).toBeDisabled()
   expect(screen.getByRole("combobox", { name: /Sync destination for Docs/ })).toHaveValue(
     team.id,
   )
@@ -551,10 +567,65 @@ it("shows the saved Personal destination without offering to move the folder", a
   render(
     <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
   )
-  expect(await screen.findByText(/Sync is already set up for Personal workspace/)).toBeVisible()
-  expect(screen.queryByRole("combobox")).not.toBeInTheDocument()
+  const picker = await screen.findByRole("combobox", { name: /Sync destination for Studio/ })
+  await waitFor(() => expect(picker).toHaveValue(personal.id))
+  expect(picker).toBeDisabled()
+  expect(
+    picker.closest(".cloud-folder-row")?.querySelector("[data-selected=true]"),
+  ).not.toBeNull()
   expect(screen.getByRole("button", { name: "Start syncing" })).toBeDisabled()
   expect(ongoing.enable).not.toHaveBeenCalled()
+})
+
+it("keeps the saved Team destination when starting another folder in Personal", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const saved = projectGroup()
+  const folder = projectGroup({
+    id: "local",
+    label: "Local",
+    path: "/Example/Local",
+    folderPaths: ["/Example/Local"],
+    projects: [{ ...saved.projects[0]!, projectPath: "/Example/Local" }],
+  })
+  ongoing.groups.mockResolvedValue({
+    groups: [saved, folder],
+    sourceRoots: [
+      { sourceKind: saved.projects[0]!.sourceKind, path: saved.projects[0]!.sourcePath },
+    ],
+    nextCursor: null,
+    partial: false,
+  })
+  port.workspaces = vi.fn(async () => [personal])
+  ongoing.status.mockResolvedValue(
+    ongoingStatus({
+      teamStatuses: [
+        ongoingStatus({
+          status: "ready",
+          destinationId: team.id,
+          workspaceName: team.name,
+          consentVersion: "desktop-project-sync-v1",
+          projects: saved.projects,
+        }),
+      ],
+    }),
+  )
+  render(
+    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+  )
+  const savedPicker = await screen.findByRole("combobox", {
+    name: /Sync destination for Studio/,
+  })
+  await waitFor(() => expect(savedPicker).toHaveValue(team.id))
+  expect(savedPicker).toBeDisabled()
+  expect(savedPicker).toHaveDisplayValue(team.name)
+  const next = screen.getByRole("combobox", { name: /Sync destination for Local/ })
+  fireEvent.change(next, { target: { value: personal.id } })
+  fireEvent.click(screen.getByRole("button", { name: "Start syncing" }))
+  await waitFor(() => expect(ongoing.enable).toHaveBeenCalledOnce())
+  expect(ongoing.enable).toHaveBeenCalledWith(
+    expect.objectContaining({ destinationId: personal.id, projects: folder.projects }),
+  )
+  expect(ongoing.setProject).not.toHaveBeenCalled()
 })
 
 it("lets older servers add an explicit Personal choice with the one-workspace switch", async () => {

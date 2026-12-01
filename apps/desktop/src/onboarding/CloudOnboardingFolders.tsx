@@ -24,7 +24,7 @@ import { detectPlatform } from "../lib/platform"
 
 const chooseWorkspace = ":choose-workspace"
 
-/** Use the same unambiguous team match for ordering and the organization badge. */
+/** Find the one Team workspace that matches the GitHub organization. */
 export function matchingCloudTeam(
   githubOrganization: string | undefined,
   workspaces: readonly CloudWorkspace[] | undefined,
@@ -38,21 +38,16 @@ export function matchingCloudTeam(
   return matches?.length === 1 ? matches[0] : undefined
 }
 
-/** Order the completed folder list for display. Consent uses the original order. */
-export function orderOnboardingProjectGroups(
-  groups: readonly CloudProjectGroup[],
-  workspaces: readonly CloudWorkspace[] | undefined,
-): CloudProjectGroup[] {
-  const matched: CloudProjectGroup[] = []
-  const others: CloudProjectGroup[] = []
-  for (const group of groups) {
-    const bucket = matchingCloudTeam(group.githubOrganization, workspaces) ? matched : others
-    bucket.push(group)
-  }
-  const names = new Intl.Collator(undefined, { sensitivity: "base" })
-  const compare = (a: CloudProjectGroup, b: CloudProjectGroup) =>
-    names.compare(a.name, b.name) || a.path.localeCompare(b.path) || a.id.localeCompare(b.id)
-  return [...matched.sort(compare), ...others.sort(compare)]
+const folderNames = new Intl.Collator(undefined, { sensitivity: "base" })
+
+/** Keep existing rows in order when discovery adds a page or refreshes workspace access. */
+export function orderOnboardingProjectGroups(groups: readonly CloudProjectGroup[]) {
+  return [...groups].sort(
+    (a, b) =>
+      folderNames.compare(a.name, b.name) ||
+      (a.path < b.path ? -1 : a.path > b.path ? 1 : 0) ||
+      (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+  )
 }
 
 /** Label a scan count without implying that the scan covered the whole folder. */
@@ -316,14 +311,6 @@ export function CloudFolderSyncControl({
   )
 }
 
-/** Distinguish workspace types, even when their names match. */
-export function cloudWorkspaceLabel({ kind, name }: Pick<CloudWorkspace, "kind" | "name">) {
-  if (kind === "team") return `Team workspace: ${name}`
-  return name.trim().toLowerCase() === "personal"
-    ? "Personal workspace"
-    : `Personal workspace: ${name}`
-}
-
 function cloudFolderDestinationLabel({ kind, name }: CloudWorkspace) {
   if (kind === "personal") return "Personal"
   return name.trim().toLowerCase() === "personal" ? `${name} (Team)` : name
@@ -444,8 +431,8 @@ export function CloudProjectFolders({
   workspaces?: readonly CloudWorkspace[] | undefined
   destinationId?: string | undefined
   targets?: Readonly<Record<string, string>> | undefined
-  /** Name the saved destination for folders outside the onboarding batch. */
-  savedDestinations?: ReadonlyMap<string, string>
+  /** Show saved destinations without adding them to the onboarding batch. */
+  savedDestinations?: ReadonlyMap<string, { id: string; label?: string }>
   suggestedProjectIds?: ReadonlySet<string> | undefined
   checkingMore?: boolean
   onCheckingMoreVisibility?: (visible: boolean) => void
@@ -494,13 +481,14 @@ export function CloudProjectFolders({
         {groups.length ? (
           groups.map((group) => {
             const descriptionId = `cloud-folder-${encodeURIComponent(group.id)}`
-            const target = targets?.[group.id]
+            const savedDestination = savedDestinations?.get(group.id)
+            const target = savedDestination?.id ?? targets?.[group.id]
             const unavailable =
               !!target && !workspaces?.some((workspace) => workspace.id === target)
-            const showPicker = !!destinationId
-            const selected = choices[group.id] ?? !showPicker
+            const pickerDestinationId = destinationId ?? savedDestination?.id
+            const showPicker = !!pickerDestinationId
+            const selected = !!savedDestination || (choices[group.id] ?? !showPicker)
             const unverified = group.discoveryStale || group.groupingComplete === false
-            const savedDestination = savedDestinations?.get(group.id)
             return (
               <div key={group.id} className="cloud-folder-row cloud-folder-project-row">
                 <SessionFolderIdentity
@@ -514,46 +502,46 @@ export function CloudProjectFolders({
                   }
                   autoSelected={suggestedProjectIds?.has(group.id) ?? false}
                 />
-                {savedDestination ? (
-                  <span className="cloud-folder-destination type-callout text-onboarding-muted">
-                    {(group.cloneCount ?? 0) > 1
-                      ? `This group has saved sync settings for ${savedDestination}. Manage them in Settings.`
-                      : `Sync is already set up for ${savedDestination}. Manage it in Settings.`}
+                <div className="cloud-folder-destination cloud-folder-picker relative">
+                  <span
+                    className="cloud-folder-selection-check pointer-events-none absolute inset-y-0 left-0 grid w-3.5 place-items-center text-brand"
+                    data-selected={
+                      !!savedDestination ||
+                      (selected && !unverified && !unavailable && group.captureSupported)
+                    }
+                    aria-hidden
+                  >
+                    <Check size={14} />
                   </span>
-                ) : (
-                  <div className="cloud-folder-destination cloud-folder-picker relative">
-                    <span
-                      className="cloud-folder-selection-check pointer-events-none absolute inset-y-0 left-0 grid w-3.5 place-items-center text-brand"
-                      data-selected={
-                        selected && !unverified && !unavailable && group.captureSupported
-                      }
-                      aria-hidden
-                    >
-                      <Check size={14} />
-                    </span>
-                    <CloudFolderSyncControl
-                      label={`${showPicker ? "Sync destination for" : "Sync"} ${group.name}: ${group.path}`}
-                      descriptionId={descriptionId}
-                      selected={
-                        !unverified &&
+                  <CloudFolderSyncControl
+                    label={`${showPicker ? "Sync destination for" : "Sync"} ${group.name}: ${group.path}`}
+                    descriptionId={descriptionId}
+                    selected={
+                      !!savedDestination ||
+                      (!unverified &&
                         selected &&
-                        (!showPicker || group.captureSupported === true)
-                      }
-                      disabled={
-                        disabled || unverified || (showPicker && !group.captureSupported)
-                      }
-                      workspaces={workspaces}
-                      destinationId={destinationId}
-                      selectedWorkspace={target}
-                      showSelectedWorkspaceLabel
-                      forceWorkspacePicker
-                      needsWorkspaceChoice={
-                        showPicker && selected && group.captureSupported === true && !target
-                      }
-                      onSelect={(enabled, workspace) => onSelect(group.id, enabled, workspace)}
-                    />
-                  </div>
-                )}
+                        (!showPicker || group.captureSupported === true))
+                    }
+                    disabled={
+                      !!savedDestination ||
+                      disabled ||
+                      unverified ||
+                      (showPicker && !group.captureSupported)
+                    }
+                    workspaces={workspaces}
+                    destinationId={pickerDestinationId}
+                    selectedWorkspace={target}
+                    selectedWorkspaceLabel={savedDestination?.label}
+                    showSelectedWorkspaceLabel
+                    forceWorkspacePicker
+                    needsWorkspaceChoice={
+                      showPicker && selected && group.captureSupported === true && !target
+                    }
+                    onSelect={(enabled, workspace) => {
+                      if (!savedDestination) onSelect(group.id, enabled, workspace)
+                    }}
+                  />
+                </div>
               </div>
             )
           })

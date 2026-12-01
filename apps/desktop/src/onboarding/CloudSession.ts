@@ -795,9 +795,9 @@ export class CloudSession {
       !!projects.error ||
       this.snapshot.busy ||
       !group ||
+      this.hasSavedProject(id, settings) ||
       (selected &&
         (!group.captureSupported ||
-          this.hasSavedProject(id, settings) ||
           (target &&
             target !== binding.destinationId &&
             !projects.workspaces?.some(({ id, kind }) => id === target && kind === "team"))))

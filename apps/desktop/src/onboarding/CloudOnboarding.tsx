@@ -18,11 +18,7 @@ import {
   cloudOngoingStatusMessage,
   cloudUploadStatusUnknown,
 } from "./CloudSession"
-import {
-  CloudProjectFolders,
-  cloudWorkspaceLabel,
-  orderOnboardingProjectGroups,
-} from "./CloudOnboardingFolders"
+import { CloudProjectFolders, orderOnboardingProjectGroups } from "./CloudOnboardingFolders"
 import { changeFolderWithFocus } from "./cloudFolderFocus"
 import { cloudCaptureUnsupported, cloudDiscoveryRetryMessage } from "./cloudProjectScope"
 import { cloudAccountCleanupPending, cloudSignOutBeforeSignIn } from "./cloudSessionState"
@@ -163,23 +159,31 @@ export function CloudOnboarding({
   const workspaces = projects?.workspaces ?? (personalDestination ? [personalDestination] : [])
   const hasWorkspaceChoice = workspaces.length > 1
   const savedTeamPolicies = Object.values(value.teamStatuses ?? {})
-  const savedDestinations = new Map<string, string>()
+  const savedDestinations = new Map<string, { id: string; label?: string }>()
   for (const group of projects?.groups ?? []) {
+    const saved: { id: string; label?: string }[] = []
     if (personalDestination && session.projectHasSavedPermission(group.id, value.ongoing)) {
-      savedDestinations.set(group.id, cloudWorkspaceLabel(personalDestination))
-      continue
+      saved.push({ id: personalDestination.id, label: "Personal" })
     }
-    const policy = savedTeamPolicies.find((team) =>
-      session.projectHasSavedPermission(group.id, team),
-    )
-    if (policy) {
-      const team = workspaces.find((workspace) => workspace.id === policy.destinationId)
-      savedDestinations.set(group.id, team ? cloudWorkspaceLabel(team) : "Team workspace")
+    for (const policy of savedTeamPolicies) {
+      if (policy.destinationId && session.projectHasSavedPermission(group.id, policy))
+        saved.push({
+          id: policy.destinationId,
+          label: policy.workspaceName ?? "Team workspace",
+        })
+    }
+    if (saved.length > 1) {
+      savedDestinations.set(group.id, { id: ":saved-workspaces", label: "Multiple workspaces" })
+    } else if (saved[0]) {
+      savedDestinations.set(group.id, saved[0])
     }
   }
   const selectableGroups = projects?.groups.filter((group) => group.captureSupported) ?? []
   const visibleGroups =
-    projects?.groups.filter((group) => group.captureSupported || group.previouslyEligible) ?? []
+    projects?.groups.filter(
+      (group) =>
+        group.captureSupported || group.previouslyEligible || savedDestinations.has(group.id),
+    ) ?? []
   const checkingDestinations =
     !!projects && !projects.preview && (projects.loading || projects.retrying === true)
   const selectedProjects = selectableGroups.filter(
@@ -476,11 +480,7 @@ export function CloudOnboarding({
           {projects && (visibleGroups.length > 0 || projectListComplete) ? (
             <CloudProjectFolders
               id={foldersId}
-              groups={
-                projects.loaded && !projects.loading && !projects.hasMore && !projects.error
-                  ? orderOnboardingProjectGroups(visibleGroups, workspaces)
-                  : visibleGroups
-              }
+              groups={orderOnboardingProjectGroups(visibleGroups)}
               suggestedProjectIds={projects.suggestedProjectIds}
               checkingMore={checkingFolders && !retryMessage}
               onCheckingMoreVisibility={setInlineStatusVisible}
