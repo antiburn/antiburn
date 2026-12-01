@@ -2,10 +2,10 @@
 
 use super::{
     CACHE_BYTES, CheckoutOriginCache, Context, Cursor, Folder, ListingAuthority, ListingWorktrees,
-    ProjectOrigin, REPOSITORY_WORKTREE_LIMIT, REQUEST_CONTEXT_ENTRIES, SourceSelection,
+    ProjectOrigin, REQUEST_CONTEXT_ENTRIES, SourceSelection, WorktreeScope,
     classify_unverified_path, context_before, has_git_marker, inspect_origin,
 };
-use crate::store::cloud_capture::sync::{MAX_SYNC_PROJECT_PATHS, valid_project_path};
+use crate::store::cloud_capture::sync::valid_project_path;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 use tokio::{sync::Semaphore, time::Instant};
@@ -129,13 +129,23 @@ impl ListingLookups {
         let deadline = self
             .path_deadline
             .map_or(path_deadline, |cap| cap.min(path_deadline));
-        let context = check(&mut self.checkouts, path, deadline);
-        let bytes = path.len()
-            + context.main.len()
-            + context.origin.as_ref().map_or(0, String::len)
-            + context.folders.iter().map(String::len).sum::<usize>()
-            + context.folders.capacity() * std::mem::size_of::<String>()
-            + CONTEXT_OVERHEAD_BYTES;
+        let mut context = check(&mut self.checkouts, path, deadline);
+        let context_bytes = |context: &Context| {
+            path.len()
+                + context.main.len()
+                + context.origin.as_ref().map_or(0, String::len)
+                + context.folders.iter().map(String::len).sum::<usize>()
+                + context.folders.capacity() * std::mem::size_of::<String>()
+                + CONTEXT_OVERHEAD_BYTES
+        };
+        let mut bytes = context_bytes(&context);
+        if bytes > remaining && context.origin.is_some() {
+            context.folders = vec![context.anchor.clone()];
+            bytes = context_bytes(&context);
+            if bytes > remaining {
+                return context;
+            }
+        }
         let (context, bytes) = if bytes <= remaining {
             (context, bytes)
         } else {
@@ -180,18 +190,29 @@ fn inspect_context(
         .unwrap_or(ProjectOrigin::Incomplete)
     }) {
         ProjectOrigin::Repository(checkout, origin) => {
-            let mut context = filesystem_before(&checkout, deadline, move |path| {
+            let context = filesystem_before(&checkout, deadline, move |path| {
                 context_before(
                     "native",
                     &path,
                     Some(deadline),
                     Some(&worktrees),
-                    REPOSITORY_WORKTREE_LIMIT,
+                    WorktreeScope::Repository,
                 )
-            })
-            .unwrap_or_else(|| Context::unavailable(&checkout, true));
-            context.origin = Some(origin);
-            context
+            });
+            // The origin proof already checks this checkout and its registration.
+            // A failed display lookup cannot invalidate that proof.
+            match context.filter(|context| context.is_repository && context.anchor == checkout) {
+                Some(mut context) => {
+                    if !context.complete {
+                        context.folders = vec![checkout];
+                        context.complete = true;
+                        context.inspection_incomplete = false;
+                    }
+                    context.origin = Some(origin);
+                    context
+                }
+                None => Context::repository_anchor(checkout, origin),
+            }
         }
         ProjectOrigin::Plain => {
             if filesystem_before(path, deadline, |path| has_git_marker(Path::new(&path)))
@@ -210,7 +231,7 @@ fn inspect_context(
                 &path,
                 Some(deadline),
                 Some(&worktrees),
-                MAX_SYNC_PROJECT_PATHS,
+                WorktreeScope::Exact,
             )
         })
         .unwrap_or_else(|| Context::unavailable(path, true)),

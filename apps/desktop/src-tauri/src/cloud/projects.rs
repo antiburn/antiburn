@@ -45,6 +45,7 @@ const PROJECT_ORIGIN_LOOKUP_BUDGET: Duration = Duration::from_secs(2);
 const PROJECT_LISTING_BUDGET: Duration = Duration::from_secs(3);
 /// Repository consent uses observed anchors. This bound is for display checks.
 const REPOSITORY_WORKTREE_LIMIT: usize = 512;
+const WORKTREE_PATH_BYTES: usize = 64 * 1024;
 const PROVIDER_ROOT_LIMIT: usize = 512;
 const PROJECT_DISCOVERY_INCOMPLETE: &str =
     "Project discovery is incomplete. Restore access or choose fewer sources and retry.";
@@ -254,6 +255,7 @@ pub(crate) struct Group {
     capture_supported: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     can_open: bool,
+    /// True when grouping evidence is ready. Repository rows can omit optional paths.
     grouping_complete: bool,
     #[serde(skip)]
     checkout_roots: BTreeSet<String>,
@@ -286,6 +288,11 @@ struct Context {
     inspection_incomplete: bool,
 }
 
+enum WorktreeScope {
+    Exact,
+    Repository,
+}
+
 impl Context {
     fn plain(path: &str) -> Self {
         Self {
@@ -308,6 +315,19 @@ impl Context {
             is_repository: false,
             complete: false,
             inspection_incomplete,
+        }
+    }
+
+    /// A verified origin needs only its observed checkout to suggest approval.
+    fn repository_anchor(checkout: String, origin: String) -> Self {
+        Self {
+            main: checkout.clone(),
+            anchor: checkout.clone(),
+            folders: vec![checkout],
+            origin: Some(origin),
+            is_repository: true,
+            complete: true,
+            inspection_incomplete: false,
         }
     }
 
@@ -675,7 +695,7 @@ fn worktree_context(
     repo: &Path,
     common: &Path,
     deadline: Option<tokio::time::Instant>,
-    folder_limit: usize,
+    scope: WorktreeScope,
 ) -> Option<Context> {
     require_worktree_time(deadline).ok()?;
     let delimiter = if separator == '\0' { "\0\0" } else { "\n\n" };
@@ -710,20 +730,43 @@ fn worktree_context(
     if verified_main && !bare {
         folders.push(main.to_owned());
     }
-    let linked_limit = folder_limit - folders.len();
     // Prunable entries cannot qualify. Spend the filesystem budget on live candidates.
     let linked = entries
         .flatten()
-        .filter(|&(_, bare, prunable)| !bare && !prunable);
-    for (index, (root, _, _)) in linked.enumerate() {
+        .filter_map(|(root, bare, prunable)| (!bare && !prunable).then_some(root));
+    let repository = matches!(scope, WorktreeScope::Repository);
+    let anchor = repo.to_str()?;
+    if repository && anchor != main {
+        // Git does not report edit times. Keep the observed checkout, then fill
+        // the remaining display slots in Git's list order.
+        if !linked.clone().any(|path| path == anchor) {
+            return None;
+        }
+        let path = existing_project_path(anchor, deadline).ok()??;
+        registered_linked_checkout(path, common, deadline)?;
+        folders.push(anchor.to_owned());
+    }
+    let linked_limit = if repository {
+        REPOSITORY_WORKTREE_LIMIT - folders.len()
+    } else {
+        // Exact-folder removal can also send the primary path for a bare repo.
+        MAX_SYNC_PROJECT_PATHS - 1
+    };
+    let mut folder_bytes = folders.iter().map(String::len).sum::<usize>();
+    let linked = linked.filter(|&root| !repository || root != anchor);
+    for (index, root) in linked.enumerate() {
         if index == linked_limit {
-            complete = false;
+            complete &= repository;
             break;
         }
         require_worktree_time(deadline).ok()?;
         match existing_project_path(root, deadline) {
             Ok(Some(path)) if registered_linked_checkout(path, common, deadline).is_some() => {
+                if repository && folder_bytes + root.len() > WORKTREE_PATH_BYTES {
+                    continue;
+                }
                 folders.push(root.to_owned());
+                folder_bytes += root.len();
             }
             Err(_) => complete = false,
             _ => {}
@@ -747,7 +790,7 @@ fn worktree_context(
     }
     folders.sort();
     folders.dedup();
-    if folders.iter().map(String::len).sum::<usize>() > 64 * 1024 {
+    if folder_bytes > WORKTREE_PATH_BYTES {
         folders.clear();
         complete = false;
     }
@@ -765,7 +808,7 @@ fn worktree_context(
 /// Use current local Git context only. Foreign environment paths are never
 /// probed through the local filesystem, even when their strings match.
 fn context(environment: &str, cwd: &str) -> Context {
-    context_before(environment, cwd, None, None, MAX_SYNC_PROJECT_PATHS)
+    context_before(environment, cwd, None, None, WorktreeScope::Exact)
 }
 
 fn context_before(
@@ -773,7 +816,7 @@ fn context_before(
     cwd: &str,
     deadline: Option<tokio::time::Instant>,
     worktrees: Option<&ListingWorktrees>,
-    folder_limit: usize,
+    scope: WorktreeScope,
 ) -> Context {
     if environment != "native" {
         return Context::unavailable(cwd, false);
@@ -786,7 +829,7 @@ fn context_before(
         existing_project_path(cwd, deadline),
         deadline,
         worktrees,
-        folder_limit,
+        scope,
     )
 }
 
@@ -795,7 +838,7 @@ fn context_for_path(
     path: std::io::Result<Option<&Path>>,
     deadline: Option<tokio::time::Instant>,
     worktrees: Option<&ListingWorktrees>,
-    folder_limit: usize,
+    scope: WorktreeScope,
 ) -> Context {
     let inspection_failed = || Context::unavailable(cwd, true);
     let path = match path {
@@ -845,8 +888,7 @@ fn context_for_path(
             let Some((list, separator)) = list else {
                 return inspection_failed();
             };
-            let checked =
-                worktree_context(&list, separator, &repo, &common, deadline, folder_limit);
+            let checked = worktree_context(&list, separator, &repo, &common, deadline, scope);
             if require_worktree_time(deadline).is_err() {
                 return inspection_failed();
             }
@@ -1365,6 +1407,44 @@ pub(super) fn group_projects_to_remove(
     Ok(removed)
 }
 
+impl Group {
+    /// Keep proposed repository anchors in the bounded display list. A display
+    /// path that is not an anchor can make room for a newly observed checkout.
+    fn include_repository_anchor(&mut self, anchor: &str, bytes: &mut usize) -> bool {
+        if self.folder_paths.iter().any(|path| path == anchor) {
+            return true;
+        }
+        if self.folder_paths.len() == REPOSITORY_WORKTREE_LIMIT {
+            let Some(index) = self.folder_paths.iter().rposition(|path| {
+                self.projects
+                    .iter()
+                    .all(|project| project.project_path != *path)
+            }) else {
+                return false;
+            };
+            *bytes -= self.folder_paths.remove(index).len();
+        }
+        // Required anchors are bounded by the project binding cap. The
+        // discovery byte budget applies to optional display paths.
+        self.folder_paths.push(anchor.to_owned());
+        *bytes += anchor.len();
+        self.folder_paths.sort();
+        self.update_worktree_count();
+        true
+    }
+
+    fn update_worktree_count(&mut self) {
+        self.worktree_count = if self.is_repository {
+            self.folder_paths
+                .iter()
+                .filter(|path| !self.checkout_roots.contains(*path))
+                .count() as u32
+        } else {
+            0
+        };
+    }
+}
+
 fn add_suggestion(
     groups: &mut BTreeMap<(String, bool, String), Group>,
     suggestion: Suggestion,
@@ -1434,23 +1514,19 @@ fn add_suggestion(
         if group.folder_paths.contains(folder) {
             continue;
         }
-        if folder_bytes.saturating_add(folder.len()) > 64 * 1024 {
-            group.grouping_complete = false;
+        if folder_bytes + folder.len() > WORKTREE_PATH_BYTES
+            || (context.origin.is_some() && group.folder_paths.len() == REPOSITORY_WORKTREE_LIMIT)
+        {
+            if context.origin.is_none() {
+                group.grouping_complete = false;
+            }
             continue;
         }
         group.folder_paths.push(folder.clone());
         folder_bytes = folder_bytes.saturating_add(folder.len());
     }
     group.folder_paths.sort();
-    group.worktree_count = if group.is_repository {
-        group
-            .folder_paths
-            .iter()
-            .filter(|folder| !group.checkout_roots.contains(*folder))
-            .count() as u32
-    } else {
-        0
-    };
+    group.update_worktree_count();
     group.grouping_complete &= context.complete;
     group.session_count += suggestion.session_count;
     group.agents.extend(suggestion.agents);
@@ -2065,10 +2141,18 @@ fn discover_projects(
                     if after.is_some() {
                         continue;
                     }
-                    let added_bytes = context.folders.iter().map(String::len).sum::<usize>();
-                    if groups.len() >= 256 || folder_path_bytes + added_bytes > CACHE_BYTES {
+                    if groups.len() >= 256 {
                         partial = true;
                         continue;
+                    }
+                    let mut added_bytes = context.folders.iter().map(String::len).sum::<usize>();
+                    if folder_path_bytes + added_bytes > CACHE_BYTES {
+                        if context.origin.is_none() {
+                            partial = true;
+                            continue;
+                        }
+                        context.folders.retain(|folder| folder == &context.anchor);
+                        added_bytes = context.anchor.len();
                     }
                     folder_path_bytes += added_bytes;
                     add_suggestion(
@@ -2100,7 +2184,7 @@ fn discover_projects(
                     } else {
                         (group.folder_paths.as_slice(), false)
                     };
-                    let mut added_anchor = None;
+                    let mut added_anchor = false;
                     for folder in folders {
                         if group.projects.iter().any(|project| {
                             project.source_kind == root.source_kind
@@ -2114,25 +2198,21 @@ fn discover_projects(
                             group.capture_supported = false;
                             continue;
                         }
-                        if repository && !group.folder_paths.contains(folder) {
-                            if folder_path_bytes + folder.len() > CACHE_BYTES {
-                                partial = true;
-                                group.capture_supported = false;
-                                continue;
-                            }
-                            folder_path_bytes += folder.len();
-                            added_anchor = Some(folder.clone());
-                        }
                         group.projects.push(ProjectSelection {
                             source_kind: root.source_kind,
                             source_path: root.path.clone(),
                             project_path: folder.clone(),
                         });
                         project_choices += 1;
+                        added_anchor |= repository;
                     }
-                    if let Some(anchor) = added_anchor {
-                        group.folder_paths.push(anchor);
-                        group.folder_paths.sort();
+                    if added_anchor
+                        && !group.include_repository_anchor(&context.anchor, &mut folder_path_bytes)
+                    {
+                        group.projects.pop();
+                        project_choices -= 1;
+                        partial = true;
+                        group.capture_supported = false;
                     }
                     group.projects.sort();
                     group.projects.dedup();

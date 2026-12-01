@@ -388,7 +388,7 @@ fn cloud_project_groups_keep_only_registered_worktrees_in_both_git_formats() {
         assert!(output.status.success());
         let list = std::str::from_utf8(&output.stdout).unwrap();
         let grouped =
-            worktree_context(list, '\n', &linked, &common, None, MAX_SYNC_PROJECT_PATHS).unwrap();
+            worktree_context(list, '\n', &linked, &common, None, WorktreeScope::Exact).unwrap();
         assert!(
             worktree_context(
                 list,
@@ -396,7 +396,7 @@ fn cloud_project_groups_keep_only_registered_worktrees_in_both_git_formats() {
                 &linked,
                 &common,
                 Some(tokio::time::Instant::now()),
-                MAX_SYNC_PROJECT_PATHS,
+                WorktreeScope::Exact,
             )
             .is_none()
         );
@@ -414,15 +414,9 @@ fn cloud_project_groups_keep_only_registered_worktrees_in_both_git_formats() {
         let (_, records) = list.split_once('\n').unwrap();
         for field in ["", "bare\n"] {
             let forged = format!("worktree {}\n{field}{records}", unverified_parent.display());
-            let fallback = worktree_context(
-                &forged,
-                '\n',
-                &linked,
-                &common,
-                None,
-                MAX_SYNC_PROJECT_PATHS,
-            )
-            .unwrap();
+            let fallback =
+                worktree_context(&forged, '\n', &linked, &common, None, WorktreeScope::Exact)
+                    .unwrap();
             assert_eq!(fallback.main, linked.to_str().unwrap());
             assert_eq!(fallback.folders, [linked.to_str().unwrap()]);
             assert!(!fallback.complete);
@@ -635,12 +629,18 @@ fn repository_group_can_confirm_a_late_anchor_with_more_than_one_hundred_worktre
 
 #[cfg(unix)]
 #[test]
-fn repository_worktree_limit_checks_the_last_path_and_rejects_overflow() {
+fn repository_worktree_display_limit_keeps_an_observed_checkout_past_the_cap() {
     use std::fmt::Write as _;
 
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().canonicalize().unwrap();
-    let main = root.join("main");
+    let mut fixture = Fixture::new();
+    let main = PathBuf::from(&fixture.project);
+    let root = main.parent().unwrap();
+    let origin = "github.com/team/capped-display";
+    run_test_git(&main, &["init", "--quiet"]);
+    run_test_git(
+        &main,
+        &["remote", "add", "origin", &format!("https://{origin}")],
+    );
     let common = main.join(".git");
     let registrations = common.join("worktrees");
     fs::create_dir_all(&registrations).unwrap();
@@ -661,6 +661,8 @@ fn repository_worktree_limit_checks_the_last_path_and_rejects_overflow() {
             format!("{}\n", marker.display()),
         )
         .unwrap();
+        fs::write(registration.join("commondir"), "../..\n").unwrap();
+        fs::write(registration.join("HEAD"), "ref: refs/heads/synthetic\n").unwrap();
         write!(list, "worktree {}\0\0", path.display()).unwrap();
         path
     };
@@ -669,7 +671,7 @@ fn repository_worktree_limit_checks_the_last_path_and_rejects_overflow() {
     }
     let last = add(&mut list, 511);
     let checked =
-        worktree_context(&list, '\0', &last, &common, None, REPOSITORY_WORKTREE_LIMIT).unwrap();
+        worktree_context(&list, '\0', &last, &common, None, WorktreeScope::Repository).unwrap();
     assert!(checked.complete);
     assert_eq!(checked.folders.len(), 512);
     assert_eq!(checked.anchor, last.to_str().unwrap());
@@ -681,21 +683,133 @@ fn repository_worktree_limit_checks_the_last_path_and_rejects_overflow() {
     );
 
     let overflow = add(&mut list, 512);
-    let checked =
-        worktree_context(&list, '\0', &last, &common, None, REPOSITORY_WORKTREE_LIMIT).unwrap();
-    assert!(!checked.complete);
+    let checked = worktree_context(
+        &list,
+        '\0',
+        &overflow,
+        &common,
+        None,
+        WorktreeScope::Repository,
+    )
+    .unwrap();
+    assert!(checked.complete);
     assert_eq!(checked.folders.len(), 512);
     assert!(
-        worktree_context(
-            &list,
-            '\0',
-            &overflow,
-            &common,
-            None,
-            REPOSITORY_WORKTREE_LIMIT,
-        )
-        .is_none()
+        checked
+            .folders
+            .iter()
+            .any(|path| Path::new(path) == overflow)
     );
+    assert!(checked.folders.iter().all(|path| Path::new(path) != last));
+
+    let plain_list = list.split_once("\0\0").unwrap().1;
+    let bare_list = format!("worktree {}\0bare\0\0{plain_list}", common.display());
+    let first = root.join("linked-001");
+    let exact = worktree_context(
+        &bare_list,
+        '\0',
+        &first,
+        &common,
+        None,
+        WorktreeScope::Exact,
+    )
+    .unwrap();
+    assert!(!exact.complete);
+    assert_eq!(exact.folders.len(), 99);
+
+    let binding = fixture.binding();
+    fixture.save_source(&binding.account_id, &binding.destination_id, true);
+    let observed = overflow.to_str().unwrap();
+    rusqlite::Connection::open(&fixture.source.path)
+        .unwrap()
+        .execute("UPDATE session_v2 SET directory=?1", [observed])
+        .unwrap();
+    let check_discovery = |discovery: Discovery, expected_paths| {
+        assert_eq!(discovery.groups.len(), 1);
+        let group = discovery.groups.into_iter().next().unwrap();
+        assert_eq!(group.id, repository_group_id(origin));
+        assert!(group.grouping_complete);
+        assert!(group.capture_supported);
+        assert_eq!(group.folder_paths.len(), expected_paths);
+        assert!(group.folder_paths.iter().any(|path| path == observed));
+        assert_eq!(group.projects.len(), 1);
+        assert_eq!(group.projects[0].project_path, observed);
+        group
+    };
+    check_discovery(fixture.discover(Vec::new()), 512);
+
+    // Large optional Git output forces the listing to use only the proven anchor.
+    fs::write(
+        registrations.join("linked-001/locked"),
+        "x".repeat(512 * 1024),
+    )
+    .unwrap();
+    let group = check_discovery(fixture.discover(Vec::new()), 1);
+    let choices = BTreeMap::from([(group.id, true)]);
+    let projects = group.projects.into_iter().collect();
+    let confirm = |fixture: &mut Fixture| {
+        confirm_project_choices_with_origins(
+            &fixture.store,
+            &mut fixture.cache,
+            &binding,
+            &choices,
+            &projects,
+            &|| true,
+        )
+    };
+    assert_eq!(
+        confirm(&mut fixture).unwrap().1,
+        BTreeMap::from([(observed.into(), origin.into())])
+    );
+    run_test_git(
+        &main,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/other/repo",
+        ],
+    );
+    assert!(confirm(&mut fixture).is_err());
+}
+
+#[test]
+fn repository_group_display_merge_preserves_approval_anchors() {
+    for (worktree_count, path_prefix_bytes) in [(511, 20), (16, 4000)] {
+        let origin = "github.com/team/merged-display";
+        let mut first = Context::repository_anchor("/first".into(), origin.into());
+        first.folders.extend(
+            (0..worktree_count).map(|index| format!("/{}-{index}", "x".repeat(path_prefix_bytes))),
+        );
+        let second_path = format!("/{}", "y".repeat(path_prefix_bytes));
+        let second = Context::repository_anchor(second_path.clone(), origin.into());
+        let mut groups = BTreeMap::new();
+        for context in [&first, &second] {
+            add_suggestion(
+                &mut groups,
+                Suggestion {
+                    environment: "native".into(),
+                    cwd: context.anchor.clone(),
+                    agents: Vec::new(),
+                    session_count: 0,
+                },
+                context,
+            );
+        }
+        let mut group = groups.into_values().next().unwrap();
+        assert!(group.grouping_complete);
+        assert!(!group.folder_paths.contains(&second_path));
+        group.projects.push(ProjectSelection {
+            source_kind: SourceKind::CodexJsonl,
+            source_path: "/source".into(),
+            project_path: first.anchor.clone(),
+        });
+        let mut bytes = group.folder_paths.iter().map(String::len).sum();
+        assert!(group.include_repository_anchor(&second_path, &mut bytes));
+        assert!(group.folder_paths.contains(&first.anchor));
+        assert!(group.folder_paths.contains(&second_path));
+        assert!(group.folder_paths.len() <= 512);
+    }
 }
 
 #[test]
@@ -746,7 +860,7 @@ fn exact_git_listing_does_not_start_after_its_deadline() {
         Ok(Some(&checkout)),
         expired,
         None,
-        MAX_SYNC_PROJECT_PATHS,
+        WorktreeScope::Exact,
     );
     assert!(checked.inspection_incomplete);
     assert!(checked.folders.is_empty());
@@ -1125,7 +1239,7 @@ fn project_discovery_reports_git_inspection_failure_without_selecting_the_folder
             Err(error),
             None,
             None,
-            MAX_SYNC_PROJECT_PATHS,
+            WorktreeScope::Exact,
         );
         assert!(checked.inspection_incomplete);
         assert!(!checked.complete);
