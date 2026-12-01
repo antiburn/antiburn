@@ -13,7 +13,7 @@ import {
 import { type SettingsPane } from "../../lib/settingsPanes"
 
 import { parseSettingsSearchRequest } from "../../lib/settingsSearchTargets"
-import { CloudSession } from "../../onboarding/CloudSession"
+import { CloudSession, cloudFolderSessionOptions } from "../../onboarding/CloudSession"
 
 export type SettingsWindowSnapshot = {
   info: AppInfo | null
@@ -50,9 +50,7 @@ export class SettingsWindowSession {
   private snapshot: SettingsWindowSnapshot = { info: null, pane: "general", visible: false }
 
   /** Keep verified Cloud folders ready before the user opens Sessions. */
-  constructor(
-    cloudFolders = new CloudSession(undefined, { analytics: false, projectMode: "automatic" }),
-  ) {
+  constructor(cloudFolders = new CloudSession(undefined, cloudFolderSessionOptions)) {
     this.cloudFolders = cloudFolders
   }
 

@@ -1,4 +1,8 @@
-import { CloudSession, cloudUploadStatusUnknown } from "../../../../onboarding/CloudSession"
+import {
+  CloudSession,
+  cloudFolderSessionOptions,
+  cloudUploadStatusUnknown,
+} from "../../../../onboarding/CloudSession"
 import { changeFolderWithFocus } from "../../../../onboarding/cloudFolderFocus"
 import { CloudAccount } from "../../../settings/CloudAccount"
 import { confirm } from "@tauri-apps/plugin-dialog"
@@ -150,9 +154,7 @@ export function SessionsStepSettings({
 }: { sharedCloudSession?: CloudSession } = {}) {
   const { settings, update, loaded } = useAppSettings()
   const [cloudSession] = useState(
-    () =>
-      sharedCloudSession ??
-      new CloudSession(undefined, { analytics: false, projectMode: "automatic" }),
+    () => sharedCloudSession ?? new CloudSession(undefined, cloudFolderSessionOptions),
   )
   const cloud = useSyncExternalStore(
     sharedCloudSession ? cloudSession.subscribeSnapshot : cloudSession.subscribe,

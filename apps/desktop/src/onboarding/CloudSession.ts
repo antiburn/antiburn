@@ -4,8 +4,6 @@ import {
   desktopCloudPort,
   cloudProjectChoices,
   type CloudAccessUpdate,
-  type CloudDraft,
-  type CloudDraftGrantBinding,
   type CloudPort,
   type CloudScreen,
   type CloudSnapshot,
@@ -20,7 +18,6 @@ import {
   type CloudWorkspaceRecovery,
 } from "../lib/cloud"
 import { noteCloudAction, noteCloudScreenViewed } from "../lib/onboardingAnalytics"
-import { personalCloudDestination } from "../lib/cloudDestination"
 import { advanceFolderMoveScope, createFolderMove } from "./cloudFolderMove"
 import {
   isCurrentProjectFolderRoute,
@@ -81,6 +78,9 @@ export {
 /** Use the same browser sign-in label in onboarding and Settings. */
 export const cloudGithubSignInLabel = "Sign in with GitHub"
 
+/** Use the same discovery and analytics settings in Sessions and its preloader. */
+export const cloudFolderSessionOptions = { analytics: false, projectMode: "automatic" } as const
+
 /**
  * Own one surface's Cloud view, timers, and explicit Start actions.
  * Desktop state owns credentials and durable requests. Events can arrive before
@@ -121,6 +121,7 @@ export class CloudSession {
   private needsChoiceReview = false
   private ongoingRevision = 0
   private projectSyncState: "pending" | "started" | undefined
+  private returnedFromFolderDraftFor: string | undefined
   private onboardingSavedRoutes: RequestedFolderRoute[] = []
   private timer: ReturnType<typeof setTimeout> | undefined
   private generation = 0
@@ -306,6 +307,14 @@ export class CloudSession {
       contextChanged,
       projectSyncState: this.projectSyncState,
     })
+    // Keep a local Back action when a desktop event repeats the unsaved screen.
+    const accountId = value.identity?.id
+    if (this.returnedFromFolderDraftFor && accountId) {
+      if (accountId !== this.returnedFromFolderDraftFor || value.draft.screen !== "folders")
+        this.returnedFromFolderDraftFor = undefined
+      else if (patch.screen === "folders")
+        patch.screen = value.status === "signed_in" ? "identity" : "handoff"
+    }
     if (!resetProjects && (sourcesChanged || setupFailed) && this.snapshot.projects)
       patch.projects = {
         ...this.snapshot.projects,
@@ -1091,29 +1100,31 @@ export class CloudSession {
   private invalidateContentConfirmation() {
     this.consentRevision++
   }
-  /** Bind every preference write to the currently observed personal destination. */
-  private saveDraft(
-    draft: CloudDraft,
-    foldersEdited = true,
-    expectedGrant?: CloudDraftGrantBinding,
-  ) {
-    const { identity, destination } = this.snapshot.cloud
-    const personal = personalCloudDestination(destination ?? null)
-    if (!identity || !personal || this.snapshot.cloud.setupError)
-      return Promise.reject(new Error("Choose a verified personal destination."))
-    return this.port.save(
-      draft,
-      { accountId: identity.id, destinationId: personal.id },
-      foldersEdited,
-      expectedGrant,
-    )
-  }
-  /** Save the signed-in step without changing consent. Return false if the draft cannot bind. */
+  /** Return to account setup without changing consent. Return false to leave
+   * setup if a setup error or failed save leaves the view on folders.
+   */
   goBackToIdentity = async () => {
-    if (this.snapshot.screen !== "folders" || !this.projectBinding()) return false
-    await this.run("back", () =>
-      this.saveDraft({ ...this.snapshot.cloud.draft, screen: "identity" }, false),
-    )
+    if (this.snapshot.screen !== "folders" || this.snapshot.busy) return true
+    const binding = this.projectBinding()
+    if (binding) {
+      const { draft } = this.snapshot.cloud
+      const generation = this.generation
+      await this.run("back", () =>
+        this.port.save({ ...draft, screen: "identity" }, binding, false),
+      )
+      if (!this.active || generation !== this.generation || this.snapshot.screen !== "folders")
+        return true
+      if (this.projectBinding()) return false
+    } else if (this.analytics) {
+      noteCloudAction("folders", "back")
+    }
+    const { cloud } = this.snapshot
+    if (cloud.setupError) return false
+    this.returnedFromFolderDraftFor = cloud.identity?.id
+    this.publish({
+      screen: cloud.status === "signed_in" ? "identity" : "handoff",
+      error: null,
+    })
     return true
   }
   /** Open the configured dashboard root without sending device proof. */
@@ -1135,7 +1146,7 @@ export class CloudSession {
     const binding = this.folderContinuationBinding(this.snapshot)
     if (!binding) return
     const generation = this.generation
-    await this.run(
+    const saved = await this.run(
       "continue",
       async () => {
         if (!grantId || grantExpiresAt == null)
@@ -1149,14 +1160,13 @@ export class CloudSession {
           .finally(() => {
             if (this.workspaceRead === read) this.workspaceRead = undefined
           })
-        const { cloud: current, screen } = this.snapshot
+        const { cloud: current } = this.snapshot
+        const currentBinding = this.folderContinuationBinding(this.snapshot)
         if (
           !this.active ||
           this.generation !== generation ||
-          screen !== "identity" ||
-          current.status !== "signed_in" ||
-          current.identity?.id !== binding.accountId ||
-          current.destination?.id !== binding.destinationId ||
+          currentBinding?.accountId !== binding.accountId ||
+          currentBinding.destinationId !== binding.destinationId ||
           current.grantId !== grantId ||
           current.grantExpiresAt !== grantExpiresAt ||
           !workspaces?.some(
@@ -1166,7 +1176,7 @@ export class CloudSession {
           throw new Error("Could not verify Cloud workspaces.")
         if (this.projectPages && this.projectReader.canUseChoices)
           this.publishProjectGroups(this.projectPages, workspaces)
-        return this.saveDraft({ ...current.draft, screen: "folders" }, false, {
+        return this.port.save({ ...current.draft, screen: "folders" }, binding, false, {
           grantId,
           grantExpiresAt,
         })
@@ -1176,6 +1186,15 @@ export class CloudSession {
           ? null
           : (cloudReadScopeMessage(error) ?? "Could not continue to Cloud folders. Try again."),
     )
+    if (
+      saved &&
+      this.returnedFromFolderDraftFor === binding.accountId &&
+      this.canContinueToFolders(this.snapshot) &&
+      this.snapshot.cloud.draft.screen === "folders"
+    ) {
+      this.returnedFromFolderDraftFor = undefined
+      this.publish({ screen: "folders" })
+    }
     const view = this.getSnapshot()
     if (view.screen === "folders" && !view.projects?.loaded) await this.loadProjects()
   }

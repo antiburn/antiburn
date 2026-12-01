@@ -19,17 +19,20 @@ joining a workspace, or enabling sync.
    again, select **Sign in with GitHub**. If the check fails and you are still
    signed in, select **Continue to folders** again or choose **Continue locally**.
 
-To check for new destinations later, select **Refresh workspaces** in
-**Settings > Sessions**. A workspace appears as a destination only when it
-can accept uploads from your account. Joining a workspace or refreshing the
-list does not approve folders or change saved destinations. Desktop needs
-folder approval before it can sync.
+When signed in to a verified Personal workspace, select **Refresh workspaces**
+in **Settings > Sessions** to check for new destinations. A workspace appears
+as a destination only when it can accept uploads from your account. Joining a
+workspace or refreshing the list does not approve folders or change saved
+destinations. Desktop needs folder approval before it can sync.
 
 ## Choose folders
 
 After you sign in, continue locally or review the folders you want to sync.
 Choose a destination for each folder you want to sync, even when Personal is
 your only destination. Leave the other folders set to **Don't sync**.
+
+Select **Back** to return to account setup. If a setup error or failed save
+blocks that action, Desktop returns to the Cloud introduction.
 
 Choose **Start syncing** to approve the selected folders. If Desktop cannot
 confirm a workspace's folders, review the remaining choices and try again.

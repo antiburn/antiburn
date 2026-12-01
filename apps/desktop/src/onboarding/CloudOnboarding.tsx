@@ -334,8 +334,9 @@ export function CloudOnboarding({
   const back = async () => {
     if (disabled) return
     if (value.screen === "complete") return
-    if (value.screen === "folders" && (await session.goBackToIdentity())) return
-    if (analytics) noteCloudAction(value.screen, "back")
+    if (value.screen === "folders") {
+      if (await session.goBackToIdentity()) return
+    } else if (analytics) noteCloudAction(value.screen, "back")
     if (waiting && !(await session.cancelSilently())) return
     onBack()
   }

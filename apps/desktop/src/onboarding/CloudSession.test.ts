@@ -176,7 +176,7 @@ it("keeps a newer sign-out when an older folder navigation finishes", async () =
   const pending = session.goBackToIdentity()
   emit({ ...emptyCloudSnapshot, status: "signed_out" })
   resolve({ ...signedIn, draft: { ...signedIn.draft, screen: "identity" } })
-  await pending
+  expect(await pending).toBe(true)
   expect(session.getSnapshot()).toMatchObject({
     screen: "handoff",
     cloud: { identity: null },

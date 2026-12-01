@@ -73,6 +73,73 @@ it("lets Back leave folders when a setup error prevents saving the draft", async
   expect(port.save).not.toHaveBeenCalled()
 })
 
+it("lets Back leave folders when saving the draft fails", async () => {
+  const { port, ongoing } = fixture()
+  vi.mocked(port.save).mockRejectedValueOnce(new Error("Could not save Cloud setup."))
+  const onBack = vi.fn()
+  render(<CloudOnboarding port={port} onBack={onBack} onComplete={vi.fn()} />)
+  await screen.findByRole("heading", { name: "Choose sources for antiburn" })
+  fireEvent.click(screen.getByRole("button", { name: "Back" }))
+  await waitFor(() => expect(onBack).toHaveBeenCalledOnce())
+  expect(port.save).toHaveBeenCalledOnce()
+  expect(ongoing.enable).not.toHaveBeenCalled()
+  expect(analytics.action).toHaveBeenCalledExactlyOnceWith("folders", "back")
+})
+
+it("returns from folders to sign-in when the account needs reauthentication", async () => {
+  const { port, emit, ongoing } = fixture({ status: "reauth_required" })
+  const onBack = vi.fn()
+  render(<CloudOnboarding port={port} analytics={false} onBack={onBack} onComplete={vi.fn()} />)
+  await screen.findByRole("heading", { name: "Choose sources for antiburn" })
+  fireEvent.click(screen.getByRole("button", { name: "Back" }))
+  expect(await screen.findByRole("button", { name: "Sign in with GitHub" })).toBeEnabled()
+  expect(screen.getByText("Sign in again to use Antiburn Cloud.")).toBeVisible()
+
+  act(() => emit({ status: "reauth_required" }))
+  expect(screen.getByRole("button", { name: "Sign in with GitHub" })).toBeEnabled()
+  act(() => emit({ status: "signed_in" }))
+  expect(screen.getByRole("heading", { name: "You’re signed in to antiburn" })).toBeFocused()
+  expect(screen.getByRole("button", { name: "Continue to folders" })).toBeEnabled()
+  expect(onBack).not.toHaveBeenCalled()
+  expect(port.save).not.toHaveBeenCalled()
+  expect(ongoing.enable).not.toHaveBeenCalled()
+})
+
+it("returns to account setup without a Personal workspace and checks again before opening folders", async () => {
+  const personal: CloudWorkspace = {
+    id: "synthetic-personal",
+    name: "Personal",
+    kind: "personal",
+  }
+  const { port, emit, ongoing } = fixture({ destination: null })
+  const workspaces = vi.fn<NonNullable<typeof port.workspaces>>().mockResolvedValue([personal])
+  port.workspaces = workspaces
+  const onBack = vi.fn()
+  render(<CloudOnboarding port={port} analytics={false} onBack={onBack} onComplete={vi.fn()} />)
+  await screen.findByRole("heading", { name: "Choose sources for antiburn" })
+  fireEvent.click(screen.getByRole("button", { name: "Back" }))
+  expect(await screen.findByRole("status")).toHaveTextContent(
+    "Desktop could not verify your Personal workspace.",
+  )
+  expect(port.save).not.toHaveBeenCalled()
+
+  act(() => emit({ destination: personal }))
+  await waitFor(() => expect(workspaces).toHaveBeenCalledOnce())
+  const next = screen.getByRole("button", { name: "Continue to folders" })
+  expect(next).toBeEnabled()
+  fireEvent.click(next)
+  await screen.findByRole("heading", { name: "Choose sources for antiburn" })
+  expect(workspaces).toHaveBeenCalledTimes(2)
+  expect(port.save).toHaveBeenCalledExactlyOnceWith(
+    { screen: "folders", folders: [] },
+    { accountId: "synthetic-account", destinationId: personal.id },
+    false,
+    { grantId: "synthetic-grant", grantExpiresAt: 10_000 },
+  )
+  expect(onBack).not.toHaveBeenCalled()
+  expect(ongoing.enable).not.toHaveBeenCalled()
+})
+
 it("disables device access updates while the parent is busy or destinations are refreshing", async () => {
   const { port } = fixture({
     captureUpdateAvailable: true,

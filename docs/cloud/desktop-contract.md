@@ -80,9 +80,9 @@ assertions.
 An invalid or missing dashboard origin hides this shortcut. It does not
 change device sign-in.
 
-Without the shortcut, Desktop has no separate invitation action after sign-in.
-Users can open an invitation in their browser, then select **Refresh workspaces**
-in Desktop after they join. Refresh only reads current workspace access.
+Users can open invitations in their browser after sign-in. After joining a
+workspace, users signed in to a verified Personal workspace can select
+**Refresh workspaces** in **Settings > Sessions** to check current access.
 
 The explicit feature command also works for a debug build:
 
@@ -198,8 +198,9 @@ When the user selects **Continue to folders** after sign-in, Desktop checks
 destinations for the same account and grant before it shows folder choices.
 Desktop checks the grant again when saving the new step. If the list check
 fails or the grant changed, the user can retry with the same action while
-signed in. A signed-in user can also select **Refresh workspaces** in
-**Settings > Sessions**. Both actions use the same workspace list request.
+signed in. **Refresh workspaces** is available in **Settings > Sessions**
+when the user is signed in to a verified Personal workspace. Both actions
+use the same workspace list request.
 They do not issue a grant or change consent.
 A workspace list response of `401` clears cached access and asks the user to
 sign in again. It does not revoke the saved grant. A `403` tells the user that
