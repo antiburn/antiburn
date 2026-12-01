@@ -50,6 +50,7 @@ pub(crate) mod provider_usage_history;
 use project_deferrals::{ProjectDeferrals, reconcile_stored as reconcile_project_deferrals};
 pub(crate) use project_deferrals::{RepositoryDeferral, RepositoryDeferralSource};
 mod remediation;
+mod repositories;
 mod retired_checks_migration;
 pub(crate) mod revision_sql;
 mod schema;
@@ -364,17 +365,7 @@ const ACTIVITY_AGENTS_SQL: &str = "
 
 fn recent_sessions_sql(origin_filter: &str, exclusion_filter: &str, continuation: &str) -> String {
     format!(
-        "SELECT environment_key, agent, session_id, source_kind,
-                source_label, wsl_distro, title, title_source, cwd, surface, updated_at_epoch,
-                activity_cursor, activity_source, subagent_count,
-                (SELECT related_id FROM session_relation r
-                   WHERE r.environment_key = s.environment_key
-                     AND r.agent = s.agent
-                     AND r.session_id = s.session_id
-                     AND r.kind = 'forkParent'
-                   LIMIT 1),
-                s.source_fingerprint
-           FROM session s
+        "{SESSION_SELECT_SQL}
           WHERE COALESCE(updated_at_epoch, 0) >= :since_epoch{origin_filter}{exclusion_filter}{continuation}
           ORDER BY COALESCE(updated_at_epoch, 0) DESC, session_id DESC, environment_key DESC, agent DESC
           LIMIT :limit"
@@ -1112,13 +1103,46 @@ impl Store {
     /// The extra directories the user pointed the scanner at, oldest first.
     pub fn scan_roots(&self) -> Result<Vec<String>> {
         let connection = self.lock();
-        let mut statement =
-            connection.prepare("SELECT path FROM scan_root ORDER BY added_at, path")?;
+        let mut statement = connection
+            .prepare("SELECT path FROM scan_root WHERE enabled = 1 ORDER BY added_at, path")?;
         let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// Record a scan root. Idempotent, and a no-op for an empty path.
+    pub fn scan_root_entries(&self) -> Result<Vec<crate::dto::ScanRootItem>> {
+        let connection = self.lock();
+        let mut statement =
+            connection.prepare("SELECT path, enabled FROM scan_root ORDER BY added_at, path")?;
+        let rows = statement.query_map([], |row| {
+            Ok(crate::dto::ScanRootItem {
+                path: row.get(0)?,
+                enabled: row.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn set_scan_root_enabled(&self, path: &str, enabled: bool) -> Result<()> {
+        let mut connection = self.lock();
+        let tx = connection.transaction()?;
+        let changed = tx.execute(
+            "UPDATE scan_root SET enabled = ?2 WHERE path = ?1 AND enabled <> ?2",
+            params![path.trim_end_matches(['/', '\\']), enabled],
+        )?;
+        if changed > 0 {
+            if !enabled {
+                reconcile_project_deferrals(&tx)?;
+            }
+            bump_repository_policy_generation_in(&tx)?;
+        }
+        tx.commit()?;
+        if changed > 0 {
+            self.destructive_write_epoch.fetch_add(1, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// Enable a scan root. An empty path leaves the scan roots unchanged.
     pub fn add_scan_root(&self, path: &str) -> Result<()> {
         let path = path.trim_end_matches(['/', '\\']);
         if path.is_empty() {
@@ -1128,7 +1152,7 @@ impl Store {
         let tx = connection.transaction()?;
         let changed = tx.execute(
             "INSERT INTO scan_root (path, added_at) VALUES (?1, ?2)
-             ON CONFLICT(path) DO NOTHING",
+             ON CONFLICT(path) DO UPDATE SET enabled = 1 WHERE scan_root.enabled = 0",
             params![path, now_rfc3339()],
         )?;
         if changed > 0 {
@@ -3685,168 +3709,6 @@ impl Store {
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
-
-    /* --------------------------------------------------------------------
-     * Repositories
-     * ----------------------------------------------------------------- */
-
-    /// Remove excluded sessions in one transaction. A failed purge can be retried.
-    pub fn purge_ignored_sessions(&self) -> Result<usize> {
-        let mut connection = self.lock();
-        let tx = connection.transaction()?;
-        let ignored = ignored_repository_paths_in(&tx)?;
-        let keys = {
-            let mut statement = tx.prepare(
-                "SELECT environment_key, agent, session_id, cwd FROM session WHERE cwd IS NOT NULL",
-            )?;
-            let rows = statement.query_map([], |row| {
-                Ok((
-                    SessionKey::new(
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ),
-                    row.get::<_, String>(3)?,
-                ))
-            })?;
-            let mut keys = Vec::new();
-            for row in rows {
-                let (key, cwd) = row?;
-                if key.remote_host_id().is_none()
-                    && antiburn_local::paths::ignored_paths::set_contains(&ignored, &cwd)
-                {
-                    keys.push(key);
-                }
-            }
-            keys
-        };
-        for key in &keys {
-            delete_session_in(&tx, key)?;
-        }
-        if !keys.is_empty() {
-            reconcile_project_deferrals(&tx)?;
-        }
-        tx.commit()?;
-        for key in &keys {
-            self.bump_session_key_fence(key);
-        }
-        if !ignored.is_empty() {
-            self.destructive_write_epoch.fetch_add(1, Ordering::Release);
-        }
-        Ok(keys.len())
-    }
-
-    /// Update counts without replacing repository paths or include choices.
-    pub fn update_repository_session_counts(&self, counts: &[(String, u32)]) -> Result<()> {
-        let mut connection = self.lock();
-        let tx = connection.transaction()?;
-        for (key, count) in counts {
-            tx.execute(
-                "UPDATE repository SET session_count = ?2 WHERE key = ?1",
-                params![key, count],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Refresh the located repositories, preserving each one's include choice.
-    ///
-    /// A repository the user turned off stays off across rescans: the incoming
-    /// records describe what is on disk, never what the user decided.
-    pub fn replace_repositories(&self, records: &[RepositoryRecord]) -> Result<()> {
-        let mut connection = self.lock();
-        let tx = connection.transaction()?;
-        let generation = read_repository_policy_generation(&tx)?;
-        replace_repositories_in(&tx, records)?;
-        let policy_changed = read_repository_policy_generation(&tx)? != generation;
-        tx.commit()?;
-        if policy_changed {
-            self.destructive_write_epoch.fetch_add(1, Ordering::Release);
-        }
-        Ok(())
-    }
-
-    /// Publish repository and deferred-folder results only if the policy used
-    /// to build them is still current. Both result sets share one commit.
-    pub(crate) fn publish_repository_refresh(
-        &self,
-        expected_generation: u64,
-        records: &[RepositoryRecord],
-        deferred: Vec<RepositoryDeferral>,
-    ) -> Result<RepositoryPolicyPublishOutcome> {
-        let mut connection = self.lock();
-        let tx = connection.transaction()?;
-        if read_repository_policy_generation(&tx)? != expected_generation {
-            return Ok(RepositoryPolicyPublishOutcome::Superseded);
-        }
-        replace_repositories_in(&tx, records)?;
-        let mut observations = ProjectDeferrals::read(&tx)?.unwrap_or_default();
-        observations.replace_repositories(deferred);
-        observations.reconcile(&tx)?;
-        observations.write(&tx)?;
-        let policy_changed = read_repository_policy_generation(&tx)? != expected_generation;
-        tx.commit()?;
-        if policy_changed {
-            self.destructive_write_epoch.fetch_add(1, Ordering::Release);
-        }
-        Ok(RepositoryPolicyPublishOutcome::Published)
-    }
-
-    /// Every known repository, by owner-qualified name.
-    pub fn repositories(&self) -> Result<Vec<RepositoryRecord>> {
-        let connection = self.lock();
-        let mut statement = connection.prepare(
-            "SELECT key, repo_name, full_name, status, repo_root, suspected_path,
-                    worktree_count, session_count, wsl_distro, enabled
-               FROM repository ORDER BY full_name, key",
-        )?;
-        let rows = statement.query_map([], |row| {
-            Ok(RepositoryRecord {
-                key: row.get(0)?,
-                repo_name: row.get(1)?,
-                full_name: row.get(2)?,
-                status: row.get(3)?,
-                repo_root: row.get(4)?,
-                suspected_path: row.get(5)?,
-                worktree_count: row.get(6)?,
-                session_count: row.get(7)?,
-                wsl_distro: row.get(8)?,
-                enabled: row.get(9)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-    }
-
-    /// Include or ignore one repository.
-    pub fn set_repository_enabled(&self, key: &str, enabled: bool) -> Result<bool> {
-        let mut connection = self.lock();
-        let tx = connection.transaction()?;
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM repository WHERE key = ?1)",
-            params![key],
-            |row| row.get(0),
-        )?;
-        if !exists {
-            tx.commit()?;
-            return Ok(false);
-        }
-        let changed = tx.execute(
-            "UPDATE repository SET enabled = ?2 WHERE key = ?1 AND enabled <> ?2",
-            params![key, enabled],
-        )?;
-        if changed > 0 {
-            if !enabled {
-                reconcile_project_deferrals(&tx)?;
-            }
-            bump_repository_policy_generation_in(&tx)?;
-        }
-        tx.commit()?;
-        if changed > 0 {
-            self.destructive_write_epoch.fetch_add(1, Ordering::Release);
-        }
-        Ok(true)
-    }
 }
 
 fn published_turn_rows_in(
@@ -3986,56 +3848,9 @@ fn bump_repository_policy_generation_in(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn replace_repositories_in(
-    transaction: &rusqlite::Transaction<'_>,
-    records: &[RepositoryRecord],
-) -> Result<()> {
-    let previous_policy = ignored_repository_paths_in(transaction)?;
-    let seen_at = now_rfc3339();
-    for record in records {
-        transaction.execute(
-            "INSERT INTO repository (
-                 key, repo_name, full_name, status, repo_root, suspected_path,
-                 worktree_count, session_count, wsl_distro, enabled, last_seen_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-             ON CONFLICT(key) DO UPDATE SET
-                 repo_name = excluded.repo_name,
-                 full_name = excluded.full_name,
-                 status = excluded.status,
-                 repo_root = excluded.repo_root,
-                 suspected_path = excluded.suspected_path,
-                 worktree_count = excluded.worktree_count,
-                 session_count = excluded.session_count,
-                 wsl_distro = excluded.wsl_distro,
-                 last_seen_at = excluded.last_seen_at",
-            params![
-                record.key,
-                record.repo_name,
-                record.full_name,
-                record.status,
-                record.repo_root,
-                record.suspected_path,
-                record.worktree_count,
-                record.session_count,
-                record.wsl_distro,
-                record.enabled,
-                seen_at,
-            ],
-        )?;
-    }
-    transaction.execute(
-        "DELETE FROM repository WHERE last_seen_at <> ?1",
-        params![seen_at],
-    )?;
-    if previous_policy != ignored_repository_paths_in(transaction)? {
-        bump_repository_policy_generation_in(transaction)?;
-    }
-    Ok(())
-}
-
 pub(crate) fn ignored_repository_paths_in(connection: &Connection) -> Result<HashSet<String>> {
     let mut statement = connection
-        .prepare("SELECT COALESCE(repo_root, suspected_path) FROM repository WHERE enabled = 0")?;
+        .prepare("SELECT COALESCE(repo_root, suspected_path) FROM repository WHERE enabled = 0 UNION SELECT path FROM excluded_session_folder")?;
     let paths = statement
         .query_map([], |row| row.get::<_, Option<String>>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;

@@ -27,9 +27,9 @@ it("keeps path and counts below the repository name with exact raw path descript
       onSelect={select}
     />,
   )
-  const name = screen.getByText("Studio")
+  const name = screen.getByText("Studio", { selector: "strong" })
   const path = screen.getByText("~/dev/Studio")
-  const summary = path.parentElement!
+  const summary = path.closest("[aria-description]")!
   expect(summary.parentElement).toContainElement(name)
   expect(summary).toHaveTextContent("~/dev/Studio")
   expect(summary).toHaveTextContent("47 sessions")
@@ -57,11 +57,10 @@ it("does not infer the current home from a provider path", () => {
   expect(screen.queryByText("~/dev/Studio")).not.toBeInTheDocument()
 })
 
-it("can wrap the path above the counts without changing its accessible description", () => {
+it("can truncate the path above the counts and expose its full description", () => {
   render(<CloudProjectFolderSummary group={group} stackPath />)
   const path = screen.getByText(group.path)
-  expect(path).toHaveClass("basis-full", "wrap-anywhere")
-  expect(path).not.toHaveClass("truncate")
+  expect(path).toHaveClass("basis-full", "truncate")
   expect(path.parentElement).toHaveAccessibleDescription(
     `${group.path} · 47 sessions · 2 worktrees`,
   )

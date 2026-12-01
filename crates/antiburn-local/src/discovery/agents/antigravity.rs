@@ -364,6 +364,13 @@ fn gemini_subroots_in(home: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Return the Antigravity brain storage roots for this home.
+pub fn brain_roots_in(home: &Path) -> impl Iterator<Item = PathBuf> {
+    gemini_subroots_in(home)
+        .into_iter()
+        .map(|root| root.join("brain"))
+}
+
 /// Conversation databases within `cutoff`, each with its combined db + sibling
 /// transcript mtime. `cutoff` is applied from cheap stats alone, before
 /// [`database_has_usage_tables`] opens the database — an old, quiet

@@ -1,63 +1,27 @@
 import { useState, useSyncExternalStore } from "react"
 import { DesktopOnboardingSession } from "../lib/DesktopOnboardingSession"
-import { createExternalStore } from "../lib/externalStore"
-import { appInfo } from "../lib/ipc"
 import { isMacOS } from "../lib/platform"
+import { appInfoStore } from "../lib/appInfoStore"
 import { OnboardingView } from "../onboarding/OnboardingView"
 
-const CLOUD_CAPABILITY_TIMEOUT_MS = 5_000
-
-/** Read the build flag once. Limit the wait only while the Cloud step is open. */
-function createCloudCapability() {
-  let lookup: Promise<boolean> | undefined
-  let finishLookup: ((enabled: boolean) => void) | undefined
-  const store = createExternalStore<boolean | null>({
-    initial: null,
-    load: () =>
-      (lookup ??= new Promise<boolean>((resolve) => {
-        finishLookup = resolve
-        void appInfo().then(
-          (info) => resolve(info?.cloudEnabled === true),
-          () => resolve(false),
-        )
-      }).finally(() => {
-        finishLookup = undefined
-      })),
-  })
-  return {
-    getSnapshot: store.getSnapshot,
-    subscribe: store.subscribe,
-    subscribeAtCloud(listener: () => void) {
-      const unsubscribe = store.subscribe(listener)
-      if (!finishLookup) return unsubscribe
-      const timeout = setTimeout(() => finishLookup?.(false), CLOUD_CAPABILITY_TIMEOUT_MS)
-      void lookup?.then(() => clearTimeout(timeout))
-      return () => {
-        clearTimeout(timeout)
-        unsubscribe()
-      }
-    },
-  }
-}
-
-/** Read the desktop Cloud build capability once for this introduction. */
+/** Use the native build capability to expose the existing optional Cloud steps.
+ * Offline Cloud does not disable the steps or block ordinary local onboarding.
+ */
 export function DesktopOnboardingEntry() {
-  const [cloudCapability] = useState(createCloudCapability)
+  const info = useSyncExternalStore(appInfoStore.subscribe, appInfoStore.getSnapshot)
   const [session] = useState(() => new DesktopOnboardingSession())
   const snapshot = useSyncExternalStore(
     session.subscribe,
     session.getSnapshot,
     session.getSnapshot,
   )
-  const atCloudStep = snapshot.state === "cloud" || snapshot.state === "cloudUnavailable"
-  const cloudEnabled = useSyncExternalStore(
-    atCloudStep ? cloudCapability.subscribeAtCloud : cloudCapability.subscribe,
-    cloudCapability.getSnapshot,
-  )
   if (snapshot.state === "completed")
     return (
       <main className="flex h-full flex-col items-center justify-center gap-4 bg-surface-window text-label">
-        <p role={snapshot.error ? "alert" : "status"}>
+        <p
+          className={snapshot.error ? "text-system-red-text" : undefined}
+          role={snapshot.error ? "alert" : "status"}
+        >
           {snapshot.error ?? "Opening Sessions…"}
         </p>
         <button
@@ -70,17 +34,18 @@ export function DesktopOnboardingEntry() {
         </button>
       </main>
     )
-  const checkingCloud = atCloudStep && cloudEnabled === null
   return (
     <div className="h-full">
-      {snapshot.state === null || checkingCloud ? (
+      {snapshot.state === null ? (
         <main
           className="flex h-full flex-col items-center justify-center gap-4 bg-surface-window p-6 text-label"
           aria-label="Introduction"
         >
-          <p className="type-body" role={snapshot.error ? "alert" : "status"}>
-            {snapshot.error ??
-              (checkingCloud ? "Checking Cloud availability…" : "Loading your introduction…")}
+          <p
+            className={snapshot.error ? "type-body text-system-red-text" : "type-body"}
+            role={snapshot.error ? "alert" : "status"}
+          >
+            {snapshot.error ?? "Loading your introduction…"}
           </p>
           {snapshot.error && (
             <button
@@ -94,7 +59,7 @@ export function DesktopOnboardingEntry() {
         </main>
       ) : (
         <OnboardingView
-          cloudEnabled={cloudEnabled === true}
+          cloudEnabled={info?.cloudEnabled === true}
           step={snapshot.state}
           onStepChange={(step) => void session.change(step)}
           onComplete={() => void session.change("completed")}

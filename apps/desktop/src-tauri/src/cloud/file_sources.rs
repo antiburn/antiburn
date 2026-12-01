@@ -132,6 +132,13 @@ fn cursor_roots(home: &Path) -> (Vec<SourceSelection>, bool) {
     (roots, partial)
 }
 
+pub(super) fn root_limits(kind: SourceKind, mut limits: Limits) -> Limits {
+    if kind == SourceKind::CodexJsonl {
+        limits.discovery_entries = 16_384;
+    }
+    limits
+}
+
 /// Return one native candidate per unambiguous filename ID, within the directory
 /// budget. Do not follow links or guess at a source from a conflicting filename.
 fn paths(
@@ -190,6 +197,27 @@ pub(super) struct Page {
     pub(super) partial: bool,
     /// Budget used, including entries that did not produce candidates.
     pub(super) visited: usize,
+}
+
+/// Check cached IDs against the full set of native rollout names.
+pub(super) fn discover_codex_hints(
+    root: &Path,
+    ids: &[String],
+    limits: Limits,
+) -> Result<Page, Error> {
+    let kind = SourceKind::CodexJsonl;
+    let limits = root_limits(kind, limits);
+    let mut files = paths(kind, root, &limits)?;
+    let candidates = ids
+        .iter()
+        .filter_map(|id| open(kind, &files.remove(id)??, id, &limits).ok())
+        .collect();
+    Ok(Page {
+        candidates,
+        next_cursor: None,
+        partial: false,
+        visited: ids.len(),
+    })
 }
 
 /// Keep healthy candidates when another file cannot be opened or has a bad header.

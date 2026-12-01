@@ -506,6 +506,7 @@ fn fixture_for_source(
     store
         .upsert_sessions(
             &[SessionRecord {
+                recorded_cwd: Some(String::new()),
                 key,
                 source_kind: "file".into(),
                 source_label: path.to_string_lossy().into_owned(),

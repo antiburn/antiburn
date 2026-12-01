@@ -49,6 +49,8 @@ export interface CloudViewSnapshot {
     /** Explicit destination choices that have not been saved. */
     targets?: Readonly<Record<string, string>> | undefined
     loading: boolean
+    preview?: boolean
+    suggestedProjectIds?: ReadonlySet<string>
     /** Discovery is still running after the initial quick attempts. */
     retrying?: boolean
     /** Extra pages do not invalidate the verified choices already shown. */
@@ -826,13 +828,18 @@ export function projectViewGroups(
       name: group.label,
       path: group.path,
       memberPaths: group.folderPaths,
+      ...(group.canOpen && { canOpen: true }),
       worktreeCount: group.worktreeCount,
+      ...(group.cloneCount !== undefined && { cloneCount: group.cloneCount }),
+      ...(group.githubOrganization && { githubOrganization: group.githubOrganization }),
+      isRepository: group.isRepository ?? !!group.repositoryWide,
       groupingComplete: group.groupingComplete,
       ...(group.repositoryWide && { repositoryWide: true }),
       ...(group.legacyOptOutId && { legacyOptOutId: group.legacyOptOutId }),
       discoveryStale: group.discoveryStale ?? false,
       sessionCount: group.discoveryStale ? null : group.sessionCount,
       captureSupported: selections.length > 0,
+      indexedAgents: group.agents,
       confirmationKey: projectConfirmationKey(group, selections),
     }
   })
@@ -844,8 +851,10 @@ export function projectSyncChoices(
   targets: Record<string, string>,
   pendingOnly: boolean,
   hasSavedProject: (id: string) => boolean,
+  requireExplicitTargets = false,
 ) {
   const explicitOnly =
+    requireExplicitTargets ||
     pendingOnly ||
     snapshot.ongoing?.consentVersion === "desktop-project-sync-v1" ||
     Object.keys(snapshot.teamStatuses ?? {}).length > 0

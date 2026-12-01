@@ -179,7 +179,8 @@ impl ProjectDeferrals {
                 }
             }
             if !missing_roots.is_empty() {
-                let mut statement = connection.prepare("SELECT path FROM scan_root")?;
+                let mut statement =
+                    connection.prepare("SELECT path FROM scan_root WHERE enabled = 1")?;
                 let mut rows = statement.query([])?;
                 while !missing_roots.is_empty() {
                     let Some(row) = rows.next()? else { break };

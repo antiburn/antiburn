@@ -11,13 +11,13 @@ beforeEach(() => {
 })
 afterEach(() => vi.unstubAllGlobals())
 
-it("advances from Checks to Cloud in ordinary builds", () => {
+it("finishes at Checks when the build has no Cloud capability", () => {
   const onComplete = vi.fn()
   const onStepChange = vi.fn()
   render(<OnboardingView step="checks" onStepChange={onStepChange} onComplete={onComplete} />)
-  fireEvent.click(screen.getByRole("button", { name: "Continue" }))
-  expect(onStepChange).toHaveBeenCalledExactlyOnceWith("cloud")
-  expect(onComplete).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole("button", { name: "Done" }))
+  expect(onStepChange).not.toHaveBeenCalled()
+  expect(onComplete).toHaveBeenCalledOnce()
 })
 
 it("navigates from welcome and offers local completion without a Cloud operation", () => {
@@ -36,7 +36,7 @@ it("navigates from welcome and offers local completion without a Cloud operation
       onComplete={onComplete}
     />,
   )
-  fireEvent.click(screen.getByRole("button", { name: /set up cloud/i }))
+  fireEvent.click(screen.getByRole("button", { name: /set up sync/i }))
   expect(onStepChange).toHaveBeenCalledWith("cloudUnavailable")
   fireEvent.click(screen.getByRole("button", { name: /use locally/i }))
   expect(onComplete).toHaveBeenCalledOnce()

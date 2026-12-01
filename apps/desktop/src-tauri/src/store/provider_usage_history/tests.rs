@@ -70,6 +70,7 @@ mod history_tests {
             title: None,
             title_source: None,
             cwd: None,
+            recorded_cwd: Some(String::new()),
             surface: "unknown".to_string(),
             updated_at_epoch: Some(NOW),
             activity_cursor: "test".to_string(),

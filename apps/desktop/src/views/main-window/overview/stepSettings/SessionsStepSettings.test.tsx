@@ -68,6 +68,7 @@ function mockCommands(overrides: Record<string, unknown> = {}) {
       case "app_info":
         return Promise.resolve(INFO)
       case "list_scan_roots":
+      case "list_session_folders":
       case "list_repositories":
       case "refresh_repositories":
         return Promise.resolve([])
@@ -278,9 +279,9 @@ describe("SessionsStepSettings scanning", () => {
     expect(await screen.findByText("Scanned 2m ago")).toBeInTheDocument()
     // Show folder access guidance before the repository settings.
     const warning = await screen.findByText("antiburn can’t read Documents yet.")
-    const repositories = screen.getByRole("heading", { name: "Repositories" })
+    const folders = screen.getByRole("heading", { name: "Session folders" })
     expect(
-      warning.compareDocumentPosition(repositories) & Node.DOCUMENT_POSITION_FOLLOWING,
+      warning.compareDocumentPosition(folders) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).not.toBe(0)
 
     fireEvent.click(screen.getByRole("button", { name: "Rescan" }))
@@ -322,6 +323,7 @@ describe("SessionsStepSettings folders without Git", () => {
         case "app_info":
           return Promise.resolve(INFO)
         case "list_scan_roots":
+        case "list_session_folders":
         case "list_repositories":
           return Promise.resolve([])
         case "get_folder_permissions":
@@ -360,6 +362,7 @@ describe("SessionsStepSettings monitoring", () => {
         case "app_info":
           return Promise.resolve(INFO)
         case "list_scan_roots":
+        case "list_session_folders":
         case "list_repositories":
           return Promise.resolve([])
         case "get_folder_permissions":
@@ -388,30 +391,54 @@ describe("SessionsStepSettings monitoring", () => {
 })
 
 describe("SessionsStepSettings scan folders", () => {
-  it("adds a scan folder through the directory picker", async () => {
-    let roots: string[] = []
-    invoke.mockImplementation((command: string, args?: { path?: string }) => {
-      switch (command) {
-        case "get_settings":
-          return Promise.resolve(DEFAULT_SETTINGS)
-        case "get_scan_status":
-          return Promise.resolve(SCAN_STATUS)
-        case "app_info":
-          return Promise.resolve(INFO)
-        case "list_repositories":
-        case "refresh_repositories":
-          return Promise.resolve([])
-        case "list_scan_roots":
-          return Promise.resolve(roots)
-        case "add_scan_root":
-          roots = [...roots, args!.path!]
-          return Promise.resolve(roots)
-        case "get_folder_permissions":
-          return Promise.resolve({ supported: false, deferred: [], granted: [] })
-        default:
-          return Promise.resolve(null)
-      }
+  it("keeps a folder-add error visible without refreshing", async () => {
+    mockCommands({
+      add_scan_root: () => Promise.reject(new Error("Could not add folder")),
     })
+    openDialog.mockResolvedValue("/home/avery/work")
+    render(<SessionsStepSettings />)
+
+    fireEvent.click(await screen.findByRole("button", { name: "Add a folder…" }))
+
+    expect(await screen.findByText("Could not update scan folders. Try again.")).toBeVisible()
+    expect(invoke).not.toHaveBeenCalledWith("refresh_repositories")
+  })
+
+  it("adds a scan folder through the directory picker", async () => {
+    let roots: { path: string; enabled: boolean }[] = []
+    invoke.mockImplementation(
+      (command: string, args?: { path?: string; enabled?: boolean }) => {
+        switch (command) {
+          case "get_settings":
+            return Promise.resolve(DEFAULT_SETTINGS)
+          case "get_scan_status":
+            return Promise.resolve(SCAN_STATUS)
+          case "app_info":
+            return Promise.resolve(INFO)
+          case "list_session_folders":
+          case "list_repositories":
+          case "refresh_repositories":
+            return Promise.resolve([])
+          case "list_scan_roots":
+            return Promise.resolve(roots)
+          case "add_scan_root":
+            roots = [...roots, { path: args!.path!, enabled: true }]
+            return Promise.resolve(roots)
+          case "set_scan_root_enabled":
+            roots = roots.map((root) =>
+              root.path === args?.path ? { ...root, enabled: args.enabled! } : root,
+            )
+            return Promise.resolve(roots)
+          case "remove_scan_root":
+            roots = roots.filter((root) => root.path !== args?.path)
+            return Promise.resolve(roots)
+          case "get_folder_permissions":
+            return Promise.resolve({ supported: false, deferred: [], granted: [] })
+          default:
+            return Promise.resolve(null)
+        }
+      },
+    )
     openDialog.mockResolvedValue("/home/avery/work")
     render(<SessionsStepSettings />)
 
@@ -420,7 +447,22 @@ describe("SessionsStepSettings scan folders", () => {
     await waitFor(() =>
       expect(invoke).toHaveBeenCalledWith("add_scan_root", { path: "/home/avery/work" }),
     )
-    expect(await screen.findByText("/home/avery/work")).toBeInTheDocument()
+    expect(await screen.findByTitle("/home/avery/work")).toHaveTextContent("/home/avery/work")
+    expect(screen.getByText("Added by you")).toBeInTheDocument()
+    const toggle = screen.getByRole("switch", { name: "Scan search location /home/avery/work" })
+    expect(toggle).toBeChecked()
+    fireEvent.click(toggle)
+    await waitFor(() => expect(toggle).not.toBeChecked())
+    const remove = screen.getByRole("button", { name: "Remove folder /home/avery/work" })
+    fireEvent.focus(remove)
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("Remove folder")
+    fireEvent.click(remove)
+    await waitFor(() => expect(remove).not.toBeInTheDocument())
+    expect(invoke).toHaveBeenCalledWith("remove_scan_root", { path: "/home/avery/work" })
+    expect(screen.getByRole("button", { name: "Add a folder…" })).toBeVisible()
+    expect(
+      screen.queryByRole("combobox", { name: /sync destination/i }),
+    ).not.toBeInTheDocument()
   })
 })
 

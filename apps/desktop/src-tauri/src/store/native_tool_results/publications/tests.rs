@@ -27,6 +27,7 @@ fn session() -> SessionRecord {
         title: Some("test".into()),
         title_source: Some("explicit".into()),
         cwd: Some("/home/test/repo".into()),
+        recorded_cwd: Some(String::new()),
         surface: "cli".into(),
         updated_at_epoch: Some(1_000),
         activity_cursor: String::new(),

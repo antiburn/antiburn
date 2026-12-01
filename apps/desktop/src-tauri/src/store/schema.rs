@@ -111,7 +111,21 @@ pub const MIGRATIONS: &[&str] = &[
     V93,
     V94,
     V95,
+    V96,
+    V97,
 ];
+
+const V97: &str = r#"
+ALTER TABLE scan_root ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1));
+CREATE TABLE excluded_session_folder (path TEXT PRIMARY KEY) STRICT;
+"#;
+
+/// Keep explicit CWD evidence separate from the local project display path.
+const V96: &str = r#"
+ALTER TABLE session ADD COLUMN recorded_cwd TEXT;
+CREATE INDEX session_recorded_cwd ON session(environment_key, recorded_cwd)
+    WHERE recorded_cwd IS NOT NULL AND recorded_cwd <> '';
+"#;
 
 /// Find the agents with recent sessions using one index range per agent.
 const V95: &str = r#"

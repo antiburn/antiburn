@@ -88,6 +88,31 @@ fn server_with_reply(reply: Option<(u16, &str)>) -> (Config, JoinHandle<Request>
 }
 
 #[test]
+fn cloud_http_workspace_list_uses_only_valid_team_organization_metadata() {
+    let (config, worker) = server(
+        200,
+        r#"{"workspaces":[
+            {"workspace_id":"12345678-1234-1234-1234-123456789abc","name":"Team","type":"team","membership_generation":"opaque","github_organization":"Example-Org"},
+            {"workspace_id":"12345678-1234-1234-1234-123456789abd","name":"Personal","type":"personal","membership_generation":null,"github_organization":"example-org"},
+            {"workspace_id":"12345678-1234-1234-1234-123456789abe","name":"Other","type":"team","membership_generation":"opaque","github_organization":"https://github.com/example-org"}
+        ]}"#,
+    );
+    let workspaces = HttpTransport
+        .workspaces(&config, "synthetic-access")
+        .unwrap();
+    assert_eq!(
+        workspaces[0].github_organization.as_deref(),
+        Some("example-org")
+    );
+    assert_eq!(workspaces[1].github_organization, None);
+    assert_eq!(workspaces[2].github_organization, None);
+    let dto = serde_json::to_value(&workspaces[0]).unwrap();
+    assert_eq!(dto["githubOrganization"], "example-org");
+    assert!(dto.get("membershipGeneration").is_none());
+    worker.join().unwrap();
+}
+
+#[test]
 fn cloud_http_workspace_list_uses_only_the_current_bearer() {
     let (config, worker) = server(
         200,
@@ -108,11 +133,16 @@ fn cloud_http_workspace_list_uses_only_the_current_bearer() {
         workspaces[0].membership_generation.as_deref(),
         Some("opaque-generation")
     );
+    assert_eq!(workspaces[0].github_organization, None);
     let request = worker.join().unwrap();
     assert_eq!(request.line, "GET /v1/captures/destinations HTTP/1.1");
     assert_eq!(
         request.header("authorization"),
         Some("Bearer synthetic-access")
+    );
+    assert_eq!(
+        request.header("antiburn-workspace-metadata"),
+        Some("github-organization")
     );
     assert!(request.body.is_empty());
     request.native_only();
@@ -246,6 +276,10 @@ fn cloud_http_session_sends_only_the_access_bearer() {
     let request = worker.join().unwrap();
     assert_eq!(request.line, "GET /v1/devices/grants/current HTTP/1.1");
     request.native_only();
+    assert_eq!(
+        request.header("antiburn-device-metadata"),
+        Some("github-avatar")
+    );
     assert_eq!(
         request.header("authorization"),
         Some("Bearer synthetic-access")

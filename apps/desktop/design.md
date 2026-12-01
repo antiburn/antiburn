@@ -1084,7 +1084,11 @@ Notes for what isn't expressible as a token:
   before completing search focus. When Model usage has no visible content, its
   search result focuses the Model-based checks group without selecting a control.
   Keep the standard separation between groups.
-- **Cloud folder settings**: Keep the primary action in a compact footer. Use the
+- **Cloud folder settings**: Show a matching local scan control on the Cloud
+  folder row. Keep local-only folders and explicit search locations in the
+  session folder list while Cloud loads or is unavailable. Local scan controls
+  do not grant upload consent.
+  Keep the primary action in a compact footer. Use the
   space beside it for status and recovery actions. Align a single line of status
   or error text with the button. Align the alert icon with the first line when
   text wraps. Keep the button at the top of its column as the text grows.
@@ -2092,6 +2096,9 @@ The 860 × 620 onboarding window uses onboarding paper, ink, edge and action tok
 
 The onboarding welcome vendor marks use monochrome black in light mode and white in dark mode. The app icon retains its color. Teaching frames stay hidden until the themed scene commits; playback starts at readiness. Readiness does not depend on animation frames from a concealed iframe. The demo menu bar reserves its left side for native window controls.
 
+Explicit failures in the entry, step footer, and teaching preview use `text-system-red-text`.
+The previews and footers keep their existing live announcements.
+
 ## Cloud onboarding
 
 These layouts are for development builds. Antiburn Cloud is not live, and public
@@ -2101,6 +2108,10 @@ The separate Cloud setup uses the onboarding semantic palette, existing control 
 popover radii, and existing motion durations. The badge reserves the desktop title
 bar area. The centered handoff and identity cards lead to an in-memory folder
 selection and truthful sync and local tools status. Reduced motion removes entrances.
+Explicit failures use `text-system-red-text` for the failure message or outcome label.
+Loading, cancellation, and feature availability keep neutral text. The folder footer
+keeps counts neutral. The initial folder check has one inline live status with a decorative
+shimmer. Later pages use the inline loading row and footer fallback.
 Folder row and card geometry is local to `src/onboarding/cloud.css`; no data or
 authentication state comes from the teaching iframe.
 
@@ -2111,6 +2122,12 @@ status, failure recovery text, and Done stay fully visible.
 The full question occupies its final layout and has one accessible label.
 `--shadow-cloud-prompt` is `0 2px 4px rgb(0 0 0 / 0.04), 0 10px 24px -6px rgb(0 0 0 / 0.12)` in Light and
 `0 2px 5px rgb(0 0 0 / 0.16), 0 12px 26px -6px rgb(0 0 0 / 0.3)` in Dark.
+Folder destination pickers show the team name without a prefix. A team named Personal
+uses a “(Team)” suffix to distinguish it from the personal workspace. Long selected
+names truncate on one line and retain their full names in the option and tooltip.
+Settings shows a plain checking label in the destination column until the first result.
+A verified or saved picker keeps its label during a recheck. Local-only rows provide a
+reason on hover and keyboard focus.
 The folder footer has no separator. Hidden windows pause Cloud entrances;
 reduced motion shows all text immediately. Verified identity advances automatically after the prototype’s identity handoff delay; hidden windows suspend the delay.
 

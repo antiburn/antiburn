@@ -94,6 +94,7 @@ const MENU_MAIN: &str = "open-main";
 const MENU_OPEN_POPOVER: &str = "open-popover";
 const MENU_PIN: &str = "pin";
 const MENU_SETTINGS: &str = "settings";
+const TRAY_SETTINGS_INDEX: usize = if cfg!(target_os = "linux") { 3 } else { 2 };
 #[cfg(debug_assertions)]
 const MENU_RANDOM_USAGE: &str = "random-usage";
 #[cfg(debug_assertions)]
@@ -199,7 +200,7 @@ impl Default for DebugCodexOnly {
     }
 }
 
-/// The tray menu items whose text follows app state.
+/// The tray menu and items that follow app state.
 ///
 /// Held as managed state because the menu is built once and the pin item has to
 /// be re-labelled later. Two things make that sound: `MenuItem<R>` is an
@@ -207,7 +208,14 @@ impl Default for DebugCodexOnly {
 /// marshals through `run_main_thread!`, which runs its closure inline when the
 /// caller is already on the main thread — as [`on_menu_event`] is.
 pub struct TrayMenu {
+    menu: Menu<Wry>,
+    #[cfg(target_os = "macos")]
+    app_settings: AppMenuSettings,
+    main: MenuItem<Wry>,
+    #[cfg(target_os = "linux")]
+    open_popover: MenuItem<Wry>,
     pin: MenuItem<Wry>,
+    settings: MenuItem<Wry>,
     #[cfg(debug_assertions)]
     random_usage: CheckMenuItem<Wry>,
     #[cfg(debug_assertions)]
@@ -220,7 +228,11 @@ pub struct TrayMenu {
 
 struct BuiltMenu {
     menu: Menu<Wry>,
+    main: MenuItem<Wry>,
+    #[cfg(target_os = "linux")]
+    open_popover: MenuItem<Wry>,
     pin: MenuItem<Wry>,
+    settings: MenuItem<Wry>,
     #[cfg(debug_assertions)]
     random_usage: CheckMenuItem<Wry>,
     #[cfg(debug_assertions)]
@@ -240,11 +252,18 @@ fn pin_label(pinned: bool) -> &'static str {
 /// Builds the menu-bar item and wires up its click and menu handling.
 pub fn create(app: &AppHandle) -> tauri::Result<TrayIcon> {
     #[cfg(target_os = "macos")]
-    install_app_menu(app)?;
+    let app_settings = install_app_menu(app)?;
 
     let menu = build_menu(app)?;
     app.manage(TrayMenu {
+        menu: menu.menu.clone(),
+        #[cfg(target_os = "macos")]
+        app_settings,
+        main: menu.main,
+        #[cfg(target_os = "linux")]
+        open_popover: menu.open_popover,
         pin: menu.pin,
+        settings: menu.settings,
         #[cfg(debug_assertions)]
         random_usage: menu.random_usage,
         #[cfg(debug_assertions)]
@@ -281,16 +300,44 @@ pub fn create(app: &AppHandle) -> tauri::Result<TrayIcon> {
 }
 
 #[cfg(target_os = "macos")]
-fn install_app_menu(app: &AppHandle) -> tauri::Result<()> {
+struct AppMenuSettings {
+    submenu: tauri::menu::Submenu<Wry>,
+    item: MenuItem<Wry>,
+    separator: PredefinedMenuItem<Wry>,
+}
+
+#[cfg(target_os = "macos")]
+impl AppMenuSettings {
+    /// Add or remove the Settings entry, its shortcut, and its separator.
+    fn sync(&self, completed: bool) -> tauri::Result<()> {
+        let items: [&dyn IsMenuItem<Wry>; 2] = [&self.item, &self.separator];
+        for (index, item) in items.into_iter().enumerate() {
+            let id: &str = item.id().as_ref();
+            let present = self.submenu.get(id).is_some();
+            match (completed, present) {
+                (true, false) => self.submenu.insert(item, 2 + index)?,
+                (false, true) => self.submenu.remove(item)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn install_app_menu(app: &AppHandle) -> tauri::Result<AppMenuSettings> {
     let menu = Menu::default(app)?;
     let items = menu.items()?;
     let app_menu = items
         .first()
         .and_then(|item| item.as_submenu())
         .ok_or_else(|| anyhow::anyhow!("the default macOS menu has no application submenu"))?;
-    let settings_item = MenuItem::with_id(app, MENU_SETTINGS, "Settings...", true, Some("Cmd+,"))?;
-    // The tray handler receives application menu events with the same ID.
-    app_menu.insert_items(&[&settings_item, &PredefinedMenuItem::separator(app)?], 2)?;
+    let app_settings = AppMenuSettings {
+        submenu: app_menu.clone(),
+        item: MenuItem::with_id(app, MENU_SETTINGS, "Settings…", true, Some("Cmd+,"))?,
+        separator: PredefinedMenuItem::separator(app)?,
+    };
+    app_settings.sync(crate::onboarding_window::is_completed(app))?;
     // On macOS, NumpadAdd maps to the "+" character, without a keypad modifier.
     // The webview shortcut handler also accepts Command+=.
     let zoom_in = MenuItem::with_id(
@@ -320,7 +367,7 @@ fn install_app_menu(app: &AppHandle) -> tauri::Result<()> {
     #[cfg(feature = "cloud")]
     view_menu.append(&crate::cloud_dev::menu(app)?)?;
     app.set_menu(menu)?;
-    Ok(())
+    Ok(app_settings)
 }
 
 fn retire_popover_for_tray_visibility(visible: bool) -> bool {
@@ -766,20 +813,45 @@ fn visible_windows(provider: &crate::dto::LiveProviderUsage) -> Vec<&crate::dto:
         .collect()
 }
 
-/// Returns the menu and a handle to the one item that changes after the build.
-///
-/// The pin sits above Settings: it acts on the window the reader just had in
-/// front of them, where the other two act on the application.
-///
-/// On Linux the menu is the only route into the popover, so Open goes first as
-/// the default action. It needs no separator of its own, because it acts on the
-/// same window the pin does.
+fn main_menu_label(completed: bool) -> &'static str {
+    if completed {
+        OPEN_LABEL
+    } else {
+        "Resume setup"
+    }
+}
+
+pub(crate) fn sync_onboarding(app: &AppHandle) {
+    let menu = app.state::<TrayMenu>();
+    let completed = crate::onboarding_window::is_completed(app);
+    let settings_visible = menu.menu.get(MENU_SETTINGS).is_some();
+    let settings = match (completed, settings_visible) {
+        (true, false) => menu.menu.insert(&menu.settings, TRAY_SETTINGS_INDEX),
+        (false, true) => menu.menu.remove(&menu.settings),
+        _ => Ok(()),
+    };
+    let results = [
+        menu.main.set_text(main_menu_label(completed)),
+        menu.pin.set_enabled(completed),
+        settings,
+        #[cfg(target_os = "macos")]
+        menu.app_settings.sync(completed),
+        #[cfg(target_os = "linux")]
+        menu.open_popover.set_enabled(completed),
+    ];
+    for error in results.into_iter().filter_map(Result::err) {
+        ::tracing::warn!(event = "tray_onboarding_update_failed", error = %error);
+    }
+}
+
+/// Build the tray menu with the actions available for the saved setup state.
 fn build_menu(app: &AppHandle) -> tauri::Result<BuiltMenu> {
+    let completed = crate::onboarding_window::is_completed(app);
     let pin_item = MenuItem::with_id(
         app,
         MENU_PIN,
         pin_label(popover::is_pinned(app)),
-        true,
+        completed,
         None::<&str>,
     )?;
     let settings_item = MenuItem::with_id(app, MENU_SETTINGS, "Settings…", true, None::<&str>)?;
@@ -830,22 +902,27 @@ fn build_menu(app: &AppHandle) -> tauri::Result<BuiltMenu> {
     )?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, MENU_QUIT, "Quit antiburn", true, None::<&str>)?;
-    let main_item = MenuItem::with_id(app, MENU_MAIN, OPEN_LABEL, true, None::<&str>)?;
+    let main_item = MenuItem::with_id(
+        app,
+        MENU_MAIN,
+        main_menu_label(completed),
+        true,
+        None::<&str>,
+    )?;
     #[cfg(target_os = "linux")]
     let open_popover_item = MenuItem::with_id(
         app,
         MENU_OPEN_POPOVER,
         OPEN_POPOVER_LABEL,
-        true,
+        completed,
         None::<&str>,
     )?;
 
-    let items: Vec<&dyn IsMenuItem<Wry>> = vec![
+    let mut items: Vec<&dyn IsMenuItem<Wry>> = vec![
         &main_item,
         #[cfg(target_os = "linux")]
         &open_popover_item,
         &pin_item,
-        &settings_item,
         &zoom_in_item,
         &zoom_out_item,
         &actual_size_item,
@@ -865,10 +942,17 @@ fn build_menu(app: &AppHandle) -> tauri::Result<BuiltMenu> {
         &separator,
         &quit_item,
     ];
+    if completed {
+        items.insert(TRAY_SETTINGS_INDEX, &settings_item);
+    }
     let menu = Menu::with_items(app, &items)?;
     Ok(BuiltMenu {
         menu,
+        main: main_item,
+        #[cfg(target_os = "linux")]
+        open_popover: open_popover_item,
         pin: pin_item,
+        settings: settings_item,
         #[cfg(debug_assertions)]
         random_usage: random_usage_item,
         #[cfg(debug_assertions)]
@@ -990,18 +1074,45 @@ fn dev_emit(app: &AppHandle, payload: serde_json::Value) {
     }
 }
 
+fn primary_release(event: TrayIconEvent) -> Option<tauri::Rect> {
+    match event {
+        TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            rect,
+            ..
+        } => Some(rect),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TraySurface {
+    Setup,
+    Popover,
+    Sessions,
+}
+
+fn tray_surface(completed: bool, requested: TraySurface) -> TraySurface {
+    if completed {
+        requested
+    } else {
+        TraySurface::Setup
+    }
+}
+
 fn on_tray_event(tray: &TrayIcon, event: TrayIconEvent) {
-    // Act on release, not press: pressing and dragging away should not toggle.
-    if let TrayIconEvent::Click {
-        button: MouseButton::Left,
-        button_state: MouseButtonState::Up,
-        rect,
-        ..
-    } = event
-    {
-        // The tray click acknowledges the nudge, even when it closes the popover.
-        nudges::dismiss(tray.app_handle());
-        popover::toggle(tray.app_handle(), rect);
+    if let Some(rect) = primary_release(event) {
+        let app = tray.app_handle();
+        nudges::dismiss(app);
+        let completed = crate::onboarding_window::is_completed(app);
+        if tray_surface(completed, TraySurface::Popover) == TraySurface::Setup {
+            if let Err(error) = crate::onboarding_window::open(app) {
+                ::tracing::warn!(event = "onboarding_resume_failed", error = %error);
+            }
+        } else {
+            popover::toggle(app, rect);
+        }
     }
 }
 
@@ -1014,9 +1125,13 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
     match event.id().as_ref() {
         MENU_MAIN => {
             ::tracing::info!(event = "main_window_open_source", source = "tray_menu");
-            if let Err(error) =
-                crate::open_launch_surface(app, crate::main_window::OpenTrigger::Interaction)
-            {
+            let completed = crate::onboarding_window::is_completed(app);
+            let result = if tray_surface(completed, TraySurface::Sessions) == TraySurface::Setup {
+                crate::onboarding_window::open(app)
+            } else {
+                crate::main_window::open(app, crate::main_window::OpenTrigger::Interaction)
+            };
+            if let Err(error) = result {
                 ::tracing::error!(event = "main_window_open_failed", trigger = "tray", error = %error);
             }
         }
@@ -1043,6 +1158,9 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
             }
         }
         MENU_SETTINGS => {
+            if !crate::onboarding_window::is_completed(app) {
+                return;
+            }
             // The general Settings menu actions do not select a pane. They
             // leave the window wherever it was last.
             if let Err(error) = settings::open(app, None) {
@@ -1216,6 +1334,45 @@ mod tests {
     fn the_pin_item_always_names_the_action_it_would_take() {
         assert_eq!(pin_label(false), "Pin Window");
         assert_eq!(pin_label(true), "Unpin Window");
+    }
+
+    #[test]
+    fn macos_and_windows_act_on_the_primary_release() {
+        let click = |button, button_state| TrayIconEvent::Click {
+            id: TRAY_ID.into(),
+            position: tauri::PhysicalPosition::new(0.0, 0.0),
+            rect: tauri::Rect {
+                position: tauri::PhysicalPosition::new(0.0, 0.0).into(),
+                size: tauri::PhysicalSize::new(24.0, 24.0).into(),
+            },
+            button,
+            button_state,
+        };
+        assert!(primary_release(click(MouseButton::Left, MouseButtonState::Up)).is_some());
+        assert!(primary_release(click(MouseButton::Left, MouseButtonState::Down)).is_none());
+        assert!(primary_release(click(MouseButton::Right, MouseButtonState::Up)).is_none());
+        assert_eq!(
+            tray_surface(false, TraySurface::Popover),
+            TraySurface::Setup
+        );
+        assert_eq!(
+            tray_surface(true, TraySurface::Popover),
+            TraySurface::Popover
+        );
+    }
+
+    #[test]
+    fn tray_menu_exposes_setup_before_completion_including_on_linux() {
+        assert_eq!(main_menu_label(false), "Resume setup");
+        assert_eq!(main_menu_label(true), OPEN_LABEL);
+        assert_eq!(
+            tray_surface(false, TraySurface::Sessions),
+            TraySurface::Setup
+        );
+        assert_eq!(
+            tray_surface(true, TraySurface::Sessions),
+            TraySurface::Sessions
+        );
     }
 
     #[test]

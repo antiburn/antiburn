@@ -55,6 +55,32 @@ it("continues the same page once without blocking usable folder choices", async 
   }
 })
 
+it("continues again when the recheck verifies another folder", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const later = projectGroup({ id: "later" })
+  const complete = { ...discovery, groups: [...discovery.groups, later] }
+  ongoing.groups
+    .mockResolvedValueOnce({ ...discovery, partial: true, retrySamePage: true })
+    .mockResolvedValueOnce({ ...complete, partial: true, retrySamePage: true })
+    .mockResolvedValueOnce(complete)
+  vi.useFakeTimers()
+  const session = new CloudSession(port, false, true, "automatic")
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.advanceTimersByTimeAsync(550)
+    expect(ongoing.groups.mock.calls.map(([, cursor]) => cursor)).toEqual([null, null, null])
+    expect(session.getSnapshot().projects).toMatchObject({
+      hasMore: false,
+      partial: false,
+      groups: [{ id: "studio" }, { id: "later" }],
+    })
+    expect(ongoing.enable).not.toHaveBeenCalled()
+  } finally {
+    stop()
+    vi.useRealTimers()
+  }
+})
+
 it("shows later-page rows while the same-page continuation keeps paging pending", async () => {
   const { port, ongoing } = cloudProjectFixture()
   const cursor = { environment: "native", cwd: "/Example/Studio" }

@@ -1,5 +1,6 @@
 import { ArrowUpRight, CircleAlert, Folder, LoaderCircle } from "lucide-react"
 import { useId, useState, type ReactNode } from "react"
+import { flushSync } from "react-dom"
 import {
   type CloudSession,
   canBackfillUploads,
@@ -164,10 +165,12 @@ function CloudFolderLoadingRow({ message }: { message: string }) {
 function CloudSettingsLoading({
   account,
   uploadControl,
+  folders,
   folderRowId,
 }: {
   account: boolean
   uploadControl: boolean
+  folders: boolean
   folderRowId: string | undefined
 }) {
   return (
@@ -189,30 +192,34 @@ function CloudSettingsLoading({
             trailing={<Skeleton className="h-5 w-8 motion-reduce:animate-none" />}
           />
         )}
-        <SettingsRow
-          searchId="cloudFolders"
-          id={folderRowId}
-          role="group"
-          aria-label="Cloud folders"
-          className="@container border-t border-separator"
-        >
-          <Skeleton className="mt-1 h-3 w-64 max-w-full motion-reduce:animate-none" />
-          <div className="mt-3 grid min-h-32 @min-[30rem]:min-h-24">
-            {["w-32", "w-24"].map((width) => (
-              <div
-                key={width}
-                className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-3 py-2"
-              >
-                <Skeleton className="h-4 w-4 motion-reduce:animate-none" />
-                <div className="min-w-0 space-y-2">
-                  <Skeleton className={`h-3 max-w-full motion-reduce:animate-none ${width}`} />
-                  <Skeleton className="h-3 w-40 max-w-full motion-reduce:animate-none" />
+        {folders && (
+          <SettingsRow
+            searchId="cloudFolders"
+            id={folderRowId}
+            role="group"
+            aria-label="Cloud folders"
+            className="@container border-t border-separator"
+          >
+            <Skeleton className="mt-1 h-3 w-64 max-w-full motion-reduce:animate-none" />
+            <div className="mt-3 grid min-h-32 @min-[30rem]:min-h-24">
+              {["w-32", "w-24"].map((width) => (
+                <div
+                  key={width}
+                  className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-3 py-2"
+                >
+                  <Skeleton className="h-4 w-4 motion-reduce:animate-none" />
+                  <div className="min-w-0 space-y-2">
+                    <Skeleton
+                      className={`h-3 max-w-full motion-reduce:animate-none ${width}`}
+                    />
+                    <Skeleton className="h-3 w-40 max-w-full motion-reduce:animate-none" />
+                  </div>
+                  <Skeleton className="h-5 w-8 motion-reduce:animate-none" />
                 </div>
-                <Skeleton className="h-5 w-8 motion-reduce:animate-none" />
-              </div>
-            ))}
-          </div>
-        </SettingsRow>
+              ))}
+            </div>
+          </SettingsRow>
+        )}
       </div>
       <footer className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-4 border-t border-separator px-4 py-2 type-footnote text-label-secondary">
         <p role="status" className="flex min-h-8 items-center">
@@ -265,6 +272,7 @@ export function CloudAccount({
   children,
   folderRowId,
   uploadSwitchRowId,
+  unifiedFolders = false,
 }: {
   session: CloudSession
   value: CloudViewSnapshot
@@ -272,6 +280,7 @@ export function CloudAccount({
   children?: ReactNode
   /** Lets the upload control guide the user to folder setup. */
   folderRowId?: string
+  unifiedFolders?: boolean
   /** The row ID when the caller renders an upload switch. */
   uploadSwitchRowId?: string | undefined
 }) {
@@ -330,7 +339,16 @@ export function CloudAccount({
             ? cloudStatusMessage(value.cloud.status)
             : null
   if (!value.loaded)
-    return <CloudSettingsLoading account uploadControl={!!children} folderRowId={folderRowId} />
+    return (
+      <>
+        <CloudSettingsLoading
+          account
+          uploadControl={!!children}
+          folders={!unifiedFolders}
+          folderRowId={folderRowId}
+        />
+      </>
+    )
   const loadingSyncStatus =
     value.cloud.status === "signed_in" &&
     personalCloudDestination(value.cloud.destination ?? null) &&
@@ -539,17 +557,21 @@ export function CloudAccount({
         <div className="border-t border-separator">{children}</div>
       )}
       {loadingSyncStatus ? (
-        <CloudSettingsLoading
-          account={false}
-          uploadControl={!!children}
-          folderRowId={folderRowId}
-        />
+        <>
+          <CloudSettingsLoading
+            account={false}
+            uploadControl={!!children}
+            folders={!unifiedFolders}
+            folderRowId={folderRowId}
+          />
+        </>
       ) : (
         <CloudProjectsAccount
           session={session}
           value={value}
           folderRowId={folderRowId}
           uploadSwitchRowId={uploadSwitchRowId}
+          unifiedFolders={unifiedFolders}
         />
       )}
     </>
@@ -613,11 +635,13 @@ function CloudProjectsAccount({
   value,
   folderRowId,
   uploadSwitchRowId,
+  unifiedFolders = false,
 }: {
   session: CloudSession
   value: CloudViewSnapshot
   folderRowId?: string | undefined
   uploadSwitchRowId?: string | undefined
+  unifiedFolders?: boolean
 }) {
   const fallbackFolderRowId = useId()
   const uploadActionWarningId = useId()
@@ -651,24 +675,26 @@ function CloudProjectsAccount({
     const isTeam = value.cloud.destination?.kind === "team"
     if (value.error && isTeam) return null
     return (
-      <div className="flex flex-wrap items-center gap-2 px-4 py-3">
-        {!value.error && (
-          <p className="type-footnote text-label-secondary" role="status">
-            {isTeam
-              ? "Personal uploads are unavailable for this connection."
-              : "Could not verify your Cloud workspaces."}
-          </p>
-        )}
-        {!isTeam && (
-          <button
-            className="ui-push-button"
-            disabled={value.busy}
-            onClick={() => void session.load()}
-          >
-            Check again
-          </button>
-        )}
-      </div>
+      <>
+        <div className="flex flex-wrap items-center gap-2 px-4 py-3">
+          {!value.error && (
+            <p className="type-footnote text-label-secondary" role="status">
+              {isTeam
+                ? "Personal uploads are unavailable for this connection."
+                : "Could not verify your Cloud workspaces."}
+            </p>
+          )}
+          {!isTeam && (
+            <button
+              className="ui-push-button"
+              disabled={value.busy}
+              onClick={() => void session.load()}
+            >
+              Check again
+            </button>
+          )}
+        </div>
+      </>
     )
   }
   const recoveryRequiredCount = policy?.recoveryRequiredCount ?? 0
@@ -853,14 +879,15 @@ function CloudProjectsAccount({
     savedTeams(id).length > 0 ||
     session.projectHasSavedPermission(id, undefined, true) ||
     (hasSavedPolicy ? !!projects?.targets?.[id] : (projects?.choices[id] ?? true))
-  const draftFolders =
-    projects?.groups.filter(
-      (group) =>
-        group.captureSupported &&
-        selected(group.id) &&
-        !session.projectHasSavedPermission(group.id, undefined, true) &&
-        !savedTeams(group.id).length,
-    ) ?? []
+  const draftFolders = unifiedFolders
+    ? []
+    : (projects?.groups.filter(
+        (group) =>
+          group.captureSupported &&
+          selected(group.id) &&
+          !session.projectHasSavedPermission(group.id, undefined, true) &&
+          !savedTeams(group.id).length,
+      ) ?? [])
   const draftTargets = new Set(
     draftFolders.map(({ id }) => projects?.targets?.[id] ?? personalId),
   )
@@ -1072,7 +1099,11 @@ function CloudProjectsAccount({
         trigger,
         foldersId,
         move?.groupId ?? (draftFolders.length === 1 ? draftFolders[0]?.id : undefined),
-        () => saveAndSync().finally(() => setSyncPhase(undefined)),
+        () =>
+          saveAndSync().finally(() => {
+            // Commit the retry control before restoring focus.
+            flushSync(() => setSyncPhase(undefined))
+          }),
       )
       if (
         !focus.signal.aborted &&
@@ -1189,246 +1220,102 @@ function CloudProjectsAccount({
   }
   return (
     <>
-      <SettingsRow
-        searchId="cloudFolders"
-        id={foldersId}
-        role="group"
-        aria-label="Cloud folders"
-        className="@container border-t border-separator"
-        description={`Uploads include full sessions from approved folders.${draftFolders.some((group) => group.repositoryWide) || (move?.to && moveGroup?.repositoryWide) ? " Matching Git checkouts are included." : ""}`}
-      >
-        {!!visibleGroups?.length && projects?.loading && !projects.scopeInvalid && (
-          <p className="mt-2 type-footnote text-label-secondary" role="status">
-            {retryingFolders
-              ? cloudDiscoveryRetryMessage(projects.retryStage)
-              : "Checking Cloud workspace access…"}
-          </p>
-        )}
-        <div className="grid min-h-32 @min-[30rem]:min-h-24">
-          <CloudFolderList groups={visibleGroups}>
-            {projects &&
-              visibleGroups?.map((group) => {
-                const teams = savedTeams(group.id)
-                const displayedTeams = teams.filter(
-                  ([, team]) =>
-                    !team.savedFolders ||
-                    (team.status !== "reauth_required" &&
-                      team.savedFolders.some((folder) =>
-                        showsSavedFolder(group, team, folder),
-                      )),
-                )
-                const savedPersonal = session.projectHasSavedPermission(
-                  group.id,
-                  undefined,
-                  true,
-                )
-                const unverifiedGroup = group.discoveryStale || group.groupingComplete === false
-                const savedDestination =
-                  teams.length === 0 && savedPersonal
-                    ? personalId
-                    : !savedPersonal && teams.length === 1
-                      ? displayedTeams[0]?.[0]
+      {!unifiedFolders && (
+        <SettingsRow
+          searchId="cloudFolders"
+          id={foldersId}
+          role="group"
+          aria-label="Cloud folders"
+          className="@container border-t border-separator"
+          description={`Uploads include full sessions from approved folders.${draftFolders.some((group) => group.repositoryWide) || (move?.to && moveGroup?.repositoryWide) ? " Matching Git checkouts are included." : ""}`}
+        >
+          {!!visibleGroups?.length && projects?.loading && !projects.scopeInvalid && (
+            <p className="mt-2 type-footnote text-label-secondary" role="status">
+              {retryingFolders
+                ? cloudDiscoveryRetryMessage(projects.retryStage)
+                : "Checking Cloud workspace access…"}
+            </p>
+          )}
+          <div className="grid min-h-32 @min-[30rem]:min-h-24">
+            <CloudFolderList groups={visibleGroups}>
+              {projects &&
+                visibleGroups?.map((group) => {
+                  const teams = savedTeams(group.id)
+                  const displayedTeams = teams.filter(
+                    ([, team]) =>
+                      !team.savedFolders ||
+                      (team.status !== "reauth_required" &&
+                        team.savedFolders.some((folder) =>
+                          showsSavedFolder(group, team, folder),
+                        )),
+                  )
+                  const savedPersonal = session.projectHasSavedPermission(
+                    group.id,
+                    undefined,
+                    true,
+                  )
+                  const unverifiedGroup =
+                    group.discoveryStale || group.groupingComplete === false
+                  const savedDestination =
+                    teams.length === 0 && savedPersonal
+                      ? personalId
+                      : !savedPersonal && teams.length === 1
+                        ? displayedTeams[0]?.[0]
+                        : undefined
+                  const folderProgress =
+                    savedDestination && !unverifiedGroup && !projects.scopeInvalid
+                      ? progressPolicies.find(
+                          ({ destinationId }) => destinationId === savedDestination,
+                        )
                       : undefined
-                const folderProgress =
-                  savedDestination && !unverifiedGroup && !projects.scopeInvalid
-                    ? progressPolicies.find(
-                        ({ destinationId }) => destinationId === savedDestination,
-                      )
-                    : undefined
-                const syncFound = folderProgress && folderSyncFoundCount(group, folderProgress)
-                const pendingMove = move?.groupId === group.id ? move : undefined
-                const sourceRevision =
-                  savedDestination && moveSourcePolicy(value, savedDestination)?.policyRevision
-                const canMove =
-                  !value.cloud.setupError &&
-                  !projects.scopeInvalid &&
-                  (multipleWorkspaces || !!pendingMove) &&
-                  !!savedDestination &&
-                  !!sourceRevision &&
-                  projects.workspaces?.some(({ id }) => id === savedDestination) &&
-                  !unverifiedGroup &&
-                  group.captureSupported
-                const showChoice = canMove || teams.length === 0 || savedPersonal
-                if (!showChoice && displayedTeams.length === 0) return null
-                const showPersonal =
-                  !canMove && savedPersonal && (teams.length > 0 || multipleWorkspaces)
-                const draftTarget = projects.targets?.[group.id]
-                const pickWorkspace =
-                  canMove ||
-                  (!savedPersonal &&
-                    (multipleWorkspaces || (!!draftTarget && draftTarget !== personalId)))
-                const label = `Sync ${group.name}: ${group.path}`
-                const controlLabel = showPersonal ? `${label} to Personal` : label
-                const descriptionId = `cloud-settings-folder-${encodeURIComponent(group.id)}`
-                const hasSavedControl = !!savedDestination || savedPersonal
-                const unavailable = hasSavedControl ? null : folderUploadUnavailable(group)
-                const controlMessage =
-                  unavailable ??
-                  (storageUnknown
-                    ? "Sync status unavailable"
-                    : (savedPersonal && !policy?.policyRevision) ||
-                        (canMove && move && !pendingMove)
-                      ? "Saved"
-                      : !hasSavedControl && projects.loading
-                        ? "Not ready"
-                        : !hasSavedControl &&
-                            (value.cloud.setupError || projects.error || projects.scopeInvalid)
-                          ? "Uploads unavailable"
-                          : null)
-                return (
-                  <div
-                    key={group.id}
-                    data-cloud-folder={group.id}
-                    className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 gap-y-2 py-2 @min-[30rem]:grid-cols-[auto_minmax(0,1fr)_minmax(0,12rem)]"
-                  >
-                    <Folder
-                      size={16}
-                      className="mt-0.5 shrink-0 text-label-secondary"
-                      aria-hidden
-                    />
-                    <div className="min-w-0 type-callout text-label">
-                      <strong className="block wrap-anywhere">{group.name}</strong>
-                      <CloudProjectFolderSummary
-                        id={descriptionId}
-                        group={group}
-                        homeDirectory={value.homeDirectory}
-                        syncFound={syncFound}
-                        stackPath
-                      />
-                    </div>
-                    <div className="col-start-2 flex min-w-0 max-w-full flex-col items-start gap-2 @min-[30rem]:col-start-3 @min-[30rem]:items-end">
-                      {!canMove &&
-                        displayedTeams.map(([team, teamPolicy]) =>
-                          savedTeamControl(group.id, label, team, teamPolicy, descriptionId),
-                        )}
-                      {showChoice && (
-                        <div
-                          data-cloud-workspace={
-                            canMove ? savedDestination : savedPersonal ? personalId : undefined
-                          }
-                          className="flex min-w-0 max-w-full items-center gap-2"
-                        >
-                          {showPersonal && (
-                            <span className="type-footnote text-label-secondary">Personal</span>
-                          )}
-                          {controlMessage && (!pickWorkspace || unavailable) ? (
-                            <FolderUploadState>{controlMessage}</FolderUploadState>
-                          ) : (
-                            <CloudFolderSyncControl
-                              label={controlLabel}
-                              descriptionId={descriptionId}
-                              selected={
-                                pendingMove
-                                  ? !!pendingMove.to
-                                  : savedPersonal || (!unverifiedGroup && selected(group.id))
-                              }
-                              typedWorkspaceLabels
-                              wrapWorkspaceLabel
-                              keepWorkspacePicker={!!pendingMove}
-                              workspaces={pickWorkspace ? projects.workspaces : undefined}
-                              destinationId={personalId}
-                              selectedWorkspace={
-                                canMove
-                                  ? (pendingMove?.to ?? savedDestination)
-                                  : pickWorkspace
-                                    ? draftTarget
-                                    : undefined
-                              }
-                              disabled={!!controlMessage || !!(canMove && projects.loading)}
-                              busy={folderControlsBusy}
-                              onSelect={(next, workspace) => {
-                                if (folderControlsBusy) return
-                                if (canMove && savedDestination && sourceRevision) {
-                                  const to = next ? workspace : undefined
-                                  setFolderMove(
-                                    to === savedDestination
-                                      ? undefined
-                                      : {
-                                          accountId: identity.id,
-                                          groupId: group.id,
-                                          confirmationKey: group.confirmationKey,
-                                          from: savedDestination,
-                                          to,
-                                          sourceRevision,
-                                        },
-                                  )
-                                } else if (savedPersonal) {
-                                  const active = document.activeElement
-                                  void changeFolderWithFocus(
-                                    active?.getAttribute("aria-label") === controlLabel
-                                      ? active
-                                      : null,
-                                    foldersId,
-                                    group.id,
-                                    async () => {
-                                      await session.setSavedProject(value, group.id, next)
-                                    },
-                                  )
-                                } else
-                                  session.selectProject(
-                                    group.id,
-                                    next,
-                                    next ? (workspace ?? personalId) : undefined,
-                                    true,
-                                  )
-                              }}
-                            />
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )
-              })}
-            {(exactPersonalFolders.length > 0 || exactTeamFolders.length > 0) && (
-              <details className="py-2">
-                <summary className="cursor-pointer type-footnote text-label-secondary">
-                  Manage other saved folders
-                </summary>
-                <div className="mt-2 flex flex-col divide-y divide-separator">
-                  {exactPersonalFolders.map(({ groupId, path }) => (
+                  const syncFound =
+                    folderProgress && folderSyncFoundCount(group, folderProgress)
+                  const pendingMove = move?.groupId === group.id ? move : undefined
+                  const sourceRevision =
+                    savedDestination &&
+                    moveSourcePolicy(value, savedDestination)?.policyRevision
+                  const canMove =
+                    !value.cloud.setupError &&
+                    !projects.scopeInvalid &&
+                    (multipleWorkspaces || !!pendingMove) &&
+                    !!savedDestination &&
+                    !!sourceRevision &&
+                    projects.workspaces?.some(({ id }) => id === savedDestination) &&
+                    !unverifiedGroup &&
+                    group.captureSupported
+                  const showChoice = canMove || teams.length === 0 || savedPersonal
+                  const descriptionId = `cloud-settings-folder-${encodeURIComponent(group.id)}`
+                  if (!showChoice && displayedTeams.length === 0) return null
+                  const showPersonal =
+                    !canMove && savedPersonal && (teams.length > 0 || multipleWorkspaces)
+                  const draftTarget = projects.targets?.[group.id]
+                  const pickWorkspace =
+                    canMove ||
+                    (!savedPersonal &&
+                      (multipleWorkspaces || (!!draftTarget && draftTarget !== personalId)))
+                  const label = `Sync ${group.name}: ${group.path}`
+                  const controlLabel = showPersonal ? `${label} to Personal` : label
+                  const hasSavedControl = !!savedDestination || savedPersonal
+                  const unavailable = hasSavedControl ? null : folderUploadUnavailable(group)
+                  const controlMessage =
+                    unavailable ??
+                    (storageUnknown
+                      ? "Sync status unavailable"
+                      : (savedPersonal && !policy?.policyRevision) ||
+                          (canMove && move && !pendingMove)
+                        ? "Saved"
+                        : !hasSavedControl && projects.loading
+                          ? "Not ready"
+                          : !hasSavedControl &&
+                              (value.cloud.setupError ||
+                                projects.error ||
+                                projects.scopeInvalid)
+                            ? "Uploads unavailable"
+                            : null)
+                  return (
                     <div
-                      key={`personal:${groupId}`}
-                      data-exact-folder={path}
-                      data-cloud-workspace={personalId}
-                      className="flex items-center gap-3 py-2"
-                    >
-                      <Folder size={16} className="shrink-0 text-label-secondary" aria-hidden />
-                      <SavedFolderSummary
-                        path={path}
-                        homeDirectory={value.homeDirectory}
-                        found={foundForSavedRule(personalId, groupId)}
-                      />
-                      {hasTeamFolders && (
-                        <span className="type-footnote text-label-secondary">Personal</span>
-                      )}
-                      {storageUnknown || !policy?.policyRevision ? (
-                        <FolderUploadState>Saved</FolderUploadState>
-                      ) : (
-                        <ToggleSwitch
-                          aria-label={`Sync ${path} to Personal`}
-                          checked
-                          aria-disabled={folderControlsBusy}
-                          onCheckedChange={(next) => {
-                            if (next) return
-                            void changeFolderWithFocus(
-                              document.activeElement,
-                              foldersId,
-                              undefined,
-                              async () => {
-                                await session.setSavedProject(value, groupId, false)
-                              },
-                            )
-                          }}
-                        />
-                      )}
-                    </div>
-                  ))}
-                  {exactTeamFolders.map(({ groupId, path, team, policy }) => (
-                    <div
-                      key={`${team}:${groupId}`}
-                      data-exact-folder={path}
-                      data-cloud-workspace={team}
+                      key={group.id}
+                      data-cloud-folder={group.id}
                       className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 gap-y-2 py-2 @min-[30rem]:grid-cols-[auto_minmax(0,1fr)_minmax(0,12rem)]"
                     >
                       <Folder
@@ -1436,47 +1323,207 @@ function CloudProjectsAccount({
                         className="mt-0.5 shrink-0 text-label-secondary"
                         aria-hidden
                       />
-                      <SavedFolderSummary
-                        path={path}
-                        homeDirectory={value.homeDirectory}
-                        found={foundForSavedRule(team, groupId)}
-                      />
-                      <div className="col-start-2 min-w-0 @min-[30rem]:col-start-3 @min-[30rem]:justify-self-end">
-                        {savedTeamControl(groupId, `Sync ${path}`, team, policy)}
+                      <div className="min-w-0 type-callout text-label">
+                        <strong className="block wrap-anywhere">{group.name}</strong>
+                        <CloudProjectFolderSummary
+                          id={descriptionId}
+                          group={group}
+                          homeDirectory={value.homeDirectory}
+                          syncFound={syncFound}
+                          stackPath
+                        />
+                      </div>
+                      <div className="col-start-2 flex min-w-0 max-w-full flex-col items-start gap-2 @min-[30rem]:col-start-3 @min-[30rem]:items-end">
+                        {!canMove &&
+                          displayedTeams.map(([team, teamPolicy]) =>
+                            savedTeamControl(group.id, label, team, teamPolicy, descriptionId),
+                          )}
+                        {showChoice && (
+                          <div
+                            data-cloud-workspace={
+                              canMove
+                                ? savedDestination
+                                : savedPersonal
+                                  ? personalId
+                                  : undefined
+                            }
+                            className="flex min-w-0 max-w-full items-center gap-2"
+                          >
+                            {showPersonal && (
+                              <span className="type-footnote text-label-secondary">
+                                Personal
+                              </span>
+                            )}
+                            {controlMessage && (!pickWorkspace || unavailable) ? (
+                              <FolderUploadState>{controlMessage}</FolderUploadState>
+                            ) : (
+                              <CloudFolderSyncControl
+                                label={controlLabel}
+                                descriptionId={descriptionId}
+                                selected={
+                                  pendingMove
+                                    ? !!pendingMove.to
+                                    : savedPersonal || (!unverifiedGroup && selected(group.id))
+                                }
+                                showSelectedWorkspaceLabel
+                                keepWorkspacePicker={!!pendingMove}
+                                workspaces={pickWorkspace ? projects.workspaces : undefined}
+                                destinationId={personalId}
+                                selectedWorkspace={
+                                  canMove
+                                    ? (pendingMove?.to ?? savedDestination)
+                                    : pickWorkspace
+                                      ? draftTarget
+                                      : undefined
+                                }
+                                disabled={!!controlMessage || !!(canMove && projects.loading)}
+                                busy={folderControlsBusy}
+                                onSelect={(next, workspace) => {
+                                  if (folderControlsBusy) return
+                                  if (canMove && savedDestination && sourceRevision) {
+                                    const to = next ? workspace : undefined
+                                    setFolderMove(
+                                      to === savedDestination
+                                        ? undefined
+                                        : {
+                                            accountId: identity.id,
+                                            groupId: group.id,
+                                            confirmationKey: group.confirmationKey,
+                                            from: savedDestination,
+                                            to,
+                                            sourceRevision,
+                                          },
+                                    )
+                                  } else if (savedPersonal) {
+                                    const active = document.activeElement
+                                    void changeFolderWithFocus(
+                                      active?.getAttribute("aria-label") === controlLabel
+                                        ? active
+                                        : null,
+                                      foldersId,
+                                      group.id,
+                                      async () => {
+                                        await session.setSavedProject(value, group.id, next)
+                                      },
+                                    )
+                                  } else
+                                    session.selectProject(
+                                      group.id,
+                                      next,
+                                      next ? (workspace ?? personalId) : undefined,
+                                      true,
+                                    )
+                                }}
+                              />
+                            )}
+                          </div>
+                        )}
                       </div>
                     </div>
-                  ))}
+                  )
+                })}
+              {(exactPersonalFolders.length > 0 || exactTeamFolders.length > 0) && (
+                <details className="py-2">
+                  <summary className="cursor-pointer type-footnote text-label-secondary">
+                    Manage other saved folders
+                  </summary>
+                  <div className="mt-2 flex flex-col divide-y divide-separator">
+                    {exactPersonalFolders.map(({ groupId, path }) => (
+                      <div
+                        key={`personal:${groupId}`}
+                        data-exact-folder={path}
+                        data-cloud-workspace={personalId}
+                        className="flex items-center gap-3 py-2"
+                      >
+                        <Folder
+                          size={16}
+                          className="shrink-0 text-label-secondary"
+                          aria-hidden
+                        />
+                        <SavedFolderSummary
+                          path={path}
+                          homeDirectory={value.homeDirectory}
+                          found={foundForSavedRule(personalId, groupId)}
+                        />
+                        {hasTeamFolders && (
+                          <span className="type-footnote text-label-secondary">Personal</span>
+                        )}
+                        {storageUnknown || !policy?.policyRevision ? (
+                          <FolderUploadState>Saved</FolderUploadState>
+                        ) : (
+                          <ToggleSwitch
+                            aria-label={`Sync ${path} to Personal`}
+                            checked
+                            aria-disabled={folderControlsBusy}
+                            onCheckedChange={(next) => {
+                              if (next) return
+                              void changeFolderWithFocus(
+                                document.activeElement,
+                                foldersId,
+                                undefined,
+                                async () => {
+                                  await session.setSavedProject(value, groupId, false)
+                                },
+                              )
+                            }}
+                          />
+                        )}
+                      </div>
+                    ))}
+                    {exactTeamFolders.map(({ groupId, path, team, policy }) => (
+                      <div
+                        key={`${team}:${groupId}`}
+                        data-exact-folder={path}
+                        data-cloud-workspace={team}
+                        className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 gap-y-2 py-2 @min-[30rem]:grid-cols-[auto_minmax(0,1fr)_minmax(0,12rem)]"
+                      >
+                        <Folder
+                          size={16}
+                          className="mt-0.5 shrink-0 text-label-secondary"
+                          aria-hidden
+                        />
+                        <SavedFolderSummary
+                          path={path}
+                          homeDirectory={value.homeDirectory}
+                          found={foundForSavedRule(team, groupId)}
+                        />
+                        <div className="col-start-2 min-w-0 @min-[30rem]:col-start-3 @min-[30rem]:justify-self-end">
+                          {savedTeamControl(groupId, `Sync ${path}`, team, policy)}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              )}
+              {coldFolderLoad && (
+                <CloudFolderLoadingRow
+                  message={
+                    retryingFolders
+                      ? cloudDiscoveryRetryMessage(projects.retryStage)
+                      : "Loading folders…"
+                  }
+                />
+              )}
+              {empty && (
+                <div className="flex flex-wrap items-center gap-2 py-2">
+                  <p className="type-footnote text-label-secondary">
+                    No session folders found. Start a session in a supported coding tool.
+                  </p>
                 </div>
-              </details>
-            )}
-            {coldFolderLoad && (
-              <CloudFolderLoadingRow
-                message={
-                  retryingFolders
-                    ? cloudDiscoveryRetryMessage(projects.retryStage)
-                    : "Loading folders…"
-                }
-              />
-            )}
-            {empty && (
-              <div className="flex flex-wrap items-center gap-2 py-2">
-                <p className="type-footnote text-label-secondary">
-                  No session folders found. Start a session in a supported coding tool.
-                </p>
-              </div>
-            )}
-          </CloudFolderList>
-        </div>
-        {!syncProgressMessage && (paging || showFolderRetryStatus) && (
-          <p role="status" className="mt-2 type-footnote text-label-secondary">
-            {paging
-              ? paging === "loading"
-                ? "Loading more folders…"
-                : "Still checking for more folders."
-              : cloudDiscoveryRetryMessage(projects?.retryStage)}
-          </p>
-        )}
-      </SettingsRow>
+              )}
+            </CloudFolderList>
+          </div>
+          {!syncProgressMessage && (paging || showFolderRetryStatus) && (
+            <p role="status" className="mt-2 type-footnote text-label-secondary">
+              {paging
+                ? paging === "loading"
+                  ? "Loading more folders…"
+                  : "Still checking for more folders."
+                : cloudDiscoveryRetryMessage(projects?.retryStage)}
+            </p>
+          )}
+        </SettingsRow>
+      )}
       <div className="flex min-w-0 flex-col gap-1.5 px-4 pb-2 type-footnote text-label-secondary wrap-anywhere empty:hidden">
         {!syncPending && value.uploadActionError && (
           <CloudFolderWarning id={uploadActionWarningId}>
@@ -1649,50 +1696,52 @@ function CloudProjectsAccount({
       </div>
       <footer className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-4 border-t border-separator px-4 py-2 type-footnote text-label-secondary">
         <CloudSyncActivity message={footerStatus} active={syncWorking && !syncError} />
-        <button
-          type="button"
-          className="ui-push-button min-h-8 min-w-28 gap-1 enabled:bg-accent-fill enabled:text-white enabled:hover:bg-accent-hover disabled:bg-surface-tertiary disabled:text-label-secondary aria-disabled:opacity-50"
-          disabled={syncWorking || (primaryBlocked && !keepPrimaryFocusable)}
-          aria-disabled={(!syncWorking && keepPrimaryFocusable) || undefined}
-          aria-busy={syncWorking || undefined}
-          aria-describedby={
-            syncWorking
-              ? undefined
-              : saveRecovery
-                ? uploadActionWarningId
-                : checkFoldersInPrimary
-                  ? folderWarningId
-                  : undefined
-          }
-          aria-description={
-            syncWorking || saveRecovery || checkFoldersInPrimary
-              ? undefined
-              : move
-                ? "Apply the selected workspace change to this folder."
-                : confirmTeam
-                  ? `Save full-session uploads for the exact listed paths in ${teamName(...confirmTeam)}.`
-                  : canSave
-                    ? `Approve full-session uploads for the selected folders and worktrees for ${identity.login}, then check saved folders for updates.`
-                    : "Check saved folders for new or changed sessions."
-          }
-          onClick={(event) => {
-            if (syncActionBusy || syncWorking) return
-            if (checkFoldersInPrimary) {
-              void session.retryFolderScope()
-            } else if (scanRetry && canRetryAction) {
-              void runSavedSync()
-            } else if (!saveRecovery || (saveRecovery === "retry" && canRetryAction)) {
-              void runSync(event.currentTarget)
-            } else {
-              void recoverFolderSave()
+        {(!unifiedFolders || hasSavedPolicy || checkFoldersInPrimary || saveRecovery) && (
+          <button
+            type="button"
+            className="ui-push-button min-h-8 min-w-28 gap-1 enabled:bg-accent-fill enabled:text-white enabled:hover:bg-accent-hover disabled:bg-surface-tertiary disabled:text-label-secondary aria-disabled:opacity-50"
+            disabled={syncWorking || (primaryBlocked && !keepPrimaryFocusable)}
+            aria-disabled={(!syncWorking && keepPrimaryFocusable) || undefined}
+            aria-busy={syncWorking || undefined}
+            aria-describedby={
+              syncWorking
+                ? undefined
+                : saveRecovery
+                  ? uploadActionWarningId
+                  : checkFoldersInPrimary
+                    ? folderWarningId
+                    : undefined
             }
-          }}
-        >
-          <span className="flex w-3.5 shrink-0 items-center justify-center" aria-hidden>
-            {syncWorking && <LoaderCircle size={13} className="motion-safe:animate-spin" />}
-          </span>
-          <span>{primaryLabel}</span>
-        </button>
+            aria-description={
+              syncWorking || saveRecovery || checkFoldersInPrimary
+                ? undefined
+                : move
+                  ? "Apply the selected workspace change to this folder."
+                  : confirmTeam
+                    ? `Save full-session uploads for the exact listed paths in ${teamName(...confirmTeam)}.`
+                    : canSave
+                      ? `Approve full-session uploads for the selected folders and worktrees for ${identity.login}, then check saved folders for updates.`
+                      : "Check saved folders for new or changed sessions."
+            }
+            onClick={(event) => {
+              if (syncActionBusy || syncWorking) return
+              if (checkFoldersInPrimary) {
+                void session.retryFolderScope()
+              } else if (scanRetry && canRetryAction) {
+                void runSavedSync()
+              } else if (!saveRecovery || (saveRecovery === "retry" && canRetryAction)) {
+                void runSync(event.currentTarget)
+              } else {
+                void recoverFolderSave()
+              }
+            }}
+          >
+            <span className="flex w-3.5 shrink-0 items-center justify-center" aria-hidden>
+              {syncWorking && <LoaderCircle size={13} className="motion-safe:animate-spin" />}
+            </span>
+            <span>{primaryLabel}</span>
+          </button>
+        )}
       </footer>
     </>
   )

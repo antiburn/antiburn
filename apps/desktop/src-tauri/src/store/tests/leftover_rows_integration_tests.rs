@@ -21,6 +21,7 @@ fn store(path: &Path) -> Store {
         title: None,
         title_source: None,
         cwd: None,
+        recorded_cwd: Some(String::new()),
         surface: "cli".into(),
         updated_at_epoch: Some(100),
         activity_cursor: "a".into(),

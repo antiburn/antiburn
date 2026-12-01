@@ -13,6 +13,7 @@ fn session(environment: &str, id: &str, source: &Path) -> SessionRecord {
         title: Some("Synthetic session".into()),
         title_source: Some("explicit".into()),
         cwd: None,
+        recorded_cwd: Some(String::new()),
         surface: "cli".into(),
         updated_at_epoch: Some(1000),
         activity_cursor: String::new(),

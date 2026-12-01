@@ -66,13 +66,23 @@ fn cloud_project_pages_include_old_rows_all_agents_and_separate_environments() {
         store
             .lock()
             .execute(
-                "INSERT INTO session(environment_key,agent,session_id,source_kind,source_label,cwd,
+                "INSERT INTO session(environment_key,agent,session_id,source_kind,source_label,cwd,recorded_cwd,
                 first_seen_at,last_seen_at,updated_at_epoch)
-             VALUES(?1,?2,?3,'file','/Example/native/session.jsonl',?4,'synthetic','synthetic',1)",
+             VALUES(?1,?2,?3,'file','/Example/native/session.jsonl',?4,?4,'synthetic','synthetic',1)",
                 params![environment, agent, format!("session-{index}"), cwd],
             )
             .unwrap();
     }
+    store
+        .lock()
+        .execute(
+            "INSERT INTO session(environment_key,agent,session_id,source_kind,source_label,cwd,
+            first_seen_at,last_seen_at,updated_at_epoch)
+         VALUES('native','claude-code','inferred','file','/Example/native/session.jsonl',
+            '/Example/inferred','synthetic','synthetic',1)",
+            [],
+        )
+        .unwrap();
     let first = store.cloud_project_suggestions_page(None, 1).unwrap();
     assert_eq!(first[0].cwd, "/Example/older");
     let cursor = Cursor {

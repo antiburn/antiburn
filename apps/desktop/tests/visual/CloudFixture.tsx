@@ -16,12 +16,14 @@ import {
 } from "../../src/lib/cloud"
 import type { LocalToolsStatus } from "../../src/lib/ipcPayloads"
 
-const teamName = "Example Team for Design, Documentation, and Developer Experience"
-
 /** Build preview-only account/request state; simulated success cannot establish product support. */
 export function cloudFixture(name: string, refreshFolders?: () => void): CloudPort {
   const params = new URLSearchParams(window.location.search)
+  const teamName = params.has("longTeamName")
+    ? "Design, Documentation, and Developer Experience"
+    : "Design Studio"
   const deferFolders = params.has("deferFolders")
+  const pausedFolderCheck = name === "native-preview" && params.has("pausedFolderCheck")
   const rollingProgress = params.has("rollingProgress")
   const backgroundProgress = params.has("backgroundProgress")
   const partialSettingsFolders = params.has("partialSettingsFolders")
@@ -67,6 +69,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
     "settings-attention",
     "settings-team-confirmation",
     "settings-missing-sources",
+    "native-preview",
   ].includes(name)
   let value: CloudSnapshot = {
     ...emptyCloudSnapshot,
@@ -133,7 +136,16 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
               ]
             : []),
         ].map(({ label, count }) => {
-          const path = homePaths ? `/Users/avery/dev/${label}` : `/Example/${label}`
+          const displayLabel =
+            name === "folders-long-paths" && label === "Studio"
+              ? "Desktop automation integration reviews, session archive, cross-platform quality assurance, privacy and performance validation for workspace indexing and session discovery"
+              : label
+          const path =
+            name === "folders-long-paths" && label === "Studio"
+              ? "/Users/avery/dev/team-projects/technical-documentation/shared-workspaces/integration-reviews/archive-and-release-preparation/Studio"
+              : homePaths
+                ? `/Users/avery/dev/${label}`
+                : `/Example/${label}`
           const folderPaths =
             label !== "Studio"
               ? [path]
@@ -145,10 +157,10 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
                   ]
                 : [path, "/Example/worktrees/studio-menu-fix"]
           return {
-            id: label,
+            id: displayLabel,
             environment: "native",
             path,
-            label,
+            label: displayLabel,
             folderPaths,
             worktreeCount: folderPaths.length - 1,
             agents: ["claude"],
@@ -369,6 +381,16 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
             : []),
         ],
       }),
+    ...(name === "native-preview"
+      ? {
+          workspaces: async () => [
+            { id: "synthetic-personal", name: "Personal", kind: "personal" as const },
+            ...(pausedFolderCheck
+              ? [{ id: "synthetic-team", name: teamName, kind: "team" as const }]
+              : []),
+          ],
+        }
+      : {}),
     ...(name === "settings-team-confirmation"
       ? {
           workspaces: async () => [
@@ -511,6 +533,8 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
         const emptyPage =
           ["folders-empty-partial", "folders-empty-paged"].includes(name) && !after
         const partialSettingsPage = partialSettingsFolders && folderReadCount === 1
+        const continueFirstFolderPage =
+          folderReadCount === 1 && params.has("partialFirstFolderPage")
         return {
           groups: emptyPage
             ? []
@@ -536,9 +560,27 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
             (name === "folders-empty-paged" || pagedSettingsFolders) && !after
               ? { environment: "native", cwd: "/Example/Next" }
               : null,
-          partial: name === "folders-empty-partial" || partialSettingsPage,
+          partial:
+            name === "folders-empty-partial" ||
+            partialSettingsPage ||
+            continueFirstFolderPage ||
+            pausedFolderCheck,
+          retrySamePage: continueFirstFolderPage || pausedFolderCheck,
         }
       },
+      ...(name === "native-preview" && {
+        previewGroups: async () => ({
+          groups,
+          sourceRoots: groups.flatMap((group) =>
+            group.projects.map((project) => ({
+              sourceKind: project.sourceKind,
+              path: project.sourcePath,
+            })),
+          ),
+          nextCursor: null,
+          partial: false,
+        }),
+      }),
       status: async () => {
         if (params.has("deferStatus"))
           await new Promise<void>((resolve) =>

@@ -163,7 +163,7 @@ impl Directory {
     }
 
     /// Count every entry before discovery filters names outside its source scope.
-    pub fn source_names(&self, maximum: usize) -> Result<Vec<OsString>> {
+    fn source_names_bounded(&self, maximum: usize, allow_truncated: bool) -> Result<Vec<OsString>> {
         // A new open file description keeps iteration offsets independent.
         let dot = CString::new(".").map_err(|_| Error::InvalidSource)?;
         let fd = unsafe {
@@ -185,7 +185,7 @@ impl Directory {
         let _ = file.into_raw_fd();
         let entries = Entries(raw);
         let mut names = Vec::new();
-        loop {
+        while !allow_truncated || names.len() < maximum {
             errno::set_errno(errno::Errno(0));
             let entry = unsafe { libc::readdir(entries.0) };
             if entry.is_null() {
@@ -296,7 +296,7 @@ impl Directory {
     pub fn file(&self, _: &str, _: bool) -> Result<File> {
         Err(Error::UnsupportedPlatform)
     }
-    pub fn source_names(&self, _: usize) -> Result<Vec<OsString>> {
+    fn source_names_bounded(&self, _: usize, _: bool) -> Result<Vec<OsString>> {
         Err(Error::UnsupportedPlatform)
     }
     pub fn rename(&self, _: &str, _: &str) -> Result<()> {
@@ -307,6 +307,16 @@ impl Directory {
     }
     pub fn sync(&self) -> Result<()> {
         Err(Error::UnsupportedPlatform)
+    }
+}
+
+impl Directory {
+    pub fn source_names(&self, maximum: usize) -> Result<Vec<OsString>> {
+        self.source_names_bounded(maximum, false)
+    }
+
+    pub fn source_names_for_preview(&self, maximum: usize) -> Result<Vec<OsString>> {
+        self.source_names_bounded(maximum, true)
     }
 }
 

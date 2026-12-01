@@ -574,6 +574,7 @@ impl Authority {
             user: auth::User {
                 id: "account".into(),
                 display_name: "Example".into(),
+                github_avatar_id: None,
             },
             grant_id: format!("grant-{}", self.grant.load(Ordering::Acquire)),
             device_name: "Example desktop".into(),
@@ -637,10 +638,12 @@ impl AuthTransport for Arc<Authority> {
         let mut entries = vec![auth::EligibleWorkspace {
             workspace: Authority::session(self).workspace,
             membership_generation: None,
+            github_organization: None,
         }];
         if self.workspace.kind == WorkspaceKind::Team {
             entries.push(auth::EligibleWorkspace {
                 workspace: self.workspace.clone(),
+                github_organization: None,
                 membership_generation: Some(format!(
                     "membership-{}",
                     self.membership.load(Ordering::Acquire)
@@ -654,6 +657,7 @@ impl AuthTransport for Arc<Authority> {
                     name: "Team".into(),
                     kind: WorkspaceKind::Team,
                 },
+                github_organization: None,
                 membership_generation: Some(format!(
                     "membership-{}",
                     self.membership.load(Ordering::Acquire)
@@ -721,6 +725,34 @@ fn overlapping_team_folder_does_not_block_personal_when_membership_read_fails() 
     fixture.turn();
     let queued = fixture.host.spool().unwrap().entries().unwrap().remove(0);
     assert_eq!(queued.identity.destination_id, "personal");
+}
+
+#[test]
+fn queued_upload_without_recorded_paths_is_fenced() {
+    let mut fixture = Fixture::new(READY, 0);
+    fixture.turn();
+    let entry = fixture.host.spool().unwrap().entries().unwrap().remove(0);
+    assert_eq!(entry.state, CaptureState::Queued);
+    fixture
+        .store
+        .lock()
+        .execute(
+            "UPDATE cloud_sync_job SET record_json=json_remove(record_json, '$.recorded_project_paths')
+             WHERE capture_id=?1",
+            [&entry.identity.capture_id],
+        )
+        .unwrap();
+    let requests = fixture.service.requests.load(Ordering::Acquire);
+
+    fixture.turn();
+    assert_eq!(fixture.runner.state, State::Fenced);
+    let job = fixture
+        .store
+        .cloud_sync_job(&entry.identity.capture_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.state, JobState::Fenced);
+    assert_eq!(fixture.service.requests.load(Ordering::Acquire), requests);
 }
 
 #[test]

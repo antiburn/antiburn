@@ -149,6 +149,7 @@ impl Fixture {
                     title: None,
                     title_source: None,
                     cwd: Some(session.cwd.to_string_lossy().into_owned()),
+                    recorded_cwd: Some(String::new()),
                     surface: "cli".into(),
                     updated_at_epoch: Some(session.observed_at_ms / 1_000),
                     activity_cursor: fingerprint.clone(),

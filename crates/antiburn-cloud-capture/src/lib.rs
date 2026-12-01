@@ -57,7 +57,7 @@ pub use cursor::{
 #[cfg(feature = "cloud")]
 pub use discovery::{Candidate, CaptureSourceKind, discover_claude, discover_opencode};
 #[cfg(feature = "cloud")]
-pub use discovery::{ClaudeDiscoveryPage, discover_claude_page};
+pub use discovery::{ClaudeDiscoveryPage, discover_claude_page, preview_claude};
 #[cfg(feature = "cloud")]
 pub use discovery::{OpenCodeDiscoveryPage, discover_opencode_page};
 #[cfg(feature = "cloud")]

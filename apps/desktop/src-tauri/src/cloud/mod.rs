@@ -26,7 +26,7 @@ mod work;
 pub(crate) mod workspace_grants;
 
 use crate::store::cloud_capture::SourceKind;
-use auth::{Config, Failure, HttpTransport, Identity, KeyringVault, Workspace};
+use auth::{Config, EligibleWorkspace, Failure, HttpTransport, Identity, KeyringVault, Workspace};
 use engine::Engine;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -524,7 +524,7 @@ pub async fn cloud_status(app: tauri::AppHandle) -> Result<Snapshot, String> {
 pub async fn cloud_workspaces(
     app: tauri::AppHandle,
     binding: DestinationBinding,
-) -> Result<Vec<Workspace>, String> {
+) -> Result<Vec<EligibleWorkspace>, String> {
     let controller = app.state::<Controller>();
     let generation = controller.account_generation.load(Ordering::Acquire);
     let work = controller.blocking.clone();
@@ -540,17 +540,15 @@ pub async fn cloud_workspaces(
         }
         let result = engine.eligible_workspaces(&binding, &current);
         emit_snapshot(&app, snapshot(&app, &engine));
-        result
-            .map(|items| items.into_iter().map(|item| item.workspace).collect())
-            .map_err(|failure| {
-                match failure {
-                    Failure::Cancelled => "Cloud account changed.",
-                    Failure::ReauthRequired => "Cloud workspace sign-in required.",
-                    Failure::Rejected => "Cloud workspace access denied.",
-                    _ => "Could not verify Cloud workspaces.",
-                }
-                .into()
-            })
+        result.map_err(|failure| {
+            match failure {
+                Failure::Cancelled => "Cloud account changed.",
+                Failure::ReauthRequired => "Cloud workspace sign-in required.",
+                Failure::Rejected => "Cloud workspace access denied.",
+                _ => "Could not verify Cloud workspaces.",
+            }
+            .into()
+        })
     })
     .await
 }

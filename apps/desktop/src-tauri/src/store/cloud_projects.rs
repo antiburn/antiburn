@@ -79,6 +79,26 @@ impl Store {
         Ok(ids)
     }
 
+    /// Read up to two native Codex identities per displayed folder.
+    pub(crate) fn cloud_codex_session_ids(&self, cwds: &[String]) -> Result<Vec<String>> {
+        ensure!(cwds.len() <= 32, "Choose a bounded project page");
+        let connection = self.lock();
+        let mut statement = connection.prepare(
+            "SELECT session_id FROM session
+             WHERE environment_key='native' AND wsl_distro IS NULL
+               AND agent='codex' AND source_kind='file'
+               AND cwd=?1 AND cwd <> '' AND length(CAST(cwd AS BLOB)) <= 4096
+               AND length(CAST(session_id AS BLOB))=36
+             ORDER BY session_id DESC LIMIT 2",
+        )?;
+        let mut ids = Vec::with_capacity(cwds.len() * 2);
+        for cwd in cwds {
+            let rows = statement.query_map([cwd], |row| row.get(0))?;
+            ids.extend(rows.collect::<rusqlite::Result<Vec<String>>>()?);
+        }
+        Ok(ids)
+    }
+
     /// Page over every retained CWD, without a recency window or repository cap.
     /// Run in admitted blocking work. At most 256 small metadata rows are returned.
     pub(crate) fn cloud_project_suggestions_page(

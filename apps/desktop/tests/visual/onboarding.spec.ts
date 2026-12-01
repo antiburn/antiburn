@@ -7,15 +7,16 @@ const headings = [
   "See your limits—and when they reset",
   "Stay informed without losing focus",
   "See what you could improve",
+  "Sync all your sessions",
 ] as const
-const steps = ["welcome", "sessions", "limits", "hud", "checks"]
+const steps = ["welcome", "sessions", "limits", "hud", "checks", "cloud"]
 for (const theme of ["light", "dark"] as const) {
-  test(`onboarding local journey, resume and Cloud waitlist in ${theme}`, async ({ page }) => {
+  test(`onboarding local journey, resume and Cloud gate in ${theme}`, async ({ page }) => {
     await page.setViewportSize({ width: 860, height: 620 })
     await page.emulateMedia({ colorScheme: theme, reducedMotion: "reduce" })
     const errors: string[] = []
     page.on("pageerror", (error) => errors.push(error.message))
-    await page.goto(`/tests/visual/?surface=onboarding&theme=${theme}&onboardingCloud=disabled`)
+    await page.goto(`/tests/visual/?surface=onboarding&theme=${theme}&onboardingCloud=enabled`)
     for (const [i, heading] of headings.entries()) {
       await expect(page.getByRole("heading", { name: heading, exact: true })).toBeVisible()
       if (i > 0)
@@ -34,33 +35,25 @@ for (const theme of ["light", "dark"] as const) {
         await page.reload()
         await expect(page.getByRole("heading", { name: heading, exact: true })).toBeVisible()
       }
-      await page
-        .getByRole("button", { name: i === 0 ? "Get started" : "Continue", exact: true })
-        .click()
+      if (i < headings.length - 1)
+        await page
+          .getByRole("button", { name: i === 0 ? "Get started" : "Continue", exact: true })
+          .click()
     }
-    await expect(
-      page.getByRole("heading", { name: "Antiburn Cloud is coming soon" }),
-    ).toBeVisible()
-    await expect(page.getByRole("button", { name: "Learn more" })).toBeVisible()
-    await expect(
-      page.getByRole("button", { name: /sign in with github|start syncing|add a folder/i }),
-    ).toHaveCount(0)
+    await page.getByRole("button", { name: "Set up Sync", exact: true }).click()
+    await expect(page.getByRole("heading", { name: "Sign in to Antiburn" })).toBeVisible()
+    await expect(page.getByRole("button", { name: "Sign in with GitHub" })).toBeEnabled()
+    await expect(page.getByRole("button", { name: "Continue locally" })).toBeEnabled()
+    await expect(page.getByRole("button", { name: "Start syncing" })).toHaveCount(0)
     await page.screenshot({
       path: fileURLToPath(
         new URL(
-          `../../../../.agent-artifacts/reviews/onboarding-production/${theme}-cloud-unavailable.png`,
+          `../../../../.agent-artifacts/reviews/onboarding-production/${theme}-cloud-sign-in.png`,
           import.meta.url,
         ),
       ),
     })
-    await page.getByRole("button", { name: "Learn more" }).click()
-    await expect(
-      page.getByRole("heading", { name: "Antiburn Cloud is coming soon" }),
-    ).toBeVisible()
-    expect(await page.evaluate(() => window.__ANTIBURN_ONBOARDING_CALLS__)).toContain(
-      "plugin:opener|open_url",
-    )
-    await page.getByRole("button", { name: "Done", exact: true }).click()
+    await page.getByRole("button", { name: "Continue locally" }).click()
     await expect(page.getByRole("status")).toContainText("Opening Sessions")
     expect(await page.evaluate(() => sessionStorage.getItem("onboarding-review-state"))).toBe(
       "completed",
@@ -76,27 +69,13 @@ for (const theme of ["light", "dark"] as const) {
             "get_onboarding_window_visible",
             "hud_island_available",
             "note_interaction",
+            "cloud_status",
+            "get_local_tools_status",
             "get_agent_integrations",
-            "plugin:opener|open_url",
           ].includes(name),
       ),
     ).toEqual([])
     expect(errors).toEqual([])
-  })
-
-  test(`onboarding Cloud teaching and sign-in in ${theme}`, async ({ page }) => {
-    await page.setViewportSize({ width: 860, height: 620 })
-    await page.emulateMedia({ colorScheme: theme, reducedMotion: "reduce" })
-    await page.goto(
-      `/tests/visual/?surface=onboarding&theme=${theme}&step=checks&onboardingCloud=enabled`,
-    )
-    await page.getByRole("button", { name: "Continue", exact: true }).click()
-    await expect(page.getByRole("heading", { name: "Set up Antiburn Cloud" })).toBeVisible()
-    await expect(page.getByRole("button", { name: "Use locally for now" })).toBeEnabled()
-    await page.getByRole("button", { name: "Set up Cloud", exact: true }).click()
-    await expect(page.getByRole("button", { name: "Sign in with GitHub" })).toBeEnabled()
-    await page.getByRole("button", { name: "Continue locally" }).click()
-    await expect(page.getByRole("status")).toContainText("Opening Sessions")
   })
 }
 
@@ -145,9 +124,11 @@ test("loads one isolated demo on demand and preserves Cost after native hide", a
 test("failed demo script does not block navigation", async ({ page }) => {
   await page.route("**/onboarding-demo/demo.js", (route) => route.abort())
   await page.goto("/tests/visual/?surface=onboarding&step=sessions")
-  await expect(page.getByText("The example could not load. You can continue.")).toBeVisible({
-    timeout: 10000,
-  })
+  const previewError = page
+    .getByRole("status")
+    .filter({ hasText: "The example could not load." })
+  await expect(previewError).toBeVisible({ timeout: 10000 })
+  await expect(previewError).toHaveClass(/text-system-red-text/)
   await page.getByRole("button", { name: "Continue", exact: true }).click()
   await expect(page.getByRole("heading", { name: headings[2] })).toBeVisible()
 })
@@ -169,7 +150,7 @@ for (const theme of ["light", "dark"] as const) {
         original.call(this, options)
       }
     })
-    await page.goto(`/tests/visual/?surface=onboarding&theme=${theme}`)
+    await page.goto(`/tests/visual/?surface=onboarding&theme=${theme}&onboardingCloud=enabled`)
     const marks = page.locator(".onboarding-agent-marks img")
     await expect(marks.first()).toHaveCSS(
       "filter",

@@ -163,6 +163,7 @@ pub(super) fn session() -> Session {
         user: auth::User {
             id: "synthetic-user".into(),
             display_name: "Example".into(),
+            github_avatar_id: None,
         },
         grant_id: "synthetic-grant".into(),
         device_name: "Example desktop".into(),
@@ -291,6 +292,7 @@ impl Transport for Arc<FakeTransport> {
                 membership_generation: (workspace.kind == WorkspaceKind::Team)
                     .then(|| "synthetic-membership".into()),
                 workspace,
+                github_organization: None,
             })
             .collect())
     }

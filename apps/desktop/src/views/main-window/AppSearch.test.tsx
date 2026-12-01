@@ -200,7 +200,7 @@ describe("app search palette", () => {
     await act(async () => fireEvent.keyDown(input, { key: "Enter" }))
     expect(choose.mock.calls[0]![0].target).toEqual({
       kind: "setting",
-      control: "sourceFolders",
+      control: "sessionFolders",
     })
   })
   it("suppresses concurrent activations", async () => {

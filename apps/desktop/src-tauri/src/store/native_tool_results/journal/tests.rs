@@ -665,6 +665,7 @@ fn main_64_journal_fixture() -> (
     store
         .upsert_sessions(
             &[SessionRecord {
+                recorded_cwd: Some(String::new()),
                 key: key.clone(),
                 source_kind: "providerDb".into(),
                 source_label: "opencode:root".into(),

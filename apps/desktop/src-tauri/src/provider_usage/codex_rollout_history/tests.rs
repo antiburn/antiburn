@@ -40,6 +40,7 @@ fn candidate_store(directory: &Path, source: &Path, session_id: &str, account: &
         title: None,
         title_source: None,
         cwd: None,
+        recorded_cwd: Some(String::new()),
         surface: "cli".to_owned(),
         updated_at_epoch: Some(now),
         activity_cursor: "synthetic".to_owned(),

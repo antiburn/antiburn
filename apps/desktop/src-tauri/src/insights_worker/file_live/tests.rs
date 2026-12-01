@@ -17,6 +17,7 @@ async fn fixture(warm: bool) -> (tempfile::TempDir, Store) {
     store
         .upsert_sessions(
             &[SessionRecord {
+                recorded_cwd: Some(String::new()),
                 key: SessionKey::new("native", "pi", "file-session"),
                 source_kind: "file".into(),
                 source_label: path.to_string_lossy().into_owned(),

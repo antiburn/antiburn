@@ -281,7 +281,7 @@ describe("MainWindowView", () => {
     fireEvent.keyDown(document, { key: "k", metaKey: isMacOS(), ctrlKey: !isMacOS() })
     fireEvent.change(screen.getByRole("combobox"), { target: { value: "scan folders" } })
     await act(async () => fireEvent.keyDown(screen.getByRole("combobox"), { key: "Enter" }))
-    expect(openSettingsWindow).toHaveBeenCalledWith("sessions", "sourceFolders")
+    expect(openSettingsWindow).toHaveBeenCalledWith("sessions", "sessionFolders")
     expect(screen.getByRole("tabpanel", { name: "Sessions" })).toBeVisible()
     expect(noteInteraction).toHaveBeenCalledWith({
       kind: "appSearchResultOpened",

@@ -29,6 +29,7 @@ export interface CloudWorkspace {
   id: string
   name: string
   kind: "personal" | "team"
+  githubOrganization?: string
 }
 /** Nested setup view, separate from the host's persisted onboarding step. */
 export type CloudScreen = "handoff" | "identity" | "folders" | "complete"
@@ -55,6 +56,10 @@ export interface CloudProjectGroup {
   memberPaths: readonly string[]
   sessionCount: number | null
   worktreeCount: number
+  cloneCount?: number
+  canOpen?: boolean
+  githubOrganization?: string
+  isRepository?: boolean
   /** Approval covers checkouts of the same Git repository. */
   repositoryWide?: boolean
   /** False when Desktop could not verify the full set of worktree paths. */
@@ -62,8 +67,23 @@ export interface CloudProjectGroup {
   /** This row was outside the refreshed page chain. It cannot add permission. */
   discoveryStale?: boolean
   captureSupported?: boolean
+  /** Agents with sessions indexed for this group. */
+  indexedAgents?: readonly string[]
+  /** The previous read verified capture for this group. */
+  previouslyEligible?: boolean
   /** Freeze this group's exact paths and source bindings, including when unchecked. */
   confirmationKey?: string
+}
+export function cloudFolderLocalOnlyReason(group: CloudProjectGroup) {
+  if (
+    !group.captureSupported &&
+    !group.discoveryStale &&
+    group.groupingComplete &&
+    group.indexedAgents?.length &&
+    group.indexedAgents.every((agent) => agent === "antigravity")
+  ) {
+    return "Antiburn can scan Antigravity sessions locally. Cloud sync for Antigravity is unavailable."
+  }
 }
 /** Explicit local row choices. An absent choice shows a new group as selected;
  * neither that default nor a legacy upload preference grants content consent.
@@ -148,6 +168,10 @@ export interface DesktopCloudProjectGroup {
   label: string
   folderPaths: string[]
   worktreeCount: number
+  cloneCount?: number
+  isRepository?: boolean
+  canOpen?: boolean
+  githubOrganization?: string
   agents: string[]
   sessionCount: number
   captureSessionCount: number
@@ -200,10 +224,15 @@ export function mergeCloudProjectGroups(
       ...group,
       ...(group.repositoryWide && { path: existing.path, label: existing.label }),
       folderPaths: [...new Set([...existing.folderPaths, ...group.folderPaths])].sort(),
+      worktreeCount: Math.max(existing.worktreeCount, group.worktreeCount),
+      ...((existing.cloneCount !== undefined || group.cloneCount !== undefined) && {
+        cloneCount: Math.max(existing.cloneCount ?? 0, group.cloneCount ?? 0),
+      }),
       agents: [...new Set([...existing.agents, ...group.agents])].sort(),
       sessionCount: existing.sessionCount + group.sessionCount,
       captureSessionCount: Math.max(existing.captureSessionCount, group.captureSessionCount),
       captureSupported: existing.captureSupported || group.captureSupported,
+      ...((existing.canOpen || group.canOpen) && { canOpen: true }),
       groupingComplete: existing.groupingComplete && group.groupingComplete,
       projects: [...projects.values()],
     })
@@ -373,6 +402,8 @@ export interface CloudOngoingPort {
     binding: CloudDestinationBinding,
     after: CloudProjectCursor | null,
   ): Promise<CloudProjectDiscovery>
+  previewGroups?(binding: CloudDestinationBinding): Promise<CloudProjectDiscovery>
+  openProjectFolder?(binding: CloudDestinationBinding, groupId: string): Promise<void>
   status(): Promise<CloudOngoingStatus | null>
   watch(listener: (value: CloudOngoingStatus) => void): Promise<() => void>
   enable(consent: CloudOngoingConsent): Promise<CloudOngoingStatus>
@@ -549,6 +580,17 @@ export const desktopCloudPort: CloudPort = {
         return { groups: [], sourceRoots: [], nextCursor: null, partial: false }
       return invoke<CloudProjectDiscovery>("cloud_project_groups", { binding, after })
     },
+    previewGroups: async (binding) => {
+      if (!(await cloudBuildEnabled()))
+        return { groups: [], sourceRoots: [], nextCursor: null, partial: false }
+      return invoke<CloudProjectDiscovery>("cloud_project_groups", {
+        binding,
+        after: null,
+        preview: true,
+      })
+    },
+    openProjectFolder: (binding, groupId) =>
+      cloudOngoingCommand<void>("cloud_open_project_folder", { binding, groupId }),
     status: async () =>
       (await cloudBuildEnabled()) ? invoke<CloudOngoingStatus>("cloud_sync_status") : null,
     watch: async (listener) =>

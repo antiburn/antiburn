@@ -6,6 +6,19 @@ use super::*;
 
 mod migration_collision;
 
+fn production_source(source: &str) -> &str {
+    source
+        .match_indices("#[cfg(test)]")
+        .find_map(|(offset, _)| {
+            let after_attribute = &source[offset + "#[cfg(test)]".len()..];
+            after_attribute
+                .trim_start_matches(char::is_whitespace)
+                .starts_with("mod tests {")
+                .then_some(&source[..offset])
+        })
+        .unwrap_or(source)
+}
+
 /// The incarnation one session row holds, read straight from the table.
 fn stored_incarnation(store: &Store, key: &SessionKey) -> Option<u64> {
     store
@@ -695,12 +708,7 @@ fn every_session_insert_assigns_an_incarnation_and_no_update_touches_it() {
     ];
     let mut inserts = 0;
     for (name, source) in sources {
-        // Inline test modules hold fixture inserts; production code ends
-        // where one begins.
-        let production = source
-            .split("#[cfg(test)]\nmod tests {")
-            .next()
-            .unwrap_or(source);
+        let production = production_source(source);
         for (offset, _) in production.match_indices("INSERT INTO session") {
             let statement = &production[offset..];
             let head = statement.split("VALUES").next().unwrap_or(statement);
@@ -752,5 +760,14 @@ fn every_session_insert_assigns_an_incarnation_and_no_update_touches_it() {
         !store_source.contains("DELETE FROM session_incarnation_seq")
             && !store_source.contains("session_incarnation_seq SET value = 0"),
         "nothing resets the counter"
+    );
+}
+
+#[test]
+fn production_source_stops_at_test_modules_with_crlf() {
+    let source = "production\r\n#[cfg(test)]\r\nmod admission_tests {}\r\nmore production\r\n#[cfg(test)]\r\nmod tests {\r\nINSERT INTO session";
+    assert_eq!(
+        production_source(source),
+        "production\r\n#[cfg(test)]\r\nmod admission_tests {}\r\nmore production\r\n"
     );
 }
