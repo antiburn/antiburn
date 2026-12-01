@@ -12,7 +12,7 @@ import {
   writeFile,
 } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { delimiter, join } from "node:path"
+import { delimiter, join, sep } from "node:path"
 import { test } from "node:test"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
@@ -199,7 +199,7 @@ test("debug launchers select Cloud without changing release or caller options", 
 })
 
 test(
-  "Desktop stages the Cloud debug CLI while standalone packaging stages the release CLI",
+  "Desktop requests CLI staging from Cargo and the packager keeps profile and features separate",
   {
     skip: process.platform === "win32",
   },
@@ -245,7 +245,12 @@ writeFileSync("cargo-args.json", JSON.stringify(args))
     const desktopArgs = join(root, "tauri.mjs")
     await writeFile(
       desktopArgs,
-      "process.stdout.write(JSON.stringify(process.argv.slice(2)))\n",
+      `import { readFileSync } from "node:fs"
+const args = process.argv.slice(2)
+const stageCli = process.env.ANTIBURN_STAGE_CLI
+const config = stageCli ? JSON.parse(readFileSync(args.pop(), "utf8")) : undefined
+process.stdout.write(JSON.stringify({ args, stageCli, config }))
+`,
     )
     for (const [name, body] of Object.entries({
       cargo: `exec "${process.execPath}" "${cargo}" "$@"`,
@@ -263,22 +268,39 @@ writeFileSync("cargo-args.json", JSON.stringify(args))
     const run = (script, args) =>
       execute(process.execPath, [script, ...args], { cwd: root, env })
 
-    const { stdout } = await run(launcher, ["dev", "--with-cli", "--target", target])
-    assert.deepEqual(JSON.parse(stdout), [
+    const [dev, release, standalone] = await Promise.all([
+      run(launcher, ["dev", "--with-cli", "--target", target]),
+      run(launcher, ["build", "--with-cli", "--features", "cloud"]),
+      run(launcher, ["build"]),
+    ])
+    const debugConfig = JSON.parse(dev.stdout)
+    const releaseConfig = JSON.parse(release.stdout)
+    assert.deepEqual(debugConfig.args, [
       "dev",
       "--features",
       "cloud",
       "--target",
       target,
       "--config",
-      "src-tauri/tauri.sidecar.conf.json",
     ])
-    await checkPayload("debug", ["--features", "cloud"])
+    assert.deepEqual(releaseConfig.args, ["build", "--features", "cloud", "--config"])
+    assert.notEqual(debugConfig.stageCli, releaseConfig.stageCli)
+    for (const { config, stageCli } of [debugConfig, releaseConfig]) {
+      assert.deepEqual(config.bundle.resources, { [`${stageCli}${sep}`]: "cli-payload/" })
+    }
+    assert.deepEqual(JSON.parse(standalone.stdout), { args: ["build"] })
+
+    const isolated = join(root, "isolated")
+    await run(packager, ["--target", target, "--debug", "--cloud", "--output", isolated])
+    await checkPayload("debug", ["--features", "cloud"], isolated)
 
     await run(packager, ["--target", target])
     await checkPayload("release", ["--release"])
 
-    async function checkPayload(profile, buildOptions) {
+    await run(packager, ["--target", target, "--cloud"])
+    await checkPayload("release", ["--release", "--features", "cloud"])
+
+    async function checkPayload(profile, buildOptions, directory = payload) {
       const cargoArgs = JSON.parse(await readFile(join(root, "cargo-args.json"), "utf8"))
       assert.deepEqual(cargoArgs, [
         "build",
@@ -291,15 +313,22 @@ writeFileSync("cargo-args.json", JSON.stringify(args))
         "--bin",
         "antiburn",
       ])
-      const bytes = await readFile(join(payload, "antiburn-cli"))
+      const bytes = await readFile(join(directory, "antiburn-cli"))
       assert.equal(bytes.toString("ascii", 8, 8 + profile.length), profile)
-      const manifest = JSON.parse(await readFile(join(payload, "manifest.json"), "utf8"))
+      const audit = JSON.parse(
+        await readFile(join(directory, "native-dependencies.json"), "utf8"),
+      )
+      const sha256 = createHash("sha256").update(bytes).digest("hex")
+      assert.equal(audit.cloud, buildOptions.includes("cloud"))
+      assert.equal(audit.profile, profile)
+      assert.equal(audit.sha256, sha256)
+      const manifest = JSON.parse(await readFile(join(directory, "manifest.json"), "utf8"))
       assert.deepEqual(manifest, {
         schema: 1,
         target,
         executable: "antiburn-cli",
         version: "0.1.0",
-        sha256: createHash("sha256").update(bytes).digest("hex"),
+        sha256,
         delivery_protocols: ["delivery-v1"],
       })
     }

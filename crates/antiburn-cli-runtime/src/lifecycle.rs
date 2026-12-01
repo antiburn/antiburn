@@ -263,7 +263,7 @@ fn check_owner(path: &Path, metadata: &fs::Metadata) -> Result<()> {
 }
 
 // Check every installation ancestor. Do not follow redirected directories.
-fn safe_dir(path: &Path, create: bool) -> Result<()> {
+pub(crate) fn safe_dir(path: &Path, create: bool) -> Result<()> {
     ensure!(
         path.is_absolute(),
         "CLI installation paths must be absolute"
@@ -696,6 +696,37 @@ impl Installation {
         }
     }
 
+    /// Publish a Unix terminal link after successful reconciliation. Keep the
+    /// reconciliation lock alive while calling this method. The link follows
+    /// the stable runtime across upgrades and never replaces unrelated entries.
+    /// Return true only when this call creates the link.
+    #[cfg(unix)]
+    pub fn link_terminal(&self, path: &Path) -> Result<bool> {
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let directory = parent(path)?;
+        safe_dir(directory, true)?;
+        let stable = self.stable();
+        match symlink(&stable, path) {
+            Ok(()) => {
+                sync_dir(directory)?;
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let metadata = fs::symlink_metadata(path)?;
+                ensure!(
+                    metadata.is_symlink()
+                        && metadata.uid() == unsafe { libc::geteuid() }
+                        && fs::read_link(path)? == stable,
+                    "Terminal command at {} already exists; move it before using CLI Repair",
+                    path.display()
+                );
+                Ok(false)
+            }
+            Err(error) => Err(error).context("Cannot create the terminal CLI link"),
+        }
+    }
+
     fn reconcile_locked(&self) -> Result<()> {
         let mut r = self.receipt()?;
         let obsolete = r.previous.clone();
@@ -1114,6 +1145,30 @@ mod tests {
         assert!(!f.i.terminal.parent().unwrap().exists());
         assert!(!f.i.receipt().unwrap().terminal_seen);
         assert!(f.i.resolve().is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_link_follows_the_stable_runtime_and_preserves_collisions() {
+        let f = Fixture::new();
+        let path = f.i.terminal.with_file_name("antiburn-dev");
+        let (lock, runtime) = f.i.reconcile_for_binding(true).unwrap();
+        assert!(f.i.link_terminal(&path).unwrap());
+        assert!(!f.i.link_terminal(&path).unwrap());
+        assert_eq!(fs::read_link(&path).unwrap(), runtime.executable);
+        assert_eq!(fs::read(&path).unwrap(), b"synthetic native CLI one");
+        drop(lock);
+
+        f.payload(b"new runtime");
+        let (_lock, _) = f.i.reconcile_for_binding(false).unwrap();
+        assert!(!f.i.link_terminal(&path).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"new runtime");
+
+        fs::remove_file(&path).unwrap();
+        let unrelated = path.with_file_name("unrelated");
+        std::os::unix::fs::symlink(&unrelated, &path).unwrap();
+        assert!(f.i.link_terminal(&path).is_err());
+        assert_eq!(fs::read_link(&path).unwrap(), unrelated);
     }
 
     #[cfg(unix)]

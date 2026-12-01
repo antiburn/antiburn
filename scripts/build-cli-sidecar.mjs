@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const sidecarTargetDir = join(root, "apps/cli/target/sidecar-build");
+const defaultOutput = join(root, "apps/desktop/src-tauri/cli-payload");
 export const targets = [
   "aarch64-apple-darwin",
   "x86_64-apple-darwin",
@@ -19,19 +20,18 @@ export const targets = [
 export function artifactPaths(
   target,
   targetDir = sidecarTargetDir,
-  { cloudDev = false } = {},
+  { debug = false, output = defaultOutput } = {},
 ) {
   const windows = target.includes("windows");
   return {
     source: join(
       targetDir,
       target,
-      cloudDev ? "debug" : "release",
+      debug ? "debug" : "release",
       windows ? "antiburn.exe" : "antiburn",
     ),
     destination: join(
-      root,
-      "apps/desktop/src-tauri/cli-payload",
+      output,
       windows ? "antiburn-cli.exe" : "antiburn-cli",
     ),
   };
@@ -62,15 +62,16 @@ export function validateArchitecture(bytes, target) {
   if (!valid) throw new Error(`CLI architecture does not match ${target}`);
 }
 
-/** Build and finalize a release payload unless the Desktop debug launcher selects Cloud. */
-export function build(target, { cloudDev = false } = {}) {
+/** Build and seal the payload for the requested Cargo profile and feature. */
+export function build(target, { debug = false, cloud = false, output = defaultOutput } = {}) {
   if (!targets.includes(target))
     throw new Error("Pass one supported --target triple");
-  const paths = artifactPaths(target, sidecarTargetDir, { cloudDev });
+  const buildDirectory = join(sidecarTargetDir, cloud ? "cloud" : "local");
+  const paths = artifactPaths(target, buildDirectory, { debug, output });
   const manifest = join(root, "apps/cli/Cargo.toml");
   const env = {
     ...process.env,
-    CARGO_TARGET_DIR: sidecarTargetDir,
+    CARGO_TARGET_DIR: buildDirectory,
   };
   if (target.includes("windows")) {
     if (env.CARGO_ENCODED_RUSTFLAGS)
@@ -78,12 +79,12 @@ export function build(target, { cloudDev = false } = {}) {
     else env.RUSTFLAGS = `${env.RUSTFLAGS || ""} -C target-feature=+crt-static`;
   }
   execFileSync(
-    "cargo",
+    process.env.CARGO || "cargo",
     [
       "build",
       "--locked",
-      // Cloud development uses debug assertions to allow local HTTP origins.
-      ...(cloudDev ? ["--features", "cloud"] : ["--release"]),
+      ...(debug ? [] : ["--release"]),
+      ...(cloud ? ["--features", "cloud"] : []),
       "--manifest-path",
       manifest,
       "--target",
@@ -93,11 +94,10 @@ export function build(target, { cloudDev = false } = {}) {
     ],
     { stdio: "inherit", env },
   );
-  const destination = join(root, "apps/desktop/src-tauri/cli-payload");
-  mkdirSync(destination, { recursive: true });
+  mkdirSync(output, { recursive: true });
   copyFileSync(paths.source, paths.destination);
-  auditDependencies(paths.destination, target, destination);
-  finalize(target);
+  auditDependencies(paths.destination, target, output, { cloud, debug });
+  finalize(target, output);
 }
 
 export function validateNativeDependencies(output, target) {
@@ -147,7 +147,7 @@ export function validateNativeDependencies(output, target) {
   return dependencies;
 }
 
-function auditDependencies(binary, target, destination) {
+function auditDependencies(binary, target, destination, { cloud, debug }) {
   let output;
   if (target.includes("windows")) {
     output = execFileSync(
@@ -169,20 +169,29 @@ function auditDependencies(binary, target, destination) {
   writeFileSync(
     join(destination, "native-dependencies.json"),
     JSON.stringify(
-      { target, dependencies: validateNativeDependencies(output, target) },
+      {
+        target,
+        cloud,
+        profile: debug ? "debug" : "release",
+        dependencies: validateNativeDependencies(output, target),
+      },
       null,
       2,
     ) + "\n",
   );
 }
 
-export function finalize(target) {
+export function finalize(target, directory = defaultOutput) {
   if (!targets.includes(target))
     throw new Error("Pass one supported --target triple");
-  const { destination: executablePath } = artifactPaths(target);
-  const directory = join(root, "apps/desktop/src-tauri/cli-payload");
+  const { destination: executablePath } = artifactPaths(target, sidecarTargetDir, { output: directory });
   const bytes = readFileSync(executablePath);
   validateArchitecture(bytes, target);
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  const auditPath = join(directory, "native-dependencies.json");
+  const audit = JSON.parse(readFileSync(auditPath, "utf8"));
+  if (audit.target !== target) throw new Error("CLI audit target does not match the payload");
+  writeFileSync(auditPath, JSON.stringify({ ...audit, sha256 }, null, 2) + "\n");
   const version = /^version = "([^"]+)"/m.exec(
     readFileSync(join(root, "apps/cli/Cargo.toml"), "utf8"),
   )[1];
@@ -194,7 +203,7 @@ export function finalize(target) {
         target,
         executable: executablePath.split(/[\\/]/).at(-1),
         version,
-        sha256: createHash("sha256").update(bytes).digest("hex"),
+        sha256,
         delivery_protocols: ["delivery-v1"],
       },
       null,
@@ -208,6 +217,13 @@ if (
   resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 ) {
   const target = process.argv[process.argv.indexOf("--target") + 1];
-  if (process.argv.includes("--finalize")) finalize(target);
-  else build(target);
+  const outputIndex = process.argv.indexOf("--output");
+  const output = outputIndex === -1 ? undefined : resolve(process.argv[outputIndex + 1]);
+  if (process.argv.includes("--finalize")) finalize(target, output);
+  else
+    build(target, {
+      debug: process.argv.includes("--debug"),
+      cloud: process.argv.includes("--cloud"),
+      output,
+    });
 }

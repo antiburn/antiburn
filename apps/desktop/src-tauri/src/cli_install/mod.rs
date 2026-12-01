@@ -1,4 +1,6 @@
 pub(crate) mod probe;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod shell_path;
 
 use crate::analytics::{self, event::CliOperation};
 pub use antiburn_cli_runtime::{CliInstallState, CliRuntime};
@@ -24,7 +26,7 @@ fn installation(app: &tauri::AppHandle) -> Result<Installation, String> {
     } else {
         app.path()
             .home_dir()
-            .map_err(|e| format!("Cannot locate the home directory for CLI cleanup: {e}"))?
+            .map_err(|e| format!("Cannot locate the home directory for the CLI: {e}"))?
             .join(".local")
             .join("bin")
             .join(file_name())
@@ -40,9 +42,9 @@ fn installation(app: &tauri::AppHandle) -> Result<Installation, String> {
 /// Only startup and Repair need a payload. Read and Test use the installed runtime.
 fn payload_directory(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     if cfg!(debug_assertions) && tauri::is_dev() {
-        // Tauri copies development resources beside the executable. Its resource
-        // lookup can miss custom Cargo output directories on macOS.
-        let executable = tauri::utils::platform::current_exe()
+        // Tauri copies development resources beside the executable, but its
+        // resource lookup rejects symlinked Cargo target directories on macOS.
+        let executable = std::env::current_exe()
             .map_err(|e| format!("Cannot locate the development CLI payload: {e}"))?;
         let payload = executable
             .parent()
@@ -88,34 +90,83 @@ pub(crate) fn runtime_for_test(
 }
 
 /// Run on the CLI worker. Release skill writes hold the same lock as staging.
-fn reconcile(app: &tauri::AppHandle, startup: bool) -> Result<CliInstallState, String> {
+fn reconcile(app: &tauri::AppHandle, startup: bool) -> Result<(CliInstallState, bool), String> {
     let mut installation = installation(app)?;
     installation.payload = match payload_directory(app) {
         Ok(directory) => Some(directory),
-        Err(error) => return Ok(installation.state(Some(error))),
+        Err(error) => return Ok((installation.state(Some(error)), false)),
+    };
+    let (_lock, runtime) = match installation.reconcile_for_binding(startup) {
+        Ok(ready) => ready,
+        Err(error) => return Ok((installation.state(Some(format!("{error:#}"))), false)),
     };
     #[cfg(target_os = "macos")]
-    {
-        use crate::local_tools::release_skill;
-        if release_skill::enabled(app) {
-            return Ok(match installation.reconcile_for_binding(startup) {
-                Ok((_lock, runtime)) => {
-                    release_skill::install(app, &runtime);
-                    CliInstallState {
-                        runtime: Some(runtime),
-                        diagnostic: None,
-                    }
-                }
-                Err(error) => installation.state(Some(format!("{error:#}"))),
-            });
-        }
+    if crate::local_tools::release_skill::enabled(app) {
+        crate::local_tools::release_skill::install(app, &runtime);
     }
-    let result = if startup {
-        installation.reconcile_at_startup()
-    } else {
-        installation.reconcile()
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let (diagnostic, terminal_created) = match link_terminal(app, &installation) {
+        Ok(created) => (None, created),
+        Err(error) => (Some(error), false),
     };
-    Ok(installation.state(result.err().map(|error| format!("{error:#}"))))
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let (diagnostic, terminal_created) = (None, false);
+    Ok((
+        CliInstallState {
+            runtime: Some(runtime),
+            diagnostic,
+        },
+        terminal_created,
+    ))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn link_terminal(app: &tauri::AppHandle, installation: &Installation) -> Result<bool, String> {
+    let Some(name) = terminal_command(
+        cfg!(feature = "distribution"),
+        cfg!(debug_assertions),
+        &app.config().identifier,
+    ) else {
+        return Ok(false);
+    };
+    let path = app
+        .path()
+        .home_dir()
+        .map_err(|e| format!("Cannot locate the home directory for the CLI: {e}"))?
+        .join(".local/bin")
+        .join(name);
+    installation
+        .link_terminal(&path)
+        .map_err(|e| format!("{e:#}"))
+}
+
+async fn reconcile_in_background(
+    app: &tauri::AppHandle,
+    startup: bool,
+) -> Result<CliInstallState, String> {
+    let worker_app = app.clone();
+    let (state, _terminal_created) =
+        tauri::async_runtime::spawn_blocking(move || reconcile(&worker_app, startup))
+            .await
+            .map_err(|e| e.to_string())??;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let state = {
+        let mut state = state;
+        if healthy(&state)
+            && (_terminal_created || !startup)
+            && terminal_command(
+                cfg!(feature = "distribution"),
+                cfg!(debug_assertions),
+                &app.config().identifier,
+            )
+            .is_some()
+            && let Err(error) = configure_shell_path(app).await
+        {
+            state.diagnostic = Some(format!("{error:#}"));
+        }
+        state
+    };
+    Ok(state)
 }
 
 pub fn start(app: &tauri::AppHandle) {
@@ -129,11 +180,7 @@ pub fn start(app: &tauri::AppHandle) {
     }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let worker_app = app.clone();
-        let result = tauri::async_runtime::spawn_blocking(move || reconcile(&worker_app, true))
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|result| result);
+        let result = reconcile_in_background(&app, true).await;
         let result = complete(result, healthy, |succeeded| {
             analytics::record_cli_operation(&app, CliOperation::Startup, succeeded)
         });
@@ -155,6 +202,37 @@ pub fn start(app: &tauri::AppHandle) {
 
 fn automatic_installation(distribution: bool, debug: bool, identifier: &str) -> bool {
     (distribution && !debug) || (debug && identifier == crate::local_tools::DEBUG_IDENTIFIER)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn terminal_command(distribution: bool, debug: bool, identifier: &str) -> Option<&'static str> {
+    automatic_installation(distribution, debug, identifier).then_some(if debug {
+        "antiburn-dev"
+    } else {
+        "antiburn"
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn configure_shell_path(app: &tauri::AppHandle) -> anyhow::Result<()> {
+    let home = app.path().home_dir()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let shell = std::env::var_os("SHELL")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .or_else(shell_path::account_shell)
+            .ok_or_else(|| anyhow::anyhow!("Cannot identify the shell"))?;
+        let config = match shell.file_name().and_then(std::ffi::OsStr::to_str) {
+            Some("zsh") => std::env::var_os("ZDOTDIR"),
+            Some("fish") => std::env::var_os("XDG_CONFIG_HOME"),
+            _ => None,
+        }
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute());
+        shell_path::ensure_path(&home, &shell, config.as_deref())
+    })
+    .await?
+    .map_err(|error| error.context("Check your shell startup files or add ~/.local/bin to PATH"))
 }
 
 fn healthy(state: &CliInstallState) -> bool {
@@ -198,16 +276,13 @@ pub async fn test_cli_installation(app: tauri::AppHandle) -> Result<CliRuntime, 
 
 #[tauri::command]
 pub async fn repair_cli_installation(app: tauri::AppHandle) -> Result<CliInstallState, String> {
-    let worker_app = app.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        let state = reconcile(&worker_app, false)?;
-        let _ = worker_app.emit_to("settings", "cli-install:state", &state);
-        crate::local_tools::request_setup(&worker_app);
+    let result = async {
+        let state = reconcile_in_background(&app, false).await?;
+        let _ = app.emit_to("settings", "cli-install:state", &state);
+        crate::local_tools::request_setup(&app);
         Ok(state)
-    })
-    .await
-    .map_err(|e| e.to_string())
-    .and_then(|result| result);
+    }
+    .await;
     complete(result, healthy, |succeeded| {
         analytics::record_cli_operation(&app, CliOperation::Repair, succeeded)
     })
@@ -231,6 +306,21 @@ mod tests {
             false,
             crate::local_tools::DEBUG_IDENTIFIER
         ));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn terminal_commands_keep_debug_and_release_profiles_separate() {
+        assert_eq!(
+            terminal_command(false, true, crate::local_tools::DEBUG_IDENTIFIER),
+            Some("antiburn-dev")
+        );
+        assert_eq!(
+            terminal_command(true, false, "ai.antiburn.desktop"),
+            Some("antiburn")
+        );
+        assert_eq!(terminal_command(false, false, "ai.antiburn.desktop"), None);
+        assert_eq!(terminal_command(false, true, "ai.antiburn.desktop"), None);
     }
 
     #[test]

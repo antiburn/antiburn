@@ -27,7 +27,7 @@ test("build uses the public CLI artifact and stages the private payload name", (
   );
   assert.match(windows.destination, /cli-payload[\\/]antiburn-cli\.exe$/);
   const cloud = artifactPaths("aarch64-pc-windows-msvc", targetDir, {
-    cloudDev: true,
+    debug: true,
   });
   assert.equal(
     cloud.source,
