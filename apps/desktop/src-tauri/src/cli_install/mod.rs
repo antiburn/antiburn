@@ -92,11 +92,17 @@ pub(crate) fn runtime_for_test(
 /// Run on the CLI worker. Release skill writes hold the same lock as staging.
 fn reconcile(app: &tauri::AppHandle, startup: bool) -> Result<(CliInstallState, bool), String> {
     let mut installation = installation(app)?;
+    let Some(sealed_digest) = option_env!("ANTIBURN_CLI_PAYLOAD_SHA256") else {
+        return Ok((
+            installation.state(Some("This Desktop build has no bundled CLI payload. Use `pnpm --filter @antiburn/desktop dev` for a development build.".into())),
+            false,
+        ));
+    };
     installation.payload = match payload_directory(app) {
         Ok(directory) => Some(directory),
         Err(error) => return Ok((installation.state(Some(error)), false)),
     };
-    let (_lock, runtime) = match installation.reconcile_for_binding(startup) {
+    let (_lock, runtime) = match installation.reconcile_for_binding(startup, Some(sealed_digest)) {
         Ok(ready) => ready,
         Err(error) => return Ok((installation.state(Some(format!("{error:#}"))), false)),
     };

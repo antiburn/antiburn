@@ -212,6 +212,7 @@ fn configure_cli_payload(target: &str) {
         Some(digest.as_str()),
         "CLI build metadata does not match the executable"
     );
+    println!("cargo:rustc-env=ANTIBURN_CLI_PAYLOAD_SHA256={digest}");
 }
 
 fn main() {

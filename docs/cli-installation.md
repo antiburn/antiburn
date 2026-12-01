@@ -279,8 +279,9 @@ pnpm --filter @antiburn/desktop tauri build --with-cli --features cloud,distribu
 Desktop builds the CLI with `cloud` for this bundle. If you prepare the CLI
 manually, pass `--cloud` to `build-cli-sidecar.mjs` and `--features cloud` to the
 Desktop build. Desktop checks the target, Cargo build mode, Cloud setting, and
-binary digest of the mapped payload. Public release CI packages both programs
-without Cloud.
+binary digest of the mapped payload. Startup and Repair use that same digest,
+so an older running development build cannot stage a newer build's CLI. Public
+release CI packages both programs without Cloud.
 
 Release CI signs the CLI first (Developer ID hardened runtime or Authenticode),
 then runs `--finalize --target <triple>` to seal the signed bytes' manifest,

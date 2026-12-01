@@ -678,15 +678,20 @@ impl Installation {
 
     pub fn reconcile(&self) -> Result<()> {
         let _lock = self.lock()?;
-        self.reconcile_locked()
+        self.reconcile_locked(None)
     }
 
     /// Stage and validate the runtime under one lock. Keep the returned lock
     /// alive until any files that bind this runtime have been published.
-    pub fn reconcile_for_binding(&self, startup: bool) -> Result<(File, CliRuntime)> {
+    /// If supplied, the sealed digest must match the payload before publication.
+    pub fn reconcile_for_binding(
+        &self,
+        startup: bool,
+        sealed_digest: Option<&str>,
+    ) -> Result<(File, CliRuntime)> {
         let stage = || {
             let lock = self.lock()?;
-            self.reconcile_locked()?;
+            self.reconcile_locked(sealed_digest)?;
             Ok((lock, self.runtime(&self.receipt()?)?))
         };
         if startup {
@@ -727,7 +732,7 @@ impl Installation {
         }
     }
 
-    fn reconcile_locked(&self) -> Result<()> {
+    fn reconcile_locked(&self, sealed_digest: Option<&str>) -> Result<()> {
         let mut r = self.receipt()?;
         let obsolete = r.previous.clone();
         let payload = self
@@ -741,6 +746,10 @@ impl Installation {
         )
         .context("Bundled CLI manifest is invalid; reinstall the desktop app")?;
         validate_manifest(&m, &self.target)?;
+        ensure!(
+            sealed_digest.is_none_or(|digest| digest == m.sha256),
+            "The CLI payload does not match this Desktop build. Quit and launch the current build, then use CLI Repair."
+        );
         let source = payload.join(file_name());
         let bytes = read_file(&source, MAX_BINARY).context(
             "Bundled CLI executable is missing or unreadable. Quit and reopen Desktop. If the problem continues, reinstall it.",
@@ -1152,7 +1161,7 @@ mod tests {
     fn terminal_link_follows_the_stable_runtime_and_preserves_collisions() {
         let f = Fixture::new();
         let path = f.i.terminal.with_file_name("antiburn-dev");
-        let (lock, runtime) = f.i.reconcile_for_binding(true).unwrap();
+        let (lock, runtime) = f.i.reconcile_for_binding(true, None).unwrap();
         assert!(f.i.link_terminal(&path).unwrap());
         assert!(!f.i.link_terminal(&path).unwrap());
         assert_eq!(fs::read_link(&path).unwrap(), runtime.executable);
@@ -1160,7 +1169,7 @@ mod tests {
         drop(lock);
 
         f.payload(b"new runtime");
-        let (_lock, _) = f.i.reconcile_for_binding(false).unwrap();
+        let (_lock, _) = f.i.reconcile_for_binding(false, None).unwrap();
         assert!(!f.i.link_terminal(&path).unwrap());
         assert_eq!(fs::read(&path).unwrap(), b"new runtime");
 
@@ -1169,6 +1178,24 @@ mod tests {
         std::os::unix::fs::symlink(&unrelated, &path).unwrap();
         assert!(f.i.link_terminal(&path).is_err());
         assert_eq!(fs::read_link(&path).unwrap(), unrelated);
+    }
+
+    #[test]
+    fn repair_rejects_a_replaced_payload_from_another_desktop_build() {
+        let f = Fixture::new();
+        let expected = digest(b"synthetic native CLI one");
+        let (lock, runtime) = f.i.reconcile_for_binding(true, Some(&expected)).unwrap();
+        drop(lock);
+        f.payload(b"different Desktop build");
+        let error =
+            f.i.reconcile_for_binding(false, Some(&expected))
+                .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("does not match this Desktop build")
+        );
+        assert_eq!(f.i.resolve().unwrap().sha256, runtime.sha256);
     }
 
     #[cfg(unix)]

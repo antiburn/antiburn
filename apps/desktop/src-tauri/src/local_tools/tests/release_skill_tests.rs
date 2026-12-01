@@ -236,7 +236,7 @@ fn successful_startup_and_repair_reconcile_the_skill_under_the_runtime_lock() {
         target: antiburn_cli_runtime::TARGET.into(),
     };
     assert!(!f.home.join(".claude").exists());
-    assert!(cli.reconcile_for_binding(true).is_err());
+    assert!(cli.reconcile_for_binding(true, None).is_err());
     assert!(!f.skill().exists());
     assert!(!f.receipt().exists());
 
@@ -259,10 +259,10 @@ fn successful_startup_and_repair_reconcile_the_skill_under_the_runtime_lock() {
         serde_json::to_vec(&manifest).unwrap(),
     )
     .unwrap();
-    let (lock, runtime) = cli.reconcile_for_binding(true).unwrap();
+    let (lock, runtime) = cli.reconcile_for_binding(true, None).unwrap();
     assert_eq!(runtime.executable, f.runtime().executable);
     assert!(matches!(
-        cli.reconcile_for_binding(false)
+        cli.reconcile_for_binding(false, None)
             .unwrap_err()
             .downcast_ref::<fs::TryLockError>(),
         Some(fs::TryLockError::WouldBlock)
@@ -274,7 +274,7 @@ fn successful_startup_and_repair_reconcile_the_skill_under_the_runtime_lock() {
     let inode = fs::metadata(f.skill()).unwrap().ino();
     let receipt_inode = fs::metadata(f.receipt()).unwrap().ino();
     fs::remove_file(&runtime.executable).unwrap();
-    let (_lock, repaired) = cli.reconcile_for_binding(false).unwrap();
+    let (_lock, repaired) = cli.reconcile_for_binding(false, None).unwrap();
     reconcile_bound(&f.data, &f.home, &repaired).unwrap();
     assert!(repaired.executable.is_file());
     assert_eq!(fs::metadata(f.skill()).unwrap().ino(), inode);
