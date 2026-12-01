@@ -5,7 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const sidecarTargetDir = join(root, "apps/cli/target/sidecar-build");
+const sidecarTargetDir = join(root, "apps/cli/target-sidecar");
 const defaultOutput = join(root, "apps/desktop/src-tauri/cli-payload");
 export const targets = [
   "aarch64-apple-darwin",
@@ -73,6 +73,8 @@ export function build(target, { debug = false, cloud = false, output = defaultOu
     ...process.env,
     CARGO_TARGET_DIR: buildDirectory,
   };
+  // Node does not pass Cargo's inherited jobserver file descriptors to this child.
+  delete env.CARGO_MAKEFLAGS;
   if (target.includes("windows")) {
     if (env.CARGO_ENCODED_RUSTFLAGS)
       env.CARGO_ENCODED_RUSTFLAGS += "\x1f-C\x1ftarget-feature=+crt-static";

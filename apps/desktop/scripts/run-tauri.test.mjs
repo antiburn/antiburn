@@ -9,6 +9,7 @@ import {
   readFile,
   realpath,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -223,12 +224,14 @@ test(
       ),
       copyFile(new URL("../../../scripts/build-cli-sidecar.mjs", import.meta.url), packager),
       writeFile(join(root, "apps", "cli", "Cargo.toml"), '[package]\nversion = "0.1.0"\n'),
+      symlink(join(root, "missing-cache"), join(root, "apps", "cli", "target"), "dir"),
     ])
     const cargo = join(root, "cargo.mjs")
     await writeFile(
       cargo,
       `import { mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+if (process.env.CARGO_MAKEFLAGS) throw new Error("Cargo inherited the parent jobserver")
 const args = process.argv.slice(2)
 const target = args[args.indexOf("--target") + 1]
 const profile = args.includes("--release") ? "release" : "debug"
@@ -263,6 +266,7 @@ process.stdout.write(JSON.stringify({ args, stageCli, config }))
     const env = {
       ...process.env,
       PATH: `${join(root, "bin")}${delimiter}${process.env.PATH ?? ""}`,
+      CARGO_MAKEFLAGS: "-j --jobserver-auth=3,5",
     }
     const payload = join(desktop, "src-tauri", "cli-payload")
     const run = (script, args) =>
