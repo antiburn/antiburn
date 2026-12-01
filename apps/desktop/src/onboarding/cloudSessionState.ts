@@ -2,6 +2,7 @@ import {
   cloudProjectSelectionKey,
   cloudSourceKey,
   type CloudDestinationBinding,
+  type CloudDraftGrantBinding,
   type CloudOngoingStatus,
   type CloudProjectChoices,
   type CloudProjectGroup,
@@ -33,6 +34,8 @@ export interface CloudViewSnapshot {
   localToolsError: boolean
   /** An account read is pending. It does not block other reads or an available action. */
   accountLoading: boolean
+  /** An account action is pending on this surface. */
+  accountBusy: boolean
   /** An interactive write or account action is pending on this surface. */
   busy: boolean
   /** Pause is the only Cloud change allowed while the backfill request waits. */
@@ -646,6 +649,21 @@ export function projectBinding(
   return identity && personal && status === "signed_in" && (allowSetupError || !setupError)
     ? { accountId: identity.id, destinationId: personal.id }
     : null
+}
+
+/** Check the Personal account and grant that verified the folder destinations. */
+export function matchesFolderGrant(
+  cloud: CloudSnapshot,
+  binding: CloudDestinationBinding,
+  grant: CloudDraftGrantBinding,
+) {
+  const current = projectBinding(cloud, false)
+  return (
+    current?.accountId === binding.accountId &&
+    current.destinationId === binding.destinationId &&
+    cloud.grantId === grant.grantId &&
+    cloud.grantExpiresAt === grant.grantExpiresAt
+  )
 }
 
 /** Merge new workspace recovery facts without clearing a known display name. */

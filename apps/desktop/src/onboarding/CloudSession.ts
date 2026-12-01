@@ -3,7 +3,6 @@ import {
   desktopCloudPort,
   cloudProjectChoices,
   type CloudAccessUpdate,
-  type CloudDraftGrantBinding,
   type CloudPort,
   type CloudScreen,
   type CloudSnapshot,
@@ -40,6 +39,7 @@ import {
   folderSaveError,
   hasSavedProjectPermission,
   matchesUploadPolicy,
+  matchesFolderGrant,
   ongoingDestination,
   projectBinding,
   projectConfirmationKey,
@@ -79,21 +79,6 @@ export const cloudGithubSignInLabel = "Sign in with GitHub"
 /** Use the same discovery and analytics settings in Sessions and its preloader. */
 export const cloudFolderSessionOptions = { analytics: false, projectMode: "automatic" } as const
 
-/** Check the Personal account and grant that verified the folder destinations. */
-function matchesFolderGrant(
-  cloud: CloudSnapshot,
-  binding: CloudDestinationBinding,
-  grant: CloudDraftGrantBinding,
-) {
-  const current = projectBinding(cloud, false)
-  return (
-    current?.accountId === binding.accountId &&
-    current.destinationId === binding.destinationId &&
-    cloud.grantId === grant.grantId &&
-    cloud.grantExpiresAt === grant.grantExpiresAt
-  )
-}
-
 /**
  * Own one surface's Cloud view, timers, and explicit Start actions.
  * Desktop state owns credentials and durable requests. Events can arrive before
@@ -110,6 +95,7 @@ export class CloudSession {
     localTools: null,
     localToolsError: false,
     accountLoading: false,
+    accountBusy: false,
     busy: false,
     error: null,
     loaded: false,
@@ -124,6 +110,7 @@ export class CloudSession {
   private localToolsStatusRevision = -1
   private accountRead: AbortController | undefined
   private accountActionPending = false
+  private otherActionPending = false
   private workspaceRead: AbortController | undefined
   private projectPages: ProjectPages | undefined
   private previewPages: ProjectPages | undefined
@@ -278,7 +265,14 @@ export class CloudSession {
   /** Replace view state and notify subscribers without changing desktop authority. */
   private publish(patch: Partial<CloudViewSnapshot>) {
     const wasBusy = this.snapshot.busy
-    this.snapshot = { ...this.snapshot, ...patch, contextRevision: this.consentRevision }
+    if (patch.busy !== undefined) this.otherActionPending = patch.busy
+    this.snapshot = {
+      ...this.snapshot,
+      ...patch,
+      busy: this.accountActionPending || this.otherActionPending,
+      accountBusy: this.accountActionPending,
+      contextRevision: this.consentRevision,
+    }
     this.listeners.forEach((listener) => listener())
     this.snapshotListeners.forEach((listener) => listener())
     this.recordView()
@@ -1043,16 +1037,18 @@ export class CloudSession {
   private async run(
     action: Parameters<typeof noteCloudAction>[1] | null,
     task: () => Promise<CloudSnapshot>,
-    failureMessage: (error: unknown) => string | null = () =>
-      "Cloud could not complete that action. Try again.",
+    {
+      failureMessage = () => "Cloud could not complete that action. Try again.",
+      canInterrupt = false,
+    }: { failureMessage?: (error: unknown) => string | null; canInterrupt?: boolean } = {},
   ) {
-    if (this.snapshot.busy) return false
+    if (this.accountActionPending || (this.snapshot.busy && !canInterrupt)) return false
     if (this.analytics && action) noteCloudAction(this.snapshot.screen, action)
     const generation = this.generation
     this.accountActionPending = true
     // An account read already in flight can hold state from before this action.
     const revision = ++this.revision
-    this.publish({ busy: true, error: null, accountReadFailed: false })
+    this.publish({ error: null, accountReadFailed: false })
     try {
       const value = await task()
       if (!this.active || generation !== this.generation) return false
@@ -1067,7 +1063,7 @@ export class CloudSession {
     } finally {
       if (this.active && generation === this.generation) {
         this.accountActionPending = false
-        this.publish({ busy: false })
+        this.publish({})
       }
     }
   }
@@ -1083,13 +1079,19 @@ export class CloudSession {
   /** Cancel while navigating away without adding a second action event. */
   cancelSilently = () => this.run(null, this.port.cancel)
   /** Close the account connection and let desktop code clean up old Team grants. */
-  signOut = () => {
-    if (this.snapshot.busy) return Promise.resolve(false)
-    this.folderMoveScope.authority++
-    this.invalidateContentConfirmation()
-    this.projectReader.suspend()
-    return this.run("sign_out", this.port.signOut)
-  }
+  signOut = () =>
+    this.run(
+      "sign_out",
+      () => {
+        this.folderMoveScope.authority++
+        this.folderMoveScope.account++
+        this.invalidateContentConfirmation()
+        this.projectReader.suspend()
+        this.publish({})
+        return this.port.signOut()
+      },
+      { canInterrupt: true },
+    )
   /** Run only after the UI's separate reset confirmation; keep the remote warning. */
   resetLocal = () => this.run(null, this.port.resetLocal)
   /** Clear an old Team connection without changing the account or folder consent. */
@@ -1107,9 +1109,11 @@ export class CloudSession {
     )
       return false
     const generation = this.generation
+    const authority = this.folderMoveScope.authority
     const current = () =>
       this.active &&
       generation === this.generation &&
+      authority === this.folderMoveScope.authority &&
       this.projectBinding(true)?.accountId === binding.accountId &&
       this.projectBinding(true)?.destinationId === binding.destinationId
     this.publish({ busy: true, error: null, accountReadFailed: false })
@@ -1226,10 +1230,13 @@ export class CloudSession {
         savedWithAuthority = authority
         return saved
       },
-      (error) =>
-        this.snapshot.cloud.status === "reauth_required"
-          ? null
-          : (cloudReadScopeMessage(error) ?? "Could not continue to Cloud folders. Try again."),
+      {
+        failureMessage: (error) =>
+          this.snapshot.cloud.status === "reauth_required"
+            ? null
+            : (cloudReadScopeMessage(error) ??
+              "Could not continue to Cloud folders. Try again."),
+      },
     )
     // The workspace check can publish an account event before the save returns.
     // Use the confirmed save for local navigation and keep the latest desktop snapshot.

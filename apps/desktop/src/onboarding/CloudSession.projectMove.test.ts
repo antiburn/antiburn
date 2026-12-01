@@ -5,6 +5,7 @@ import {
   ongoingStatus,
   projectGroup,
 } from "./__tests__/cloudProjectFixtures"
+import { emptyCloudSnapshot, type CloudSnapshot } from "../lib/cloud"
 
 const personal = "synthetic-personal"
 const team = "synthetic-team"
@@ -196,6 +197,43 @@ it("queues exact saved-folder stops and uses the revision from the preceding rec
         selected: false,
       }),
     )
+  } finally {
+    stop()
+  }
+})
+
+it("signs out during a confirmed folder write and ignores its late receipt", async () => {
+  const { session, port, ongoing, stop } = await savedProjectFixture()
+  try {
+    let finishRemoval!: (status: ReturnType<typeof policy>) => void
+    let finishSignOut!: (status: CloudSnapshot) => void
+    ongoing.setProject.mockReturnValueOnce(new Promise((resolve) => (finishRemoval = resolve)))
+    port.signOut = vi.fn(
+      () => new Promise<CloudSnapshot>((resolve) => (finishSignOut = resolve)),
+    )
+    const context = session.getSnapshot()
+    const moving = session.changeSettingsFolder(context, group.id, team)
+    const queued = session.changeSettingsFolder(context, group.id, null)
+    await vi.waitFor(() => expect(ongoing.setProject).toHaveBeenCalledOnce())
+    expect(session.getSnapshot()).toMatchObject({ accountBusy: false, busy: true })
+
+    const signOut = session.signOut()
+    expect(port.signOut).toHaveBeenCalledOnce()
+    expect(session.getSnapshot()).toMatchObject({ accountBusy: true, busy: true })
+    finishRemoval(policy(personal, "late-removal", false))
+    await expect(moving).resolves.toBe(false)
+    await expect(queued).resolves.toBe(false)
+    expect(ongoing.setProject).toHaveBeenCalledOnce()
+    expect(session.getSnapshot()).toMatchObject({ accountBusy: true, busy: true })
+
+    finishSignOut({ ...emptyCloudSnapshot, status: "signed_out" })
+    await expect(signOut).resolves.toBe(true)
+    expect(session.getSnapshot()).toMatchObject({
+      accountBusy: false,
+      busy: false,
+      cloud: { status: "signed_out" },
+      ongoing: null,
+    })
   } finally {
     stop()
   }
