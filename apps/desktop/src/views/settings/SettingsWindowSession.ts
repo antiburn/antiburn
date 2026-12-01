@@ -45,7 +45,7 @@ export class SettingsWindowSession {
   private stopInvalidationListening: (() => void) | null = null
   private stopPaneListening: (() => void) | null = null
   private stopShownListening: (() => void) | null = null
-  private stopCloudPreload: (() => void) | undefined
+  private stopCloudListening: (() => void) | undefined
 
   private snapshot: SettingsWindowSnapshot = { info: null, pane: "general", visible: false }
 
@@ -169,6 +169,8 @@ export class SettingsWindowSession {
     this.stopShownListening = null
     this.paneResolved = false
     this.update({ visible: false })
+    this.stopCloudListening?.()
+    this.stopCloudListening = undefined
   }
 
   private refreshInfo(generation: number): void {
@@ -186,14 +188,12 @@ export class SettingsWindowSession {
 
   private update(change: Partial<SettingsWindowSnapshot>): void {
     this.snapshot = { ...this.snapshot, ...change }
-    const preloadCloud = this.snapshot.visible && this.snapshot.info?.cloudEnabled === true
-    this.cloudFolders.setVisible(preloadCloud)
-    if (preloadCloud) {
-      this.stopCloudPreload ??= this.cloudFolders.subscribe(() => {})
-    } else {
-      this.stopCloudPreload?.()
-      this.stopCloudPreload = undefined
-    }
+    const showCloud =
+      this.snapshot.visible &&
+      (this.stopCloudListening !== undefined || this.snapshot.info?.cloudEnabled === true)
+    this.cloudFolders.setVisible(showCloud)
+    // Keep account events live when hidden so a switch clears the former account's folders.
+    if (showCloud) this.stopCloudListening ??= this.cloudFolders.subscribe(() => {})
     for (const listener of this.listeners) listener()
   }
 
