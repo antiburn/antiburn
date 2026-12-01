@@ -666,7 +666,9 @@ it("shows the folder is off when a move stops the old rule but cannot save the n
     fireEvent.change(picker, { target: { value: team.id } })
     await waitFor(() => expect(picker).toHaveValue(team.id))
     expect(confirm).toHaveBeenCalledWith(
-      expect.stringContaining("Team owners and admins can read them."),
+      expect.stringMatching(
+        /Sync to Personal will stop\. Existing uploads stay there\.[\s\S]*Upload full sessions[\s\S]*Team owners and admins can read them\./,
+      ),
       expect.objectContaining({ title: "Change sync destination?" }),
     )
     await act(async () => move.resolve())

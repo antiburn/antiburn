@@ -308,7 +308,13 @@ function AccountSessionFolders({
       return
     const previous = saved[0]
     const target = destination ? nameFor(destination) : ""
-    const related = (group.cloneCount ?? 0) > 1 ? "clones and worktrees" : "linked worktrees"
+    const related =
+      group.repositoryWide || (group.cloneCount ?? 0) > 1
+        ? "matching clones and worktrees"
+        : "linked worktrees"
+    const moveNotice = previous
+      ? `Sync to ${nameFor(previous)} will stop. Existing uploads stay there.\n\n`
+      : ""
     const teamNotice =
       destination && destination !== personal.id ? " Team owners and admins can read them." : ""
     void saveFolderChoice(
@@ -322,7 +328,7 @@ function AccountSessionFolders({
       destination
         ? () =>
             confirm(
-              `Upload full sessions from ${group.path} and ${related} to ${target}?${teamNotice}`,
+              `${moveNotice}Upload full sessions from ${group.path} and ${related} to ${target}?${teamNotice}`,
               {
                 title: previous ? "Change sync destination?" : "Sync this folder?",
                 kind: "warning",
