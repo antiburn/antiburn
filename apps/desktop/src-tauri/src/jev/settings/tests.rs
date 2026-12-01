@@ -3320,6 +3320,33 @@ fn check_mutations_accept_only_main_and_settings_windows() {
     assert!(super::checks_settings_label("popover").is_err());
 }
 
+#[tokio::test]
+async fn cancelled_settings_request_keeps_the_lock_until_its_work_finishes() {
+    use std::time::Duration;
+
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let (started, running) = tokio::sync::oneshot::channel();
+    let (release, finish) = std::sync::mpsc::channel();
+    let request = tokio::spawn(super::run_settings_operation(&LOCK, move || {
+        started.send(()).unwrap();
+        finish.recv_timeout(Duration::from_secs(5)).unwrap();
+        Ok(())
+    }));
+    running.await.unwrap();
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    assert!(LOCK.try_lock().is_err());
+    release.send(()).unwrap();
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        super::run_settings_operation(&LOCK, || Ok(())),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+}
+
 #[test]
 fn replacing_a_saved_key_preserves_a_paused_master_switch() {
     assert!(!super::resume_after_key_save(false, true, true));
