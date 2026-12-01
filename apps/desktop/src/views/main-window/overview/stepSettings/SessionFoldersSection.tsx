@@ -343,18 +343,8 @@ function AccountSessionFolders({
   function stopSavedFolder(groupId: string, destination: string) {
     if (!value || !personal) return
     const team = destination === personal.id ? undefined : destination
-    void saveFolderChoice(
-      savedFolderKey(destination, groupId),
-      { destination: null },
-      async () => {
-        await cloud.setSavedProject(value, groupId, false, team)
-        const current = cloud.getSnapshot()
-        const policy = team ? current.teamStatuses?.[team] : current.ongoing
-        return (
-          !!policy?.storageKnown &&
-          !policy.savedFolders?.some((folder) => folder.groupId === groupId)
-        )
-      },
+    void saveFolderChoice(savedFolderKey(destination, groupId), { destination: null }, () =>
+      cloud.stopSavedProject(value, groupId, team),
     )
   }
 

@@ -171,7 +171,7 @@ it("replaces account placeholders with an error and a working account retry", as
       account.reject(new Error("Synthetic account read failure"))
       await vi.advanceTimersByTimeAsync(550)
     })
-    expect(read).toHaveBeenCalledTimes(3)
+    expect(read).toHaveBeenCalledOnce()
     expect(screen.getByRole("alert")).toHaveTextContent("Could not check Cloud sign-in.")
     expect(screen.queryByText("Loading Cloud settings…")).not.toBeInTheDocument()
     expect(container.querySelector("[data-placeholder]")).toBeNull()
@@ -194,16 +194,14 @@ it.each([
   {
     failure: "Synthetic upload-policy read failure",
     message: "Could not check Cloud setup or workspaces.",
-    attempts: 5,
   },
   {
     failure: "Cloud workspace access denied.",
     message: "You do not have access to the selected Cloud workspace.",
-    attempts: 1,
   },
 ])(
   "replaces pending upload settings with a retry after $failure",
-  async ({ failure, message, attempts }) => {
+  async ({ failure, message }) => {
     vi.useFakeTimers()
     try {
       const { port, ongoing } = cloudProjectFixture()
@@ -220,7 +218,7 @@ it.each([
         policy.reject(new Error(failure))
         await vi.advanceTimersByTimeAsync(3550)
       })
-      expect(ongoing.status).toHaveBeenCalledTimes(attempts)
+      expect(ongoing.status).toHaveBeenCalledOnce()
       expect(screen.getByText("Signed in as Example")).toBeVisible()
       expect(screen.getByRole("alert")).toHaveTextContent(message)
       expect(screen.queryByText("Loading Cloud settings…")).not.toBeInTheDocument()

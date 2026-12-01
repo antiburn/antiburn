@@ -473,7 +473,7 @@ export function CloudAccount({
         {needsSignOut && (
           <button
             className="ui-push-button shrink-0"
-            disabled={value.busy}
+            disabled={value.accountBusy}
             onClick={() => void session.signOut()}
           >
             {value.cloud.localCleanupPending
@@ -1459,7 +1459,7 @@ function CloudProjectsAccount({
                                 foldersId,
                                 undefined,
                                 async () => {
-                                  await session.setSavedProject(value, groupId, false)
+                                  await session.stopSavedProject(value, groupId)
                                 },
                               )
                             }}

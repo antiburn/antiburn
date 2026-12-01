@@ -1671,10 +1671,17 @@ it("does not scan an unconfirmed folder save even when another saved workspace c
   expect(ongoing.backfill).not.toHaveBeenCalled()
 })
 
-it("refreshes eligible workspaces while a folder save is pending", async () => {
+it("refreshes eligible workspaces and signs out while a folder save is pending", async () => {
   const { port, ongoing } = cloudProjectFixture()
   const workspaces = vi.mocked(port.workspaces!)
-  const personal = (await port.read()).destination!
+  const signedIn = await port.read()
+  const personal = signedIn.destination!
+  port.signOut = vi.fn(async () => ({
+    ...signedIn,
+    status: "signed_out" as const,
+    identity: null,
+    destination: null,
+  }))
   workspaces.mockResolvedValue([personal])
   const newWorkspaces = [
     personal,
@@ -1693,8 +1700,13 @@ it("refreshes eligible workspaces while a folder save is pending", async () => {
   workspaces.mockResolvedValue(newWorkspaces)
   fireEvent.click(refresh)
   await waitFor(() => expect(session.getSnapshot().projects?.workspaces).toEqual(newWorkspaces))
-  expect(ongoing.backfill).not.toHaveBeenCalled()
+  const signOut = screen.getByRole("button", { name: "Sign out" })
+  expect(signOut).toBeEnabled()
+  fireEvent.click(signOut)
+  await screen.findByText("Not signed in")
   await act(async () => finishSave(ongoingStatus()))
+  expect(session.getSnapshot().cloud.identity).toBeNull()
+  expect(ongoing.backfill).not.toHaveBeenCalled()
 })
 
 it("keeps usable cached choices and focus after a background read fails", async () => {
