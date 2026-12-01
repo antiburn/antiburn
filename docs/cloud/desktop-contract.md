@@ -407,8 +407,10 @@ The upgrade uses its current origin because the old rule did not store one.
 Desktop keeps the exact rule if an old exclusion or another workspace could
 conflict. The upgrade does not resume uploads or override a source exclusion.
 
-Desktop checks up to 512 checkouts in a Git worktree group with a supported
-origin. Entries Git marks as prunable do not count toward this limit.
+For a repository with a supported origin, Desktop checks up to 512 checkouts
+per Git worktree list for display. Entries Git marks as prunable do not count.
+The list limit does not block approval of a verified checkout or restrict
+which checkouts of that remote can sync under the saved rule.
 
 The project list uses cached local session metadata from all discovered agents.
 It can show projects for agents that cannot upload. By default, folder rows
