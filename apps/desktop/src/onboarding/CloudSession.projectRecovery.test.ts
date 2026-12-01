@@ -642,19 +642,28 @@ it("reuses a pending workspace check without setting global busy", async () => {
   }
 })
 
-it("starts workspace verification while the saved policy read is pending", async () => {
+it("publishes a refreshed workspace list while the saved policy read is pending", async () => {
   const { port, ongoing } = cloudProjectFixture()
-  let finishStatus!: (status: ReturnType<typeof ongoingStatus>) => void
-  ongoing.status.mockReturnValueOnce(new Promise((resolve) => (finishStatus = resolve)))
   const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
-    await vi.waitFor(() => expect(port.workspaces).toHaveBeenCalledOnce())
-    expect(ongoing.status).toHaveBeenCalledOnce()
-    expect(session.getSnapshot().ongoing).toBeFalsy()
+    await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
+    let finishStatus!: (status: ReturnType<typeof ongoingStatus>) => void
+    ongoing.status.mockReturnValueOnce(new Promise((resolve) => (finishStatus = resolve)))
+    const personal = { id: "synthetic-personal", kind: "personal", name: "Personal" } as const
+    const joined = { id: "joined-team", kind: "team", name: "Joined team" } as const
+    vi.mocked(port.workspaces!).mockResolvedValueOnce([personal, joined])
+    const refresh = session.retryFolderScope()
+
+    await vi.waitFor(() =>
+      expect(session.getSnapshot().projects?.workspaces).toEqual([personal, joined]),
+    )
+    expect(ongoing.status).toHaveBeenCalledTimes(2)
+    expect(session.getSnapshot().projects?.retrying).toBe(true)
 
     finishStatus(ongoingStatus())
-    await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
+    await refresh
+    expect(session.getSnapshot().projects?.workspaces).toEqual([personal, joined])
   } finally {
     stop()
   }

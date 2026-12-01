@@ -619,6 +619,37 @@ it("reopens an active Personal destination without saving folder choices", async
   expect(ongoing.enable).not.toHaveBeenCalled()
 })
 
+it("requires review when another window changes a staged folder's saved source", async () => {
+  const { port, ongoing, emitSync } = cloudProjectFixture()
+  const other = { id: "other-team", name: "Other team", kind: "team" } as const
+  const saved = ongoingStatus({
+    status: "ready",
+    consentVersion: "desktop-project-sync-v1",
+    projects: projectGroup().projects,
+    projectChoices: { studio: true },
+  })
+  ongoing.status.mockResolvedValue(saved)
+  port.workspaces = vi.fn(async () => [personal, team, other])
+  render(
+    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+  )
+  const picker = await screen.findByRole("combobox", { name: /Sync destination for Studio/ })
+  await waitFor(() => expect(picker).toHaveValue(personal.id))
+  fireEvent.change(picker, { target: { value: team.id } })
+  act(() => {
+    emitSync({ ...saved, policyRevision: "personal-removed", projects: [], projectChoices: {} })
+    emitSync({ ...saved, policyRevision: "other-saved", destinationId: other.id })
+  })
+  expect(picker).toHaveValue(team.id)
+  expect(screen.queryByText("Folder changed. Choose again.")).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole("button", { name: "Save folder changes" }))
+
+  expect(await screen.findByText("Folder changed. Choose again.")).toBeVisible()
+  expect(picker).toHaveValue(other.id)
+  expect(ongoing.setProject).not.toHaveBeenCalled()
+  expect(ongoing.enable).not.toHaveBeenCalled()
+})
+
 it.each([
   [personal, team],
   [team, personal],

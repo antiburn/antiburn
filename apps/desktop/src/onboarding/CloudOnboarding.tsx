@@ -22,6 +22,7 @@ import {
 import { CloudProjectFolders, orderOnboardingProjectGroups } from "./CloudOnboardingFolders"
 import { changeFolderWithFocus } from "./cloudFolderFocus"
 import { cloudCaptureUnsupported, cloudDiscoveryRetryMessage } from "./cloudProjectScope"
+import { folderEditChangedMessage } from "./cloudSavedProjectUpdate"
 import { cloudAccountCleanupPending, cloudSignOutBeforeSignIn } from "./cloudSessionState"
 import "./onboarding.css"
 import "../styles/session-rows.css"
@@ -66,6 +67,7 @@ const focusHeading = (node: HTMLHeadingElement | null) => node?.focus()
 interface FolderEdit {
   destinationId: string | null
   context: CloudViewSnapshot
+  after?: FolderEdit
 }
 
 function CloudHandoff({
@@ -117,8 +119,8 @@ export function CloudOnboarding({
   const [checkingWorkspaces, setCheckingWorkspaces] = useState(false)
   const [folderEdits, setFolderEdits] = useState<Record<string, FolderEdit>>({})
   const [savingFolderEdits, setSavingFolderEdits] = useState(false)
-  const [folderSaveFailed, setFolderSaveFailed] = useState(false)
-  const [submittingFolderIds, setSubmittingFolderIds] = useState<ReadonlySet<string>>(new Set())
+  const [folderSaveError, setFolderSaveError] = useState<string | null>(null)
+  const submittedEdits = useRef<ReadonlyMap<string, FolderEdit>>(new Map())
   const choiceRevision = useRef(0)
   const foldersId = useId()
   const value = useSyncExternalStore(
@@ -132,6 +134,7 @@ export function CloudOnboarding({
     value.ongoing.destinationId === value.cloud.destination.id &&
     ["ready", "syncing"].includes(value.ongoing.status)
   const disabled = busy || value.busy || savingFolderEdits
+  const canReconnect = ["signed_out", "reauth_required"].includes(value.cloud.status)
   const canContinueToFolders = session.canContinueToFolders(value)
   const continueDisabled = disabled || checkingWorkspaces || !canContinueToFolders
   const projects = value.projects
@@ -291,10 +294,7 @@ export function CloudOnboarding({
   const folderMessage =
     error ??
     value.error ??
-    value.uploadActionError ??
-    (folderSaveFailed
-      ? "Could not save all folder changes. Review your choices and try again."
-      : null) ??
+    folderSaveError ??
     (projects?.loading || projects?.retrying
       ? ""
       : projects?.scopeInvalid
@@ -405,56 +405,82 @@ export function CloudOnboarding({
   }
   const chooseFolderDestination = (id: string, selected: boolean, workspace?: string) => {
     choiceRevision.current++
-    setFolderSaveFailed(false)
+    setFolderSaveError(null)
     session.clearUploadActionError(value.uploadActionError)
-    if (
-      savedDestinations.has(id) ||
-      editedDestinations.has(id) ||
-      submittingFolderIds.has(id)
-    ) {
+    const after = submittedEdits.current.get(id)
+    if (savedDestinations.has(id) || editedDestinations.has(id) || after) {
       const destinationId = selected ? (workspace ?? null) : null
       setFolderEdits((current) => {
         const next = { ...current }
-        if (
-          !savingFolderEdits &&
-          !submittingFolderIds.has(id) &&
-          destinationId === savedDestinations.get(id)?.id
-        )
-          delete next[id]
-        else next[id] = { destinationId, context: value }
+        if (!after && destinationId === savedDestinations.get(id)?.id) delete next[id]
+        else next[id] = { destinationId, context: value, ...(after && { after }) }
         return next
       })
     } else session.selectProject(id, selected, workspace)
   }
+  const reconcileFolderEdit = (id: string, edit: FolderEdit, saved: boolean, stale = false) => {
+    const context = session.getSnapshot()
+    const destinations = session.settingsFolderDestinations(id, context)
+    const confirmed =
+      saved &&
+      context.cloud.identity?.id === edit.context.cloud.identity?.id &&
+      context.cloud.grantId === edit.context.cloud.grantId &&
+      context.cloud.grantExpiresAt === edit.context.cloud.grantExpiresAt &&
+      (edit.destinationId
+        ? destinations.length === 1 && destinations[0] === edit.destinationId
+        : !destinations.length)
+    setFolderEdits((current) => {
+      const draft = current[id]
+      if (!draft) return current
+      const next = { ...current }
+      if (draft === edit && (saved || stale)) delete next[id]
+      else if (confirmed && draft.after === edit)
+        next[id] = { destinationId: draft.destinationId, context }
+      else return current
+      return next
+    })
+  }
   const saveFolderChoices = async () => {
+    if (submittedEdits.current.size) return
     if (!hasFolderEdits) {
       const confirmedRevision = choiceRevision.current
-      setSubmittingFolderIds(new Set(selectedProjects.map(({ id }) => id)))
+      const submitted = new Map(
+        selectedProjects.map(({ id }) => [
+          id,
+          { context: value, destinationId: projects?.targets?.[id] ?? null },
+        ]),
+      )
+      submittedEdits.current = submitted
       try {
-        await session.startSync(value, () => confirmedRevision !== choiceRevision.current)
+        const saved = await session.startSync(
+          value,
+          () => confirmedRevision !== choiceRevision.current,
+        )
+        if (saved) for (const [id, edit] of submitted) reconcileFolderEdit(id, edit, true)
       } finally {
-        setSubmittingFolderIds(new Set())
+        submittedEdits.current = new Map()
       }
       return
     }
     setSavingFolderEdits(true)
-    setFolderSaveFailed(false)
+    setFolderSaveError(null)
+    submittedEdits.current = stagedEdits
     try {
       const results = await Promise.all(
-        [...stagedEdits].map(async ([id, edit]) => ({
-          id,
-          edit,
-          saved: await session.changeSettingsFolder(edit.context, id, edit.destinationId),
-        })),
+        [...stagedEdits].map(async ([id, edit]) => {
+          const saved = await session.changeSettingsFolder(edit.context, id, edit.destinationId)
+          const changed = !saved && !session.folderEditRoutesMatch(edit.context, id)
+          reconcileFolderEdit(id, edit, saved, changed)
+          return saved
+            ? null
+            : changed
+              ? folderEditChangedMessage
+              : "Could not save changes. Try again."
+        }),
       )
-      setFolderEdits((current) => {
-        const next = { ...current }
-        for (const { id, edit, saved } of results)
-          if (saved && next[id] === edit) delete next[id]
-        return next
-      })
-      setFolderSaveFailed(results.some(({ saved }) => !saved))
+      setFolderSaveError(results.find((error) => error !== null) ?? null)
     } finally {
+      submittedEdits.current = new Map()
       setSavingFolderEdits(false)
     }
   }
@@ -492,7 +518,9 @@ export function CloudOnboarding({
               className={
                 value.cloud.authEnabled ? "onboarding-primary" : "onboarding-secondary"
               }
-              disabled={disabled || !value.loaded}
+              disabled={
+                busy || value.accountBusy || (!canReconnect && disabled) || !value.loaded
+              }
               onClick={() =>
                 void (!value.cloud.authEnabled ||
                 value.cloud.status === "idle" ||

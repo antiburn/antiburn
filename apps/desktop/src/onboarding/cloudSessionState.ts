@@ -825,6 +825,32 @@ export function hasSavedProjectPermission(
   )
 }
 
+/** Compare this folder's saved rules without including unrelated policy revisions. */
+export function savedProjectRoutes(group: DesktopCloudProjectGroup, view: CloudViewSnapshot) {
+  const routes = new Map<string, string>()
+  for (const policy of [view.ongoing, ...Object.values(view.teamStatuses ?? {})]) {
+    if (!policy?.destinationId || !hasSavedProjectPermission(group, policy, true)) continue
+    const bindings = group.repositoryWide
+      ? savedRepositoryProjects(policy, group.id)
+      : savedExactProjects(policy).filter((project) =>
+          hasSavedProjectPermission(group, { projects: [project] }, true),
+        )
+    routes.set(policy.destinationId, JSON.stringify(bindings.map(exactProjectKey).sort()))
+  }
+  return routes
+}
+
+/** Ignore workspace ordering. Each saved source must still match the displayed rule. */
+export function sameSavedProjectRoutes(
+  current: ReadonlyMap<string, string>,
+  displayed: ReadonlyMap<string, string>,
+) {
+  return (
+    current.size === displayed.size &&
+    [...displayed].every(([destination, rule]) => current.get(destination) === rule)
+  )
+}
+
 /** Merge source roots without losing provider type or changing their order. */
 export function mergeProjectSources(
   previous: CloudSourceSelection[],

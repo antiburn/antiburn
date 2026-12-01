@@ -48,6 +48,8 @@ import {
   retryTarget,
   reviewableProjectSelections,
   sameCloudPolicyVersion,
+  sameSavedProjectRoutes,
+  savedProjectRoutes,
   selectedProjects,
   supportedProjectSelections,
   teamFoldersToConfirm,
@@ -58,8 +60,10 @@ import {
 } from "./cloudSessionState"
 import {
   createExactSavedProjectStop,
+  createFolderDestinationChange,
   createFolderWriteQueue,
   createSavedProjectUpdate,
+  folderEditChangedMessage,
 } from "./cloudSavedProjectUpdate"
 import { createSyncControl } from "./cloudSyncControl"
 import { createTeamFolderConfirmation } from "./cloudTeamFolders"
@@ -169,6 +173,17 @@ export class CloudSession {
         if (projects.scopeInvalid && !this.snapshot.projects?.scopeInvalid)
           this.invalidateContentConfirmation()
         this.publish({ projects })
+      },
+      publishWorkspaces: (workspaces) => {
+        const projects = this.snapshot.projects
+        if (!projects) return
+        const selectionKey = this.projectSelectionKey(
+          projects.groups,
+          projects.choices,
+          workspaces ?? [],
+        )
+        if (selectionKey !== projects.selectionKey) this.invalidateContentConfirmation()
+        this.publish({ projects: { ...projects, workspaces, selectionKey } })
       },
       publishGroups: (pages, workspaces, state) =>
         this.publishProjectGroups(pages, workspaces, state),
@@ -1069,11 +1084,18 @@ export class CloudSession {
   }
   /** Start browser approval, optionally for an action missing from the active grant. */
   begin = (update?: CloudAccessUpdate) =>
-    this.run(update ? null : this.snapshot.cloud.authEnabled ? "sign_in" : "learn_more", () =>
-      this.port.begin(update),
+    this.run(
+      update ? null : this.snapshot.cloud.authEnabled ? "sign_in" : "learn_more",
+      () => this.port.begin(update),
+      { canInterrupt: !update && this.canReconnect() },
     )
   retry = () =>
-    !this.snapshot.cloud.authEnabled ? this.begin() : this.run("retry", this.port.begin)
+    !this.snapshot.cloud.authEnabled
+      ? this.begin()
+      : this.run("retry", this.port.begin, { canInterrupt: this.canReconnect() })
+  private canReconnect() {
+    return ["signed_out", "reauth_required"].includes(this.snapshot.cloud.status)
+  }
   /** Record explicit browser cancellation without cancelling saved source requests. */
   cancel = () => this.run("cancel", this.port.cancel)
   /** Cancel while navigating away without adding a second action event. */
@@ -1272,14 +1294,27 @@ export class CloudSession {
     )
   }
 
-  settingsFolderDestinations(id: string): string[] {
-    const personal = this.snapshot.cloud.destination?.id
+  settingsFolderDestinations(id: string, context = this.snapshot): string[] {
+    const personal = context.cloud.destination?.id
     return [
-      ...(personal && this.projectHasSavedPermission(id, undefined, true) ? [personal] : []),
-      ...Object.entries(this.snapshot.teamStatuses ?? {}).flatMap(([destination, policy]) =>
-        this.projectHasSavedPermission(id, policy, true) ? [destination] : [],
+      ...(personal && this.projectHasSavedPermission(id, context.ongoing ?? null, true)
+        ? [personal]
+        : []),
+      ...Object.entries(context.teamStatuses ?? {}).flatMap(([idOfTeam, policy]) =>
+        this.projectHasSavedPermission(id, policy, true) ? [idOfTeam] : [],
       ),
     ]
+  }
+  /** Check that a folder draft still applies to the saved source routes it displayed. */
+  folderEditRoutesMatch = (context: CloudViewSnapshot, id: string) => {
+    const group = this.projectPages?.groups.find((group) => group.id === id)
+    return (
+      !!group &&
+      sameSavedProjectRoutes(
+        savedProjectRoutes(group, this.snapshot),
+        savedProjectRoutes(group, context),
+      )
+    )
   }
 
   private readonly queueFolderWrite = createFolderWriteQueue(
@@ -1318,61 +1353,24 @@ export class CloudSession {
       this.setSavedProject(context, id, false, team, false, path),
   })
 
-  /** Queue one confirmed folder edit. A receipt confirms the requested saved route.
-   * Recheck the captured folder and account before using the current policy revision.
-   */
-  changeSettingsFolder = (
-    context: CloudViewSnapshot,
-    id: string,
-    destination: string | null,
-  ): Promise<boolean> => {
-    const scope = this.folderWriteScope(context, !destination)
-    const confirmation = context.projects?.groups.find(
-      (group) => group.id === id,
-    )?.confirmationKey
-    if (!scope || !confirmation) return Promise.resolve(false)
-    const current = () => {
+  /** Queue a confirmed folder change and verify its saved result. */
+  changeSettingsFolder = createFolderDestinationChange({
+    getSnapshot: this.getSnapshot,
+    getGroup: (id) => this.projectPages?.groups.find((group) => group.id === id),
+    scopeFor: (context, allowSetupError) => this.folderWriteScope(context, allowSetupError),
+    queue: this.queueFolderWrite,
+    move: (context, id, from, to) => this.moveSavedProject(context, id, from, to),
+    add: async (id, destination) => {
+      this.selectProject(id, true, destination, true)
       return (
-        scope.current() &&
-        !!this.snapshot.projects?.groups.some(
-          (group) =>
-            group.id === id && group.confirmationKey === confirmation && !group.discoveryStale,
-        )
+        this.projectChoices[id] === true &&
+        this.projectTargets[id] === destination &&
+        (await this.startProjectSync(true, true, id)) === true
       )
-    }
-    return this.queueFolderWrite(current, async () => {
-      if (!this.snapshot.ongoing || cloudUploadStatusUnknown(this.snapshot.ongoing))
-        return false
-      const saved = this.settingsFolderDestinations(id)
-      if (destination && !saved.includes(destination)) {
-        if (saved.length > 1) return false
-        if (saved.length === 1) {
-          await this.moveSavedProject(this.snapshot, id, saved[0]!, destination)
-        } else {
-          this.selectProject(id, true, destination, true)
-          if (this.projectChoices[id] === true && this.projectTargets[id] === destination)
-            await this.startProjectSync(true, true, id)
-        }
-      } else {
-        for (const previous of saved) {
-          if (previous === destination) continue
-          if (!current()) return false
-          const removed = await this.setSavedProject(
-            this.snapshot,
-            id,
-            false,
-            previous === scope.binding.destinationId ? undefined : previous,
-          )
-          if (!removed || this.settingsFolderDestinations(id).includes(previous)) return false
-        }
-      }
-      if (!current()) return false
-      const observed = this.settingsFolderDestinations(id)
-      return destination
-        ? observed.length === 1 && observed[0] === destination
-        : !observed.length
-    })
-  }
+    },
+    remove: (context, id, team) => this.setSavedProject(context, id, false, team),
+    reportChanged: () => this.publish({ uploadActionError: folderEditChangedMessage }),
+  })
 
   /** Save new choices and renew a stale saved selection only for the same Team. */
   startPendingProjects = async (

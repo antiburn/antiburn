@@ -108,6 +108,7 @@ export async function readCloudProjectScope(
   signal: AbortSignal,
   observer: ProjectScopeObserver,
   request: <T>(read: () => Promise<T>) => Promise<T>,
+  publishWorkspaces: (workspaces: readonly CloudWorkspace[] | undefined) => void,
   onExtendedRetry?: (stage: "setup" | "workspaces") => void,
 ): Promise<readonly CloudWorkspace[] | null | undefined> {
   const setupError = observer.getSnapshot().cloud.setupError
@@ -135,7 +136,7 @@ export async function readCloudProjectScope(
   const verifyWorkspaces = port.workspaces
   const blockWorkspaceRead =
     previous.cloud.setupError && previous.cloud.setupError !== cloudCaptureUnsupported
-  // Start both reads together, but publish saved rules before waiting for workspace access.
+  // Publish each successful read without waiting for the other one.
   const workspaceRead =
     verifyWorkspaces && !blockWorkspaceRead
       ? retryCloudRead(
@@ -146,10 +147,23 @@ export async function readCloudProjectScope(
           (error) =>
             (error instanceof Error ? error.message : error) ===
             "Could not verify Cloud workspaces.",
-        ).then(
-          (workspaces) => ({ workspaces }),
-          (error: unknown) => ({ error }),
         )
+          .then((workspaces) => {
+            signal.throwIfAborted()
+            if (
+              workspaces &&
+              !workspaces.some(
+                ({ id, kind }) => id === binding.destinationId && kind === "personal",
+              )
+            )
+              throw new Error("The signed-in workspace is not available for selection.")
+            publishWorkspaces(workspaces ?? undefined)
+            return workspaces
+          })
+          .then(
+            (workspaces) => ({ workspaces }),
+            (error: unknown) => ({ error }),
+          )
       : undefined
   let unavailableReads = 0
   const status = await retryCloudRead(
@@ -190,11 +204,5 @@ export async function readCloudProjectScope(
   const result = await workspaceRead
   signal.throwIfAborted()
   if ("error" in result) throw result.error
-  const { workspaces } = result
-  if (
-    workspaces &&
-    !workspaces.some(({ id, kind }) => id === binding.destinationId && kind === "personal")
-  )
-    throw new Error("The signed-in workspace is not available for selection.")
-  return workspaces ?? undefined
+  return result.workspaces ?? undefined
 }

@@ -46,6 +46,7 @@ interface ProjectReaderObserver extends ProjectScopeObserver {
   getPages: () => ProjectPages | undefined
   needsChoiceReview: () => boolean
   publishProjects: (projects: NonNullable<CloudViewSnapshot["projects"]>) => void
+  publishWorkspaces: (workspaces: readonly CloudWorkspace[] | undefined) => void
   publishGroups: (
     pages: ProjectPages,
     workspaces: readonly CloudWorkspace[] | undefined,
@@ -500,6 +501,9 @@ export class CloudProjectReader {
           signal,
           observer,
           (request) => this.request(request, signal),
+          (workspaces) => {
+            if (current()) observer.publishWorkspaces(workspaces)
+          },
           onExtendedRetry,
         )
         if (!current()) return

@@ -6,13 +6,24 @@ import type {
   DesktopCloudProjectGroup,
 } from "../lib/cloud"
 import {
+  cloudUploadStatusUnknown,
   confirmsSavedWrite,
   expectedFolderRoute,
   matchesUploadPolicy,
   sameCloudPolicyVersion,
+  sameSavedProjectRoutes,
+  savedProjectRoutes,
   uploadPolicy,
   type CloudViewSnapshot,
 } from "./cloudSessionState"
+
+type FolderWriteScope = {
+  binding: CloudDestinationBinding
+  current: () => boolean
+}
+
+/** Prompt for a new choice when the saved source no longer matches. */
+export const folderEditChangedMessage = "Folder changed. Choose again."
 
 /** Keep confirmed folder writes in order. A request waits only while its scope still exists. */
 export function createFolderWriteQueue(
@@ -50,10 +61,7 @@ export function createExactSavedProjectStop({
   remove,
 }: {
   getSnapshot: () => CloudViewSnapshot
-  scopeFor: (context: CloudViewSnapshot) => {
-    binding: CloudDestinationBinding
-    current: () => boolean
-  } | null
+  scopeFor: (context: CloudViewSnapshot) => FolderWriteScope | null
   queue: ReturnType<typeof createFolderWriteQueue>
   remove: (
     context: CloudViewSnapshot,
@@ -94,6 +102,81 @@ export function createExactSavedProjectStop({
         !!current?.savedFolders &&
         !current.savedFolders.some((folder) => folder.groupId === id)
       )
+    })
+  }
+}
+
+/** Apply a confirmed destination change only to the exact rules shown at confirmation. */
+export function createFolderDestinationChange({
+  getSnapshot,
+  getGroup,
+  scopeFor,
+  queue,
+  move,
+  add,
+  remove,
+  reportChanged,
+}: {
+  getSnapshot: () => CloudViewSnapshot
+  getGroup: (id: string) => DesktopCloudProjectGroup | undefined
+  scopeFor: (context: CloudViewSnapshot, allowSetupError: boolean) => FolderWriteScope | null
+  queue: ReturnType<typeof createFolderWriteQueue>
+  move: (context: CloudViewSnapshot, id: string, from: string, to: string) => Promise<unknown>
+  add: (id: string, destination: string) => Promise<boolean>
+  remove: (
+    context: CloudViewSnapshot,
+    id: string,
+    team?: string,
+  ) => Promise<boolean | undefined>
+  reportChanged: () => void
+}) {
+  return (context: CloudViewSnapshot, id: string, destination: string | null) => {
+    const scope = scopeFor(context, !destination)
+    const group = getGroup(id)
+    const confirmation = context.projects?.groups.find(
+      (group) => group.id === id,
+    )?.confirmationKey
+    if (!scope || !group || !confirmation) return Promise.resolve(false)
+    const routes = savedProjectRoutes(group, context)
+    const readRoutes = () => savedProjectRoutes(group, getSnapshot())
+    const current = () =>
+      scope.current() &&
+      !!getSnapshot().projects?.groups.some(
+        (row) => row.id === id && row.confirmationKey === confirmation && !row.discoveryStale,
+      )
+    const routesMatch = () => sameSavedProjectRoutes(readRoutes(), routes)
+    const review = () => {
+      reportChanged()
+      return false
+    }
+    return queue(current, async () => {
+      if (!routesMatch()) return review()
+      const { ongoing } = getSnapshot()
+      if (!ongoing || cloudUploadStatusUnknown(ongoing)) return false
+      if (destination && !routes.has(destination)) {
+        if (routes.size > 1) return false
+        const [from] = routes.keys()
+        if (from) {
+          await move(getSnapshot(), id, from, destination)
+          if (getSnapshot().uploadActionError) return false
+        } else if (!(await add(id, destination))) return false
+      } else {
+        for (const previous of routes.keys()) {
+          if (previous === destination) continue
+          if (!current()) return false
+          if (!routesMatch()) return review()
+          const removed = await remove(
+            getSnapshot(),
+            id,
+            previous === scope.binding.destinationId ? undefined : previous,
+          )
+          if (!removed || readRoutes().has(previous)) return false
+          routes.delete(previous)
+        }
+      }
+      if (!current()) return false
+      const observed = readRoutes()
+      return destination ? observed.size === 1 && observed.has(destination) : !observed.size
     })
   }
 }

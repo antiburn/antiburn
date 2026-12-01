@@ -289,9 +289,10 @@ export function createFolderRouteWriter(session: FolderRouteSession) {
       }
       savedRoutes = result.error ? result.savedRoutes : []
       if (result.error) return session.publish({ screen: "folders", error: result.error })
-      if (keepReviewing?.()) return
+      if (keepReviewing?.()) return true
       session.setSyncState("started")
       session.publish({ screen: "complete", sync: { status: "idle" } })
+      return true
     } finally {
       session.setInFlight(false)
       if (generation === session.generation())
