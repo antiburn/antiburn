@@ -14,7 +14,7 @@ use crate::store::{
     cloud_capture::{
         SourceKind, SourceSelection,
         projects::{Cursor, Suggestion},
-        sync::ProjectSelection,
+        sync::{MAX_SYNC_PROJECT_PATHS, ProjectSelection},
     },
 };
 use antiburn_local::platform::process::{
@@ -43,6 +43,8 @@ const CACHE_BYTES: usize = 4 * 1024 * 1024;
 const REQUEST_CONTEXT_ENTRIES: usize = 512;
 const PROJECT_ORIGIN_LOOKUP_BUDGET: Duration = Duration::from_secs(2);
 const PROJECT_LISTING_BUDGET: Duration = Duration::from_secs(3);
+/// Repository consent uses observed anchors. This bound is for display checks.
+const REPOSITORY_WORKTREE_LIMIT: usize = 512;
 const PROVIDER_ROOT_LIMIT: usize = 512;
 const PROJECT_DISCOVERY_INCOMPLETE: &str =
     "Project discovery is incomplete. Restore access or choose fewer sources and retry.";
@@ -673,6 +675,7 @@ fn worktree_context(
     repo: &Path,
     common: &Path,
     deadline: Option<tokio::time::Instant>,
+    folder_limit: usize,
 ) -> Option<Context> {
     require_worktree_time(deadline).ok()?;
     let delimiter = if separator == '\0' { "\0\0" } else { "\n\n" };
@@ -702,22 +705,28 @@ fn worktree_context(
                     && require_worktree_time(deadline).is_ok()
                     && dot_git.symlink_metadata().is_ok_and(|meta| meta.is_dir())
             });
-    let linked: Vec<_> = entries.flatten().take(100).collect();
-    let mut complete = linked.len() < 100;
+    let mut complete = true;
     let mut folders = Vec::new();
     if verified_main && !bare {
         folders.push(main.to_owned());
     }
-    for &(root, bare, prunable) in linked.iter().take(99) {
+    let linked_limit = folder_limit - folders.len();
+    // Prunable entries cannot qualify. Spend the filesystem budget on live candidates.
+    let linked = entries
+        .flatten()
+        .filter(|&(_, bare, prunable)| !bare && !prunable);
+    for (index, (root, _, _)) in linked.enumerate() {
+        if index == linked_limit {
+            complete = false;
+            break;
+        }
         require_worktree_time(deadline).ok()?;
-        if !bare && !prunable {
-            match existing_project_path(root, deadline) {
-                Ok(Some(path)) if registered_linked_checkout(path, common, deadline).is_some() => {
-                    folders.push(root.to_owned());
-                }
-                Err(_) => complete = false,
-                _ => {}
+        match existing_project_path(root, deadline) {
+            Ok(Some(path)) if registered_linked_checkout(path, common, deadline).is_some() => {
+                folders.push(root.to_owned());
             }
+            Err(_) => complete = false,
+            _ => {}
         }
     }
     require_worktree_time(deadline).ok()?;
@@ -756,7 +765,7 @@ fn worktree_context(
 /// Use current local Git context only. Foreign environment paths are never
 /// probed through the local filesystem, even when their strings match.
 fn context(environment: &str, cwd: &str) -> Context {
-    context_before(environment, cwd, None, None)
+    context_before(environment, cwd, None, None, MAX_SYNC_PROJECT_PATHS)
 }
 
 fn context_before(
@@ -764,6 +773,7 @@ fn context_before(
     cwd: &str,
     deadline: Option<tokio::time::Instant>,
     worktrees: Option<&ListingWorktrees>,
+    folder_limit: usize,
 ) -> Context {
     if environment != "native" {
         return Context::unavailable(cwd, false);
@@ -776,6 +786,7 @@ fn context_before(
         existing_project_path(cwd, deadline),
         deadline,
         worktrees,
+        folder_limit,
     )
 }
 
@@ -784,6 +795,7 @@ fn context_for_path(
     path: std::io::Result<Option<&Path>>,
     deadline: Option<tokio::time::Instant>,
     worktrees: Option<&ListingWorktrees>,
+    folder_limit: usize,
 ) -> Context {
     let inspection_failed = || Context::unavailable(cwd, true);
     let path = match path {
@@ -833,7 +845,8 @@ fn context_for_path(
             let Some((list, separator)) = list else {
                 return inspection_failed();
             };
-            let checked = worktree_context(&list, separator, &repo, &common, deadline);
+            let checked =
+                worktree_context(&list, separator, &repo, &common, deadline, folder_limit);
             if require_worktree_time(deadline).is_err() {
                 return inspection_failed();
             }

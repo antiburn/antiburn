@@ -2,10 +2,10 @@
 
 use super::{
     CACHE_BYTES, CheckoutOriginCache, Context, Cursor, Folder, ListingAuthority, ListingWorktrees,
-    ProjectOrigin, REQUEST_CONTEXT_ENTRIES, SourceSelection, classify_unverified_path,
-    context_before, has_git_marker, inspect_origin,
+    ProjectOrigin, REPOSITORY_WORKTREE_LIMIT, REQUEST_CONTEXT_ENTRIES, SourceSelection,
+    classify_unverified_path, context_before, has_git_marker, inspect_origin,
 };
-use crate::store::cloud_capture::sync::valid_project_path;
+use crate::store::cloud_capture::sync::{MAX_SYNC_PROJECT_PATHS, valid_project_path};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 use tokio::{sync::Semaphore, time::Instant};
@@ -181,7 +181,13 @@ fn inspect_context(
     }) {
         ProjectOrigin::Repository(checkout, origin) => {
             let mut context = filesystem_before(&checkout, deadline, move |path| {
-                context_before("native", &path, Some(deadline), Some(&worktrees))
+                context_before(
+                    "native",
+                    &path,
+                    Some(deadline),
+                    Some(&worktrees),
+                    REPOSITORY_WORKTREE_LIMIT,
+                )
             })
             .unwrap_or_else(|| Context::unavailable(&checkout, true));
             context.origin = Some(origin);
@@ -199,7 +205,13 @@ fn inspect_context(
         ProjectOrigin::Unavailable => Context::unavailable(path, false),
         ProjectOrigin::Incomplete => Context::unavailable(path, true),
         ProjectOrigin::ExactGit => filesystem_before(path, deadline, move |path| {
-            context_before("native", &path, Some(deadline), Some(&worktrees))
+            context_before(
+                "native",
+                &path,
+                Some(deadline),
+                Some(&worktrees),
+                MAX_SYNC_PROJECT_PATHS,
+            )
         })
         .unwrap_or_else(|| Context::unavailable(path, true)),
     }

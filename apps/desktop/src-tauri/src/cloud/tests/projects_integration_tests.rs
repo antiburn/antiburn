@@ -387,7 +387,8 @@ fn cloud_project_groups_keep_only_registered_worktrees_in_both_git_formats() {
         .unwrap();
         assert!(output.status.success());
         let list = std::str::from_utf8(&output.stdout).unwrap();
-        let grouped = worktree_context(list, '\n', &linked, &common, None).unwrap();
+        let grouped =
+            worktree_context(list, '\n', &linked, &common, None, MAX_SYNC_PROJECT_PATHS).unwrap();
         assert!(
             worktree_context(
                 list,
@@ -395,6 +396,7 @@ fn cloud_project_groups_keep_only_registered_worktrees_in_both_git_formats() {
                 &linked,
                 &common,
                 Some(tokio::time::Instant::now()),
+                MAX_SYNC_PROJECT_PATHS,
             )
             .is_none()
         );
@@ -412,7 +414,15 @@ fn cloud_project_groups_keep_only_registered_worktrees_in_both_git_formats() {
         let (_, records) = list.split_once('\n').unwrap();
         for field in ["", "bare\n"] {
             let forged = format!("worktree {}\n{field}{records}", unverified_parent.display());
-            let fallback = worktree_context(&forged, '\n', &linked, &common, None).unwrap();
+            let fallback = worktree_context(
+                &forged,
+                '\n',
+                &linked,
+                &common,
+                None,
+                MAX_SYNC_PROJECT_PATHS,
+            )
+            .unwrap();
             assert_eq!(fallback.main, linked.to_str().unwrap());
             assert_eq!(fallback.folders, [linked.to_str().unwrap()]);
             assert!(!fallback.complete);
@@ -536,6 +546,158 @@ fn run_test_git(checkout: &Path, args: &[&str]) {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn repository_group_can_confirm_a_late_anchor_with_more_than_one_hundred_worktrees() {
+    let mut fixture = Fixture::new();
+    let main = PathBuf::from(&fixture.project);
+    let main = main.as_path();
+    let root = main.parent().unwrap();
+    let remote = "https://github.com/team/large-project";
+    run_test_git(main, &["init", "--quiet"]);
+    run_test_git(main, &["remote", "add", "origin", remote]);
+    run_test_git(
+        main,
+        &[
+            "-c",
+            "user.name=Synthetic",
+            "-c",
+            "user.email=synthetic@example.test",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ],
+    );
+    let add = |path: &Path| {
+        run_test_git(
+            main,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                path.to_str().unwrap(),
+            ],
+        );
+    };
+    for index in 0..40 {
+        let stale = root.join(format!("a-stale-{index:02}"));
+        add(&stale);
+        fs::remove_dir_all(stale).unwrap();
+    }
+    for index in 0..99 {
+        add(&root.join(format!("b-live-{index:02}")));
+    }
+    let exact = context("native", &fixture.project);
+    assert!(exact.complete);
+    assert_eq!(exact.folders.len(), MAX_SYNC_PROJECT_PATHS);
+    let late = root.join("z-observed");
+    add(&late);
+    let late = late.to_str().unwrap();
+    assert!(!context("native", &fixture.project).complete);
+
+    let binding = fixture.binding();
+    fixture.save_source(&binding.account_id, &binding.destination_id, true);
+    rusqlite::Connection::open(&fixture.source.path)
+        .unwrap()
+        .execute("UPDATE session_v2 SET directory=?1", [late])
+        .unwrap();
+    let discovery = fixture.discover(Vec::new());
+    assert_eq!(discovery.groups.len(), 1);
+    let group = &discovery.groups[0];
+    let origin = "github.com/team/large-project";
+    assert_eq!(group.id, repository_group_id(origin));
+    assert!(group.grouping_complete);
+    assert!(group.capture_supported);
+    assert_eq!(group.folder_paths.len(), 101);
+    assert_eq!(group.worktree_count, 100);
+    assert_eq!(group.projects.len(), 1);
+    assert_eq!(group.projects[0].project_path, late);
+    let choices = BTreeMap::from([(group.id.clone(), true)]);
+    let projects = group.projects.iter().cloned().collect();
+    let (_, anchors) = confirm_project_choices_with_origins(
+        &fixture.store,
+        &mut fixture.cache,
+        &binding,
+        &choices,
+        &projects,
+        &|| true,
+    )
+    .unwrap();
+    assert_eq!(anchors, BTreeMap::from([(late.into(), origin.into())]));
+
+    run_test_git(main, &["worktree", "prune", "--expire", "now"]);
+    let after_prune = fixture.discover(Vec::new());
+    assert_eq!(after_prune.groups[0].folder_paths, group.folder_paths);
+}
+
+#[cfg(unix)]
+#[test]
+fn repository_worktree_limit_checks_the_last_path_and_rejects_overflow() {
+    use std::fmt::Write as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let main = root.join("main");
+    let common = main.join(".git");
+    let registrations = common.join("worktrees");
+    fs::create_dir_all(&registrations).unwrap();
+    let mut list = format!("worktree {}\0\0", main.display());
+    let stale = root.join("stale");
+    fs::create_dir(&stale).unwrap();
+    write!(list, "worktree {}\0prunable\0\0", stale.display()).unwrap();
+    let add = |list: &mut String, index| {
+        let name = format!("linked-{index:03}");
+        let path = root.join(&name);
+        let registration = registrations.join(name);
+        fs::create_dir(&path).unwrap();
+        fs::create_dir(&registration).unwrap();
+        let marker = path.join(".git");
+        fs::write(&marker, format!("gitdir: {}\n", registration.display())).unwrap();
+        fs::write(
+            registration.join("gitdir"),
+            format!("{}\n", marker.display()),
+        )
+        .unwrap();
+        write!(list, "worktree {}\0\0", path.display()).unwrap();
+        path
+    };
+    for index in 1..511 {
+        add(&mut list, index);
+    }
+    let last = add(&mut list, 511);
+    let checked =
+        worktree_context(&list, '\0', &last, &common, None, REPOSITORY_WORKTREE_LIMIT).unwrap();
+    assert!(checked.complete);
+    assert_eq!(checked.folders.len(), 512);
+    assert_eq!(checked.anchor, last.to_str().unwrap());
+    assert!(
+        checked
+            .folders
+            .iter()
+            .all(|folder| Path::new(folder) != stale)
+    );
+
+    let overflow = add(&mut list, 512);
+    let checked =
+        worktree_context(&list, '\0', &last, &common, None, REPOSITORY_WORKTREE_LIMIT).unwrap();
+    assert!(!checked.complete);
+    assert_eq!(checked.folders.len(), 512);
+    assert!(
+        worktree_context(
+            &list,
+            '\0',
+            &overflow,
+            &common,
+            None,
+            REPOSITORY_WORKTREE_LIMIT,
+        )
+        .is_none()
+    );
+}
+
 #[test]
 fn approval_origin_budget_reuses_checked_paths_but_never_groups_unproved_git() {
     let directory = tempfile::tempdir().unwrap();
@@ -579,7 +741,13 @@ fn exact_git_listing_does_not_start_after_its_deadline() {
     );
     assert!(listing.context("native", path).complete);
     let expired = Some(tokio::time::Instant::now());
-    let checked = context_for_path(path, Ok(Some(&checkout)), expired, None);
+    let checked = context_for_path(
+        path,
+        Ok(Some(&checkout)),
+        expired,
+        None,
+        MAX_SYNC_PROJECT_PATHS,
+    );
     assert!(checked.inspection_incomplete);
     assert!(checked.folders.is_empty());
 }
@@ -952,7 +1120,13 @@ fn project_discovery_reports_git_inspection_failure_without_selecting_the_folder
         std::io::Error::from(std::io::ErrorKind::PermissionDenied),
         std::io::Error::from(std::io::ErrorKind::Other),
     ] {
-        let checked = context_for_path(&fixture.project, Err(error), None, None);
+        let checked = context_for_path(
+            &fixture.project,
+            Err(error),
+            None,
+            None,
+            MAX_SYNC_PROJECT_PATHS,
+        );
         assert!(checked.inspection_incomplete);
         assert!(!checked.complete);
         assert!(checked.folders.is_empty());
