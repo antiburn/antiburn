@@ -531,38 +531,54 @@ it("keeps indexed folder counts and the sync label stable during background reco
   expect(screen.getByRole("button", { name: "Syncing" })).toBeDisabled()
 })
 
-it("does not offer a second sync while scheduled work waits for the connection", async () => {
-  const { port, ongoing, emitSync } = cloudProjectFixture()
-  const policy = ongoingStatus({
-    status: "offline",
-    consentVersion: "desktop-project-sync-v1",
-    projects: projectGroup().projects,
-    deviceUploadEnabled: true,
-    backgroundSyncInProgress: true,
-    automaticRecoveryCount: 1,
-    queuedCount: 1,
-  })
-  ongoing.status.mockResolvedValue(policy)
-  render(<Account session={new CloudSession(port, { analytics: false })} />)
-  expect(await screen.findByRole("alert")).toHaveTextContent(
-    "Cloud is offline. Saved uploads are kept.",
-  )
-  const sync = screen.getByRole("button", { name: "Syncing" })
-  expect(sync).toBeDisabled()
-  fireEvent.click(sync)
-  expect(ongoing.backfill).not.toHaveBeenCalled()
-  act(() =>
-    emitSync({
-      ...policy,
-      status: "ready",
-      backgroundSyncInProgress: false,
-      automaticRecoveryCount: 0,
-      queuedCount: 0,
-    }),
-  )
-  expect(screen.getByRole("button", { name: "Sync now" })).toBe(sync)
-  expect(sync).toBeEnabled()
-})
+it.each(["Personal", "Team"])(
+  "shows quiet status while %s uploads wait for the connection",
+  async (workspace) => {
+    const { port, ongoing, emitSync } = cloudProjectFixture()
+    const policy = ongoingStatus({
+      status: "offline",
+      consentVersion: "desktop-project-sync-v1",
+      projects: projectGroup().projects,
+      deviceUploadEnabled: true,
+      backgroundSyncInProgress: true,
+      automaticRecoveryCount: 1,
+      queuedCount: 1,
+    })
+    if (workspace === "Team") {
+      port.workspaces = vi.fn(async () => [
+        { id: "synthetic-personal", name: "Personal", kind: "personal" as const },
+        { id: "synthetic-team", name: "Example Team", kind: "team" as const },
+      ])
+      policy.destinationId = "synthetic-team"
+      ongoing.status.mockResolvedValue(
+        ongoingStatus({ deviceUploadEnabled: true, teamStatuses: [policy] }),
+      )
+    } else {
+      ongoing.status.mockResolvedValue(policy)
+    }
+    render(<Account session={new CloudSession(port, { analytics: false })} />)
+    await waitFor(() => expect(footerStatus()).toHaveTextContent(/^Cloud offline$/))
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole("button", { name: /Retry saved uploads/ }),
+    ).not.toBeInTheDocument()
+    const sync = screen.getByRole("button", { name: "Syncing" })
+    expect(sync).toBeDisabled()
+    fireEvent.click(sync)
+    expect(ongoing.backfill).not.toHaveBeenCalled()
+    act(() =>
+      emitSync({
+        ...policy,
+        status: "ready",
+        backgroundSyncInProgress: false,
+        automaticRecoveryCount: 0,
+        queuedCount: 0,
+      }),
+    )
+    expect(screen.getByRole("button", { name: "Sync now" })).toBe(sync)
+    expect(sync).toBeEnabled()
+  },
+)
 
 it("waits for Team workspace verification before showing its active counts", async () => {
   const { port, ongoing, emitSync } = cloudProjectFixture()
@@ -606,6 +622,8 @@ it("keeps offline uploads without promising to retry interrupted work", async ()
       status: "offline",
       consentVersion: "desktop-project-sync-v1",
       projects: projectGroup().projects,
+      automaticRecoveryCount: 1,
+      queuedCount: 1,
       interruptedCount: 1,
       retryAvailable: true,
       deviceUploadEnabled: true,

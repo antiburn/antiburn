@@ -68,6 +68,12 @@ const uploadErrors: Partial<Record<CloudOngoingStatus["status"], string>> = {
 }
 const localRecoveryError = "Some sessions need local recovery. Saved data is kept."
 
+/** Leave automatic offline recovery in the footer status. */
+function savedUploadError(policy: CloudOngoingStatus) {
+  if (policy.status === "offline" && onlyAutomaticRecovery(policy)) return undefined
+  return uploadErrors[savedUploadDisplayState(policy)]
+}
+
 /** Manual retry must not interrupt scheduled recovery or substitute for a connection. */
 function showSavedUploadRetry(policy: CloudOngoingStatus) {
   return policy.status !== "offline" && !onlyAutomaticRecovery(policy)
@@ -706,9 +712,7 @@ function CloudProjectsAccount({
       ? null
       : "Could not read saved uploads. Saved files are kept."
     : policy
-      ? ((uploadState === "interrupted"
-          ? interruptedError
-          : uploadState && uploadErrors[uploadState]) ??
+      ? ((uploadState === "interrupted" ? interruptedError : savedUploadError(policy)) ??
         (policy.fencedCount > 0
           ? uploadErrors.fenced
           : policy.interruptedCount > 0
@@ -1029,7 +1033,7 @@ function CloudProjectsAccount({
       policy.interruptedCount > 0 ||
       (policy.recoveryRequiredCount ?? 0) > 0,
   )
-  const syncError =
+  const showIdleSyncStatus =
     !!hasError ||
     uploadNeedsAttention ||
     workspaceUnavailable ||
@@ -1047,7 +1051,7 @@ function CloudProjectsAccount({
       (!storageUnknown && !!uploadError) ||
       uploadNeedsAttention,
   })
-  const footerStatus = syncError
+  const footerStatus = showIdleSyncStatus
     ? idleStatus
     : (syncProgressMessage ?? (confirmableTeams.length ? "Review saved folders" : idleStatus))
   const paging = projects?.paging
@@ -1586,7 +1590,7 @@ function CloudProjectsAccount({
                 : null
               : (team.recoveryRequiredCount ?? 0) > 0
                 ? localRecoveryError
-                : (uploadErrors[savedUploadDisplayState(team)] ??
+                : (savedUploadError(team) ??
                   (team.fencedCount > 0
                     ? uploadErrors.fenced
                     : team.interruptedCount > 0
@@ -1692,7 +1696,7 @@ function CloudProjectsAccount({
           )}
       </div>
       <footer className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-4 border-t border-separator px-4 py-2 type-footnote text-label-secondary">
-        <CloudSyncActivity message={footerStatus} active={syncWorking && !syncError} />
+        <CloudSyncActivity message={footerStatus} active={syncWorking && !showIdleSyncStatus} />
         {(!unifiedFolders || hasSavedPolicy || checkFoldersInPrimary || saveRecovery) && (
           <button
             type="button"

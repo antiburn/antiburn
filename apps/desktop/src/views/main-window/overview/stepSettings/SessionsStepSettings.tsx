@@ -253,7 +253,9 @@ export function SessionsStepSettings({
                         : undefined
                   }
                   checked={deviceUploadsEnabled}
+                  disabled={canPauseDuringSetupError && !deviceUploadsEnabled}
                   onChange={(next) => {
+                    if (next && cloudSession.getSnapshot().cloud.setupError) return
                     const intent = {
                       authority: cloudSession.deviceUploadAuthority(),
                       grantId: cloud.cloud.grantId,
