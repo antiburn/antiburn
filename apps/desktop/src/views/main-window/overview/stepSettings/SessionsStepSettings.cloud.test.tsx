@@ -716,6 +716,7 @@ it("keeps other saved-folder stop buttons available while a revocation is pendin
     await act(async () => write.resolve())
     expect(first).toBeEnabled()
     expect(screen.getByText("Could not stop sync. Try again.")).toBeVisible()
+    expect(session.getSnapshot().uploadActionError).toBeNull()
     expect(ongoing.setProject).toHaveBeenCalledWith(
       expect.objectContaining({ groupId: "first-saved", selected: false }),
     )

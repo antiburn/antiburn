@@ -1463,7 +1463,9 @@ function CloudProjectsAccount({
                                 foldersId,
                                 undefined,
                                 async () => {
-                                  await session.stopSavedProject(value, groupId)
+                                  await session.stopSavedProject(value, groupId, undefined, {
+                                    reportSharedError: true,
+                                  })
                                 },
                               )
                             }}
