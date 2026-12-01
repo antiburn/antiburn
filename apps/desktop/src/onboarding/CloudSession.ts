@@ -670,12 +670,12 @@ export class CloudSession {
       for (const [id, binding] of this.discoveryChoices) {
         const group = pages.groups.find((item) => item.id === id)
         if (group?.captureSupported && this.projectConfirmationKey(group) === binding) continue
+        this.discoveryChoices.delete(id)
         delete this.projectTargets[id]
         if (group) this.projectChoices[id] = false
         else delete this.projectChoices[id]
       }
       this.previewPages = undefined
-      this.discoveryChoices.clear()
       if (this.port.ongoing?.previewGroups && this.onboardingProjectPicker && !pages.partial) {
         const suggested = new Set<string>()
         const previousSuggestions = this.suggestedProjectIds
@@ -691,6 +691,7 @@ export class CloudSession {
           if (automaticallySelected) {
             delete this.projectChoices[group.id]
             delete this.projectTargets[group.id]
+            this.discoveryChoices.delete(group.id)
           }
           if (
             !team ||
@@ -709,12 +710,14 @@ export class CloudSession {
             continue
           this.projectChoices[group.id] = true
           this.projectTargets[group.id] = team.id
+          if (group.confirmationKey) this.discoveryChoices.set(group.id, group.confirmationKey)
           suggested.add(group.id)
         }
         for (const id of previousSuggestions) {
           if (!suggested.has(id) && !groups.some((group) => group.id === id)) {
             delete this.projectChoices[id]
             delete this.projectTargets[id]
+            this.discoveryChoices.delete(id)
           }
         }
         this.suggestedProjectIds = suggested
@@ -771,6 +774,20 @@ export class CloudSession {
       !projects.paging
     )
   }
+  get onboardingSelectionNeedsReview() {
+    const projects = this.snapshot.projects
+    return Object.keys(this.projectTargets).some((id) => {
+      if (this.hasSavedProject(id)) return false
+      const group = projects?.groups.find((item) => item.id === id)
+      const staged = this.discoveryChoices.get(id)
+      return (
+        !group?.captureSupported ||
+        group.discoveryStale ||
+        !staged ||
+        group.confirmationKey !== staged
+      )
+    })
+  }
   openProjectFolder = async (id: string) => {
     const binding = this.projectBinding()
     const group = this.snapshot.projects?.groups.find((item) => item.id === id)
@@ -806,11 +823,8 @@ export class CloudSession {
             !projects.workspaces?.some(({ id, kind }) => id === target && kind === "team"))))
     )
       return
-    if (
-      !settings &&
-      this.port.ongoing?.previewGroups &&
-      (projects.preview || projects.hasMore)
-    ) {
+    if (!settings) this.discoveryChoices.delete(id)
+    if (!settings && selected && target) {
       const pages = projects.preview ? this.previewPages : this.projectPages
       const row = pages?.groups.find((item) => item.id === id)
       if (row && pages)
@@ -1266,6 +1280,7 @@ export class CloudSession {
     for (const id of ids) {
       delete choicesDraft[id]
       delete targets[id]
+      this.discoveryChoices.delete(id)
     }
     this.projectChoices = choicesDraft
     this.projectTargets = targets
@@ -1298,7 +1313,7 @@ export class CloudSession {
       this.projectTargets,
       pendingOnly,
       (id) => this.hasSavedProject(id, settings),
-      !settings && (this.requireOnboardingDestination || this.folderInventoryPaused),
+      !settings && (this.requireOnboardingDestination || this.waitingForFolderInventory),
     )
     if (onlyId)
       for (const id of Object.keys(choicesForStart))
@@ -1312,10 +1327,7 @@ export class CloudSession {
       cloudUploadStatusUnknown(this.snapshot.ongoing) ||
       !this.snapshot.cloud.captureEnabled ||
       !projects ||
-      (!settings &&
-        !!port.previewGroups &&
-        (projects.preview ||
-          (this.waitingForFolderInventory && !this.folderInventoryPaused))) ||
+      (!settings && (projects.preview || this.onboardingSelectionNeedsReview)) ||
       !this.projectReader.canUseChoices ||
       !selected.length
     )

@@ -809,7 +809,7 @@ it("automatically finishes additional native discovery batches", async () => {
     const start = screen.getByRole("button", { name: "Start syncing" })
     fireEvent.change(destination, { target: { value: personal.id } })
     expect(destination).toHaveValue(personal.id)
-    expect(start).toBeDisabled()
+    expect(start).toBeEnabled()
     await act(async () => finishBatch(pending))
     expect(screen.getByText("7 sessions")).toBeVisible()
     expect(screen.getByText("1 found")).toBeVisible()
@@ -831,6 +831,83 @@ it("automatically finishes additional native discovery batches", async () => {
     vi.useRealTimers()
   }
 })
+
+it.each([
+  { workspace: personal, changed: false },
+  { workspace: team, changed: false },
+  { workspace: personal, changed: true },
+])(
+  "starts during discovery only with verified folder bindings ($workspace.name, changed: $changed)",
+  async ({ workspace, changed }) => {
+    const { port, ongoing } = cloudProjectFixture()
+    const group = projectGroup({ sessionCount: 7 })
+    const project = group.projects[0]!
+    const otherPath = "/Example/Website"
+    const other = projectGroup({
+      id: "website",
+      label: "Website",
+      path: otherPath,
+      folderPaths: [otherPath],
+      projects: [{ ...project, projectPath: otherPath }],
+    })
+    const listing = {
+      groups: [group, other],
+      sourceRoots: [{ sourceKind: project.sourceKind, path: project.sourcePath }],
+      nextCursor: null,
+      partial: true,
+      retrySamePage: true,
+    }
+    const newPath = "/Example/New Worktree"
+    const updated = {
+      ...group,
+      folderPaths: [...group.folderPaths, newPath],
+      projects: [{ ...project, projectPath: newPath }, ...group.projects],
+    }
+    let finishBatch!: (page: typeof listing) => void
+    port.ongoing!.previewGroups = vi.fn(async () => listing)
+    port.workspaces = vi.fn(async () => [personal, team])
+    ongoing.groups
+      .mockResolvedValueOnce(listing)
+      .mockResolvedValueOnce(listing)
+      .mockImplementationOnce(() => new Promise((resolve) => (finishBatch = resolve)))
+      .mockImplementation(() => new Promise(() => {}))
+    vi.useFakeTimers()
+    try {
+      render(
+        <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+      )
+      await act(() => vi.advanceTimersByTimeAsync(7_100))
+      expect(finishBatch).toBeTypeOf("function")
+      expect(screen.getByText("Checking more folders…")).toBeVisible()
+      const destination = screen.getByRole("combobox", { name: /Sync destination for Studio/ })
+      const start = screen.getByRole("button", { name: "Start syncing" })
+      fireEvent.change(destination, { target: { value: workspace.id } })
+      expect(start).toBeEnabled()
+      if (changed) {
+        await act(async () => finishBatch({ ...listing, groups: [updated, other] }))
+        expect(screen.getByText("Checking more folders…")).toBeVisible()
+        expect(start).toBeDisabled()
+        fireEvent.click(start)
+        expect(ongoing.enable).not.toHaveBeenCalled()
+        fireEvent.change(destination, { target: { value: "" } })
+        fireEvent.change(destination, { target: { value: workspace.id } })
+        expect(start).toBeEnabled()
+      }
+      await act(async () => fireEvent.click(start))
+      expect(ongoing.enable).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          destinationId: workspace.id,
+          projectChoices: { [group.id]: true },
+          projects: (changed ? updated : group).projects,
+        }),
+      )
+      if (!changed) await act(async () => finishBatch(listing))
+      expect(ongoing.enable).toHaveBeenCalledOnce()
+    } finally {
+      vi.useRealTimers()
+    }
+  },
+)
 
 it.each([
   { action: "start", workspace: personal },

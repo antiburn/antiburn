@@ -190,6 +190,7 @@ export function CloudOnboarding({
     (group) => !savedDestinations.has(group.id) && projects?.choices[group.id] === true,
   )
   const selectedFolders = selectedProjects.length
+  const selectionNeedsReview = session.onboardingSelectionNeedsReview
   const needsWorkspaceChoice = selectedProjects.some((group) => !projects?.targets?.[group.id])
   const selectedWorkspaceIds = [
     ...new Set(
@@ -204,11 +205,13 @@ export function CloudOnboarding({
   )
   const workspaceNote = workspaceUnavailable
     ? "A selected workspace can’t receive uploads. Choose another destination or Don't sync."
-    : needsWorkspaceChoice
-      ? "Choose a workspace or Don't sync for each marked folder before starting."
-      : hasWorkspaceChoice
-        ? "Each folder uploads only to its selected workspace."
-        : null
+    : selectionNeedsReview
+      ? "Review the destination for any folder whose check changed."
+      : needsWorkspaceChoice
+        ? "Choose a workspace or Don't sync for each marked folder before starting."
+        : hasWorkspaceChoice
+          ? "Each folder uploads only to its selected workspace."
+          : null
   const showWorkspaceNote = projects?.loaded && !projects.error
   const folderDiscoveryFailed =
     !!projects?.error ||
@@ -827,12 +830,12 @@ export function CloudOnboarding({
                     !value.cloud.destination.id ||
                     !projects?.loaded ||
                     cloudUploadStatusUnknown(value.ongoing) ||
-                    checkingDestinations ||
                     projects.loading ||
-                    (session.waitingForFolderInventory && !folderInventoryPaused) ||
+                    projects.scopeInvalid ||
                     !!projects.error ||
                     needsWorkspaceChoice ||
                     workspaceUnavailable ||
+                    selectionNeedsReview ||
                     selectedFolders === 0
                   }
                   aria-busy={startingSync || undefined}
