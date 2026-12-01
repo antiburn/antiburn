@@ -573,10 +573,13 @@ pub(in crate::cloud) fn discover_root_page(
             kind,
             Path::new(path),
             after,
-            &Limits {
-                discovery_sessions: remaining,
-                ..metadata_limits()
-            },
+            &file_sources::root_limits(
+                kind,
+                Limits {
+                    discovery_sessions: remaining,
+                    ..metadata_limits()
+                },
+            ),
         )
         .map_err(|_| {
             "Could not list the selected session source. Check access and source limits.".into()
@@ -609,6 +612,7 @@ pub(super) fn discover_root(
                 })
         }
         SourceKind::CodexJsonl | SourceKind::PiJsonl => {
+            let limits = file_sources::root_limits(kind, limits);
             file_sources::discover_page(kind, Path::new(path), None, &limits).and_then(|page| {
                 if page.next_cursor.is_some() {
                     Err(antiburn_cloud_capture::Error::Limit)
@@ -714,7 +718,7 @@ pub(super) fn reopen_waiting_source(
         return Err(Error::InvalidIdentity);
     }
     let path = Path::new(&root.path);
-    let limits = metadata_limits();
+    let limits = file_sources::root_limits(root.source_kind, metadata_limits());
     let candidate = match root.source_kind {
         SourceKind::ClaudeJsonl => {
             let (session, agent) = match key.split_once("/subagents/agent-") {

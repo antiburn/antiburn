@@ -4,7 +4,7 @@
 use antiburn_local::paths::protected;
 use std::{
     collections::HashSet,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 pub(crate) struct SessionFolderPaths<'a> {
@@ -43,6 +43,12 @@ impl<'a> SessionFolderPaths<'a> {
             #[cfg(not(feature = "cloud"))]
             marker: std::marker::PhantomData,
         }
+    }
+
+    pub(crate) fn is_hidden(path: &Path) -> bool {
+        path.components().any(|part| {
+            matches!(part, Component::Normal(name) if name.as_encoded_bytes().starts_with(b"."))
+        })
     }
 
     #[cfg(feature = "cloud")]
@@ -97,17 +103,19 @@ impl<'a> SessionFolderPaths<'a> {
 }
 
 fn managed_project_roots(home: &Path) -> Vec<PathBuf> {
-    use antiburn_local::discovery::app_config_dir_in;
+    use antiburn_local::discovery::{agents::antigravity, app_config_dir_in};
     let claude = app_config_dir_in("Claude", home);
     [
         claude.join("local-agent-mode-sessions"),
         claude.join("claude-code-sessions"),
         claude.join("scratch-workspaces"),
+        claude.join("side-session-notes"),
         home.join(".claude/projects"),
         home.join(".codex/sessions"),
         home.join(".codex/archived_sessions"),
     ]
     .into_iter()
+    .chain(antigravity::brain_roots_in(home))
     .flat_map(|root| [root.canonicalize().unwrap_or_else(|_| root.clone()), root])
     .collect()
 }
@@ -228,9 +236,13 @@ mod tests {
             "local-agent-mode-sessions",
             "claude-code-sessions",
             "scratch-workspaces",
+            "side-session-notes",
             ".claude/projects",
             ".codex/sessions",
             ".codex/archived_sessions",
+            ".gemini/antigravity/brain",
+            ".gemini/antigravity-cli/brain",
+            ".gemini/antigravity-ide/brain",
         ] {
             assert!(roots.iter().any(|root| root.ends_with(suffix)), "{suffix}");
         }
@@ -256,6 +268,8 @@ mod tests {
         assert!(paths.is_managed(&home.join("Documents/Codex/2026-11-30/project")));
         assert!(paths.is_managed(&home.join(".claude/projects/session")));
         assert!(paths.is_managed(&home.join(".codex/sessions/session")));
+        assert!(paths.is_managed(&home.join(".gemini/antigravity-ide/brain/session")));
+        assert!(!paths.is_managed(&home.join(".gemini/regular-project")));
         assert!(!paths.is_managed(&home.join("Projects/regular-project")));
     }
 }

@@ -1,4 +1,6 @@
 use super::*;
+use crate::cloud::file_sources;
+
 use std::fs;
 
 const ORIGIN: &str = "https://api.example";
@@ -39,6 +41,133 @@ fn codex_discovery_continues_after_a_page_with_only_a_failed_header() {
     assert!(!next.partial);
     assert!(next.next_cursor.is_none());
     assert_eq!(next.candidates[0].source_id(), format!("codex/{good_id}"));
+}
+
+#[test]
+fn codex_discovery_and_reopen_support_roots_above_the_default_entry_limit() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    let day = root.join("2026/11/19");
+    fs::create_dir_all(&day).unwrap();
+    let limits = antiburn_cloud_capture::Limits::default();
+    for index in 0..limits.discovery_entries {
+        fs::write(day.join(format!("non-session-{index}.txt")), b"").unwrap();
+    }
+
+    let id = "12345678-1234-1234-1234-123456789abc";
+    let filename = format!("rollout-2026-11-19T12-00-00-{id}.jsonl");
+    let transcript = day.join(&filename);
+    fs::write(
+        &transcript,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "session_meta", "payload": {"id": id, "cwd": root}
+            })
+        ),
+    )
+    .unwrap();
+    let source_key = format!("codex/{id}");
+    assert!(matches!(
+        file_sources::reopen(SourceKind::CodexJsonl, &root, &source_key, &limits),
+        Err(antiburn_cloud_capture::Error::Limit)
+    ));
+    let limits = file_sources::root_limits(SourceKind::CodexJsonl, limits);
+    let page =
+        sync::discover_root_page(SourceKind::CodexJsonl, root.to_str().unwrap(), None, 1).unwrap();
+    assert!(!page.partial);
+    assert!(page.next_cursor.is_none());
+    assert_eq!(page.candidates[0].source_id(), source_key);
+    assert_eq!(
+        file_sources::reopen(SourceKind::CodexJsonl, &root, &source_key, &limits)
+            .unwrap()
+            .source_id(),
+        source_key
+    );
+
+    fs::copy(transcript, root.join(filename)).unwrap();
+    let page =
+        sync::discover_root_page(SourceKind::CodexJsonl, root.to_str().unwrap(), None, 1).unwrap();
+    assert!(page.partial);
+    assert!(page.candidates.is_empty());
+    assert!(matches!(
+        file_sources::reopen(SourceKind::CodexJsonl, &root, &source_key, &limits),
+        Err(antiburn_cloud_capture::Error::SourceChanged)
+    ));
+}
+
+#[test]
+fn project_discovery_checks_indexed_codex_ids_before_other_provider_work() {
+    let mut fixture = Fixture::new();
+    let root = fixture
+        .directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("codex");
+    fs::create_dir(&root).unwrap();
+    let id = "12345678-1234-1234-1234-123456789abc";
+    let transcript = root.join(format!("rollout-2026-11-19T12-00-00-{id}.jsonl"));
+    fs::write(
+        &transcript,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "session_meta", "payload": {"id": id, "cwd": fixture.project}
+            })
+        ),
+    )
+    .unwrap();
+    fixture
+        .store
+        .lock()
+        .execute(
+            "INSERT INTO session(environment_key,agent,session_id,source_kind,source_label,cwd,
+                first_seen_at,last_seen_at,updated_at_epoch)
+             VALUES('native','codex',?1,'file',?2,?3,'synthetic','synthetic',1)",
+            rusqlite::params![id, transcript.to_str().unwrap(), fixture.project],
+        )
+        .unwrap();
+    let source = SourceSelection {
+        source_kind: SourceKind::CodexJsonl,
+        path: root.to_str().unwrap().into(),
+    };
+    let earlier = SourceSelection {
+        source_kind: SourceKind::ClaudeJsonl,
+        path: root.to_str().unwrap().into(),
+    };
+    let authority = fixture.authority();
+    let start = tokio::time::Instant::now();
+    let deadline = start + PROJECT_LISTING_BUDGET;
+    let checks = std::cell::Cell::new(0);
+    let now = || {
+        let count = checks.get();
+        checks.set(count + 1);
+        if count < 6 { start } else { deadline }
+    };
+    let discovery = discover_projects(
+        &fixture.store,
+        &mut fixture.cache,
+        (&authority, 0),
+        None,
+        (vec![earlier, source.clone()], false),
+        &|| true,
+        ListingWindow {
+            deadline,
+            now: &now,
+        },
+    )
+    .unwrap();
+    assert_eq!(discovery.source_roots, vec![source.clone()]);
+    assert!(discovery.groups[0].capture_supported);
+    assert_eq!(discovery.groups[0].capture_session_count, 1);
+    assert_eq!(discovery.groups[0].worktree_count, 0);
+
+    let discovery = fixture.discover(vec![source.clone()]);
+    assert_eq!(discovery.groups[0].capture_session_count, 1);
+    fs::remove_file(transcript).unwrap();
+    let discovery = fixture.discover(vec![source]);
+    assert!(!discovery.groups[0].capture_supported);
 }
 
 #[test]
@@ -141,7 +270,10 @@ fn git_path_records_accept_line_endings_but_not_embedded_controls() {
 
 #[test]
 fn cloud_project_groups_keep_only_registered_worktrees_in_both_git_formats() {
-    let temporary = tempfile::tempdir().unwrap();
+    let temporary = tempfile::Builder::new()
+        .prefix("worktree-project-")
+        .tempdir()
+        .unwrap();
     let root = temporary.path().canonicalize().unwrap();
     let main = root.join("main checkout");
     let linked = root.join("linked checkout");
@@ -762,6 +894,41 @@ fn generic_endpoint_group_exposes_legacy_choice_without_approving_it() {
 }
 
 #[test]
+fn project_discovery_omits_excluded_folders_without_reporting_partial() {
+    let mut fixture = Fixture::new();
+    fixture.save_source("synthetic-user", "synthetic-personal", true);
+    let excluded = fixture
+        .directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("excluded");
+    let project = excluded.join("project");
+    fs::create_dir_all(&project).unwrap();
+    fixture
+        .store
+        .lock()
+        .execute(
+            "INSERT INTO excluded_session_folder (path) VALUES (?1)",
+            [excluded.to_str().unwrap()],
+        )
+        .unwrap();
+    rusqlite::Connection::open(&fixture.source.path)
+        .unwrap()
+        .execute(
+            "UPDATE session_v2 SET directory=?1 WHERE id='ses_main'",
+            [project.to_str().unwrap()],
+        )
+        .unwrap();
+
+    let discovery = fixture.discover(Vec::new());
+    assert_eq!(discovery.groups.len(), 1);
+    assert_eq!(discovery.groups[0].path, fixture.project);
+    assert!(discovery.groups[0].capture_supported);
+    assert!(!discovery.partial);
+}
+
+#[test]
 fn project_discovery_reports_git_inspection_failure_without_selecting_the_folder() {
     let mut fixture = Fixture::new();
     fixture.save_source("synthetic-user", "synthetic-personal", true);
@@ -810,7 +977,10 @@ fn project_discovery_reports_git_inspection_failure_without_selecting_the_folder
     assert!(!discovery.partial);
     assert!(discovery.groups.is_empty());
     for marker in ["invalid pointer\n", "gitdir: not-a-repository\n"] {
-        let broken = tempfile::tempdir_in(&root).unwrap();
+        let broken = tempfile::Builder::new()
+            .prefix("checkout-")
+            .tempdir_in(&root)
+            .unwrap();
         let broken = broken.path().to_str().unwrap();
         fs::write(Path::new(broken).join(".git"), marker).unwrap();
         let checked = context("native", broken);
@@ -883,7 +1053,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("cloud-project-")
+            .tempdir()
+            .unwrap();
         let base = directory.path().canonicalize().unwrap();
         let source_parent = base.join("custom-provider");
         let project = base.join("project");
@@ -990,6 +1163,85 @@ fn onboarding_preview_matches_full_bindings_without_saving_choices() {
             .cloud_draft(&binding.account_id, &binding.destination_id)
             .unwrap()
             .is_none()
+    );
+}
+
+#[test]
+fn discovery_hides_dot_directories_and_keeps_hidden_linked_worktrees() {
+    let mut fixture = Fixture::new();
+    let base = fixture.directory.path().canonicalize().unwrap();
+    let hidden = base.join(".claude/audit");
+    fs::create_dir_all(&hidden).unwrap();
+    let linked = base.join(".worktrees");
+    rusqlite::Connection::open(&fixture.source.path)
+        .unwrap()
+        .execute(
+            "UPDATE session_v2 SET directory=?1",
+            [hidden.to_str().unwrap()],
+        )
+        .unwrap();
+    let binding = fixture.binding();
+    let preview = discover_project_preview(
+        &fixture.store,
+        &binding,
+        vec![fixture.source.clone()],
+        tokio::time::Instant::now() + Duration::from_secs(5),
+        &|| true,
+    )
+    .unwrap();
+    assert!(preview.groups.is_empty());
+    let discovery = fixture.discover(vec![fixture.source.clone()]);
+    assert!(discovery.groups.is_empty());
+    assert!(!discovery.partial);
+
+    for args in [
+        vec!["init", "--quiet"],
+        vec![
+            "-c",
+            "user.name=Synthetic",
+            "-c",
+            "user.email=synthetic@example.test",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ],
+        vec![
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            linked.to_str().unwrap(),
+        ],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&fixture.project)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    rusqlite::Connection::open(&fixture.source.path)
+        .unwrap()
+        .execute(
+            "UPDATE session_v2 SET directory=?1",
+            [linked.to_str().unwrap()],
+        )
+        .unwrap();
+    fixture.cache = Cache::default();
+    let discovery = fixture.discover(vec![fixture.source.clone()]);
+    assert_eq!(discovery.groups.len(), 1);
+    let group = &discovery.groups[0];
+    assert_eq!(group.path, fixture.project);
+    assert!(group.capture_supported);
+    assert_eq!(group.worktree_count, 1);
+    assert!(
+        group
+            .folder_paths
+            .contains(&linked.to_str().unwrap().into())
     );
 }
 
@@ -1456,6 +1708,44 @@ fn cloud_project_discovery_keeps_explicit_custom_access_within_existing_root_bou
     assert!(partial);
     assert_eq!(roots.len(), 100);
     assert!(roots.iter().any(|root| root.path == path.to_str().unwrap()));
+}
+
+#[test]
+fn cloud_project_discovery_keeps_codex_when_claude_fills_the_root_budget() {
+    let directory = tempfile::tempdir().unwrap();
+    let base = directory.path().canonicalize().unwrap();
+    let mut known = Vec::new();
+    for index in 0..100 {
+        let path = base.join(format!("claude-{index:03}"));
+        fs::create_dir(&path).unwrap();
+        known.push(SourceSelection {
+            source_kind: SourceKind::ClaudeJsonl,
+            path: path.to_str().unwrap().into(),
+        });
+    }
+    let codex = base.join("codex");
+    fs::create_dir(&codex).unwrap();
+    let codex = SourceSelection {
+        source_kind: SourceKind::CodexJsonl,
+        path: codex.to_str().unwrap().into(),
+    };
+    known.push(codex.clone());
+
+    let (roots, partial) = merge_sources(known.clone(), &[]).unwrap();
+    assert!(partial);
+    assert_eq!(roots.len(), 100);
+    assert!(roots.contains(&codex));
+
+    let opted_out = Folder {
+        source_kind: codex.source_kind,
+        path: codex.path.clone(),
+        selected: false,
+        ..Folder::default()
+    };
+    let (roots, partial) = merge_sources(known, &[opted_out]).unwrap();
+    assert!(!partial);
+    assert_eq!(roots.len(), 100);
+    assert!(!roots.contains(&codex));
 }
 
 #[test]

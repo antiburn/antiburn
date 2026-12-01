@@ -930,7 +930,7 @@ fn known_sources(
     if roots.len() > 100 {
         partial = true;
     }
-    Ok((roots.into_iter().take(100).collect(), partial))
+    Ok((roots.into_iter().collect(), partial))
 }
 
 /// Saved provider opt-outs override discovery defaults. Explicit selections get
@@ -985,11 +985,25 @@ fn merge_sources(
             partial = true;
         }
     }
-    partial |= selected.len() + defaults.len() > 100;
-    Ok((
-        selected.into_iter().chain(defaults).take(100).collect(),
-        partial,
-    ))
+    let available = 100 - selected.len();
+    if defaults.len() > available {
+        partial = true;
+        let mut providers: BTreeSet<_> = selected.iter().map(|root| root.source_kind).collect();
+        let mut admitted: BTreeSet<_> = defaults
+            .iter()
+            .filter(|root| providers.insert(root.source_kind))
+            .take(available)
+            .cloned()
+            .collect();
+        for root in defaults {
+            if admitted.len() == available {
+                break;
+            }
+            admitted.insert(root);
+        }
+        defaults = admitted;
+    }
+    Ok((selected.into_iter().chain(defaults).collect(), partial))
 }
 
 pub(super) fn group_id(environment: &str, path: &str) -> String {
@@ -1411,11 +1425,15 @@ fn add_suggestion(
         folder_bytes = folder_bytes.saturating_add(folder.len());
     }
     group.folder_paths.sort();
-    group.worktree_count = group
-        .folder_paths
-        .iter()
-        .filter(|folder| !group.checkout_roots.contains(*folder))
-        .count() as u32;
+    group.worktree_count = if group.is_repository {
+        group
+            .folder_paths
+            .iter()
+            .filter(|folder| !group.checkout_roots.contains(*folder))
+            .count() as u32
+    } else {
+        0
+    };
     group.grouping_complete &= context.complete;
     group.session_count += suggestion.session_count;
     group.agents.extend(suggestion.agents);
@@ -1430,6 +1448,7 @@ struct ProjectScans<'a> {
     first: usize,
     pending: VecDeque<(usize, ProjectRootScan)>,
     remaining: usize,
+    codex_hints: BTreeMap<usize, BTreeSet<String>>,
 }
 
 impl<'a> ProjectScans<'a> {
@@ -1439,7 +1458,31 @@ impl<'a> ProjectScans<'a> {
             first: 0,
             pending: VecDeque::new(),
             remaining: PROJECT_SCAN_CANDIDATES,
+            codex_hints: BTreeMap::new(),
         }
+    }
+
+    /// Check the displayed folders before the other providers use the shared budget.
+    fn read_codex_hints(
+        &mut self,
+        index: usize,
+        ids: &[String],
+    ) -> Option<super::file_sources::Page> {
+        if ids.is_empty() || ids.len() >= self.remaining {
+            return None;
+        }
+        let root = Path::new(&self.roots[index].path);
+        self.remaining -= ids.len();
+        let page =
+            super::file_sources::discover_codex_hints(root, ids, sync::metadata_limits()).ok()?;
+        self.codex_hints.insert(
+            index,
+            page.candidates
+                .iter()
+                .map(|candidate| candidate.source_id().into())
+                .collect(),
+        );
+        Some(page)
     }
 
     /// Charge a failed read its full share. Only the first read uses cached IDs.
@@ -1457,7 +1500,11 @@ impl<'a> ProjectScans<'a> {
             let share = (self.remaining / (self.roots.len() - index))
                 .clamp(1, PROJECT_SCAN_PAGE_CANDIDATES);
             self.first += 1;
-            (index, ProjectRootScan::new(self.roots[index]), share, true)
+            let mut scan = ProjectRootScan::new(self.roots[index]);
+            if let Some(hints) = self.codex_hints.remove(&index) {
+                scan.hinted_ids = hints;
+            }
+            (index, scan, share, true)
         } else {
             let (index, scan) = loop {
                 let (index, scan) = self.pending.pop_front()?;
@@ -1716,6 +1763,7 @@ fn discover_project_preview(
                 }
                 let context = lookups.context("native", path_str);
                 if !context.complete
+                    || SessionFolderPaths::is_hidden(Path::new(&context.main))
                     || context.folders.is_empty()
                     || context.folders.len() > 512
                     || !context.folders.iter().all(|path| allowed(path))
@@ -1821,13 +1869,18 @@ fn discover_projects(
         if !current() {
             return Err("Cloud account changed.".into());
         }
-        if suggestion.environment == "native" {
-            if !path_allowed(&suggestion.environment, &suggestion.cwd) {
-                continue;
-            }
-            suggested_native_paths.push(suggestion.cwd.clone());
+        if suggestion.environment == "native" && !path_allowed("native", &suggestion.cwd) {
+            continue;
         }
         let context = lookups.context(&suggestion.environment, &suggestion.cwd);
+        if suggestion.environment == "native"
+            && SessionFolderPaths::is_hidden(Path::new(&context.main))
+        {
+            continue;
+        }
+        if suggestion.environment == "native" {
+            suggested_native_paths.push(suggestion.cwd.clone());
+        }
         partial |= context.inspection_incomplete;
         if suggestion.environment == "native"
             && context
@@ -1863,12 +1916,36 @@ fn discover_projects(
     let mut project_choices = 0usize;
     let mut remaining_preview_candidates = 8;
     let mut scans = ProjectScans::new(roots.iter().collect());
+    let mut codex_roots = roots
+        .iter()
+        .enumerate()
+        .filter(|(_, root)| root.source_kind == SourceKind::CodexJsonl)
+        .map(|(index, _)| index)
+        .take(2)
+        .peekable();
+    let cached_codex_ids = if codex_roots.peek().is_some() && scanning() {
+        store
+            .cloud_codex_session_ids(&suggested_native_paths)
+            .map_err(|_| "Could not read cached session identities.")?
+    } else {
+        Vec::new()
+    };
     'providers: while scanning() {
-        let Some((index, listing)) = scans.next(
-            &scanning,
-            |_| true,
-            |_| Ok(Cow::Borrowed(&cached_opencode_ids)),
-        ) else {
+        let codex_page = codex_roots
+            .by_ref()
+            .take_while(|_| scanning())
+            .find_map(|index| {
+                scans
+                    .read_codex_hints(index, &cached_codex_ids)
+                    .map(|page| (index, Ok(page)))
+            });
+        let Some((index, listing)) = codex_page.or_else(|| {
+            scans.next(
+                &scanning,
+                |_| true,
+                |_| Ok(Cow::Borrowed(&cached_opencode_ids)),
+            )
+        }) else {
             break;
         };
         let root = &roots[index];
@@ -1941,18 +2018,21 @@ fn discover_projects(
                 if !current() {
                     break 'providers;
                 }
-                let Some(project) = path
-                    .to_str()
-                    .filter(|project| path_allowed("native", project))
-                else {
+                let Some(project) = path.to_str() else {
                     partial = true;
                     continue;
                 };
+                if !path_allowed("native", project) {
+                    continue;
+                }
                 if !within_budget() {
                     lookups.defer_provider_work();
                     break 'providers;
                 }
                 let context = lookups.context("native", project);
+                if SessionFolderPaths::is_hidden(Path::new(&context.main)) {
+                    continue;
+                }
                 partial |= context.inspection_incomplete;
                 if !context.complete && !context.inspection_incomplete {
                     continue;

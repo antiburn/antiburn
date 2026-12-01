@@ -21,7 +21,7 @@
 //! root are resolved from the store rather than by shelling out to git again,
 //! so the steady state costs one git call per genuinely new repository.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use antiburn_local::paths::protected::{self, ProjectAccessDecision};
@@ -384,9 +384,10 @@ async fn session_folder_listing(
             store
                 .indexed_session_folders()?
                 .into_iter()
-                .filter(|(path, _, _)| {
+                .filter(|(path, _, enabled)| {
                     let folder = Path::new(path);
                     !locations.is_managed(folder)
+                        && (!enabled || !SessionFolderPaths::is_hidden(folder))
                         && !codex.as_ref().is_some_and(|root| folder.starts_with(root))
                 })
                 .collect()
@@ -491,6 +492,7 @@ async fn session_folder_listing(
         candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     }
 
+    roll_up_indexed_checkouts(&mut candidates, &grants).await;
     for row in &mut rows {
         row.worktree_count = row.worktree_count.saturating_sub(1);
     }
@@ -510,11 +512,83 @@ async fn session_folder_listing(
             is_repository: false,
         })
     }));
+    rows.retain(|row| {
+        !row.enabled
+            || row.wsl_distro.is_some()
+            || !row
+                .repo_root
+                .as_ref()
+                .or(row.suspected_path.as_ref())
+                .is_some_and(|path| SessionFolderPaths::is_hidden(Path::new(path)))
+    });
     Ok(SessionFolderListing {
         rows,
         enabled_worktrees,
         worktrees_complete,
     })
+}
+
+/// Group indexed children when the repository index has no checkout row.
+async fn roll_up_indexed_checkouts(
+    candidates: &mut Vec<(String, u32, bool)>,
+    grants: &HashSet<String>,
+) {
+    let present: HashSet<_> = candidates
+        .iter()
+        .filter(|(_, _, enabled)| *enabled)
+        .map(|(path, _, _)| Path::new(path))
+        .collect();
+    let possible: BTreeSet<_> = present
+        .iter()
+        .flat_map(|path| path.ancestors().skip(1))
+        .filter(|path| present.contains(path))
+        .map(Path::to_path_buf)
+        .collect();
+    let mut checkouts = HashSet::new();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        let mut checks = tokio::task::JoinSet::new();
+        for path in possible {
+            if !protected::git_project_access(&path, grants).is_allowed() {
+                continue;
+            }
+            if checks.len() == 8
+                && let Some(Ok(Some(root))) = checks.join_next().await
+            {
+                checkouts.insert(root);
+            }
+            checks.spawn(async move {
+                tokio::fs::symlink_metadata(path.join(".git")).await.ok()?;
+                let root = git::repo_root_if_any_at(&path).await.ok()??;
+                (repo_root_identity(&root) == repo_root_identity(&path)).then_some(path)
+            });
+        }
+        while let Some(result) = checks.join_next().await {
+            if let Ok(Some(root)) = result {
+                checkouts.insert(root);
+            }
+        }
+    })
+    .await;
+
+    let mut counts = HashMap::<PathBuf, u32>::new();
+    candidates.retain(|(path, count, enabled)| {
+        let path = Path::new(path);
+        if *enabled
+            && !checkouts.contains(path)
+            && let Some(root) = path
+                .ancestors()
+                .skip(1)
+                .find(|root| checkouts.contains(*root))
+        {
+            let total = counts.entry(root.to_path_buf()).or_default();
+            *total = total.saturating_add(*count);
+            return false;
+        }
+        true
+    });
+    for (path, count, _) in candidates {
+        *count = count.saturating_add(counts.get(Path::new(path)).copied().unwrap_or_default());
+    }
 }
 
 fn collect_worktree_paths(
@@ -1280,6 +1354,78 @@ mod tests {
         let remaining = store.recent_sessions(0, 10).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].key.session_id, "in-gadgets");
+    }
+
+    #[tokio::test]
+    async fn indexed_checkout_children_roll_up_before_repository_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let root = base.join("checkout");
+        let child = root.join("docs");
+        let excluded = root.join("private");
+        let plain = base.join("notes");
+        let plain_child = plain.join("current");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir_all(&plain_child).unwrap();
+        let output = git::run_git_output_at(Some(&root), &["init"], &[])
+            .await
+            .unwrap();
+        assert!(output.status.success());
+        let folder = |path: &Path, count, enabled| (path.to_str().unwrap().into(), count, enabled);
+        let mut rows = vec![
+            folder(&root, 2, true),
+            folder(&child, 3, true),
+            folder(&excluded, 0, false),
+            folder(&plain, 1, true),
+            folder(&plain_child, 1, true),
+        ];
+
+        roll_up_indexed_checkouts(&mut rows, &HashSet::new()).await;
+
+        assert_eq!(
+            rows,
+            vec![
+                folder(&root, 5, true),
+                folder(&excluded, 0, false),
+                folder(&plain, 1, true),
+                folder(&plain_child, 1, true),
+            ],
+        );
+    }
+
+    #[tokio::test]
+    async fn session_settings_hide_discovered_dot_directories() {
+        let dir = tempfile::Builder::new()
+            .prefix("session-settings-")
+            .tempdir()
+            .unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let store = Store::open_in_memory(dir.path()).unwrap();
+        let mut settings = store.settings_snapshot();
+        settings.include_non_repo_folders = true;
+        store.save_settings(&settings).unwrap();
+
+        for (id, path) in [
+            ("claude", base.join(".claude")),
+            ("audit", base.join(".claude/audit")),
+            ("project", base.join("project")),
+        ] {
+            std::fs::create_dir_all(&path).unwrap();
+            store.lock().execute(
+                "INSERT INTO session(environment_key,agent,session_id,source_kind,source_label,cwd,
+                    first_seen_at,last_seen_at,updated_at_epoch)
+                 VALUES('native','codex',?1,'file',?1,?2,'synthetic','synthetic',1)",
+                rusqlite::params![id, path.to_str().unwrap()],
+            ).unwrap();
+        }
+
+        let rows = list_session_folders(&store).await.unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.repo_name.as_str())
+                .collect::<Vec<_>>(),
+            ["project"]
+        );
     }
 
     #[tokio::test]
