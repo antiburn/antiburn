@@ -331,14 +331,13 @@ pub fn run() {
         // Apply the persisted theme before any window shows, so the first
         // paint is already in the reader's chosen appearance. "system" and
         // anything unrecognized mean: follow the OS.
-        if let Ok(settings) = app.state::<store::Store>().settings() {
-            app.set_theme(match settings.theme.as_str() {
-                "light" => Some(tauri::Theme::Light),
-                "dark" => Some(tauri::Theme::Dark),
-                _ => None,
-            });
-            startup_registration::reconcile(app.handle(), settings.launch_at_login);
-        }
+        let settings = app.state::<store::Store>().settings_snapshot();
+        app.set_theme(match settings.theme.as_str() {
+            "light" => Some(tauri::Theme::Light),
+            "dark" => Some(tauri::Theme::Dark),
+            _ => None,
+        });
+        startup_registration::reconcile(app.handle(), settings.launch_at_login);
         app.manage(scan::ScanController::default());
         app.manage(commands::session_stream::ActivityStreamState::default());
         app.manage(session_lifecycle::SessionEvents::default());
@@ -357,9 +356,7 @@ pub fn run() {
 
         tray::create(app.handle())?;
         tray::install_usage_meter(app.handle());
-        if let Ok(settings) = app.state::<store::Store>().settings() {
-            app_presence::apply_at_launch(app.handle(), &settings);
-        }
+        app_presence::apply_at_launch(app.handle(), &settings);
         // After the tray, and on the main thread: the monitor reaches the
         // menu-bar item to unlight it. The popover itself is lazy, and its
         // dismissal path already treats a missing window as idle.
@@ -418,14 +415,8 @@ pub fn run() {
         });
         // Only file metadata, but keep it off the launch path.
         tauri::async_runtime::spawn_blocking(provider_usage::live::sources::log_cli_location);
-        let settings = app.state::<store::Store>().settings().ok();
         let snapshot = app.state::<usage_alerts::LiveUsage>().snapshot();
-        tray::sync_usage(
-            app.handle(),
-            &snapshot,
-            settings.is_some_and(|settings| settings.live_usage_active()),
-            true,
-        );
+        tray::sync_usage(app.handle(), &snapshot, settings.live_usage_active(), true);
         if let Some(schedulers) = app.try_state::<Schedulers>() {
             analytics::install_schedulers(app.handle(), &schedulers);
             schedulers.push(runtime_pricing::spawn_scheduler(app.handle()));
