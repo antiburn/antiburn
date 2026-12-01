@@ -2542,15 +2542,13 @@ async fn wipe_local_session_data(app: &tauri::AppHandle) -> CommandResult<usize>
     app.state::<ScanController>().invalidate_current_pass();
     let action_app = app.clone();
     let (removed, revision) = run_blocking(move || {
-        action_app
-            .state::<Store>()
-            .clear_local_session_data()
-            .map_err(fail)
+        let store = action_app.state::<Store>();
+        let result = store.clear_local_session_data().map_err(fail)?;
+        // The cleared index needs a new historical pass under the same retention settings.
+        crate::scan::history::reset_done(&store);
+        Ok(result)
     })
     .await?;
-    // A fresh index has not earned its historical pass yet, even under a
-    // retention that already covered the one this just dropped.
-    crate::scan::history::reset_done(&app.state::<Store>());
     app.state::<ScanController>().reset_history_auto_request();
     // Report the broad removal and list invalidation before requesting index refill.
     crate::session_lifecycle::report(
@@ -2815,7 +2813,7 @@ pub async fn recheck_folder_permissions(app: tauri::AppHandle) -> CommandResult<
 /// here today" is a property of the *rest* of the app, and the one call that
 /// hands a string to the operating system should not depend on it.
 #[tauri::command]
-pub fn reveal_source(
+pub async fn reveal_source(
     app: tauri::AppHandle,
     path: String,
     remote_host_id: Option<String>,
@@ -2823,9 +2821,12 @@ pub fn reveal_source(
     if remote_host_id.is_some() {
         return Err("Cached remote transcripts cannot be opened from this Mac".into());
     }
-    let target = revealable_path(&path)?;
-    reject_remote_cache_path(&app, &target)?;
-    app.opener().reveal_item_in_dir(target).map_err(fail)
+    run_blocking(move || {
+        let target = revealable_path(&path)?;
+        reject_remote_cache_path(&app, &target)?;
+        app.opener().reveal_item_in_dir(target).map_err(fail)
+    })
+    .await
 }
 
 #[derive(Debug, serde::Deserialize)]
