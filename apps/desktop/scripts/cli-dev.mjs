@@ -27,6 +27,15 @@ export function prepareCliDev(
     throw new Error("CLI development setup requires the host target")
   if (tauriArgs[0] !== "dev" && tauriArgs[0] !== "build")
     throw new Error("CLI setup requires a Tauri dev or build command")
+  if (
+    tauriArgs[0] === "build" &&
+    !host.endsWith("-apple-darwin") &&
+    !tauriArgs.includes("--no-bundle")
+  ) {
+    throw new Error(
+      "Manual CLI bundles on Windows and Linux are unsupported. Use --no-bundle locally or the release workflow, which prepares and seals the CLI before bundling.",
+    )
+  }
   return [
     ...tauriArgs.filter((arg) => arg !== "--with-cli"),
     "--config",

@@ -9,14 +9,14 @@ const POSIX_BLOCK: &str = r#"
 # Antiburn CLI
 case ":${PATH-}:" in
   *":$HOME/.local/bin:"*) ;;
-  *) export PATH="$HOME/.local/bin${PATH:+:$PATH}" ;;
+  *) export PATH="${PATH:+$PATH:}$HOME/.local/bin" ;;
 esac
 "#;
 
 const FISH_BLOCK: &str = r#"
 # Antiburn CLI
 if not contains -- "$HOME/.local/bin" $PATH
-    set -gx PATH "$HOME/.local/bin" $PATH
+    set -gx PATH $PATH "$HOME/.local/bin"
 end
 "#;
 
@@ -137,6 +137,12 @@ fn configured_path(
     for file in files {
         let mut read = || -> Result<()> {
             let mut text = read_shell_profile(file)?;
+            ensure!(
+                !text
+                    .chars()
+                    .any(|character| character.is_control() && !matches!(character, '\n' | '\t')),
+                "Shell startup file has unsupported line endings or control characters"
+            );
             if append == Some(file) && !text.contains(block) {
                 text.push_str(block);
             }
@@ -144,7 +150,7 @@ fn configured_path(
             apply_assignments(sections.next().unwrap_or_default(), home, &mut path, block)?;
             for section in sections {
                 if !path.iter().any(|entry| entry == bin) {
-                    path.insert(0, bin.to_owned());
+                    path.push(bin.to_owned());
                 }
                 apply_assignments(section, home, &mut path, block)?;
             }
@@ -156,7 +162,10 @@ fn configured_path(
 }
 
 fn apply_assignments(text: &str, home: &Path, path: &mut Vec<PathBuf>, block: &str) -> Result<()> {
-    for line in text.lines().map(str::trim) {
+    for line in text
+        .split_terminator('\n')
+        .map(|line| line.trim_matches([' ', '\t']))
+    {
         if line.is_empty() || line.starts_with('#') || line == "export PATH" {
             continue;
         }
@@ -314,9 +323,13 @@ mod tests {
                 .output()
                 .unwrap();
             assert!(output.status.success());
-            assert!(
-                std::env::split_paths(OsStr::from_bytes(&output.stdout))
-                    .any(|path| path == home.join(".local/bin"))
+            assert_eq!(
+                std::env::split_paths(OsStr::from_bytes(&output.stdout)).collect::<Vec<_>>(),
+                [
+                    PathBuf::from("/usr/bin"),
+                    PathBuf::from("/bin"),
+                    home.join(".local/bin")
+                ]
             );
         }
 
@@ -381,5 +394,21 @@ mod tests {
         assert_eq!(fs::read_to_string(&login).unwrap(), script);
         assert!(fs::symlink_metadata(&startup).unwrap().is_symlink());
         assert!(!home.join("executed").exists());
+    }
+
+    #[test]
+    fn refuses_crlf_profiles_without_claiming_path_is_configured() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let startup = home.join(".zshrc");
+        for contents in [
+            "export PATH=\"$HOME/.local/bin\"\r\n",
+            "export PATH=/usr/bin:/bin\r\n",
+        ] {
+            fs::write(&startup, contents).unwrap();
+            let error = ensure_path(&home, Path::new("/bin/zsh"), None).unwrap_err();
+            assert!(format!("{error:#}").contains("unsupported line endings"));
+            assert_eq!(fs::read_to_string(&startup).unwrap(), contents);
+        }
     }
 }

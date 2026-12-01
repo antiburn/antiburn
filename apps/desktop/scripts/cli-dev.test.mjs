@@ -66,6 +66,32 @@ test("debug and release host bundles map the payload", () => {
   }
 })
 
+test("Windows and Linux manual builds must skip bundling before staging the CLI", () => {
+  for (const host of ["x86_64-pc-windows-msvc", "aarch64-unknown-linux-gnu"]) {
+    const readHost = () => `host: ${host}\n`
+    for (const suffix of [
+      [],
+      ["--bundles", host.includes("linux") ? "appimage" : "nsis"],
+      ["--", "--no-bundle"],
+    ]) {
+      assert.throws(
+        () =>
+          prepareCliDev(["build", "--with-cli", ...suffix], {
+            readHost,
+            createConfig: () => assert.fail("must reject before staging"),
+          }),
+        /Manual CLI bundles on Windows and Linux are unsupported/,
+      )
+    }
+    assert.deepEqual(prepareCliDev(["build", "--with-cli", "--no-bundle"], { readHost }), [
+      "build",
+      "--no-bundle",
+      "--config",
+      "src-tauri/tauri.sidecar.conf.json",
+    ])
+  }
+})
+
 test("unsupported and cross-target development requests fail before building", () => {
   for (const args of [
     ["dev", "--with-cli", "--target=x86_64-pc-windows-msvc"],

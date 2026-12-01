@@ -41,19 +41,12 @@ fn installation(app: &tauri::AppHandle) -> Result<Installation, String> {
 
 /// Only startup and Repair need a payload. Read and Test use the installed runtime.
 fn payload_directory(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    if cfg!(debug_assertions) && tauri::is_dev() {
-        // Tauri copies development resources beside the executable, but its
-        // resource lookup rejects symlinked Cargo target directories on macOS.
-        let executable = std::env::current_exe()
-            .map_err(|e| format!("Cannot locate the development CLI payload: {e}"))?;
-        let payload = executable
-            .parent()
-            .ok_or("Cannot locate the development app directory")?
-            .join("cli-payload");
-        if !payload.is_dir() {
-            return Err("Development CLI payload is missing. Launch with `pnpm --filter @antiburn/desktop dev` to prepare it.".into());
-        }
-        return Ok(payload);
+    if tauri::is_dev() {
+        // Concurrent launchers can replace Tauri's copy in a shared target directory.
+        return option_env!("ANTIBURN_DEV_CLI_PAYLOAD")
+            .map(PathBuf::from)
+            .filter(|path| path.is_dir())
+            .ok_or_else(|| "Development CLI payload is missing. Launch with `pnpm --filter @antiburn/desktop dev` to prepare it.".into());
     }
     app.path()
         .resource_dir()

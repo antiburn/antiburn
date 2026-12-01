@@ -224,7 +224,7 @@ Run from the repository root:
 pnpm install
 pnpm --filter @antiburn/desktop dev          # Tauri debug build with local Cloud
 pnpm --filter @antiburn/desktop dev:web      # frontend only, in a browser
-pnpm --filter @antiburn/desktop dev:bundle   # debug .app / installer with local Cloud
+pnpm --filter @antiburn/desktop dev:bundle   # macOS debug .app with local Cloud
 pnpm --filter @antiburn/desktop lint
 pnpm --filter @antiburn/desktop type-check
 pnpm --filter @antiburn/desktop test
@@ -542,17 +542,17 @@ as its default. Each window owns one surface until the shell releases it.
 
 ## CLI runtime
 
-The `dev` and `dev:bundle` commands build and resource-map the host CLI payload.
+The `dev` command and the macOS `dev:bundle` command build the host CLI payload.
 Their `:cli` aliases do the same work. The debug app stages it automatically.
 On macOS, it also installs the profile-bound `antiburn-debug` skill into the
 selected existing OpenCode profile. This is separate from vendor callback setup.
-Settings → CLI → Technical details → Repair retries setup without changing PATH,
-the release profile, or unrelated skills.
+Settings → CLI → Technical details → Repair retries setup.
 
 Distribution builds package and automatically stage a durable per-user `antiburn-cli`.
 Settings → CLI reports runtime status and offers Test, Repair, and a copyable
-location under Technical details. The app does not publish a terminal command or
-change PATH. See the
+location under Technical details. On macOS and Linux, Desktop installs `antiburn`
+for distribution builds and `antiburn-dev` for debug builds. It appends
+`~/.local/bin` to supported shell profiles when needed. See the
 [CLI ownership and acceptance contract](../../docs/cli-installation.md).
 
 ## Known gaps

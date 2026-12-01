@@ -224,6 +224,14 @@ fn configure_cli_payload(target: &str) {
         "CLI build metadata does not match the executable"
     );
     println!("cargo:rustc-env=ANTIBURN_CLI_PAYLOAD_SHA256={digest}");
+    if tauri_build::is_dev() {
+        let source =
+            fs::canonicalize(payload).expect("cannot locate the validated dev CLI payload");
+        println!(
+            "cargo:rustc-env=ANTIBURN_DEV_CLI_PAYLOAD={}",
+            source.to_str().expect("dev CLI payload path must be UTF-8")
+        );
+    }
 }
 
 fn main() {

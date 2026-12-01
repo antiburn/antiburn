@@ -29,10 +29,12 @@ private runtime remains available when a terminal link cannot be created.
 
 When Desktop first creates the link, and when you select **Repair**, it checks
 simple PATH assignments for Zsh, Bash, and Fish. It starts with a clean PATH and
-reads startup files in shell order without running them. It only adds
-`~/.local/bin` when it can verify the change. Desktop leaves redirected files and
-startup scripts it cannot verify untouched. If a later file such as `.zlogin`
-replaces PATH, add `~/.local/bin` there. Open a new terminal after a PATH change.
+reads startup files in shell order without running them. It appends
+`~/.local/bin` only when it can verify the change, so existing commands keep
+their priority. Desktop leaves redirected files, Windows-style line endings,
+and startup scripts it cannot verify untouched. If a later file such as
+`.zlogin` replaces PATH, add `~/.local/bin` there. Open a new terminal after a PATH
+change.
 
 `antiburn-dev` uses the data directory that owns its installed CLI. It reads the
 debug database and, when built with Cloud, uses the debug Cloud broker. This
@@ -109,17 +111,18 @@ bounded enclosing `.app` lookup carries its bundle quarantine to the new inode.
 The app never strips quarantine. A signature remains embedded in the copied bytes.
 Actual Gatekeeper behavior still requires downloaded-build acceptance below.
 
-The desktop `dev` and `dev:bundle` commands build and resource-map the host CLI
-payload. Their `:cli` aliases do the same work. Each launcher uses a separate
-payload directory. The CLI inherits the Desktop build's `cloud` feature and its
-debug or release build mode. Cargo profiles with custom names cannot bundle the
-CLI.
+The desktop `dev` command and the macOS `dev:bundle` command build and
+resource-map the host CLI payload. Their `:cli` aliases do the same work. Each
+launcher uses a separate payload directory. The CLI inherits the Desktop build's
+`cloud` feature and its debug or release build mode. Cargo profiles with custom
+names cannot bundle the CLI.
 Cross-target development requests are rejected. Debug startup stages the runtime
 automatically only when the app identifier is `ai.antiburn.desktop.debug`.
 Other source builds still require explicit Repair. The debug profile does not
 change the release runtime or terminal command.
-An unbundled debug app reads the payload beside its executable, including in a
-custom Cargo target directory. A bundled app reads its packaged resources.
+An unbundled development app reads its build's validated payload directory while
+the launcher runs. It does not use the copy in the shared Cargo target directory.
+A bundled app reads its packaged resources.
 Neither the status check nor Test needs the original payload.
 
 ### Debug CLI and skill
@@ -264,7 +267,7 @@ Linux `readelf`, and Windows the installed Visual Studio `dumpbin`. Non-system
 unbundled dependencies fail packaging. Windows links the CRT statically so the
 runtime does not depend on an unshipped VC runtime DLL.
 
-For a manual host bundle with Cloud, run:
+For a manual macOS bundle with Cloud, run:
 
 ```sh
 pnpm --filter @antiburn/desktop tauri build --with-cli --features cloud,distribution
@@ -277,11 +280,14 @@ binary digest of the mapped payload. Startup and Repair use that same digest,
 so an older running development build cannot stage a newer build's CLI. Public
 release CI packages both programs without Cloud.
 
-Release CI signs the CLI first (Developer ID hardened runtime or Authenticode),
-then runs `--finalize --target <triple>` to seal the signed bytes' manifest,
-then signs/notarizes/packages the desktop app. The payload and manifest are
-resources inside installers and updater artifacts, covered by their signatures,
-release checksums and attestations. CLI dependencies participate in cargo-deny,
+On Windows and Linux, `tauri build --with-cli` requires `--no-bundle`. Use `dev`
+to run Desktop locally. Use the release workflow for installers and AppImages.
+Manual installers can change the CLI bytes after Desktop seals the digest.
+The release workflow signs the CLI on macOS and Windows and adjusts its runtime
+library path before Linux AppImage packaging. It then runs
+`--finalize --target <triple>` to seal the prepared CLI before it bundles Desktop.
+Installers and updater artifacts include the payload and manifest. Release
+signatures, checksums, and attestations cover both. CLI dependencies participate in cargo-deny,
 third-party notices, and a separate CycloneDX inventory. Generated payloads are
 ignored. Development builds need no generated payload to compile.
 
