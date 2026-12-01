@@ -54,7 +54,7 @@ fn cloud_folder_queries_do_not_wait_for_the_writer_connection() {
 }
 
 #[test]
-fn cloud_project_pages_include_old_rows_all_agents_and_separate_environments() {
+fn cloud_project_pages_include_cached_paths_all_agents_and_separate_environments() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open_in_memory(directory.path()).unwrap();
     for (index, environment, agent, cwd) in [
@@ -84,18 +84,20 @@ fn cloud_project_pages_include_old_rows_all_agents_and_separate_environments() {
         )
         .unwrap();
     let first = store.cloud_project_suggestions_page(None, 1).unwrap();
-    assert_eq!(first[0].cwd, "/Example/older");
+    assert_eq!(first[0].cwd, "/Example/inferred");
     let cursor = Cursor {
         environment: first[0].environment.clone(),
         cwd: first[0].cwd.clone(),
     };
     let next = store
-        .cloud_project_suggestions_page(Some(&cursor), 2)
+        .cloud_project_suggestions_page(Some(&cursor), 3)
         .unwrap();
-    assert_eq!(next.len(), 2);
-    assert_eq!(next[0].agents.len(), 2);
-    assert_eq!(next[0].session_count, 2);
-    assert_eq!(next[1].environment, "wsl:example");
+    assert_eq!(next.len(), 3);
+    assert_eq!(next[0].cwd, "/Example/older");
+    assert_eq!(next[1].cwd, "/Example/project");
+    assert_eq!(next[1].agents.len(), 2);
+    assert_eq!(next[1].session_count, 2);
+    assert_eq!(next[2].environment, "wsl:example");
     assert_eq!(
         store.cloud_claude_source_paths_page("", 512).unwrap(),
         vec!["/Example/native/session.jsonl"]
