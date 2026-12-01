@@ -195,7 +195,7 @@ export function CloudFolderSyncControl({
   label,
   descriptionId,
   selected,
-  disabled,
+  disabled = false,
   busy = false,
   workspaces,
   destinationId,
@@ -210,7 +210,7 @@ export function CloudFolderSyncControl({
   label: string
   descriptionId: string
   selected: boolean
-  disabled: boolean
+  disabled?: boolean
   /** Disable changes during sync. A switch can keep its current focus. */
   busy?: boolean
   workspaces?: readonly CloudWorkspace[] | undefined

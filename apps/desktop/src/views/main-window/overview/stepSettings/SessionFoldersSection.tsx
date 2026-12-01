@@ -401,6 +401,9 @@ function AccountSessionFolders({
               !group.discoveryStale &&
               group.groupingComplete !== false
             const canGrantGroup = canGrant && eligible
+            const canEditDestination = exactSaved
+              ? !!exactSaved.revision
+              : canGrantGroup || !!savedTarget
             const checking =
               discoveryChecking && (!eligible || projects?.loading || projects?.retrying)
             const localOnlyReason =
@@ -437,7 +440,17 @@ function AccountSessionFolders({
                   )}
                   {personal && (
                     <div className={syncColumnClass}>
-                      {localOnlyReason && !checking ? (
+                      {saving || action?.phase === "confirming" ? (
+                        <span
+                          id={statusId}
+                          role="status"
+                          className="truncate type-footnote text-label-secondary"
+                        >
+                          {saving
+                            ? `${target ? nameFor(target) : "Don't sync"} · Saving…`
+                            : "Confirming…"}
+                        </span>
+                      ) : localOnlyReason && !checking ? (
                         <Tooltip label={localOnlyReason}>
                           <span
                             tabIndex={0}
@@ -449,17 +462,13 @@ function AccountSessionFolders({
                         </Tooltip>
                       ) : savedDestinations.length > 1 ? (
                         <span className="type-footnote text-label-secondary">Saved sync</span>
-                      ) : eligible || savedTarget || group.previouslyEligible || action ? (
+                      ) : canEditDestination ? (
                         <CloudFolderSyncControl
                           label={`Sync destination for ${group.name}: ${group.path}`}
                           descriptionId={
-                            hasError || saving ? `${descriptionId} ${statusId}` : descriptionId
+                            hasError ? `${descriptionId} ${statusId}` : descriptionId
                           }
                           selected={!!target}
-                          busy={action?.phase === "confirming" || saving}
-                          disabled={
-                            exactSaved ? !exactSaved.revision : !canGrantGroup && !savedTarget
-                          }
                           destinationId={personal.id}
                           selectedWorkspace={target}
                           selectedWorkspaceLabel={target ? nameFor(target) : undefined}
@@ -481,7 +490,10 @@ function AccountSessionFolders({
                           }}
                         />
                       ) : (
-                        <span className="type-footnote text-label-secondary">
+                        <span
+                          role={checking ? "status" : undefined}
+                          className="type-footnote text-label-secondary"
+                        >
                           {checking ? "Checking…" : "Sync unavailable"}
                         </span>
                       )}
@@ -523,11 +535,6 @@ function AccountSessionFolders({
                     </Tooltip>
                   )}
                 </div>
-                {saving && (
-                  <p id={statusId} role="status" className="sr-only">
-                    Saving…
-                  </p>
-                )}
                 {hasError && (
                   <p
                     id={statusId}

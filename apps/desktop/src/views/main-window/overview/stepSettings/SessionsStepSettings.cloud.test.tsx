@@ -486,13 +486,14 @@ it("shows local scan and Cloud sync on the same folder row without changing uplo
   expect(invoke.mock.calls.some(([command]) => command === "cloud_enable_sync")).toBe(false)
 })
 
-it("keeps the same eligible Settings dropdown while folder discovery retries", async () => {
+it("shows Checking in place of the destination picker while discovery retries", async () => {
   mockCloud(false, false)
   const { port, ongoing } = cloudProjectFixture()
   const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(() => {})
   const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
   const menu = await screen.findByRole("combobox", { name: studioLabel })
+  const studio = within(menu.closest("li")!)
   await waitFor(() => expect(menu).toBeEnabled())
 
   let finish!: () => void
@@ -507,14 +508,12 @@ it("keeps the same eligible Settings dropdown while folder discovery retries", a
     void session.retryFolderScope()
   })
   await waitFor(() => expect(finish).toBeDefined())
-  expect(screen.getByRole("combobox", { name: studioLabel })).toBe(menu)
-  expect(menu).toBeDisabled()
-  expect(menu).toHaveDisplayValue("Don't sync")
-  expect(within(menu).queryByRole("option", { name: "Checking…" })).not.toBeInTheDocument()
+  expect(studio.queryByRole("combobox", { name: studioLabel })).not.toBeInTheDocument()
+  expect(studio.getByRole("status")).toHaveTextContent("Checking…")
 
   await act(async () => finish())
-  await waitFor(() => expect(menu).toBeEnabled())
-  expect(screen.getByRole("combobox", { name: studioLabel })).toBe(menu)
+  expect(await studio.findByRole("combobox", { name: studioLabel })).toBeEnabled()
+  expect(studio.queryByRole("status")).not.toBeInTheDocument()
   expect(ongoing.enable).not.toHaveBeenCalled()
   unmount()
   stop()
@@ -567,18 +566,20 @@ it("shows each confirmed folder choice while saving and only rolls back the fail
     const otherPicker = screen.getByRole("combobox", {
       name: "Sync destination for Other: /Example/Other",
     })
+    const studioRow = within(studioPicker.closest("li")!)
+    const otherRow = within(otherPicker.closest("li")!)
     await waitFor(() => expect(studioPicker).toBeEnabled())
     const selectPersonal = (picker: HTMLElement) =>
       fireEvent.change(picker, { target: { value: personalBinding.destinationId } })
     selectPersonal(studioPicker)
-    expect(studioPicker).toHaveValue("")
+    expect(studioRow.getByRole("status")).toHaveTextContent("Confirming…")
+    expect(studioRow.queryByRole("combobox")).not.toBeInTheDocument()
     expect(save).not.toHaveBeenCalled()
     expect(otherPicker).toBeEnabled()
 
     await act(async () => studioApproval.resolve(true))
-    expect(studioPicker).toHaveValue(personalBinding.destinationId)
-    expect(studioPicker).toBeDisabled()
-    expect(studioPicker).toHaveAccessibleDescription(expect.stringContaining("Saving…"))
+    expect(studioRow.getByRole("status")).toHaveTextContent("Personal · Saving…")
+    expect(studioRow.queryByRole("combobox")).not.toBeInTheDocument()
     const more = screen.getByRole("button", { name: "Load more folders" })
     expect(more).toBeEnabled()
     fireEvent.click(more)
@@ -586,22 +587,23 @@ it("shows each confirmed folder choice while saving and only rolls back the fail
       expect(ongoing.groups).toHaveBeenCalledWith(personalBinding, nextCursor),
     )
     selectPersonal(otherPicker)
-    await waitFor(() => expect(otherPicker).toHaveValue(personalBinding.destinationId))
-    expect(otherPicker).toHaveAccessibleDescription(expect.stringContaining("Saving…"))
+    await waitFor(() =>
+      expect(otherRow.getByRole("status")).toHaveTextContent("Personal · Saving…"),
+    )
+    expect(otherRow.queryByRole("combobox")).not.toBeInTheDocument()
     expect(save).toHaveBeenCalledTimes(2)
 
     await act(async () => otherWrite.resolve())
-    expect(otherPicker).toBeEnabled()
-    expect(otherPicker).toHaveValue(personalBinding.destinationId)
-    expect(studioPicker).toBeDisabled()
+    expect(otherRow.getByRole("combobox")).toBeEnabled()
+    expect(otherRow.getByRole("combobox")).toHaveValue(personalBinding.destinationId)
+    expect(studioRow.queryByRole("combobox")).not.toBeInTheDocument()
     await act(async () => nextPage.resolve({ ...initialListing, groups: [] }))
-    expect(screen.getByRole("combobox", { name: studioLabel })).toBe(studioPicker)
-    expect(studioPicker).toHaveValue(personalBinding.destinationId)
+    expect(studioRow.getByRole("status")).toHaveTextContent("Personal · Saving…")
 
     await act(async () => studioWrite.resolve())
-    expect(studioPicker).toHaveValue("")
-    expect(studioPicker).toBeEnabled()
-    expect(otherPicker).toHaveValue(personalBinding.destinationId)
+    expect(studioRow.getByRole("combobox")).toHaveValue("")
+    expect(studioRow.getByRole("combobox")).toBeEnabled()
+    expect(otherRow.getByRole("combobox")).toHaveValue(personalBinding.destinationId)
     expect(screen.getByText("Could not save. Try again.")).toBeVisible()
   } finally {
     unmount()
@@ -662,9 +664,13 @@ it("shows the folder is off when a move stops the old rule but cannot save the n
   const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
   try {
     const picker = await screen.findByRole("combobox", { name: studioLabel })
+    const row = within(picker.closest("li")!)
     await waitFor(() => expect(picker).toHaveValue(personalBinding.destinationId))
     fireEvent.change(picker, { target: { value: team.id } })
-    await waitFor(() => expect(picker).toHaveValue(team.id))
+    await waitFor(() =>
+      expect(row.getByRole("status")).toHaveTextContent("Example Team · Saving…"),
+    )
+    expect(row.queryByRole("combobox")).not.toBeInTheDocument()
     expect(confirm).toHaveBeenCalledWith(
       expect.stringMatching(
         /Sync to Personal will stop\. Existing uploads stay there\.[\s\S]*Upload full sessions[\s\S]*Team owners and admins can read them\./,
@@ -672,7 +678,7 @@ it("shows the folder is off when a move stops the old rule but cannot save the n
       expect.objectContaining({ title: "Change sync destination?" }),
     )
     await act(async () => move.resolve())
-    expect(picker).toHaveValue("")
+    expect(row.getByRole("combobox", { name: studioLabel })).toHaveValue("")
     expect(screen.getByText("Sync stopped. Choose a destination to restart.")).toBeVisible()
   } finally {
     unmount()
