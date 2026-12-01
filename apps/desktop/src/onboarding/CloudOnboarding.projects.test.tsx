@@ -595,6 +595,42 @@ it("does not treat a previously checked folder as a new Personal choice", async 
   expect(ongoing.enable).not.toHaveBeenCalled()
 })
 
+it("observes a replacement Cloud session", async () => {
+  const initial = cloudProjectFixture()
+  const replacement = cloudProjectFixture()
+  const folder = projectGroup({ label: "Replacement" })
+  replacement.ongoing.groups.mockResolvedValue({
+    groups: [folder],
+    sourceRoots: folder.projects.map(({ sourceKind, sourcePath }) => ({
+      sourceKind,
+      path: sourcePath,
+    })),
+    nextCursor: null,
+    partial: false,
+  })
+  const props = { analytics: false, onBack: vi.fn(), onComplete: vi.fn() }
+  const { rerender } = render(
+    <CloudOnboarding
+      {...props}
+      session={new CloudSession(initial.port, { analytics: false })}
+    />,
+  )
+  expect(
+    await screen.findByRole("combobox", { name: /Sync destination for Studio/ }),
+  ).toBeVisible()
+
+  rerender(
+    <CloudOnboarding
+      {...props}
+      session={new CloudSession(replacement.port, { analytics: false })}
+    />,
+  )
+  expect(
+    await screen.findByRole("combobox", { name: /Sync destination for Replacement/ }),
+  ).toBeVisible()
+  expect(screen.queryByRole("combobox", { name: /Sync destination for Studio/ })).toBeNull()
+})
+
 it("continues with a saved destination while workspace refresh is pending", async () => {
   const { port, ongoing, emit } = cloudProjectFixture()
   emit({ syncEnabled: true })

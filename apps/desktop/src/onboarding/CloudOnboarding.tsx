@@ -1,5 +1,6 @@
 import {
   useId,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -112,8 +113,9 @@ export function CloudOnboarding({
     () => !document.hidden,
     () => true,
   )
-  const [session] = useState(
+  const session = useMemo(
     () => sharedSession ?? new CloudSession(port, { analytics, projectMode: "onboarding" }),
+    [sharedSession, port, analytics],
   )
   const [checkingWorkspaces, setCheckingWorkspaces] = useState(false)
   const [folderEdits, setFolderEdits] = useState<Record<string, FolderEdit>>({})
