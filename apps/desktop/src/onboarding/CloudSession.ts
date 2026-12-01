@@ -5,6 +5,7 @@ import {
   cloudProjectChoices,
   type CloudAccessUpdate,
   type CloudDraft,
+  type CloudDraftGrantBinding,
   type CloudPort,
   type CloudScreen,
   type CloudSnapshot,
@@ -1089,7 +1090,11 @@ export class CloudSession {
     this.consentRevision++
   }
   /** Bind every preference write to the currently observed personal destination. */
-  private saveDraft(draft: CloudDraft, foldersEdited = true) {
+  private saveDraft(
+    draft: CloudDraft,
+    foldersEdited = true,
+    expectedGrant?: CloudDraftGrantBinding,
+  ) {
     const { identity, destination } = this.snapshot.cloud
     const personal = personalCloudDestination(destination ?? null)
     if (!identity || !personal || this.snapshot.cloud.setupError)
@@ -1098,6 +1103,7 @@ export class CloudSession {
       draft,
       { accountId: identity.id, destinationId: personal.id },
       foldersEdited,
+      expectedGrant,
     )
   }
   /** Return to the signed-in screen without changing folder consent. */
@@ -1114,13 +1120,15 @@ export class CloudSession {
 
   /** Require a fresh destination list for the same device grant before showing folders. */
   continueToFolders = async () => {
-    const { cloud } = this.snapshot
+    const { grantId, grantExpiresAt } = this.snapshot.cloud
     const binding = this.projectBinding()
     if (!binding || this.snapshot.screen !== "identity") return
     const generation = this.generation
     await this.run(
       "continue",
       async () => {
+        if (!grantId || grantExpiresAt == null)
+          throw new Error("Could not verify the current Cloud connection.")
         this.projectReader.suspend()
         // The native check can rotate the grant before reading destinations.
         // Wait for its HTTP deadlines and the current read in the account lane.
@@ -1138,8 +1146,8 @@ export class CloudSession {
           current.status !== "signed_in" ||
           current.identity?.id !== binding.accountId ||
           current.destination?.id !== binding.destinationId ||
-          current.grantId !== cloud.grantId ||
-          current.grantExpiresAt !== cloud.grantExpiresAt ||
+          current.grantId !== grantId ||
+          current.grantExpiresAt !== grantExpiresAt ||
           !workspaces?.some(
             ({ id, kind }) => id === binding.destinationId && kind === "personal",
           )
@@ -1147,7 +1155,10 @@ export class CloudSession {
           throw new Error("Could not verify Cloud workspaces.")
         if (this.projectPages && this.projectReader.canUseChoices)
           this.publishProjectGroups(this.projectPages, workspaces)
-        return this.saveDraft({ ...current.draft, screen: "folders" }, false)
+        return this.saveDraft({ ...current.draft, screen: "folders" }, false, {
+          grantId,
+          grantExpiresAt,
+        })
       },
       (error) =>
         this.snapshot.cloud.status === "reauth_required"

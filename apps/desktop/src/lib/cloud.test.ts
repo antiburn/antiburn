@@ -92,6 +92,26 @@ it("opens the dashboard without passing a URL or account proof", async () => {
   expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("cloud_open_dashboard")
 })
 
+it("sends the exact grant only for the folder continuation draft", async () => {
+  const binding = { accountId: "synthetic-account", destinationId: "synthetic-personal" }
+  const value = { screen: "folders" as const, folders: [] }
+  const expectedGrant = { grantId: "synthetic-grant", grantExpiresAt: 10_000 }
+  await desktopCloudPort.save(value, binding, false, expectedGrant)
+  expect(mocks.invoke).toHaveBeenLastCalledWith("cloud_save_draft", {
+    value,
+    binding,
+    foldersEdited: false,
+    expectedGrant,
+  })
+  const back = { ...value, screen: "identity" as const }
+  await desktopCloudPort.save(back, binding, false)
+  expect(mocks.invoke).toHaveBeenLastCalledWith("cloud_save_draft", {
+    value: back,
+    binding,
+    foldersEdited: false,
+  })
+})
+
 it("passes an access update only when starting a scoped reapproval", async () => {
   await desktopCloudPort.begin()
   expect(mocks.invoke).toHaveBeenLastCalledWith("cloud_begin")

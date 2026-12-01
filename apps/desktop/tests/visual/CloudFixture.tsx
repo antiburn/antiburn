@@ -88,6 +88,8 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
           ? "browser_failed"
           : (name as CloudSnapshot["status"]),
     identity: authenticated ? { id: "synthetic", login: "example" } : null,
+    grantId: authenticated ? "synthetic-grant" : null,
+    grantExpiresAt: authenticated ? 10_000 : null,
     destination: authenticated
       ? { id: "synthetic-personal", name: "Personal", kind: "personal" }
       : null,

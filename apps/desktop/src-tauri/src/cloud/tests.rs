@@ -1236,6 +1236,49 @@ fn offer_session_access_update(fixture: &Fixture, account_id: &str) {
 }
 
 #[test]
+fn cloud_folder_draft_rejects_grant_replaced_after_destination_check() {
+    let mut fixture = Fixture::new();
+    fixture.sign_in();
+    let original = fixture.engine.session().unwrap();
+    let binding = DestinationBinding {
+        account_id: original.user.id.clone(),
+        destination_id: original.workspace.id.clone(),
+    };
+    let expected_grant = DraftGrantBinding {
+        grant_id: original.grant_id.clone(),
+        grant_expires_at: original.expires_at,
+    };
+    assert!(
+        fixture
+            .engine
+            .eligible_workspaces(&binding, &|| true)
+            .is_ok()
+    );
+    let attempt = begin_session_access_update(&mut fixture);
+    offer_session_access_update(&fixture, &binding.account_id);
+    return_session_access_update(&mut fixture, &attempt).unwrap();
+
+    let current = fixture.engine.session().unwrap();
+    assert!(binding.matches(current));
+    assert!(validate_draft_grant(current, Some(&expected_grant), true).is_err());
+    assert!(validate_draft_grant(current, None, true).is_err());
+    assert!(validate_draft_grant(current, None, false).is_ok());
+
+    fixture
+        .engine
+        .eligible_workspaces(&binding, &|| true)
+        .unwrap();
+    let current = fixture.engine.session().unwrap();
+    let mut refreshed_grant = DraftGrantBinding {
+        grant_id: current.grant_id.clone(),
+        grant_expires_at: current.expires_at,
+    };
+    assert!(validate_draft_grant(current, Some(&refreshed_grant), true).is_ok());
+    refreshed_grant.grant_expires_at -= 1;
+    assert!(validate_draft_grant(current, Some(&refreshed_grant), true).is_err());
+}
+
+#[test]
 fn rejected_browser_starts_leave_the_live_access_update_current() {
     let mut fixture = Fixture::new();
     fixture.sign_in();

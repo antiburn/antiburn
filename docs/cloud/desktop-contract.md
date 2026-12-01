@@ -192,8 +192,9 @@ folder pane is open. In Settings, choose **Check again** if Desktop could not
 read the account or verify its Personal workspace. This does not enable upload.
 When the user selects **Continue to folders** after sign-in, Desktop checks
 destinations for the same account and grant before it shows folder choices.
-If the check fails and the account remains signed in, the user can retry with
-the same action. A signed-in user can also select **Refresh workspaces** in
+Desktop checks the grant again when saving the new step. If the list check
+fails or the grant changed, the user can retry with the same action while
+signed in. A signed-in user can also select **Refresh workspaces** in
 **Settings > Sessions**. Both actions use the same workspace list request.
 They do not issue a grant or change consent.
 A workspace list response of `401` clears cached access and asks the user to

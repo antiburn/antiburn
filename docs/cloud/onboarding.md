@@ -15,8 +15,9 @@ joining a workspace, or enabling sync.
    Desktop. If you closed the browser and Desktop is still waiting, select
    **Cancel sign-in** and try again.
 3. Select **Continue to folders**. Desktop checks which workspaces can accept
-   uploads before it shows folder choices. If the check fails, select
-   **Continue to folders** again or choose **Continue locally**.
+   uploads before it shows folder choices. If Desktop asks you to sign in
+   again, select **Sign in with GitHub**. If the check fails and you are still
+   signed in, select **Continue to folders** again or choose **Continue locally**.
 
 To check for new destinations later, select **Refresh workspaces** in
 **Settings > Sessions**. A workspace appears as a destination only when it

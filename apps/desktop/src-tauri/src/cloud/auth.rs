@@ -89,7 +89,7 @@ pub struct Config {
     pub issuer: String,
     pub resource: String,
     pub authorization: Url,
-    /// Browser entry point for email verification and workspace setup. No device proof.
+    /// Device endpoint for exchanging an approval code or rotating credentials.
     pub token: Url,
     pub session: Url,
     pub workspaces: Url,

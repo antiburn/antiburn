@@ -163,6 +163,33 @@ impl DestinationBinding {
     }
 }
 
+/// Expected device grant for an internal onboarding draft write.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DraftGrantBinding {
+    grant_id: String,
+    grant_expires_at: i64,
+}
+
+/// Reject a result from a replaced grant before any draft or policy write.
+/// Other draft edits keep their existing account and destination binding.
+fn validate_draft_grant(
+    session: &auth::Session,
+    expected_grant: Option<&DraftGrantBinding>,
+    entering_folders: bool,
+) -> Result<(), String> {
+    let matches = match expected_grant {
+        Some(grant) => {
+            grant.grant_id == session.grant_id && grant.grant_expires_at == session.expires_at
+        }
+        None => !entering_folders,
+    };
+    if !matches {
+        return Err("Cloud device access changed. Check workspaces again.".into());
+    }
+    Ok(())
+}
+
 /// Preserve the stored draft's legacy initialization default when its field is absent.
 fn existing_folder_choices() -> bool {
     true
@@ -1016,12 +1043,15 @@ fn reset_local_account(
 
 /// Save account-bound preferences in admitted blocking work. Counts are display
 /// data, and no preference write creates content consent or retargets requests.
+/// Entering folders requires the grant that verified destinations. Hold the engine
+/// lock across the grant check and write so a browser approval cannot replace it.
 #[tauri::command]
 pub async fn cloud_save_draft(
     app: tauri::AppHandle,
     mut value: Draft,
     binding: DestinationBinding,
     folders_edited: Option<bool>,
+    expected_grant: Option<DraftGrantBinding>,
 ) -> Result<Snapshot, String> {
     let work = app.state::<Controller>().blocking.clone();
     work.run(Priority::Normal, move || {
@@ -1049,6 +1079,11 @@ pub async fn cloud_save_draft(
         }
         let store = app.state::<crate::store::Store>();
         let previous = draft(&app, Some(session))?;
+        validate_draft_grant(
+            session,
+            expected_grant.as_ref(),
+            value.screen == Screen::Folders && previous.screen != Screen::Folders,
+        )?;
         value.folders_initialized = folders_edited.unwrap_or(true) || previous.folders_initialized;
         for folder in &mut value.folders {
             folder.session_count = None;

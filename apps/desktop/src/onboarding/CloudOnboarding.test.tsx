@@ -14,7 +14,11 @@ beforeEach(() => vi.clearAllMocks())
 
 function fixture(patch: Partial<CloudSnapshot> = {}) {
   const fixture = cloudProjectFixture()
-  fixture.emit(patch)
+  fixture.emit({
+    grantId: "synthetic-grant",
+    grantExpiresAt: 10_000,
+    ...patch,
+  })
   return fixture
 }
 
@@ -154,6 +158,12 @@ it("waits for a fresh workspace list before showing folder choices", async () =>
     accountId: "synthetic-account",
     destinationId: personal.id,
   })
+  expect(port.save).toHaveBeenCalledExactlyOnceWith(
+    { screen: "folders", folders: [] },
+    { accountId: "synthetic-account", destinationId: personal.id },
+    false,
+    { grantId: "synthetic-grant", grantExpiresAt: 10_000 },
+  )
   expect(ongoing.enable).not.toHaveBeenCalled()
 })
 

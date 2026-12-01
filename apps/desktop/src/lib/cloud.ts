@@ -153,6 +153,11 @@ export interface CloudDestinationBinding {
   accountId: string
   destinationId: string
 }
+/** Pin an onboarding draft write to the grant that verified its destinations. */
+export interface CloudDraftGrantBinding {
+  grantId: string
+  grantExpiresAt: number
+}
 /** Desktop recorded project/CWD selection for one supported source. */
 export interface CloudProjectSelection {
   sourceKind: CloudSourceKind
@@ -488,11 +493,12 @@ export interface CloudPort {
   begin(accessUpdate?: CloudAccessUpdate): Promise<CloudSnapshot>
   /** Cancel a pending browser attempt only; keep established auth and saved requests. */
   cancel(): Promise<CloudSnapshot>
-  /** Save preferences only for the exact current personal account binding. */
+  /** Save account-bound preferences. Entering folders also needs the verified grant. */
   save(
     draft: CloudDraft,
     binding: CloudDestinationBinding,
     foldersEdited?: boolean,
+    expectedGrant?: CloudDraftGrantBinding,
   ): Promise<CloudSnapshot>
   /** Close local access first, then revoke this grant and finish secure cleanup. */
   signOut(): Promise<CloudSnapshot>
@@ -610,8 +616,13 @@ export const desktopCloudPort: CloudPort = {
   begin: (accessUpdate) =>
     cloudCommand("cloud_begin", accessUpdate ? { accessUpdate } : undefined),
   cancel: () => cloudCommand("cloud_cancel"),
-  save: (value, binding, foldersEdited = true) =>
-    cloudCommand("cloud_save_draft", { value, binding, foldersEdited }),
+  save: (value, binding, foldersEdited = true, expectedGrant) =>
+    cloudCommand("cloud_save_draft", {
+      value,
+      binding,
+      foldersEdited,
+      ...(expectedGrant && { expectedGrant }),
+    }),
   signOut: () => cloudCommand("cloud_sign_out"),
   resetLocal: () => cloudCommand("cloud_reset_local"),
   localTools: {
