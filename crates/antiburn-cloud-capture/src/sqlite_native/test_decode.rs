@@ -1,6 +1,11 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
+
+// Use the limits in docs/cloud/sqlite-native.md so writer changes cannot
+// silently change what the decoder accepts.
+const MAX_ENVELOPE_BYTES_WITH_LF: usize = 65_536;
+const FRAGMENT_BYTES: u64 = 32_768;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum NativeCell {
@@ -62,21 +67,21 @@ pub(super) enum Cell {
 
 /// Decode the stream without writer helpers or SQLite column affinity.
 pub(super) fn decode(bytes: &[u8]) -> std::result::Result<(String, Vec<NativeTable>), String> {
-    if !bytes.ends_with(b"\n") {
-        return Err("missing final LF".into());
-    }
-    let mut records = VecDeque::new();
-    for line in bytes[..bytes.len() - 1].split(|byte| *byte == b'\n') {
-        if line.is_empty() || line.len() + 1 > 65_536 {
-            return Err("invalid envelope length".into());
-        }
-        // Serde also accepts arrays for internally tagged enums.
-        if !line.trim_ascii_start().starts_with(b"{") {
-            return Err("expected an envelope object".into());
-        }
-        records.push_back(serde_json::from_slice(line).map_err(|error| error.to_string())?);
-    }
-    let encoding = match records.pop_front() {
+    let bytes = bytes.strip_suffix(b"\n").ok_or("missing final LF")?;
+    let mut records = bytes
+        .split(|byte| *byte == b'\n')
+        .map(|line| {
+            if line.is_empty() || line.len() + 1 > MAX_ENVELOPE_BYTES_WITH_LF {
+                return Err("invalid envelope length".into());
+            }
+            // Serde also accepts arrays for internally tagged enums.
+            if !line.trim_ascii_start().starts_with(b"{") {
+                return Err("expected an envelope object".into());
+            }
+            serde_json::from_slice::<Envelope>(line).map_err(|error| error.to_string())
+        })
+        .peekable();
+    let encoding = match records.next().transpose()? {
         Some(Envelope::Header {
             format,
             version: 1,
@@ -91,7 +96,7 @@ pub(super) fn decode(bytes: &[u8]) -> std::result::Result<(String, Vec<NativeTab
     let mut tables = Vec::new();
     let mut names = BTreeSet::new();
     loop {
-        let mut table = match records.pop_front() {
+        let mut table = match records.next().transpose()? {
             Some(Envelope::Table {
                 name,
                 columns,
@@ -124,14 +129,14 @@ pub(super) fn decode(bytes: &[u8]) -> std::result::Result<(String, Vec<NativeTab
                     rows: Vec::new(),
                 }
             }
-            Some(Envelope::End {}) if records.is_empty() => return Ok((encoding, tables)),
+            Some(Envelope::End {}) if records.next().is_none() => return Ok((encoding, tables)),
             _ => return Err("expected table or final end".into()),
         };
-        while matches!(records.front(), Some(Envelope::Row {})) {
-            records.pop_front();
+        while matches!(records.peek(), Some(Ok(Envelope::Row {}))) {
+            records.next();
             let mut cells = Vec::new();
             for _ in &table.columns {
-                let Some(Envelope::Cell(cell)) = records.pop_front() else {
+                let Some(Envelope::Cell(cell)) = records.next().transpose()? else {
                     return Err("missing cell".into());
                 };
                 let cell = match cell {
@@ -159,12 +164,13 @@ pub(super) fn decode(bytes: &[u8]) -> std::result::Result<(String, Vec<NativeTab
                         let mut remaining = bytes;
                         let mut decoded = Vec::new();
                         while remaining != 0 {
-                            let Some(Envelope::Data { base64 }) = records.pop_front() else {
+                            let Some(Envelope::Data { base64 }) = records.next().transpose()?
+                            else {
                                 return Err("missing cell data".into());
                             };
                             let fragment =
                                 STANDARD.decode(&base64).map_err(|_| "invalid base64")?;
-                            if fragment.len() as u64 != remaining.min(32_768)
+                            if fragment.len() as u64 != remaining.min(FRAGMENT_BYTES)
                                 || STANDARD.encode(&fragment) != base64
                             {
                                 return Err("invalid fragment length or padding".into());
@@ -181,7 +187,7 @@ pub(super) fn decode(bytes: &[u8]) -> std::result::Result<(String, Vec<NativeTab
                 };
                 cells.push(cell);
             }
-            if !matches!(records.pop_front(), Some(Envelope::RowEnd {})) {
+            if !matches!(records.next().transpose()?, Some(Envelope::RowEnd {})) {
                 return Err("missing row_end".into());
             }
             table.rows.push(cells);

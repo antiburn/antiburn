@@ -175,48 +175,46 @@ fn saved_native_rows_match_projection_fixture_cells_and_order() {
 
     // Specify the fixture's expected ownership and order independently of the
     // provider selector so changes in either cannot silently change the result.
-    let selections = [
-        ("session_v2", "WHERE id = 'ses_main' ORDER BY id"),
-        (
-            "session_message",
-            "WHERE session_id = 'ses_main' ORDER BY seq, id",
-        ),
+    let selections: &[(&str, &str, &[&str])] = &[
+        ("session_v2", "id = 'ses_main'", &["id"]),
+        ("session_message", "session_id = 'ses_main'", &["seq", "id"]),
         (
             "session_part",
-            "WHERE session_id = 'ses_main' ORDER BY message_id, ordinal",
+            "session_id = 'ses_main'",
+            &["message_id", "ordinal"],
         ),
         (
             "event_sequence",
-            "WHERE aggregate_id = 'ses_main' ORDER BY aggregate_id",
+            "aggregate_id = 'ses_main'",
+            &["aggregate_id"],
         ),
-        ("event", "WHERE aggregate_id = 'ses_main' ORDER BY seq, id"),
+        ("event", "aggregate_id = 'ses_main'", &["seq", "id"]),
         (
             "session_inbox",
-            "WHERE session_id = 'ses_main' ORDER BY enqueued_seq, id",
+            "session_id = 'ses_main'",
+            &["enqueued_seq", "id"],
         ),
-        (
-            "instruction_entry",
-            "WHERE session_id = 'ses_main' ORDER BY key",
-        ),
+        ("instruction_entry", "session_id = 'ses_main'", &["key"]),
         (
             "instruction_state",
-            "WHERE session_id = 'ses_main' ORDER BY session_id",
+            "session_id = 'ses_main'",
+            &["session_id"],
         ),
-        (
-            "job",
-            "WHERE session_id = 'ses_main' ORDER BY notification_id",
-        ),
+        ("job", "session_id = 'ses_main'", &["notification_id"]),
         (
             "blob_ref",
-            "WHERE session_id = 'ses_main' ORDER BY seq, message_id, hash",
+            "session_id = 'ses_main'",
+            &["seq", "message_id", "hash"],
         ),
         (
             "instruction_blob",
-            "WHERE value IN ('\"initial\"', '\"retired\"', '\"current\"') ORDER BY hash",
+            "value IN ('\"initial\"', '\"retired\"', '\"current\"')",
+            &["hash"],
         ),
         (
             "blob",
-            "WHERE data IN (X'68656c6c6f', X'616263', X'73706c69742d6f6e6c79', X'6576656e742d6f6e6c79', X'7175657565642d6f6e6c79') ORDER BY hash",
+            "data IN (X'68656c6c6f', X'616263', X'73706c69742d6f6e6c79', X'6576656e742d6f6e6c79', X'7175657565642d6f6e6c79')",
+            &["hash"],
         ),
     ];
     assert_eq!(
@@ -224,23 +222,56 @@ fn saved_native_rows_match_projection_fixture_cells_and_order() {
             .iter()
             .map(|table| table.name.as_str())
             .collect::<Vec<_>>(),
-        selections.map(|(name, _)| name),
+        selections
+            .iter()
+            .map(|&(name, _, _)| name)
+            .collect::<Vec<_>>(),
         "saved OpenCode table names and order",
     );
 
-    for (captured, (table, selection)) in tables.iter().zip(selections) {
-        let mut statement = connection
-            .prepare(&format!("SELECT * FROM {table} {selection}"))
-            .unwrap();
+    for (captured, &(table, filter, order)) in tables.iter().zip(selections) {
+        let schema = connection
+            .prepare("SELECT name, type FROM pragma_table_info(?1) ORDER BY cid")
+            .unwrap()
+            .query_map([table], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap()
+            .map(|column| column.unwrap())
+            .collect::<Vec<_>>();
         assert_eq!(
             captured
                 .columns
                 .iter()
-                .map(|column| column.name.as_str())
+                .map(|column| (column.name.as_str(), column.declared_type.as_str()))
                 .collect::<Vec<_>>(),
-            statement.column_names(),
-            "{table} column names and order",
+            schema
+                .iter()
+                .map(|(name, declared_type)| (name.as_str(), declared_type.as_str()))
+                .collect::<Vec<_>>(),
+            "{table} column names, declared types, and order",
         );
+        let key_columns = connection
+            .prepare("SELECT cid FROM pragma_table_info(?1) WHERE pk > 0 ORDER BY pk")
+            .unwrap()
+            .query_map([table], |row| row.get::<_, usize>(0))
+            .unwrap()
+            .map(|column| column.unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(captured.key_columns, key_columns, "{table} key columns");
+        let order_columns = captured
+            .order_columns
+            .iter()
+            .map(|&index| captured.columns[index].name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(order_columns, order, "{table} order columns");
+
+        let mut statement = connection
+            .prepare(&format!(
+                "SELECT * FROM {table} WHERE {filter} ORDER BY {}",
+                order.join(", ")
+            ))
+            .unwrap();
         let columns = statement.column_count();
         let mut rows = statement.query([]).unwrap();
         let mut expected = Vec::new();
