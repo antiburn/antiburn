@@ -54,6 +54,27 @@ fn cloud_folder_queries_do_not_wait_for_the_writer_connection() {
 }
 
 #[test]
+fn recent_worktree_hints_seek_the_session_activity_index() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory(directory.path()).unwrap();
+    let connection = store.lock();
+    let mut statement = connection
+        .prepare(&format!("EXPLAIN QUERY PLAN {RECENT_WORKTREE_CWDS}"))
+        .unwrap();
+    let steps = statement
+        .query_map([], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert!(
+        steps
+            .iter()
+            .any(|step| step.contains("SEARCH session USING INDEX session_recency_keyset")),
+        "{steps:?}"
+    );
+}
+
+#[test]
 fn cloud_project_pages_stay_complete_when_session_activity_changes() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open_in_memory(directory.path()).unwrap();

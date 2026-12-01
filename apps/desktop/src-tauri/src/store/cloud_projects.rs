@@ -24,10 +24,12 @@ const SUGGESTION_PAGE: &str =
     GROUP BY environment_key, cwd
     ORDER BY environment_key, cwd
     LIMIT ?3";
+// Limit the index read before grouping paths or filtering by environment.
 const RECENT_WORKTREE_CWDS: &str = "WITH recent_sessions AS MATERIALIZED (
-        SELECT environment_key, cwd, updated_at_epoch FROM session
-        WHERE updated_at_epoch IS NOT NULL
-        ORDER BY updated_at_epoch DESC
+        SELECT environment_key, cwd, updated_at_epoch
+        FROM session INDEXED BY session_recency_keyset
+        WHERE COALESCE(updated_at_epoch, 0) > 0
+        ORDER BY COALESCE(updated_at_epoch, 0) DESC
         LIMIT 4096
     )
     SELECT cwd FROM recent_sessions
