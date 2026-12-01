@@ -391,6 +391,19 @@ describe("SessionsStepSettings monitoring", () => {
 })
 
 describe("SessionsStepSettings scan folders", () => {
+  it("keeps a folder-add error visible without refreshing", async () => {
+    mockCommands({
+      add_scan_root: () => Promise.reject(new Error("Could not add folder")),
+    })
+    openDialog.mockResolvedValue("/home/avery/work")
+    render(<SessionsStepSettings />)
+
+    fireEvent.click(await screen.findByRole("button", { name: "Add a folder…" }))
+
+    expect(await screen.findByText("Could not update scan folders. Try again.")).toBeVisible()
+    expect(invoke).not.toHaveBeenCalledWith("refresh_repositories")
+  })
+
   it("adds a scan folder through the directory picker", async () => {
     let roots: { path: string; enabled: boolean }[] = []
     invoke.mockImplementation(

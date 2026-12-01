@@ -715,9 +715,9 @@ it.each([
   )
   if (page.nextCursor) {
     expect(await screen.findByRole("button", { name: "Load more folders" })).toBeVisible()
-    expect(screen.queryByText("Some folders couldn’t be checked.")).not.toBeInTheDocument()
+    expect(screen.queryByText("Folder discovery is incomplete.")).not.toBeInTheDocument()
   } else {
-    expect(await screen.findByText("Some folders couldn’t be checked.")).toBeVisible()
+    expect(await screen.findByText("Folder discovery is incomplete.")).toBeVisible()
     expect(screen.getByRole("button", { name: "Retry folder check" })).toBeEnabled()
   }
   expect(screen.queryByText(/No project folders found/)).not.toBeInTheDocument()
@@ -768,7 +768,7 @@ it("keeps verified folders selectable without a partial discovery warning", asyn
     name: /Sync destination for Studio/,
   })
   expect(screen.getByText("1 found")).toBeVisible()
-  expect(screen.queryByText("Some folders couldn’t be checked.")).not.toBeInTheDocument()
+  expect(screen.queryByText("Folder discovery is incomplete.")).not.toBeInTheDocument()
   expect(screen.queryByRole("button", { name: "Retry folder check" })).not.toBeInTheDocument()
   fireEvent.change(destination, { target: { value: personal.id } })
   expect(screen.getByRole("button", { name: "Start syncing" })).toBeEnabled()

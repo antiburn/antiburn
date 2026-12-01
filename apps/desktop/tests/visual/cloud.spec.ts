@@ -1396,12 +1396,13 @@ for (const theme of ["light", "dark"] as const) {
   }) => {
     for (const state of ["folders-empty-partial", "folders-empty-paged"]) {
       await openCloud(page, state, theme)
-      await expect(
-        page.getByText("Folder discovery is incomplete.", { exact: true }),
-      ).toBeVisible()
-      await expect(page.getByText("Folder discovery is incomplete.")).not.toHaveClass(
-        /text-system-red-text/,
-      )
+      const notice = page.getByText("Folder discovery is incomplete.", { exact: true })
+      if (state === "folders-empty-partial") {
+        await expect(notice).toBeVisible()
+        await expect(notice).not.toHaveClass(/text-system-red-text/)
+      } else {
+        await expect(notice).toHaveCount(0)
+      }
       await expect(page.getByText(/No selectable folders found/)).toHaveCount(0)
       await expect(page.getByRole("button", { name: "Refresh folders" })).toHaveCount(0)
       await expect(page.getByRole("button", { name: "Start syncing" })).toBeDisabled()

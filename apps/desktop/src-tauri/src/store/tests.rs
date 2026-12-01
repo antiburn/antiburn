@@ -2462,9 +2462,8 @@ fn disabled_scan_root_stays_listed_and_is_excluded_from_discovery() {
     assert_eq!(roots[0].path, path);
     assert!(!roots[0].enabled);
     store.add_scan_root(path).unwrap();
-    assert!(store.scan_roots().unwrap().is_empty());
-    store.set_scan_root_enabled(path, true).unwrap();
     assert_eq!(store.scan_roots().unwrap(), vec![path]);
+    assert_eq!(store.scan_root_entries().unwrap().len(), 1);
     store.remove_scan_root(path).unwrap();
     assert!(store.scan_root_entries().unwrap().is_empty());
 }
@@ -2559,6 +2558,35 @@ async fn exclusions_name_the_nested_folder_when_settings_cannot_show_it() {
     assert!(error.to_string().contains(&child));
     assert!(error.to_string().contains("choose a more specific folder"));
     assert!(store.excluded_session_folders().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_indexed_repository_under_a_dot_directory_stays_manageable() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join(".dotfiles").to_str().unwrap().to_owned();
+    let store = Store::open_in_memory(dir.path()).unwrap();
+    store
+        .replace_repositories(&[RepositoryRecord {
+            key: root.clone(),
+            repo_name: "dotfiles".into(),
+            full_name: "avery/dotfiles".into(),
+            status: "accessible".into(),
+            repo_root: Some(root.clone()),
+            suspected_path: None,
+            worktree_count: 1,
+            session_count: 1,
+            wsl_distro: None,
+            enabled: true,
+        }])
+        .unwrap();
+
+    let rows = crate::repositories::list_session_folders(&store)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].key, root);
+    assert!(rows[0].is_repository);
+    assert!(rows[0].enabled);
 }
 
 #[tokio::test]

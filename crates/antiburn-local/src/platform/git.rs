@@ -935,10 +935,16 @@ pub async fn registered_worktree_paths_at(repo: &Path) -> Result<Vec<PathBuf>> {
         .filter_map(|field| field.strip_prefix("worktree "))
         .map(PathBuf::from)
         .collect();
-    anyhow::ensure!(
-        paths.iter().any(|path| path == repo),
-        "Git did not list the main checkout"
-    );
+    let listed_checkout = if cfg!(windows) {
+        use crate::repositories::repo_root_identity;
+        let identity = repo_root_identity(repo);
+        paths
+            .iter()
+            .any(|path| repo_root_identity(path) == identity)
+    } else {
+        paths.iter().any(|path| path == repo)
+    };
+    anyhow::ensure!(listed_checkout, "Git did not list the main checkout");
     Ok(paths)
 }
 
@@ -1754,6 +1760,11 @@ mod tests {
             dir.path().canonicalize().expect("canonical temp repo")
         );
         assert_eq!(worktree_count_at(dir.path()).await, 2);
+        let canonical = dir.path().canonicalize().expect("canonical main repo");
+        let paths = registered_worktree_paths_at(&canonical)
+            .await
+            .expect("list worktrees from a canonical checkout path");
+        assert_eq!(paths.len(), 2);
     }
 
     #[test]

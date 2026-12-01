@@ -164,8 +164,7 @@ export class SourcesSession {
   locate = async (): Promise<void> => {
     const picked = await open({ directory: true, multiple: false })
     if (typeof picked !== "string") return
-    await this.editScanRoots(() => addScanRoot(picked))
-    await this.refresh()
+    if (await this.editScanRoots(() => addScanRoot(picked))) await this.refresh()
   }
 
   removeRoot = async (path: string): Promise<void> => {
@@ -179,8 +178,10 @@ export class SourcesSession {
   private async editScanRoots(change: () => Promise<ScanRootItem[]>) {
     try {
       this.update({ scanRoots: await change(), folderError: undefined })
+      return true
     } catch {
       this.update({ folderError: "Could not update scan folders. Try again." })
+      return false
     }
   }
 

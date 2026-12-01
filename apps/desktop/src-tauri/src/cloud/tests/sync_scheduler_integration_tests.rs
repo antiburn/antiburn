@@ -728,6 +728,34 @@ fn overlapping_team_folder_does_not_block_personal_when_membership_read_fails() 
 }
 
 #[test]
+fn queued_upload_without_recorded_paths_is_fenced() {
+    let mut fixture = Fixture::new(READY, 0);
+    fixture.turn();
+    let entry = fixture.host.spool().unwrap().entries().unwrap().remove(0);
+    assert_eq!(entry.state, CaptureState::Queued);
+    fixture
+        .store
+        .lock()
+        .execute(
+            "UPDATE cloud_sync_job SET record_json=json_remove(record_json, '$.recorded_project_paths')
+             WHERE capture_id=?1",
+            [&entry.identity.capture_id],
+        )
+        .unwrap();
+    let requests = fixture.service.requests.load(Ordering::Acquire);
+
+    fixture.turn();
+    assert_eq!(fixture.runner.state, State::Fenced);
+    let job = fixture
+        .store
+        .cloud_sync_job(&entry.identity.capture_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.state, JobState::Fenced);
+    assert_eq!(fixture.service.requests.load(Ordering::Acquire), requests);
+}
+
+#[test]
 fn queued_workspace_upload_keeps_its_original_capture_when_another_folder_is_enabled() {
     let mut fixture = Fixture::new(READY, 0);
     let other_folder = fixture.project.with_file_name("another-project");

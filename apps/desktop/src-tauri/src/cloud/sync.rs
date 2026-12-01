@@ -1327,7 +1327,8 @@ impl Runner {
                             && self.can_probe_saved_upload(&job.identity.capture_id, now_instant)
                             && job.identity == entry.identity
                             && job.allowed(&policy)
-                            && saved_job_paths_allowed(job, &session_paths)
+                            && (job.state != JobState::Fenced
+                                || saved_job_paths_allowed(job, &session_paths))
                     })
             })
             .collect::<Vec<_>>();

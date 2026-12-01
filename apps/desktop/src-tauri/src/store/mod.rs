@@ -1142,7 +1142,7 @@ impl Store {
         Ok(())
     }
 
-    /// Record a scan root. Idempotent, and a no-op for an empty path.
+    /// Enable a scan root. An empty path leaves the scan roots unchanged.
     pub fn add_scan_root(&self, path: &str) -> Result<()> {
         let path = path.trim_end_matches(['/', '\\']);
         if path.is_empty() {
@@ -1152,7 +1152,7 @@ impl Store {
         let tx = connection.transaction()?;
         let changed = tx.execute(
             "INSERT INTO scan_root (path, added_at) VALUES (?1, ?2)
-             ON CONFLICT(path) DO NOTHING",
+             ON CONFLICT(path) DO UPDATE SET enabled = 1 WHERE scan_root.enabled = 0",
             params![path, now_rfc3339()],
         )?;
         if changed > 0 {

@@ -514,6 +514,7 @@ async fn session_folder_listing(
     }));
     rows.retain(|row| {
         !row.enabled
+            || row.is_repository
             || row.wsl_distro.is_some()
             || !row
                 .repo_root

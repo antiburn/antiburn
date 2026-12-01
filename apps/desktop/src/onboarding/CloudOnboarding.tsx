@@ -247,7 +247,7 @@ export function CloudOnboarding({
             : projects?.needsChoiceReview
               ? "Review your folders before starting sync."
               : emptyPartialListing
-                ? "Some folders couldn’t be checked."
+                ? "Folder discovery is incomplete."
                 : folderUploadCheckFailed
                   ? "Could not check uploads for some folders."
                   : "")
