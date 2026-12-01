@@ -740,11 +740,10 @@ it("can pause and revoke during a setup error but cannot resume or approve new f
     { id: "synthetic-team", name: "Example Team", kind: "team" as const },
   ])
   ongoing.status.mockResolvedValue(saved)
-  ongoing.setEnabled.mockResolvedValue({
-    ...saved,
-    status: "paused",
-    paused: true,
-    deviceUploadEnabled: false,
+  const paused = deferred<void>()
+  ongoing.setEnabled.mockImplementation(async () => {
+    await paused.promise
+    return { ...saved, status: "paused", paused: true, deviceUploadEnabled: false }
   })
   const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(() => {})
@@ -760,6 +759,10 @@ it("can pause and revoke during a setup error but cannot resume or approve new f
     within(savedDestination).queryByRole("option", { name: "Example Team" }),
   ).not.toBeInTheDocument()
   fireEvent.click(pause)
+  expect(pause).not.toBeChecked()
+  expect(pause).toBeDisabled()
+  fireEvent.click(pause)
+  await act(async () => paused.resolve())
   await waitFor(() => expect(session.getSnapshot().deviceUploadEnabled).toBe(false))
   expect(screen.queryByRole("switch", { name: uploadLabel })).not.toBeInTheDocument()
   expect(ongoing.setEnabled).toHaveBeenCalledExactlyOnceWith(false)
