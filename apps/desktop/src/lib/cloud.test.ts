@@ -3,9 +3,11 @@ import {
   cloudProjectSelectionKey,
   cloudProjectChoices,
   cloudDisplayPath,
+  mergeCloudProjectGroups,
   selectedCloudProjectPaths,
   desktopCloudPort,
   type CloudProjectGroup,
+  type DesktopCloudProjectGroup,
 } from "./cloud"
 import type { AppInfo } from "./ipcPayloads"
 
@@ -164,6 +166,61 @@ const projects: readonly CloudProjectGroup[] = [
     worktreeCount: 0,
   },
 ]
+
+it("caps merged repository paths in page order and keeps verified selection anchors", () => {
+  const path = "/Example/Studio"
+  const firstAnchor = {
+    sourceKind: "codex_jsonl" as const,
+    sourcePath: "/Example/codex/sessions",
+    projectPath: path,
+  }
+  const firstPaths = Array.from({ length: 511 }, (_, index) => `/worktrees/studio-${index}`)
+  const firstPage: DesktopCloudProjectGroup = {
+    id: "studio",
+    environment: "native",
+    path,
+    label: "Studio",
+    folderPaths: [...firstPaths, path],
+    worktreeCount: 511,
+    repositoryWide: true,
+    agents: ["codex"],
+    sessionCount: 1,
+    captureSessionCount: 1,
+    captureSupported: true,
+    groupingComplete: true,
+    projects: [firstAnchor],
+  }
+  const laterAnchor = {
+    ...firstAnchor,
+    sourcePath: "/Example/other-codex/sessions",
+    projectPath: "/elsewhere/studio",
+  }
+  const unverifiedAnchor = {
+    ...firstAnchor,
+    sourcePath: "/Example/unverified-codex/sessions",
+    projectPath: "/ignored/studio",
+  }
+  const laterPage = {
+    ...firstPage,
+    path: laterAnchor.projectPath,
+    folderPaths: [
+      ...firstPaths.slice(0, 510),
+      "/worktrees/studio-later",
+      laterAnchor.projectPath,
+    ],
+    projects: [laterAnchor, unverifiedAnchor],
+  }
+
+  const [merged] = mergeCloudProjectGroups([firstPage], [laterPage])
+
+  expect(merged?.path).toBe(path)
+  expect(merged?.folderPaths).toEqual([
+    ...firstPaths.slice(0, 510),
+    path,
+    laterAnchor.projectPath,
+  ])
+  expect(merged?.projects).toEqual([firstAnchor, laterAnchor, unverifiedAnchor])
+})
 
 it("selects new project groups in memory without saving or granting consent", () => {
   const choices = Object.freeze({})

@@ -757,7 +757,10 @@ export function projectSelectionKey(
   workspaces: readonly CloudWorkspace[] | undefined,
 ) {
   return JSON.stringify([
-    cloudProjectSelectionKey(groups, choices),
+    cloudProjectSelectionKey(
+      groups.filter((group) => !group.repositoryWide),
+      choices,
+    ),
     repositoryGroupIds(groups.filter((group) => choices[group.id] ?? true)).sort(),
     selections,
     Object.entries(targets).sort(),
@@ -770,7 +773,7 @@ function repositoryGroupIds(groups: readonly CloudProjectGroup[]) {
   return groups.filter((group) => group.repositoryWide).map(({ id }) => id)
 }
 
-/** Fence one Settings confirmation even while its group is excluded from Start. */
+/** Fence exact paths and source bindings. Repository display paths do not grant access. */
 export function projectConfirmationKey(
   group: DesktopCloudProjectGroup,
   selections: CloudProjectSelection[],
@@ -778,10 +781,10 @@ export function projectConfirmationKey(
   return JSON.stringify([
     group.id,
     group.environment,
-    group.path,
+    group.repositoryWide ? null : group.path,
     group.groupingComplete,
     group.repositoryWide === true,
-    [...group.folderPaths].sort(),
+    group.repositoryWide ? null : [...group.folderPaths].sort(),
     selections.map(exactProjectKey).sort(),
   ])
 }

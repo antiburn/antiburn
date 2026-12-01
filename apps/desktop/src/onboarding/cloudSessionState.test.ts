@@ -4,8 +4,36 @@ import {
   expectedFolderRoute,
   folderRouteConfirmed,
   hasSavedProjectPermission,
+  projectConfirmationKey,
+  projectSelectionKey,
+  projectViewGroups,
 } from "./cloudSessionState"
 import { ongoingStatus, projectGroup } from "./__tests__/cloudProjectFixtures"
+
+it("keeps repository approval valid when only displayed worktrees change", () => {
+  const group = projectGroup({ repositoryWide: true })
+  const refreshed = {
+    ...group,
+    path: "/Example/new-primary",
+    folderPaths: [...group.folderPaths, "/Example/recent-worktree"],
+  }
+  const projects = group.projects
+  const settingsKey = projectConfirmationKey(group, projects)
+  const startKey = projectSelectionKey(projectViewGroups([group], []), {}, projects, {}, [])
+
+  expect(projectConfirmationKey(refreshed, projects)).toBe(settingsKey)
+  expect(projectSelectionKey(projectViewGroups([refreshed], []), {}, projects, {}, [])).toBe(
+    startKey,
+  )
+  const newAnchor = projects.map((project) => ({
+    ...project,
+    projectPath: "/Example/recent-worktree",
+  }))
+  expect(projectConfirmationKey(refreshed, newAnchor)).not.toBe(settingsKey)
+  expect(
+    projectSelectionKey(projectViewGroups([refreshed], []), {}, newAnchor, {}, []),
+  ).not.toBe(startKey)
+})
 
 it("does not treat a matching checkout path as approved repository scope", () => {
   const group = projectGroup({ repositoryWide: true })

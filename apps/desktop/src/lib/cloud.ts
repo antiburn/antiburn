@@ -62,7 +62,7 @@ export interface CloudProjectGroup {
   isRepository?: boolean
   /** Approval covers checkouts of the same Git repository. */
   repositoryWide?: boolean
-  /** False when Desktop could not verify the full set of worktree paths. */
+  /** False when Desktop could not verify the grouping needed for this row. */
   groupingComplete?: boolean
   /** This row was outside the refreshed page chain. It cannot add permission. */
   discoveryStale?: boolean
@@ -202,6 +202,10 @@ interface CloudProjectDiscovery {
   /** Desktop finished some folder lookups and deferred the rest on this page. */
   retrySamePage?: boolean
 }
+
+// Match the desktop limit for repository display paths.
+const repositoryFolderPathLimit = 512
+
 /** Merge desktop pages by stable group ID without making new membership claims.
  * Cached counts cover separate CWD pages; capture counts can repeat across pages.
  */
@@ -225,10 +229,27 @@ export function mergeCloudProjectGroups(
       const key = projectKey(project)
       if (!projects.has(key)) projects.set(key, project)
     }
+    const mergedProjects = [...projects.values()]
+    let folderPaths = [...new Set([...existing.folderPaths, ...group.folderPaths])]
+    if (!group.repositoryWide) {
+      folderPaths.sort()
+    } else if (folderPaths.length > repositoryFolderPathLimit) {
+      // Keep verified anchors before filling the remaining slots in page order.
+      // A selection alone does not prove that its path belongs to the group.
+      const anchors = new Set(mergedProjects.map(({ projectPath }) => projectPath))
+      const keptPaths = new Set(
+        folderPaths.filter((path) => anchors.has(path)).slice(0, repositoryFolderPathLimit),
+      )
+      for (const path of folderPaths) {
+        if (keptPaths.size === repositoryFolderPathLimit) break
+        keptPaths.add(path)
+      }
+      folderPaths = folderPaths.filter((path) => keptPaths.has(path))
+    }
     groups.set(group.id, {
       ...group,
       ...(group.repositoryWide && { path: existing.path, label: existing.label }),
-      folderPaths: [...new Set([...existing.folderPaths, ...group.folderPaths])].sort(),
+      folderPaths,
       worktreeCount: Math.max(existing.worktreeCount, group.worktreeCount),
       ...((existing.cloneCount !== undefined || group.cloneCount !== undefined) && {
         cloneCount: Math.max(existing.cloneCount ?? 0, group.cloneCount ?? 0),
@@ -239,7 +260,7 @@ export function mergeCloudProjectGroups(
       captureSupported: existing.captureSupported || group.captureSupported,
       ...((existing.canOpen || group.canOpen) && { canOpen: true }),
       groupingComplete: existing.groupingComplete && group.groupingComplete,
-      projects: [...projects.values()],
+      projects: mergedProjects,
     })
   }
   return [...groups.values()]
