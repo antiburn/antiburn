@@ -53,7 +53,7 @@ async function startSession() {
     { id: personal, kind: "personal", name: "Personal" },
     { id: team, kind: "team", name: "Team" },
   ])
-  const session = new CloudSession(fixture.port, false)
+  const session = new CloudSession(fixture.port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
   fixture.ongoing.status.mockClear()

@@ -283,16 +283,21 @@ impl Session {
         scope_names(&self.scope).is_some_and(|names| names.contains(action.name()))
     }
 
+    /// Match the grant ID and fixed deadline exposed to the renderer.
+    /// Callers must check account and destination authority separately.
+    pub(super) fn matches_grant_identity(&self, grant_id: &str, expires_at: i64) -> bool {
+        self.grant_id == grant_id && self.expires_at == expires_at
+    }
+
     /// Pin account grant authority and the local Personal anchor across rotation.
     pub fn same_grant(&self, other: &Self) -> bool {
         self.user.id == other.user.id
-            && self.grant_id == other.grant_id
+            && self.matches_grant_identity(&other.grant_id, other.expires_at)
             && self.workspace.id == other.workspace.id
             && self.workspace.kind == other.workspace.kind
             && self.resource == other.resource
             && same_actions(&self.scope, &other.scope)
             && self.iss == other.iss
-            && self.expires_at == other.expires_at
     }
 }
 

@@ -32,7 +32,7 @@ it("loads every Settings page in cursor order without saving folder choices", as
     .mockResolvedValueOnce(projectPage([later], secondCursor))
     .mockResolvedValueOnce(projectPage([{ ...first, sessionCount: 4 }]))
   vi.useFakeTimers()
-  const session = new CloudSession(port, false, "automatic")
+  const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(0)
@@ -63,6 +63,40 @@ it("loads every Settings page in cursor order without saving folder choices", as
   }
 })
 
+it("keeps Settings choices unselected when the port supports onboarding previews", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const group = projectGroup({ githubOrganization: "example-org" })
+  const page = projectPage([group])
+  const previewGroups = vi.fn(async () => page)
+  port.ongoing!.previewGroups = previewGroups
+  port.workspaces = vi.fn(async () => [
+    { id: "synthetic-personal", name: "Personal", kind: "personal" as const },
+    {
+      id: "example-team",
+      name: "Example Team",
+      kind: "team" as const,
+      githubOrganization: "example-org",
+    },
+  ])
+  ongoing.groups.mockResolvedValue(page)
+  const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() =>
+      expect(session.getSnapshot().projects).toMatchObject({
+        loaded: true,
+        choices: { studio: false },
+        targets: {},
+      }),
+    )
+    expect(session.getSnapshot().projects?.suggestedProjectIds?.size).toBe(0)
+    expect(previewGroups).not.toHaveBeenCalled()
+    expect(port.save).not.toHaveBeenCalled()
+  } finally {
+    stop()
+  }
+})
+
 it("keeps verified Settings choices usable while later folders load", async () => {
   const { port, ongoing } = cloudProjectFixture()
   let finish!: (page: ProjectPage) => void
@@ -70,7 +104,7 @@ it("keeps verified Settings choices usable while later folders load", async () =
     .mockResolvedValueOnce(projectPage([projectGroup()], firstCursor))
     .mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)))
   vi.useFakeTimers()
-  const session = new CloudSession(port, false, "automatic")
+  const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(0)
@@ -120,7 +154,7 @@ it.each(["same", "changed"] as const)(
       )
       .mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)))
     vi.useFakeTimers()
-    const session = new CloudSession(port, false, "automatic")
+    const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
     const counts: (number | null | undefined)[] = []
     const stop = session.subscribe(() =>
       counts.push(
@@ -179,7 +213,7 @@ it("continues through an empty partial Settings page to its next cursor", async 
     })
     .mockResolvedValueOnce(projectPage([projectGroup({ id: "later" })]))
   vi.useFakeTimers()
-  const session = new CloudSession(port, false, "automatic")
+  const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(0)
@@ -207,7 +241,7 @@ it("stops Settings paging after the bounded same-page recheck and exposes recove
     retrySamePage: true,
   })
   vi.useFakeTimers()
-  const session = new CloudSession(port, false, "automatic")
+  const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(150)
@@ -236,7 +270,7 @@ it("retries a failed Settings page without skipping or duplicating its cursor", 
     .mockRejectedValueOnce(new Error("Synthetic folder read failure"))
     .mockResolvedValueOnce(projectPage([projectGroup({ id: "later" })]))
   vi.useFakeTimers()
-  const session = new CloudSession(port, false, "automatic")
+  const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(150)
@@ -272,7 +306,7 @@ it("rechecks a cached deferred later page when Settings retries folder discovery
     .mockResolvedValueOnce(first)
     .mockResolvedValueOnce({ ...deferred, retrySamePage: false, partial: false })
   vi.useFakeTimers()
-  const session = new CloudSession(port, false, "automatic")
+  const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(150)
@@ -305,7 +339,7 @@ it("keeps loaded Settings folders and reports a failed later page after retries 
     .mockRejectedValue(new Error("Synthetic folder read failure"))
     .mockResolvedValueOnce(projectPage([projectGroup()], firstCursor))
   vi.useFakeTimers()
-  const session = new CloudSession(port, false, "automatic")
+  const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(3_550)
@@ -337,7 +371,7 @@ it("resumes Settings after a hidden pending page releases without overlapping re
     .mockResolvedValueOnce(projectPage([projectGroup({ id: "later" })], secondCursor))
     .mockResolvedValueOnce(projectPage([projectGroup({ id: "last" })]))
   vi.useFakeTimers()
-  const session = new CloudSession(port, false, "automatic")
+  const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(0)
@@ -385,7 +419,7 @@ it.each(["same", "changed"] as const)(
       () => new Promise((resolve) => (finishSave = resolve)),
     )
     vi.useFakeTimers()
-    const session = new CloudSession(port, false, "automatic")
+    const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
     const stop = session.subscribe(vi.fn())
     try {
       await vi.advanceTimersByTimeAsync(0)
@@ -445,7 +479,7 @@ it("does not restart an errored Settings page when a save finishes", async () =>
     .mockRejectedValue(new Error("Synthetic folder read failure"))
     .mockResolvedValueOnce(projectPage([projectGroup()], firstCursor))
   vi.useFakeTimers()
-  const session = new CloudSession(port, false, "automatic")
+  const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(3_550)
@@ -492,7 +526,7 @@ it.each(["more pages", "a page error", "another account"] as const)(
       () => new Promise((resolve) => (finishRemoval = resolve)),
     )
     vi.useFakeTimers()
-    const session = new CloudSession(port, false, "automatic")
+    const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
     const stop = session.subscribe(vi.fn())
     try {
       await vi.advanceTimersByTimeAsync(0)
@@ -556,7 +590,7 @@ it("verifies Settings scope again after resubscribe instead of treating the load
     .mockResolvedValueOnce(projectPage([projectGroup()], firstCursor))
     .mockResolvedValueOnce(projectPage([projectGroup({ id: "later" })]))
   vi.useFakeTimers()
-  const session = new CloudSession(port, false, "automatic")
+  const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
   let stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(0)
@@ -593,7 +627,7 @@ it("keeps a timed-out Settings page stopped until an explicit retry", async () =
     .mockResolvedValueOnce(projectPage([projectGroup()], firstCursor))
     .mockResolvedValueOnce(projectPage([projectGroup({ id: "later" })]))
   vi.useFakeTimers()
-  const session = new CloudSession(port, false, "automatic")
+  const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(30_000)
@@ -638,7 +672,7 @@ it.each([7_000, 30_000])(
       .mockResolvedValueOnce(projectPage([projectGroup()], firstCursor))
       .mockResolvedValueOnce(projectPage([projectGroup({ id: "later" })]))
     vi.useFakeTimers()
-    const session = new CloudSession(port, false, "automatic")
+    const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
     const stop = session.subscribe(vi.fn())
     try {
       await vi.advanceTimersByTimeAsync(focusTime)
@@ -680,7 +714,7 @@ it("does not recheck a slow Settings page that succeeds after focus", async () =
     .mockResolvedValueOnce(projectPage([projectGroup()], firstCursor))
     .mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)))
   vi.useFakeTimers()
-  const session = new CloudSession(port, false, "automatic")
+  const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(7_000)
@@ -709,7 +743,7 @@ it("stops Settings paging when workspace verification denies access", async () =
   ongoing.groups.mockResolvedValueOnce(projectPage([projectGroup()], firstCursor))
   vi.mocked(port.workspaces!).mockRejectedValueOnce("Cloud workspace access denied.")
   vi.useFakeTimers()
-  const session = new CloudSession(port, false, "automatic")
+  const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(0)
@@ -733,7 +767,7 @@ it("drops a pending Settings page when the account signs out", async () => {
     .mockResolvedValueOnce(projectPage([projectGroup()], firstCursor))
     .mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)))
   vi.useFakeTimers()
-  const session = new CloudSession(port, false, "automatic")
+  const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(0)
@@ -759,7 +793,7 @@ it("does not reuse the former account's cursor when a pending Settings read rele
     .mockResolvedValueOnce(projectPage([projectGroup({ id: "new-first" })], newCursor))
     .mockResolvedValueOnce(projectPage([projectGroup({ id: "new-last" })]))
   vi.useFakeTimers()
-  const session = new CloudSession(port, false, "automatic")
+  const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(0)
@@ -790,7 +824,7 @@ it("does not reuse the former account's cursor when a pending Settings read rele
 it("does not reload Settings folders when upload and automatic-recovery events alternate", async () => {
   const { port, ongoing, emitSync } = cloudProjectFixture()
   vi.useFakeTimers()
-  const session = new CloudSession(port, false, "automatic")
+  const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(0)

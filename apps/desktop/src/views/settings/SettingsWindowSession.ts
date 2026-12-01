@@ -50,7 +50,9 @@ export class SettingsWindowSession {
   private snapshot: SettingsWindowSnapshot = { info: null, pane: "general", visible: false }
 
   /** Keep verified Cloud folders ready before the user opens Sessions. */
-  constructor(cloudFolders = new CloudSession(undefined, false, "automatic")) {
+  constructor(
+    cloudFolders = new CloudSession(undefined, { analytics: false, projectMode: "automatic" }),
+  ) {
     this.cloudFolders = cloudFolders
   }
 

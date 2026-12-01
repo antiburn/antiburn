@@ -38,7 +38,7 @@ async function savedProjectFixture(from = personal, targetExists = true) {
     { id: personal, kind: "personal", name: "Personal" },
     { id: team, kind: "team", name: "Team" },
   ])
-  const session = new CloudSession(port, false)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
   return { ...fixture, session, stop }

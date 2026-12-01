@@ -138,8 +138,10 @@ export class CloudSession {
   /** Set folder paging and consent defaults for the caller. */
   constructor(
     port: CloudPort = desktopCloudPort,
-    analytics = true,
-    projectMode: "manual" | "automatic" | "onboarding" = "manual",
+    {
+      analytics = true,
+      projectMode = "manual",
+    }: { analytics?: boolean; projectMode?: "manual" | "automatic" | "onboarding" } = {},
   ) {
     this.port = port
     this.analytics = analytics
@@ -1106,23 +1108,32 @@ export class CloudSession {
       expectedGrant,
     )
   }
-  /** Return to the signed-in screen without changing folder consent. */
+  /** Save the signed-in step without changing consent. Return false if the draft cannot bind. */
   goBackToIdentity = async () => {
-    if (this.snapshot.screen !== "folders" || !this.snapshot.cloud.identity) return
+    if (this.snapshot.screen !== "folders" || !this.projectBinding()) return false
     await this.run("back", () =>
       this.saveDraft({ ...this.snapshot.cloud.draft, screen: "identity" }, false),
     )
+    return true
   }
   /** Open the configured dashboard root without sending device proof. */
   openDashboard = () =>
     this.port.openDashboard?.() ??
     Promise.reject(new Error("The Cloud dashboard is unavailable."))
 
+  private folderContinuationBinding(value: CloudViewSnapshot) {
+    return value.screen === "identity" ? projectBinding(value.cloud, false) : null
+  }
+
+  /** Report whether onboarding can start the workspace check from the signed-in step. */
+  canContinueToFolders = (value: CloudViewSnapshot) =>
+    this.folderContinuationBinding(value) !== null
+
   /** Require a fresh destination list for the same device grant before showing folders. */
   continueToFolders = async () => {
     const { grantId, grantExpiresAt } = this.snapshot.cloud
-    const binding = this.projectBinding()
-    if (!binding || this.snapshot.screen !== "identity") return
+    const binding = this.folderContinuationBinding(this.snapshot)
+    if (!binding) return
     const generation = this.generation
     await this.run(
       "continue",

@@ -60,6 +60,19 @@ it("explains why folders are unavailable without a verified Personal workspace",
   expect(ongoing.enable).not.toHaveBeenCalled()
 })
 
+it("lets Back leave folders when a setup error prevents saving the draft", async () => {
+  const { port } = fixture({
+    draft: { screen: "folders", folders: [] },
+    setupError: "Folders are unavailable.",
+  })
+  const onBack = vi.fn()
+  render(<CloudOnboarding port={port} analytics={false} onBack={onBack} onComplete={vi.fn()} />)
+  await screen.findByRole("heading", { name: "Choose sources for antiburn" })
+  fireEvent.click(screen.getByRole("button", { name: "Back" }))
+  await waitFor(() => expect(onBack).toHaveBeenCalledOnce())
+  expect(port.save).not.toHaveBeenCalled()
+})
+
 it("disables device access updates while the parent is busy or destinations are refreshing", async () => {
   const { port } = fixture({
     captureUpdateAvailable: true,

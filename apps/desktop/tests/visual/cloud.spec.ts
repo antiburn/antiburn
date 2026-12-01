@@ -64,6 +64,9 @@ test("onboarding refreshes newly eligible workspaces when continuing by keyboard
   await page.keyboard.press("Enter")
   const destinations = page.getByRole("combobox", { name: /Sync destination for/ })
   await expect(destinations).toHaveCount(2)
+  await expect(
+    destinations.first().getByRole("option", { name: "Design Studio", exact: true }),
+  ).toBeAttached()
   await choosePersonalForAllFolders(page)
   await expect(page.getByRole("button", { name: "Start syncing", exact: true })).toBeEnabled()
 })

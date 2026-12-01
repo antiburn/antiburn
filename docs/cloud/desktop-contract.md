@@ -80,6 +80,10 @@ assertions.
 An invalid or missing dashboard origin hides this shortcut. It does not
 change device sign-in.
 
+Without the shortcut, Desktop has no separate invitation action after sign-in.
+Users can open an invitation in their browser, then select **Refresh workspaces**
+in Desktop after they join. Refresh only reads current workspace access.
+
 The explicit feature command also works for a debug build:
 
 ```sh

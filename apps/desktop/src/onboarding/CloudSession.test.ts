@@ -241,7 +241,7 @@ it.each([0, 2_000])(
     }
     const { port, emit } = fixture(waiting)
     vi.mocked(port.read).mockResolvedValueOnce(waiting).mockRejectedValue(CLOUD_BUSY_MESSAGE)
-    const session = new CloudSession(port, false)
+    const session = new CloudSession(port, { analytics: false })
     const stop = session.subscribe(vi.fn())
     await settle()
     await vi.advanceTimersByTimeAsync(5_000)
@@ -260,7 +260,7 @@ it("keeps verified identity visible until the user continues", async () => {
   vi.useFakeTimers()
   const identity = { ...signedIn, draft: { ...signedIn.draft, screen: "identity" as const } }
   const { port, emit } = fixture(identity)
-  const session = new CloudSession(port, false)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   await settle()
   await vi.advanceTimersByTimeAsync(2_000)
@@ -279,7 +279,7 @@ it("does not navigate an unsupported connection through a failing draft save", a
     setupError: "Desktop capture is not supported on this platform.",
   })
   const save = vi.spyOn(port, "save")
-  const session = new CloudSession(port, false)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   await settle()
   await vi.advanceTimersByTimeAsync(4000)
@@ -298,7 +298,7 @@ it.each([
   port.save = vi.fn(async () => {
     throw new Error(error)
   })
-  const session = new CloudSession(port, false)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   await settle()
   await session.goBackToIdentity()
@@ -321,8 +321,8 @@ it("invalidates a rendered Start on every surface when a status read closes auth
     for (const listener of listeners) listener(cloud)
     return cloud
   }
-  const first = new CloudSession(port, false)
-  const second = new CloudSession(port, false)
+  const first = new CloudSession(port, { analytics: false })
+  const second = new CloudSession(port, { analytics: false })
   const stopFirst = first.subscribe(vi.fn())
   const stopSecond = second.subscribe(vi.fn())
   await settle()

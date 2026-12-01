@@ -61,7 +61,9 @@ it("reserves account, upload, and folder rows until the first account read resol
   const policy = deferred<CloudOngoingStatus | null>()
   port.read = vi.fn(() => account.promise)
   ongoing.status.mockReturnValue(policy.promise)
-  const { container } = render(<Account session={new CloudSession(port, false)} />)
+  const { container } = render(
+    <Account session={new CloudSession(port, { analytics: false })} />,
+  )
 
   loadingStatus()
   const body = container.querySelector<HTMLElement>('[aria-busy="true"]')!
@@ -106,7 +108,7 @@ it("keeps provisional folders hidden while the first upload-policy read is pendi
   const { port, ongoing } = cloudProjectFixture()
   const policy = deferred<CloudOngoingStatus | null>()
   ongoing.status.mockReturnValue(policy.promise)
-  const session = new CloudSession(port, false)
+  const session = new CloudSession(port, { analytics: false })
   const { container } = render(<Account session={session} />)
 
   await waitFor(() => expect(session.getSnapshot().projects?.groups).toHaveLength(1))
@@ -136,7 +138,7 @@ it("leaves folder loading to the unified Session folders section", async () => {
   const policy = deferred<CloudOngoingStatus | null>()
   port.read = vi.fn(() => account.promise)
   ongoing.status.mockReturnValue(policy.promise)
-  render(<Account session={new CloudSession(port, false)} unifiedFolders />)
+  render(<Account session={new CloudSession(port, { analytics: false })} unifiedFolders />)
 
   loadingStatus()
   expect(screen.queryByRole("group", { name: "Cloud folders" })).not.toBeInTheDocument()
@@ -158,7 +160,9 @@ it("replaces account placeholders with an error and a working account retry", as
     const account = deferred<CloudSnapshot>()
     const read = vi.fn(() => account.promise)
     port.read = read
-    const { container } = render(<Account session={new CloudSession(port, false)} />)
+    const { container } = render(
+      <Account session={new CloudSession(port, { analytics: false })} />,
+    )
     await act(async () => {})
     expect(read).toHaveBeenCalledOnce()
     loadingStatus()
@@ -205,7 +209,9 @@ it.each([
       const { port, ongoing } = cloudProjectFixture()
       const policy = deferred<CloudOngoingStatus | null>()
       ongoing.status.mockReturnValue(policy.promise)
-      const { container } = render(<Account session={new CloudSession(port, false)} />)
+      const { container } = render(
+        <Account session={new CloudSession(port, { analytics: false })} />,
+      )
       await act(async () => {})
       expect(ongoing.status).toHaveBeenCalledOnce()
       loadingStatus()
@@ -243,7 +249,7 @@ it("keeps the account, upload settings, and saved folders visible during a refre
     projects: projectGroup().projects,
   })
   ongoing.status.mockResolvedValue(saved)
-  const session = new CloudSession(port, false)
+  const session = new CloudSession(port, { analytics: false })
   const { container } = render(<Account session={session} />)
   const folder = await screen.findByRole("switch", { name: /Sync Studio/ })
   await waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))

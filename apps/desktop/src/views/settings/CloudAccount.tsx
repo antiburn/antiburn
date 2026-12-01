@@ -263,6 +263,36 @@ function RetryUploadButton({
   )
 }
 
+/** Keep dashboard feedback only while the current account can open the shortcut. */
+function CloudDashboardShortcut({ open }: { open: () => Promise<void> }) {
+  const [opening, setOpening] = useState(false)
+  const [failed, setFailed] = useState(false)
+  return (
+    <>
+      <button
+        type="button"
+        className="inline-flex items-center gap-1 rounded-control border-0 bg-transparent p-0 underline underline-offset-2 hover:text-label aria-disabled:opacity-50"
+        aria-disabled={opening || undefined}
+        onClick={() => {
+          if (opening) return
+          setOpening(true)
+          setFailed(false)
+          void open()
+            .catch(() => setFailed(true))
+            .finally(() => setOpening(false))
+        }}
+      >
+        Open Cloud dashboard <ArrowUpRight size={13} aria-hidden="true" />
+      </button>
+      {failed && (
+        <p className="basis-full text-system-red-text" role="alert">
+          Could not open the Cloud dashboard. Try again.
+        </p>
+      )}
+    </>
+  )
+}
+
 /** Render one observed account. Setup errors block source actions, not revocation.
  * Local reset needs a separate confirmation and cannot claim remote deletion.
  */
@@ -287,8 +317,6 @@ export function CloudAccount({
   const [confirmReset, setConfirmReset] = useState(false)
   const [retryingSignInRead, setRetryingSignInRead] = useState(false)
   const [refreshingWorkspaces, setRefreshingWorkspaces] = useState(false)
-  const [openingBrowser, setOpeningBrowser] = useState(false)
-  const [browserOpenFailed, setBrowserOpenFailed] = useState(false)
   const accessUpdateWaiting = value.cloud.accessUpdate === "waiting"
   const waitingForBrowser = value.cloud.status === "opening" || value.cloud.status === "waiting"
   const checkingSignIn = value.cloud.status === "returned"
@@ -311,6 +339,7 @@ export function CloudAccount({
     value.cloud.status === "signed_in" &&
     !!value.cloud.identity &&
     personalCloudDestination(value.cloud.destination ?? null)
+  const showDashboard = canRefreshWorkspaces && value.cloud.dashboardAvailable
   const accountMessage = readFailed
     ? "Could not check Cloud sign-in."
     : value.error
@@ -386,30 +415,13 @@ export function CloudAccount({
                   Refresh workspaces
                 </button>
               )}
-              {canRefreshWorkspaces && value.cloud.dashboardAvailable && (
-                <button
-                  type="button"
-                  className="inline-flex items-center gap-1 rounded-control border-0 bg-transparent p-0 underline underline-offset-2 hover:text-label aria-disabled:opacity-50"
-                  aria-disabled={openingBrowser || undefined}
-                  onClick={() => {
-                    if (openingBrowser) return
-                    setOpeningBrowser(true)
-                    setBrowserOpenFailed(false)
-                    void session
-                      .openDashboard()
-                      .catch(() => setBrowserOpenFailed(true))
-                      .finally(() => setOpeningBrowser(false))
-                  }}
-                >
-                  Open Cloud dashboard <ArrowUpRight size={13} aria-hidden="true" />
-                </button>
+              {showDashboard && (
+                <CloudDashboardShortcut
+                  key={value.cloud.identity.id}
+                  open={session.openDashboard}
+                />
               )}
             </div>
-          )}
-          {canRefreshWorkspaces && value.cloud.dashboardAvailable && browserOpenFailed && (
-            <p className="type-footnote text-system-red-text" role="alert">
-              Could not open the Cloud dashboard. Try again.
-            </p>
           )}
           {accountMessage && (
             <p

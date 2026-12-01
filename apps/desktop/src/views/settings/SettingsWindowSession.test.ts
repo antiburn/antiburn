@@ -132,8 +132,7 @@ describe("SettingsWindowSession", () => {
     const { port, ongoing } = cloudProjectFixture()
     const folders = new CloudSession(
       { ...port, watchWorkspace: async () => () => {} },
-      false,
-      "automatic",
+      { analytics: false, projectMode: "automatic" },
     )
     const session = new SettingsWindowSession(folders)
     const unsubscribe = session.subscribe(() => {})
@@ -175,8 +174,7 @@ describe("SettingsWindowSession", () => {
     const { port } = cloudProjectFixture()
     const folders = new CloudSession(
       { ...port, watchWorkspace: async () => () => {} },
-      false,
-      "automatic",
+      { analytics: false, projectMode: "automatic" },
     )
     const session = new SettingsWindowSession(folders)
     const unsubscribeFirst = session.subscribe(() => {})

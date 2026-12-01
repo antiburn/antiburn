@@ -25,11 +25,7 @@ import {
 } from "./CloudOnboardingFolders"
 import { changeFolderWithFocus } from "./cloudFolderFocus"
 import { cloudCaptureUnsupported, cloudDiscoveryRetryMessage } from "./cloudProjectScope"
-import {
-  cloudAccountCleanupPending,
-  cloudSignOutBeforeSignIn,
-  projectBinding,
-} from "./cloudSessionState"
+import { cloudAccountCleanupPending, cloudSignOutBeforeSignIn } from "./cloudSessionState"
 import "./onboarding.css"
 import "../styles/session-rows.css"
 import "./cloud.css"
@@ -114,7 +110,7 @@ export function CloudOnboarding({
     () => true,
   )
   const [session] = useState(
-    () => sharedSession ?? new CloudSession(port, analytics, "onboarding"),
+    () => sharedSession ?? new CloudSession(port, { analytics, projectMode: "onboarding" }),
   )
   const [checkingWorkspaces, setCheckingWorkspaces] = useState(false)
   const foldersId = useId()
@@ -129,7 +125,7 @@ export function CloudOnboarding({
     value.ongoing.destinationId === value.cloud.destination.id &&
     ["ready", "syncing"].includes(value.ongoing.status)
   const disabled = busy || value.busy
-  const canContinueToFolders = projectBinding(value.cloud, false) !== null
+  const canContinueToFolders = session.canContinueToFolders(value)
   const continueDisabled = disabled || checkingWorkspaces || !canContinueToFolders
   const projects = value.projects
   const accessUpdateWaiting = value.cloud.accessUpdate === "waiting"
@@ -337,11 +333,11 @@ export function CloudOnboarding({
   }
   const back = async () => {
     if (disabled) return
-    if (value.screen === "handoff" || value.screen === "identity") {
-      if (analytics) noteCloudAction(value.screen, "back")
-      if (waiting && !(await session.cancelSilently())) return
-      onBack()
-    } else if (value.screen === "folders") await session.goBackToIdentity()
+    if (value.screen === "complete") return
+    if (value.screen === "folders" && (await session.goBackToIdentity())) return
+    if (analytics) noteCloudAction(value.screen, "back")
+    if (waiting && !(await session.cancelSilently())) return
+    onBack()
   }
   return (
     <main

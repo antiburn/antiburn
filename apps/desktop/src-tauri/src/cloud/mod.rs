@@ -179,9 +179,7 @@ fn validate_draft_grant(
     entering_folders: bool,
 ) -> Result<(), String> {
     let matches = match expected_grant {
-        Some(grant) => {
-            grant.grant_id == session.grant_id && grant.grant_expires_at == session.expires_at
-        }
+        Some(grant) => session.matches_grant_identity(&grant.grant_id, grant.grant_expires_at),
         None => !entering_folders,
     };
     if !matches {

@@ -855,8 +855,7 @@ function CloudSettingsFixture({ name }: { name: string }) {
   const [session] = useState(() => {
     const session = new CloudSession(
       cloudFixture(name, () => void session.loadProjects()),
-      false,
-      "automatic",
+      { analytics: false, projectMode: "automatic" },
     )
     return session
   })

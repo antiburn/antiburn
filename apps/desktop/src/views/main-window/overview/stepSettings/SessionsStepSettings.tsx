@@ -150,7 +150,9 @@ export function SessionsStepSettings({
 }: { sharedCloudSession?: CloudSession } = {}) {
   const { settings, update, loaded } = useAppSettings()
   const [cloudSession] = useState(
-    () => sharedCloudSession ?? new CloudSession(undefined, false, "automatic"),
+    () =>
+      sharedCloudSession ??
+      new CloudSession(undefined, { analytics: false, projectMode: "automatic" }),
   )
   const cloud = useSyncExternalStore(
     sharedCloudSession ? cloudSession.subscribeSnapshot : cloudSession.subscribe,
