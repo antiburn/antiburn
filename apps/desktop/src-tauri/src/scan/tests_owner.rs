@@ -106,9 +106,11 @@ async fn missing_file_is_requeued_only_after_verified_return() {
         std::fs::remove_file(path).unwrap();
 
         let mut admission = writer(&store);
-        let guard = store
-            .begin_session_write(&record.key, &record.source_label)
-            .unwrap();
+        let guard = Arc::new(
+            store
+                .begin_session_write(&record.key, &record.source_label)
+                .unwrap(),
+        );
         assert!(
             admission
                 .commit_with_incarnation(&guard, &record, false, Some(&log.source))
@@ -123,9 +125,11 @@ async fn missing_file_is_requeued_only_after_verified_return() {
         );
 
         std::fs::write(path, original).unwrap();
-        let guard = store
-            .begin_session_write(&record.key, &record.source_label)
-            .unwrap();
+        let guard = Arc::new(
+            store
+                .begin_session_write(&record.key, &record.source_label)
+                .unwrap(),
+        );
         assert!(
             admission
                 .commit_with_incarnation(&guard, &record, false, Some(&log.source))
@@ -195,9 +199,11 @@ async fn missing_inline_source_stays_failed_across_scans() {
 
     let mut admission = writer(&store);
     for now in [101, 102] {
-        let guard = store
-            .begin_session_write(&record.key, &record.source_label)
-            .unwrap();
+        let guard = Arc::new(
+            store
+                .begin_session_write(&record.key, &record.source_label)
+                .unwrap(),
+        );
         assert!(
             admission
                 .commit_with_incarnation(&guard, &record, false, Some(&inline))

@@ -115,15 +115,15 @@ async fn deleting_v2_does_not_use_the_retained_v1_row_for_admission_or_existence
     };
     *source_format = Some(SourceFormat::OpenCodeSqliteV1);
     assert!(admission_revision(&v1).await.is_none());
-    assert!(!source_is_deleted(&log).await);
+    assert!(!source_is_deleted(&log));
     writer
         .execute("DELETE FROM session_v2 WHERE id = 'ses_session'", [])
         .unwrap();
-    assert!(source_is_deleted(&log).await);
+    assert!(source_is_deleted(&log));
     assert!(admission_revision(&log).await.is_none());
     assert!(strict_fingerprint(&log, &revision).await.is_none());
 
-    assert!(!source_is_deleted(&v1).await);
+    assert!(!source_is_deleted(&v1));
     assert!(admission_revision(&v1).await.is_some());
 }
 
@@ -135,7 +135,7 @@ async fn deleting_the_retained_v1_row_does_not_delete_v2() {
     writer
         .execute("DELETE FROM session WHERE id = 'ses_session'", [])
         .unwrap();
-    assert!(!source_is_deleted(&log).await);
+    assert!(!source_is_deleted(&log));
     assert!(admission_revision(&log).await.is_some());
 }
 
@@ -145,7 +145,7 @@ async fn missing_v2_tables_are_not_proof_of_session_deletion() {
     let path = directory.path().join("opencode.db");
     let (writer, log) = v2_source(&path);
     writer.execute_batch("DROP TABLE session_v2").unwrap();
-    assert!(!source_is_deleted(&log).await);
+    assert!(!source_is_deleted(&log));
     assert!(admission_revision(&log).await.is_none());
 }
 
