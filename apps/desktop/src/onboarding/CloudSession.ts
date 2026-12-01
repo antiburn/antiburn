@@ -64,6 +64,7 @@ import {
   workspaceRecoveryPatch,
   type CloudViewSnapshot,
 } from "./cloudSessionState"
+import { createSavedProjectUpdate } from "./cloudSavedProjectUpdate"
 import { createSyncControl } from "./cloudSyncControl"
 import { createTeamFolderConfirmation } from "./cloudTeamFolders"
 export {
@@ -878,119 +879,25 @@ export class CloudSession {
     )
   }
 
-  /** Save the explicit Settings folder choice without a second prompt. */
-  setSavedProject = async (
-    context: CloudViewSnapshot,
-    id: string,
-    selected: boolean,
-    team?: string,
-    reviewSavedSource = false,
-  ) => {
-    const port = this.port.ongoing
-    const anchor = this.projectBinding(!selected)
-    const binding = anchor && { ...anchor, destinationId: team ?? anchor.destinationId }
-    const group = this.projectPages?.groups.find((item) => item.id === id)
-    const policyOf = (value: CloudViewSnapshot) =>
-      team ? value.teamStatuses?.[team] : value.ongoing
-    const policy = policyOf(this.snapshot)
-    const policyRevision = policyOf(context)?.policyRevision
-    const savedFolder = policy?.savedFolders?.find((folder) => folder.groupId === id)
-    if (
-      !this.isCurrentConfirmation(context) ||
-      !port ||
-      !binding ||
-      (!group && !savedFolder) ||
-      !policyRevision ||
-      policyRevision !== policy?.policyRevision ||
-      (team && selected) ||
-      this.snapshot.busy ||
-      this.syncInFlight ||
-      (selected && !this.projectReader.canUseChoices) ||
-      policy?.consentVersion !== "desktop-project-sync-v1" ||
-      (!team && !policy.storageKnown) ||
-      (reviewSavedSource && (!policy.sourceConfirmationRequired || !selected || !!team)) ||
-      (selected && this.hasSavedProject(id, true) && !reviewSavedSource)
-    )
-      return
-    let projects: CloudProjectSelection[] = []
-    if (selected) {
-      if (
-        !group ||
-        context.projects?.groups.find((item) => item.id === id)?.confirmationKey !==
-          this.projectConfirmationKey(group)
-      )
-        return
-      projects = reviewSavedSource
-        ? this.reviewableProjectSelections(group, policy)
-        : this.supportedProjectSelections(group)
-      if (!projects.length) return
-    }
-    const folderPaths = group
-      ? selected
-        ? group.folderPaths
-        : [...new Set([group.path, ...group.folderPaths])]
-      : savedFolder
-        ? [savedFolder.path]
-        : []
-    const generation = this.generation
-    const revision = this.ongoingRevision
-    const authority = this.folderMoveScope.authority
-    this.publish({ busy: true, uploadActionError: null })
-    try {
-      const read = selected ? this.projectReader.finishRead() : undefined
-      if (read) await read
-      if (
-        !this.isCurrentConfirmation(context) ||
-        (selected && !this.projectReader.canUseChoices) ||
-        policyOf(this.snapshot)?.policyRevision !== policyRevision
-      )
-        return
-      const status = await port.setProject({
-        ...binding,
-        groupId: id,
-        selected,
-        projects,
-        folderPaths,
-        expectedPolicyRevision: policyRevision,
-      })
-      if (
-        this.active &&
-        generation === this.generation &&
-        authority === this.folderMoveScope.authority &&
-        (team
-          ? policyOf(this.snapshot)?.policyRevision === policyRevision
-          : revision === this.ongoingRevision)
-      )
-        this.receiveOngoing(status)
-      if (
-        reviewSavedSource &&
-        this.active &&
-        generation === this.generation &&
-        authority === this.folderMoveScope.authority
-      )
-        return confirmsSavedWrite(
-          policyOf(this.snapshot),
-          status,
-          binding,
-          expectedFolderRoute(group ? [group] : [], projects),
-        )
-    } catch {
-      if (
-        this.active &&
-        generation === this.generation &&
-        authority === this.folderMoveScope.authority &&
-        this.snapshot.cloud.identity?.id === binding.accountId &&
-        this.snapshot.cloud.destination?.id === anchor?.destinationId
-      )
-        this.publish({
-          uploadActionError: reviewSavedSource
-            ? "Restore saved sources or turn off their folders."
-            : "Could not update the folder. Try again.",
-        })
-    } finally {
-      if (this.active && generation === this.generation) this.publish({ busy: false })
-    }
-  }
+  setSavedProject = createSavedProjectUpdate({
+    getPort: () => this.port.ongoing,
+    getBinding: (allowSetupError) => this.projectBinding(allowSetupError),
+    getGroup: (id) => this.projectPages?.groups.find((group) => group.id === id),
+    getSnapshot: this.getSnapshot,
+    isCurrentConfirmation: (context) => this.isCurrentConfirmation(context),
+    isSyncInFlight: () => this.syncInFlight,
+    canUseChoices: () => this.projectReader.canUseChoices,
+    hasSavedProject: (id) => this.hasSavedProject(id, true),
+    confirmationKey: (group) => this.projectConfirmationKey(group),
+    reviewableSelections: (group, policy) => this.reviewableProjectSelections(group, policy),
+    supportedSelections: (group) => this.supportedProjectSelections(group),
+    getGeneration: () => (this.active ? this.generation : undefined),
+    getPolicyRevision: () => this.ongoingRevision,
+    getAuthority: () => this.folderMoveScope.authority,
+    publish: (patch) => this.publish(patch),
+    finishRead: () => this.projectReader.finishRead(),
+    receive: (status) => this.receiveOngoing(status),
+  })
   /** Move one saved folder group after explicit Settings Save. */
   moveSavedProject = createFolderMove({
     getPort: () => this.port.ongoing,
