@@ -388,7 +388,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
     ...(name.startsWith("identity") && {
       workspaces: async () => [
         { id: "synthetic-personal", name: "Personal", kind: "personal" as const },
-      ...(params.has("longTeamName") || document.body.dataset.joinedTeam === "true"
+        ...(params.has("longTeamName") || document.body.dataset.joinedTeam === "true"
           ? [{ id: "synthetic-team", name: teamName, kind: "team" as const }]
           : []),
       ],
