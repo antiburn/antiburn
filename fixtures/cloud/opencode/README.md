@@ -12,19 +12,21 @@ producer event schema.
 The current input includes:
 
 - Independent main, child, detached-child, and fork identities.
-- Inline and split assistant content, plus opaque unknown source.
-- Current and removed instruction entries, initial/current instruction state,
-  retired event references, and a fork-owned instruction baseline.
+- Inline and split assistant content, including timing and opaque provider data.
+- Initial, changed, and removed instructions, a nested file load, and an event
+  whose message was removed by a revert.
 - Media referenced by current rows, split/inline tool content, retained events,
-  and queued inputs. Text MIME types must not cause source omission.
-- Parent-owned job output, errors, and child references.
+  and queued inputs. Some descriptors have no stored bytes.
+- Typed shell and subagent reports, including repeated child updates and a
+  shell completion with no remaining job row.
 - Unrelated credentials, schedules, child content, jobs, and shared values that
   must not enter the selected main capture.
 
 Tests construct SQLite databases from these SQL files in private temporary
 directories. They never open installed OpenCode stores. Provider tests check
-selection, snapshots, admission, and saved retries. Separate generic SQLite
-format tests own the typed-value decoder oracle.
+selection, snapshots, admission, and saved retries. The row comparison checks
+the saved stream against the fixture's ordered SQLite rows and exact JSON and
+BLOB cell bytes. Generic SQLite format tests cover the stream grammar.
 
 `reference/main.capture.json` and its `main.native-rows.chunk-*.gz` and
 `main.capture-metadata.chunk-*.gz` files come from real spool capture of
@@ -39,10 +41,43 @@ other session bodies and unrelated global values under the source ownership
 rules. Consumers must decode the typed stream before interpreting its content;
 the compressed body is not a database file or normalized session document.
 
+## Reading the current capture
+
+| Evidence | Retained source and limits |
+| --- | --- |
+| Instruction history | `evt_instruction_initial` has a delta and no rendered text or message. `msg_instruction` and `msg_instruction_current` match their update events by ID and sequence. `instruction_state`, `instruction_entry`, and `instruction_blob` retain the initial, retired, and current values, and the removal of `api/deleted`. Read the rendered update from its recorded row. Do not use the current value for an older update. |
+| Nested instructions and revert | `msg_nested` has `metadata.instruction.paths` and matches `evt_nested`. It has the same timestamp as the next system update. `evt_nested_reverted` remains after the committed revert, but `msg_nested_reverted` is absent. The event is not a surviving message. |
+| Background shell | The two `shell` calls in `msg_split` keep their call IDs and `state.metadata.shellID`. The completion messages keep `metadata.source`, `shellID`, `jobID`, and `state`, and their inbox events keep the message IDs in `inboxID`. Only `msg_shell_saved` has a matching `job.notification_id`. The other report still has a completed status. |
+| Subagent reports | `msg_child_first` and `msg_child_next` have identical text, timestamp, and child ID, but different message IDs and sequences. Their wrapper text says `running` while `metadata.state` says `completed`. Neither has a matching job row. The retained parent-owned job for the same child is not a match by itself. |
+| Split reasoning | `msg_split` has split ordinals `0` through `6`, followed by an inline text suffix. The stored JSON at ordinal `2` has empty reasoning text, opaque provider data, and `time.created` and `time.completed` values 25 ms apart. Ordinal `3` has no JSON time. Its retained start and end events identify the same assistant message and ordinal, 3 ms apart. Ordinal `4` has no timing evidence. The part row write times and the assistant message time do not give the duration of any reasoning part. |
+| Media | `msg_user` and the terminal tool in `msg_inline` have named `media:` references that resolve to the exact stored BLOB bytes `hello` and `abc`. `msg_missing_media` has only a file descriptor, and the tool at `msg_split` ordinal `1` has another unresolved descriptor with a path-like name. The descriptors survive even when no matching BLOB exists. Missing bytes and local files outside SQLite are not recoverable from this capture. |
+
+The [pinned OpenCode history reader][history] specifies split-part order. Its
+[projector][projector] stores inbox notifications under their inbox IDs and
+removes message rows on committed revert. The [message updater][updater]
+derives instruction message IDs from event IDs and records reasoning times.
+See the [event schema][events], [instruction state writer][instruction-state], [nested file load][instructions],
+[shell notice writer][shell], [subagent notice writer][subagent], and
+[stored media types][media] for the native fields. This fixture includes
+selected retained events. It does not prove that a producer keeps those events
+in every store or that an absent job, part time, or BLOB can be recreated.
+
+[history]: https://github.com/anomalyco/opencode/blob/a6b15d33daf6ab7d35569f6d711fdb630b9f04e7/packages/core/src/session/history.ts#L90-L123
+[projector]: https://github.com/anomalyco/opencode/blob/a6b15d33daf6ab7d35569f6d711fdb630b9f04e7/packages/core/src/session/projector.ts
+[updater]: https://github.com/anomalyco/opencode/blob/a6b15d33daf6ab7d35569f6d711fdb630b9f04e7/packages/core/src/session/message-updater.ts
+[events]: https://github.com/anomalyco/opencode/blob/a6b15d33daf6ab7d35569f6d711fdb630b9f04e7/packages/schema/src/session-event.ts
+[instruction-state]: https://github.com/anomalyco/opencode/blob/a6b15d33daf6ab7d35569f6d711fdb630b9f04e7/packages/core/src/session/instruction-state.ts
+[instructions]: https://github.com/anomalyco/opencode/blob/a6b15d33daf6ab7d35569f6d711fdb630b9f04e7/packages/core/src/session/instructions.ts
+[shell]: https://github.com/anomalyco/opencode/blob/a6b15d33daf6ab7d35569f6d711fdb630b9f04e7/packages/core/src/tool/plugin/shell.ts
+[subagent]: https://github.com/anomalyco/opencode/blob/a6b15d33daf6ab7d35569f6d711fdb630b9f04e7/packages/core/src/session/subagent-completion.ts
+[media]: https://github.com/anomalyco/opencode/blob/a6b15d33daf6ab7d35569f6d711fdb630b9f04e7/packages/core/src/session/stored.ts
+
+## Rebuild the references
+
 `manifest.json` pins input, documentation, and actual wire-reference bytes.
 Tests capture the same source in two private temporary roots and compare every
 manifest field and saved gzip body with the references. Regenerate only for an
-intentional byte-contract change:
+intentional fixture or byte-contract change:
 
 ```sh
 cargo run --manifest-path crates/antiburn-cloud-capture/Cargo.toml --features cloud --locked --example write_fixture
