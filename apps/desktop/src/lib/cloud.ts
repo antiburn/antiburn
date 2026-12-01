@@ -144,7 +144,7 @@ const cloudSourceKind = (source: CloudFolder): CloudSourceKind =>
 export const cloudSourceKey = (source: CloudFolder) =>
   JSON.stringify([cloudSourceKind(source), source.path])
 /** Account-bound UI preferences, never permission to read or upload content. */
-export interface CloudDraft {
+interface CloudDraft {
   screen: CloudScreen
   folders: CloudFolder[]
 }

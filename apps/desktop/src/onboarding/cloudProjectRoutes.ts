@@ -39,7 +39,7 @@ function availableWorkspaces(snapshot: CloudViewSnapshot) {
 }
 
 /** Reject the whole selection if a destination has no workspace or no folders. */
-export function projectFolderRoutes(
+function projectFolderRoutes(
   snapshot: CloudViewSnapshot,
   groups: CloudProjectGroup[],
   destinations: string[],
@@ -55,7 +55,7 @@ export function projectFolderRoutes(
 }
 
 /** Recheck the displayed folders and workspace before sending each route. */
-export function isCurrentProjectFolderRoute(
+function isCurrentProjectFolderRoute(
   snapshot: CloudViewSnapshot,
   { id, groups, workspace }: ProjectFolderRoute,
   destinationFor: (id: string) => string,
