@@ -109,7 +109,7 @@ fn listing_scope_fences_progress_and_does_not_extend_expiration() {
             2,
             Some(&Cursor {
                 environment: "native".into(),
-                cwd: "/folder".into()
+                cwd: "/folder".into(),
             }),
             &[],
             &[],

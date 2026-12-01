@@ -387,8 +387,16 @@ fn cloud_project_groups_keep_only_registered_worktrees_in_both_git_formats() {
         .unwrap();
         assert!(output.status.success());
         let list = std::str::from_utf8(&output.stdout).unwrap();
-        let grouped =
-            worktree_context(list, '\n', &linked, &common, None, WorktreeScope::Exact).unwrap();
+        let grouped = worktree_context(
+            list,
+            '\n',
+            &linked,
+            &common,
+            None,
+            WorktreeScope::Exact,
+            &[],
+        )
+        .unwrap();
         assert!(
             worktree_context(
                 list,
@@ -397,6 +405,7 @@ fn cloud_project_groups_keep_only_registered_worktrees_in_both_git_formats() {
                 &common,
                 Some(tokio::time::Instant::now()),
                 WorktreeScope::Exact,
+                &[],
             )
             .is_none()
         );
@@ -414,9 +423,16 @@ fn cloud_project_groups_keep_only_registered_worktrees_in_both_git_formats() {
         let (_, records) = list.split_once('\n').unwrap();
         for field in ["", "bare\n"] {
             let forged = format!("worktree {}\n{field}{records}", unverified_parent.display());
-            let fallback =
-                worktree_context(&forged, '\n', &linked, &common, None, WorktreeScope::Exact)
-                    .unwrap();
+            let fallback = worktree_context(
+                &forged,
+                '\n',
+                &linked,
+                &common,
+                None,
+                WorktreeScope::Exact,
+                &[],
+            )
+            .unwrap();
             assert_eq!(fallback.main, linked.to_str().unwrap());
             assert_eq!(fallback.folders, [linked.to_str().unwrap()]);
             assert!(!fallback.complete);
@@ -650,7 +666,11 @@ fn repository_worktree_display_limit_keeps_an_observed_checkout_past_the_cap() {
     write!(list, "worktree {}\0prunable\0\0", stale.display()).unwrap();
     let add = |list: &mut String, index| {
         let name = format!("linked-{index:03}");
-        let path = root.join(&name);
+        let path = if index == 512 {
+            root.join("linked-510").join(&name)
+        } else {
+            root.join(&name)
+        };
         let registration = registrations.join(name);
         fs::create_dir(&path).unwrap();
         fs::create_dir(&registration).unwrap();
@@ -670,8 +690,16 @@ fn repository_worktree_display_limit_keeps_an_observed_checkout_past_the_cap() {
         add(&mut list, index);
     }
     let last = add(&mut list, 511);
-    let checked =
-        worktree_context(&list, '\0', &last, &common, None, WorktreeScope::Repository).unwrap();
+    let checked = worktree_context(
+        &list,
+        '\0',
+        &last,
+        &common,
+        None,
+        WorktreeScope::Repository,
+        &[],
+    )
+    .unwrap();
     assert!(checked.complete);
     assert_eq!(checked.folders.len(), 512);
     assert_eq!(checked.anchor, last.to_str().unwrap());
@@ -690,6 +718,10 @@ fn repository_worktree_display_limit_keeps_an_observed_checkout_past_the_cap() {
         &common,
         None,
         WorktreeScope::Repository,
+        &[
+            overflow.join("src").to_str().unwrap().to_owned(),
+            last.join("src").to_str().unwrap().to_owned(),
+        ],
     )
     .unwrap();
     assert!(checked.complete);
@@ -700,7 +732,13 @@ fn repository_worktree_display_limit_keeps_an_observed_checkout_past_the_cap() {
             .iter()
             .any(|path| Path::new(path) == overflow)
     );
-    assert!(checked.folders.iter().all(|path| Path::new(path) != last));
+    assert_eq!(Path::new(&checked.folders[2]), last);
+    assert!(
+        checked
+            .folders
+            .iter()
+            .all(|path| Path::new(path) != root.join("linked-510"))
+    );
 
     let plain_list = list.split_once("\0\0").unwrap().1;
     let bare_list = format!("worktree {}\0bare\0\0{plain_list}", common.display());
@@ -712,6 +750,7 @@ fn repository_worktree_display_limit_keeps_an_observed_checkout_past_the_cap() {
         &common,
         None,
         WorktreeScope::Exact,
+        &[],
     )
     .unwrap();
     assert!(!exact.complete);
@@ -745,6 +784,7 @@ fn repository_worktree_display_limit_keeps_an_observed_checkout_past_the_cap() {
     )
     .unwrap();
     let group = check_discovery(fixture.discover(Vec::new()), 1);
+    assert_eq!(Path::new(&group.path), main);
     let choices = BTreeMap::from([(group.id, true)]);
     let projects = group.projects.into_iter().collect();
     let confirm = |fixture: &mut Fixture| {
@@ -761,6 +801,26 @@ fn repository_worktree_display_limit_keeps_an_observed_checkout_past_the_cap() {
         confirm(&mut fixture).unwrap().1,
         BTreeMap::from([(observed.into(), origin.into())])
     );
+    fixture
+        .store
+        .set_session_folder_enabled(main.to_str().unwrap(), false, &[])
+        .unwrap();
+    assert!(fixture.discover(Vec::new()).groups.is_empty());
+    fixture
+        .store
+        .set_session_folder_enabled(main.to_str().unwrap(), true, &[])
+        .unwrap();
+    run_test_git(
+        &main,
+        &["config", "--local", "core.worktree", root.to_str().unwrap()],
+    );
+    assert!(matches!(
+        RequestOrigins::default().get(observed),
+        ProjectOrigin::Repository { main: None, .. }
+    ));
+    assert!(fixture.discover(Vec::new()).groups.is_empty());
+    run_test_git(&main, &["config", "--local", "--unset", "core.worktree"]);
+
     run_test_git(
         &main,
         &[
@@ -777,12 +837,13 @@ fn repository_worktree_display_limit_keeps_an_observed_checkout_past_the_cap() {
 fn repository_group_display_merge_preserves_approval_anchors() {
     for (worktree_count, path_prefix_bytes) in [(511, 20), (16, 4000)] {
         let origin = "github.com/team/merged-display";
-        let mut first = Context::repository_anchor("/first".into(), origin.into());
+        let mut first = Context::repository_anchor("/first".into(), "/first".into(), origin.into());
         first.folders.extend(
             (0..worktree_count).map(|index| format!("/{}-{index}", "x".repeat(path_prefix_bytes))),
         );
         let second_path = format!("/{}", "y".repeat(path_prefix_bytes));
-        let second = Context::repository_anchor(second_path.clone(), origin.into());
+        let second =
+            Context::repository_anchor(second_path.clone(), second_path.clone(), origin.into());
         let mut groups = BTreeMap::new();
         for context in [&first, &second] {
             add_suggestion(
@@ -790,10 +851,12 @@ fn repository_group_display_merge_preserves_approval_anchors() {
                 Suggestion {
                     environment: "native".into(),
                     cwd: context.anchor.clone(),
+                    activity_epoch: None,
                     agents: Vec::new(),
                     session_count: 0,
                 },
                 context,
+                &[],
             );
         }
         let mut group = groups.into_values().next().unwrap();
@@ -945,9 +1008,9 @@ fn origin_group_uses_one_observed_checkout_per_source_and_requires_explicit_choi
             .unwrap(),
         )
         .unwrap();
-    for (id, agent, cwd) in [
-        ("local", "opencode", &nested),
-        ("other", "codex", &separate),
+    for (id, agent, cwd, activity) in [
+        ("local", "opencode", &nested, 100),
+        ("other", "codex", &separate, 200),
     ] {
         fixture
             .store
@@ -955,8 +1018,8 @@ fn origin_group_uses_one_observed_checkout_per_source_and_requires_explicit_choi
             .execute(
                 "INSERT INTO session(environment_key,agent,session_id,source_kind,source_label,cwd,
                      first_seen_at,last_seen_at,updated_at_epoch)
-                 VALUES('native',?1,?2,'providerDb',?2,?3,'synthetic','synthetic',1)",
-                [agent, id, cwd.to_str().unwrap()],
+                 VALUES('native',?1,?2,'providerDb',?2,?3,'synthetic','synthetic',?4)",
+                rusqlite::params![agent, id, cwd.to_str().unwrap(), activity],
             )
             .unwrap();
     }
@@ -973,9 +1036,9 @@ fn origin_group_uses_one_observed_checkout_per_source_and_requires_explicit_choi
     assert_eq!(
         group.folder_paths,
         [
+            separate,
             linked,
             main.to_str().unwrap(),
-            separate,
             unobserved.to_str().unwrap(),
         ]
     );

@@ -91,6 +91,14 @@ impl ListingLookups {
         self
     }
 
+    pub(super) fn with_recent_cwds(mut self, recent_cwds: Arc<[String]>) -> Self {
+        self.worktrees = Arc::new(ListingWorktrees {
+            recent_cwds,
+            ..ListingWorktrees::default()
+        });
+        self
+    }
+
     /// Inspect native paths only. A deferred path has no cached result.
     pub(super) fn context(&mut self, environment: &str, path: &str) -> Context {
         if environment != "native" {
@@ -189,7 +197,11 @@ fn inspect_context(
         })
         .unwrap_or(ProjectOrigin::Incomplete)
     }) {
-        ProjectOrigin::Repository(checkout, origin) => {
+        ProjectOrigin::Repository {
+            checkout,
+            main,
+            origin,
+        } => {
             let context = filesystem_before(&checkout, deadline, move |path| {
                 context_before(
                     "native",
@@ -201,7 +213,13 @@ fn inspect_context(
             });
             // The origin proof already checks this checkout and its registration.
             // A failed display lookup cannot invalidate that proof.
-            match context.filter(|context| context.is_repository && context.anchor == checkout) {
+            match context.filter(|context| {
+                context.is_repository
+                    && context.anchor == checkout
+                    && main
+                        .as_ref()
+                        .map_or(context.complete, |main| main == &context.main)
+            }) {
                 Some(mut context) => {
                     if !context.complete {
                         context.folders = vec![checkout];
@@ -211,7 +229,11 @@ fn inspect_context(
                     context.origin = Some(origin);
                     context
                 }
-                None => Context::repository_anchor(checkout, origin),
+                None => match main {
+                    Some(main) => Context::repository_anchor(checkout, main, origin),
+                    // Folder access must cover the primary path as well as the anchor.
+                    None => Context::unavailable(&checkout, false),
+                },
             }
         }
         ProjectOrigin::Plain => {

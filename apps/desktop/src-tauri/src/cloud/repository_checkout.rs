@@ -9,11 +9,27 @@ use std::{collections::BTreeMap, sync::Arc};
 #[cfg(unix)]
 type ConfigDigest = [u8; 32];
 #[cfg(unix)]
-type ParsedOrigins = BTreeMap<ConfigDigest, Option<RepositoryOrigin>>;
+type ParsedOrigins = BTreeMap<ConfigDigest, OriginConfig>;
 #[cfg(unix)]
-type ParsedOrigin = (ConfigDigest, Option<RepositoryOrigin>);
+type ParsedOrigin = (ConfigDigest, OriginConfig);
 #[cfg(unix)]
 const MAX_CACHED_ORIGINS: usize = 64;
+
+#[cfg(unix)]
+#[derive(Clone)]
+struct OriginConfig {
+    origin: Option<RepositoryOrigin>,
+    primary_worktree: PrimaryWorktree,
+    has_include: bool,
+}
+
+#[cfg(unix)]
+#[derive(Clone)]
+enum PrimaryWorktree {
+    Checkout,
+    Bare,
+    Unknown,
+}
 
 /// Keep a plain directory separate from a directory whose Git proof failed.
 #[derive(Debug, PartialEq, Eq)]
@@ -25,6 +41,8 @@ pub(super) enum CheckoutOrigin {
     },
     UnverifiedGit,
 }
+
+type CheckoutWithPrimary = (CheckoutOrigin, Option<PathBuf>);
 
 /// Reuse only parsed origins within one request. Each lookup verifies the
 /// checkout and reads current bounded config bytes, including on a cache hit.
@@ -40,10 +58,16 @@ impl CheckoutOriginCache {
     /// Return fresh local checkout evidence without retaining paths, raw config,
     /// or permission to upload in the cache.
     pub(super) async fn lookup(&mut self, cwd: &Path) -> CheckoutOrigin {
+        self.lookup_with_primary(cwd).await.0
+    }
+
+    /// Also return the primary path from the verified Git metadata. Listing
+    /// callers still check access to that path before displaying the checkout.
+    pub(super) async fn lookup_with_primary(&mut self, cwd: &Path) -> CheckoutWithPrimary {
         #[cfg(unix)]
         {
             let Some((result, parsed)) = unix::lookup(cwd, Arc::clone(&self.origins)).await else {
-                return CheckoutOrigin::UnverifiedGit;
+                return (CheckoutOrigin::UnverifiedGit, None);
             };
             if let Some((digest, origin)) = parsed {
                 let origins = Arc::make_mut(&mut self.origins);
@@ -61,7 +85,7 @@ impl CheckoutOriginCache {
         #[cfg(not(unix))]
         {
             let _ = cwd;
-            CheckoutOrigin::UnverifiedGit
+            (CheckoutOrigin::UnverifiedGit, None)
         }
     }
 }
@@ -94,6 +118,8 @@ mod unix {
     const MAX_POINTER_BYTES: usize = 8192;
     const MAX_CONFIG_BYTES: usize = 64 * 1024;
     const MAX_FETCH_OUTPUT: usize = 4097;
+    // Git prints a full key for each entry, even when the config uses a section header.
+    const MAX_ORIGIN_CONFIG_OUTPUT: usize = 5 * MAX_CONFIG_BYTES;
     const LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
     static LOOKUP_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
@@ -137,7 +163,7 @@ mod unix {
     pub(super) async fn lookup(
         cwd: &Path,
         origins: Arc<ParsedOrigins>,
-    ) -> Option<(CheckoutOrigin, Option<ParsedOrigin>)> {
+    ) -> Option<(CheckoutWithPrimary, Option<ParsedOrigin>)> {
         let deadline = Instant::now() + LOOKUP_TIMEOUT;
         let cwd = cwd.to_owned();
         // Let in-flight filesystem work finish with its permit held if the
@@ -156,9 +182,9 @@ mod unix {
         cwd: &Path,
         origins: &ParsedOrigins,
         deadline: Instant,
-    ) -> Option<(CheckoutOrigin, Option<ParsedOrigin>)> {
+    ) -> Option<(CheckoutWithPrimary, Option<ParsedOrigin>)> {
         let Some(first) = checkout_snapshot(cwd, deadline).await.ok()? else {
-            return Some((CheckoutOrigin::Plain, None));
+            return Some(((CheckoutOrigin::Plain, None), None));
         };
         if let Some(config) = &first.worktree_config
             && !worktree_config_preserves_origin(&config.bytes, deadline).await
@@ -166,23 +192,27 @@ mod unix {
             return None;
         }
         let mut parsed = None;
-        let origin = if let Some(config) = &first.config {
-            if first.git_path == first.common_path
-                && !primary_worktree_config(&config.bytes, deadline).await
-            {
-                return None;
-            }
+        let config = if let Some(config) = &first.config {
             let digest = Sha256::digest(&config.bytes).into();
-            if let Some(origin) = origins.get(&digest) {
-                origin.clone()
+            if let Some(config) = origins.get(&digest) {
+                config.clone()
             } else {
-                let origin = fetch_origin(&config.bytes, deadline).await?;
-                parsed = Some((digest, origin.clone()));
-                origin
+                let config = origin_config(&config.bytes, deadline).await?;
+                parsed = Some((digest, config.clone()));
+                config
             }
         } else {
-            None
+            OriginConfig {
+                origin: None,
+                primary_worktree: PrimaryWorktree::Checkout,
+                has_include: false,
+            }
         };
+        if first.git_path == first.common_path
+            && !matches!(config.primary_worktree, PrimaryWorktree::Checkout)
+        {
+            return None;
+        }
         if checkout_snapshot(cwd, deadline)
             .await
             .ok()
@@ -192,11 +222,23 @@ mod unix {
         {
             return None;
         }
+        let primary = match config.primary_worktree {
+            PrimaryWorktree::Checkout
+                if !config.has_include && first.common_path.ends_with(".git") =>
+            {
+                first.common_path.parent().map(Path::to_owned)
+            }
+            PrimaryWorktree::Bare if !config.has_include => Some(first.common_path),
+            _ => None,
+        };
         Some((
-            CheckoutOrigin::Verified {
-                checkout: first.path,
-                origin,
-            },
+            (
+                CheckoutOrigin::Verified {
+                    checkout: first.path,
+                    origin: config.origin,
+                },
+                primary,
+            ),
             parsed,
         ))
     }
@@ -443,22 +485,6 @@ mod unix {
         }
     }
 
-    /// Reject a bare repository or a configured work tree override at `.git`.
-    /// These options can make the parent directory differ from the checkout.
-    async fn primary_worktree_config(bytes: &[u8], deadline: Instant) -> bool {
-        let Some(output) = read_config(
-            bytes,
-            &["--get-regexp", "^core\\.(bare|worktree)$"],
-            1024,
-            deadline,
-        )
-        .await
-        else {
-            return false;
-        };
-        output.is_empty() || matches!(output.as_slice(), b"core.bare\nfalse\0")
-    }
-
     /// Check any local file, even if the common config does not enable it.
     /// An include can hide an origin override and is not safe to follow here.
     async fn worktree_config_preserves_origin(bytes: &[u8], deadline: Instant) -> bool {
@@ -476,15 +502,57 @@ mod unix {
         .is_some_and(|output| output.is_empty())
     }
 
-    async fn fetch_origin(bytes: &[u8], deadline: Instant) -> Option<Option<RepositoryOrigin>> {
+    /// Parse the origin and primary worktree flags in one Git config read.
+    /// A bare repository or an override does not prove the parent of `.git`.
+    async fn origin_config(bytes: &[u8], deadline: Instant) -> Option<OriginConfig> {
         let output = read_config(
             bytes,
-            &["--get-all", "remote.origin.url"],
-            MAX_FETCH_OUTPUT,
+            &[
+                "--get-regexp",
+                "^(remote\\.origin\\.url|core\\.(bare|worktree)|include\\.path|includeif\\..*\\.path)$",
+            ],
+            MAX_ORIGIN_CONFIG_OUTPUT,
             deadline,
         )
         .await?;
-        Some(RepositoryOrigin::from_fetch_urls(&output))
+        let mut fetch_entries = output.split_inclusive(|&byte| byte == 0).filter(|entry| {
+            entry.starts_with(b"remote.origin.url\n") || *entry == b"remote.origin.url\0"
+        });
+        let fetch_bytes = fetch_entries
+            .clone()
+            .map(|entry| {
+                entry
+                    .strip_prefix(b"remote.origin.url\n")
+                    .map_or(1, <[u8]>::len)
+            })
+            .sum::<usize>();
+        if fetch_bytes > MAX_FETCH_OUTPUT {
+            return None;
+        }
+        let origin = fetch_entries
+            .next()
+            .filter(|_| fetch_entries.next().is_none())
+            .and_then(|entry| entry.strip_prefix(b"remote.origin.url\n"))
+            .and_then(RepositoryOrigin::from_fetch_urls);
+        let mut core_entries = output
+            .split_inclusive(|&byte| byte == 0)
+            .filter(|entry| entry.starts_with(b"core."));
+        let primary_worktree = match core_entries.next() {
+            None => PrimaryWorktree::Checkout,
+            Some(b"core.bare\nfalse\0") if core_entries.next().is_none() => {
+                PrimaryWorktree::Checkout
+            }
+            Some(b"core.bare\ntrue\0") if core_entries.next().is_none() => PrimaryWorktree::Bare,
+            _ => PrimaryWorktree::Unknown,
+        };
+        let has_include = output
+            .split(|&byte| byte == 0)
+            .any(|entry| entry.starts_with(b"include.") || entry.starts_with(b"includeif."));
+        Some(OriginConfig {
+            origin,
+            primary_worktree,
+            has_include,
+        })
     }
 
     /// Let Git parse the already bounded bytes. Do not permit ambient config,
@@ -595,6 +663,42 @@ mod tests {
                 origin: None
             }
         );
+    }
+
+    #[tokio::test]
+    async fn linked_checkout_keeps_a_bare_primary_named_dot_git() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        let bare = root.join(".git");
+        async_fs::create_dir(&bare).await.unwrap();
+        git(&bare, &["init", "--bare", "--quiet"]).await;
+        git(&bare, &["config", "--local", "remote.origin.url", ORIGIN]).await;
+        let linked = root.join("linked");
+        async_fs::create_dir(&linked).await.unwrap();
+        let marker = linked.join(".git");
+        let registration = bare.join("worktrees/linked");
+        async_fs::create_dir_all(&registration).await.unwrap();
+        async_fs::write(&marker, format!("gitdir: {}\n", registration.display()))
+            .await
+            .unwrap();
+        async_fs::write(
+            registration.join("gitdir"),
+            format!("{}\n", marker.display()),
+        )
+        .await
+        .unwrap();
+        async_fs::write(registration.join("commondir"), "../..\n")
+            .await
+            .unwrap();
+        async_fs::write(registration.join("HEAD"), "ref: refs/heads/synthetic\n")
+            .await
+            .unwrap();
+
+        let (origin, primary) = CheckoutOriginCache::default()
+            .lookup_with_primary(&linked)
+            .await;
+        assert_origin(origin, &linked, ORIGIN_LABEL);
+        assert_eq!(primary.as_deref(), Some(bare.as_path()));
     }
 
     #[tokio::test]

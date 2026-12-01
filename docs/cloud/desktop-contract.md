@@ -413,8 +413,12 @@ The list limit does not block approval of a verified checkout or restrict
 which checkouts of that remote can sync under the saved rule.
 
 The project list uses cached local session metadata from all discovered agents.
-It can show projects for agents that cannot upload. By default, folder rows
-show indexed local sessions. For an approved row in one verified workspace,
+Within each page, Desktop checks folders with the latest indexed session
+activity first. For a repository, Desktop checks worktrees that contain
+recent session folders first. It uses Git's list order for worktrees without
+an activity hint. The list can also show projects for agents that cannot
+upload. By default, folder rows show indexed local sessions. For an approved
+row in one verified workspace,
 Settings can instead show `N sessions found` from sync discovery. That count
 includes only sessions assigned to the row's saved rules. It is not a total or
 a count of new uploads. A session without one verified rule does not add to a
