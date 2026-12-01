@@ -266,18 +266,15 @@ them in memory. Only the OS keyring stores rotating refresh
 tokens. There is no plaintext or database fallback. The connection has a fixed
 one-year deadline. Refresh does not extend that deadline.
 
-A single Cloud blocking-work permit admits synchronous keyring, SQLite, source,
-state-file, and short HTTP operations before they enter Tokio's blocking pool.
-Ordinary requests fail clearly as busy without starting work. Cleanup waits
-asynchronously for the permit. Sign-out and browser cancellation invalidate
-their account or browser generation before waiting. A local reset invalidates
-late work only after it succeeds. A busy connection attempt
-does not invalidate the pending browser attempt. An admitted connection attempt
-cannot replace a newer cancellation while it waits for a blocking worker.
-An awaiting caller cannot release a permit still owned by running work.
-Cloud table initialization runs lazily in that worker before table access, not
-during UI startup. Failed initialization remains retryable and does not hide
-credential cleanup.
+Desktop bounds synchronous Cloud work before it enters Tokio's blocking pool.
+Workspace and folder reads can run while a save or scan is in progress.
+Credential changes and folder policy writes keep their required order.
+Sign-out and browser cancellation invalidate the earlier account or browser
+generation before waiting for cleanup. A request that has lost its account or
+browser attempt cannot replace newer state. A local reset invalidates late work
+after it succeeds. Cloud tables initialize before the first operation that
+needs them. A failed initialization can be retried and does not hide credential
+cleanup.
 
 Loopback accept, read, write, cancellation polling, and expiry use Tokio async I/O
 outside the controller mutex and blocking-work permit. The existing HTTP transport
@@ -363,13 +360,14 @@ storage limit. It also keeps accepted receipts and deletion markers for the
 same resource, account, and workspace.
 
 Sign-in, source access, and the legacy local **Upload sessions** preference do
-not grant upload consent. Use **Start syncing** to approve the first folder
-choices. Use **Sync now** to approve later choices in Settings. Onboarding can
-approve folders for more than one workspace in one action. Desktop saves each
-workspace separately and checks whether it saved the exact folders. A failed
-route stays selected for retry. Settings saves one workspace at a time.
-To change a verified saved folder's destination, choose the new workspace and
-select **Sync now**. Desktop removes the old rule before it approves the new one.
+not grant upload consent. In onboarding, choose where to sync each folder and
+select **Start syncing**. You can change a saved choice there. Desktop saves
+each workspace separately and checks the exact folders in each result.
+Settings shows a change as soon as you confirm it. If Desktop cannot save it,
+Settings shows the last confirmed choice and what to do next. A failed
+onboarding choice stays selected for retry.
+To move a folder, choose and confirm the new workspace. Desktop removes the old
+rule before it approves the new one.
 This does not move sessions already in Cloud. The new rule may upload older local
 sessions. If Desktop confirms the removal but cannot save the new rule, the old
 rule stays off. Choose a workspace to start syncing the folder again.
@@ -553,8 +551,10 @@ still publishes `storage_unavailable` when it cannot read saved files. Last-know
 values must match the current account, destination, and service.
 **Upload sessions to Antiburn Cloud** pauses or resumes uploads to every
 destination on this device. Before the first folder approval, Settings shows the
-folder choices without a device switch. The switch does not change folder
-approval or start a retry.
+folder choices without a device switch. The switch shows the requested choice
+while Desktop applies it. Pause stops new upload work as soon as Desktop
+receives the request. Resume uses the current connection and does not change
+folder approval or start a retry.
 Folder changes while the device is paused do not resume uploads. On upgrade,
 an old workspace pause starts the device switch off. The old workspace pause
 stays in force until that workspace is reviewed, because it can also mean the
@@ -572,16 +572,15 @@ The scan skips sessions when the accepted receipt matches their current version.
 Desktop keeps deletion markers, existing jobs and bytes, and upload retry delays.
 The scan does not resume paused uploads or retry failed jobs. Starting a scan
 does not confirm any uploads. While Desktop runs, scheduled sync continues with
-Settings closed. It skips matching receipts, reads sources in bounded pages,
-and uses one blocking Cloud worker. When it reaches the last discovery page, it
+Settings closed. It skips matching receipts and reads sources in bounded pages.
+When it reaches the last discovery page, it
 sets the next discovery time 60 seconds ahead. After an
 upgrade, an unchanged Claude, Codex, or Pi file can be offered again if its
 receipt uses the old observation format. That receipt does not prove a match with
 `file-generation-v1`, so the re-offer can require more capture and transfer work.
-Desktop lets one scan request wait up to five seconds for its Cloud worker.
-If the worker stays busy, the request does not start. Try again when the
-worker is free. Before scheduling, Desktop checks the account, upload controls,
-and saved folder policy again.
+If the same scan is already active, Desktop reports its progress. Before
+scheduling a new scan, Desktop checks the account, upload controls, and saved
+folder policy again.
 The full scan starts at the first retained source key and reads bounded pages.
 The desktop activity date range does not limit this scan. When the Claude
 metadata read budget or OpenCode content check budget is reached, the scan

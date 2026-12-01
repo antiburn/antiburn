@@ -3,11 +3,12 @@ import { projectBinding, uploadActionError, type CloudViewSnapshot } from "./clo
 
 type SyncControlResult = "requested" | "stopped" | { error: string }
 
-/** Keep device changes in order without making them wait for a scan. */
+/** Send Pause immediately. Resume waits for the last Pause on this connection. */
 export function createSyncControl({
   getPort,
   getSnapshot,
   generation,
+  authority,
   policyRevision,
   publish,
   receive,
@@ -15,12 +16,14 @@ export function createSyncControl({
   getPort: () => CloudPort["ongoing"]
   getSnapshot: () => CloudViewSnapshot
   generation: () => number | undefined
+  authority: () => number
   policyRevision: () => number
   publish: (patch: Partial<CloudViewSnapshot>) => void
   receive: (status: CloudOngoingStatus) => void
 }) {
   let pending: { generation: number; pauseRequested: boolean } | undefined
-  let deviceChange: { generation: number; result: Promise<SyncControlResult> } | undefined
+  let deviceIntent = 0
+  let devicePause: { authority: number; result: Promise<SyncControlResult> } | undefined
   return async (
     action: (port: NonNullable<CloudPort["ongoing"]>) => Promise<CloudOngoingStatus | void>,
     {
@@ -40,23 +43,30 @@ export function createSyncControl({
     if (pause !== undefined) {
       const binding = projectBinding(view.cloud, true)
       if (!binding) return "stopped"
+      const connection = authority()
+      const intent = ++deviceIntent
+      const grant = view.cloud.grantId
       const current = () => {
-        const latest = projectBinding(getSnapshot().cloud, true)
+        const cloud = getSnapshot().cloud
+        const latest = projectBinding(cloud, true)
         return (
-          started === generation() &&
+          connection === authority() &&
+          intent === deviceIntent &&
           latest?.accountId === binding.accountId &&
-          latest.destinationId === binding.destinationId
+          latest.destinationId === binding.destinationId &&
+          cloud.grantId === grant
         )
       }
+      const visible = () => started === generation() && current()
       const apply = async (): Promise<SyncControlResult> => {
         if (!current()) return "stopped"
         if (pause && pending?.generation === started) pending.pauseRequested = true
         const revision = policyRevision()
         const previousEnabled = getSnapshot().deviceUploadEnabled
-        publish({ uploadActionError: null })
+        if (visible()) publish({ uploadActionError: null })
         try {
           const status = await action(port)
-          if (!current()) return "stopped"
+          if (!visible()) return "stopped"
           if (status && revision === policyRevision()) receive(status)
           else if (
             status?.deviceUploadEnabled !== undefined &&
@@ -65,16 +75,18 @@ export function createSyncControl({
             publish({ deviceUploadEnabled: status.deviceUploadEnabled })
           return "requested"
         } catch (error) {
-          if (!current()) return "stopped"
+          if (!visible()) return "stopped"
           const message = uploadActionError(error, false, false)
           publish({ uploadActionError: message })
           return { error: message }
         }
       }
-      const previous = deviceChange?.generation === started ? deviceChange.result : undefined
-      const result = previous ? previous.then(apply) : apply()
-      deviceChange = { generation: started, result }
-      return result
+      if (pause) {
+        const result = apply()
+        devicePause = { authority: connection, result }
+        return result
+      }
+      return devicePause?.authority === connection ? devicePause.result.then(apply) : apply()
     }
     if (view.busy || pending?.generation === started) return "stopped"
     const operation = { generation: started, pauseRequested: false }

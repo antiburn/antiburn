@@ -162,8 +162,8 @@ export function SessionsStepSettings({
     cloudSession.getSnapshot,
   )
   const [uploadIntent, setUploadIntent] = useState<{
-    accountId: string | undefined
-    destinationId: string | undefined
+    authority: number
+    grantId: string | undefined
     enabled: boolean
   }>()
   const cloudUnavailable = !cloud.cloud.authEnabled || !cloud.cloud.captureEnabled
@@ -177,8 +177,8 @@ export function SessionsStepSettings({
   )
   const pendingUploadIntent =
     uploadIntent &&
-    uploadIntent.accountId === cloud.cloud.identity?.id &&
-    uploadIntent.destinationId === cloud.cloud.destination?.id
+    uploadIntent.authority === cloudSession.deviceUploadAuthority() &&
+    uploadIntent.grantId === cloud.cloud.grantId
       ? uploadIntent
       : undefined
   const deviceUploadsEnabled =
@@ -255,8 +255,8 @@ export function SessionsStepSettings({
                   checked={deviceUploadsEnabled}
                   onChange={(next) => {
                     const intent = {
-                      accountId: cloud.cloud.identity?.id,
-                      destinationId: cloud.cloud.destination?.id,
+                      authority: cloudSession.deviceUploadAuthority(),
+                      grantId: cloud.cloud.grantId,
                       enabled: next,
                     }
                     setUploadIntent(intent)

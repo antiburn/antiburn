@@ -71,13 +71,64 @@ it("applies repeated device upload choices in order without blocking workspace r
     expect(port.workspaces).toHaveBeenCalledTimes(initialReads + 1)
 
     finishPause()
-    expect(await pause).toBe(true)
+    expect(await pause).toBe(false)
     expect(await resume).toBe(true)
     expect(ongoing.setEnabled).toHaveBeenNthCalledWith(2, true, {
       accountId: "synthetic-account",
       destinationId: "synthetic-personal",
     })
     expect(session.getSnapshot().deviceUploadEnabled).toBe(true)
+  } finally {
+    stop()
+  }
+})
+
+it("sends Pause immediately and keeps it in flight when Settings closes", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  let finishResume!: () => void
+  let finishPause!: () => void
+  ongoing.setEnabled.mockImplementation(
+    (enabled) =>
+      new Promise((resolve) => {
+        const finish = () => resolve(ongoingStatus({ deviceUploadEnabled: enabled }))
+        if (enabled) finishResume = finish
+        else finishPause = finish
+      }),
+  )
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(vi.fn())
+  await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
+  const resume = session.controlSync(false)
+  const pause = session.controlSync(true)
+  expect(ongoing.setEnabled).toHaveBeenNthCalledWith(2, false)
+  stop()
+  finishResume()
+  finishPause()
+  await Promise.all([resume, pause])
+  expect(ongoing.setEnabled).toHaveBeenCalledTimes(2)
+})
+
+it("does not resume uploads after reconnecting to the same account and workspace", async () => {
+  const { port, ongoing, emit } = cloudProjectFixture()
+  let finishPause!: () => void
+  ongoing.setEnabled.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finishPause = () => resolve(ongoingStatus({ deviceUploadEnabled: false }))
+      }),
+  )
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
+    const pause = session.controlSync(true)
+    const resume = session.controlSync(false)
+    emit({ status: "reauth_required" })
+    emit({ status: "signed_in" })
+    finishPause()
+    await pause
+    expect(await resume).toBe(false)
+    expect(ongoing.setEnabled).toHaveBeenCalledExactlyOnceWith(false)
   } finally {
     stop()
   }
