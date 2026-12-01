@@ -1879,6 +1879,9 @@ fn discover_project_preview(
         let source = Path::new(&root.path);
         let candidates = match root.source_kind {
             SourceKind::ClaudeJsonl => antiburn_cloud_capture::preview_claude(source, &limits),
+            SourceKind::CodexJsonl => {
+                super::file_sources::preview_codex(source, &limits, deadline.into_std(), current)
+            }
             SourceKind::OpenCodeSqliteV2 => {
                 antiburn_cloud_capture::discover_opencode_page(source, None, &limits)
                     .map(|page| page.candidates)

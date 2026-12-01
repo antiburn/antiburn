@@ -388,8 +388,8 @@ fn cloud_execution_http_retry_after_accepts_dates_and_bounds_untrusted_waits() {
                 (&origin, None),
                 Route::Capabilities,
                 &(),
-                &|| true,
-                &|| true,
+                (&|| true, &|| true),
+                || Ok(()),
             )
             .unwrap();
         match range {
@@ -414,8 +414,8 @@ fn cloud_execution_http_status_queries_frozen_plan_without_json_body() {
             &serde_json::json!({
                 "plan_id": "plan-one", "manifest_sha256": "a".repeat(64),
             }),
-            &|| true,
-            &|| true,
+            (&|| true, &|| true),
+            || Ok(()),
         )
         .unwrap();
     let request = server.join().unwrap();
@@ -604,8 +604,8 @@ fn cloud_execution_http_rechecks_account_and_generation_before_sending_bearer() 
             ("http://127.0.0.1:1", None),
             Route::Reserve,
             &(),
-            &|| true,
-            &|| false
+            (&|| true, &|| false),
+            || Ok(()),
         ),
         Err(antiburn_cloud_capture::TransportError::Unauthorized)
     ));
@@ -617,10 +617,31 @@ fn cloud_execution_http_rechecks_account_and_generation_before_sending_bearer() 
             ("http://127.0.0.1:1", None),
             Route::Reserve,
             &(),
-            &|| true,
-            &|| true
+            (&|| true, &|| true),
+            || Ok(()),
         ),
         Err(antiburn_cloud_capture::TransportError::Unauthorized)
+    ));
+}
+
+#[test]
+fn cloud_execution_http_checks_source_before_dispatch() {
+    use super::super::upload::Route;
+    use antiburn_cloud_capture::TransportError;
+
+    let directory = tempfile::tempdir().unwrap();
+    let origin = "http://127.0.0.1:1";
+    let mut engine = connected(directory.path(), origin);
+    assert!(matches!(
+        engine.capture_request(
+            &identity(),
+            (origin, None),
+            Route::Reserve,
+            &(),
+            (&|| true, &|| true),
+            || Err(TransportError::Rejected),
+        ),
+        Err(TransportError::Rejected)
     ));
 }
 
@@ -638,8 +659,8 @@ fn cloud_execution_http_changed_origin_rejects_saved_work_before_auth_or_upload(
             (original, None),
             Route::Reserve,
             &(),
-            &|| true,
-            &|| true
+            (&|| true, &|| true),
+            || Ok(()),
         ),
         Err(antiburn_cloud_capture::TransportError::Unauthorized)
     ));

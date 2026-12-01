@@ -513,6 +513,11 @@ use native ID order, not session dates. Before opening any session file, each
 Codex or Pi page indexes at most 4,096 directory entries. It descends at most
 three levels for Codex and one for Pi. Later folder pages add cached project
 suggestions. They do not scan all provider history.
+Automatic Codex discovery checks the origin in the first owned rollout header
+and any exclusions from the owning Codex state's supported schema. It skips
+internal and spawned threads without marking the listing partial. Missing
+state and recognized legacy schemas use the available header and state evidence.
+Unreadable or unsupported state defers that root.
 Claude folder checks share a 64 MiB budget for uncached metadata reads. The
 first uncached transcript can use up to 128 MiB on its own. Evidence that does
 not fit the remaining budget makes the result partial.
@@ -775,8 +780,23 @@ the saved job against the files it pins before reservation. A changed file canno
 receipt for the previous version. If the spool proves it stopped before
 reservation, Desktop retires the new job or clears its verified empty
 capacity-retry entry. Desktop offers the new version on a normal scan.
-Saved bytes from older builds can still upload. Their old file observation
-does not prove a match with the current file generation.
+Older queued Codex captures must pass the same origin check on the saved
+transcript header before transfer. Desktop rechecks native Codex state before
+reservation, transfer, and finalization. A temporary state database lock delays
+the upload and schedules another check. Desktop also waits if a state
+database it previously observed for uploads disappears. If the database is
+present but has no record for the thread, Desktop waits for Codex to record it.
+For a root with no observed state database, Desktop requires access to the configured sessions
+directory and checks the rollout header. Desktop
+removes verified empty entries for excluded captures and keeps their saved
+payloads in a private holding directory outside the active queue. It can
+finish this local work after sign-out. The holding directory is limited to
+512 entries and 2 GiB of spool capacity. If a move fails, Desktop keeps the
+capture excluded and retries the move later while eligible uploads continue.
+Excluded jobs prevent duplicate admission without using active job slots.
+Deliberate exclusions do not count as recovery work. Retry can
+recheck an unverifiable saved capture. An eligible saved capture keeps its
+original ID, bytes, and plan across resume.
 Jobs bind the approved tree used for admission, not unrelated folders in the
 same provider store. Removing an unrelated folder does not fence the job.
 Retry can replace only a present, verified empty capture that has no reservation.

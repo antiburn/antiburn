@@ -208,10 +208,11 @@ impl BackfillProgress {
     ) -> Result<(), &'static str> {
         self.transfers.retain(|_, transfer| transfer.accepted);
         for entry in entries {
-            let Some(job) = jobs
-                .iter()
-                .find(|job| job.identity == entry.identity && job.allowed(policy))
-            else {
+            let Some(job) = jobs.iter().find(|job| {
+                job.identity == entry.identity
+                    && job.state != JobState::CodexExcluded
+                    && job.allowed(policy)
+            }) else {
                 continue;
             };
             if entry.state != CaptureState::Cancelled {

@@ -18,6 +18,7 @@ use std::io::{Read, Seek};
 use std::path::Path;
 
 const MAX_DIRECTORY_FILES: usize = 132;
+const CODEX_EXCLUSIONS: &str = ".codex-excluded";
 
 /// Match the job's observation to the same descriptors used for capture.
 fn verify_file_generation(expected: Option<&str>, pins: &[Metadata]) -> Result<()> {
@@ -251,12 +252,23 @@ impl Spool {
                     count,
                 )
             }
-            CandidateSource::Codex(source) | CandidateSource::Pi(source) => {
-                let (file, pinned) = source.pin(&self.limits)?;
+            CandidateSource::Codex(source, _) | CandidateSource::Pi(source) => {
+                let (mut file, pinned) = source.pin(&self.limits)?;
                 verify_file_generation(
                     transport.expected_file_generation(),
                     std::slice::from_ref(&pinned),
                 )?;
+                if let CandidateSource::Codex(_, Some(policy)) = &candidate.source {
+                    crate::codex::read_header(
+                        &mut file,
+                        candidate.native_session_id(),
+                        Some(*policy),
+                    )?;
+                    if !same_source(&pinned, &file.metadata()?) {
+                        return Err(Error::FileGenerationChanged);
+                    }
+                    file.rewind()?;
+                }
                 let size = pinned.len();
                 (PreparedSource::HeaderFile { file, pinned }, size, 1)
             }
@@ -408,6 +420,45 @@ impl Spool {
         }
     }
 
+    /// Apply the host's Codex policy to the first header of the frozen capture.
+    ///
+    /// Verify the exact saved identity and compressed digest before decoding.
+    /// Read no live rollout and make no transfer or state change.
+    pub fn check_saved_codex_header(
+        &self,
+        identity: &CaptureIdentity,
+        policy: CodexHeaderPolicy,
+    ) -> Result<()> {
+        identity.validate()?;
+        let native_id = identity
+            .source_id
+            .split_once('/')
+            .and_then(|(_, key)| key.strip_prefix("codex/"))
+            .filter(|id| safe_id(id))
+            .ok_or(Error::InvalidIdentity)?;
+        let name = &identity.capture_id;
+        let directory = self.root.open_dir(name)?;
+        let entry = self.read_directory_entry(&directory, name)?;
+        if entry.identity != *identity {
+            return Err(Error::IdentityMismatch);
+        }
+        let stream = entry
+            .manifest
+            .as_ref()
+            .and_then(|manifest| manifest.streams.first())
+            .filter(|stream| stream.stream_id == "transcript" && stream.schema == "codex-jsonl")
+            .ok_or(Error::CorruptSpool)?;
+        let chunk = stream.chunks.first().ok_or(Error::CorruptSpool)?;
+        let key = ChunkKey {
+            stream_id: stream.stream_id.clone(),
+            index: 0,
+        };
+        let file = self.checked_part(&directory, &key, chunk)?;
+        let mut reader = flate2::read::GzDecoder::new(file.take(chunk.compressed_bytes));
+        crate::codex::read_header(&mut reader, native_id, Some(policy))?;
+        Ok(())
+    }
+
     /// Reconcile and send at most one independently compressed saved chunk.
     ///
     /// A turn negotiates only when no plan is saved, validates the saved plan,
@@ -529,6 +580,64 @@ impl Spool {
             self.release_accepted_bytes(&entry.identity.capture_id)?;
         }
         Ok(confirmed)
+    }
+
+    /// Retire a capture after the host durably excludes it from Codex sync.
+    /// Preserve saved bytes and reservations outside the active queue.
+    pub fn retire_excluded_codex(&mut self, identity: &CaptureIdentity) -> Result<()> {
+        identity.validate()?;
+        if !identity
+            .source_id
+            .split_once('/')
+            .is_some_and(|(_, key)| key.strip_prefix("codex/").is_some_and(safe_id))
+        {
+            return Err(Error::InvalidIdentity);
+        }
+        let name = &identity.capture_id;
+        let directory = self.root.open_dir(name)?;
+        let entry = self.read_directory_entry(&directory, name)?;
+        if entry.identity != *identity {
+            return Err(Error::IdentityMismatch);
+        }
+        if entry.state == CaptureState::Accepted {
+            return Err(Error::AlreadyAccepted);
+        }
+        if entry.state == CaptureState::Preparing
+            && entry.reservation_id.is_none()
+            && entry.manifest.is_none()
+            && directory.names(2)? == ["record.json"]
+        {
+            return self.cancel(identity);
+        }
+
+        let archive = match self.root.open_dir(CODEX_EXCLUSIONS) {
+            Ok(directory) => directory,
+            Err(Error::Io(std::io::ErrorKind::NotFound)) => {
+                self.root.create_dir(CODEX_EXCLUSIONS)?
+            }
+            Err(error) => return Err(error),
+        };
+        let limits = Limits::default();
+        let names = archive.names(limits.queue_entries + 1)?;
+        if names
+            .iter()
+            .any(|archived| !safe_id(archived) || archived == name)
+        {
+            return Err(Error::CorruptSpool);
+        }
+        if names.len() >= limits.queue_entries {
+            return Err(Error::SpoolCapacity);
+        }
+        let mut remaining = limits.spool_bytes;
+        for archived in names {
+            remaining = remaining
+                .checked_sub(entry_bytes(&archive.open_dir(&archived)?)?)
+                .ok_or(Error::SpoolCapacity)?;
+        }
+        if entry_bytes(&directory)? > remaining {
+            return Err(Error::SpoolCapacity);
+        }
+        self.root.move_to(name, &archive, name)
     }
 
     /// Use only for an explicit capture cancellation, not logout or executor stop.
@@ -660,8 +769,8 @@ impl Spool {
 
     fn directories(&self) -> Result<Vec<String>> {
         let mut directories = Vec::new();
-        for name in self.root.names(self.limits.queue_entries + 1)? {
-            if name == "queue.lock" {
+        for name in self.root.names(self.limits.queue_entries + 2)? {
+            if name == CODEX_EXCLUSIONS || name == "queue.lock" {
                 continue;
             }
             if directories.len() >= self.limits.queue_entries {
@@ -683,23 +792,9 @@ impl Spool {
         let directories = self.directories()?;
         let mut used = 0u64;
         for name in &directories {
-            let directory = self.root.open_dir(name)?;
-            // Each entry keeps both record slots reserved until host acknowledgment.
-            used = used.checked_add(2 * RECORD_BYTES).ok_or(Error::Limit)?;
-            for name in directory.names(MAX_DIRECTORY_FILES)? {
-                let file = directory.file(&name, false)?;
-                let size = file.metadata()?.len();
-                if name == "record.json" || name == "record.next" {
-                    if size > RECORD_BYTES {
-                        return Err(Error::CorruptSpool);
-                    }
-                    continue;
-                }
-                used = used.checked_add(size).ok_or(Error::Limit)?;
-                if used > self.limits.spool_bytes {
-                    return Err(Error::Limit);
-                }
-            }
+            used = used
+                .checked_add(entry_bytes(&self.root.open_dir(name)?)?)
+                .ok_or(Error::Limit)?;
             if used > self.limits.spool_bytes {
                 return Err(Error::Limit);
             }
@@ -806,6 +901,22 @@ impl Spool {
     }
 }
 
+fn entry_bytes(directory: &Directory) -> Result<u64> {
+    // Each entry reserves room for both record files.
+    let mut used = 2 * RECORD_BYTES;
+    for name in directory.names(MAX_DIRECTORY_FILES)? {
+        let size = directory.file(&name, false)?.metadata()?.len();
+        if name == "record.json" || name == "record.next" {
+            if size > RECORD_BYTES {
+                return Err(Error::CorruptSpool);
+            }
+        } else {
+            used = used.checked_add(size).ok_or(Error::Limit)?;
+        }
+    }
+    Ok(used)
+}
+
 /// Stream one pinned file generation after its reservation is durable.
 fn capture_claude(
     directory: &Directory,
@@ -890,8 +1001,8 @@ fn capture_header_file(
     }
     let id = candidate.native_session_id();
     let (project, metadata) = match &candidate.source {
-        CandidateSource::Codex(_) => {
-            let header = crate::codex::read_header(&mut file, id)?;
+        CandidateSource::Codex(_, policy) => {
+            let header = crate::codex::read_header(&mut file, id, *policy)?;
             (
                 header.project_evidence(),
                 header.metadata(candidate, sections),

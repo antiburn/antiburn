@@ -85,6 +85,7 @@ struct Service {
     capacity_rejections: Arc<AtomicUsize>,
     reserve_identities: Arc<Mutex<Vec<CaptureIdentity>>>,
     reserve_database: Arc<Mutex<Option<std::path::PathBuf>>>,
+    codex_exclusion_after_request: Arc<Mutex<Option<(&'static str, PathBuf)>>>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -104,6 +105,8 @@ impl Service {
         let capacity_rejections = Arc::new(AtomicUsize::new(0));
         let reserve_identities = Arc::new(Mutex::new(Vec::new()));
         let reserve_database = Arc::new(Mutex::new(None::<std::path::PathBuf>));
+        let codex_exclusion_after_request = Arc::new(Mutex::new(None::<(&'static str, PathBuf)>));
+        let worker_codex_exclusion = codex_exclusion_after_request.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let (worker_mode, worker_requests, worker_reserves, worker_stop) = (
             mode.clone(),
@@ -140,6 +143,15 @@ impl Service {
                 };
                 let (line, headers, body) = read_request(&mut stream);
                 worker_requests.fetch_add(1, Ordering::AcqRel);
+                let mut exclusion = worker_codex_exclusion.lock().unwrap();
+                if exclusion
+                    .as_ref()
+                    .is_some_and(|(route, _)| line.contains(route))
+                {
+                    let (_, database) = exclusion.take().unwrap();
+                    exclude_codex_child(&database);
+                }
+                drop(exclusion);
                 let mode = worker_mode.load(Ordering::Acquire);
                 let object = line.starts_with("PUT /object?");
                 assert_eq!(headers.contains_key("authorization"), !object);
@@ -176,7 +188,7 @@ impl Service {
                         (404, serde_json::json!({}))
                     } else {
                         let mut formats = vec!["ClaudeJsonl", "OpenCodeSqliteV2"];
-                        if mode == CODEX_AND_PI {
+                        if matches!(mode, CODEX_AND_PI | RESERVE_CAPACITY) {
                             formats.extend(["CodexJsonl", "PiJsonl"]);
                         }
                         if mode == CURSOR_IDE {
@@ -506,6 +518,7 @@ impl Service {
             capacity_rejections,
             reserve_identities,
             reserve_database,
+            codex_exclusion_after_request,
             stop,
             worker: Some(worker),
         }
@@ -1075,6 +1088,754 @@ fn codex_and_pi_scheduler_requires_folder_consent_and_advertised_formats() {
     }
 }
 
+const CODEX_PARENT: &str = "12345678-1234-1234-1234-123456789abc";
+const CODEX_CHILD: &str = "eeeeeeee-1234-1234-1234-123456789abc";
+
+fn codex_rollout(root: &Path, id: &str) -> PathBuf {
+    root.join(format!("rollout-2026-11-19T12-00-00-{id}.jsonl"))
+}
+
+fn write_codex_rollout(root: &Path, project: &Path, id: &str, source: serde_json::Value) {
+    fs::write(
+        codex_rollout(root, id),
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "session_meta",
+                "payload": {"id": id, "cwd": project, "source": source}
+            })
+        ),
+    )
+    .unwrap();
+}
+
+fn codex_spawn_origin() -> serde_json::Value {
+    serde_json::json!({"subagent": {"thread_spawn": {"parent_thread_id": CODEX_PARENT}}})
+}
+
+fn create_codex_state(database: &Path) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open(database).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS threads(id TEXT, thread_source TEXT);
+         CREATE TABLE IF NOT EXISTS thread_spawn_edges(child_thread_id TEXT);",
+    )
+    .unwrap();
+    conn
+}
+
+fn exclude_codex_child(database: &Path) {
+    let conn = create_codex_state(database);
+    conn.execute("INSERT INTO thread_spawn_edges VALUES (?1)", [CODEX_CHILD])
+        .unwrap();
+}
+
+#[test]
+fn codex_reserve_rechecks_state_after_capabilities() {
+    let mut fixture = Fixture::new(CODEX_AND_PI, 0);
+    let root = fixture.select_codex();
+    write_codex_rollout(&root, &fixture.project, CODEX_CHILD, "cli".into());
+    *fixture
+        .service
+        .codex_exclusion_after_request
+        .lock()
+        .unwrap() = Some((
+        "/capabilities ",
+        root.parent().unwrap().join("state_5.sqlite"),
+    ));
+
+    fixture.schedule_backfill();
+    for _ in 0..10 {
+        fixture.turn();
+    }
+
+    assert!(
+        fixture
+            .service
+            .codex_exclusion_after_request
+            .lock()
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        fixture
+            .service
+            .reserve_identities
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+    let entries = fixture.host.spool().unwrap().entries().unwrap();
+    assert!(entries.is_empty());
+    let jobs = fixture
+        .store
+        .cloud_sync_jobs("account", "personal", &fixture.service.origin)
+        .unwrap();
+    assert!(jobs.is_empty());
+    let scope = &fixture.policy.roots[0].source_scope_id;
+    assert!(
+        fixture
+            .store
+            .cloud_sync_codex_source_excluded(
+                &fixture.policy,
+                &format!("{scope}/codex/{CODEX_CHILD}"),
+            )
+            .unwrap()
+    );
+    assert_eq!(fixture.published_status().status, State::Ready);
+}
+
+#[test]
+fn codex_excluded_jobs_do_not_fill_the_active_job_limit() {
+    let mut fixture = Fixture::new(CODEX_AND_PI, 0);
+    let root = fixture.select_codex();
+    let scope = &fixture.policy.roots[0].source_scope_id;
+    let cwd = fixture.project.to_str().unwrap();
+    let enqueue = |index| {
+        fixture
+            .store
+            .enqueue_cloud_sync_with_paths(
+                &fixture.policy,
+                scope,
+                cwd,
+                &format!("{scope}/codex/synthetic-{index}"),
+                "synthetic-observation",
+                Some(&[cwd.into()]),
+            )
+            .unwrap()
+    };
+    for index in 0..crate::store::cloud_capture::sync::MAX_ACTIVE_JOBS {
+        fixture
+            .store
+            .set_cloud_sync_job_state(&enqueue(index).unwrap(), JobState::CodexExcluded)
+            .unwrap();
+    }
+    assert!(
+        fixture
+            .store
+            .cloud_sync_jobs("account", "personal", &fixture.service.origin)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(enqueue(0).is_none());
+
+    write_codex_rollout(&root, &fixture.project, CODEX_PARENT, "cli".into());
+    fixture.schedule_backfill();
+    fixture.accept_first();
+    let reservations = fixture.service.reserve_identities.lock().unwrap();
+    assert_eq!(reservations.len(), 1);
+    assert!(reservations[0].source_id.ends_with(CODEX_PARENT));
+}
+
+#[test]
+fn codex_known_database_does_not_fall_back_after_restart_or_rebuild() {
+    let mut fixture = Fixture::new(CODEX_AND_PI, 0);
+    let root = fixture.select_codex();
+    let database = root.parent().unwrap().join("state_5.sqlite");
+    let displaced = database.with_extension("displaced");
+    create_codex_state(&database)
+        .execute("INSERT INTO threads VALUES (?1, 'cli')", [CODEX_CHILD])
+        .unwrap();
+    write_codex_rollout(&root, &fixture.project, CODEX_CHILD, "cli".into());
+    let job = fixture.stage_legacy_codex(&root, CODEX_CHILD);
+    super::check_saved_codex_eligibility(
+        &fixture.store,
+        fixture.host.spool().unwrap(),
+        &fixture.policy,
+        &job,
+    )
+    .unwrap();
+    exclude_codex_child(&database);
+    fs::rename(&database, &displaced).unwrap();
+    let request_count = fixture.service.requests.load(Ordering::Acquire);
+    fixture.restart_scheduler();
+    fixture.turn();
+    assert_eq!(
+        fixture.service.requests.load(Ordering::Acquire),
+        request_count
+    );
+    assert_eq!(fixture.host.spool().unwrap().entries().unwrap().len(), 1);
+    assert_eq!(
+        fixture
+            .store
+            .cloud_sync_job(&job.identity.capture_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        JobState::Queued
+    );
+
+    drop(create_codex_state(&database));
+    fixture
+        .runner
+        .retry_deadlines
+        .get_mut(&job.identity.capture_id)
+        .unwrap()
+        .0 = Instant::now();
+    fixture.turn();
+    assert_eq!(
+        fixture.service.requests.load(Ordering::Acquire),
+        request_count
+    );
+    assert_eq!(fixture.host.spool().unwrap().entries().unwrap().len(), 1);
+    fs::remove_file(&database).unwrap();
+
+    fs::rename(&displaced, &database).unwrap();
+    fixture
+        .runner
+        .retry_deadlines
+        .get_mut(&job.identity.capture_id)
+        .unwrap()
+        .0 = Instant::now();
+    fixture.turn();
+    fixture.turn();
+    assert_eq!(
+        fixture.service.requests.load(Ordering::Acquire),
+        request_count
+    );
+    assert!(fixture.host.spool().unwrap().entries().unwrap().is_empty());
+    assert_eq!(fixture.archived_codex(&job.identity).identity, job.identity);
+}
+
+#[test]
+fn codex_finalize_rechecks_state_after_status() {
+    let mut fixture = Fixture::new(CODEX_AND_PI, 0);
+    let root = fixture.select_codex();
+    write_codex_rollout(&root, &fixture.project, CODEX_CHILD, "cli".into());
+    let job = fixture.stage_legacy_codex(&root, CODEX_CHILD);
+    let chunk_count = fixture.host.spool().unwrap().entries().unwrap()[0]
+        .manifest
+        .as_ref()
+        .unwrap()
+        .chunks()
+        .count();
+    for _ in 0..chunk_count {
+        fixture.turn();
+    }
+    assert_eq!(fixture.service.part_keys.lock().unwrap().len(), chunk_count);
+    let route = "GET /v1/captures/";
+    *fixture
+        .service
+        .codex_exclusion_after_request
+        .lock()
+        .unwrap() = Some((route, root.parent().unwrap().join("state_5.sqlite")));
+
+    fixture.turn();
+    assert!(
+        fixture
+            .service
+            .codex_exclusion_after_request
+            .lock()
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fixture.service.finalizations.load(Ordering::Acquire), 0);
+    assert_eq!(
+        fixture
+            .store
+            .cloud_sync_job(&job.identity.capture_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        JobState::CodexExcluded
+    );
+    fixture.turn();
+    let status = fixture.published_status();
+    assert_eq!(status.status, State::Ready);
+    assert_eq!(status.interrupted_count, 0);
+    assert_eq!(status.recovery_required_count, 0);
+    assert!(!status.retry_available);
+    assert_eq!(
+        serde_json::to_value(status.progress).unwrap()["totalCompressedBytes"],
+        0
+    );
+    assert!(fixture.host.spool().unwrap().entries().unwrap().is_empty());
+    let entry = fixture.archived_codex(&job.identity);
+    assert_eq!(entry.identity, job.identity);
+    assert_eq!(entry.state, CaptureState::AwaitingIntegrity);
+    assert!(!entry.completion_submitted);
+}
+
+#[test]
+fn codex_absent_home_blocks_legacy_state_only_child_until_home_returns() {
+    for leaves_mount_point in [false, true] {
+        let mut fixture = Fixture::new(CODEX_AND_PI, 0);
+        let root = fixture.select_codex();
+        write_codex_rollout(&root, &fixture.project, CODEX_CHILD, "cli".into());
+        let child = fixture.stage_legacy_codex(&root, CODEX_CHILD);
+        let home = root.parent().unwrap();
+        exclude_codex_child(&home.join("state_5.sqlite"));
+        let displaced = home.with_extension("displaced");
+        fs::rename(home, &displaced).unwrap();
+        if leaves_mount_point {
+            fs::create_dir(home).unwrap();
+        }
+
+        let requests = fixture.service.requests.load(Ordering::Acquire);
+        fixture.turn();
+        assert_eq!(fixture.service.requests.load(Ordering::Acquire), requests);
+        assert_eq!(
+            fixture
+                .store
+                .cloud_sync_job(&child.identity.capture_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            JobState::Queued
+        );
+
+        if leaves_mount_point {
+            fs::remove_dir(home).unwrap();
+        }
+        fs::rename(&displaced, home).unwrap();
+        fixture
+            .runner
+            .retry_deadlines
+            .get_mut(&child.identity.capture_id)
+            .unwrap()
+            .0 = Instant::now();
+        fixture.turn();
+        fixture.turn();
+        assert_eq!(fixture.service.requests.load(Ordering::Acquire), requests);
+        assert_eq!(
+            fixture.archived_codex(&child.identity).identity,
+            child.identity
+        );
+        assert_eq!(fixture.published_status().status, State::Ready);
+    }
+}
+
+#[test]
+fn codex_exclusion_retires_after_restart_without_the_original_sign_in() {
+    let mut fixture = Fixture::new(CODEX_AND_PI, 0);
+    let root = fixture.select_codex();
+    write_codex_rollout(&root, &fixture.project, CODEX_CHILD, codex_spawn_origin());
+    let child = fixture.stage_legacy_codex(&root, CODEX_CHILD);
+    let saved = fixture.host.spool().unwrap().entries().unwrap();
+    fixture.turn();
+    assert_eq!(fixture.host.spool().unwrap().entries().unwrap(), saved);
+    let requests = fixture.service.requests.load(Ordering::Acquire);
+
+    fixture.engine.sign_out().unwrap();
+    fixture.restart_scheduler();
+    fixture.turn();
+    assert_eq!(fixture.service.requests.load(Ordering::Acquire), requests);
+    assert!(fixture.host.spool().unwrap().entries().unwrap().is_empty());
+    assert_eq!(vec![fixture.archived_codex(&child.identity)], saved);
+}
+
+#[test]
+fn codex_retention_failure_leaves_eligible_uploads_running() {
+    let mut fixture = Fixture::new(CODEX_AND_PI, 0);
+    let root = fixture.select_codex();
+    write_codex_rollout(&root, &fixture.project, CODEX_CHILD, codex_spawn_origin());
+    let child = fixture.stage_legacy_codex(&root, CODEX_CHILD);
+    let saved = fixture.host.spool().unwrap().entries().unwrap();
+    fixture.turn();
+    let holding = fixture
+        ._directory
+        .path()
+        .join("cloud-capture-v1/.codex-excluded");
+    fs::write(&holding, b"synthetic storage obstruction").unwrap();
+
+    fixture.restart_scheduler();
+    write_codex_rollout(&root, &fixture.project, CODEX_PARENT, "cli".into());
+    fixture.schedule_backfill();
+    fixture.accept_first();
+    assert_eq!(fixture.host.spool().unwrap().entries().unwrap(), saved);
+    assert_eq!(
+        fixture
+            .store
+            .cloud_sync_job(&child.identity.capture_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        JobState::CodexExcluded
+    );
+    let reservations = fixture.service.reserve_identities.lock().unwrap();
+    assert_eq!(reservations.len(), 2);
+    assert!(reservations[1].source_id.ends_with(CODEX_PARENT));
+    drop(reservations);
+
+    fs::remove_file(holding).unwrap();
+    *fixture
+        .runner
+        .codex_retention_retries
+        .get_mut(&child.identity.capture_id)
+        .unwrap() = Instant::now();
+    fixture.turn();
+    assert_eq!(vec![fixture.archived_codex(&child.identity)], saved);
+    assert_eq!(fixture.published_status().status, State::Ready);
+}
+
+#[test]
+fn codex_retained_payload_frees_the_only_active_spool_slot() {
+    let mut fixture = Fixture::new(CODEX_AND_PI, 0);
+    fixture
+        .host
+        .configure_limits(Limits {
+            source_bytes: 128 * 1024 * 1024,
+            capture_bytes: 256 * 1024 * 1024,
+            queue_entries: 1,
+            ..Limits::default()
+        })
+        .unwrap();
+    let root = fixture.select_codex();
+    write_codex_rollout(&root, &fixture.project, CODEX_CHILD, codex_spawn_origin());
+    let child = fixture.stage_legacy_codex(&root, CODEX_CHILD);
+    let path = fixture
+        ._directory
+        .path()
+        .join("cloud-capture-v1")
+        .join(&child.identity.capture_id);
+    let saved_files = |directory: &Path| {
+        fs::read_dir(directory)
+            .unwrap()
+            .map(|file| {
+                let file = file.unwrap();
+                (file.file_name(), fs::read(file.path()).unwrap())
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let before = saved_files(&path);
+    write_codex_rollout(&root, &fixture.project, CODEX_PARENT, "cli".into());
+    fixture.schedule_backfill();
+    fixture.accept_first();
+    fixture.restart_scheduler();
+    fixture.turn();
+    assert_eq!(
+        before,
+        saved_files(
+            &path
+                .parent()
+                .unwrap()
+                .join(".codex-excluded")
+                .join(&child.identity.capture_id)
+        )
+    );
+    assert_eq!(fixture.published_status().status, State::Ready);
+    let reservations = fixture.service.reserve_identities.lock().unwrap();
+    assert_eq!(reservations.len(), 2);
+    assert!(reservations[1].source_id.ends_with(CODEX_PARENT));
+}
+
+#[test]
+fn codex_saved_transfer_automatically_rechecks_a_sqlite_lock() {
+    let mut fixture = Fixture::new(CODEX_AND_PI, 0);
+    let root = fixture.select_codex();
+    write_codex_rollout(&root, &fixture.project, CODEX_PARENT, "cli".into());
+    let job = fixture.stage_legacy_codex(&root, CODEX_PARENT);
+    let database = root.parent().unwrap().join("state_5.sqlite");
+    let conn = create_codex_state(&database);
+    conn.execute("INSERT INTO threads VALUES (?1, 'cli')", [CODEX_PARENT])
+        .unwrap();
+    conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let requests = fixture.service.requests.load(Ordering::Acquire);
+    fixture.turn();
+    assert_eq!(fixture.service.requests.load(Ordering::Acquire), requests);
+    assert_eq!(
+        fixture
+            .store
+            .cloud_sync_job(&job.identity.capture_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        JobState::Queued
+    );
+    conn.execute_batch("ROLLBACK").unwrap();
+    drop(conn);
+    let displaced = database.with_extension("displaced");
+    fs::rename(&database, &displaced).unwrap();
+    fixture
+        .runner
+        .retry_deadlines
+        .get_mut(&job.identity.capture_id)
+        .unwrap()
+        .0 = Instant::now();
+    fixture.turn();
+    assert_eq!(fixture.service.requests.load(Ordering::Acquire), requests);
+    fixture
+        .runner
+        .retry_deadlines
+        .get_mut(&job.identity.capture_id)
+        .unwrap()
+        .0 = Instant::now();
+    fs::rename(&displaced, &database).unwrap();
+    fixture.accept_first();
+    assert_eq!(
+        *fixture.service.reserve_identities.lock().unwrap(),
+        [job.identity]
+    );
+}
+
+#[test]
+fn codex_unrecorded_rollouts_do_not_hide_an_eligible_later_page() {
+    let mut fixture = Fixture::new(CODEX_AND_PI, 0);
+    let root = fixture.select_codex();
+    let database = root.parent().unwrap().join("state_5.sqlite");
+    create_codex_state(&database)
+        .execute("INSERT INTO threads VALUES (?1, 'cli')", [CODEX_PARENT])
+        .unwrap();
+    for index in 0..512 {
+        let id = format!("eeeeeeee-1234-1234-1234-{index:012x}");
+        write_codex_rollout(&root, &fixture.project, &id, "cli".into());
+    }
+    write_codex_rollout(&root, &fixture.project, CODEX_PARENT, "cli".into());
+    fixture.turn();
+    assert!(fixture.runner.discovery_cursor.is_some());
+    assert!(
+        fixture
+            .service
+            .reserve_identities
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+    fixture.accept_first();
+    let reservations = fixture.service.reserve_identities.lock().unwrap();
+    assert_eq!(reservations.len(), 1);
+    assert!(reservations[0].source_id.ends_with(CODEX_PARENT));
+}
+
+#[test]
+fn codex_automatic_backfill_reserves_only_the_eligible_rollout() {
+    let mut fixture = Fixture::new(CODEX_AND_PI, 0);
+    let root = fixture.select_codex();
+    write_codex_rollout(&root, &fixture.project, CODEX_PARENT, "cli".into());
+    write_codex_rollout(&root, &fixture.project, CODEX_CHILD, codex_spawn_origin());
+    write_codex_rollout(
+        &root,
+        &fixture.project,
+        "ffffffff-1234-1234-1234-123456789abc",
+        serde_json::json!({"subagent": {"guardian": {}}}),
+    );
+
+    fixture.schedule_backfill();
+    fixture.accept_first();
+    for _ in 0..3 {
+        fixture.turn();
+    }
+    let reservations = fixture.service.reserve_identities.lock().unwrap();
+    assert_eq!(reservations.len(), 1);
+    assert!(reservations[0].source_id.ends_with(CODEX_PARENT));
+}
+
+#[test]
+fn codex_saved_transfer_stops_legacy_children_and_resumes_eligible_frozen_bytes() {
+    for awaiting_integrity in [false, true] {
+        let mut fixture = Fixture::new(CODEX_AND_PI, 0);
+        let root = fixture.select_codex();
+        write_codex_rollout(&root, &fixture.project, CODEX_CHILD, codex_spawn_origin());
+        let child = fixture.stage_legacy_codex(&root, CODEX_CHILD);
+        if awaiting_integrity {
+            fixture
+                .service
+                .mode
+                .store(VERIFY_PENDING, Ordering::Release);
+            let mut transport = upload::HttpTransport::new(
+                &mut fixture.engine,
+                &|| true,
+                &|| true,
+                &fixture.service.origin,
+                None,
+            );
+            let spool = fixture.host.spool().unwrap();
+            let saved = spool.resume(&child.identity, &mut transport).unwrap();
+            assert_eq!(saved.state, CaptureState::AwaitingIntegrity);
+        }
+        write_codex_rollout(&root, &fixture.project, CODEX_CHILD, "cli".into());
+        let before = fixture.host.spool().unwrap().entries().unwrap();
+        let requests = fixture.service.requests.load(Ordering::Acquire);
+
+        fixture.restart_scheduler();
+        fixture.turn();
+        fixture.sign_in_again();
+        assert!(
+            retry_saved_jobs(
+                &fixture.store,
+                fixture.host.spool().unwrap(),
+                &fixture.policy,
+                &|| true
+            )
+            .unwrap()
+            .is_empty()
+        );
+        for _ in 0..3 {
+            fixture.turn();
+        }
+        assert_eq!(fixture.service.requests.load(Ordering::Acquire), requests);
+        assert!(fixture.host.spool().unwrap().entries().unwrap().is_empty());
+        assert_eq!(vec![fixture.archived_codex(&child.identity)], before);
+        assert_eq!(
+            fixture
+                .store
+                .cloud_sync_job(&child.identity.capture_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            JobState::CodexExcluded
+        );
+    }
+
+    let mut fixture = Fixture::new(CODEX_AND_PI, 0);
+    let root = fixture.select_codex();
+    write_codex_rollout(&root, &fixture.project, CODEX_PARENT, "cli".into());
+    let parent = fixture.stage_legacy_codex(&root, CODEX_PARENT);
+    fs::remove_file(codex_rollout(&root, CODEX_PARENT)).unwrap();
+    fixture.restart_scheduler();
+    fixture.accept_first();
+    assert_eq!(
+        *fixture.service.reserve_identities.lock().unwrap(),
+        [parent.identity]
+    );
+}
+
+#[test]
+fn codex_saved_transfer_rechecks_an_unverified_hold_only_on_retry() {
+    let mut fixture = Fixture::new(CODEX_AND_PI, 0);
+    let root = fixture.select_codex();
+    write_codex_rollout(&root, &fixture.project, CODEX_PARENT, "cli".into());
+    let job = fixture.stage_legacy_codex(&root, CODEX_PARENT);
+    let database = root.parent().unwrap().join("state_5.sqlite");
+    fs::write(&database, [b'x'; 128]).unwrap();
+    let requests = fixture.service.requests.load(Ordering::Acquire);
+    fixture.turn();
+
+    fs::remove_file(&database).unwrap();
+    fixture.restart_scheduler();
+    fixture.turn();
+    assert_eq!(fixture.service.requests.load(Ordering::Acquire), requests);
+    assert_eq!(
+        fixture
+            .store
+            .cloud_sync_job(&job.identity.capture_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        JobState::CodexEligibilityUnverified
+    );
+    assert!(
+        retry_saved_jobs(
+            &fixture.store,
+            fixture.host.spool().unwrap(),
+            &fixture.policy,
+            &|| true
+        )
+        .unwrap()
+        .is_empty()
+    );
+    create_codex_state(&database)
+        .execute("INSERT INTO threads VALUES (?1, 'cli')", [CODEX_PARENT])
+        .unwrap();
+    fixture.turn();
+    assert_eq!(fixture.service.requests.load(Ordering::Acquire), requests);
+    assert_eq!(
+        retry_saved_jobs(
+            &fixture.store,
+            fixture.host.spool().unwrap(),
+            &fixture.policy,
+            &|| true
+        )
+        .unwrap(),
+        BTreeSet::from([job.identity.capture_id.clone()])
+    );
+    fixture.accept_first();
+    assert_eq!(
+        *fixture.service.reserve_identities.lock().unwrap(),
+        [job.identity]
+    );
+}
+
+#[test]
+fn codex_capacity_reopen_holds_newly_excluded_rollouts() {
+    for local_capacity in [false, true] {
+        let mode = if local_capacity {
+            CODEX_AND_PI
+        } else {
+            RESERVE_CAPACITY
+        };
+        let mut fixture = Fixture::new(mode, 0);
+        let root = fixture.select_codex();
+        write_codex_rollout(&root, &fixture.project, CODEX_CHILD, "cli".into());
+
+        let occupant = local_capacity.then(|| {
+            fixture
+                .host
+                .configure_limits(Limits {
+                    source_bytes: 128 * 1024 * 1024,
+                    capture_bytes: 256 * 1024 * 1024,
+                    queue_entries: 1,
+                    ..Limits::default()
+                })
+                .unwrap();
+            let candidate = antiburn_cloud_capture::reopen_codex(
+                &codex_rollout(&root, CODEX_CHILD),
+                CODEX_CHILD,
+                &Limits::default(),
+            )
+            .unwrap()
+            .in_source_scope(&fixture.policy.roots[0].source_scope_id)
+            .unwrap();
+            let identity = CaptureIdentity {
+                capture_id: "synthetic-queue-occupant".into(),
+                account_id: "account".into(),
+                destination_id: "personal".into(),
+                source_id: candidate.source_id().into(),
+            };
+            fixture
+                .host
+                .spool()
+                .unwrap()
+                .capture(
+                    identity.clone(),
+                    &candidate,
+                    MetadataSections::new(),
+                    &mut Reservation { mutate: None },
+                )
+                .unwrap();
+            identity
+        });
+        fixture.turn();
+        let job = fixture
+            .store
+            .cloud_sync_jobs("account", "personal", &fixture.service.origin)
+            .unwrap()
+            .remove(0);
+        if let Some(occupant) = occupant {
+            assert_eq!(job.state, JobState::WaitingForLocalCapacity);
+            fixture.host.spool().unwrap().cancel(&occupant).unwrap();
+            fixture
+                .store
+                .defer_cloud_sync_local_capture(&job, now() - 1)
+                .unwrap();
+        } else {
+            assert_eq!(job.state, JobState::WaitingForCapacity);
+            fixture
+                .store
+                .defer_cloud_sync_reservation(&job, now() - 1)
+                .unwrap();
+        }
+
+        write_codex_rollout(&root, &fixture.project, CODEX_CHILD, codex_spawn_origin());
+        fixture.service.mode.store(CODEX_AND_PI, Ordering::Release);
+        let reserves = fixture.service.reserves.load(Ordering::Acquire);
+        fixture.restart_scheduler();
+        for _ in 0..3 {
+            fixture.turn();
+        }
+        assert_eq!(fixture.service.reserves.load(Ordering::Acquire), reserves);
+        assert!(fixture.host.spool().unwrap().entries().unwrap().is_empty());
+        assert_eq!(
+            fixture
+                .store
+                .cloud_sync_job(&job.identity.capture_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            JobState::CodexExcluded
+        );
+    }
+}
+
 impl Fixture {
     fn new(mode: usize, pause_stage: usize) -> Self {
         Self::for_workspace(
@@ -1173,6 +1934,84 @@ impl Fixture {
             root,
             project,
         }
+    }
+
+    fn select_codex(&mut self) -> PathBuf {
+        let root = self.root.join("codex-home/sessions");
+        fs::create_dir_all(&root).unwrap();
+        let source = SourceSelection {
+            source_kind: SourceKind::CodexJsonl,
+            path: root.to_str().unwrap().into(),
+        };
+        self.policy = self
+            .store
+            .save_cloud_sync_policy(
+                "account",
+                "personal",
+                &self.service.origin,
+                std::slice::from_ref(&source),
+                &[ProjectSelection {
+                    source_kind: source.source_kind,
+                    source_path: source.path.clone(),
+                    project_path: self.project.to_str().unwrap().into(),
+                }],
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        root
+    }
+
+    fn archived_codex(&self, identity: &CaptureIdentity) -> QueueEntry {
+        let record = self
+            ._directory
+            .path()
+            .join("cloud-capture-v1/.codex-excluded")
+            .join(&identity.capture_id)
+            .join("record.json");
+        serde_json::from_slice(&fs::read(record).unwrap()).unwrap()
+    }
+
+    fn stage_legacy_codex(&mut self, root: &Path, id: &str) -> Job {
+        let scope = &self.policy.roots[0].source_scope_id;
+        let candidate =
+            antiburn_cloud_capture::reopen_codex(&codex_rollout(root, id), id, &Limits::default())
+                .unwrap()
+                .in_source_scope(scope)
+                .unwrap();
+        let cwd = self.project.to_str().unwrap();
+        let job = self
+            .store
+            .enqueue_cloud_sync_with_paths(
+                &self.policy,
+                scope,
+                cwd,
+                candidate.source_id(),
+                &super::source_observation(&candidate).unwrap(),
+                Some(&[cwd.into()]),
+            )
+            .unwrap()
+            .unwrap();
+        let mut transport = upload::HttpTransport::new(
+            &mut self.engine,
+            &|| true,
+            &|| true,
+            &self.service.origin,
+            Some(upload::Source::from_candidate(&candidate)),
+        );
+        self.host
+            .spool()
+            .unwrap()
+            .capture(
+                job.identity.clone(),
+                &candidate,
+                MetadataSections::new(),
+                &mut transport,
+            )
+            .unwrap();
+        self.store
+            .set_cloud_sync_job_state(&job, JobState::Queued)
+            .unwrap();
+        job
     }
 
     fn turn(&mut self) {

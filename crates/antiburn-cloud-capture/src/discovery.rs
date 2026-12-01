@@ -32,7 +32,7 @@ pub enum CaptureSourceKind {
 /// Keep each provider's admission state without mixing file and database inputs.
 pub(crate) enum CandidateSource {
     Claude(ClaudeSource),
-    Codex(HeaderFileSource),
+    Codex(HeaderFileSource, Option<crate::CodexHeaderPolicy>),
     Pi(HeaderFileSource),
     #[cfg(unix)]
     OpenCode(crate::opencode::OpenCodeSource),
@@ -81,7 +81,7 @@ impl Candidate {
     pub fn source_kind(&self) -> CaptureSourceKind {
         match &self.source {
             CandidateSource::Claude(_) => CaptureSourceKind::ClaudeJsonl,
-            CandidateSource::Codex(_) => CaptureSourceKind::CodexJsonl,
+            CandidateSource::Codex(..) => CaptureSourceKind::CodexJsonl,
             CandidateSource::Pi(_) => CaptureSourceKind::PiJsonl,
             #[cfg(unix)]
             CandidateSource::OpenCode(_) => CaptureSourceKind::OpenCodeSqliteV2,
@@ -96,7 +96,7 @@ impl Candidate {
     pub fn source_path(&self) -> &Path {
         match &self.source {
             CandidateSource::Claude(source) => &source.path,
-            CandidateSource::Codex(source) | CandidateSource::Pi(source) => &source.path,
+            CandidateSource::Codex(source, _) | CandidateSource::Pi(source) => &source.path,
             #[cfg(unix)]
             CandidateSource::OpenCode(source) => source.source_path(),
             #[cfg(unix)]
@@ -108,7 +108,7 @@ impl Candidate {
     pub fn native_session_id(&self) -> &str {
         match &self.source {
             CandidateSource::Claude(source) => &source.native_session_id,
-            CandidateSource::Codex(source) | CandidateSource::Pi(source) => {
+            CandidateSource::Codex(source, _) | CandidateSource::Pi(source) => {
                 &source.native_session_id
             }
             #[cfg(unix)]
@@ -122,7 +122,7 @@ impl Candidate {
     pub fn native_agent_id(&self) -> Option<&str> {
         match &self.source {
             CandidateSource::Claude(source) => source.native_agent_id.as_deref(),
-            CandidateSource::Codex(_) | CandidateSource::Pi(_) => None,
+            CandidateSource::Codex(..) | CandidateSource::Pi(_) => None,
             #[cfg(unix)]
             CandidateSource::OpenCode(_) | CandidateSource::Cursor(_) => None,
         }
@@ -207,7 +207,7 @@ impl Candidate {
                     *parent_source_id = format!("{scope}/{parent_source_id}");
                 }
             }
-            CandidateSource::Codex(_) | CandidateSource::Pi(_) => {}
+            CandidateSource::Codex(..) | CandidateSource::Pi(_) => {}
             #[cfg(unix)]
             CandidateSource::OpenCode(_) | CandidateSource::Cursor(_) => {}
         }

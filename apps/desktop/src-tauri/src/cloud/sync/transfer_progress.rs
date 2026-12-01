@@ -63,10 +63,11 @@ pub(super) fn saved_transfer_progress(
         {
             continue;
         }
-        let Some(job) = jobs
-            .iter()
-            .find(|job| job.identity == entry.identity && job.allowed(policy))
-        else {
+        let Some(job) = jobs.iter().find(|job| {
+            job.identity == entry.identity
+                && job.state != JobState::CodexExcluded
+                && job.allowed(policy)
+        }) else {
             continue;
         };
         let value = entry

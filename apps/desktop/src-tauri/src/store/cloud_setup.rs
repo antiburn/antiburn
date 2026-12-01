@@ -75,6 +75,9 @@ impl Store {
             CREATE INDEX IF NOT EXISTS cloud_sync_job_active
                 ON cloud_sync_job(account_id, destination_id)
                 WHERE json_extract(record_json, '$.state') NOT IN ('accepted', 'suppressed', 'abandoned');
+            CREATE TABLE IF NOT EXISTS cloud_sync_codex_state (
+                root_path TEXT PRIMARY KEY
+            );
             CREATE TABLE IF NOT EXISTS cloud_sync_source (
                 account_id TEXT NOT NULL,
                 destination_id TEXT NOT NULL,

@@ -89,9 +89,13 @@ impl AccessRequest {
         membership_generation: Option<&str>,
         route: super::upload::Route,
         body: &impl serde::Serialize,
-        current: &dyn Fn() -> bool,
+        dispatch: (
+            &dyn Fn() -> bool,
+            impl FnOnce() -> Result<(), antiburn_cloud_capture::TransportError>,
+        ),
     ) -> Result<super::upload::ApiResponse, antiburn_cloud_capture::TransportError> {
         use antiburn_cloud_capture::TransportError;
+        let (current, before_send) = dispatch;
         if !current() {
             return Err(TransportError::Unauthorized);
         }
@@ -112,6 +116,10 @@ impl AccessRequest {
         } else if self.access.session.workspace.id != identity.destination_id {
             return Err(TransportError::Unauthorized);
         }
+        if !current() {
+            return Err(TransportError::Unauthorized);
+        }
+        before_send()?;
         if !current() {
             return Err(TransportError::Unauthorized);
         }
@@ -161,10 +169,11 @@ pub(super) trait RequestAuthority {
         binding: (&str, Option<&str>),
         route: super::upload::Route,
         body: &impl serde::Serialize,
-        account_current: &dyn Fn() -> bool,
-        current: &dyn Fn() -> bool,
+        authority: (&dyn Fn() -> bool, &dyn Fn() -> bool),
+        before_send: impl FnOnce() -> Result<(), antiburn_cloud_capture::TransportError>,
     ) -> Result<super::upload::ApiResponse, antiburn_cloud_capture::TransportError> {
         use antiburn_cloud_capture::TransportError;
+        let (account_current, current) = authority;
         let generation = self.expected_generation();
         let (request, transport) = self
             .with_engine_mut(|engine| {
@@ -180,13 +189,16 @@ pub(super) trait RequestAuthority {
             binding.1,
             route,
             body,
-            &|| {
-                account_current()
-                    && current()
-                    && self
-                        .with_engine(|engine| engine.request_current(&request))
-                        .unwrap_or(false)
-            },
+            (
+                &|| {
+                    account_current()
+                        && current()
+                        && self
+                            .with_engine(|engine| engine.request_current(&request))
+                            .unwrap_or(false)
+                },
+                before_send,
+            ),
         )?;
         self.with_engine_mut(|engine| engine.finish_capture_request(&request, current, response))
             .map_err(|_| TransportError::Unauthorized)?

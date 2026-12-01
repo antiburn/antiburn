@@ -209,18 +209,26 @@ impl Directory {
 
     /// Atomically replace an entry and sync this directory before returning.
     pub fn rename(&self, from: &str, to: &str) -> Result<()> {
+        self.move_to(from, self, to)
+    }
+
+    /// Move an entry between private directories and sync both directories.
+    pub fn move_to(&self, from: &str, destination: &Self, to: &str) -> Result<()> {
         let from = component(from)?;
         let to = component(to)?;
         let result = unsafe {
             libc::renameat(
                 self.file.as_raw_fd(),
                 from.as_ptr(),
-                self.file.as_raw_fd(),
+                destination.file.as_raw_fd(),
                 to.as_ptr(),
             )
         };
         if result != 0 {
             return Err(std::io::Error::last_os_error().into());
+        }
+        if !std::ptr::eq(self, destination) {
+            destination.sync()?;
         }
         self.sync()
     }
@@ -300,6 +308,9 @@ impl Directory {
         Err(Error::UnsupportedPlatform)
     }
     pub fn rename(&self, _: &str, _: &str) -> Result<()> {
+        Err(Error::UnsupportedPlatform)
+    }
+    pub fn move_to(&self, _: &str, _: &Self, _: &str) -> Result<()> {
         Err(Error::UnsupportedPlatform)
     }
     pub fn remove(&self, _: &str, _: bool) -> Result<()> {

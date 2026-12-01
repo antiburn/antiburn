@@ -269,6 +269,8 @@ pub(crate) enum JobState {
     Queued,
     Interrupted,
     Fenced,
+    CodexExcluded,
+    CodexEligibilityUnverified,
     Accepted,
     Suppressed,
     Recovering,
@@ -276,6 +278,10 @@ pub(crate) enum JobState {
 }
 
 impl JobState {
+    pub(crate) fn codex_held(self) -> bool {
+        matches!(self, Self::CodexExcluded | Self::CodexEligibilityUnverified)
+    }
+
     /// Terminal jobs keep their IDs after the spool releases its receipt.
     pub(crate) fn terminal(self) -> bool {
         matches!(self, Self::Accepted | Self::Suppressed | Self::Abandoned)
@@ -701,6 +707,28 @@ fn job_in(connection: &Connection, capture_id: &str) -> Result<Option<Job>> {
     .transpose()
 }
 
+fn excluded_codex_source(
+    connection: &Connection,
+    policy: &Policy,
+    source_id: &str,
+) -> Result<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM cloud_sync_job
+         WHERE account_id=?1 AND destination_id=?2 AND source_id=?3
+         AND json_extract(record_json, '$.state')='codex_excluded'
+         AND json_extract(record_json, '$.issuer_origin') IS NOT NULL
+         AND json_extract(record_json, '$.team_grant_id') IS NULL
+         AND json_extract(record_json, '$.membership_generation') IS ?4)",
+        params![
+            policy.account_id,
+            policy.destination_id,
+            source_id,
+            policy.membership_generation
+        ],
+        |row| row.get(0),
+    )?)
+}
+
 /// Load active jobs for one destination without opening a second transaction.
 fn active_cloud_sync_jobs(
     connection: &Connection,
@@ -712,7 +740,7 @@ fn active_cloud_sync_jobs(
         "SELECT record_json FROM cloud_sync_job WHERE account_id=?1 AND destination_id=?2
          AND json_extract(record_json, '$.resource_origin')=?3
          AND json_extract(record_json, '$.issuer_origin') IS NOT NULL
-         AND json_extract(record_json, '$.state') NOT IN ('accepted', 'suppressed', 'abandoned')
+         AND json_extract(record_json, '$.state') NOT IN ('accepted', 'suppressed', 'abandoned', 'codex_excluded')
          ORDER BY rowid LIMIT 129",
     )?;
     let mut jobs = Vec::new();
@@ -1677,6 +1705,35 @@ impl Store {
         Ok(source)
     }
 
+    pub(crate) fn cloud_sync_codex_source_excluded(
+        &self,
+        policy: &Policy,
+        source_id: &str,
+    ) -> Result<bool> {
+        excluded_codex_source(&self.lock(), policy, source_id)
+    }
+
+    /// Record usable Codex state and report whether this root needs it.
+    pub(crate) fn cloud_sync_codex_state_required(
+        &self,
+        path: &str,
+        present: bool,
+    ) -> Result<bool> {
+        let connection = self.lock();
+        let known = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cloud_sync_codex_state WHERE root_path=?1)",
+            [path],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if present && !known {
+            connection.execute(
+                "INSERT INTO cloud_sync_codex_state(root_path) VALUES (?1) ON CONFLICT DO NOTHING",
+                [path],
+            )?;
+        }
+        Ok(present || known)
+    }
+
     /// Find a fixed job for spool recovery without needing a current grant.
     /// The caller must compare the complete identity before changing anything.
     pub(crate) fn cloud_sync_job(&self, capture_id: &str) -> Result<Option<Job>> {
@@ -1829,6 +1886,9 @@ impl Store {
                 return Ok(None);
             }
         }
+        if excluded_codex_source(&transaction, policy, &identity.source_id)? {
+            return Ok(None);
+        }
         let mut active = 0;
         {
             // Filter before LIMIT so legacy rows cannot hide jobs that can still
@@ -1836,7 +1896,7 @@ impl Store {
             let mut statement = transaction.prepare(
                 "SELECT record_json FROM cloud_sync_job
                  WHERE json_extract(record_json, '$.issuer_origin') IS NOT NULL
-                 AND json_extract(record_json, '$.state') NOT IN ('accepted', 'suppressed', 'abandoned')
+                 AND json_extract(record_json, '$.state') NOT IN ('accepted', 'suppressed', 'abandoned', 'codex_excluded')
                  LIMIT 129"
             )?;
             for raw in statement.query_map([], |row| row.get::<_, String>(0))? {
