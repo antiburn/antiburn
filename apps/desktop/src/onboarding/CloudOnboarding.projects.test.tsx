@@ -28,7 +28,6 @@ it("uses Start as explicit grouped consent without saving row defaults", async (
   const destination = await choosePersonalDestination()
   expect(destination).toHaveValue(personal.id)
   expect(screen.getByText("1 worktree")).toBeVisible()
-  expect(screen.queryByText(/Matching Git checkouts are included/)).not.toBeInTheDocument()
   expect(screen.queryByText("/Example/claude/projects/studio")).not.toBeInTheDocument()
   const start = screen.getByRole("button", { name: "Start syncing" })
   expect(screen.queryByRole("checkbox")).not.toBeInTheDocument()
@@ -191,7 +190,7 @@ it("shows only selectable folders and puts the matching Team first", async () =>
   expect(ongoing.enable).not.toHaveBeenCalled()
 })
 
-it("shows the repository scope and recognizes the saved group at a new checkout", async () => {
+it("keeps the folder byline and recognizes a saved repository at a new checkout", async () => {
   const { port, ongoing, emitSync } = cloudProjectFixture()
   const path = "/Example/new/Studio"
   const anchor = projectGroup().projects[0]!
@@ -214,7 +213,9 @@ it("shows the repository scope and recognizes the saved group at a new checkout"
   )
 
   await choosePersonalDestination()
-  expect(await screen.findByText(/Matching Git checkouts are included/)).toBeVisible()
+  expect(
+    screen.getByText("Sync full sessions from selected folders and their linked worktrees."),
+  ).toBeVisible()
   act(() =>
     emitSync(
       ongoingStatus({
@@ -229,7 +230,6 @@ it("shows the repository scope and recognizes the saved group at a new checkout"
     ),
   )
   expect(await screen.findByText(/Sync is already set up for Personal workspace/)).toBeVisible()
-  expect(screen.queryByText(/Matching Git checkouts are included/)).not.toBeInTheDocument()
   expect(
     screen.queryByRole("combobox", { name: `Sync destination for Studio: ${path}` }),
   ).not.toBeInTheDocument()

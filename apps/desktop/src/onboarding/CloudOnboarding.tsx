@@ -501,8 +501,6 @@ export function CloudOnboarding({
               className="type-onboarding-body text-onboarding-muted"
             >
               Sync full sessions from selected folders and their linked worktrees.
-              {selectedProjects.some((group) => group.repositoryWide) &&
-                " Matching Git checkouts are included."}
             </p>
           </header>
           {showWorkspaceNote && workspaceNote && (
