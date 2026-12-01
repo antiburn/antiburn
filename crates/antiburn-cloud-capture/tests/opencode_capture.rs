@@ -8,9 +8,9 @@ use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-#[path = "support/sqlite_native.rs"]
-mod sqlite_native;
-use sqlite_native::{NativeCell, decode};
+#[path = "../src/sqlite_native/test_decode.rs"]
+mod test_decode;
+use test_decode::{NativeCell, decode};
 
 const CURRENT: &str = include_str!("../../../fixtures/cloud/opencode/current.sql");
 

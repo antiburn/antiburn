@@ -4,9 +4,9 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, DatabaseName, OpenFlags, params, types::Value};
 use std::time::{Duration, Instant};
 
-#[path = "../../tests/support/sqlite_native.rs"]
-mod sqlite_native;
-use sqlite_native::{Envelope, NativeCell, NativeColumn, NativeTable, decode};
+#[path = "test_decode.rs"]
+mod test_decode;
+use test_decode::{Envelope, NativeCell, NativeColumn, NativeTable, decode};
 
 fn snapshot(connection: &Connection) {
     connection
@@ -934,13 +934,17 @@ fn decoder_rejects_incomplete_ambiguous_and_interleaved_records() {
         valid.replace("{\"kind\":\"cell\",\"type\":\"blob\",\"bytes\":2}\n", ""),
         valid.replace("\"kind\":\"row\"", "\"kind\":\"row\",\"kind\":\"row\""),
         valid.replace("\"type\":\"blob\"", "\"type\":\"blob\",\"type\":\"blob\""),
+        valid.replace("\"bytes\":2", "\"bytes\":2,\"bytes\":2"),
         valid.replace("\"name\":\"key\"", "\"name\":\"key\",\"name\":\"key\""),
         valid.replace("\"version\":1", "\"version\":\"1\""),
         valid.replace("\"version\":1", "\"version\":2"),
+        valid.replace(",\"bytes\":2", ""),
+        valid.replace("\"bytes\":2", "\"bytes\":null"),
         valid.replace("\"bytes\":2", "\"bytes\":3"),
         valid.replace("\"AP8=\"", "\"AP8\""),
         valid.replace("\"key_columns\":[0]", "\"key_columns\":[2]"),
         valid.replace("\"key_columns\":[0]", "\"key_columns\":[0,0]"),
+        valid.replace("{\"kind\":\"row\"}", "[\"row\"]"),
         valid.replace("{\"kind\":\"row\"}", "{\"kind\":\"row\",\"rowid\":1}"),
         valid.replace(
             "\"type\":\"blob\",\"bytes\":2",

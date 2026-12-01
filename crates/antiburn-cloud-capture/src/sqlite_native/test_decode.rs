@@ -41,22 +41,26 @@ pub(super) enum Envelope {
         key_columns: Vec<usize>,
         order_columns: Vec<usize>,
     },
-    Row,
-    Cell {
-        r#type: String,
-        decimal: Option<String>,
-        bits: Option<String>,
-        bytes: Option<u64>,
-    },
+    Row {},
+    Cell(Cell),
     Data {
         base64: String,
     },
-    RowEnd,
-    End,
+    RowEnd {},
+    End {},
 }
 
-/// This oracle reads envelopes only. It neither uses writer helpers nor imports
-/// cells into SQLite, where column affinity could change their storage class.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Cell {
+    Null {},
+    Integer { decimal: String },
+    Real { bits: String },
+    Text { bytes: u64 },
+    Blob { bytes: u64 },
+}
+
+/// Decode the stream without writer helpers or SQLite column affinity.
 pub(super) fn decode(bytes: &[u8]) -> std::result::Result<(String, Vec<NativeTable>), String> {
     if !bytes.ends_with(b"\n") {
         return Err("missing final LF".into());
@@ -66,32 +70,11 @@ pub(super) fn decode(bytes: &[u8]) -> std::result::Result<(String, Vec<NativeTab
         if line.is_empty() || line.len() + 1 > 65_536 {
             return Err("invalid envelope length".into());
         }
-        let envelope: Envelope = serde_json::from_slice(line).map_err(|error| error.to_string())?;
-        let object: serde_json::Value =
-            serde_json::from_slice(line).map_err(|error| error.to_string())?;
-        let expected: &[&str] = match &envelope {
-            Envelope::Header { .. } => &["kind", "format", "version", "text_encoding"],
-            Envelope::Table { .. } => &["kind", "name", "columns", "key_columns", "order_columns"],
-            Envelope::Row | Envelope::RowEnd | Envelope::End => &["kind"],
-            Envelope::Data { .. } => &["kind", "base64"],
-            Envelope::Cell { r#type, .. } => match r#type.as_str() {
-                "null" => &["kind", "type"],
-                "integer" => &["kind", "type", "decimal"],
-                "real" => &["kind", "type", "bits"],
-                "text" | "blob" => &["kind", "type", "bytes"],
-                _ => return Err("unknown cell type".into()),
-            },
-        };
-        let keys: BTreeSet<_> = object
-            .as_object()
-            .ok_or("not an object")?
-            .keys()
-            .map(String::as_str)
-            .collect();
-        if keys != expected.iter().copied().collect() {
-            return Err("invalid envelope fields".into());
+        // Serde also accepts arrays for internally tagged enums.
+        if !line.trim_ascii_start().starts_with(b"{") {
+            return Err("expected an envelope object".into());
         }
-        records.push_back(envelope);
+        records.push_back(serde_json::from_slice(line).map_err(|error| error.to_string())?);
     }
     let encoding = match records.pop_front() {
         Some(Envelope::Header {
@@ -141,36 +124,26 @@ pub(super) fn decode(bytes: &[u8]) -> std::result::Result<(String, Vec<NativeTab
                     rows: Vec::new(),
                 }
             }
-            Some(Envelope::End) if records.is_empty() => return Ok((encoding, tables)),
+            Some(Envelope::End {}) if records.is_empty() => return Ok((encoding, tables)),
             _ => return Err("expected table or final end".into()),
         };
-        while matches!(records.front(), Some(Envelope::Row)) {
+        while matches!(records.front(), Some(Envelope::Row {})) {
             records.pop_front();
             let mut cells = Vec::new();
             for _ in &table.columns {
-                let Some(Envelope::Cell {
-                    r#type,
-                    decimal,
-                    bits,
-                    bytes,
-                }) = records.pop_front()
-                else {
+                let Some(Envelope::Cell(cell)) = records.pop_front() else {
                     return Err("missing cell".into());
                 };
-                let cell = match r#type.as_str() {
-                    "null" if decimal.is_none() && bits.is_none() && bytes.is_none() => {
-                        NativeCell::Null
-                    }
-                    "integer" if bits.is_none() && bytes.is_none() => {
-                        let decimal = decimal.ok_or("missing integer")?;
+                let cell = match cell {
+                    Cell::Null {} => NativeCell::Null,
+                    Cell::Integer { decimal } => {
                         let integer: i64 = decimal.parse().map_err(|_| "invalid integer")?;
                         if integer.to_string() != decimal {
                             return Err("noncanonical integer".into());
                         }
                         NativeCell::Integer(integer)
                     }
-                    "real" if decimal.is_none() && bytes.is_none() => {
-                        let bits = bits.ok_or("missing real")?;
+                    Cell::Real { bits } => {
                         if bits.len() != 16
                             || !bits
                                 .bytes()
@@ -182,8 +155,8 @@ pub(super) fn decode(bytes: &[u8]) -> std::result::Result<(String, Vec<NativeTab
                             u64::from_str_radix(&bits, 16).map_err(|_| "invalid real")?,
                         )
                     }
-                    "text" | "blob" if decimal.is_none() && bits.is_none() => {
-                        let mut remaining = bytes.ok_or("missing byte length")?;
+                    Cell::Text { bytes } | Cell::Blob { bytes } => {
+                        let mut remaining = bytes;
                         let mut decoded = Vec::new();
                         while remaining != 0 {
                             let Some(Envelope::Data { base64 }) = records.pop_front() else {
@@ -199,17 +172,16 @@ pub(super) fn decode(bytes: &[u8]) -> std::result::Result<(String, Vec<NativeTab
                             remaining -= fragment.len() as u64;
                             decoded.extend_from_slice(&fragment);
                         }
-                        if r#type == "text" {
+                        if matches!(cell, Cell::Text { .. }) {
                             NativeCell::Text(decoded)
                         } else {
                             NativeCell::Blob(decoded)
                         }
                     }
-                    _ => return Err("invalid cell".into()),
                 };
                 cells.push(cell);
             }
-            if !matches!(records.pop_front(), Some(Envelope::RowEnd)) {
+            if !matches!(records.pop_front(), Some(Envelope::RowEnd {})) {
                 return Err("missing row_end".into());
             }
             table.rows.push(cells);
