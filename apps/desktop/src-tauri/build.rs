@@ -133,6 +133,17 @@ fn configure_cli_payload(target: &str) {
         "Tauri must map exactly one CLI payload"
     );
     let profile = env::var("PROFILE").expect("Cargo profile");
+    let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo build output directory"));
+    let profile_directory = output
+        .ancestors()
+        .find(|path| path.file_name().is_some_and(|name| name == "build"))
+        .and_then(Path::parent)
+        .and_then(Path::file_name);
+    assert_eq!(
+        profile_directory,
+        Some(std::ffi::OsStr::new(&profile)),
+        "CLI payload builds require the standard debug or release Cargo profile"
+    );
     if let Some(stage) = stage {
         assert_eq!(stage, *payload, "Tauri mapped a different CLI payload");
         assert_eq!(

@@ -118,7 +118,8 @@ Actual Gatekeeper behavior still requires downloaded-build acceptance below.
 The desktop `dev` and `dev:bundle` commands build and resource-map the host CLI
 payload. Their `:cli` aliases do the same work. Each launcher uses a separate
 payload directory. The CLI inherits the Desktop build's `cloud` feature and its
-debug or release build mode.
+debug or release build mode. Cargo profiles with custom names cannot bundle the
+CLI.
 Cross-target development requests are rejected. Debug startup stages the runtime
 automatically only when the app identifier is `ai.antiburn.desktop.debug`.
 Other source builds still require explicit Repair. The debug profile does not
