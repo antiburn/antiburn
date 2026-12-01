@@ -80,13 +80,14 @@ mod unix {
     };
     use sha2::{Digest, Sha256};
     use std::{
-        ffi::OsStr, fs::Metadata, io, os::unix::fs::MetadataExt, path::Component, time::Duration,
+        ffi::OsStr,
+        fs::{self, Metadata, OpenOptions},
+        io::{self, Read},
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+        path::Component,
+        time::Duration,
     };
-    use tokio::{
-        fs::{self, OpenOptions},
-        io::AsyncReadExt,
-        time::{Instant, timeout_at},
-    };
+    use tokio::time::{Instant, timeout_at};
 
     const MAX_DIRECTORY_DEPTH: usize = 128;
     const MAX_PATH_BYTES: usize = 4096;
@@ -156,7 +157,7 @@ mod unix {
         origins: &ParsedOrigins,
         deadline: Instant,
     ) -> Option<(CheckoutOrigin, Option<ParsedOrigin>)> {
-        let Some(first) = checkout(cwd, deadline).await.ok()? else {
+        let Some(first) = checkout_snapshot(cwd, deadline).await.ok()? else {
             return Some((CheckoutOrigin::Plain, None));
         };
         if let Some(config) = &first.worktree_config
@@ -182,7 +183,13 @@ mod unix {
         } else {
             None
         };
-        if checkout(cwd, deadline).await.ok().flatten().as_ref() != Some(&first) {
+        if checkout_snapshot(cwd, deadline)
+            .await
+            .ok()
+            .flatten()
+            .as_ref()
+            != Some(&first)
+        {
             return None;
         }
         Some((
@@ -194,19 +201,31 @@ mod unix {
         ))
     }
 
+    /// Read each complete snapshot in one blocking task. The lookup keeps its
+    /// permit while a filesystem call finishes. Git process I/O stays async.
+    async fn checkout_snapshot(cwd: &Path, deadline: Instant) -> io::Result<Option<Checkout>> {
+        check_deadline(deadline)?;
+        let cwd = cwd.to_owned();
+        let snapshot = tokio::task::spawn_blocking(move || checkout(&cwd, deadline))
+            .await
+            .map_err(io::Error::other)??;
+        check_deadline(deadline)?;
+        Ok(snapshot)
+    }
+
     /// Stop at the first Git marker, even if it is broken or inaccessible.
-    async fn checkout(cwd: &Path, deadline: Instant) -> io::Result<Option<Checkout>> {
+    fn checkout(cwd: &Path, deadline: Instant) -> io::Result<Option<Checkout>> {
         if cwd
             .components()
             .any(|component| matches!(component, Component::Normal(name) if name == ".git"))
         {
             return Err(invalid_checkout());
         }
-        canonical_directory(cwd, deadline).await?;
+        canonical_directory(cwd, deadline)?;
         for root in cwd.ancestors() {
             check_deadline(deadline)?;
-            match fs::symlink_metadata(root.join(".git")).await {
-                Ok(marker) => return verify_checkout(root, marker, deadline).await.map(Some),
+            match fs::symlink_metadata(root.join(".git")) {
+                Ok(marker) => return verify_checkout(root, marker, deadline).map(Some),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
@@ -214,7 +233,7 @@ mod unix {
         Ok(None)
     }
 
-    async fn verify_checkout(
+    fn verify_checkout(
         root: &Path,
         marker_metadata: Metadata,
         deadline: Instant,
@@ -223,20 +242,20 @@ mod unix {
         let (git_path, common_path) = if marker_metadata.is_dir() {
             (marker.clone(), marker)
         } else if marker_metadata.is_file() {
-            let pointer = read_file(&marker, MAX_POINTER_BYTES, deadline).await?;
+            let pointer = read_file(&marker, MAX_POINTER_BYTES, deadline)?;
             if FileGeneration::from(marker_metadata) != pointer.generation {
                 return Err(invalid_checkout());
             }
             let git_path = pointer_path(root, &pointer.bytes, b"gitdir: ")?;
-            canonical_directory(&git_path, deadline).await?;
+            canonical_directory(&git_path, deadline)?;
             let registrations = git_path.parent().ok_or_else(invalid_checkout)?;
             if registrations.file_name() != Some(OsStr::new("worktrees")) {
                 return Err(invalid_checkout());
             }
             let common_path = registrations.parent().ok_or_else(invalid_checkout)?;
             let common_pointer =
-                read_file(&git_path.join("commondir"), MAX_POINTER_BYTES, deadline).await?;
-            let backlink = read_file(&git_path.join("gitdir"), MAX_POINTER_BYTES, deadline).await?;
+                read_file(&git_path.join("commondir"), MAX_POINTER_BYTES, deadline)?;
+            let backlink = read_file(&git_path.join("gitdir"), MAX_POINTER_BYTES, deadline)?;
             if pointer_path(&git_path, &common_pointer.bytes, b"")? != common_path
                 || pointer_path(&git_path, &backlink.bytes, b"")? != marker
             {
@@ -247,26 +266,23 @@ mod unix {
             return Err(invalid_checkout());
         };
         let directories = [
-            canonical_directory(root, deadline).await?,
-            canonical_directory(&git_path, deadline).await?,
-            canonical_directory(&common_path, deadline).await?,
+            canonical_directory(root, deadline)?,
+            canonical_directory(&git_path, deadline)?,
+            canonical_directory(&common_path, deadline)?,
         ];
-        verify_head(&git_path, deadline).await?;
+        verify_head(&git_path, deadline)?;
         check_deadline(deadline)?;
-        if !fs::symlink_metadata(common_path.join("objects"))
-            .await?
-            .is_dir()
-            || !fs::symlink_metadata(common_path.join("refs"))
-                .await?
-                .is_dir()
-        {
+        if !fs::symlink_metadata(common_path.join("objects"))?.is_dir() {
             return Err(invalid_checkout());
         }
-        let config =
-            read_optional_config(&common_path.join("config"), MAX_CONFIG_BYTES, deadline).await?;
+        check_deadline(deadline)?;
+        if !fs::symlink_metadata(common_path.join("refs"))?.is_dir() {
+            return Err(invalid_checkout());
+        }
+        let config = read_optional_config(&common_path.join("config"), MAX_CONFIG_BYTES, deadline)?;
         let remaining = MAX_CONFIG_BYTES - config.as_ref().map_or(0, |config| config.bytes.len());
         let worktree_config =
-            read_optional_config(&git_path.join("config.worktree"), remaining, deadline).await?;
+            read_optional_config(&git_path.join("config.worktree"), remaining, deadline)?;
         Ok(Checkout {
             path: root.to_owned(),
             git_path,
@@ -277,8 +293,8 @@ mod unix {
         })
     }
 
-    async fn verify_head(git: &Path, deadline: Instant) -> io::Result<()> {
-        let head = read_file(&git.join("HEAD"), MAX_POINTER_BYTES, deadline).await?;
+    fn verify_head(git: &Path, deadline: Instant) -> io::Result<()> {
+        let head = read_file(&git.join("HEAD"), MAX_POINTER_BYTES, deadline)?;
         let head = path_record(&head.bytes)?;
         let is_symbolic = head
             .strip_prefix("ref: refs/")
@@ -331,7 +347,7 @@ mod unix {
         Ok(text)
     }
 
-    async fn canonical_directory(path: &Path, deadline: Instant) -> io::Result<(u64, u64)> {
+    fn canonical_directory(path: &Path, deadline: Instant) -> io::Result<(u64, u64)> {
         let text = path.to_str().ok_or_else(invalid_checkout)?;
         let components: PathBuf = path.components().collect();
         if !path.is_absolute()
@@ -343,7 +359,7 @@ mod unix {
         }
         let mut directory = PathBuf::from("/");
         check_deadline(deadline)?;
-        let mut metadata = fs::symlink_metadata(&directory).await?;
+        let mut metadata = fs::symlink_metadata(&directory)?;
         for (index, component) in path.components().skip(1).enumerate() {
             let Component::Normal(name) = component else {
                 return Err(invalid_checkout());
@@ -353,22 +369,22 @@ mod unix {
             }
             check_deadline(deadline)?;
             directory.push(name);
-            metadata = fs::symlink_metadata(&directory).await?;
+            metadata = fs::symlink_metadata(&directory)?;
             if !metadata.is_dir() {
                 return Err(invalid_checkout());
             }
         }
         check_deadline(deadline)?;
-        if fs::canonicalize(path).await?.as_os_str() != path.as_os_str() {
+        if fs::canonicalize(path)?.as_os_str() != path.as_os_str() {
             return Err(invalid_checkout());
         }
         Ok((metadata.dev(), metadata.ino()))
     }
 
     /// Use the opened file's generation and length, not a path-only preflight.
-    async fn read_file(path: &Path, max_bytes: usize, deadline: Instant) -> io::Result<LocalFile> {
+    fn read_file(path: &Path, max_bytes: usize, deadline: Instant) -> io::Result<LocalFile> {
         check_deadline(deadline)?;
-        let named = fs::symlink_metadata(path).await?;
+        let named = fs::symlink_metadata(path)?;
         if !named.is_file() || named.len() > max_bytes as u64 {
             return Err(invalid_checkout());
         }
@@ -376,9 +392,9 @@ mod unix {
         let mut file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-            .await?;
-        let metadata = file.metadata().await?;
+            .open(path)?;
+        check_deadline(deadline)?;
+        let metadata = file.metadata()?;
         let generation = FileGeneration::from(named);
         if !metadata.is_file() || FileGeneration::from(metadata) != generation {
             return Err(invalid_checkout());
@@ -387,12 +403,15 @@ mod unix {
         let mut bytes = Vec::new();
         (&mut file)
             .take(max_bytes as u64 + 1)
-            .read_to_end(&mut bytes)
-            .await?;
+            .read_to_end(&mut bytes)?;
+        check_deadline(deadline)?;
         if bytes.len() as u64 != generation.size
-            || FileGeneration::from(file.metadata().await?) != generation
-            || FileGeneration::from(fs::symlink_metadata(path).await?) != generation
+            || FileGeneration::from(file.metadata()?) != generation
         {
+            return Err(invalid_checkout());
+        }
+        check_deadline(deadline)?;
+        if FileGeneration::from(fs::symlink_metadata(path)?) != generation {
             return Err(invalid_checkout());
         }
         Ok(LocalFile { generation, bytes })
@@ -412,12 +431,12 @@ mod unix {
         )
     }
 
-    async fn read_optional_config(
+    fn read_optional_config(
         path: &Path,
         max_bytes: usize,
         deadline: Instant,
     ) -> io::Result<Option<LocalFile>> {
-        match read_file(path, max_bytes, deadline).await {
+        match read_file(path, max_bytes, deadline) {
             Ok(config) => Ok(Some(config)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),

@@ -1,10 +1,11 @@
-//! Session upload scheduling. One controller-owned scheduler shares bounded work
-//! with auth and cleanup. Renderers supply explicit consent and read safe status;
-//! they do not drive capture turns or own retries.
+//! Session upload scheduling. One worker owns capture turns and policy writes.
+//! Renderers supply explicit consent and read scoped status. They do not own
+//! capture turns or retries.
 
 use super::{
-    Controller, DestinationBinding, Folder, auth, capture, engine::Engine, ensure_cloud_setup,
-    file_sources, now, upload, work::Priority,
+    Controller, DestinationBinding, Folder, auth, capture,
+    engine::{Engine, RequestAuthority, SharedEngine},
+    ensure_cloud_setup, file_sources, now, upload,
 };
 use crate::session_folder_paths::SessionFolderPaths;
 #[cfg(test)]
@@ -48,6 +49,7 @@ mod repository_capture;
 mod repository_policy;
 mod runtime_progress;
 mod scheduler_tick;
+mod status_query;
 mod transfer_progress;
 use repository_policy::{
     has_folders, revoke_repository, saved_folders, saved_team_folder_id, team_policy_status,
@@ -72,7 +74,6 @@ const RESERVATION_RETRY_DELAY: Duration = Duration::from_secs(15);
 const INTEGRITY_POLL_DELAY: Duration = Duration::from_secs(5);
 const FINALIZATION_PROBE_LIMIT: u8 = 3;
 const ROUTE_DENIAL_RETRY_DELAY: Duration = Duration::from_secs(60);
-const SYNC_CONTROL_ADMISSION_WAIT: Duration = Duration::from_secs(5);
 
 /// Explicit full session content confirmation for initial and future sessions.
 /// Old source selections and upload preferences cannot deserialize as consent.
@@ -317,12 +318,53 @@ struct RetryGrant {
 pub(super) struct Scheduler {
     wake: Arc<Notify>,
     pub generation: AtomicU64,
-    // An odd value stops admission immediately, even if saving OFF fails.
+    // An odd value means OFF is not yet confirmed in storage. Only a successful
+    // OFF can clear it. An even value still requires the durable switch.
     // Each OFF changes the value so an older ON cannot undo a newer pause.
     device_pause: AtomicU64,
     runner: Mutex<Runner>,
     team_runners: Mutex<BTreeMap<(String, String), Runner>>,
     team_cursor: Mutex<Option<String>>,
+    published_status: Mutex<PublishedStatus>,
+}
+
+/// Keep the latest complete worker result for each destination in one account
+/// generation. Readers still check the saved policy revision before using it.
+#[derive(Default)]
+struct PublishedStatus {
+    generation: u64,
+    destinations: BTreeMap<String, Status>,
+}
+
+impl PublishedStatus {
+    fn record(&mut self, generation: u64, status: &Status) {
+        let Some(id) = status.destination_id.as_ref() else {
+            return;
+        };
+        if self.generation != generation {
+            self.generation = generation;
+            self.destinations.clear();
+        }
+        let mut status = status.clone();
+        status.team_statuses.clear();
+        self.destinations.insert(id.clone(), status);
+    }
+
+    fn get(
+        &self,
+        generation: u64,
+        account_id: &str,
+        destination_id: &str,
+        revision: Option<&str>,
+    ) -> Option<&Status> {
+        if self.generation != generation {
+            return None;
+        }
+        self.destinations.get(destination_id).filter(|status| {
+            status.account_id.as_deref() == Some(account_id)
+                && status.policy_revision.as_deref() == revision
+        })
+    }
 }
 
 impl Scheduler {
@@ -341,12 +383,16 @@ impl Scheduler {
         previous.wrapping_add(2) | 1
     }
 
-    /// Release this fence only for the current request. A newer OFF replaces it.
-    fn finish_device_change(&self, expected: u64) -> Result<(), String> {
+    /// Release the latest OFF fence after its durable write succeeds.
+    fn confirm_device_pause(&self, expected: u64) -> Result<(), String> {
         self.device_pause
             .compare_exchange(expected, expected & !1, Ordering::AcqRel, Ordering::Acquire)
             .map(|_| ())
             .map_err(|_| "Cloud upload controls changed. Try again.".into())
+    }
+
+    fn allows_device_resume(&self, expected: u64) -> bool {
+        expected & 1 == 0 && self.device_pause.load(Ordering::Acquire) == expected
     }
 
     /// Read the durable preference unless a newer OFF still fences work locally.
@@ -365,7 +411,7 @@ impl Scheduler {
 fn turn_team_workspace(
     app: &tauri::AppHandle,
     store: &Store,
-    engine: &mut Engine,
+    engine: &mut impl RequestAuthority,
     host: &mut capture::Host,
     cache: &mut super::projects::Cache,
     fences: (&dyn Fn() -> bool, &dyn Fn() -> bool),
@@ -373,7 +419,10 @@ fn turn_team_workspace(
 ) -> Result<bool, String> {
     let (current, account_current) = fences;
     let controller = app.state::<Controller>();
-    let Some(session) = engine.session().cloned() else {
+    let Some(session) = engine
+        .with_engine(|engine| engine.session().cloned())
+        .map_err(|_| "Cloud is unavailable.")?
+    else {
         return Ok(false);
     };
     let mut runners = controller
@@ -402,7 +451,9 @@ fn turn_team_workspace(
         account_id: session.user.id.clone(),
         destination_id: session.workspace.id.clone(),
     };
-    let engine_generation = engine.generation;
+    let engine_generation = engine
+        .with_engine(|engine| engine.generation)
+        .map_err(|_| "Cloud is unavailable.")?;
     let eligible = engine.eligible_workspaces(&binding, account_current);
     if !current() {
         return Ok(false);
@@ -420,7 +471,11 @@ fn turn_team_workspace(
         eligible.as_deref().map_err(|error| *error),
         |status| {
             if current() {
-                emit_status(app, status.with_device_upload_enabled(true));
+                emit_status(
+                    app,
+                    engine_generation,
+                    status.with_device_upload_enabled(true),
+                );
             }
         },
     );
@@ -478,13 +533,17 @@ fn turn_team_workspace(
         )
         .is_err();
     let live = runner.report_status(store, host, engine, failed, account_current, |_| {});
-    if current()
-        && engine
-            .session()
-            .is_some_and(|current_anchor| current_anchor.same_grant(&session))
-    {
+    let same_grant = engine
+        .with_engine(|engine| {
+            engine
+                .session()
+                .is_some_and(|active| active.same_grant(&session))
+        })
+        .map_err(|_| "Cloud is unavailable.")?;
+    if current() && same_grant {
         emit_status(
             app,
+            engine_generation,
             team_policy_status(policy, Some(live), eligible.as_deref().ok())
                 .with_device_upload_enabled(true),
         );
@@ -619,9 +678,9 @@ fn team_lookup_failed(policy: &Policy, live: Option<Status>, error: auth::Failur
 fn saved_team_statuses(
     store: &Store,
     anchor: Option<&auth::Session>,
-    runners: &BTreeMap<(String, String), Runner>,
-    installation: (&mut Engine, &str),
-    current: Option<&dyn Fn() -> bool>,
+    live_status: impl Fn(&Policy) -> Option<Status>,
+    installation: (&Engine, &str),
+    eligible: Option<&Result<Vec<auth::EligibleWorkspace>, auth::Failure>>,
 ) -> Result<Vec<Status>, String> {
     let Some(anchor) =
         anchor.filter(|session| session.workspace.kind == auth::WorkspaceKind::Personal)
@@ -636,15 +695,6 @@ fn saved_team_statuses(
             &anchor.iss,
         )
         .map_err(|_| "Could not read saved team consent.")?;
-    let eligible = current
-        .filter(|_| policies.iter().any(has_folders))
-        .map(|current| {
-            let binding = DestinationBinding {
-                account_id: anchor.user.id.clone(),
-                destination_id: anchor.workspace.id.clone(),
-            };
-            installation.0.eligible_workspaces(&binding, current)
-        });
     let registered = store
         .cloud_workspace_slots(&anchor.iss, &anchor.resource)
         .map_err(|_| "Could not read saved workspace connections.")?;
@@ -652,18 +702,8 @@ fn saved_team_statuses(
         .iter()
         .map(|policy| {
             let key = (policy.account_id.clone(), policy.destination_id.clone());
-            let live = runners
-                .get(&key)
-                .filter(|runner| {
-                    runner.last_status_origin.as_deref() == Some(&anchor.resource)
-                        && runner.has_retry_grant(anchor, &policy.destination_id)
-                        && runner.team.as_ref().is_some_and(|(id, generation)| {
-                            id == &policy.destination_id
-                                && Some(generation) == policy.membership_generation.as_ref()
-                        })
-                })
-                .and_then(|runner| runner.last_status.clone());
-            let mut status = match &eligible {
+            let live = live_status(policy);
+            let mut status = match eligible {
                 Some(Ok(entries)) => {
                     let live = live.filter(|_| team_has_proof(policy, entries));
                     team_policy_status(policy, live, Some(entries))
@@ -702,12 +742,48 @@ fn saved_team_statuses(
     Ok(statuses)
 }
 
+fn saved_team_runner_status(
+    runners: &BTreeMap<(String, String), Runner>,
+    session: &auth::Session,
+    policy: &Policy,
+) -> Option<Status> {
+    runners
+        .get(&(policy.account_id.clone(), policy.destination_id.clone()))
+        .filter(|runner| {
+            runner.last_status_origin.as_deref() == Some(&session.resource)
+                && runner.has_retry_grant(session, &policy.destination_id)
+                && runner.team.as_ref().is_some_and(|(id, generation)| {
+                    id == &policy.destination_id
+                        && Some(generation) == policy.membership_generation.as_ref()
+                })
+        })
+        .and_then(|runner| runner.last_status.clone())
+}
+
 /// Notify only account surfaces. Other windows do not receive local project paths.
-fn emit_status(app: &tauri::AppHandle, status: Status) -> Status {
+fn emit_status(app: &tauri::AppHandle, generation: u64, status: Status) -> Status {
+    let controller = app.state::<Controller>();
+    if controller.account_generation.load(Ordering::Acquire) != generation {
+        return Status {
+            status: State::ReauthRequired,
+            device_upload_enabled: status.device_upload_enabled,
+            ..Status::default()
+        };
+    }
+    record_status(&controller, generation, &status);
     for window in ["onboarding", "main", "settings"] {
         let _ = app.emit_to(window, "cloud:sync-changed", status.clone());
     }
     status
+}
+
+fn record_status(controller: &Controller, generation: u64, status: &Status) {
+    if let Ok(mut published) = controller.sync.published_status.lock() {
+        published.record(generation, status);
+        for team in &status.team_statuses {
+            published.record(generation, team);
+        }
+    }
 }
 
 impl Runner {
@@ -1042,13 +1118,13 @@ impl Runner {
         }
     }
 
-    /// Reconcile receipts locally even after logout. Network and source work need
-    /// the current account and a separate, exact destination policy.
+    /// Reconcile receipts locally even after logout. Network and source work
+    /// still require the current account and an exact destination policy.
     fn turn(
         &mut self,
         store: &Store,
         host: &mut capture::Host,
-        engine: &mut Engine,
+        engine: &mut impl RequestAuthority,
         current: &dyn Fn() -> bool,
         authority: (&dyn Fn() -> bool, Option<TeamTurnProof<'_>>),
         cache: &mut super::projects::Cache,
@@ -1090,15 +1166,25 @@ impl Runner {
             };
             return Ok(());
         }
-        if let Err(error) = engine.refresh(now(), account_current) {
-            engine.status = error.into();
-            self.state = match error {
-                auth::Failure::Offline | auth::Failure::OfflineBeforeSend => State::Offline,
-                _ => State::ReauthRequired,
-            };
-            return Ok(());
-        }
-        let session = engine.session().cloned();
+        let refreshed = engine
+            .with_engine_mut(|engine| match engine.refresh(now(), account_current) {
+                Ok(()) => Ok((engine.session().cloned(), engine.generation)),
+                Err(error) => {
+                    engine.status = error.into();
+                    Err(error)
+                }
+            })
+            .map_err(|_| "Cloud is unavailable.")?;
+        let (session, engine_generation) = match refreshed {
+            Ok(value) => value,
+            Err(error) => {
+                self.state = match error {
+                    auth::Failure::Offline | auth::Failure::OfflineBeforeSend => State::Offline,
+                    _ => State::ReauthRequired,
+                };
+                return Ok(());
+            }
+        };
         let new_sign_in = session
             .as_ref()
             .is_some_and(|session| self.observe_retry_grant(session));
@@ -1192,7 +1278,7 @@ impl Runner {
             .map_err(|_| "Could not check folder access.")?;
         let session_paths = SessionFolderPaths::new(&path_policy.granted_dirs);
         if let Some(generation) = policy.membership_generation.as_deref()
-            && !team_proof.is_some_and(|proof| proof.matches(&session, engine.generation, &policy))
+            && !team_proof.is_some_and(|proof| proof.matches(&session, engine_generation, &policy))
             && !eligible_team(
                 engine,
                 &policy.account_id,
@@ -2603,7 +2689,7 @@ fn transport_state<T>(
 fn status(
     store: &Store,
     host: &mut capture::Host,
-    engine: &Engine,
+    engine: &impl RequestAuthority,
     state: State,
 ) -> Result<Status, String> {
     status_for_destination(store, host, engine, state, None, None)
@@ -2614,12 +2700,15 @@ fn status(
 fn status_for_destination(
     store: &Store,
     host: &mut capture::Host,
-    engine: &Engine,
+    authority: &impl RequestAuthority,
     state: State,
     team: Option<&str>,
     runner: Option<&mut Runner>,
 ) -> Result<Status, String> {
-    let Some(session) = engine.session() else {
+    let session = authority
+        .with_engine(|engine| engine.session().cloned())
+        .map_err(|_| "Cloud is unavailable.")?;
+    let Some(session) = session else {
         return Ok(Status {
             status: State::ReauthRequired,
             ..Status::default()
@@ -2644,22 +2733,7 @@ fn status_for_destination(
         status.status = State::ConsentRequired;
         return Ok(status);
     };
-    status.paused = policy.paused;
-    status.source_confirmation_required = policy.paused;
-    status.saved_folders = Some(saved_folders(&policy));
-    if policy.paused {
-        status.status = State::Paused;
-    } else if state == State::Paused {
-        status.status = State::Ready;
-    }
-    status.selected_sources = policy
-        .roots
-        .iter()
-        .map(|root| SourceSelection {
-            source_kind: root.source_kind,
-            path: root.path.clone(),
-        })
-        .collect();
+    status = saved_policy_status(&policy, state);
     let jobs = store
         .cloud_sync_jobs(&session.user.id, destination, &session.resource)
         .map_err(|_| "Could not read capture progress.")?;
@@ -2735,10 +2809,6 @@ fn status_for_destination(
         }
     }
     status.retry_available = !retryable.is_empty();
-    status.consent_version = Some(policy.consent_version.clone());
-    status.policy_revision = Some(policy.revision.clone());
-    repository_policy::apply_folder_status(&mut status, &policy);
-    status.project_choices = policy.project_choices.clone();
     if team.is_none() {
         (status.accepted_count, status.suppressed_count) = store
             .cloud_sync_outcome_counts(&session.user.id, destination, &session.resource)
@@ -2749,6 +2819,22 @@ fn status_for_destination(
     if !policy.paused && matches!(state, State::Ready | State::Syncing) {
         status.upload_transfer = transfer;
     }
+    let (same_grant, signed_in) = authority
+        .with_engine(|engine| {
+            (
+                engine
+                    .session()
+                    .is_some_and(|active| active.same_grant(&session)),
+                engine.status == super::AuthStatus::SignedIn,
+            )
+        })
+        .map_err(|_| "Cloud is unavailable.")?;
+    if !same_grant {
+        return Ok(Status {
+            status: State::ReauthRequired,
+            ..Status::default()
+        });
+    }
     if let Some(runner) = runner {
         for progress in runner.progress_trackers() {
             if progress.matches(&policy) && progress.matches_grant(&session.grant_id) {
@@ -2756,103 +2842,64 @@ fn status_for_destination(
             }
         }
         status.storage_known = true;
-        let pending_upload = pending_upload
-            && (status.status != State::Offline || engine.status == super::AuthStatus::SignedIn);
+        let pending_upload = pending_upload && (status.status != State::Offline || signed_in);
         runner.update_runtime_progress(&policy, &session.grant_id, pending_upload, &mut status);
-    }
-    if engine.session().is_none() {
-        return Ok(Status {
-            status: State::ReauthRequired,
-            ..Status::default()
-        });
     }
     status.storage_known = true;
     Ok(status)
 }
 
-/// Restore ongoing consent and counters, without requesting an upload turn.
-#[tauri::command]
-pub(crate) async fn cloud_sync_status(app: tauri::AppHandle) -> Result<Status, String> {
-    let work = app.state::<Controller>().blocking.clone();
-    work.run(Priority::Normal, move || read_sync_status(&app, true))
-        .await
+/// Return current saved rules. Progress remains unknown until the spool is read.
+fn saved_policy_status(policy: &Policy, mut state: State) -> Status {
+    if policy.paused {
+        state = State::Paused;
+    } else if state == State::Paused {
+        state = State::Ready;
+    }
+    let mut status = Status {
+        status: state,
+        account_id: Some(policy.account_id.clone()),
+        destination_id: Some(policy.destination_id.clone()),
+        consent_version: Some(policy.consent_version.clone()),
+        policy_revision: Some(policy.revision.clone()),
+        paused: policy.paused,
+        source_confirmation_required: policy.paused,
+        saved_folders: Some(saved_folders(policy)),
+        selected_sources: policy
+            .roots
+            .iter()
+            .map(|root| SourceSelection {
+                source_kind: root.source_kind,
+                path: root.path.clone(),
+            })
+            .collect(),
+        project_choices: policy.project_choices.clone(),
+        ..Status::default()
+    };
+    repository_policy::apply_folder_status(&mut status, policy);
+    status
 }
 
-/// Read the saved view under the shared Cloud permit. Device controls do not
-/// make an eligibility request when reading the result of a local change.
-fn read_sync_status(app: &tauri::AppHandle, verify_teams: bool) -> Result<Status, String> {
-    let controller = app.state::<Controller>();
-    let store = app.state::<Store>();
-    let content_generation = controller.sync.generation.load(Ordering::Acquire);
-    let device_enabled = ensure_cloud_setup(&controller.setup_ready, &store)
-        .and_then(|()| controller.sync.device_upload_enabled(&store));
-    let generation = controller.account_generation.load(Ordering::Acquire);
-    let mut engine = controller
-        .engine
-        .lock()
-        .map_err(|_| "Cloud is unavailable.")?;
-    if engine.generation != generation {
-        return Ok(Status {
-            status: State::ReauthRequired,
-            device_upload_enabled: matches!(device_enabled, Ok(true)),
-            ..Status::default()
-        });
-    }
-    let account_current = || controller.account_generation.load(Ordering::Acquire) == generation;
-    let current = || {
-        account_current()
-            && controller.sync.generation.load(Ordering::Acquire) == content_generation
-    };
-    let principal = engine.session().cloned();
-    let setup_failed = device_enabled.is_err();
-    let mut host = controller
-        .capture
-        .lock()
-        .map_err(|_| "Session capture is unavailable.")?;
-    let mut runner = controller
-        .sync
-        .runner
-        .lock()
-        .map_err(|_| "Cloud sync is unavailable.")?;
-    let mut result = runner.report_status(
-        &store,
-        &mut host,
-        &engine,
-        setup_failed,
-        &account_current,
-        |_| {},
-    );
-    if !setup_failed {
-        let runners = controller
-            .sync
-            .team_runners
-            .lock()
-            .map_err(|_| "Cloud sync is unavailable.")?;
-        result.team_statuses = saved_team_statuses(
-            &store,
-            principal.as_ref(),
-            &runners,
-            (&mut engine, &app.config().identifier),
-            verify_teams.then_some(&account_current as &dyn Fn() -> bool),
-        )?;
-    }
-    if !current()
-        || principal.as_ref().is_some_and(|saved| {
+fn can_return_sync_status(
+    authority: &impl RequestAuthority,
+    session: &auth::Session,
+    account_current: &dyn Fn() -> bool,
+) -> bool {
+    authority
+        .with_engine(|engine| {
             engine
                 .session()
-                .is_none_or(|active| !active.same_grant(saved))
+                .is_some_and(|active| active.same_grant(session))
+                && account_current()
         })
-    {
-        return Ok(Status {
-            status: State::ReauthRequired,
-            device_upload_enabled: controller
-                .sync
-                .device_upload_enabled(&store)
-                .unwrap_or(false),
-            ..Status::default()
-        });
-    }
-    Ok(result.with_device_upload_enabled(matches!(device_enabled, Ok(true))))
+        .unwrap_or(false)
+}
+
+/// Restore consent and counters. Use the verified published view while a
+/// capture turn owns the spool.
+#[tauri::command]
+pub(crate) async fn cloud_sync_status(app: tauri::AppHandle) -> Result<Status, String> {
+    status_query::read(app).await
 }
 
 fn selected_sources(folders: &[Folder]) -> Result<Vec<SourceSelection>, String> {
@@ -2890,19 +2937,23 @@ fn selected_sources(folders: &[Folder]) -> Result<Vec<SourceSelection>, String> 
 /// Resolve one exact Team through the current account bearer. The Personal
 /// binding checks the account adapter only; it never substitutes a destination.
 fn eligible_team(
-    engine: &mut Engine,
+    engine: &mut impl RequestAuthority,
     account: &str,
     destination: &str,
     account_current: &dyn Fn() -> bool,
 ) -> Result<(String, String), String> {
-    let session = engine
-        .session()
-        .filter(|session| session.user.id == account)
+    let anchor = engine
+        .with_engine(|engine| {
+            engine
+                .session()
+                .filter(|session| session.user.id == account)
+                .map(|session| DestinationBinding {
+                    account_id: account.to_owned(),
+                    destination_id: session.workspace.id.clone(),
+                })
+        })
+        .map_err(|_| "Cloud is unavailable.")?
         .ok_or("Cloud account changed.")?;
-    let anchor = DestinationBinding {
-        account_id: account.to_owned(),
-        destination_id: session.workspace.id.clone(),
-    };
     engine
         .eligible_workspaces(&anchor, account_current)
         .map_err(|_| "Could not verify Cloud workspaces.")?
@@ -2929,19 +2980,14 @@ pub(crate) async fn cloud_enable_sync(
         return Err("Session capture is not supported on this platform.".into());
     }
     let controller = app.state::<Controller>();
-    let work = controller.blocking.clone();
+    let work = controller.sync_work.clone();
     let wake = controller.sync.wake.clone();
     let generation = controller.account_generation.load(Ordering::Acquire);
-    let content_generation = controller.sync.generation.load(Ordering::Acquire);
     let result = work
-        .run(Priority::Wait(SYNC_CONTROL_ADMISSION_WAIT), move || {
+        .run(move || {
             let controller = app.state::<Controller>();
             let account_current =
                 || controller.account_generation.load(Ordering::Acquire) == generation;
-            let current = || {
-                account_current()
-                    && controller.sync.generation.load(Ordering::Acquire) == content_generation
-            };
             let mut engine = controller
                 .engine
                 .lock()
@@ -2962,6 +3008,9 @@ pub(crate) async fn cloud_enable_sync(
             let personal = engine
                 .session()
                 .is_some_and(|session| binding.matches(session));
+            let principal = engine.session().cloned();
+            drop(engine);
+            let mut authority = SharedEngine::new(&controller.engine, generation);
             if consent.version != ONGOING_CONSENT_VERSION
                 || !consent.full_content
                 || !consent.ongoing
@@ -2992,13 +3041,13 @@ pub(crate) async fn cloud_enable_sync(
                 })
                 .collect::<Vec<_>>();
             let roots = selected_sources(&folders)?;
-            if roots != consent.selected_sources || !current() {
+            if roots != consent.selected_sources || !account_current() {
                 return Err("Cloud sources changed. Confirm sync again.".into());
             }
             let store = app.state::<Store>();
             ensure_cloud_setup(&controller.setup_ready, &store)?;
-            let anchor = engine
-                .session()
+            let anchor = principal
+                .as_ref()
                 .filter(|session| {
                     session.user.id == binding.account_id
                         && session.workspace.kind == auth::WorkspaceKind::Personal
@@ -3017,13 +3066,13 @@ pub(crate) async fn cloud_enable_sync(
                 &anchor,
                 &consent.project_choices,
                 &consent.projects.iter().cloned().collect(),
-                &current,
+                &account_current,
             )?;
             let team = if personal {
                 None
             } else {
                 Some(eligible_team(
-                    &mut engine,
+                    &mut authority,
                     &binding.account_id,
                     &binding.destination_id,
                     &account_current,
@@ -3031,11 +3080,11 @@ pub(crate) async fn cloud_enable_sync(
             };
             let generation = team.as_ref().map(|(generation, _)| generation.as_str());
             let capabilities = upload::capabilities(
-                &mut engine,
+                &mut authority,
                 &consent.account_id,
                 (&consent.destination_id, generation),
                 &account_current,
-                &current,
+                &account_current,
             );
             let capabilities = capabilities
                 .map_err(|_| "Cloud upload is unavailable. No source content was uploaded.")?;
@@ -3051,34 +3100,32 @@ pub(crate) async fn cloud_enable_sync(
                 .lock()
                 .map_err(|_| "Session capture is unavailable.")?
                 .configure_limits(capabilities.limits)?;
+            let engine = controller
+                .engine
+                .lock()
+                .map_err(|_| "Cloud is unavailable.")?;
+            let session = engine
+                .session()
+                .filter(|session| {
+                    principal
+                        .as_ref()
+                        .is_some_and(|expected| session.same_grant(expected))
+                        && session.user.id == consent.account_id
+                        && account_current()
+                })
+                .cloned()
+                .ok_or("The selected workspace connection changed.")?;
             if let Some(move_from) = &consent.move_from {
-                let session = engine
-                    .session()
-                    .filter(|session| anchor.matches(session) && account_current())
-                    .ok_or("The selected workspace connection changed.")?;
                 verify_project_move_to_new_policy(
                     &store,
-                    session,
+                    &session,
                     &binding.destination_id,
                     move_from,
                     &consent.projects,
                     &repository_anchors,
                 )?;
             }
-            controller
-                .sync
-                .generation
-                .compare_exchange(
-                    content_generation,
-                    content_generation + 1,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .map_err(|_| "Cloud upload controls changed. Confirm again.")?;
-            let session = engine
-                .session()
-                .filter(|session| session.user.id == consent.account_id && account_current())
-                .ok_or("The selected workspace connection changed.")?;
+            controller.sync.generation.fetch_add(1, Ordering::AcqRel);
             let saved = store
                 .save_cloud_sync_policy_with_repositories(
                     (
@@ -3095,14 +3142,13 @@ pub(crate) async fn cloud_enable_sync(
                     &repository_anchors,
                     || {
                         account_current()
-                            && controller.sync.generation.load(Ordering::Acquire)
-                                == content_generation + 1
                             && engine
                                 .session()
-                                .is_some_and(|active| active.same_grant(session))
+                                .is_some_and(|active| active.same_grant(&session))
                     },
                 )
                 .map_err(|_| "Could not save Cloud sync consent.")?;
+            drop(engine);
             if personal {
                 let mut runner = controller
                     .sync
@@ -3119,7 +3165,7 @@ pub(crate) async fn cloud_enable_sync(
             let result = status_for_destination(
                 &store,
                 &mut host,
-                &engine,
+                &authority,
                 State::Ready,
                 (!personal).then_some(consent.destination_id.as_str()),
                 None,
@@ -3130,13 +3176,13 @@ pub(crate) async fn cloud_enable_sync(
                 team_policy_status(&saved, Some(result), None)
             }
             .with_device_upload_enabled(controller.sync.device_upload_enabled(&store)?);
-            if !account_current()
-                || controller.sync.generation.load(Ordering::Acquire) != content_generation + 1
-            {
+            authority
+                .with_engine(|engine| super::emit_snapshot(&app, super::snapshot(&app, engine)))
+                .map_err(|_| "Cloud is unavailable.")?;
+            if !can_return_sync_status(&authority, &session, &account_current) {
                 return Err("Cloud account changed. Saved work is kept.".into());
             }
-            super::emit_snapshot(&app, super::snapshot(&app, &engine));
-            Ok(emit_status(&app, result))
+            Ok(emit_status(&app, authority.expected_generation(), result))
         })
         .await;
     wake.notify_one();
@@ -3180,30 +3226,23 @@ pub(crate) async fn cloud_reapprove_team_sync(
     let projects: BTreeSet<_> = additions.into_values().flatten().collect();
     let controller = app.state::<Controller>();
     let account_generation = controller.account_generation.load(Ordering::Acquire);
-    let content_generation = controller.sync.generation.load(Ordering::Acquire);
-    let work = controller.blocking.clone();
+    let work = controller.sync_work.clone();
     let wake = controller.sync.wake.clone();
     let result = work
-        .run(Priority::Wait(SYNC_CONTROL_ADMISSION_WAIT), move || {
+        .run(move || {
             let controller = app.state::<Controller>();
             let account_current =
                 || controller.account_generation.load(Ordering::Acquire) == account_generation;
-            let current = || {
-                account_current()
-                    && controller.sync.generation.load(Ordering::Acquire) == content_generation
-            };
             let mut engine = controller
                 .engine
                 .lock()
                 .map_err(|_| "Cloud is unavailable.")?;
-            if !current() || engine.generation != account_generation {
-                return Err("Cloud account or upload controls changed. Confirm again.".into());
+            if !account_current() || engine.generation != account_generation {
+                return Err("Cloud account changed. Confirm again.".into());
             }
             engine
                 .refresh(now(), account_current)
                 .map_err(|_| "Connect to Cloud before confirming saved Team folders.")?;
-            let (generation, name) =
-                eligible_team(&mut engine, &account_id, &destination_id, &account_current)?;
             let session = engine
                 .session()
                 .filter(|session| {
@@ -3213,6 +3252,14 @@ pub(crate) async fn cloud_reapprove_team_sync(
                 })
                 .cloned()
                 .ok_or("The selected workspace connection changed.")?;
+            drop(engine);
+            let mut authority = SharedEngine::new(&controller.engine, account_generation);
+            let (generation, name) = eligible_team(
+                &mut authority,
+                &account_id,
+                &destination_id,
+                &account_current,
+            )?;
             let store = app.state::<Store>();
             ensure_cloud_setup(&controller.setup_ready, &store)?;
             let mut repository_anchors = BTreeMap::new();
@@ -3231,14 +3278,14 @@ pub(crate) async fn cloud_reapprove_team_sync(
                     &anchor,
                     &choices,
                     &projects,
-                    &current,
+                    &account_current,
                 )?;
                 let capabilities = upload::capabilities(
-                    &mut engine,
+                    &mut authority,
                     &account_id,
                     (&destination_id, Some(&generation)),
                     &account_current,
-                    &current,
+                    &account_current,
                 )
                 .map_err(|_| "Cloud upload is unavailable. No source content was uploaded.")?;
                 if !projects
@@ -3255,6 +3302,17 @@ pub(crate) async fn cloud_reapprove_team_sync(
                     .map_err(|_| "Session capture is unavailable.")?
                     .configure_limits(capabilities.limits)?;
             }
+            let engine = controller
+                .engine
+                .lock()
+                .map_err(|_| "Cloud is unavailable.")?;
+            controller.sync.generation.fetch_add(1, Ordering::AcqRel);
+            let can_publish = || {
+                account_current()
+                    && engine
+                        .session()
+                        .is_some_and(|active| active.same_grant(&session))
+            };
             let saved = store
                 .renew_cloud_team_sync_policy_with_repositories(
                     (
@@ -3267,12 +3325,7 @@ pub(crate) async fn cloud_reapprove_team_sync(
                     &expected_policy_revision,
                     &confirmed_paths,
                     (!projects.is_empty()).then_some((&projects, &choices, &repository_anchors)),
-                    || {
-                        current()
-                            && engine
-                                .session()
-                                .is_some_and(|active| active.same_grant(&session))
-                    },
+                    can_publish,
                 )
                 .map_err(|_| "Could not renew the saved Team folders. Reload and try again.")?;
             let state = if saved.paused {
@@ -3292,10 +3345,10 @@ pub(crate) async fn cloud_reapprove_team_sync(
                 None,
             )
             .with_device_upload_enabled(controller.sync.device_upload_enabled(&store)?);
-            if !current() || engine.session().is_none() {
-                return Err("Cloud account or upload controls changed. Saved work is kept.".into());
+            if !can_publish() {
+                return Err("Cloud account changed. Saved work is kept.".into());
             }
-            Ok(emit_status(&app, status))
+            Ok(emit_status(&app, account_generation, status))
         })
         .await;
     if result.is_ok() {
@@ -3346,33 +3399,22 @@ pub(crate) async fn cloud_set_sync_project(
     }
     let controller = app.state::<Controller>();
     let account_generation = controller.account_generation.load(Ordering::Acquire);
-    let work = controller.blocking.clone();
+    let work = controller.sync_work.clone();
     let wake = controller.sync.wake.clone();
-    let content_generation = if change.selected {
-        controller.sync.generation.load(Ordering::Acquire)
-    } else {
-        controller.sync.generation.fetch_add(1, Ordering::AcqRel) + 1
-    };
-    let priority = if !change.selected {
-        Priority::Cleanup
-    } else {
-        Priority::Wait(SYNC_CONTROL_ADMISSION_WAIT)
-    };
+    if !change.selected {
+        controller.sync.generation.fetch_add(1, Ordering::AcqRel);
+    }
     let result = work
-        .run(priority, move || {
+        .run(move || {
             let controller = app.state::<Controller>();
             let account_current =
                 || controller.account_generation.load(Ordering::Acquire) == account_generation;
-            let current = || {
-                account_current()
-                    && controller.sync.generation.load(Ordering::Acquire) == content_generation
-            };
             let mut engine = controller
                 .engine
                 .lock()
                 .map_err(|_| "Cloud is unavailable.")?;
-            if engine.generation != account_generation || !current() {
-                return Err("Cloud account or upload controls changed. Reload projects.".into());
+            if engine.generation != account_generation || !account_current() {
+                return Err("Cloud account changed. Reload projects.".into());
             }
             if change.selected {
                 let refreshed = engine.refresh(now(), account_current);
@@ -3393,9 +3435,9 @@ pub(crate) async fn cloud_set_sync_project(
             let personal = binding.matches(&session);
             if session.workspace.kind != auth::WorkspaceKind::Personal
                 || session.user.id != binding.account_id
-                || !current()
+                || !account_current()
             {
-                return Err("Cloud account or upload controls changed. Reload projects.".into());
+                return Err("Cloud account changed. Reload projects.".into());
             }
             let store = app.state::<Store>();
             ensure_cloud_setup(&controller.setup_ready, &store)?;
@@ -3413,21 +3455,21 @@ pub(crate) async fn cloud_set_sync_project(
             }
             if !personal && !change.selected {
                 let can_publish = || {
-                    current()
+                    account_current()
                         && engine
                             .session()
                             .is_some_and(|active| active.same_grant(&session))
                 };
                 let saved = disable_team_folder(&store, &policy, &change, &can_publish)?;
-                if !can_publish() {
-                    return Err(
-                        "Cloud account or upload controls changed. Saved work is kept.".into(),
-                    );
-                }
                 let result = team_policy_status(&saved, None, None)
                     .with_device_upload_enabled(controller.sync.device_upload_enabled(&store)?);
-                return Ok(emit_status(&app, result));
+                if !can_publish() {
+                    return Err("Cloud account changed. Saved work is kept.".into());
+                }
+                return Ok(emit_status(&app, account_generation, result));
             }
+            drop(engine);
+            let mut authority = SharedEngine::new(&controller.engine, account_generation);
             let anchor = DestinationBinding {
                 account_id: session.user.id.clone(),
                 destination_id: session.workspace.id.clone(),
@@ -3437,7 +3479,7 @@ pub(crate) async fn cloud_set_sync_project(
                     return Err("The saved workspace policy changed. Reload projects.".into());
                 }
                 Some(eligible_team(
-                    &mut engine,
+                    &mut authority,
                     &binding.account_id,
                     &binding.destination_id,
                     &account_current,
@@ -3451,8 +3493,8 @@ pub(crate) async fn cloud_set_sync_project(
              if reapprove && has_folders(&policy) {
                 return Err("Confirm the saved Team folders before adding more.".into());
             }
-            if !current() {
-                return Err("Cloud account or upload controls changed. Reload projects.".into());
+            if !account_current() {
+                return Err("Cloud account changed. Reload projects.".into());
             }
             let mut host = controller
                 .capture
@@ -3460,7 +3502,7 @@ pub(crate) async fn cloud_set_sync_project(
                 .map_err(|_| "Session capture is unavailable.")?;
              let mut repository_anchors = BTreeMap::new();
              let remove_repository = !change.selected && policy.repository_rule_for_group(&change.group_id).is_some();
-             let (projects, fence, clear_source_hold) = if change.selected {
+             let (projects, clear_source_hold) = if change.selected {
                 let projects: BTreeSet<_> = std::mem::take(&mut change.projects).into_iter().collect();
                 validate_project_directories(projects.iter())?;
                  let (allowed_roots, verified_anchors) = confirm_project_choices_with_origins(
@@ -3472,7 +3514,7 @@ pub(crate) async fn cloud_set_sync_project(
                     &anchor,
                     &[(change.group_id.clone(), true)].into(),
                     &projects,
-                    &current,
+                    &account_current,
                  )?;
                  repository_anchors = verified_anchors;
                 let clear_source_hold = policy.paused
@@ -3485,13 +3527,15 @@ pub(crate) async fn cloud_set_sync_project(
                     return Err("Restore access to the saved sources or turn off their folders, then save again.".into());
                 }
                 let capabilities = upload::capabilities(
-                    &mut engine,
+                    &mut authority,
                     &binding.account_id,
                     (&binding.destination_id, membership_generation),
                     &account_current,
-                    &current,
+                    &account_current,
                 );
-                super::emit_snapshot(&app, super::snapshot(&app, &engine));
+                authority
+                    .with_engine(|engine| super::emit_snapshot(&app, super::snapshot(&app, engine)))
+                    .map_err(|_| "Cloud is unavailable.")?;
                 let capabilities = capabilities
                     .map_err(|_| "Cloud upload is unavailable. No source content was uploaded.")?;
                 if !projects
@@ -3502,36 +3546,22 @@ pub(crate) async fn cloud_set_sync_project(
                 }
                 host.configure_limits(capabilities.limits)?;
                 if let Some(move_from) = &change.move_from {
-                    let active = engine
-                        .session()
-                        .filter(|active| active.same_grant(&session))
-                        .ok_or("The selected workspace connection changed.")?;
-                     verify_project_move(&store, active, &binding.destination_id, move_from, &projects, &repository_anchors)?;
+                     verify_project_move(&store, &session, &binding.destination_id, move_from, &projects, &repository_anchors)?;
                 }
-                controller
-                    .sync
-                    .generation
-                    .compare_exchange(
-                        content_generation,
-                        content_generation + 1,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .map_err(|_| "Cloud upload controls changed. Confirm again.")?;
-                (projects, content_generation + 1, clear_source_hold)
+                controller.sync.generation.fetch_add(1, Ordering::AcqRel);
+                (projects, clear_source_hold)
             } else {
                 (
                      if remove_repository { BTreeSet::new() } else { project_removals(&policy, &change)? },
-                    content_generation,
                     false,
                 )
             };
+            let engine = controller.engine.lock().map_err(|_| "Cloud is unavailable.")?;
             let can_commit = || {
                 account_current()
-                    && controller.sync.generation.load(Ordering::Acquire) == fence
                     && engine
                         .session()
-                        .is_some_and(|session| anchor.matches(session))
+                        .is_some_and(|active| active.same_grant(&session))
             };
              let saved = if remove_repository {
                  revoke_repository(&store, &policy, &change, &can_commit)
@@ -3573,25 +3603,22 @@ pub(crate) async fn cloud_set_sync_project(
             .map_err(
                 |_| "Could not save the Cloud project change. Reload projects and try again.",
             )?;
+            drop(engine);
             if !personal {
-                if !can_commit() {
-                    return Err(
-                        "Cloud account or upload controls changed. Saved work is kept.".into(),
-                    );
-                }
                 let result = status_for_destination(
                     &store,
                     &mut host,
-                    &engine,
+                    &authority,
                     State::Ready,
                     Some(&saved.destination_id),
                     None,
                 )?;
-                return Ok(emit_status(
-                    &app,
-                    team_policy_status(&saved, Some(result), None)
-                        .with_device_upload_enabled(controller.sync.device_upload_enabled(&store)?),
-                ));
+                let result = team_policy_status(&saved, Some(result), None)
+                    .with_device_upload_enabled(controller.sync.device_upload_enabled(&store)?);
+                if !can_return_sync_status(&authority, &session, &account_current) {
+                    return Err("Cloud account changed. Saved work is kept.".into());
+                }
+                return Ok(emit_status(&app, account_generation, result));
             }
             let mut runner = controller
                 .sync
@@ -3603,31 +3630,13 @@ pub(crate) async fn cloud_set_sync_project(
                 runner.next_reconcile = None;
                 runner.state = State::Ready;
             }
-            let result = status(&store, &mut host, &engine, runner.state)
-                .unwrap_or_else(|_| Status {
-                    status: State::StorageUnavailable,
-                    account_id: Some(saved.account_id),
-                    destination_id: Some(saved.destination_id),
-                    consent_version: Some(saved.consent_version),
-                    policy_revision: Some(saved.revision),
-                    paused: saved.paused,
-                    selected_sources: saved
-                        .roots
-                        .into_iter()
-                        .map(|root| SourceSelection {
-                            source_kind: root.source_kind,
-                            path: root.path,
-                        })
-                        .collect(),
-                    projects: saved.projects,
-                    project_choices: saved.project_choices,
-                    ..Status::default()
-                })
+            let result = status(&store, &mut host, &authority, runner.state)
+                .unwrap_or_else(|_| saved_policy_status(&saved, State::StorageUnavailable))
                 .with_device_upload_enabled(device_enabled);
-            if !can_commit() {
-                return Err("Cloud account or upload controls changed. Saved work is kept.".into());
+            if !can_return_sync_status(&authority, &session, &account_current) {
+                return Err("Cloud account changed. Saved work is kept.".into());
             }
-            Ok(emit_status(&app, result))
+            Ok(emit_status(&app, account_generation, result))
         })
         .await;
     wake.notify_one();
@@ -3714,19 +3723,16 @@ pub(crate) async fn cloud_set_sync_enabled(
     binding: Option<DestinationBinding>,
 ) -> Result<Status, String> {
     let controller = app.state::<Controller>();
-    let work = controller.blocking.clone();
+    let work = controller.sync_work.clone();
     let wake = controller.sync.wake.clone();
     let account_generation = controller.account_generation.load(Ordering::Acquire);
-    let (priority, expected_pause) = if enabled {
-        (
-            Priority::Wait(SYNC_CONTROL_ADMISSION_WAIT),
-            controller.sync.device_pause.load(Ordering::Acquire),
-        )
+    let expected_pause = if enabled {
+        controller.sync.device_pause.load(Ordering::Acquire)
     } else {
-        (Priority::Cleanup, controller.sync.fence_device_uploads())
+        controller.sync.fence_device_uploads()
     };
     let result = work
-        .run(priority, move || {
+        .run(move || {
             let controller = app.state::<Controller>();
             let store = app.state::<Store>();
             ensure_cloud_setup(&controller.setup_ready, &store)?;
@@ -3738,15 +3744,18 @@ pub(crate) async fn cloud_set_sync_enabled(
                 expected_pause,
                 account_generation,
             )?;
-            let result = read_sync_status(&app, false).unwrap_or_else(|_| Status {
-                status: State::StorageUnavailable,
-                device_upload_enabled: controller
-                    .sync
-                    .device_upload_enabled(&store)
-                    .unwrap_or(false),
-                ..Status::default()
-            });
-            Ok(emit_status(&app, result))
+            let result =
+                status_query::read_exact(&app, account_generation, None).unwrap_or_else(|_| {
+                    Status {
+                        status: State::StorageUnavailable,
+                        device_upload_enabled: controller
+                            .sync
+                            .device_upload_enabled(&store)
+                            .unwrap_or(false),
+                        ..Status::default()
+                    }
+                });
+            Ok(emit_status(&app, account_generation, result))
         })
         .await;
     wake.notify_one();
@@ -3789,25 +3798,44 @@ async fn change_saved_upload_work(
     action: SyncWork,
 ) -> Result<Status, String> {
     let controller = app.state::<Controller>();
-    let work = controller.blocking.clone();
+    let work = controller.sync_work.clone();
     let wake = controller.sync.wake.clone();
     let generation = controller.account_generation.load(Ordering::Acquire);
-    let content_generation = controller.sync.generation.load(Ordering::Acquire);
-    let priority = match action {
-        SyncWork::Backfill => Priority::Backfill,
-        SyncWork::Retry => Priority::Normal,
-    };
+    if action == SyncWork::Backfill {
+        let read_app = app.clone();
+        let read_binding = DestinationBinding {
+            account_id: binding.account_id.clone(),
+            destination_id: binding.destination_id.clone(),
+        };
+        let read_revision = expected_policy_revision.clone();
+        if let Some(status) = controller
+            .reads
+            .run(move || {
+                let controller = read_app.state::<Controller>();
+                let current = || {
+                    controller.account_generation.load(Ordering::Acquire) == generation
+                        && controller.sync.device_admission_open()
+                };
+                status_query::active_backfill(
+                    &read_app,
+                    &read_binding,
+                    &read_revision,
+                    generation,
+                    &current,
+                )
+            })
+            .await?
+        {
+            return Ok(status);
+        }
+    }
     let (result, retry_scheduled) = work
-        .run(priority, move || {
+        .run(move || {
             let controller = app.state::<Controller>();
             let account_current =
                 || controller.account_generation.load(Ordering::Acquire) == generation;
-            let current = || {
-                account_current()
-                    && controller.sync.generation.load(Ordering::Acquire) == content_generation
-                    && controller.sync.device_admission_open()
-            };
-            let mut engine = controller
+            let current = || account_current() && controller.sync.device_admission_open();
+            let engine = controller
                 .engine
                 .lock()
                 .map_err(|_| "Cloud is unavailable.")?;
@@ -3819,6 +3847,8 @@ async fn change_saved_upload_work(
                 .filter(|session| session.user.id == binding.account_id)
                 .cloned()
                 .ok_or("Cloud account changed. Saved work is kept.")?;
+            drop(engine);
+            let mut authority = SharedEngine::new(&controller.engine, generation);
             let store = app.state::<Store>();
             ensure_cloud_setup(&controller.setup_ready, &store)?;
             if !controller.sync.device_upload_enabled(&store)? {
@@ -3844,7 +3874,7 @@ async fn change_saved_upload_work(
                     .filter(|_| policy.team_grant_id.is_none())
                     .ok_or("Confirm the Team folders again before retrying.")?;
                 let (live, _) = eligible_team(
-                    &mut engine,
+                    &mut authority,
                     &binding.account_id,
                     &binding.destination_id,
                     &account_current,
@@ -3854,12 +3884,7 @@ async fn change_saved_upload_work(
                 }
                 Some((binding.destination_id.clone(), live))
             };
-            let still_authorized = || {
-                current()
-                    && engine
-                        .session()
-                        .is_some_and(|active| active.same_grant(&session))
-            };
+            let still_authorized = || can_return_sync_status(&authority, &session, &current);
             if !still_authorized() {
                 return Err("Cloud account changed. Saved work is kept.".into());
             }
@@ -3873,7 +3898,7 @@ async fn change_saved_upload_work(
                 let mut status = status_for_destination(
                     &store,
                     &mut host,
-                    &engine,
+                    &authority,
                     State::Ready,
                     team.as_ref().map(|(id, _)| id.as_str()),
                     None,
@@ -3912,8 +3937,11 @@ async fn change_saved_upload_work(
                     runner.schedule_backfill(&policy, &session.grant_id);
                     status = runner.backfill_status(status, Some(&session.grant_id));
                 }
+                if !still_authorized() {
+                    return Err("Cloud account or upload controls changed.".into());
+                }
                 return Ok((
-                    emit_status(&app, status.with_device_upload_enabled(true)),
+                    emit_status(&app, generation, status.with_device_upload_enabled(true)),
                     true,
                 ));
             }
@@ -3922,7 +3950,7 @@ async fn change_saved_upload_work(
                 status_for_destination(
                     &store,
                     &mut host,
-                    &engine,
+                    &authority,
                     state,
                     team.as_ref().map(|(id, _)| id.as_str()),
                     runner,
@@ -3956,11 +3984,13 @@ async fn change_saved_upload_work(
                 result
             }
             .with_device_upload_enabled(true);
+            authority
+                .with_engine(|engine| super::emit_snapshot(&app, super::snapshot(&app, engine)))
+                .map_err(|_| "Cloud is unavailable.")?;
             if !still_authorized() {
                 return Err("Cloud account changed. Saved work is kept.".into());
             }
-            super::emit_snapshot(&app, super::snapshot(&app, &engine));
-            Ok((emit_status(&app, result), !retried.is_empty()))
+            Ok((emit_status(&app, generation, result), !retried.is_empty()))
         })
         .await?;
     if retry_scheduled {

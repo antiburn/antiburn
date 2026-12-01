@@ -1,8 +1,8 @@
 //! Describe scheduled work without changing discovery, retry, or upload admission.
 
 use super::{
-    BackfillProgress, Engine, Job, JobState, Policy, QueueEntry, Runner, State, Status, Store,
-    capture, status_for_destination, upload,
+    BackfillProgress, Job, JobState, Policy, QueueEntry, RequestAuthority, Runner, State, Status,
+    Store, capture, status_for_destination, upload,
 };
 use antiburn_cloud_capture::CaptureState;
 
@@ -100,7 +100,7 @@ impl Runner {
         &mut self,
         store: &Store,
         host: &mut capture::Host,
-        engine: &Engine,
+        engine: &impl RequestAuthority,
         failed: bool,
         account_current: &dyn Fn() -> bool,
         publish: impl FnOnce(Status),
@@ -115,6 +115,14 @@ impl Runner {
         } else {
             self.finish_backfill_scan();
         }
+        let (session, origin) = engine
+            .with_engine(|engine| {
+                (
+                    engine.session().cloned(),
+                    engine.resource_origin().map(str::to_owned),
+                )
+            })
+            .unwrap_or_default();
         let read = if failed {
             Err("Capture storage is unavailable.".to_owned())
         } else if !account_current() {
@@ -128,7 +136,7 @@ impl Runner {
         };
         let mut result = match read {
             Ok(value) => {
-                let grant_id = engine.session().map(|session| session.grant_id.as_str());
+                let grant_id = session.as_ref().map(|session| session.grant_id.as_str());
                 for progress in self
                     .backfill_progress
                     .iter_mut()
@@ -140,7 +148,7 @@ impl Runner {
                 }
                 let value = self.backfill_status(value, grant_id);
                 self.last_status = Some(value.clone());
-                self.last_status_origin = engine.resource_origin().map(str::to_owned);
+                self.last_status_origin = origin.clone();
                 value
             }
             Err(_) => {
@@ -153,8 +161,8 @@ impl Runner {
                 self.background_page = false;
                 let previous = self.last_status.as_ref().filter(|previous| {
                     account_current()
-                        && self.last_status_origin.as_deref() == engine.resource_origin()
-                        && engine.session().is_some_and(|session| {
+                        && self.last_status_origin == origin
+                        && session.as_ref().is_some_and(|session| {
                             previous.account_id.as_deref() == Some(&session.user.id)
                                 && previous.destination_id.as_deref()
                                     == Some(
@@ -166,7 +174,7 @@ impl Runner {
                 });
                 let mut value = previous.cloned().unwrap_or_default();
                 if account_current()
-                    && let Some(session) = engine.session()
+                    && let Some(session) = session.as_ref()
                 {
                     value.account_id = Some(session.user.id.clone());
                     value.destination_id = Some(
@@ -189,7 +197,16 @@ impl Runner {
                 value
             }
         };
-        if !account_current() {
+        let same_grant = session.as_ref().is_none_or(|session| {
+            engine
+                .with_engine(|engine| {
+                    engine
+                        .session()
+                        .is_some_and(|active| active.same_grant(session))
+                })
+                .unwrap_or(false)
+        });
+        if !account_current() || !same_grant {
             result = Status {
                 status: if self.state == State::StorageUnavailable {
                     State::StorageUnavailable

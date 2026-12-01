@@ -373,18 +373,17 @@ fn cloud_project_groups_keep_only_registered_worktrees_in_both_git_formats() {
             .is_empty()
     );
 
-    tauri::async_runtime::block_on(async {
+    {
         let environment = antiburn_local::platform::environment::DiscoveryEnvironment::Native;
-        let common = worktree_common_dir(&environment, &linked, None)
-            .await
-            .unwrap();
-        let output = antiburn_local::platform::git::run_git_output_in_environment(
-            &environment,
-            Some(&linked),
-            &["worktree", "list", "--porcelain"],
-            &[],
+        let common = worktree_common_dir(&environment, &linked, None).unwrap();
+        let output = tauri::async_runtime::block_on(
+            antiburn_local::platform::git::run_git_output_in_environment(
+                &environment,
+                Some(&linked),
+                &["worktree", "list", "--porcelain"],
+                &[],
+            ),
         )
-        .await
         .unwrap();
         assert!(output.status.success());
         let list = std::str::from_utf8(&output.stdout).unwrap();
@@ -418,7 +417,7 @@ fn cloud_project_groups_keep_only_registered_worktrees_in_both_git_formats() {
             assert_eq!(fallback.folders, [linked.to_str().unwrap()]);
             assert!(!fallback.complete);
         }
-    });
+    }
     assert!(
         std::process::Command::new("git")
             .current_dir(&main)

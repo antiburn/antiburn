@@ -47,12 +47,12 @@ fn engine(directory: &std::path::Path, scope: &str) -> Engine {
         state,
     )
     .with_clock(|| 1);
-    engine.access = Some(Access {
+    engine.access = Some(Arc::new(Access {
         token: "synthetic-access".into(),
         expires_at: session.access_expires_at,
         epoch: record.epoch,
         session,
-    });
+    }));
     engine
 }
 

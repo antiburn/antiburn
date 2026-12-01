@@ -1841,11 +1841,11 @@ fn cloud_device_upload_fence_blocks_older_work_until_off_is_saved() {
         admitted_generation
     );
     assert!(!scheduler.device_upload_enabled(&store).unwrap());
-    assert!(scheduler.finish_device_change(earlier_on).is_err());
+    assert!(scheduler.confirm_device_pause(earlier_on).is_err());
     assert!(!scheduler.device_upload_enabled(&store).unwrap());
 
     store.set_cloud_device_upload_enabled(false).unwrap();
-    scheduler.finish_device_change(off).unwrap();
+    scheduler.confirm_device_pause(off).unwrap();
     assert!(!scheduler.device_upload_enabled(&store).unwrap());
 }
 
@@ -1865,7 +1865,9 @@ fn cloud_device_upload_resume_requires_the_current_personal_binding() {
         .set_cloud_device_upload_enabled(false)
         .unwrap();
     let scheduler = Scheduler::default();
-    let expected_pause = scheduler.fence_device_uploads();
+    let pause = scheduler.fence_device_uploads();
+    scheduler.confirm_device_pause(pause).unwrap();
+    let expected_pause = scheduler.device_pause.load(Ordering::Acquire);
     let resume = |account: &str, workspace: &str, generation, current| {
         device_upload::resume(
             &scheduler,
@@ -1888,7 +1890,6 @@ fn cloud_device_upload_resume_requires_the_current_personal_binding() {
     ] {
         assert!(resume(account, workspace, generation, current).is_err());
         assert!(!fixture.store.cloud_device_upload_enabled().unwrap());
-        assert!(!scheduler.device_admission_open());
     }
 
     resume("account", "personal", 0, true).unwrap();
@@ -1896,14 +1897,16 @@ fn cloud_device_upload_resume_requires_the_current_personal_binding() {
 }
 
 #[test]
-fn cloud_device_upload_resume_rolls_back_if_sign_out_races_the_device_cas() {
+fn cloud_device_upload_resume_rolls_back_if_sign_out_races_the_commit() {
     let fixture = Fixture::new(READY, 0);
     fixture
         .store
         .set_cloud_device_upload_enabled(false)
         .unwrap();
     let scheduler = Scheduler::default();
-    let expected_pause = scheduler.fence_device_uploads();
+    let off = scheduler.fence_device_uploads();
+    scheduler.confirm_device_pause(off).unwrap();
+    let expected_pause = scheduler.device_pause.load(Ordering::Acquire);
     let checks = std::cell::Cell::new(0);
     let generation = AtomicU64::new(0);
     let result = device_upload::resume(
@@ -1931,11 +1934,11 @@ fn cloud_device_upload_resume_rolls_back_if_sign_out_races_the_device_cas() {
         scheduler.device_pause.load(Ordering::Acquire),
         expected_pause
     );
-    assert!(!scheduler.device_admission_open());
+    assert!(!scheduler.device_upload_enabled(&fixture.store).unwrap());
 }
 
 #[test]
-fn cloud_device_upload_resume_orders_new_off_requests_against_the_device_cas() {
+fn cloud_device_upload_resume_orders_new_off_requests_at_commit() {
     let fixture = Fixture::new(READY, 0);
     let binding = DestinationBinding {
         account_id: "account".into(),
@@ -1947,7 +1950,7 @@ fn cloud_device_upload_resume_orders_new_off_requests_against_the_device_cas() {
             .set_cloud_device_upload_enabled(false)
             .unwrap();
         let scheduler = Scheduler::default();
-        let expected_pause = scheduler.fence_device_uploads();
+        let expected_pause = scheduler.device_pause.load(Ordering::Acquire);
         let checks = std::cell::Cell::new(0);
         let off = std::cell::Cell::new(None);
         let result = device_upload::resume(
@@ -1977,9 +1980,70 @@ fn cloud_device_upload_resume_orders_new_off_requests_against_the_device_cas() {
             .store
             .set_cloud_device_upload_enabled(false)
             .unwrap();
-        scheduler.finish_device_change(off.get().unwrap()).unwrap();
+        scheduler.confirm_device_pause(off.get().unwrap()).unwrap();
         assert!(!scheduler.device_upload_enabled(&fixture.store).unwrap());
     }
+}
+
+#[test]
+fn cloud_device_upload_resume_cannot_clear_pending_off_before_or_after_its_commit() {
+    let fixture = Fixture::new(READY, 0);
+    fixture.store.set_cloud_device_upload_enabled(true).unwrap();
+    let scheduler = Scheduler::default();
+    let pending_off = scheduler.fence_device_uploads();
+    let binding = DestinationBinding {
+        account_id: "account".into(),
+        destination_id: "personal".into(),
+    };
+    let resume = |observed| {
+        device_upload::resume(
+            &scheduler,
+            &fixture.store,
+            &fixture.engine,
+            &binding,
+            observed,
+            0,
+            || true,
+        )
+    };
+    assert!(resume(pending_off).is_err());
+    assert!(!scheduler.device_upload_enabled(&fixture.store).unwrap());
+
+    fixture
+        .store
+        .set_cloud_device_upload_enabled(false)
+        .unwrap();
+    scheduler.confirm_device_pause(pending_off).unwrap();
+    assert!(resume(pending_off).is_err());
+    assert!(!scheduler.device_upload_enabled(&fixture.store).unwrap());
+    resume(scheduler.device_pause.load(Ordering::Acquire)).unwrap();
+    assert!(scheduler.device_upload_enabled(&fixture.store).unwrap());
+}
+
+#[test]
+fn cloud_sync_write_readback_requires_the_current_account_and_grant() {
+    let fixture = Fixture::new(READY, 0);
+    let current = AtomicBool::new(true);
+    let account_current = || current.load(Ordering::Acquire);
+    let session = fixture.engine.session().unwrap().clone();
+    assert!(can_return_sync_status(
+        &fixture.engine,
+        &session,
+        &account_current
+    ));
+    let mut replaced = session.clone();
+    replaced.grant_id.push_str("-replaced");
+    assert!(!can_return_sync_status(
+        &fixture.engine,
+        &replaced,
+        &account_current
+    ));
+    current.store(false, Ordering::Release);
+    assert!(!can_return_sync_status(
+        &fixture.engine,
+        &session,
+        &account_current
+    ));
 }
 
 #[test]

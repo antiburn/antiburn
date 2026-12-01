@@ -2,7 +2,7 @@
 
 use super::{
     AuthStatus, Controller, DestinationBinding, Workspace, auth, engine::Engine,
-    ensure_cloud_setup, now, work::Priority,
+    ensure_cloud_setup, now,
 };
 use crate::store::Store;
 use serde::Serialize;
@@ -99,8 +99,8 @@ pub(crate) async fn cloud_reset_workspace(
 ) -> Result<AuthStatus, String> {
     let controller = app.state::<Controller>();
     let generation = controller.account_generation.load(Ordering::Acquire);
-    let work = controller.blocking.clone();
-    work.run(Priority::Cleanup, move || {
+    let work = controller.auth_changes.clone();
+    work.run(move || {
         let controller = app.state::<Controller>();
         let current = || controller.account_generation.load(Ordering::Acquire) == generation;
         let mut anchor = controller

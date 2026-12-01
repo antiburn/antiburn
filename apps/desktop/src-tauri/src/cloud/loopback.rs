@@ -270,7 +270,7 @@ mod tests {
         });
         tokio::task::yield_now().await;
         super::super::work::BlockingWork::default()
-            .run(super::super::work::Priority::Normal, || Ok(()))
+            .run(|| Ok(()))
             .await
             .unwrap();
         assert!(!task.is_finished());

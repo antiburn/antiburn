@@ -7,7 +7,6 @@ use super::{
     repository_checkout::{CheckoutOrigin, CheckoutOriginCache},
     repository_origin::legacy_repository_origin_for_off_choice,
     sync,
-    work::Priority,
 };
 use crate::session_folder_paths::SessionFolderPaths;
 use crate::store::{
@@ -94,12 +93,11 @@ struct CachedEvidence {
 pub(super) struct Cache {
     evidence: BTreeMap<String, CachedEvidence>,
     listing_progress: Option<ListingProgress>,
-    onboarding_locations: Option<OnboardingLocations>,
     bytes: usize,
     scan_bytes: u64,
 }
 
-struct OnboardingLocations {
+pub(super) struct OnboardingLocations {
     authority: ListingAuthority,
     sync_generation: u64,
     folders: BTreeMap<String, String>,
@@ -381,7 +379,7 @@ fn cache_worktree_value<T: Clone>(
 }
 
 impl ListingWorktrees {
-    async fn common_dir(
+    fn common_dir(
         &self,
         environment: &antiburn_local::platform::environment::DiscoveryEnvironment,
         checkout: &Path,
@@ -396,7 +394,7 @@ impl ListingWorktrees {
         {
             return Some(saved.clone());
         }
-        let common = worktree_common_dir(environment, checkout, deadline).await?;
+        let common = worktree_common_dir(environment, checkout, deadline)?;
         cache_worktree_value(
             &self.common_dirs,
             checkout,
@@ -406,7 +404,7 @@ impl ListingWorktrees {
         Some(common)
     }
 
-    async fn list(
+    fn list(
         &self,
         environment: &antiburn_local::platform::environment::DiscoveryEnvironment,
         checkout: &Path,
@@ -422,7 +420,8 @@ impl ListingWorktrees {
         {
             return Some(saved.clone());
         }
-        let list = read_worktree_list(environment, checkout, deadline).await?;
+        let list =
+            tauri::async_runtime::block_on(read_worktree_list(environment, checkout, deadline))?;
         cache_worktree_value(&self.worktree_lists, common, list.0.len(), &list);
         Some(list)
     }
@@ -458,19 +457,18 @@ async fn read_worktree_list(
     Some((std::str::from_utf8(&output.stdout).ok()?.into(), separator))
 }
 
-/// Read the current checkout's Git directory shared by all its worktrees.
-async fn worktree_common_dir(
+/// Read the shared Git directory on the listing or approval worker.
+fn worktree_common_dir(
     environment: &antiburn_local::platform::environment::DiscoveryEnvironment,
     checkout: &Path,
     deadline: Option<tokio::time::Instant>,
 ) -> Option<PathBuf> {
-    let output = exact_git(
+    let output = tauri::async_runtime::block_on(exact_git(
         environment,
         checkout,
         &["rev-parse", "--git-common-dir"],
         deadline,
-    )
-    .await?;
+    ))?;
     if !output.status.success() {
         return None;
     }
@@ -794,62 +792,62 @@ fn context_for_path(
         Err(_) => return inspection_failed(),
     };
     use antiburn_local::platform::git;
-    tauri::async_runtime::block_on(async {
-        let environment = antiburn_local::platform::environment::DiscoveryEnvironment::Native;
-        let root = if deadline.is_some() {
-            let Some(output) = exact_git(
-                &environment,
-                path,
-                &["rev-parse", "--show-toplevel"],
-                deadline,
-            )
-            .await
-            else {
-                return inspection_failed();
-            };
-            // Only the legacy proof path may classify a path as plain using Git's stderr.
-            if !output.status.success() {
-                return inspection_failed();
-            }
-            let Ok(repo) = std::str::from_utf8(&output.stdout) else {
-                return inspection_failed();
-            };
-            Ok(Some(PathBuf::from(repo.trim())))
-        } else {
-            git::repo_root_if_any_at(path).await
+    let environment = antiburn_local::platform::environment::DiscoveryEnvironment::Native;
+    let root = if deadline.is_some() {
+        let Some(output) = tauri::async_runtime::block_on(exact_git(
+            &environment,
+            path,
+            &["rev-parse", "--show-toplevel"],
+            deadline,
+        )) else {
+            return inspection_failed();
         };
-        match root {
-            Ok(Some(repo)) => {
-                let common = match worktrees {
-                    Some(cache) => cache.common_dir(&environment, &repo, deadline).await,
-                    None => worktree_common_dir(&environment, &repo, deadline).await,
-                };
-                let Some(common) = common else {
-                    return inspection_failed();
-                };
-                let list = match worktrees {
-                    Some(cache) => cache.list(&environment, &repo, &common, deadline).await,
-                    None => read_worktree_list(&environment, &repo, deadline).await,
-                };
-                let Some((list, separator)) = list else {
-                    return inspection_failed();
-                };
-                let checked = worktree_context(&list, separator, &repo, &common, deadline);
-                if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
-                    return inspection_failed();
-                }
-                checked.unwrap_or_else(inspection_failed)
-            }
-            Ok(None) => {
-                // Git can report no repository when a .git marker is damaged.
-                if has_git_marker(path) {
-                    return inspection_failed();
-                }
-                Context::plain(cwd)
-            }
-            Err(_) => inspection_failed(),
+        // Only the legacy proof path may classify a path as plain using Git's stderr.
+        if !output.status.success() {
+            return inspection_failed();
         }
-    })
+        let Ok(repo) = std::str::from_utf8(&output.stdout) else {
+            return inspection_failed();
+        };
+        Ok(Some(PathBuf::from(repo.trim())))
+    } else {
+        tauri::async_runtime::block_on(git::repo_root_if_any_at(path))
+    };
+    match root {
+        Ok(Some(repo)) => {
+            let common = match worktrees {
+                Some(cache) => cache.common_dir(&environment, &repo, deadline),
+                None => worktree_common_dir(&environment, &repo, deadline),
+            };
+            let Some(common) = common else {
+                return inspection_failed();
+            };
+            let list = match worktrees {
+                Some(cache) => cache.list(&environment, &repo, &common, deadline),
+                None => tauri::async_runtime::block_on(read_worktree_list(
+                    &environment,
+                    &repo,
+                    deadline,
+                )),
+            };
+            let Some((list, separator)) = list else {
+                return inspection_failed();
+            };
+            let checked = worktree_context(&list, separator, &repo, &common, deadline);
+            if require_worktree_time(deadline).is_err() {
+                return inspection_failed();
+            }
+            checked.unwrap_or_else(inspection_failed)
+        }
+        Ok(None) => {
+            // Git can report no repository when a .git marker is damaged.
+            if has_git_marker(path) {
+                return inspection_failed();
+            }
+            Context::plain(cwd)
+        }
+        Err(_) => inspection_failed(),
+    }
 }
 
 /// Derive provider roots from existing local metadata and the provider adapter.
@@ -1059,14 +1057,11 @@ impl RequestOrigins {
             return saved.clone();
         }
         let checked = inspect_origin(&mut self.checkouts, path, self.deadline, || {
-            tauri::async_runtime::block_on(async {
-                let probe = tokio::time::timeout_at(
-                    self.deadline,
-                    tokio::fs::canonicalize(Path::new(path)),
-                )
-                .await;
-                classify_unverified_path(path, probe.ok())
-            })
+            let probe = Path::new(path).canonicalize();
+            classify_unverified_path(
+                path,
+                (tokio::time::Instant::now() < self.deadline).then_some(probe),
+            )
         });
         if self.paths.len() < REQUEST_CONTEXT_ENTRIES {
             self.paths.insert(path.into(), checked.clone());
@@ -2181,7 +2176,7 @@ pub(crate) async fn cloud_project_groups(
     let later_page = after.is_some();
     let onboarding = window.label() == "onboarding";
     let preview = preview == Some(true) && !later_page;
-    work.run(Priority::Normal, move || {
+    work.run(move || {
         let controller = app.state::<Controller>();
         let authority = controller
             .project_listing_authority
@@ -2201,7 +2196,7 @@ pub(crate) async fn cloud_project_groups(
             return Err("Cloud account changed.".into());
         }
         if !scope_current() {
-            return Err(super::work::BUSY.into());
+            return Err("Cloud folder settings changed.".into());
         }
         if !controller.setup_ready.load(Ordering::Acquire) {
             return Err("Cloud folder settings are unavailable.".into());
@@ -2257,22 +2252,26 @@ pub(crate) async fn cloud_project_groups(
             return Err("Cloud account changed.".into());
         }
         if !scope_current() {
-            return Err(super::work::BUSY.into());
+            return Err("Cloud folder settings changed.".into());
         }
         let mut discovery = discovery?;
         if onboarding {
-            let same_scope = cache.onboarding_locations.as_ref().is_some_and(|listing| {
+            let mut locations = controller
+                .onboarding_locations
+                .lock()
+                .map_err(|_| "Project discovery is unavailable.")?;
+            let same_scope = locations.as_ref().is_some_and(|listing| {
                 listing.authority.matches(&binding, generation, now())
                     && listing.sync_generation == sync_generation
             });
             if !later_page || !same_scope {
-                cache.onboarding_locations = Some(OnboardingLocations {
+                *locations = Some(OnboardingLocations {
                     authority,
                     sync_generation,
                     folders: BTreeMap::new(),
                 });
             }
-            if let Some(listing) = &mut cache.onboarding_locations {
+            if let Some(listing) = locations.as_mut() {
                 for group in &mut discovery.groups {
                     if !group.capture_supported
                         || group.environment != "native"
@@ -2313,16 +2312,17 @@ pub(crate) async fn cloud_open_project_folder(
         return Err("This folder can only be opened from onboarding.".into());
     }
     let app = window.app_handle().clone();
-    let work = app.state::<Controller>().blocking.clone();
-    work.run(Priority::Normal, move || {
+    let controller = app.state::<Controller>();
+    let work = controller.reads.clone();
+    let generation = controller.account_generation.load(Ordering::Acquire);
+    let sync_generation = controller.sync.generation.load(Ordering::Acquire);
+    work.run(move || {
         let controller = app.state::<Controller>();
-        let generation = controller.account_generation.load(Ordering::Acquire);
-        let sync_generation = controller.sync.generation.load(Ordering::Acquire);
         let current = || {
             controller.account_generation.load(Ordering::Acquire) == generation
                 && controller.sync.generation.load(Ordering::Acquire) == sync_generation
         };
-        {
+        let check_account = || -> Result<(), String> {
             let active = controller
                 .project_listing_authority
                 .lock()
@@ -2333,12 +2333,13 @@ pub(crate) async fn cloud_open_project_folder(
             {
                 return Err("Cloud account changed.".into());
             }
-        }
+            Ok(())
+        };
+        check_account()?;
         let path = controller
-            .project_listing_cache
-            .try_lock()
-            .map_err(|_| "Couldn’t open the folder while discovery is running.")?
             .onboarding_locations
+            .lock()
+            .map_err(|_| "Project discovery is unavailable.")?
             .as_ref()
             .filter(|listing| {
                 listing.authority.matches(&binding, generation, now())
@@ -2352,6 +2353,7 @@ pub(crate) async fn cloud_open_project_folder(
         if !current() {
             return Err("Cloud folder settings changed.".into());
         }
+        check_account()?;
         let folder = folder
             .to_str()
             .ok_or("The folder path is not valid Unicode.")?;

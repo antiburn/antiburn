@@ -1,4 +1,4 @@
-//! Device upload preference writes under the shared Cloud work permit.
+//! Device upload preference writes under the sync worker permit.
 
 use super::{Controller, DestinationBinding, Engine, Ordering, Scheduler, Store};
 
@@ -18,12 +18,14 @@ pub(super) fn save_switch(
     let scheduler = &controller.sync;
     if !enabled {
         if scheduler.device_pause.load(Ordering::Acquire) != expected_pause {
-            return Err(CHANGED.into());
+            return Ok(());
         }
         store
             .set_cloud_device_upload_enabled(false)
             .map_err(|_| SAVE_FAILED)?;
-        return scheduler.finish_device_change(expected_pause);
+        // A newer OFF still owns its fence. This write already saved OFF.
+        let _ = scheduler.confirm_device_pause(expected_pause);
+        return Ok(());
     }
 
     let binding = binding.ok_or("Connect to your Personal workspace to turn on Cloud uploads.")?;
@@ -42,8 +44,8 @@ pub(super) fn save_switch(
     )
 }
 
-/// Accept ON before the durable commit. The device CAS orders ON against OFF.
-/// The account recheck rejects a sign-out that races with that CAS.
+/// Accept ON only after the latest OFF is saved. A newer OFF fences uploads
+/// even if it arrives just after ON is accepted inside the transaction.
 pub(super) fn resume(
     scheduler: &Scheduler,
     store: &Store,
@@ -58,27 +60,14 @@ pub(super) fn resume(
             && engine
                 .session()
                 .is_some_and(|session| binding.matches(session))
-            && scheduler.device_pause.load(Ordering::Acquire) == expected_pause
+            && scheduler.allows_device_resume(expected_pause)
             && account_current()
     };
     if !current() {
         return Err(CHANGED.into());
     }
     match store.resume_cloud_device_uploads(current, || {
-        if scheduler.finish_device_change(expected_pause).is_err() {
-            return false;
-        }
-        if account_current() {
-            return true;
-        }
-        // Restore this fence only if a newer OFF has not replaced it.
-        let _ = scheduler.device_pause.compare_exchange(
-            expected_pause & !1,
-            expected_pause,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-        false
+        scheduler.allows_device_resume(expected_pause) && account_current()
     }) {
         Ok(true) => Ok(()),
         Ok(false) => Err(CHANGED.into()),

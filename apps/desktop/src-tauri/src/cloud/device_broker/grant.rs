@@ -1,7 +1,7 @@
 //! Check the current account grant and fetch a read-only token for the CLI.
 //! This module is private to the engine so no caller can bypass these checks.
 
-use super::Engine;
+use super::{AccessRequest, Engine, RequestAuthority, SharedEngine};
 use crate::cloud::AuthStatus;
 use crate::cloud::auth::{self, Config, DeviceAction, Failure, WorkspaceKind};
 use reqwest::StatusCode;
@@ -11,14 +11,7 @@ use serde::Deserialize;
 type DeviceGrant = (String, String, String);
 
 impl Engine {
-    /// Restore through the existing rotation path and use the verified Personal
-    /// workspace. Call only in admitted Cloud work with the account fence.
-    /// Send only the derived read token. Do not cache it or return full proof
-    /// if the service denies the request or does not support this route.
-    pub(in crate::cloud) fn cli_device_session(
-        &mut self,
-        current: &dyn Fn() -> bool,
-    ) -> Result<DeviceGrant, Failure> {
+    fn cli_access(&mut self, current: &dyn Fn() -> bool) -> Result<AccessRequest, Failure> {
         if !current() {
             return Err(Failure::Cancelled);
         }
@@ -26,19 +19,26 @@ impl Engine {
             self.status = error.into();
             return Err(error);
         }
-        let config = self.config.as_ref().ok_or(Failure::Unavailable)?;
-        let access = self.access.as_ref().ok_or(Failure::ReauthRequired)?;
         if !current() {
             return Err(Failure::Cancelled);
         }
-        let session = self.session().ok_or(Failure::ReauthRequired)?;
+        let request = self.access_request()?;
+        let session = &request.access.session;
         if !(session.allows(DeviceAction::SessionList) || session.allows(DeviceAction::SessionRead))
             || session.workspace.kind != WorkspaceKind::Personal
         {
             return Err(Failure::Unavailable);
         }
-        let result = read_token(config, &access.token);
-        if !current() {
+        Ok(request)
+    }
+
+    fn finish_cli_device_session(
+        &mut self,
+        request: &AccessRequest,
+        current: &dyn Fn() -> bool,
+        result: Result<String, Failure>,
+    ) -> Result<DeviceGrant, Failure> {
+        if !current() || !self.request_current(request) {
             return Err(Failure::Cancelled);
         }
         if matches!(result, Err(Failure::ReauthRequired)) {
@@ -46,14 +46,40 @@ impl Engine {
             self.status = AuthStatus::ReauthRequired;
             return Err(Failure::ReauthRequired);
         }
-        if self.session().is_none() {
+        Ok((
+            request.config.resource.clone(),
+            result?,
+            request.access.session.workspace.id.clone(),
+        ))
+    }
+
+    #[cfg(test)]
+    fn cli_device_session(&mut self, current: &dyn Fn() -> bool) -> Result<DeviceGrant, Failure> {
+        let request = self.cli_access(current)?;
+        let result = read_token(&request.config, &request.access.token);
+        self.finish_cli_device_session(&request, current, result)
+    }
+}
+
+impl SharedEngine<'_> {
+    /// Keep full device proof inside Desktop. Send only a derived read token and
+    /// discard it if the account changed while the request was in flight.
+    pub(in crate::cloud) fn cli_device_session(
+        &mut self,
+        current: &dyn Fn() -> bool,
+    ) -> Result<DeviceGrant, Failure> {
+        let generation = self.expected_generation();
+        let request = self.with_engine_mut(|engine| {
+            if engine.generation != generation {
+                return Err(Failure::Cancelled);
+            }
+            engine.cli_access(current)
+        })??;
+        if !current() {
             return Err(Failure::Cancelled);
         }
-        Ok((
-            config.resource.clone(),
-            result?,
-            session.workspace.id.clone(),
-        ))
+        let result = read_token(&request.config, &request.access.token);
+        self.with_engine_mut(|engine| engine.finish_cli_device_session(&request, current, result))?
     }
 }
 
