@@ -6,7 +6,7 @@ import { cloudProjectFixture, localToolsStatus } from "./__tests__/cloudProjectF
 
 it.each([
   { phase: "pending", title: "Setting up local tools", detail: "CLI and skill" },
-  { phase: "ready", title: "Local tools ready", detail: "CLI tested · Skill installed" },
+  { phase: "ready", title: "Local tools ready", detail: "CLI installed · Skill installed" },
   {
     phase: "unavailable",
     title: "Local tools unavailable",

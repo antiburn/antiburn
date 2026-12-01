@@ -384,7 +384,7 @@ export function CloudOnboarding({
   const toolsDetail = value.localToolsError
     ? "Check Settings → CLI."
     : toolsPhase === "ready"
-      ? "CLI tested · Skill installed"
+      ? "CLI installed · Skill installed"
       : toolsPhase === "failed"
         ? value.localTools?.reason === "cli_unavailable"
           ? "CLI unavailable. Try Repair in Settings → CLI."

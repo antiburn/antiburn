@@ -2134,7 +2134,7 @@ Active background sync pulses opacity from 1 to 0.4 with
 `--cloud-sync-pulse-duration`; hidden windows pause it and reduced motion disables
 it. The inactive dot uses onboarding-muted. Terminal sync states do not pulse.
 The completion heading and footer report the observed sync state, not upload
-acceptance. A green 12px tick marks "Local tools ready" with "CLI tested · Skill
+acceptance. A green 12px tick marks "Local tools ready" with "CLI installed · Skill
 installed". This status comes from CLI and skill setup, not vendor callbacks or
 host skill discovery. Pending tool setup settles from events. Failed setup points
 to Repair in Settings → CLI and does not block Done or Cloud folder discovery.

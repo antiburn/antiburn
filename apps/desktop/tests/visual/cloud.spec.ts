@@ -300,7 +300,7 @@ test("Cloud Dev walkthrough signs in and syncs simulated folders", async ({ page
   await expect(page.getByRole("heading", { name: "Syncing your sessions" })).toBeVisible()
   await expect(page.getByText("Syncing to Personal", { exact: true })).toBeVisible()
   await expect(page.getByText("Local tools ready", { exact: true })).toBeVisible()
-  await expect(page.getByText("CLI tested · Skill installed", { exact: true })).toBeVisible()
+  await expect(page.getByText("CLI installed · Skill installed", { exact: true })).toBeVisible()
   await expect(page.locator(".cloud-sync-dot.is-syncing")).toHaveCount(0)
   await expect(page.locator(".cloud-agent-tick")).toHaveCount(1)
   await page.getByRole("button", { name: "Done", exact: true }).click()
@@ -1389,7 +1389,7 @@ for (const theme of ["light", "dark"] as const) {
       await expect(page.getByText("Local agent ready", { exact: true })).toHaveCount(0)
       if (phase === "ready")
         await expect(
-          page.getByText("CLI tested · Skill installed", { exact: true }),
+          page.getByText("CLI installed · Skill installed", { exact: true }),
         ).toBeInViewport({ ratio: 1 })
       if (phase === "failed")
         await expect(
