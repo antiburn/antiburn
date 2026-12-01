@@ -116,10 +116,10 @@ workspace. Reset permits a new connection without waiting for remote
 revocation. An unresolved team approval does not block Personal sign-in. An
 explicit browser denial does not need a reset.
 
-The browser handles sign-in, any required email verification, and optional
-workspace invitations before the user approves the connection. It must show
-the account, permitted actions, and device before approval. The approved scope
-covers the first-party device connection only. It does not grant general
+The user signs in through the browser. The browser may require work email
+verification and show matching workspace invitations before approval. It must
+show the account, permitted actions, and device before approval. The approved
+scope covers the first-party device connection only. It does not grant general
 API-client or third-party authorization.
 Token responses bind opaque credentials to an account grant, user,
 fixed grant deadline, scope, resource, and issuer. The session
