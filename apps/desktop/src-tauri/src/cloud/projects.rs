@@ -311,6 +311,14 @@ impl Context {
         }
     }
 
+    fn retain_allowed_folders(&mut self, allowed: impl Fn(&str) -> bool) -> bool {
+        if !allowed(&self.main) || !allowed(&self.anchor) {
+            return false;
+        }
+        self.folders.retain(|folder| allowed(folder));
+        true
+    }
+
     fn group_key(&self, environment: &str) -> (String, bool, String) {
         match &self.origin {
             Some(origin) => (environment.into(), true, origin.clone()),
@@ -1762,12 +1770,12 @@ fn discover_project_preview(
                 if !allowed(path_str) {
                     continue;
                 }
-                let context = lookups.context("native", path_str);
+                let mut context = lookups.context("native", path_str);
                 if !context.complete
                     || SessionFolderPaths::is_hidden(Path::new(&context.main))
+                    || !context.retain_allowed_folders(allowed)
                     || context.folders.is_empty()
                     || context.folders.len() > 512
-                    || !context.folders.iter().all(|path| allowed(path))
                     || (Some(path) != initial && context.origin.is_none())
                 {
                     continue;
@@ -1873,7 +1881,7 @@ fn discover_projects(
         if suggestion.environment == "native" && !path_allowed("native", &suggestion.cwd) {
             continue;
         }
-        let context = lookups.context(&suggestion.environment, &suggestion.cwd);
+        let mut context = lookups.context(&suggestion.environment, &suggestion.cwd);
         if suggestion.environment == "native"
             && SessionFolderPaths::is_hidden(Path::new(&context.main))
         {
@@ -1884,10 +1892,7 @@ fn discover_projects(
         }
         partial |= context.inspection_incomplete;
         if suggestion.environment == "native"
-            && context
-                .folders
-                .iter()
-                .any(|folder| !path_allowed("native", folder))
+            && !context.retain_allowed_folders(|folder| path_allowed("native", folder))
         {
             continue;
         }
@@ -2036,7 +2041,7 @@ fn discover_projects(
                     lookups.defer_provider_work();
                     break 'providers;
                 }
-                let context = lookups.context("native", project);
+                let mut context = lookups.context("native", project);
                 if SessionFolderPaths::is_hidden(Path::new(&context.main)) {
                     continue;
                 }
@@ -2044,11 +2049,7 @@ fn discover_projects(
                 if !context.complete && !context.inspection_incomplete {
                     continue;
                 }
-                if context
-                    .folders
-                    .iter()
-                    .any(|folder| !path_allowed("native", folder))
-                {
+                if !context.retain_allowed_folders(|folder| path_allowed("native", folder)) {
                     continue;
                 }
                 let key = context.group_key("native");

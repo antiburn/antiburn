@@ -1243,6 +1243,36 @@ fn discovery_hides_dot_directories_and_keeps_hidden_linked_worktrees() {
             .folder_paths
             .contains(&linked.to_str().unwrap().into())
     );
+
+    fixture
+        .store
+        .set_session_folder_enabled(linked.to_str().unwrap(), false, &[])
+        .unwrap();
+    rusqlite::Connection::open(&fixture.source.path)
+        .unwrap()
+        .execute("UPDATE session_v2 SET directory=?1", [&fixture.project])
+        .unwrap();
+    fixture.cache = Cache::default();
+    let sources = vec![fixture.source.clone()];
+    let preview = discover_project_preview(
+        &fixture.store,
+        &binding,
+        sources.clone(),
+        tokio::time::Instant::now() + Duration::from_secs(5),
+        &|| true,
+    )
+    .unwrap();
+    let discovery = fixture.discover(sources);
+    for result in [preview, discovery] {
+        assert_eq!(result.groups.len(), 1);
+        let group = &result.groups[0];
+        assert_eq!(group.path, fixture.project);
+        assert_eq!(group.folder_paths, [fixture.project.clone()]);
+        assert_eq!(group.worktree_count, 0);
+        assert!(group.capture_supported);
+        assert_eq!(group.projects.len(), 1);
+        assert_eq!(group.projects[0].project_path, fixture.project);
+    }
 }
 
 #[test]
