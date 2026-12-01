@@ -361,8 +361,9 @@ same resource, account, and workspace.
 
 Sign-in, source access, and the legacy local **Upload sessions** preference do
 not grant upload consent. In onboarding, choose where to sync each folder and
-select **Start syncing**. You can change a saved choice there. Desktop saves
-each workspace separately and checks the exact folders in each result.
+select **Start syncing**. If you change a saved choice, select **Save folder
+changes**. Desktop saves each workspace separately and checks the exact
+folders in each result.
 Settings shows a change as soon as you confirm it. If Desktop cannot save it,
 Settings shows the last confirmed choice and what to do next. A failed
 onboarding choice stays selected for retry.

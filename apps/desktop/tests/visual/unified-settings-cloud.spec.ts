@@ -80,7 +80,7 @@ test("real Settings keeps its local folder list while Cloud discovery is loading
   const unchecked = sessionFolders.getByRole("combobox", {
     name: /Sync destination for research-notes:/,
   })
-  await expect(saved).toBeDisabled()
+  await expect(saved).toBeEnabled()
   await expect(saved).toHaveValue("fixture-personal")
   await expect(unchecked).toHaveCount(0)
   await expect(sessionFolders.getByText("Checking…", { exact: true })).toBeVisible()

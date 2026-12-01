@@ -778,7 +778,7 @@ for (const width of [860, 480]) {
     )
     await expect(page.getByText("3 queued")).toHaveCount(0)
     await expect(control).toBeFocused()
-    await expect(control).toBeDisabled()
+    await expect(control).toBeEnabled()
     await expect(control).toBeChecked()
     const after = await bounds()
     for (const [index, box] of before.entries()) {
@@ -1303,7 +1303,7 @@ test("onboarding keeps a known folder destination visible during continuation", 
   const destination = page.getByRole("combobox", { name: /Sync destination for Studio:/ })
   await expect(page.locator("body")).toHaveAttribute("data-folder-read-calls", "2")
   await expect(page.getByRole("button", { name: "Retry folder check" })).toHaveCount(0)
-  await expect(destination).toBeDisabled()
+  await expect(destination).toBeEnabled()
   await expect(destination.locator("option:checked")).toHaveText("Don't sync")
   const checkingMore = page.getByText("Checking more folders…", { exact: true })
   const footer = page.locator(".cloud-folder-footer")
@@ -1319,10 +1319,11 @@ test("onboarding keeps a known folder destination visible during continuation", 
     path: testInfo.outputPath("onboarding-rechecking-destination-light.png"),
     animations: "disabled",
   })
+  await destination.selectOption({ label: "Personal" })
+  await expect(destination.locator("option:checked")).toHaveText("Personal")
   await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:finish-folders")))
   await expect(destination).toBeEnabled()
-  await expect(destination.locator("option:checked")).toHaveText("Don't sync")
-  await destination.selectOption({ label: "Personal" })
+  await expect(destination.locator("option:checked")).toHaveText("Personal")
   await expect(count).toBeVisible()
   await expect(footer.getByText("1 folder selected")).toBeVisible()
   await expect(footer.getByText("More folders may be available.")).toHaveCount(0)
