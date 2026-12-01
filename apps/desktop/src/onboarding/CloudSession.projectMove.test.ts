@@ -128,6 +128,46 @@ it("creates only the new workspace policy after removal", async () => {
   }
 })
 
+it.each([false, true])(
+  "serializes confirmed edits for the same folder and stops old account work (account changes: %s)",
+  async (accountChanges) => {
+    const { session, ongoing, emit, stop } = await savedProjectFixture()
+    try {
+      let finishRemoval!: (status: ReturnType<typeof policy>) => void
+      ongoing.setProject
+        .mockReturnValueOnce(new Promise((resolve) => (finishRemoval = resolve)))
+        .mockResolvedValueOnce(policy(team, "moved", true))
+        .mockResolvedValueOnce(policy(team, "turned-off", false))
+      const context = session.getSnapshot()
+      const moving = session.changeSettingsFolder(context, group.id, team)
+      const turningOff = session.changeSettingsFolder(context, group.id, null)
+      await vi.waitFor(() => expect(ongoing.setProject).toHaveBeenCalledOnce())
+      if (accountChanges)
+        emit({
+          identity: { id: "other-account", login: "Other account" },
+          destination: { id: "other-personal", name: "Personal", kind: "personal" },
+        })
+      finishRemoval(policy(personal, "removed", false))
+      await expect(moving).resolves.toBe(!accountChanges)
+      await expect(turningOff).resolves.toBe(!accountChanges)
+      if (accountChanges) {
+        expect(ongoing.setProject).toHaveBeenCalledOnce()
+      } else {
+        expect(ongoing.setProject).toHaveBeenCalledTimes(3)
+        expect(ongoing.setProject).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            destinationId: team,
+            selected: false,
+            expectedPolicyRevision: "moved",
+          }),
+        )
+      }
+    } finally {
+      stop()
+    }
+  },
+)
+
 it("moves only the repository when an exact rule shares its saved anchor", async () => {
   const { session, ongoing, emitSync, stop } = await savedProjectFixture()
   try {

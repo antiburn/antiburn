@@ -32,7 +32,11 @@ interface TeamFolderSession {
   finishRead: () => void
   publish: (patch: Partial<CloudViewSnapshot>) => void
   receive: (status: CloudOngoingStatus) => void
-  clearCommittedChoices: (ids: string[], draft: CloudProjectChoices) => void
+  clearCommittedChoices: (
+    ids: string[],
+    draft: CloudProjectChoices,
+    targets: Readonly<Record<string, string>>,
+  ) => void
 }
 
 /** Renew the exact saved Team selection and add only explicit same-Team choices. */
@@ -124,7 +128,8 @@ export function createTeamFolderConfirmation(session: TeamFolderSession) {
           target,
           expected,
         )
-        if (confirmed && addedGroups.length) session.clearCommittedChoices(addedGroups, choices)
+        if (confirmed && addedGroups.length)
+          session.clearCommittedChoices(addedGroups, choices, targets)
         return confirmed
       }
     } catch {

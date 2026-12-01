@@ -17,6 +17,7 @@ import {
   cloudStatusMessage,
   cloudOngoingStatusMessage,
   cloudUploadStatusUnknown,
+  type CloudViewSnapshot,
 } from "./CloudSession"
 import { CloudProjectFolders, orderOnboardingProjectGroups } from "./CloudOnboardingFolders"
 import { changeFolderWithFocus } from "./cloudFolderFocus"
@@ -61,6 +62,11 @@ function CloudIdentityAvatar({ avatar }: { avatar: string | undefined }) {
 }
 
 const focusHeading = (node: HTMLHeadingElement | null) => node?.focus()
+
+interface FolderEdit {
+  destinationId: string | null
+  context: CloudViewSnapshot
+}
 
 function CloudHandoff({
   authEnabled,
@@ -109,6 +115,11 @@ export function CloudOnboarding({
     () => sharedSession ?? new CloudSession(port, { analytics, projectMode: "onboarding" }),
   )
   const [checkingWorkspaces, setCheckingWorkspaces] = useState(false)
+  const [folderEdits, setFolderEdits] = useState<Record<string, FolderEdit>>({})
+  const [savingFolderEdits, setSavingFolderEdits] = useState(false)
+  const [folderSaveFailed, setFolderSaveFailed] = useState(false)
+  const [submittingFolderIds, setSubmittingFolderIds] = useState<ReadonlySet<string>>(new Set())
+  const choiceRevision = useRef(0)
   const foldersId = useId()
   const value = useSyncExternalStore(
     session.subscribe,
@@ -120,7 +131,7 @@ export function CloudOnboarding({
     value.ongoing?.storageKnown &&
     value.ongoing.destinationId === value.cloud.destination.id &&
     ["ready", "syncing"].includes(value.ongoing.status)
-  const disabled = busy || value.busy
+  const disabled = busy || value.busy || savingFolderEdits
   const canContinueToFolders = session.canContinueToFolders(value)
   const continueDisabled = disabled || checkingWorkspaces || !canContinueToFolders
   const projects = value.projects
@@ -159,7 +170,10 @@ export function CloudOnboarding({
   const workspaces = projects?.workspaces ?? (personalDestination ? [personalDestination] : [])
   const hasWorkspaceChoice = workspaces.length > 1
   const savedTeamPolicies = Object.values(value.teamStatuses ?? {})
-  const savedDestinations = new Map<string, { id: string; label?: string }>()
+  const savedDestinations = new Map<
+    string,
+    { id: string; label?: string; editable: boolean; allowedWorkspaceIds?: readonly string[] }
+  >()
   for (const group of projects?.groups ?? []) {
     const saved: { id: string; label?: string }[] = []
     if (personalDestination && session.projectHasSavedPermission(group.id, value.ongoing)) {
@@ -172,22 +186,62 @@ export function CloudOnboarding({
           label: policy.workspaceName ?? "Team workspace",
         })
     }
-    if (saved.length > 1) {
-      savedDestinations.set(group.id, { id: ":saved-workspaces", label: "Multiple workspaces" })
-    } else if (saved[0]) {
-      savedDestinations.set(group.id, saved[0])
+    const first = saved[0]
+    if (first) {
+      const exact = session.settingsFolderDestinations(group.id)
+      const editable = saved.every(({ id }) => exact.includes(id))
+      savedDestinations.set(
+        group.id,
+        saved.length > 1
+          ? {
+              id: ":saved-workspaces",
+              label: "Multiple workspaces",
+              editable,
+              allowedWorkspaceIds: exact,
+            }
+          : {
+              ...first,
+              editable,
+              ...(!workspaces.some(({ id }) => id === first.id) && { allowedWorkspaceIds: [] }),
+            },
+      )
     }
   }
+  const stagedEdits = new Map(
+    Object.entries(folderEdits).filter(([id, { context }]) => {
+      const key = context.projects?.groups.find((group) => group.id === id)?.confirmationKey
+      return (
+        context.cloud.identity?.id === value.cloud.identity?.id &&
+        context.cloud.destination?.id === value.cloud.destination?.id &&
+        context.cloud.grantId === value.cloud.grantId &&
+        context.cloud.grantExpiresAt === value.cloud.grantExpiresAt &&
+        !!key &&
+        projects?.groups.some((group) => group.id === id && group.confirmationKey === key)
+      )
+    }),
+  )
+  const editedDestinations = new Map(
+    [...stagedEdits].map(([id, edit]) => [id, edit.destinationId] as const),
+  )
+  const editUnavailable = [...editedDestinations].some(
+    ([id, destinationId]) =>
+      savedDestinations.get(id)?.editable === false ||
+      (!!destinationId &&
+        (!workspaces.some((workspace) => workspace.id === destinationId) ||
+          savedDestinations.get(id)?.allowedWorkspaceIds?.includes(destinationId) === false)),
+  )
+  const hasFolderEdits = stagedEdits.size > 0
   const selectableGroups = projects?.groups.filter((group) => group.captureSupported) ?? []
   const visibleGroups =
     projects?.groups.filter(
       (group) =>
         group.captureSupported || group.previouslyEligible || savedDestinations.has(group.id),
     ) ?? []
-  const checkingDestinations =
-    !!projects && !projects.preview && (projects.loading || projects.retrying === true)
   const selectedProjects = selectableGroups.filter(
-    (group) => !savedDestinations.has(group.id) && projects?.choices[group.id] === true,
+    (group) =>
+      !savedDestinations.has(group.id) &&
+      !editedDestinations.has(group.id) &&
+      projects?.choices[group.id] === true,
   )
   const selectedFolders = selectedProjects.length
   const selectionNeedsReview = session.onboardingSelectionNeedsReview
@@ -203,15 +257,16 @@ export function CloudOnboarding({
   const workspaceUnavailable = selectedWorkspaceIds.some(
     (id) => !workspaces.some((workspace) => workspace.id === id),
   )
-  const workspaceNote = workspaceUnavailable
-    ? "A selected workspace can’t receive uploads. Choose another destination or Don't sync."
-    : selectionNeedsReview
-      ? "Review the destination for any folder whose check changed."
-      : needsWorkspaceChoice
-        ? "Choose a workspace or Don't sync for each marked folder before starting."
-        : hasWorkspaceChoice
-          ? "Each folder uploads only to its selected workspace."
-          : null
+  const workspaceNote =
+    workspaceUnavailable || editUnavailable
+      ? "A selected workspace can’t receive uploads. Choose another destination or Don't sync."
+      : selectionNeedsReview
+        ? "Review the destination for any folder whose check changed."
+        : needsWorkspaceChoice
+          ? "Choose a workspace or Don't sync for each marked folder before starting."
+          : hasWorkspaceChoice
+            ? "Each folder uploads only to its selected workspace."
+            : null
   const showWorkspaceNote = projects?.loaded && !projects.error
   const folderDiscoveryFailed =
     !!projects?.error ||
@@ -236,6 +291,10 @@ export function CloudOnboarding({
   const folderMessage =
     error ??
     value.error ??
+    value.uploadActionError ??
+    (folderSaveFailed
+      ? "Could not save all folder changes. Review your choices and try again."
+      : null) ??
     (projects?.loading || projects?.retrying
       ? ""
       : projects?.scopeInvalid
@@ -326,7 +385,7 @@ export function CloudOnboarding({
           ? "Unavailable for this setup."
           : "CLI and skill"
   const finish = async () => {
-    if (busy || (value.screen !== "complete" && value.busy)) return
+    if (busy || savingFolderEdits || (value.screen !== "complete" && value.busy)) return
     if (analytics)
       noteCloudAction(
         value.screen,
@@ -343,6 +402,61 @@ export function CloudOnboarding({
     } else if (analytics) noteCloudAction(value.screen, "back")
     if (waiting && !(await session.cancelSilently())) return
     onBack()
+  }
+  const chooseFolderDestination = (id: string, selected: boolean, workspace?: string) => {
+    choiceRevision.current++
+    setFolderSaveFailed(false)
+    session.clearUploadActionError(value.uploadActionError)
+    if (
+      savedDestinations.has(id) ||
+      editedDestinations.has(id) ||
+      submittingFolderIds.has(id)
+    ) {
+      const destinationId = selected ? (workspace ?? null) : null
+      setFolderEdits((current) => {
+        const next = { ...current }
+        if (
+          !savingFolderEdits &&
+          !submittingFolderIds.has(id) &&
+          destinationId === savedDestinations.get(id)?.id
+        )
+          delete next[id]
+        else next[id] = { destinationId, context: value }
+        return next
+      })
+    } else session.selectProject(id, selected, workspace)
+  }
+  const saveFolderChoices = async () => {
+    if (!hasFolderEdits) {
+      const confirmedRevision = choiceRevision.current
+      setSubmittingFolderIds(new Set(selectedProjects.map(({ id }) => id)))
+      try {
+        await session.startSync(value, () => confirmedRevision !== choiceRevision.current)
+      } finally {
+        setSubmittingFolderIds(new Set())
+      }
+      return
+    }
+    setSavingFolderEdits(true)
+    setFolderSaveFailed(false)
+    try {
+      const results = await Promise.all(
+        [...stagedEdits].map(async ([id, edit]) => ({
+          id,
+          edit,
+          saved: await session.changeSettingsFolder(edit.context, id, edit.destinationId),
+        })),
+      )
+      setFolderEdits((current) => {
+        const next = { ...current }
+        for (const { id, edit, saved } of results)
+          if (saved && next[id] === edit) delete next[id]
+        return next
+      })
+      setFolderSaveFailed(results.some(({ saved }) => !saved))
+    } finally {
+      setSavingFolderEdits(false)
+    }
   }
   return (
     <main
@@ -486,9 +600,8 @@ export function CloudOnboarding({
               onCheckingMoreVisibility={setInlineStatusVisible}
               choices={projects.choices}
               disabled={
-                disabled ||
-                (checkingDestinations &&
-                  (!session.usesContinuousFolderDiscovery || projects.loading)) ||
+                busy ||
+                (projects.loading && !projects.preview) ||
                 (!projects.loaded && !projects.preview) ||
                 !!projects.scopeInvalid ||
                 !!projects.error ||
@@ -501,9 +614,8 @@ export function CloudOnboarding({
               destinationId={personalDestination?.id}
               targets={projects.targets}
               savedDestinations={savedDestinations}
-              onSelect={(id, selected, workspace) =>
-                session.selectProject(id, selected, workspace)
-              }
+              editedDestinations={editedDestinations}
+              onSelect={chooseFolderDestination}
             />
           ) : (
             <div id={foldersId} tabIndex={-1} className="cloud-folder-list flex-1">
@@ -560,9 +672,9 @@ export function CloudOnboarding({
                       ? "min-h-10! shrink-0 whitespace-nowrap px-0! text-onboarding-muted underline underline-offset-2"
                       : "cloud-folder-retry"
                   }
-                  aria-disabled={disabled || projects?.loading || undefined}
+                  aria-disabled={busy || value.accountLoading || projects?.loading || undefined}
                   onClick={(event) => {
-                    if (disabled || projects?.loading) return
+                    if (busy || value.accountLoading || projects?.loading) return
                     if (event.detail === 0) folderStatus.current?.focus({ preventScroll: true })
                     void (value.cloud.setupError ? session.load() : session.retryFolderScope())
                   }}
@@ -584,15 +696,14 @@ export function CloudOnboarding({
             <button
               className="onboarding-secondary cloud-add"
               aria-disabled={
-                disabled ||
+                busy ||
                 projects.loading ||
                 !!projects.paging ||
                 projects.scopeInvalid ||
                 undefined
               }
               onClick={(event) => {
-                if (disabled || projects.loading || projects.paging || projects.scopeInvalid)
-                  return
+                if (busy || projects.loading || projects.paging || projects.scopeInvalid) return
                 void changeFolderWithFocus(
                   event.currentTarget,
                   foldersId,
@@ -775,7 +886,11 @@ export function CloudOnboarding({
             {value.screen === "folders" && (
               <>
                 <span role="status" className="sr-only">
-                  {startingSync ? "Starting sync…" : ""}
+                  {savingFolderEdits
+                    ? "Saving folder changes…"
+                    : startingSync
+                      ? "Starting sync…"
+                      : ""}
                 </span>
                 <button
                   className="onboarding-primary"
@@ -792,12 +907,14 @@ export function CloudOnboarding({
                     projects.loading ||
                     projects.scopeInvalid ||
                     !!projects.error ||
-                    needsWorkspaceChoice ||
-                    workspaceUnavailable ||
-                    selectionNeedsReview ||
-                    selectedFolders === 0
+                    (hasFolderEdits
+                      ? editUnavailable
+                      : needsWorkspaceChoice ||
+                        workspaceUnavailable ||
+                        selectionNeedsReview ||
+                        selectedFolders === 0)
                   }
-                  aria-busy={startingSync || undefined}
+                  aria-busy={startingSync || savingFolderEdits || undefined}
                   aria-describedby={[
                     "cloud-sync-description",
                     "cloud-sync-selection",
@@ -806,25 +923,25 @@ export function CloudOnboarding({
                   ]
                     .filter(Boolean)
                     .join(" ")}
-                  onClick={() => void session.startSync(value)}
+                  onClick={() => void saveFolderChoices()}
                 >
                   <span className="grid">
                     <span
-                      className={`col-start-1 row-start-1${startingSync ? " invisible" : ""}`}
-                      aria-hidden={startingSync}
+                      className={`col-start-1 row-start-1${startingSync || savingFolderEdits ? " invisible" : ""}`}
+                      aria-hidden={startingSync || savingFolderEdits}
                     >
-                      Start syncing
+                      {hasFolderEdits ? "Save folder changes" : "Start syncing"}
                     </span>
                     <span
-                      className={`col-start-1 row-start-1 flex items-center justify-center gap-2${startingSync ? "" : " invisible"}`}
-                      aria-hidden={!startingSync}
+                      className={`col-start-1 row-start-1 flex items-center justify-center gap-2${startingSync || savingFolderEdits ? "" : " invisible"}`}
+                      aria-hidden={!startingSync && !savingFolderEdits}
                     >
                       <LoaderCircle
                         size={14}
                         className="motion-safe:animate-spin"
                         aria-hidden
                       />
-                      Starting sync…
+                      {savingFolderEdits ? "Saving folder changes…" : "Starting sync…"}
                     </span>
                   </span>
                 </button>

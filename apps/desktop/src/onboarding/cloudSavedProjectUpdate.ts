@@ -8,6 +8,7 @@ import type {
 import {
   confirmsSavedWrite,
   expectedFolderRoute,
+  matchesUploadPolicy,
   sameCloudPolicyVersion,
   type CloudViewSnapshot,
 } from "./cloudSessionState"
@@ -127,6 +128,16 @@ export function createSavedProjectUpdate({
       })
       if (currentScope() && sameCloudPolicyVersion(policyOf(getSnapshot()), policy))
         receive(status)
+      if (!selected && currentScope()) {
+        const current = policyOf(getSnapshot())
+        return (
+          !!status.policyRevision &&
+          status.policyRevision !== policyRevision &&
+          status.status !== "storage_unavailable" &&
+          current?.status !== "storage_unavailable" &&
+          matchesUploadPolicy(current, binding, status.policyRevision)
+        )
+      }
       if (reviewSavedSource && currentScope())
         return confirmsSavedWrite(
           policyOf(getSnapshot()),

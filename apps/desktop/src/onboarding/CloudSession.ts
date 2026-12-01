@@ -19,11 +19,7 @@ import {
 } from "../lib/cloud"
 import { noteCloudAction, noteCloudScreenViewed } from "../lib/onboardingAnalytics"
 import { advanceFolderMoveScope, createFolderMove } from "./cloudFolderMove"
-import {
-  isCurrentProjectFolderRoute,
-  projectFolderRoutes,
-  projectSyncConsent,
-} from "./cloudProjectRoutes"
+import { createFolderRouteWriter, projectSyncConsent } from "./cloudProjectRoutes"
 import type { ProjectPages } from "./cloudProjectPages"
 import { CloudProjectReader } from "./cloudProjectReader"
 import { matchingCloudTeam } from "./CloudOnboardingFolders"
@@ -41,8 +37,6 @@ import {
   confirmationContextKey,
   confirmsSavedWrite,
   expectedFolderRoute,
-  checkOnboardingFolderRoutes,
-  type RequestedFolderRoute,
   folderSaveError,
   hasSavedProjectPermission,
   matchesUploadPolicy,
@@ -139,7 +133,6 @@ export class CloudSession {
   private ongoingRevision = 0
   private projectSyncState: "pending" | "started" | undefined
   private returnedFromFolderDraftFor: string | undefined
-  private onboardingSavedRoutes: RequestedFolderRoute[] = []
   private timer: ReturnType<typeof setTimeout> | undefined
   private generation = 0
   private revision = 0
@@ -147,6 +140,7 @@ export class CloudSession {
   private visible = true
   private viewed: CloudScreen | null = null
   private syncInFlight = false
+  private folderWrites: Promise<void> = Promise.resolve()
   private consentRevision = 0
   private folderMoveScope = { authority: 0, account: 0 }
   private readonly port: CloudPort
@@ -312,7 +306,7 @@ export class CloudSession {
       }
       this.suggestedProjectIds = new Set()
     }
-    if (resetProjects || sourcesChanged) this.onboardingSavedRoutes = []
+    if (resetProjects || sourcesChanged) this.folderRouteWriter.reset()
     if (resetProjects) {
       if (this.snapshot.cloud.identity) this.projectReader.forgetCachedPages()
       this.projectPages = undefined
@@ -832,7 +826,7 @@ export class CloudSession {
       !projects ||
       (!projects.preview && !this.projectReader.canUseChoices) ||
       !!projects.error ||
-      this.snapshot.busy ||
+      this.accountActionPending ||
       !group ||
       this.hasSavedProject(id, settings) ||
       (selected &&
@@ -967,7 +961,8 @@ export class CloudSession {
     finishRead: () => this.projectReader.finishRead(),
     publish: (patch) => this.publish(patch),
     receive: (status) => this.receiveOngoing(status),
-    clearCommittedChoices: (ids, draft) => this.clearCommittedChoices(ids, draft),
+    clearCommittedChoices: (ids, draft, targets) =>
+      this.clearCommittedChoices(ids, draft, targets),
   })
 
   /** Retry only the Personal policy shown when the user selected Retry. */
@@ -1220,8 +1215,9 @@ export class CloudSession {
           false,
           grant,
         )
-        if (saved.draft.screen === "folders" && matchesFolderGrant(saved, binding, grant))
-          savedWithAuthority = authority
+        if (saved.draft.screen !== "folders" || !matchesFolderGrant(saved, binding, grant))
+          throw new Error("Could not confirm the saved folder step.")
+        savedWithAuthority = authority
         return saved
       },
       (error) =>
@@ -1248,9 +1244,12 @@ export class CloudSession {
     if (view.screen === "folders" && !view.projects?.loaded) await this.loadProjects()
   }
   /** Confirm the rendered folder choices only after an explicit Start click. */
-  startSync = async (context: CloudViewSnapshot = this.snapshot) => {
+  startSync = async (
+    context: CloudViewSnapshot = this.snapshot,
+    keepReviewing?: () => boolean,
+  ) => {
     if (!this.isCurrentConfirmation(context)) return
-    return this.startProjectSync()
+    return this.startProjectSync(false, false, undefined, keepReviewing)
   }
   private isCurrentConfirmation(context: CloudViewSnapshot) {
     return (
@@ -1270,35 +1269,87 @@ export class CloudSession {
     ]
   }
 
-  /** Apply the exact folder choice confirmed in Settings. */
-  changeSettingsFolder = async (
+  /** Queue one confirmed folder edit. A receipt confirms the requested saved route.
+   * Recheck the captured folder and account before using the current policy revision.
+   */
+  changeSettingsFolder = (
     context: CloudViewSnapshot,
     id: string,
     destination: string | null,
-  ) => {
-    if (!this.isCurrentConfirmation(context) || this.snapshot.busy || this.syncInFlight) return
-    const personal = this.projectBinding(!destination)?.destinationId
-    if (!personal) return
-    const saved = this.settingsFolderDestinations(id)
-    if (destination) {
-      if (saved.length === 1 && saved[0] !== destination)
-        return this.moveSavedProject(context, id, saved[0]!, destination)
-      if (saved.length) return
-      this.selectProject(id, true, destination, true)
-      if (this.projectChoices[id] === true && this.projectTargets[id] === destination)
-        return this.startProjectSync(true, true, id)
-      return
-    }
-    for (const previous of saved) {
-      if (this.snapshot.cloud.identity?.id !== context.cloud.identity?.id) return
-      await this.setSavedProject(
-        this.snapshot,
-        id,
-        false,
-        previous === personal ? undefined : previous,
+  ): Promise<boolean> => {
+    const binding = projectBinding(context.cloud, !destination)
+    const confirmation = context.projects?.groups.find(
+      (group) => group.id === id,
+    )?.confirmationKey
+    const generation = this.generation
+    const authority = this.folderMoveScope.authority
+    const current = () => {
+      const value = this.snapshot
+      const anchor = this.projectBinding(!destination)
+      return (
+        this.active &&
+        this.generation === generation &&
+        this.folderMoveScope.authority === authority &&
+        !!binding &&
+        anchor?.accountId === binding.accountId &&
+        anchor.destinationId === binding.destinationId &&
+        value.cloud.grantId === context.cloud.grantId &&
+        value.cloud.grantExpiresAt === context.cloud.grantExpiresAt &&
+        !!confirmation &&
+        value.projects?.groups.some(
+          (group) =>
+            group.id === id && group.confirmationKey === confirmation && !group.discoveryStale,
+        )
       )
-      if (this.settingsFolderDestinations(id).includes(previous)) return
     }
+    if (!binding || !current()) return Promise.resolve(false)
+    const write = this.folderWrites.then(async () => {
+      if (current() && (this.snapshot.busy || this.syncInFlight)) {
+        await new Promise<void>((resolve) => {
+          const stop = this.subscribeSnapshot(() => {
+            if (current() && (this.snapshot.busy || this.syncInFlight)) return
+            stop()
+            resolve()
+          })
+        })
+      }
+      if (!current()) return false
+      if (!this.snapshot.ongoing || cloudUploadStatusUnknown(this.snapshot.ongoing))
+        return false
+      const saved = this.settingsFolderDestinations(id)
+      if (destination && !saved.includes(destination)) {
+        if (saved.length > 1) return false
+        if (saved.length === 1) {
+          await this.moveSavedProject(this.snapshot, id, saved[0]!, destination)
+        } else {
+          this.selectProject(id, true, destination, true)
+          if (this.projectChoices[id] === true && this.projectTargets[id] === destination)
+            await this.startProjectSync(true, true, id)
+        }
+      } else {
+        for (const previous of saved) {
+          if (previous === destination) continue
+          if (!current()) return false
+          const removed = await this.setSavedProject(
+            this.snapshot,
+            id,
+            false,
+            previous === binding.destinationId ? undefined : previous,
+          )
+          if (!removed || this.settingsFolderDestinations(id).includes(previous)) return false
+        }
+      }
+      if (!current()) return false
+      const observed = this.settingsFolderDestinations(id)
+      return destination
+        ? observed.length === 1 && observed[0] === destination
+        : !observed.length
+    })
+    this.folderWrites = write.then(
+      () => {},
+      () => {},
+    )
+    return write
   }
 
   /** Save new choices and renew a stale saved selection only for the same Team. */
@@ -1322,16 +1373,29 @@ export class CloudSession {
   }
 
   /** Clear only choices submitted by this operation. Keep later edits staged. */
-  private clearCommittedChoices(ids: string[], draft: CloudProjectChoices) {
+  private clearCommittedChoices(
+    ids: string[],
+    draft: CloudProjectChoices,
+    submittedTargets: Readonly<Record<string, string>>,
+  ) {
     const projects = this.snapshot.projects
-    if (!projects || draft !== this.projectChoices) return
+    if (!projects) return
     const choicesDraft = { ...this.projectChoices }
     const targets = { ...this.projectTargets }
+    let changed = false
     for (const id of ids) {
+      if (
+        !(id in choicesDraft) ||
+        choicesDraft[id] !== draft[id] ||
+        targets[id] !== submittedTargets[id]
+      )
+        continue
       delete choicesDraft[id]
       delete targets[id]
       this.discoveryChoices.delete(id)
+      changed = true
     }
+    if (!changed) return
     this.projectChoices = choicesDraft
     this.projectTargets = targets
     this.invalidateContentConfirmation()
@@ -1354,13 +1418,20 @@ export class CloudSession {
   /** Commit the exact current group members through desktop ongoing consent. The
    * completion screen stays available while desktop acceptance is still unknown.
    */
-  private async startProjectSync(pendingOnly = false, settings = false, onlyId?: string) {
+  private async startProjectSync(
+    pendingOnly = false,
+    settings = false,
+    onlyId?: string,
+    keepReviewing?: () => boolean,
+  ) {
     const port = this.port.ongoing
     const binding = this.projectBinding()
     const projects = this.snapshot.projects
+    const draft = this.projectChoices
+    const targets = this.projectTargets
     const { choicesForStart, explicitOnly } = projectSyncChoices(
       this.snapshot,
-      this.projectTargets,
+      targets,
       pendingOnly,
       (id) => this.hasSavedProject(id, settings),
       !settings && (this.requireOnboardingDestination || this.waitingForFolderInventory),
@@ -1386,19 +1457,25 @@ export class CloudSession {
       (group) => group.captureSupported && choicesForStart[group.id],
     )
     const destinations = [
-      ...new Set(groups.map(({ id }) => this.projectTargets[id] ?? binding.destinationId)),
+      ...new Set(groups.map(({ id }) => targets[id] ?? binding.destinationId)),
     ]
     if (!settings) {
       const singleWorkspaceChoices =
         destinations.length === 1 && !explicitOnly
           ? Object.fromEntries(
               Object.entries(choicesForStart).filter(
-                ([id]) =>
-                  (this.projectTargets[id] ?? binding.destinationId) === destinations[0],
+                ([id]) => (targets[id] ?? binding.destinationId) === destinations[0],
               ),
             )
           : undefined
-      return this.startFolderRoutes(port, binding, groups, destinations, singleWorkspaceChoices)
+      return this.folderRouteWriter.startOnboardingRoutes(
+        port,
+        binding,
+        groups,
+        destinations,
+        singleWorkspaceChoices,
+        keepReviewing,
+      )
     }
     if (destinations.length > 1) {
       this.publish({
@@ -1449,15 +1526,22 @@ export class CloudSession {
       let confirmed: boolean
       if (policy?.consentVersion === "desktop-project-sync-v1") {
         confirmed =
-          (await this.addPendingProjects(port, target, groups, stillBound, settings)) === true
+          (await this.folderRouteWriter.addPendingProjects(
+            port,
+            target,
+            groups,
+            stillBound,
+            settings,
+            draft,
+            targets,
+          )) === true
       } else {
-        const draft = this.projectChoices
         const expected = expectedFolderRoute(this.projectPages?.groups ?? [], selected, groups)
         const choices = explicitOnly
           ? Object.fromEntries(groups.map(({ id }) => [id, true]))
           : Object.fromEntries(
               Object.entries(choicesForStart).filter(
-                ([id]) => (this.projectTargets[id] ?? binding.destinationId) === destinationId,
+                ([id]) => (targets[id] ?? binding.destinationId) === destinationId,
               ),
             )
         const status = await port.enable(
@@ -1476,7 +1560,7 @@ export class CloudSession {
           target,
           expected,
         )
-        if (confirmed) this.clearCommittedChoices(Object.keys(choices), draft)
+        if (confirmed) this.clearCommittedChoices(Object.keys(choices), draft, targets)
       }
       if (!stillBound()) return false
       if (!confirmed) {
@@ -1505,160 +1589,27 @@ export class CloudSession {
     }
   }
 
-  /** Use the existing workspace commands for one explicit onboarding choice.
-   * A failed route stays staged. Accepted routes are not submitted again.
-   */
-  private async startFolderRoutes(
-    port: NonNullable<CloudPort["ongoing"]>,
-    binding: CloudDestinationBinding,
-    groups: CloudProjectGroup[],
-    destinations: string[],
-    singleWorkspaceChoices?: CloudProjectChoices,
-  ) {
-    const destinationFor = (id: string) => this.projectTargets[id] ?? binding.destinationId
-    const routes = projectFolderRoutes(this.snapshot, groups, destinations, destinationFor)
-    if (!routes) return
-    const generation = this.generation
-    const authority = this.folderMoveScope.authority
-    const consentRevision = this.consentRevision
-    const current = () =>
-      this.active &&
-      generation === this.generation &&
-      authority === this.folderMoveScope.authority &&
-      this.snapshot.cloud.captureEnabled === true &&
-      this.projectBinding()?.accountId === binding.accountId &&
-      this.projectBinding()?.destinationId === binding.destinationId
-    const requested: RequestedFolderRoute[] = []
-    const checkRoutes = (savedRoutes = this.onboardingSavedRoutes) =>
-      checkOnboardingFolderRoutes(requested, savedRoutes, (id) => this.projectPolicy(id))
-    let needsReadback = false
-    this.syncInFlight = true
-    this.projectSyncState = "pending"
-    const starting: SyncResult = { status: "starting" }
-    this.publish({ busy: true, error: null, accountReadFailed: false, sync: starting })
-    if (this.analytics) noteCloudAction(this.snapshot.screen, "start_sync")
-    try {
-      this.projectReader.finishRead()
-      if (consentRevision !== this.consentRevision) return
-      for (const route of routes) {
-        if (!current()) return
-        const { id, groups, workspace } = route
-        const target = { ...binding, destinationId: id }
-        const ids = groups.map((group) => group.id)
-        const choices = Object.fromEntries(ids.map((id) => [id, true]))
-        const selected = selectedProjects(
-          this.projectPages?.groups.filter((group) => ids.includes(group.id)) ?? [],
-          this.projectPages?.sources ?? [],
-          choices,
-        )
-        const expected = expectedFolderRoute(this.projectPages?.groups ?? [], selected, groups)
-        requested.push({ target, name: workspace?.name ?? "Personal", expected })
-        try {
-          if (
-            !this.projectReader.canUseChoices ||
-            !isCurrentProjectFolderRoute(this.snapshot, route, destinationFor, (id) =>
-              this.hasSavedProject(id),
-            )
-          )
-            throw new Error("Folder choices or workspace availability changed.")
-          const policy = this.projectPolicy(id)
-          if (policy?.consentVersion === "desktop-project-sync-v1") {
-            await this.addPendingProjects(port, target, groups, current, false)
-          } else {
-            const draft = this.projectChoices
-            const status = await port.enable(
-              projectSyncConsent(target, this.projectPages?.sources ?? [], selected, {
-                ...singleWorkspaceChoices,
-                ...choices,
-              }),
-            )
-            if (!current()) return
-            const observed = this.projectPolicy(id)
-            if (sameCloudPolicyVersion(observed, policy)) this.receiveOngoing(status)
-            if (!confirmsSavedWrite(this.projectPolicy(id), status, target, expected))
-              throw new Error("Cloud did not confirm these folders.")
-            this.clearCommittedChoices(
-              singleWorkspaceChoices ? Object.keys(singleWorkspaceChoices) : ids,
-              draft,
-            )
-          }
-          if (!current()) return
-          if (id !== binding.destinationId)
-            this.publish({ lastTeamSync: this.projectPolicy(id) ?? null })
-        } catch {
-          if (!current()) return
-          needsReadback = true
-        }
-      }
-      if (!current()) return
-      let result = checkRoutes()
-      if (needsReadback || result.error) {
-        await this.loadProjects(false, false)
-        if (!current()) return
-        result = checkRoutes(result.savedRoutes)
-      }
-      this.onboardingSavedRoutes = result.error ? result.savedRoutes : []
-      if (result.error) return this.publish({ screen: "folders", error: result.error })
-      this.projectSyncState = "started"
-      this.publish({ screen: "complete", sync: { status: "idle" } })
-    } finally {
-      this.syncInFlight = false
-      if (this.active && generation === this.generation)
-        this.publish({
-          busy: false,
-          ...(this.snapshot.sync === starting ? { sync: { status: "idle" } } : {}),
-        })
-    }
-  }
-
-  /** Add groups one at a time so a failed group cannot replace any saved policy. */
-  private async addPendingProjects(
-    port: NonNullable<CloudPort["ongoing"]>,
-    binding: CloudDestinationBinding,
-    groups: CloudProjectGroup[],
-    stillBound: () => boolean,
-    settings: boolean,
-  ) {
-    for (const group of groups) {
-      if (!stillBound()) return
-      const member = this.projectPages?.groups.find(({ id }) => id === group.id)
-      const policy = this.projectPolicy(binding.destinationId)
-      if (
-        !member ||
-        group.confirmationKey !== this.projectConfirmationKey(member) ||
-        (this.projectTargets[group.id] ??
-          (settings ? undefined : this.snapshot.cloud.destination?.id)) !==
-          binding.destinationId ||
-        this.hasSavedProject(group.id, settings) ||
-        !policy?.policyRevision ||
-        (binding.destinationId === this.snapshot.cloud.destination?.id && !policy.storageKnown)
-      )
-        throw new Error("The saved workspace or folder changed.")
-      const draft = this.projectChoices
-      const selected = this.supportedProjectSelections(member)
-      const status = await port.setProject({
-        ...binding,
-        groupId: group.id,
-        selected: true,
-        projects: selected,
-        folderPaths: member.folderPaths,
-        expectedPolicyRevision: policy.policyRevision,
-      })
-      if (!stillBound()) return
-      if (sameCloudPolicyVersion(this.projectPolicy(binding.destinationId), policy))
-        this.receiveOngoing(status)
-      const confirmed = confirmsSavedWrite(
-        this.projectPolicy(binding.destinationId),
-        status,
-        binding,
-        expectedFolderRoute([member], selected),
-      )
-      if (!confirmed) {
-        if (settings) return false
-        throw new Error("Cloud did not confirm this folder.")
-      }
-      this.clearCommittedChoices([group.id], draft)
-    }
-    return true
-  }
+  private readonly folderRouteWriter = createFolderRouteWriter({
+    getSnapshot: this.getSnapshot,
+    getPages: () => this.projectPages,
+    getDraft: () => ({ choices: this.projectChoices, targets: this.projectTargets }),
+    generation: () => (this.active ? this.generation : undefined),
+    authority: () => this.folderMoveScope.authority,
+    hasSavedProject: (id, exact) => this.hasSavedProject(id, exact),
+    confirmationKey: (group) => this.projectConfirmationKey(group),
+    supportedSelections: (group) => this.supportedProjectSelections(group),
+    canUseChoices: () => this.projectReader.canUseChoices,
+    finishRead: () => this.projectReader.finishRead(),
+    readBack: () => this.loadProjects(false, false),
+    policy: (id) => this.projectPolicy(id),
+    receive: (status) => this.receiveOngoing(status),
+    publish: (patch) => this.publish(patch),
+    recordStart: () => {
+      if (this.analytics) noteCloudAction(this.snapshot.screen, "start_sync")
+    },
+    setInFlight: (pending) => (this.syncInFlight = pending),
+    setSyncState: (state) => (this.projectSyncState = state),
+    clearCommittedChoices: (ids, draft, targets) =>
+      this.clearCommittedChoices(ids, draft, targets),
+  })
 }

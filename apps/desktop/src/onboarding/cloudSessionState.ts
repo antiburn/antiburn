@@ -594,8 +594,6 @@ export function accountViewPatch(
       ? "identity"
       : value.draft.screen
     : "handoff"
-  const complete =
-    projectSyncState === "started" || (projectSyncState !== "pending" && value.syncEnabled)
   return {
     cloud: value,
     ...(resetProjects
@@ -611,7 +609,7 @@ export function accountViewPatch(
         ? { projects: { ...previous.projects, loading: false } }
         : {}),
     screen:
-      value.identity && complete
+      value.identity && projectSyncState === "started"
         ? "complete"
         : projectSyncState === "pending" && screen === "complete"
           ? previous.screen

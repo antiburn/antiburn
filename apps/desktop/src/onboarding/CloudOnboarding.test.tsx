@@ -439,7 +439,10 @@ it("waits for sign-in verification after the browser returns", async () => {
 })
 
 it("shows current Desktop sync status without submitting consent on reopen", async () => {
-  const { port, ongoing, emitSync } = fixture({ syncEnabled: true })
+  const { port, ongoing, emitSync } = fixture({
+    syncEnabled: true,
+    draft: { screen: "complete", folders: [] },
+  })
   render(
     <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
   )

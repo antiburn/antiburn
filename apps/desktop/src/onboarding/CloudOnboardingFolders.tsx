@@ -417,6 +417,7 @@ export function CloudProjectFolders({
   destinationId,
   targets,
   savedDestinations,
+  editedDestinations,
   suggestedProjectIds,
   checkingMore = false,
   onCheckingMoreVisibility,
@@ -431,8 +432,12 @@ export function CloudProjectFolders({
   workspaces?: readonly CloudWorkspace[] | undefined
   destinationId?: string | undefined
   targets?: Readonly<Record<string, string>> | undefined
-  /** Show saved destinations without adding them to the onboarding batch. */
-  savedDestinations?: ReadonlyMap<string, { id: string; label?: string }>
+  /** Show current policy bindings and the allowed edits for saved rows. */
+  savedDestinations?: ReadonlyMap<
+    string,
+    { id: string; label?: string; editable: boolean; allowedWorkspaceIds?: readonly string[] }
+  >
+  editedDestinations?: ReadonlyMap<string, string | null>
   suggestedProjectIds?: ReadonlySet<string> | undefined
   checkingMore?: boolean
   onCheckingMoreVisibility?: (visible: boolean) => void
@@ -482,12 +487,24 @@ export function CloudProjectFolders({
           groups.map((group) => {
             const descriptionId = `cloud-folder-${encodeURIComponent(group.id)}`
             const savedDestination = savedDestinations?.get(group.id)
-            const target = savedDestination?.id ?? targets?.[group.id]
+            const edit = editedDestinations?.get(group.id)
+            const target =
+              edit === undefined
+                ? (savedDestination?.id ?? targets?.[group.id])
+                : (edit ?? undefined)
+            const rowWorkspaces = savedDestination?.allowedWorkspaceIds
+              ? workspaces?.filter(({ id }) =>
+                  savedDestination.allowedWorkspaceIds?.includes(id),
+                )
+              : workspaces
             const unavailable =
-              !!target && !workspaces?.some((workspace) => workspace.id === target)
+              !!target && !rowWorkspaces?.some((workspace) => workspace.id === target)
             const pickerDestinationId = destinationId ?? savedDestination?.id
             const showPicker = !!pickerDestinationId
-            const selected = !!savedDestination || (choices[group.id] ?? !showPicker)
+            const selected =
+              edit === undefined
+                ? !!savedDestination || (choices[group.id] ?? !showPicker)
+                : edit !== null
             const unverified = group.discoveryStale || group.groupingComplete === false
             return (
               <div key={group.id} className="cloud-folder-row cloud-folder-project-row">
@@ -506,7 +523,7 @@ export function CloudProjectFolders({
                   <span
                     className="cloud-folder-selection-check pointer-events-none absolute inset-y-0 left-0 grid w-3.5 place-items-center text-brand"
                     data-selected={
-                      !!savedDestination ||
+                      (edit === undefined && !!savedDestination) ||
                       (selected && !unverified && !unavailable && group.captureSupported)
                     }
                     aria-hidden
@@ -517,29 +534,29 @@ export function CloudProjectFolders({
                     label={`${showPicker ? "Sync destination for" : "Sync"} ${group.name}: ${group.path}`}
                     descriptionId={descriptionId}
                     selected={
-                      !!savedDestination ||
+                      (edit === undefined && !!savedDestination) ||
                       (!unverified &&
                         selected &&
                         (!showPicker || group.captureSupported === true))
                     }
                     disabled={
-                      !!savedDestination ||
+                      (savedDestination && !savedDestination.editable) ||
                       disabled ||
                       unverified ||
                       (showPicker && !group.captureSupported)
                     }
-                    workspaces={workspaces}
+                    workspaces={rowWorkspaces}
                     destinationId={pickerDestinationId}
                     selectedWorkspace={target}
-                    selectedWorkspaceLabel={savedDestination?.label}
+                    selectedWorkspaceLabel={
+                      edit === undefined ? savedDestination?.label : undefined
+                    }
                     showSelectedWorkspaceLabel
                     forceWorkspacePicker
                     needsWorkspaceChoice={
                       showPicker && selected && group.captureSupported === true && !target
                     }
-                    onSelect={(enabled, workspace) => {
-                      if (!savedDestination) onSelect(group.id, enabled, workspace)
-                    }}
+                    onSelect={(enabled, workspace) => onSelect(group.id, enabled, workspace)}
                   />
                 </div>
               </div>

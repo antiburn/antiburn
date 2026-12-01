@@ -30,8 +30,11 @@ destinations. Desktop needs folder approval before it can sync.
 After you sign in, continue locally or review the folders you want to sync.
 Choose a destination for each folder you want to sync, even when Personal is
 your only destination. Leave the other folders set to **Don't sync**.
-Onboarding shows saved destinations next to new choices. Change a saved
-destination in **Settings > Sessions**.
+Onboarding shows saved destinations next to new choices. To change a saved
+destination or turn it off, choose the new value and select **Save folder
+changes**. A folder with rules in multiple workspaces can keep one of its
+saved destinations or stop syncing. You can keep editing while a save runs.
+Desktop saves only the choices you confirmed. New changes need another save.
 
 Select **Back** to return to account setup. If a setup error or failed save
 blocks that action, Desktop returns to the Cloud introduction.
