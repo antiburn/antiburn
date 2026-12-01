@@ -18,9 +18,15 @@ for (const theme of ["light", "dark"] as const) {
     await expect(
       page.getByRole("switch", { name: "Upload sessions to Antiburn Cloud", exact: true }),
     ).toBeChecked()
-    await expect(
-      sessionFolders.getByRole("combobox", { name: /Sync destination for antiburn:/ }),
-    ).toHaveValue("fixture-personal")
+    const destination = sessionFolders.getByRole("combobox", {
+      name: /Sync destination for antiburn:/,
+    })
+    await expect(destination).toHaveValue("fixture-personal")
+    await expect(destination.locator("option")).toHaveText([
+      "Don't sync",
+      "Personal",
+      "Design Studio",
+    ])
     await expect(
       sessionFolders.getByRole("switch", { name: "Scan antiburn locally" }),
     ).toBeChecked()

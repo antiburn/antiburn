@@ -42,7 +42,6 @@
 }
 .cloud-status {
   min-height: 18px;
-  color: var(--color-onboarding-muted);
 }
 .cloud-identity-icon {
   position: relative;

@@ -251,7 +251,7 @@ it("requires a folder destination and distinguishes Personal from a Team with th
   expect(workspace).toHaveValue("")
   expect(screen.getByRole("option", { name: "Personal" })).toBeEnabled()
   expect(start).toBeDisabled()
-  expect(screen.getByRole("option", { name: "Team: Personal" })).toBeEnabled()
+  expect(screen.getByRole("option", { name: "Personal (Team)" })).toBeEnabled()
   fireEvent.change(workspace, { target: { value: "synthetic-team" } })
   expect(ongoing.enable).not.toHaveBeenCalled()
   expect(workspace).toHaveValue(team.id)

@@ -303,7 +303,7 @@ function Demo({
         onError={channel.fail}
       />
       {status === "error" && (
-        <p className="onboarding-demo-error" role="status">
+        <p className="onboarding-demo-error text-system-red-text" role="status">
           The example could not load. You can continue.
         </p>
       )}
@@ -419,7 +419,11 @@ export function OnboardingView({
           )}
         </div>
         <div className="onboarding-actions">
-          {error && <span role="alert">{error}</span>}
+          {error && (
+            <span className="text-system-red-text" role="alert">
+              {error}
+            </span>
+          )}
           {step === "cloud" ? (
             <button className="onboarding-secondary" disabled={busy} onClick={onComplete}>
               Use locally for now

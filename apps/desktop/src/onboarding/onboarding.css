@@ -233,7 +233,6 @@
 
 .onboarding-demo-error {
   position: absolute;
-  color: var(--color-onboarding-muted);
 }
 
 .onboarding-copy-welcome h1 {

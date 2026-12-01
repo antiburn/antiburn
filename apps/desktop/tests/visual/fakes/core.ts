@@ -434,7 +434,7 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
         ? [
             { id: "fixture-personal", name: "Personal", kind: "personal" },
             ...(!new URLSearchParams(window.location.search).has("unifiedPersonalOnly")
-              ? [{ id: "fixture-team", name: "Example Team", kind: "team" }]
+              ? [{ id: "fixture-team", name: "Design Studio", kind: "team" }]
               : []),
           ]
         : null
@@ -475,9 +475,9 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
         })
       return discovery
     }
-    case "cloud_sync_status":
+    case "cloud_sync_status": {
       if (!hasUnifiedSettingsFixture()) return null
-      return {
+      const policy = {
         storageKnown: true,
         status: "ready",
         accountId: "fixture-account",
@@ -513,6 +513,16 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
           confirmedUploadBytes: 0,
         },
       }
+      if (!new URLSearchParams(window.location.search).has("unifiedTeamSelected")) return policy
+      return {
+        ...policy,
+        projects: [],
+        projectChoices: {},
+        teamStatuses: [
+          { ...policy, destinationId: "fixture-team", workspaceName: "Design Studio" },
+        ],
+      }
+    }
     case "cloud_begin":
       return emptyCloudSnapshot
     case "plugin:opener|open_url":

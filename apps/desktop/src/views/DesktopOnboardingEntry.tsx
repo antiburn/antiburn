@@ -18,7 +18,10 @@ export function DesktopOnboardingEntry() {
   if (snapshot.state === "completed")
     return (
       <main className="flex h-full flex-col items-center justify-center gap-4 bg-surface-window text-label">
-        <p role={snapshot.error ? "alert" : "status"}>
+        <p
+          className={snapshot.error ? "text-system-red-text" : undefined}
+          role={snapshot.error ? "alert" : "status"}
+        >
           {snapshot.error ?? "Opening Sessions…"}
         </p>
         <button
@@ -38,7 +41,10 @@ export function DesktopOnboardingEntry() {
           className="flex h-full flex-col items-center justify-center gap-4 bg-surface-window p-6 text-label"
           aria-label="Introduction"
         >
-          <p className="type-body" role={snapshot.error ? "alert" : "status"}>
+          <p
+            className={snapshot.error ? "type-body text-system-red-text" : "type-body"}
+            role={snapshot.error ? "alert" : "status"}
+          >
             {snapshot.error ?? "Loading your introduction…"}
           </p>
           {snapshot.error && (

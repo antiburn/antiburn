@@ -48,7 +48,14 @@ export function DeviceAccessUpdate({ value, busy, update, cancel, onboarding }: 
     <>
       {value.accessUpdate && (
         <div className={row}>
-          <p className={text} role="status">
+          <p
+            className={
+              onboarding && value.accessUpdate === "failed"
+                ? "type-callout text-system-red-text"
+                : text
+            }
+            role="status"
+          >
             {value.accessUpdate === "denied"
               ? "Device access did not change."
               : "Could not update device access. Your current connection is still active. Try again."}

@@ -94,6 +94,7 @@ for (const theme of ["light", "dark"] as const) {
     await expect(page.getByRole("button", { name: "Done", exact: true })).toBeEnabled()
     await openCloud(page, "marketing_failed", theme)
     await expect(page.getByRole("status")).toContainText("browser could not open")
+    await expect(page.getByRole("status")).toHaveClass(/text-system-red-text/)
     await page.getByRole("button", { name: "Learn more", exact: true }).click()
     await expect(page.getByRole("status")).toBeEmpty()
     await expect(
@@ -125,6 +126,7 @@ for (const theme of ["light", "dark"] as const) {
         await expect(page.getByRole("status")).toContainText("Waiting for browser")
         await page.getByRole("button", { name: "Cancel sign-in", exact: true }).click()
         await expect(page.getByRole("status")).toContainText("cancelled")
+        await expect(page.getByRole("status")).not.toHaveClass(/text-system-red-text/)
       }
       if (state === "returned") {
         await expect(page.getByRole("status")).toContainText("Checking your sign-in")
@@ -318,11 +320,38 @@ test("prototype completion indicators pulse only for active sync", async ({ page
 
 test("failed identity handoff remains retryable", async ({ page }) => {
   await openCloud(page, "identity_error")
-  await expect(page.locator("p[role='alert']")).toHaveText(
-    "Cloud could not complete that action. Try again.",
+  const error = page.getByRole("alert")
+  await expect(error).toHaveText("Cloud could not complete that action. Try again.")
+  await expect(error).toHaveClass(/text-system-red-text/)
+  await expect(page.getByText("Cloud could not complete that action. Try again.")).toHaveCount(
+    1,
   )
-  await page.getByRole("button", { name: "Try again", exact: true }).click()
+  const back = page.getByRole("button", { name: "Back", exact: true })
+  await expect(back).toHaveCount(1)
+  await expect(
+    page.locator("footer").getByRole("button", { name: "Back", exact: true }),
+  ).toBeEnabled()
+  const retry = page.getByRole("button", { name: "Try again", exact: true })
+  await retry.focus()
+  await page.keyboard.press("Tab")
+  await expect(back).toBeFocused()
+  await retry.click()
   await expect(page.getByRole("combobox", { name: /Sync destination for/ })).toHaveCount(2)
+})
+
+test("onboarding shows a long team name on one line", async ({ page }) => {
+  await openCloud(page, "identity&browserSetup&longTeamName", "dark")
+  await page.getByRole("button", { name: "Check workspace invitations" }).click()
+  await page.getByRole("button", { name: "Select folders to sync" }).click()
+  const studio = page.getByRole("combobox", { name: /Sync destination for Studio/ })
+  const name = "Design, Documentation, and Developer Experience"
+  await expect(studio.getByRole("option", { name, exact: true })).toBeAttached()
+  await studio.selectOption("synthetic-team")
+  await expect(studio).toHaveAttribute("title", name)
+  const label = studio.locator("..").locator(":scope > span").filter({ hasText: name })
+  await expect(label).toHaveCSS("white-space", "nowrap")
+  await expect(label).toHaveCSS("text-overflow", "ellipsis")
+  expect(await label.evaluate((node) => node.scrollWidth > node.clientWidth)).toBe(true)
 })
 
 test("grouped folders and full-content consent fit the desktop setup window", async ({
@@ -941,8 +970,7 @@ for (const [size, width, scale] of [
     const footer = page.getByRole("main", { name: "Cloud Settings preview" }).locator("footer")
     const action = footer.getByRole("button")
     const website = page.getByRole("combobox", { name: /Sync Website/ })
-    const team =
-      "Team workspace: Example Team for Design, Documentation, and Developer Experience"
+    const team = "Design Studio"
     await expect(save).toBeEnabled()
     await expect(save).toHaveCSS("transition-property", "opacity, background-color")
     expect(
@@ -960,12 +988,12 @@ for (const [size, width, scale] of [
     const row = page.locator("[data-cloud-folder]").filter({ has: website })
     const rowBefore = await geometry(row)
     await website.selectOption("synthetic-team")
-    const destination = page.locator("span").getByText(team, { exact: true })
+    const destination = website.locator("..").locator(":scope > span").filter({ hasText: team })
     await expect(destination).toHaveCount(1)
     await expect(destination).toBeVisible()
     expect(await destination.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
-    // The picker and confirmation can wrap outside the footer.
+    // The picker and confirmation stay outside the footer.
     await expect(save).toBeEnabled()
     await expect(
       page.getByText("Sync now approves the listed and new Team folders."),
@@ -1287,6 +1315,9 @@ for (const theme of ["light", "dark"] as const) {
       await expect(
         page.getByText("Folder discovery is incomplete.", { exact: true }),
       ).toBeVisible()
+      await expect(page.getByText("Folder discovery is incomplete.")).not.toHaveClass(
+        /text-system-red-text/,
+      )
       await expect(page.getByText(/No selectable folders found/)).toHaveCount(0)
       await expect(page.getByRole("button", { name: "Refresh folders" })).toHaveCount(0)
       await expect(page.getByRole("button", { name: "Start syncing" })).toBeDisabled()

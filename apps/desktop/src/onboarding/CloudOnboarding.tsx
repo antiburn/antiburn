@@ -137,7 +137,26 @@ export function CloudOnboarding({
     ["waiting", "opening"].includes(value.cloud.status)
   const checkingSignIn = value.cloud.authEnabled && value.cloud.status === "returned"
   const cleanupPending = cloudAccountCleanupPending(value.cloud)
+  const signInFailed =
+    value.loaded &&
+    [
+      "expired",
+      "browser_failed",
+      "offline",
+      "rejected",
+      "invalid_response",
+      "credential_failed",
+      "revocation_unconfirmed",
+    ].includes(value.cloud.status)
+  const identityRetryError = value.screen === "identity" && !browserSetup ? value.error : null
+  const footerError = error ?? (value.screen !== "complete" ? value.error : null)
   const ongoing = value.lastTeamSync ?? value.ongoing
+  const syncFailed =
+    value.sync.status === "ambiguous" ||
+    ongoing?.status === "storage_unavailable" ||
+    (ongoing?.storageKnown &&
+      (["route_denied", "fenced", "interrupted"].includes(ongoing.status) ||
+        (ongoing.status === "upload_unavailable" && !!ongoing.consentVersion)))
   const syncReady =
     ongoing?.storageKnown === true && ["ready", "syncing"].includes(ongoing.status)
   const syncing =
@@ -186,6 +205,15 @@ export function CloudOnboarding({
         ? "Each folder uploads only to its selected workspace."
         : null
   const showWorkspaceNote = projects?.loaded && !projects.error
+  const folderDiscoveryFailed =
+    !!projects?.error ||
+    (!!value.cloud.setupError && value.cloud.setupError !== cloudCaptureUnsupported)
+  const folderUploadCheckFailed =
+    projects?.loaded &&
+    !projects.loading &&
+    !projects.hasMore &&
+    !projects.partial &&
+    projects.groups.some((group) => group.captureSupported === false)
   const folderMessage =
     error ??
     value.error ??
@@ -193,18 +221,13 @@ export function CloudOnboarding({
       ? ""
       : projects?.scopeInvalid
         ? (projects.error ?? "")
-        : projects?.error ||
-            (value.cloud.setupError && value.cloud.setupError !== cloudCaptureUnsupported)
+        : folderDiscoveryFailed
           ? "Antiburn could not check your session folders. You can continue locally."
           : !value.cloud.captureEnabled
             ? "Uploads are unavailable on this device."
             : projects?.needsChoiceReview
               ? "Review your folders before starting sync."
-              : projects?.loaded &&
-                  !projects.loading &&
-                  !projects.hasMore &&
-                  !projects.partial &&
-                  projects.groups.some((group) => group.captureSupported === false)
+              : folderUploadCheckFailed
                 ? "Could not check uploads for some folders."
                 : "")
   const projectListComplete =
@@ -235,8 +258,17 @@ export function CloudOnboarding({
           ? "Folder discovery is incomplete."
           : "")
   const showFoundCount = checkingFolders || selectableFolders > 0 || projectListComplete
+  const folderStatusFailed =
+    !!error ||
+    !!value.error ||
+    (!projects?.loading &&
+      (folderDiscoveryFailed ||
+        (value.cloud.captureEnabled &&
+          !projects?.needsChoiceReview &&
+          folderUploadCheckFailed)))
   const toolsPhase = value.localTools?.phase ?? "pending"
   const toolsReady = !value.localToolsError && toolsPhase === "ready"
+  const toolsFailed = !!value.localToolsError || toolsPhase === "failed"
   const toolsTitle = value.localToolsError
     ? "Local tools status unavailable"
     : {
@@ -330,7 +362,10 @@ export function CloudOnboarding({
               onboarding
             />
           )}
-          <p className="cloud-status type-footnote" role="status">
+          <p
+            className={`cloud-status type-footnote ${signInFailed ? "text-system-red-text" : "text-onboarding-muted"}`}
+            role="status"
+          >
             {value.loaded
               ? cleanupPending
                 ? value.cloud.localResetAvailable
@@ -371,7 +406,7 @@ export function CloudOnboarding({
                   Check workspace invitations <ArrowUpRight size={16} aria-hidden />
                 </button>
                 {setupOpenFailed && (
-                  <p className="type-callout text-onboarding-muted" role="alert">
+                  <p className="type-callout text-system-red-text" role="alert">
                     Could not open Cloud setup in your browser. Try again.
                   </p>
                 )}
@@ -386,7 +421,10 @@ export function CloudOnboarding({
             />
             {value.cloud.setupError && (
               <>
-                <p className="type-callout text-onboarding-muted" role="status">
+                <p
+                  className={`type-callout ${folderDiscoveryFailed ? "text-system-red-text" : "text-onboarding-muted"}`}
+                  role="status"
+                >
                   {value.cloud.setupError} You can continue locally and manage Cloud in
                   Settings.
                 </p>
@@ -399,10 +437,10 @@ export function CloudOnboarding({
                 </button>
               </>
             )}
-            {value.error && !browserSetup && (
+            {identityRetryError && (
               <>
-                <p className="type-callout text-onboarding-muted" role="alert">
-                  {value.error}
+                <p className="type-callout text-system-red-text" role="alert">
+                  {identityRetryError}
                 </p>
                 <button
                   className="onboarding-primary"
@@ -410,13 +448,6 @@ export function CloudOnboarding({
                   onClick={() => void session.go("folders")}
                 >
                   Try again
-                </button>
-                <button
-                  className="onboarding-secondary"
-                  disabled={disabled}
-                  onClick={() => void back()}
-                >
-                  Back
                 </button>
               </>
             )}
@@ -498,7 +529,9 @@ export function CloudOnboarding({
                     className={
                       checkingFolders && (initialCheck || inlineStatusVisible)
                         ? "sr-only"
-                        : undefined
+                        : folderStatusFailed
+                          ? "text-system-red-text"
+                          : undefined
                     }
                   >
                     {folderStatusMessage}
@@ -624,13 +657,22 @@ export function CloudOnboarding({
       >
         <div className="flex w-full flex-wrap items-center justify-between gap-3">
           {value.screen === "complete" ? (
-            <div className="cloud-outcomes" role="group" aria-label="Setup status">
+            <div
+              className="cloud-outcomes"
+              role="group"
+              aria-label="Setup status"
+              aria-live="polite"
+            >
               <div>
                 <span
                   className={`cloud-sync-dot${syncing ? " is-syncing" : ""}${!syncReady ? " is-inactive" : ""}`}
                   aria-hidden
                 />
-                <strong className="type-headline">
+                <strong
+                  className={
+                    syncFailed ? "type-headline text-system-red-text" : "type-headline"
+                  }
+                >
                   {ongoing && cloudUploadStatusUnknown(ongoing)
                     ? cloudOngoingStatusMessage(ongoing)
                     : value.sync.status === "starting"
@@ -653,7 +695,13 @@ export function CloudOnboarding({
                 ) : (
                   <span aria-hidden />
                 )}
-                <strong className="type-headline">{toolsTitle}</strong>
+                <strong
+                  className={
+                    toolsFailed ? "type-headline text-system-red-text" : "type-headline"
+                  }
+                >
+                  {toolsTitle}
+                </strong>
                 <span className="type-callout text-onboarding-muted">{toolsDetail}</span>
               </div>
             </div>
@@ -673,9 +721,10 @@ export function CloudOnboarding({
               </span>
             )}
             {value.screen !== "folders" &&
-              (error || (value.screen !== "complete" && value.error)) && (
-                <span className="type-footnote" role="alert">
-                  {error ?? value.error}
+              footerError &&
+              footerError !== identityRetryError && (
+                <span className="type-footnote text-system-red-text" role="alert">
+                  {footerError}
                 </span>
               )}
             {value.screen === "handoff" && !value.cloud.authEnabled && (

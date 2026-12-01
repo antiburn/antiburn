@@ -23,7 +23,6 @@ import {
 import {
   CloudFolderSyncControl,
   SessionFolderIdentity,
-  cloudOnboardingDestinationLabel,
 } from "../../../../onboarding/CloudOnboardingFolders"
 import { SettingsSectionGroup, SettingsToggleRow } from "../../../settings/SettingsSearchRows"
 import type { SourcesSession, SourcesSnapshot } from "./SourcesSession"
@@ -125,8 +124,8 @@ export function SessionFoldersSection({
       : []
   const nameFor = (destination: string) => {
     const workspace = workspaces.find((item) => item.id === destination)
-    if (workspace) return cloudOnboardingDestinationLabel(workspace)
-    const name = value?.teamStatuses?.[destination]?.workspaceName
+    if (workspace?.kind === "personal") return "Personal"
+    const name = workspace?.name ?? value?.teamStatuses?.[destination]?.workspaceName
     return name ? `Team: ${name}` : "Team workspace unavailable"
   }
   const mergedDestinations = new Map(
@@ -291,7 +290,6 @@ export function SessionFoldersSection({
                             )
                           : workspaces.filter((workspace) => workspace.id === target)
                       }
-                      workspaceLabel={cloudOnboardingDestinationLabel}
                       forceWorkspacePicker
                       onSelect={(selected, workspace) =>
                         void applySync(key, group, selected ? workspace : undefined)

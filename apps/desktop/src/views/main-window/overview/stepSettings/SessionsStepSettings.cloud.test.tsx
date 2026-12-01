@@ -499,7 +499,7 @@ it("can pause and revoke during a setup error but cannot resume or approve new f
   const savedDestination = screen.getByRole("combobox", { name: studioLabel })
   expect(savedDestination).toHaveValue(personalBinding.destinationId)
   expect(
-    within(savedDestination).queryByRole("option", { name: "Team: Example Team" }),
+    within(savedDestination).queryByRole("option", { name: "Example Team" }),
   ).not.toBeInTheDocument()
   fireEvent.click(pause)
   await waitFor(() => expect(session.getSnapshot().deviceUploadEnabled).toBe(false))

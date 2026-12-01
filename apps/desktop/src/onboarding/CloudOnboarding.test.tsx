@@ -156,7 +156,7 @@ it("waits for a fresh workspace list before showing folder choices", async () =>
 
   await act(async () => resolveWorkspaces([personal, team]))
   expect(await screen.findByRole("button", { name: "Start syncing" })).toBeVisible()
-  expect(await screen.findByRole("option", { name: "Team: Example Team" })).toBeInTheDocument()
+  expect(await screen.findByRole("option", { name: "Example Team" })).toBeInTheDocument()
   expect(workspaces).toHaveBeenLastCalledWith({
     accountId: "synthetic-account",
     destinationId: personal.id,

@@ -1365,8 +1365,7 @@ function CloudProjectsAccount({
                                     ? !!pendingMove.to
                                     : savedPersonal || (!unverifiedGroup && selected(group.id))
                                 }
-                                typedWorkspaceLabels
-                                wrapWorkspaceLabel
+                                showSelectedWorkspaceLabel
                                 keepWorkspacePicker={!!pendingMove}
                                 workspaces={pickWorkspace ? projects.workspaces : undefined}
                                 destinationId={personalId}

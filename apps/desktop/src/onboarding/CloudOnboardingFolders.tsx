@@ -205,12 +205,10 @@ export function CloudFolderSyncControl({
   workspaces,
   destinationId,
   selectedWorkspace,
-  typedWorkspaceLabels = false,
-  wrapWorkspaceLabel = false,
+  showSelectedWorkspaceLabel = false,
   needsWorkspaceChoice = false,
   keepWorkspacePicker = false,
   forceWorkspacePicker = false,
-  workspaceLabel: formatWorkspaceLabel,
   onSelect,
 }: {
   label: string
@@ -222,16 +220,13 @@ export function CloudFolderSyncControl({
   workspaces?: readonly CloudWorkspace[] | undefined
   destinationId?: string | undefined
   selectedWorkspace?: string | undefined
-  /** Show the workspace type and limit dropdown width without changing selection behavior. */
-  typedWorkspaceLabels?: boolean
-  /** Wrap the selected label while keeping the native select as the only control. */
-  wrapWorkspaceLabel?: boolean
+  /** Show the single-line label over the native select. */
+  showSelectedWorkspaceLabel?: boolean
   /** Ask for a destination when a checked draft has no workspace binding. */
   needsWorkspaceChoice?: boolean
   /** Keep a staged change editable when a workspace disappears from the list. */
   keepWorkspacePicker?: boolean
   forceWorkspacePicker?: boolean
-  workspaceLabel?: ((workspace: CloudWorkspace) => string) | undefined
   onSelect: (selected: boolean, destination?: string) => void
 }) {
   const unavailableChoice =
@@ -248,9 +243,6 @@ export function CloudFolderSyncControl({
       : selected
         ? (selectedWorkspace ?? destinationId)
         : ""
-    const workspaceLabel = (workspace: CloudWorkspace) =>
-      formatWorkspaceLabel?.(workspace) ??
-      (typedWorkspaceLabels ? cloudWorkspaceLabel(workspace) : workspace.name)
     const options = [
       { id: "", label: "Don't sync" },
       ...(needsWorkspaceChoice
@@ -261,17 +253,19 @@ export function CloudFolderSyncControl({
         : []),
       ...(workspaces?.map((workspace) => ({
         id: workspace.id,
-        label: workspaceLabel(workspace),
+        label: cloudFolderDestinationLabel(workspace),
       })) ?? []),
     ]
+    const selectedLabel = options.find(({ id }) => id === value)?.label
     const picker = (
       <select
         aria-label={label}
         aria-describedby={descriptionId}
+        title={selectedLabel}
         className={
-          wrapWorkspaceLabel
+          showSelectedWorkspaceLabel
             ? "absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-default"
-            : `rounded-control bg-surface-card px-2 py-1 type-footnote text-label${typedWorkspaceLabels ? " min-h-8 min-w-0 max-w-[min(100%,12rem)] truncate" : ""}`
+            : "min-w-0 max-w-[min(100%,12rem)] truncate rounded-control bg-surface-card px-2 py-1 type-footnote text-label"
         }
         value={value}
         disabled={disabled || busy}
@@ -289,13 +283,13 @@ export function CloudFolderSyncControl({
         ))}
       </select>
     )
-    if (!wrapWorkspaceLabel) return picker
+    if (!showSelectedWorkspaceLabel) return picker
     return (
       <div
         className={`relative flex min-h-8 min-w-0 max-w-full items-center gap-2 rounded-control bg-surface-card px-2 py-1 type-footnote text-label has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-accent-fill ${disabled || busy ? "opacity-50" : ""}`}
       >
-        <span className="min-w-0 wrap-anywhere" aria-hidden="true">
-          {options.find(({ id }) => id === value)?.label}
+        <span className="min-w-0 truncate" aria-hidden="true">
+          {selectedLabel}
         </span>
         <ChevronDown size={13} className="shrink-0" aria-hidden="true" />
         {picker}
@@ -322,9 +316,9 @@ export function cloudWorkspaceLabel({ kind, name }: Pick<CloudWorkspace, "kind" 
     : `Personal workspace: ${name}`
 }
 
-/** Keep labels consistent between folder pickers and summaries. */
-export function cloudOnboardingDestinationLabel({ kind, name }: CloudWorkspace) {
-  return kind === "team" ? `Team: ${name}` : "Personal"
+function cloudFolderDestinationLabel({ kind, name }: CloudWorkspace) {
+  if (kind === "personal") return "Personal"
+  return name.trim().toLowerCase() === "personal" ? `${name} (Team)` : name
 }
 
 export function SessionFolderIdentity({
@@ -380,7 +374,7 @@ export function SessionFolderIdentity({
               label={
                 `This repository is in ${matchingTeam.name}’s GitHub organization.` +
                 (autoSelected
-                  ? ` We selected ${cloudOnboardingDestinationLabel(matchingTeam)} for this repository. You can change it before syncing.`
+                  ? ` We selected ${cloudFolderDestinationLabel(matchingTeam)} for this repository. You can change it before syncing.`
                   : "")
               }
               interactive
@@ -543,9 +537,7 @@ export function CloudProjectFolders({
                       workspaces={workspaces}
                       destinationId={destinationId}
                       selectedWorkspace={target}
-                      workspaceLabel={cloudOnboardingDestinationLabel}
-                      typedWorkspaceLabels
-                      wrapWorkspaceLabel
+                      showSelectedWorkspaceLabel
                       forceWorkspacePicker
                       needsWorkspaceChoice={
                         showPicker && selected && group.captureSupported === true && !target
@@ -615,7 +607,7 @@ function CloudFolderPath({
         {displayPath}
       </button>
       {failed && (
-        <span role="alert" className="block type-footnote text-onboarding-muted">
+        <span role="alert" className="block type-footnote text-system-red-text">
           Couldn’t open folder.
         </span>
       )}

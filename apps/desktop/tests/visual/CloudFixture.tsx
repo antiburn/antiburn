@@ -16,11 +16,12 @@ import {
 } from "../../src/lib/cloud"
 import type { LocalToolsStatus } from "../../src/lib/ipcPayloads"
 
-const teamName = "Example Team for Design, Documentation, and Developer Experience"
-
 /** Build preview-only account/request state; simulated success cannot establish product support. */
 export function cloudFixture(name: string, refreshFolders?: () => void): CloudPort {
   const params = new URLSearchParams(window.location.search)
+  const teamName = params.has("longTeamName")
+    ? "Design, Documentation, and Developer Experience"
+    : "Design Studio"
   const deferFolders = params.has("deferFolders")
   const rollingProgress = params.has("rollingProgress")
   const backgroundProgress = params.has("backgroundProgress")

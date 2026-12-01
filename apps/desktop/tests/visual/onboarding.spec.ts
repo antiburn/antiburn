@@ -124,9 +124,11 @@ test("loads one isolated demo on demand and preserves Cost after native hide", a
 test("failed demo script does not block navigation", async ({ page }) => {
   await page.route("**/onboarding-demo/demo.js", (route) => route.abort())
   await page.goto("/tests/visual/?surface=onboarding&step=sessions")
-  await expect(page.getByText("The example could not load. You can continue.")).toBeVisible({
-    timeout: 10000,
-  })
+  const previewError = page
+    .getByRole("status")
+    .filter({ hasText: "The example could not load." })
+  await expect(previewError).toBeVisible({ timeout: 10000 })
+  await expect(previewError).toHaveClass(/text-system-red-text/)
   await page.getByRole("button", { name: "Continue", exact: true }).click()
   await expect(page.getByRole("heading", { name: headings[2] })).toBeVisible()
 })

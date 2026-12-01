@@ -2096,6 +2096,9 @@ The 860 × 620 onboarding window uses onboarding paper, ink, edge and action tok
 
 The onboarding welcome vendor marks use monochrome black in light mode and white in dark mode. The app icon retains its color. Teaching frames stay hidden until the themed scene commits; playback starts at readiness. Readiness does not depend on animation frames from a concealed iframe. The demo menu bar reserves its left side for native window controls.
 
+Explicit failures in the entry, step footer, and teaching preview use `text-system-red-text`.
+The previews and footers keep their existing live announcements.
+
 ## Cloud onboarding
 
 These layouts are for development builds. Antiburn Cloud is not live, and public
@@ -2105,6 +2108,9 @@ The separate Cloud setup uses the onboarding semantic palette, existing control 
 popover radii, and existing motion durations. The badge reserves the desktop title
 bar area. The centered handoff and identity cards lead to an in-memory folder
 selection and truthful sync and local tools status. Reduced motion removes entrances.
+Explicit failures use `text-system-red-text` for the failure message or outcome label.
+Loading, cancellation, and feature availability keep neutral text. The folder footer
+keeps counts neutral and uses the existing inline loading row and footer fallback.
 Folder row and card geometry is local to `src/onboarding/cloud.css`; no data or
 authentication state comes from the teaching iframe.
 
@@ -2115,6 +2121,9 @@ status, failure recovery text, and Done stay fully visible.
 The full question occupies its final layout and has one accessible label.
 `--shadow-cloud-prompt` is `0 2px 4px rgb(0 0 0 / 0.04), 0 10px 24px -6px rgb(0 0 0 / 0.12)` in Light and
 `0 2px 5px rgb(0 0 0 / 0.16), 0 12px 26px -6px rgb(0 0 0 / 0.3)` in Dark.
+Folder destination pickers show the team name without a prefix. A team named Personal
+uses a “(Team)” suffix to distinguish it from the personal workspace. Long selected
+names truncate on one line and retain their full names in the option and tooltip.
 The folder footer has no separator. Hidden windows pause Cloud entrances;
 reduced motion shows all text immediately. Verified identity advances automatically after the prototype’s identity handoff delay; hidden windows suspend the delay.
 
