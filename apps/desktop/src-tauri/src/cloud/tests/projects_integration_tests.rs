@@ -1688,7 +1688,7 @@ fn cloud_project_discovery_keeps_explicit_custom_access_within_existing_root_bou
     let directory = tempfile::tempdir().unwrap();
     let base = directory.path().canonicalize().unwrap();
     let mut known = Vec::new();
-    for index in 0..100 {
+    for index in 0..PROVIDER_ROOT_LIMIT {
         let path = base.join(format!("default-{index:03}.db"));
         fs::write(&path, b"synthetic path metadata only").unwrap();
         known.push(SourceSelection {
@@ -1706,7 +1706,7 @@ fn cloud_project_discovery_keeps_explicit_custom_access_within_existing_root_bou
     };
     let (roots, partial) = merge_sources(known, &[folder]).unwrap();
     assert!(partial);
-    assert_eq!(roots.len(), 100);
+    assert_eq!(roots.len(), PROVIDER_ROOT_LIMIT);
     assert!(roots.iter().any(|root| root.path == path.to_str().unwrap()));
 }
 
@@ -1715,7 +1715,7 @@ fn cloud_project_discovery_keeps_codex_when_claude_fills_the_root_budget() {
     let directory = tempfile::tempdir().unwrap();
     let base = directory.path().canonicalize().unwrap();
     let mut known = Vec::new();
-    for index in 0..100 {
+    for index in 0..PROVIDER_ROOT_LIMIT {
         let path = base.join(format!("claude-{index:03}"));
         fs::create_dir(&path).unwrap();
         known.push(SourceSelection {
@@ -1733,7 +1733,7 @@ fn cloud_project_discovery_keeps_codex_when_claude_fills_the_root_budget() {
 
     let (roots, partial) = merge_sources(known.clone(), &[]).unwrap();
     assert!(partial);
-    assert_eq!(roots.len(), 100);
+    assert_eq!(roots.len(), PROVIDER_ROOT_LIMIT);
     assert!(roots.contains(&codex));
 
     let opted_out = Folder {
@@ -1744,8 +1744,38 @@ fn cloud_project_discovery_keeps_codex_when_claude_fills_the_root_budget() {
     };
     let (roots, partial) = merge_sources(known, &[opted_out]).unwrap();
     assert!(!partial);
-    assert_eq!(roots.len(), 100);
+    assert_eq!(roots.len(), PROVIDER_ROOT_LIMIT);
     assert!(!roots.contains(&codex));
+}
+
+#[test]
+fn cloud_project_discovery_admits_more_than_100_indexed_provider_roots() {
+    let fixture = Fixture::new();
+    let directory = fixture.directory.path().canonicalize().unwrap();
+    for index in 0..101 {
+        let root = directory.join(format!("claude-{index:03}"));
+        fs::create_dir(&root).unwrap();
+        let transcript = root.join("session.jsonl");
+        fixture
+            .store
+            .lock()
+            .execute(
+                "INSERT INTO session(environment_key,agent,session_id,source_kind,source_label,cwd,
+                    first_seen_at,last_seen_at,updated_at_epoch)
+                 VALUES('native','claude-code',?1,'file',?2,?3,'synthetic','synthetic',1)",
+                rusqlite::params![
+                    index.to_string(),
+                    transcript.to_str().unwrap(),
+                    fixture.project
+                ],
+            )
+            .unwrap();
+    }
+    let (known, index_partial) = known_sources(&fixture.store, Vec::new(), &|| true).unwrap();
+    let (roots, discovery_partial) = merge_sources(known, &[]).unwrap();
+    assert_eq!(roots.len(), 101);
+    assert!(!index_partial);
+    assert!(!discovery_partial);
 }
 
 #[test]
@@ -1870,10 +1900,17 @@ fn cloud_project_discovery_uses_recorded_claude_code_sources_at_the_production_b
     );
     fs::write(source.join("a-first.jsonl"), &first).unwrap();
     fixture.cache = Cache::default();
-    let discovery = fixture.discover(known.0);
+    let discovery = fixture.discover(known.0.clone());
     assert!(discovery.partial);
+    assert!(discovery.retry_same_page);
     assert_eq!(discovery.groups[0].capture_session_count, 1);
     assert_eq!(fixture.cache.scan_bytes, first.len() as u64);
+
+    let discovery = fixture.discover(known.0);
+    assert!(!discovery.partial);
+    assert!(!discovery.retry_same_page);
+    assert_eq!(discovery.groups[0].capture_session_count, 2);
+    assert_eq!(fixture.cache.scan_bytes, large_size);
 }
 
 #[test]

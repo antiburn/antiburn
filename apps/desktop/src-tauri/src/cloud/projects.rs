@@ -44,6 +44,7 @@ const CACHE_BYTES: usize = 4 * 1024 * 1024;
 const REQUEST_CONTEXT_ENTRIES: usize = 512;
 const PROJECT_ORIGIN_LOOKUP_BUDGET: Duration = Duration::from_secs(2);
 const PROJECT_LISTING_BUDGET: Duration = Duration::from_secs(3);
+const PROVIDER_ROOT_LIMIT: usize = 512;
 const PROJECT_DISCOVERY_INCOMPLETE: &str =
     "Project discovery is incomplete. Restore access or choose fewer sources and retry.";
 const PROJECT_SCAN_CANDIDATES: usize = 4096;
@@ -901,7 +902,7 @@ fn known_sources(
                     path,
                 });
             }
-            if roots.len() > 100 {
+            if roots.len() > PROVIDER_ROOT_LIMIT {
                 partial = true;
                 break;
             }
@@ -927,7 +928,7 @@ fn known_sources(
             });
         }
     }
-    if roots.len() > 100 {
+    if roots.len() > PROVIDER_ROOT_LIMIT {
         partial = true;
     }
     Ok((roots.into_iter().collect(), partial))
@@ -985,7 +986,7 @@ fn merge_sources(
             partial = true;
         }
     }
-    let available = 100 - selected.len();
+    let available = PROVIDER_ROOT_LIMIT - selected.len();
     if defaults.len() > available {
         partial = true;
         let mut providers: BTreeSet<_> = selected.iter().map(|root| root.source_kind).collect();
@@ -1914,6 +1915,8 @@ fn discover_projects(
         .sum::<usize>();
     let mut qualified = vec![false; roots.len()];
     let mut project_choices = 0usize;
+    let mut deferred_evidence = false;
+    let mut cached_claude_evidence = false;
     let mut remaining_preview_candidates = 8;
     let mut scans = ProjectScans::new(roots.iter().collect());
     let mut codex_roots = roots
@@ -1990,6 +1993,7 @@ fn discover_projects(
                 lookups.defer_provider_work();
                 break 'providers;
             }
+            let scan_bytes_before = cache.scan_bytes;
             let evidence = match cache.evidence(
                 &binding.account_id,
                 &binding.destination_id,
@@ -1997,9 +2001,12 @@ fn discover_projects(
                 &candidate,
                 &sync::metadata_limits(),
             ) {
-                Ok(Some(evidence)) => evidence,
+                Ok(Some(evidence)) => {
+                    cached_claude_evidence |= cache.scan_bytes > scan_bytes_before;
+                    evidence
+                }
                 Ok(None) => {
-                    partial = true;
+                    deferred_evidence = true;
                     continue;
                 }
                 Err(_) => {
@@ -2151,8 +2158,8 @@ fn discover_projects(
             .filter_map(|(root, qualified)| qualified.then_some(root))
             .collect(),
         next_cursor,
-        partial,
-        retry_same_page,
+        partial: partial || deferred_evidence,
+        retry_same_page: retry_same_page || (deferred_evidence && cached_claude_evidence),
     })
 }
 

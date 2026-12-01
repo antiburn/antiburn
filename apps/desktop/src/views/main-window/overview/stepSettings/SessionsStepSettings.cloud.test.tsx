@@ -468,6 +468,40 @@ it("shows local scan and Cloud sync on the same folder row without changing uplo
   expect(invoke.mock.calls.some(([command]) => command === "cloud_enable_sync")).toBe(false)
 })
 
+it("keeps the same eligible Settings dropdown while folder discovery retries", async () => {
+  mockCloud(false, false)
+  const { port, ongoing } = cloudProjectFixture()
+  const session = new CloudSession(port, false, true)
+  const stop = session.subscribe(() => {})
+  const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
+  const menu = await screen.findByRole("combobox", { name: studioLabel })
+  await waitFor(() => expect(menu).toBeEnabled())
+
+  let finish!: () => void
+  const listing = await ongoing.groups.getMockImplementation()!(personalBinding, null)
+  ongoing.groups.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finish = () => resolve(listing)
+      }),
+  )
+  act(() => {
+    void session.retryFolderScope()
+  })
+  await waitFor(() => expect(finish).toBeDefined())
+  expect(screen.getByRole("combobox", { name: studioLabel })).toBe(menu)
+  expect(menu).toBeDisabled()
+  expect(menu).toHaveDisplayValue("Don't sync")
+  expect(within(menu).queryByRole("option", { name: "Checking…" })).not.toBeInTheDocument()
+
+  await act(async () => finish())
+  await waitFor(() => expect(menu).toBeEnabled())
+  expect(screen.getByRole("combobox", { name: studioLabel })).toBe(menu)
+  expect(ongoing.enable).not.toHaveBeenCalled()
+  unmount()
+  stop()
+})
+
 it("can pause and revoke during a setup error but cannot resume or approve new folders", async () => {
   mockCloud(false, false)
   const { port, ongoing, emit } = cloudProjectFixture()

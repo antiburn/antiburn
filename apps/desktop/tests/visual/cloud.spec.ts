@@ -1272,6 +1272,52 @@ test("Settings switches save exclusions and require the primary button for addit
   ).toHaveCount(0)
 })
 
+test("initial folder check displays one label and keeps its shimmer over the text", async ({
+  page,
+}) => {
+  await openCloud(page, "folders&deferFolders=1")
+  const checking = page.getByText(/Checking folders/)
+  await expect(checking).toHaveCount(1)
+  await expect(checking).toBeVisible()
+  await expect(page.locator("#cloud-folder-status")).toHaveText("0 found")
+  await expect
+    .poll(() => checking.evaluate((label) => getComputedStyle(label, "::before").content))
+    .toBe("none")
+
+  await page.emulateMedia({ reducedMotion: "no-preference" })
+  await expect
+    .poll(() => checking.evaluate((label) => getComputedStyle(label, "::before").position))
+    .toBe("absolute")
+
+  await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:finish-folders")))
+  await expect(
+    page.getByRole("combobox", { name: /Sync destination for/ }).first(),
+  ).toBeEnabled()
+  await expect(checking).toHaveCount(0)
+})
+
+test("onboarding keeps a known folder destination visible during continuation", async ({
+  page,
+}, testInfo) => {
+  await openCloud(page, "folders&deferFolders=1&partialFirstFolderPage=1")
+  await expect(page.getByText("Checking folders…", { exact: true })).toBeVisible()
+  await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:finish-folders")))
+  const destination = page.getByRole("combobox", { name: /Sync destination for Studio:/ })
+  await expect(page.locator("body")).toHaveAttribute("data-folder-read-calls", "2")
+  await expect(page.getByRole("button", { name: "Retry folder check" })).toHaveCount(0)
+  await expect(destination).toBeDisabled()
+  await expect(destination.locator("option:checked")).toHaveText("Don't sync")
+  await expect(page.getByText("Checking more folders…", { exact: true })).toBeVisible()
+  await expect(page.getByRole("button", { name: "Start syncing" })).toBeDisabled()
+  await page.screenshot({
+    path: testInfo.outputPath("onboarding-rechecking-destination-light.png"),
+    animations: "disabled",
+  })
+  await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:finish-folders")))
+  await expect(destination).toBeEnabled()
+  await expect(destination.locator("option:checked")).toHaveText("Don't sync")
+})
+
 for (const theme of ["light", "dark"] as const) {
   test(`local tool setup settles live without claiming vendor readiness in ${theme}`, async ({
     page,

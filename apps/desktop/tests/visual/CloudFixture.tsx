@@ -23,6 +23,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
     ? "Design, Documentation, and Developer Experience"
     : "Design Studio"
   const deferFolders = params.has("deferFolders")
+  const pausedFolderCheck = name === "native-preview" && params.has("pausedFolderCheck")
   const rollingProgress = params.has("rollingProgress")
   const backgroundProgress = params.has("backgroundProgress")
   const partialSettingsFolders = params.has("partialSettingsFolders")
@@ -384,6 +385,9 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
       ? {
           workspaces: async () => [
             { id: "synthetic-personal", name: "Personal", kind: "personal" as const },
+            ...(pausedFolderCheck
+              ? [{ id: "synthetic-team", name: teamName, kind: "team" as const }]
+              : []),
           ],
         }
       : {}),
@@ -529,6 +533,8 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
         const emptyPage =
           ["folders-empty-partial", "folders-empty-paged"].includes(name) && !after
         const partialSettingsPage = partialSettingsFolders && folderReadCount === 1
+        const continueFirstFolderPage =
+          folderReadCount === 1 && params.has("partialFirstFolderPage")
         return {
           groups: emptyPage
             ? []
@@ -554,7 +560,12 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
             (name === "folders-empty-paged" || pagedSettingsFolders) && !after
               ? { environment: "native", cwd: "/Example/Next" }
               : null,
-          partial: name === "folders-empty-partial" || partialSettingsPage,
+          partial:
+            name === "folders-empty-partial" ||
+            partialSettingsPage ||
+            continueFirstFolderPage ||
+            pausedFolderCheck,
+          retrySamePage: continueFirstFolderPage || pausedFolderCheck,
         }
       },
       ...(name === "native-preview" && {

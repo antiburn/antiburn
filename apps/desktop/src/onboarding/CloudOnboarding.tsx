@@ -9,7 +9,7 @@ import {
 import { ArrowUp, ArrowUpRight, Check, LoaderCircle, Plus, UserRound } from "lucide-react"
 import appIcon from "../assets/app-icon.png"
 import { DeviceAccessUpdate } from "./DeviceAccessUpdate"
-import type { CloudPort } from "../lib/cloud"
+import { cloudFolderLocalOnlyReason, type CloudPort } from "../lib/cloud"
 import { noteCloudAction } from "../lib/onboardingAnalytics"
 import {
   CloudSession,
@@ -27,6 +27,7 @@ import { changeFolderWithFocus } from "./cloudFolderFocus"
 import { cloudCaptureUnsupported, cloudDiscoveryRetryMessage } from "./cloudProjectScope"
 import { cloudAccountCleanupPending, cloudSignOutBeforeSignIn } from "./cloudSessionState"
 import "./onboarding.css"
+import "../styles/session-rows.css"
 import "./cloud.css"
 
 /** Existing optional setup flow. The desktop build capability gates its caller;
@@ -181,6 +182,10 @@ export function CloudOnboarding({
     }
   }
   const selectableGroups = projects?.groups.filter((group) => group.captureSupported) ?? []
+  const visibleGroups =
+    projects?.groups.filter((group) => group.captureSupported || group.previouslyEligible) ?? []
+  const checkingDestinations =
+    !!projects && !projects.preview && (projects.loading || projects.retrying === true)
   const selectedProjects = selectableGroups.filter(
     (group) => !savedDestinations.has(group.id) && projects?.choices[group.id] === true,
   )
@@ -208,16 +213,28 @@ export function CloudOnboarding({
   const folderDiscoveryFailed =
     !!projects?.error ||
     (!!value.cloud.setupError && value.cloud.setupError !== cloudCaptureUnsupported)
+  const emptyPartialListing =
+    projects?.loaded &&
+    !projects.loading &&
+    !projects.retrying &&
+    !projects.hasMore &&
+    projects.partial &&
+    selectableGroups.every((group) => savedDestinations.has(group.id))
+  const folderInventoryPaused = session.folderInventoryPaused
+  const canCheckForMoreFolders =
+    folderInventoryPaused && selectableGroups.length > 0 && !folderDiscoveryFailed
   const folderUploadCheckFailed =
     projects?.loaded &&
     !projects.loading &&
     !projects.hasMore &&
     !projects.partial &&
-    projects.groups.some((group) => group.captureSupported === false)
+    projects.groups.some(
+      (group) => group.captureSupported === false && !cloudFolderLocalOnlyReason(group),
+    )
   const folderMessage =
     error ??
     value.error ??
-    (projects?.loading
+    (projects?.loading || projects?.retrying
       ? ""
       : projects?.scopeInvalid
         ? (projects.error ?? "")
@@ -227,9 +244,15 @@ export function CloudOnboarding({
             ? "Uploads are unavailable on this device."
             : projects?.needsChoiceReview
               ? "Review your folders before starting sync."
-              : folderUploadCheckFailed
-                ? "Could not check uploads for some folders."
-                : "")
+              : canCheckForMoreFolders
+                ? "More folders may be available."
+                : folderInventoryPaused
+                  ? "Couldn’t finish checking folders."
+                  : emptyPartialListing
+                    ? "Some folders couldn’t be checked."
+                    : folderUploadCheckFailed
+                      ? "Could not check uploads for some folders."
+                      : "")
   const projectListComplete =
     projects?.loaded &&
     !projects.loading &&
@@ -240,22 +263,36 @@ export function CloudOnboarding({
     !value.error &&
     !error
   const checkingFolders =
-    !folderMessage && (!projects || projects.loading || (projects.hasMore && !!projects.paging))
+    !folderMessage &&
+    (!projects ||
+      projects.loading ||
+      projects.retrying ||
+      (projects.hasMore && !!projects.paging))
+  const canRetryFolderCheck =
+    !checkingFolders &&
+    (projects?.error || folderInventoryPaused || emptyPartialListing || value.cloud.setupError)
   const selectableFolders = selectableGroups.length
   const folderStatus = useRef<HTMLSpanElement>(null)
-  const [inlineStatusVisible, setInlineStatusVisible] = useState(false)
-  const initialCheck = checkingFolders && !selectableFolders
+  const [inlineStatusVisible, setInlineStatusVisible] = useState(true)
+  const initialCheck = checkingFolders && !visibleGroups.length
   const startingSync = value.sync.status === "starting"
+  const retryStage = projects?.retryStage
+  const retryMessage =
+    projects?.retrying &&
+    projects.loading &&
+    (retryStage === "setup" || retryStage === "workspaces")
+      ? cloudDiscoveryRetryMessage(retryStage)
+      : undefined
+  const initialCheckMessage = retryMessage ?? "Checking folders…"
+  const hideFooterLoading = checkingFolders && inlineStatusVisible && !retryMessage
   const folderStatusMessage =
     folderMessage ||
-    (checkingFolders
-      ? selectableFolders
-        ? "Checking more folders"
-        : "Checking folders"
-      : projectListComplete && !selectableFolders
-        ? "No folders available to sync"
-        : projects?.partial || projects?.hasMore
-          ? "Folder discovery is incomplete."
+    (initialCheck
+      ? ""
+      : checkingFolders
+        ? (retryMessage ?? "Checking more folders")
+        : projectListComplete && !selectableFolders
+          ? "No folders available to sync"
           : "")
   const showFoundCount = checkingFolders || selectableFolders > 0 || projectListComplete
   const folderStatusFailed =
@@ -473,21 +510,24 @@ export function CloudOnboarding({
               {workspaceNote}
             </p>
           )}
-          {projects && (selectableGroups.length > 0 || projectListComplete) ? (
+          {projects && (visibleGroups.length > 0 || projectListComplete) ? (
             <CloudProjectFolders
               id={foldersId}
               groups={
                 projects.loaded && !projects.loading && !projects.hasMore && !projects.error
-                  ? orderOnboardingProjectGroups(selectableGroups, workspaces)
-                  : selectableGroups
+                  ? orderOnboardingProjectGroups(visibleGroups, workspaces)
+                  : visibleGroups
               }
               suggestedProjectIds={projects.suggestedProjectIds}
-              checkingMore={checkingFolders}
+              checkingMore={checkingFolders && !retryMessage}
               onCheckingMoreVisibility={setInlineStatusVisible}
               choices={projects.choices}
               disabled={
                 disabled ||
-                ((!projects.loaded || projects.loading) && !projects.preview) ||
+                (checkingDestinations &&
+                  (!session.usesContinuousFolderDiscovery || projects.loading)) ||
+                (!projects.loaded && !projects.preview) ||
+                !!projects.scopeInvalid ||
                 !!projects.error ||
                 !!value.cloud.setupError ||
                 !personalDestination
@@ -504,16 +544,22 @@ export function CloudOnboarding({
             />
           ) : (
             <div id={foldersId} tabIndex={-1} className="cloud-folder-list flex-1">
-              {initialCheck && (
-                <div className="px-4 py-2 type-callout text-onboarding-muted" aria-hidden>
-                  <span
-                    className="cloud-folder-loading activity-row-active activity-row-title-shimmer inline-block"
-                    data-text="Checking folders…"
-                  >
-                    Checking folders…
-                  </span>
-                </div>
-              )}
+              <div role="status">
+                {initialCheck && (
+                  <div className="px-4 py-2 type-callout text-onboarding-muted">
+                    <span
+                      className={
+                        projects?.retrying
+                          ? undefined
+                          : "cloud-folder-loading activity-row-active activity-row-title-shimmer inline-block"
+                      }
+                      data-text={projects?.retrying ? undefined : initialCheckMessage}
+                    >
+                      {initialCheckMessage}
+                    </span>
+                  </div>
+                )}
+              </div>
             </div>
           )}
           <div className="cloud-folder-footer type-callout">
@@ -527,7 +573,7 @@ export function CloudOnboarding({
                 {folderStatusMessage && (
                   <span
                     className={
-                      checkingFolders && (initialCheck || inlineStatusVisible)
+                      hideFooterLoading
                         ? "sr-only"
                         : folderStatusFailed
                           ? "text-system-red-text"
@@ -539,15 +585,12 @@ export function CloudOnboarding({
                 )}
                 {showFoundCount && (
                   <span>
-                    {folderStatusMessage &&
-                      !(checkingFolders && (initialCheck || inlineStatusVisible)) && (
-                        <span aria-hidden> · </span>
-                      )}
+                    {folderStatusMessage && !hideFooterLoading && <span aria-hidden> · </span>}
                     {selectableFolders} found
                   </span>
                 )}
               </span>
-              {(projects?.error || projects?.partial || value.cloud.setupError) && (
+              {canRetryFolderCheck && (
                 <button
                   className="cloud-folder-retry"
                   aria-disabled={disabled || projects?.loading || undefined}
@@ -557,16 +600,13 @@ export function CloudOnboarding({
                     void (value.cloud.setupError ? session.load() : session.retryFolderScope())
                   }}
                 >
-                  Retry folder check
+                  {canCheckForMoreFolders ? "Check more folders" : "Retry folder check"}
                 </button>
               )}
               {projects?.paging === "retrying" && (
                 <span role="status" className="sr-only">
                   Still checking for more folders.
                 </span>
-              )}
-              {projects?.retrying && projects.loading && projects.retryStage !== "folders" && (
-                <span role="status">{cloudDiscoveryRetryMessage(projects.retryStage)}</span>
               )}
             </div>
             <span id="cloud-sync-selection" className="text-onboarding-muted tabular-nums">
@@ -786,8 +826,9 @@ export function CloudOnboarding({
                     !value.cloud.destination.id ||
                     !projects?.loaded ||
                     cloudUploadStatusUnknown(value.ongoing) ||
+                    checkingDestinations ||
                     projects.loading ||
-                    session.waitingForFolderInventory ||
+                    (session.waitingForFolderInventory && !folderInventoryPaused) ||
                     !!projects.error ||
                     needsWorkspaceChoice ||
                     workspaceUnavailable ||

@@ -33,6 +33,24 @@ for (const theme of ["light", "dark"] as const) {
     await expect(
       sessionFolders.getByRole("switch", { name: "Scan research-notes locally" }),
     ).toBeChecked()
+    const localOnly = sessionFolders.getByText("Local only", { exact: true })
+    await expect(localOnly).toBeVisible()
+    await expect(
+      sessionFolders.getByRole("combobox", { name: /Sync destination for research-notes:/ }),
+    ).toHaveCount(0)
+    await expect(localOnly).toHaveAccessibleDescription(
+      /Cloud sync for Antigravity is unavailable/,
+    )
+    await localOnly.focus()
+    await expect(page.getByRole("tooltip")).toContainText(
+      "Cloud sync for Antigravity is unavailable.",
+    )
+    await page.keyboard.press("Escape")
+    await localOnly.hover()
+    await expect(page.getByRole("tooltip")).toContainText(
+      "Cloud sync for Antigravity is unavailable.",
+    )
+    await page.mouse.move(0, 0)
     await expect(page.getByRole("group", { name: "Cloud folders" })).toHaveCount(0)
 
     await page.screenshot({
@@ -58,9 +76,15 @@ test("real Settings keeps its local folder list while Cloud discovery is loading
   const sessionFolders = page.getByRole("group", { name: "Session folders" })
   await expect(sessionFolders.getByText("research-notes", { exact: true })).toBeVisible()
   await expect(sessionFolders.getByText("antiburn", { exact: true })).toBeVisible()
-  await expect(
-    sessionFolders.getByRole("combobox", { name: /Sync destination for antiburn:/ }),
-  ).toHaveCount(0)
+  const saved = sessionFolders.getByRole("combobox", { name: /Sync destination for antiburn:/ })
+  const unchecked = sessionFolders.getByRole("combobox", {
+    name: /Sync destination for research-notes:/,
+  })
+  await expect(saved).toBeDisabled()
+  await expect(saved).toHaveValue("fixture-personal")
+  await expect(unchecked).toHaveCount(0)
+  await expect(sessionFolders.getByText("Checking…", { exact: true })).toBeVisible()
+  await expect(sessionFolders.getByRole("option", { name: "Checking…" })).toHaveCount(0)
   await expect(page.getByRole("group", { name: "Cloud folders" })).toHaveCount(0)
   await page.screenshot({
     path: testInfo.outputPath("settings-unified-loading-light.png"),
@@ -68,9 +92,10 @@ test("real Settings keeps its local folder list while Cloud discovery is loading
   })
 
   await page.evaluate(() => window.dispatchEvent(new Event("fixture:release-unified-projects")))
-  await expect(
-    sessionFolders.getByRole("combobox", { name: /Sync destination for antiburn:/ }),
-  ).toHaveValue("fixture-personal")
+  await expect(saved).toBeEnabled()
+  await expect(saved).toHaveValue("fixture-personal")
+  await expect(unchecked).toHaveCount(0)
+  await expect(sessionFolders.getByText("Local only", { exact: true })).toBeVisible()
 })
 
 test("unified Settings offers an explicit Personal choice with no other workspace", async ({

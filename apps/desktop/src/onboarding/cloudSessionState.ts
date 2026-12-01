@@ -839,6 +839,7 @@ export function projectViewGroups(
       discoveryStale: group.discoveryStale ?? false,
       sessionCount: group.discoveryStale ? null : group.sessionCount,
       captureSupported: selections.length > 0,
+      indexedAgents: group.agents,
       confirmationKey: projectConfirmationKey(group, selections),
     }
   })

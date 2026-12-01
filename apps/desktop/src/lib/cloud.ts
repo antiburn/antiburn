@@ -67,8 +67,23 @@ export interface CloudProjectGroup {
   /** This row was outside the refreshed page chain. It cannot add permission. */
   discoveryStale?: boolean
   captureSupported?: boolean
+  /** Agents with sessions indexed for this group. */
+  indexedAgents?: readonly string[]
+  /** The previous read verified capture for this group. */
+  previouslyEligible?: boolean
   /** Freeze this group's exact paths and source bindings, including when unchecked. */
   confirmationKey?: string
+}
+export function cloudFolderLocalOnlyReason(group: CloudProjectGroup) {
+  if (
+    !group.captureSupported &&
+    !group.discoveryStale &&
+    group.groupingComplete &&
+    group.indexedAgents?.length &&
+    group.indexedAgents.every((agent) => agent === "antigravity")
+  ) {
+    return "Antiburn can scan Antigravity sessions locally. Cloud sync for Antigravity is unavailable."
+  }
 }
 /** Explicit local row choices. An absent choice shows a new group as selected;
  * neither that default nor a legacy upload preference grants content consent.

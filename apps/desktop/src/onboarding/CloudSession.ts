@@ -638,13 +638,33 @@ export class CloudSession {
   private publishProjectGroups(
     pages: ProjectPages,
     workspaces: readonly CloudWorkspace[] | undefined,
-    state?: "provisional" | "preview" | "refreshing" | "paging",
+    state?: "provisional" | "preview" | "refreshing" | "paging" | "paused",
   ) {
     const provisional = state === "provisional"
     const preview = state === "preview"
     if (preview) this.previewPages = pages
     else if (!provisional) this.projectPages = pages
-    const { groups, hasMore } = this.projectReader.viewProjects(pages, provisional)
+    const listing = this.projectReader.viewProjects(pages, provisional, state === "paused")
+    const { hasMore } = listing
+    const keepPrevious =
+      !this.snapshot.projects?.scopeInvalid && (state !== undefined || hasMore || pages.partial)
+    const groups = listing.groups
+    if (keepPrevious) {
+      const current = new Map(groups.map((group) => [group.id, group]))
+      for (const previous of this.snapshot.projects?.groups ?? []) {
+        if (!previous.captureSupported && !previous.previouslyEligible) continue
+        const next = current.get(previous.id)
+        if (next?.captureSupported) continue
+        if (next) next.previouslyEligible = true
+        else
+          groups.push({
+            ...previous,
+            captureSupported: false,
+            discoveryStale: true,
+            previouslyEligible: true,
+          })
+      }
+    }
     if (!provisional && !preview && !hasMore && state === undefined) {
       for (const [id, binding] of this.discoveryChoices) {
         const group = pages.groups.find((item) => item.id === id)
@@ -739,6 +759,16 @@ export class CloudSession {
   }
   get waitingForFolderInventory() {
     return this.usesContinuousFolderDiscovery && !!this.snapshot.projects?.hasMore
+  }
+  get folderInventoryPaused() {
+    const projects = this.snapshot.projects
+    return (
+      this.waitingForFolderInventory &&
+      !!projects?.loaded &&
+      !projects.loading &&
+      !projects.retrying &&
+      !projects.paging
+    )
   }
   openProjectFolder = async (id: string) => {
     const binding = this.projectBinding()
@@ -1361,7 +1391,7 @@ export class CloudSession {
       this.projectTargets,
       pendingOnly,
       (id) => this.hasSavedProject(id, settings),
-      !settings && this.requireOnboardingDestination,
+      !settings && (this.requireOnboardingDestination || this.folderInventoryPaused),
     )
     if (onlyId)
       for (const id of Object.keys(choicesForStart))
@@ -1375,7 +1405,10 @@ export class CloudSession {
       cloudUploadStatusUnknown(this.snapshot.ongoing) ||
       !this.snapshot.cloud.captureEnabled ||
       !projects ||
-      (!settings && !!port.previewGroups && (projects.preview || projects.hasMore)) ||
+      (!settings &&
+        !!port.previewGroups &&
+        (projects.preview ||
+          (this.waitingForFolderInventory && !this.folderInventoryPaused))) ||
       !this.projectReader.canUseChoices ||
       !selected.length
     )

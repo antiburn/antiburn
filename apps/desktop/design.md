@@ -2110,7 +2110,8 @@ bar area. The centered handoff and identity cards lead to an in-memory folder
 selection and truthful sync and local tools status. Reduced motion removes entrances.
 Explicit failures use `text-system-red-text` for the failure message or outcome label.
 Loading, cancellation, and feature availability keep neutral text. The folder footer
-keeps counts neutral and uses the existing inline loading row and footer fallback.
+keeps counts neutral. The initial folder check has one inline live status with a decorative
+shimmer. Later pages use the inline loading row and footer fallback.
 Folder row and card geometry is local to `src/onboarding/cloud.css`; no data or
 authentication state comes from the teaching iframe.
 
@@ -2124,6 +2125,9 @@ The full question occupies its final layout and has one accessible label.
 Folder destination pickers show the team name without a prefix. A team named Personal
 uses a “(Team)” suffix to distinguish it from the personal workspace. Long selected
 names truncate on one line and retain their full names in the option and tooltip.
+Settings shows a plain checking label in the destination column until the first result.
+A verified or saved picker keeps its label during a recheck. Local-only rows provide a
+reason on hover and keyboard focus.
 The folder footer has no separator. Hidden windows pause Cloud entrances;
 reduced motion shows all text immediately. Verified identity advances automatically after the prototype’s identity handoff delay; hidden windows suspend the delay.
 

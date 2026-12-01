@@ -209,6 +209,7 @@ export function CloudFolderSyncControl({
   needsWorkspaceChoice = false,
   keepWorkspacePicker = false,
   forceWorkspacePicker = false,
+  selectedWorkspaceLabel,
   onSelect,
 }: {
   label: string
@@ -227,6 +228,7 @@ export function CloudFolderSyncControl({
   /** Keep a staged change editable when a workspace disappears from the list. */
   keepWorkspacePicker?: boolean
   forceWorkspacePicker?: boolean
+  selectedWorkspaceLabel?: string | undefined
   onSelect: (selected: boolean, destination?: string) => void
 }) {
   const unavailableChoice =
@@ -249,7 +251,13 @@ export function CloudFolderSyncControl({
         ? [{ id: chooseWorkspace, label: "Choose a workspace", disabled: true }]
         : []),
       ...(unavailableChoice
-        ? [{ id: selectedWorkspace, label: "Selected workspace unavailable", disabled: true }]
+        ? [
+            {
+              id: selectedWorkspace,
+              label: selectedWorkspaceLabel ?? "Selected workspace unavailable",
+              disabled: true,
+            },
+          ]
         : []),
       ...(workspaces?.map((workspace) => ({
         id: workspace.id,

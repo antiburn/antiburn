@@ -10,6 +10,7 @@ import { PushButton } from "../../../../components/ui/PushButton"
 import { ToggleSwitch } from "../../../../components/ui/ToggleSwitch"
 import {
   cloudDisplayPath,
+  cloudFolderLocalOnlyReason,
   type CloudProjectGroup,
   type CloudWorkspace,
 } from "../../../../lib/cloud"
@@ -74,6 +75,7 @@ function projectRows(local: LocalRepositoryItem[], discovered: CloudProjectGroup
 
 const rowClass = "flex flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2"
 const actionClass = "ms-auto flex max-w-full flex-wrap items-center justify-end gap-3"
+const syncColumnClass = "flex w-36 max-w-full shrink-0 justify-end"
 const identityClass = "flex min-w-0 grow basis-48 items-start gap-3"
 
 export function SessionFoldersSection({
@@ -109,9 +111,16 @@ export function SessionFoldersSection({
   const workspaces: readonly CloudWorkspace[] = personal
     ? (projects?.workspaces ?? [personal])
     : []
-  const available = (projects?.groups ?? []).filter(
+  const projectGroups = projects?.groups ?? []
+  const localOnlyPaths = new Map<string, string>()
+  for (const group of projectGroups) {
+    const reason = cloudFolderLocalOnlyReason(group)
+    if (reason) localOnlyPaths.set(group.path, reason)
+  }
+  const available = projectGroups.filter(
     (group) =>
       (group.captureSupported && !group.discoveryStale && group.groupingComplete !== false) ||
+      group.previouslyEligible ||
       cloud.settingsFolderDestinations(group.id).length > 0,
   )
   const rows = projectRows(
@@ -134,7 +143,7 @@ export function SessionFoldersSection({
       return [group.id, destinations.length === 1 ? destinations[0] : undefined]
     }),
   )
-  const remaining = policies
+  const unmatchedSaved = policies
     .flatMap(([destination, policy]) =>
       (policy?.savedFolders ?? []).flatMap((saved) => {
         const merged = rows.some(
@@ -147,13 +156,46 @@ export function SessionFoldersSection({
       }),
     )
     .sort((a, b) => a.path.localeCompare(b.path) || a.destination.localeCompare(b.destination))
+  const exactByPath = new Map<string, typeof unmatchedSaved>()
+  for (const saved of unmatchedSaved) {
+    const atPath = exactByPath.get(saved.path)
+    if (atPath) atPath.push(saved)
+    else exactByPath.set(saved.path, [saved])
+  }
+  const localPaths = new Set(
+    rows.flatMap(({ discovered, group, items }) =>
+      !discovered && items.some((item) => !item.wslDistro) ? [group.path] : [],
+    ),
+  )
+  const remaining = unmatchedSaved.filter(
+    ({ path }) => !localPaths.has(path) || exactByPath.get(path)?.length !== 1,
+  )
   const syncBusy = syncPending || !!value?.busy
+  const discoveryChecking =
+    !!value?.cloud.captureEnabled &&
+    !value.cloud.setupError &&
+    (!projects ||
+      projects.loading ||
+      projects.retrying ||
+      (!!projects.paging && projects.paging !== "pending"))
+  const discoveryComplete =
+    value?.cloud.captureEnabled &&
+    !value.cloud.setupError &&
+    projects?.loaded &&
+    !discoveryChecking &&
+    !projects.error &&
+    !projects.refreshError &&
+    !projects.scopeInvalid &&
+    !projects.partial &&
+    !projects.hasMore
   const canGrant =
     value &&
     !cloudUploadStatusUnknown(value.ongoing) &&
     value.cloud.captureEnabled &&
     !value.cloud.setupError &&
     !projects?.loading &&
+    !projects?.retrying &&
+    !projects?.scopeInvalid &&
     !projects?.error
 
   async function applySync(key: string, group: CloudProjectGroup, destination?: string) {
@@ -161,6 +203,8 @@ export function SessionFoldersSection({
     if (
       destination &&
       (projects?.loading ||
+        projects?.retrying ||
+        projects?.scopeInvalid ||
         group.discoveryStale ||
         group.groupingComplete === false ||
         !group.captureSupported)
@@ -243,20 +287,31 @@ export function SessionFoldersSection({
             const scanningAny = availableLocal.some((item) => item.enabled)
             const scanningSome = scanningAny && availableLocal.some((item) => !item.enabled)
             const scanStateId = `${descriptionId}-scan-state`
-            const target = discovered ? mergedDestinations.get(group.id) : undefined
+            const exact =
+              !discovered && localPaths.has(group.path)
+                ? exactByPath.get(group.path)
+                : undefined
+            const exactSaved = exact?.length === 1 ? exact[0] : undefined
+            const target = discovered
+              ? mergedDestinations.get(group.id)
+              : exactSaved?.destination
             const savedDestinations = discovered
               ? cloud.settingsFolderDestinations(group.id)
-              : []
-            const canGrantGroup =
-              canGrant &&
-              group.captureSupported &&
+              : (exact?.map(({ destination }) => destination) ?? [])
+            const eligible =
+              !!group.captureSupported &&
               !group.discoveryStale &&
               group.groupingComplete !== false
-            const displayFolder =
-              personal &&
-              discovered &&
-              savedDestinations.length <= 1 &&
-              (target || canGrantGroup)
+            const canGrantGroup = canGrant && eligible
+            const checking =
+              discoveryChecking && (!eligible || projects?.loading || projects?.retrying)
+            const localOnlyReason =
+              !target && !eligible && !group.previouslyEligible && !savedDestinations.length
+                ? (localOnlyPaths.get(group.path) ??
+                  (discoveryComplete
+                    ? "Antiburn found no sessions eligible for Cloud sync in this folder."
+                    : undefined))
+                : undefined
             return (
               <li key={key} className={rowClass}>
                 <div className={identityClass}>
@@ -270,32 +325,6 @@ export function SessionFoldersSection({
                   />
                 </div>
                 <div className={actionClass}>
-                  {displayFolder && (
-                    <CloudFolderSyncControl
-                      label={`Sync destination for ${group.name}: ${group.path}`}
-                      descriptionId={hasError ? `${descriptionId} ${errorId}` : descriptionId}
-                      selected={!!target}
-                      busy={syncBusy}
-                      disabled={!canGrantGroup && !target}
-                      destinationId={personal.id}
-                      selectedWorkspace={target}
-                      workspaces={
-                        canGrantGroup
-                          ? workspaces.filter(
-                              (workspace) =>
-                                workspace.id === target ||
-                                projects?.loading ||
-                                !value ||
-                                !teamFoldersToConfirm(value, workspace.id),
-                            )
-                          : workspaces.filter((workspace) => workspace.id === target)
-                      }
-                      forceWorkspacePicker
-                      onSelect={(selected, workspace) =>
-                        void applySync(key, group, selected ? workspace : undefined)
-                      }
-                    />
-                  )}
                   {items.some((item) => item.wslDistro) && (
                     <WslOriginBadge distro={items[0]?.wslDistro} />
                   )}
@@ -303,6 +332,71 @@ export function SessionFoldersSection({
                     <span id={scanStateId} className="type-footnote text-label-secondary">
                       Some folders scanned
                     </span>
+                  )}
+                  {personal && (
+                    <div className={syncColumnClass}>
+                      {localOnlyReason && !checking ? (
+                        <Tooltip label={localOnlyReason}>
+                          <span
+                            tabIndex={0}
+                            aria-description={localOnlyReason}
+                            className="type-footnote text-label-secondary"
+                          >
+                            Local only
+                          </span>
+                        </Tooltip>
+                      ) : savedDestinations.length > 1 ? (
+                        <span className="type-footnote text-label-secondary">Saved sync</span>
+                      ) : eligible || target || group.previouslyEligible ? (
+                        <CloudFolderSyncControl
+                          label={`Sync destination for ${group.name}: ${group.path}`}
+                          descriptionId={
+                            hasError ? `${descriptionId} ${errorId}` : descriptionId
+                          }
+                          selected={!!target}
+                          busy={syncBusy}
+                          disabled={
+                            !!checking ||
+                            (!canGrantGroup &&
+                              (!target || (!!exactSaved && !exactSaved.revision)))
+                          }
+                          destinationId={personal.id}
+                          selectedWorkspace={target}
+                          selectedWorkspaceLabel={
+                            target === personal.id
+                              ? "Personal"
+                              : target
+                                ? (value?.teamStatuses?.[target]?.workspaceName ??
+                                  "Team workspace unavailable")
+                                : undefined
+                          }
+                          workspaces={workspaces.filter(
+                            (workspace) =>
+                              workspace.id === target ||
+                              (canGrantGroup &&
+                                !!value &&
+                                !teamFoldersToConfirm(value, workspace.id)),
+                          )}
+                          forceWorkspacePicker
+                          onSelect={(selected, workspace) => {
+                            if (!exactSaved) {
+                              void applySync(key, group, selected ? workspace : undefined)
+                            } else if (!selected && value) {
+                              void cloud.setSavedProject(
+                                value,
+                                exactSaved.groupId,
+                                false,
+                                target === personal.id ? undefined : target,
+                              )
+                            }
+                          }}
+                        />
+                      ) : (
+                        <span className="type-footnote text-label-secondary">
+                          {checking ? "Checking…" : "Sync unavailable"}
+                        </span>
+                      )}
+                    </div>
                   )}
                   {availableLocal.length ? (
                     <Tooltip label="Include this folder in local session scanning. Turning it off removes its locally indexed sessions.">
