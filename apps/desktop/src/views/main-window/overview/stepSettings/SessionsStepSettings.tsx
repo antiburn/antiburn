@@ -163,7 +163,7 @@ export function SessionsStepSettings({
   )
   const [uploadIntent, setUploadIntent] = useState<{
     authority: number
-    grantId: string | undefined
+    grantId: string | null | undefined
     enabled: boolean
   }>()
   const cloudUnavailable = !cloud.cloud.authEnabled || !cloud.cloud.captureEnabled
