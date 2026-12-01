@@ -292,32 +292,40 @@ async fn run_watcher_supervisor(
     let owner = lifecycle.health.clone();
     loop {
         let (ingress, events, overflow, mut failure) = event_ingress_channel();
-        let mut watcher = match RecommendedWatcher::new(
-            move |result: notify::Result<Event>| ingress.submit(result),
-            notify::Config::default().with_follow_symlinks(false),
-        ) {
-            Ok(watcher) => watcher,
-            Err(_) => {
+        let watch_home = home.clone();
+        let callback = on_relevant_change.clone();
+        let debounce = tokio::spawn(run_debounce_loop(events, overflow, move |burst| {
+            callback(burst);
+        }));
+        // The supervisor owns one watcher and awaits each OS operation before
+        // it moves or replaces that watcher.
+        let started = tokio::task::spawn_blocking(move || {
+            let mut watcher = RecommendedWatcher::new(
+                move |result: notify::Result<Event>| ingress.submit(result),
+                notify::Config::default().with_follow_symlinks(false),
+            )?;
+            let mut watched = HashSet::new();
+            let roots = all_watch_roots(&watch_home);
+            let failed_roots = watch_new_roots(&mut watcher, &roots, &mut watched);
+            Ok::<_, notify::Error>((watcher, watched, failed_roots))
+        })
+        .await;
+        let (mut watcher, mut watched, failed_roots) = match started {
+            Ok(Ok(started)) => started,
+            _ => {
                 let retry = lifecycle.failed();
                 signal_initial_attempt(&mut initial_attempt);
+                let _ = debounce.await;
                 if sleep_until_retry_or_closed(&owner, retry).await {
                     return;
                 }
                 continue;
             }
         };
-        let callback = on_relevant_change.clone();
-        let debounce = tokio::spawn(run_debounce_loop(events, overflow, move |burst| {
-            callback(burst);
-        }));
-
-        let mut watched = HashSet::new();
-        let roots = all_watch_roots(&home);
-        let failed_roots = watch_new_roots(&mut watcher, &roots, &mut watched);
         if failure.try_recv().is_ok() {
             let retry = lifecycle.failed();
             signal_initial_attempt(&mut initial_attempt);
-            drop(watcher);
+            let _ = tokio::task::spawn_blocking(move || drop(watcher)).await;
             let _ = debounce.await;
             if sleep_until_retry_or_closed(&owner, retry).await {
                 return;
@@ -333,13 +341,35 @@ async fn run_watcher_supervisor(
         loop {
             tokio::select! {
                 () = tokio::time::sleep_until(next_recheck) => {
-                    if !forget_missing_roots(&mut watcher, &mut watched) {
-                        drop(watcher);
-                        let _ = debounce.await;
-                        break;
-                    }
-                    let roots = all_watch_roots(&home);
-                    let failed_roots = watch_new_roots(&mut watcher, &roots, &mut watched);
+                    let watch_home = home.clone();
+                    let rechecked = tokio::task::spawn_blocking(move || {
+                        if !forget_missing_roots(&mut watcher, &mut watched) {
+                            return None;
+                        }
+                        let roots = all_watch_roots(&watch_home);
+                        let failed = watch_new_roots(&mut watcher, &roots, &mut watched);
+                        Some((watcher, watched, failed))
+                    }).await;
+                    let failed_roots;
+                    match rechecked {
+                        Ok(Some((current_watcher, current_roots, failed))) => {
+                            watcher = current_watcher;
+                            watched = current_roots;
+                            failed_roots = failed;
+                        }
+                        Ok(None) => {
+                            let _ = debounce.await;
+                            break;
+                        }
+                        Err(_) => {
+                            let retry = lifecycle.failed();
+                            let _ = debounce.await;
+                            if sleep_until_retry_or_closed(&owner, retry).await {
+                                return;
+                            }
+                            break;
+                        }
+                    };
                     let retry_needed = !failed_roots.is_empty();
                     let retry = lifecycle.registered(failed_roots);
                     let now = Instant::now();
@@ -356,7 +386,7 @@ async fn run_watcher_supervisor(
                 }
                 _ = failure.recv() => {
                     let retry = lifecycle.failed();
-                    drop(watcher);
+                    let _ = tokio::task::spawn_blocking(move || drop(watcher)).await;
                     let _ = debounce.await;
                     if sleep_until_retry_or_closed(&owner, retry).await {
                         return;
@@ -364,7 +394,7 @@ async fn run_watcher_supervisor(
                     break;
                 }
                 () = owner.closed() => {
-                    drop(watcher);
+                    let _ = tokio::task::spawn_blocking(move || drop(watcher)).await;
                     let _ = debounce.await;
                     return;
                 }
