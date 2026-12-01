@@ -668,7 +668,7 @@ it("shows the folder is off when a move stops the old rule but cannot save the n
     await waitFor(() => expect(picker).toHaveValue(personalBinding.destinationId))
     fireEvent.change(picker, { target: { value: team.id } })
     await waitFor(() =>
-      expect(row.getByRole("status")).toHaveTextContent("Example Team · Saving…"),
+      expect(row.getByRole("status")).toHaveTextContent(/^Team: Example Team · Saving…$/),
     )
     expect(row.queryByRole("combobox")).not.toBeInTheDocument()
     expect(confirm).toHaveBeenCalledWith(

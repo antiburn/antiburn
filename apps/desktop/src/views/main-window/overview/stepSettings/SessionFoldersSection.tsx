@@ -444,11 +444,18 @@ function AccountSessionFolders({
                         <span
                           id={statusId}
                           role="status"
-                          className="truncate type-footnote text-label-secondary"
+                          className="flex min-w-0 gap-1 type-footnote text-label-secondary"
                         >
-                          {saving
-                            ? `${target ? nameFor(target) : "Don't sync"} · Saving…`
-                            : "Confirming…"}
+                          {saving ? (
+                            <>
+                              <span className="min-w-0 truncate">
+                                {target ? nameFor(target) : "Don't sync"}
+                              </span>
+                              <span className="shrink-0"> · Saving…</span>
+                            </>
+                          ) : (
+                            "Confirming…"
+                          )}
                         </span>
                       ) : localOnlyReason && !checking ? (
                         <Tooltip label={localOnlyReason}>
