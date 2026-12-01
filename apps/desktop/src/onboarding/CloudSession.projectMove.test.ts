@@ -168,6 +168,39 @@ it.each([false, true])(
   },
 )
 
+it("queues exact saved-folder stops and uses the revision from the preceding receipt", async () => {
+  const { session, ongoing, emitSync, stop } = await savedProjectFixture()
+  try {
+    const first = { groupId: "saved-first", path: "/Example/First" }
+    const second = { groupId: "saved-second", path: "/Example/Second" }
+    const before = { ...policy(personal, "before", false), savedFolders: [first, second] }
+    emitSync(before)
+    let finishFirst!: (status: typeof before) => void
+    ongoing.setProject
+      .mockReturnValueOnce(new Promise((resolve) => (finishFirst = resolve)))
+      .mockResolvedValueOnce({ ...before, policyRevision: "second-removed", savedFolders: [] })
+    const context = session.getSnapshot()
+
+    const removeFirst = session.stopSavedProject(context, first.groupId)
+    const removeSecond = session.stopSavedProject(context, second.groupId)
+    await vi.waitFor(() => expect(ongoing.setProject).toHaveBeenCalledOnce())
+    finishFirst({ ...before, policyRevision: "first-removed", savedFolders: [second] })
+
+    await expect(removeFirst).resolves.toBe(true)
+    await expect(removeSecond).resolves.toBe(true)
+    expect(ongoing.setProject).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        groupId: second.groupId,
+        folderPaths: [second.path],
+        expectedPolicyRevision: "first-removed",
+        selected: false,
+      }),
+    )
+  } finally {
+    stop()
+  }
+})
+
 it("moves only the repository when an exact rule shares its saved anchor", async () => {
   const { session, ongoing, emitSync, stop } = await savedProjectFixture()
   try {

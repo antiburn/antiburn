@@ -56,7 +56,11 @@ import {
   workspaceRecoveryPatch,
   type CloudViewSnapshot,
 } from "./cloudSessionState"
-import { createSavedProjectUpdate } from "./cloudSavedProjectUpdate"
+import {
+  createExactSavedProjectStop,
+  createFolderWriteQueue,
+  createSavedProjectUpdate,
+} from "./cloudSavedProjectUpdate"
 import { createSyncControl } from "./cloudSyncControl"
 import { createTeamFolderConfirmation } from "./cloudTeamFolders"
 export {
@@ -140,7 +144,6 @@ export class CloudSession {
   private visible = true
   private viewed: CloudScreen | null = null
   private syncInFlight = false
-  private folderWrites: Promise<void> = Promise.resolve()
   private consentRevision = 0
   private folderMoveScope = { authority: 0, account: 0 }
   private readonly port: CloudPort
@@ -186,6 +189,8 @@ export class CloudSession {
   }
   /** Return the stable snapshot expected by useSyncExternalStore. */
   getSnapshot = () => this.snapshot
+  /** Fence device upload controls when the account or grant authority changes. */
+  deviceUploadAuthority = () => this.folderMoveScope.authority
   /** Observe snapshots without starting reads. The host owns the active subscription. */
   subscribeSnapshot = (listener: () => void) => {
     this.snapshotListeners.add(listener)
@@ -1029,6 +1034,7 @@ export class CloudSession {
     getPort: () => this.port.ongoing,
     getSnapshot: this.getSnapshot,
     generation: () => (this.active ? this.generation : undefined),
+    authority: this.deviceUploadAuthority,
     policyRevision: () => this.ongoingRevision,
     publish: (patch) => this.publish(patch),
     receive: (status) => this.receiveOngoing(status, true),
@@ -1269,6 +1275,42 @@ export class CloudSession {
     ]
   }
 
+  private readonly queueFolderWrite = createFolderWriteQueue(
+    () => this.snapshot.busy || this.syncInFlight,
+    this.subscribeSnapshot,
+  )
+
+  /** Capture the account, grant, and source authority shared by queued folder writes. */
+  private folderWriteScope(context: CloudViewSnapshot, allowSetupError: boolean) {
+    const binding = projectBinding(context.cloud, allowSetupError)
+    if (!binding) return null
+    const generation = this.generation
+    const authority = this.folderMoveScope.authority
+    const current = () => {
+      const anchor = this.projectBinding(allowSetupError)
+      const { cloud } = this.snapshot
+      return (
+        this.active &&
+        this.generation === generation &&
+        this.folderMoveScope.authority === authority &&
+        anchor?.accountId === binding.accountId &&
+        anchor.destinationId === binding.destinationId &&
+        cloud.grantId === context.cloud.grantId &&
+        cloud.grantExpiresAt === context.cloud.grantExpiresAt
+      )
+    }
+    return { binding, current }
+  }
+
+  /** Queue removal of the exact saved rule shown, including folders outside discovery. */
+  stopSavedProject = createExactSavedProjectStop({
+    getSnapshot: this.getSnapshot,
+    scopeFor: (context) => this.folderWriteScope(context, true),
+    queue: this.queueFolderWrite,
+    remove: (context, id, team, path) =>
+      this.setSavedProject(context, id, false, team, false, path),
+  })
+
   /** Queue one confirmed folder edit. A receipt confirms the requested saved route.
    * Recheck the captured folder and account before using the current policy revision.
    */
@@ -1277,43 +1319,21 @@ export class CloudSession {
     id: string,
     destination: string | null,
   ): Promise<boolean> => {
-    const binding = projectBinding(context.cloud, !destination)
+    const scope = this.folderWriteScope(context, !destination)
     const confirmation = context.projects?.groups.find(
       (group) => group.id === id,
     )?.confirmationKey
-    const generation = this.generation
-    const authority = this.folderMoveScope.authority
+    if (!scope || !confirmation) return Promise.resolve(false)
     const current = () => {
-      const value = this.snapshot
-      const anchor = this.projectBinding(!destination)
       return (
-        this.active &&
-        this.generation === generation &&
-        this.folderMoveScope.authority === authority &&
-        !!binding &&
-        anchor?.accountId === binding.accountId &&
-        anchor.destinationId === binding.destinationId &&
-        value.cloud.grantId === context.cloud.grantId &&
-        value.cloud.grantExpiresAt === context.cloud.grantExpiresAt &&
-        !!confirmation &&
-        value.projects?.groups.some(
+        scope.current() &&
+        !!this.snapshot.projects?.groups.some(
           (group) =>
             group.id === id && group.confirmationKey === confirmation && !group.discoveryStale,
         )
       )
     }
-    if (!binding || !current()) return Promise.resolve(false)
-    const write = this.folderWrites.then(async () => {
-      if (current() && (this.snapshot.busy || this.syncInFlight)) {
-        await new Promise<void>((resolve) => {
-          const stop = this.subscribeSnapshot(() => {
-            if (current() && (this.snapshot.busy || this.syncInFlight)) return
-            stop()
-            resolve()
-          })
-        })
-      }
-      if (!current()) return false
+    return this.queueFolderWrite(current, async () => {
       if (!this.snapshot.ongoing || cloudUploadStatusUnknown(this.snapshot.ongoing))
         return false
       const saved = this.settingsFolderDestinations(id)
@@ -1334,7 +1354,7 @@ export class CloudSession {
             this.snapshot,
             id,
             false,
-            previous === binding.destinationId ? undefined : previous,
+            previous === scope.binding.destinationId ? undefined : previous,
           )
           if (!removed || this.settingsFolderDestinations(id).includes(previous)) return false
         }
@@ -1345,11 +1365,6 @@ export class CloudSession {
         ? observed.length === 1 && observed[0] === destination
         : !observed.length
     })
-    this.folderWrites = write.then(
-      () => {},
-      () => {},
-    )
-    return write
   }
 
   /** Save new choices and renew a stale saved selection only for the same Team. */

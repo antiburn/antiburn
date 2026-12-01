@@ -7,7 +7,11 @@ import type {
   CloudWorkspaceRecovery,
 } from "../lib/cloud"
 import { retryCloudRead } from "./cloudReadRetry"
-import { cloudProjectSourceKey, type CloudViewSnapshot } from "./cloudSessionState"
+import {
+  cloudProjectSourceKey,
+  projectBinding,
+  type CloudViewSnapshot,
+} from "./cloudSessionState"
 
 export const cloudCaptureUnsupported = "Desktop capture is not supported on this platform."
 
@@ -122,6 +126,31 @@ export async function readCloudProjectScope(
 
   const revision = observer.policyRevision()
   const previous = observer.getSnapshot()
+  const currentBinding = projectBinding(previous.cloud, true)
+  if (
+    currentBinding?.accountId !== binding.accountId ||
+    currentBinding.destinationId !== binding.destinationId
+  )
+    throw new Error("Cloud account changed.")
+  const verifyWorkspaces = port.workspaces
+  const blockWorkspaceRead =
+    previous.cloud.setupError && previous.cloud.setupError !== cloudCaptureUnsupported
+  // Start both reads together, but publish saved rules before waiting for workspace access.
+  const workspaceRead =
+    verifyWorkspaces && !blockWorkspaceRead
+      ? retryCloudRead(
+          () => request(() => verifyWorkspaces(binding)),
+          signal,
+          undefined,
+          onExtendedRetry && (() => onExtendedRetry("workspaces")),
+          (error) =>
+            (error instanceof Error ? error.message : error) ===
+            "Could not verify Cloud workspaces.",
+        ).then(
+          (workspaces) => ({ workspaces }),
+          (error: unknown) => ({ error }),
+        )
+      : undefined
   let unavailableReads = 0
   const status = await retryCloudRead(
     () => request(ongoing.status),
@@ -157,21 +186,15 @@ export async function readCloudProjectScope(
   const currentSetupError = observer.getSnapshot().cloud.setupError
   if (currentSetupError && currentSetupError !== cloudCaptureUnsupported) return null
 
-  const verifyWorkspaces = port.workspaces
-  if (!verifyWorkspaces) return previous.projects?.workspaces
-  const missingPersonal = (items: readonly CloudWorkspace[] | null | undefined) =>
-    !!items &&
-    !items.some(({ id, kind }) => id === binding.destinationId && kind === "personal")
-  const workspaces = await retryCloudRead(
-    () => request(() => verifyWorkspaces(binding)),
-    signal,
-    undefined,
-    onExtendedRetry && (() => onExtendedRetry("workspaces")),
-    (error) =>
-      (error instanceof Error ? error.message : error) === "Could not verify Cloud workspaces.",
-  )
+  if (!workspaceRead) return previous.projects?.workspaces
+  const result = await workspaceRead
   signal.throwIfAborted()
-  if (missingPersonal(workspaces))
+  if ("error" in result) throw result.error
+  const { workspaces } = result
+  if (
+    workspaces &&
+    !workspaces.some(({ id, kind }) => id === binding.destinationId && kind === "personal")
+  )
     throw new Error("The signed-in workspace is not available for selection.")
   return workspaces ?? undefined
 }

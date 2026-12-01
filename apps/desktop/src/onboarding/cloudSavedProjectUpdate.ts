@@ -10,8 +10,93 @@ import {
   expectedFolderRoute,
   matchesUploadPolicy,
   sameCloudPolicyVersion,
+  uploadPolicy,
   type CloudViewSnapshot,
 } from "./cloudSessionState"
+
+/** Keep confirmed folder writes in order. A request waits only while its scope still exists. */
+export function createFolderWriteQueue(
+  writing: () => boolean,
+  subscribe: (listener: () => void) => () => void,
+) {
+  let pending: Promise<void> = Promise.resolve()
+  return (current: () => boolean, write: () => Promise<boolean>): Promise<boolean> => {
+    if (!current()) return Promise.resolve(false)
+    const result = pending.then(async () => {
+      if (current() && writing()) {
+        await new Promise<void>((resolve) => {
+          const stop = subscribe(() => {
+            if (current() && writing()) return
+            stop()
+            resolve()
+          })
+        })
+      }
+      return current() ? write() : false
+    })
+    pending = result.then(
+      () => {},
+      () => {},
+    )
+    return result
+  }
+}
+
+/** Stop exactly the saved rule shown, including folders outside discovery. */
+export function createExactSavedProjectStop({
+  getSnapshot,
+  scopeFor,
+  queue,
+  remove,
+}: {
+  getSnapshot: () => CloudViewSnapshot
+  scopeFor: (context: CloudViewSnapshot) => {
+    binding: CloudDestinationBinding
+    current: () => boolean
+  } | null
+  queue: ReturnType<typeof createFolderWriteQueue>
+  remove: (
+    context: CloudViewSnapshot,
+    id: string,
+    team: string | undefined,
+    path: string,
+  ) => Promise<boolean | undefined>
+}) {
+  return (context: CloudViewSnapshot, id: string, team?: string) => {
+    const scope = scopeFor(context)
+    const saved = uploadPolicy(context, team)?.savedFolders?.find(
+      (folder) => folder.groupId === id,
+    )
+    if (!scope || !saved) return Promise.resolve(false)
+    const binding = { ...scope.binding, destinationId: team ?? scope.binding.destinationId }
+    const checkedPolicy = (view: CloudViewSnapshot) => {
+      const policy = uploadPolicy(view, team)
+      return policy?.policyRevision &&
+        policy.status !== "storage_unavailable" &&
+        (policy.storageKnown || !!team) &&
+        matchesUploadPolicy(policy, binding, policy.policyRevision)
+        ? policy
+        : null
+    }
+    if (!checkedPolicy(context)) return Promise.resolve(false)
+    return queue(scope.current, async () => {
+      const snapshot = getSnapshot()
+      const policy = checkedPolicy(snapshot)
+      if (!policy?.savedFolders) return false
+      const folder = policy.savedFolders.find((folder) => folder.groupId === id)
+      if (!folder) return true
+      if (folder.path !== saved.path) return false
+      const removed = await remove(snapshot, id, team, saved.path)
+      const current = checkedPolicy(getSnapshot())
+      return (
+        removed === true &&
+        scope.current() &&
+        !!current?.savedFolders &&
+        !current.savedFolders.some((folder) => folder.groupId === id)
+      )
+    })
+  }
+}
 
 /** Save the folder choice that the user confirmed in Settings. */
 export function createSavedProjectUpdate({
@@ -58,6 +143,7 @@ export function createSavedProjectUpdate({
     selected: boolean,
     team?: string,
     reviewSavedSource = false,
+    exactStopPath?: string,
   ) => {
     const port = getPort()
     const anchor = getBinding(!selected)
@@ -73,6 +159,7 @@ export function createSavedProjectUpdate({
       !port ||
       !binding ||
       (!group && !savedFolder) ||
+      (exactStopPath !== undefined && (selected || savedFolder?.path !== exactStopPath)) ||
       !policyRevision ||
       policyRevision !== policy?.policyRevision ||
       (team && selected) ||
@@ -98,13 +185,16 @@ export function createSavedProjectUpdate({
         : supportedSelections(group)
       if (!projects.length) return
     }
-    const folderPaths = group
-      ? selected
-        ? group.folderPaths
-        : [...new Set([group.path, ...group.folderPaths])]
-      : savedFolder
-        ? [savedFolder.path]
-        : []
+    const folderPaths =
+      exactStopPath !== undefined
+        ? [exactStopPath]
+        : group
+          ? selected
+            ? group.folderPaths
+            : [...new Set([group.path, ...group.folderPaths])]
+          : savedFolder
+            ? [savedFolder.path]
+            : []
     const generation = getGeneration()
     const authority = getAuthority()
     const currentGeneration = () => generation !== undefined && generation === getGeneration()

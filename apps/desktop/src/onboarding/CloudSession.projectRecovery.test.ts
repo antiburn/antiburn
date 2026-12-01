@@ -642,6 +642,24 @@ it("reuses a pending workspace check without setting global busy", async () => {
   }
 })
 
+it("starts workspace verification while the saved policy read is pending", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  let finishStatus!: (status: ReturnType<typeof ongoingStatus>) => void
+  ongoing.status.mockReturnValueOnce(new Promise((resolve) => (finishStatus = resolve)))
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() => expect(port.workspaces).toHaveBeenCalledOnce())
+    expect(ongoing.status).toHaveBeenCalledOnce()
+    expect(session.getSnapshot().ongoing).toBeFalsy()
+
+    finishStatus(ongoingStatus())
+    await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
+  } finally {
+    stop()
+  }
+})
+
 it("shows local rows before verifying workspaces without selecting or saving them", async () => {
   const { port, ongoing } = cloudProjectFixture()
   let finishWorkspaceCheck!: (

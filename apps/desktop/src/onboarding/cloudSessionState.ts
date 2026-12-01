@@ -561,6 +561,8 @@ export function cloudContextChange(previous: CloudSnapshot, next: CloudSnapshot)
     next.identity?.id !== previous.identity?.id ||
     next.destination?.id !== previous.destination?.id ||
     next.destination?.kind !== previous.destination?.kind ||
+    next.grantId !== previous.grantId ||
+    next.grantExpiresAt !== previous.grantExpiresAt ||
     !next.identity ||
     next.status !== "signed_in"
   const sourcesChanged = cloudProjectSourceKey(previous) !== cloudProjectSourceKey(next)
