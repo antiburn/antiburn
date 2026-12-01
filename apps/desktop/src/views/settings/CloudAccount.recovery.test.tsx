@@ -1,7 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { useSyncExternalStore } from "react"
 import { expect, it, vi } from "vitest"
-import { CLOUD_BUSY_MESSAGE } from "../../lib/cloud"
 import { CloudSession } from "../../onboarding/CloudSession"
 import { cloudProjectFixture } from "../../onboarding/__tests__/cloudProjectFixtures"
 import { CloudAccount } from "./CloudAccount"
@@ -24,11 +23,13 @@ it("keeps sign-in available when opening the browser fails", async () => {
     destination: null,
   }
   vi.mocked(port.read).mockResolvedValue(signedOut)
-  port.begin = vi.fn(async () => signedOut).mockRejectedValueOnce(new Error(CLOUD_BUSY_MESSAGE))
+  port.begin = vi.fn(async () => signedOut).mockRejectedValueOnce(new Error("Open failed"))
   render(<Account session={new CloudSession(port, { analytics: false })} />)
   const signIn = await screen.findByRole("button", { name: "Sign in with GitHub" })
   fireEvent.click(signIn)
-  expect(await screen.findByRole("alert")).toHaveTextContent("Cloud is busy.")
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Cloud could not complete that action. Try again.",
+  )
   expect(screen.queryByRole("button", { name: "Check again" })).not.toBeInTheDocument()
   fireEvent.click(signIn)
   expect(port.begin).toHaveBeenCalledTimes(2)
@@ -49,7 +50,8 @@ it.each([
       }),
   )
   const read = vi.fn<typeof port.read>()
-  for (let attempt = 0; attempt < 3; attempt++)
+  const readsBeforeRecovery = failure === "read failure" ? 1 : 3
+  for (let attempt = 0; attempt < readsBeforeRecovery; attempt++)
     if (failure === "read failure") {
       read.mockRejectedValueOnce(new Error("Synthetic account read failure"))
     } else {
@@ -59,7 +61,7 @@ it.each([
   render(<Account session={new CloudSession(port, { analytics: false })} />)
 
   expect(await screen.findByText(message)).toBeVisible()
-  expect(read).toHaveBeenCalledTimes(3)
+  expect(read).toHaveBeenCalledTimes(readsBeforeRecovery)
   expect(ongoing.groups).not.toHaveBeenCalled()
 
   fireEvent.click(screen.getByRole("button", { name: "Check again" }))
@@ -81,7 +83,7 @@ it.each([
   finishVerification()
   expect(await screen.findByRole("switch", { name: /Sync Studio/ })).toBeVisible()
   expect(ongoing.groups).toHaveBeenCalledExactlyOnceWith(binding, null)
-  expect(read).toHaveBeenCalledTimes(4)
+  expect(read).toHaveBeenCalledTimes(readsBeforeRecovery + 1)
   expect(ongoing.enable).not.toHaveBeenCalled()
   expect(ongoing.setProject).not.toHaveBeenCalled()
 })

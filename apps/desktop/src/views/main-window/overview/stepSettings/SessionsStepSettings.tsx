@@ -161,6 +161,11 @@ export function SessionsStepSettings({
     cloudSession.getSnapshot,
     cloudSession.getSnapshot,
   )
+  const [uploadIntent, setUploadIntent] = useState<{
+    accountId: string | undefined
+    destinationId: string | undefined
+    enabled: boolean
+  }>()
   const cloudUnavailable = !cloud.cloud.authEnabled || !cloud.cloud.captureEnabled
   const cloudFolderRowId = useId()
   const uploadRowId = useId()
@@ -170,9 +175,17 @@ export function SessionsStepSettings({
     (policy) =>
       policy?.consentVersion === "desktop-project-sync-v1" && policy.projects.length > 0,
   )
-  const deviceUploadsEnabled = cloud.deviceUploadEnabled === true
+  const pendingUploadIntent =
+    uploadIntent &&
+    uploadIntent.accountId === cloud.cloud.identity?.id &&
+    uploadIntent.destinationId === cloud.cloud.destination?.id
+      ? uploadIntent
+      : undefined
+  const deviceUploadsEnabled =
+    pendingUploadIntent?.enabled ?? cloud.deviceUploadEnabled === true
   const cloudStorageUnknown = cloudUploadStatusUnknown(cloud.ongoing)
-  const canPauseDuringSetupError = !!cloud.cloud.setupError && deviceUploadsEnabled
+  const canPauseDuringSetupError =
+    !!cloud.cloud.setupError && cloud.deviceUploadEnabled === true
   const uploadControlUnavailable =
     !canSetUpCloud ||
     (!canPauseDuringSetupError &&
@@ -180,10 +193,7 @@ export function SessionsStepSettings({
         cloudUnavailable ||
         !!cloud.cloud.setupError ||
         (hasSavedFolders && cloud.deviceUploadEnabled === undefined)))
-  const uploadControlBusy =
-    cloud.busy && !(cloud.canPauseBackfill && hasSavedFolders && deviceUploadsEnabled)
-  const uploadControlReady =
-    loaded && cloud.loaded && !uploadControlBusy && !uploadControlUnavailable
+  const uploadControlReady = loaded && cloud.loaded && !uploadControlUnavailable
   const showUploadSwitch = hasSavedFolders && uploadControlReady
   const uploadDescription = !cloud.loaded
     ? "Checking Cloud availability…"
@@ -193,13 +203,11 @@ export function SessionsStepSettings({
         ? "Uploads are unavailable on this device."
         : !canSetUpCloud
           ? "Sign in to set up uploads."
-          : uploadControlBusy
-            ? "Updating uploads…"
-            : !hasSavedFolders
-              ? "Uploads have not started on this device."
-              : cloud.deviceUploadEnabled === undefined
-                ? "Checking whether uploads are on…"
-                : undefined
+          : !hasSavedFolders
+            ? "Uploads have not started on this device."
+            : cloud.deviceUploadEnabled === undefined
+              ? "Checking whether uploads are on…"
+              : undefined
   const info = useSyncExternalStore(appInfoStore.subscribe, appInfoStore.getSnapshot)
   const [session] = useState(() => new SourcesSession())
   const local = useSyncExternalStore(session.subscribe, session.getSnapshot)
@@ -236,11 +244,22 @@ export function SessionsStepSettings({
                 <SettingsToggleRow
                   searchId="cloudUpload"
                   id={uploadRowId}
+                  aria-busy={!!pendingUploadIntent || undefined}
                   description={
-                    !deviceUploadsEnabled ? "Uploads are paused on this device." : undefined
+                    pendingUploadIntent
+                      ? "Updating uploads…"
+                      : !deviceUploadsEnabled
+                        ? "Uploads are paused on this device."
+                        : undefined
                   }
                   checked={deviceUploadsEnabled}
                   onChange={(next) => {
+                    const intent = {
+                      accountId: cloud.cloud.identity?.id,
+                      destinationId: cloud.cloud.destination?.id,
+                      enabled: next,
+                    }
+                    setUploadIntent(intent)
                     const row = document.getElementById(uploadRowId)
                     const active = document.activeElement
                     void changeFolderWithFocus(
@@ -250,7 +269,13 @@ export function SessionsStepSettings({
                       uploadRowId,
                       undefined,
                       async () => {
-                        await cloudSession.controlSync(!next, cloud)
+                        try {
+                          await cloudSession.controlSync(!next, cloud)
+                        } finally {
+                          setUploadIntent((current) =>
+                            current === intent ? undefined : current,
+                          )
+                        }
                       },
                       'button[role="switch"]',
                     )

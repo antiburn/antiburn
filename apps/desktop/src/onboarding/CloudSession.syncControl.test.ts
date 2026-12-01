@@ -44,3 +44,41 @@ it("stops the scan batch and preserves the error when Pause fails", async () => 
     stop()
   }
 })
+
+it("applies repeated device upload choices in order without blocking workspace reads", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const enabled = ongoingStatus({ deviceUploadEnabled: true })
+  ongoing.status.mockResolvedValue(enabled)
+  let finishPause!: () => void
+  ongoing.setEnabled
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishPause = () => resolve({ ...enabled, deviceUploadEnabled: false })
+        }),
+    )
+    .mockResolvedValueOnce(enabled)
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
+    const pause = session.controlSync(true)
+    const resume = session.controlSync(false)
+    expect(ongoing.setEnabled).toHaveBeenCalledExactlyOnceWith(false)
+
+    const initialReads = vi.mocked(port.workspaces!).mock.calls.length
+    await session.retryFolderScope()
+    expect(port.workspaces).toHaveBeenCalledTimes(initialReads + 1)
+
+    finishPause()
+    expect(await pause).toBe(true)
+    expect(await resume).toBe(true)
+    expect(ongoing.setEnabled).toHaveBeenNthCalledWith(2, true, {
+      accountId: "synthetic-account",
+      destinationId: "synthetic-personal",
+    })
+    expect(session.getSnapshot().deviceUploadEnabled).toBe(true)
+  } finally {
+    stop()
+  }
+})

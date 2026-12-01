@@ -1538,7 +1538,6 @@ it.each([
     1,
     2,
   ],
-  ["Cloud is busy. Try again.", "Cloud is busy. Try again.", "Check Cloud", 2, 1],
   [
     "Synthetic provider error at /Example/private",
     "Could not save the folder choices.",
@@ -1670,6 +1669,32 @@ it("does not scan an unconfirmed folder save even when another saved workspace c
   await waitFor(() => expect(ongoing.enable).toHaveBeenCalledOnce())
   await waitFor(() => expect(sync).not.toHaveAttribute("aria-busy"))
   expect(ongoing.backfill).not.toHaveBeenCalled()
+})
+
+it("refreshes eligible workspaces while a folder save is pending", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const workspaces = vi.mocked(port.workspaces!)
+  const personal = (await port.read()).destination!
+  workspaces.mockResolvedValue([personal])
+  const newWorkspaces = [
+    personal,
+    { id: "synthetic-new-team", name: "New Team", kind: "team" as const },
+  ]
+  let finishSave!: (status: ReturnType<typeof ongoingStatus>) => void
+  ongoing.enable.mockImplementationOnce(() => new Promise((resolve) => (finishSave = resolve)))
+  const session = new CloudSession(port, { analytics: false })
+  render(<Account session={session} />)
+  await screen.findByRole("switch", { name: "Sync Studio: /Example/Studio" })
+  fireEvent.click(screen.getByRole("button", { name: "Start syncing" }))
+  await waitFor(() => expect(ongoing.enable).toHaveBeenCalledOnce())
+
+  const refresh = screen.getByRole("button", { name: "Refresh workspaces" })
+  expect(refresh).not.toHaveAttribute("aria-disabled", "true")
+  workspaces.mockResolvedValue(newWorkspaces)
+  fireEvent.click(refresh)
+  await waitFor(() => expect(session.getSnapshot().projects?.workspaces).toEqual(newWorkspaces))
+  expect(ongoing.backfill).not.toHaveBeenCalled()
+  await act(async () => finishSave(ongoingStatus()))
 })
 
 it("keeps usable cached choices and focus after a background read fails", async () => {
@@ -2104,7 +2129,7 @@ it("syncs the saved revision without retrying or changing upload settings", asyn
   expect(button).toHaveFocus()
   expect(button.querySelector('svg[aria-hidden="true"]')).toBeInTheDocument()
   expect(screen.getByRole("switch", { name: /Sync Studio/ })).toBe(toggle)
-  expect(toggle).toHaveAttribute("aria-disabled", "true")
+  expect(toggle).not.toHaveAttribute("aria-disabled", "true")
   expect(toggle).toBeChecked()
   expect(screen.queryByText("Updating…")).not.toBeInTheDocument()
   expect(button).toHaveAttribute("aria-busy", "true")
@@ -2382,8 +2407,7 @@ it("keeps session and byte progress visible through scanning and automatic recov
   expect(footer.getByRole("button", { name: "Syncing" })).toBe(sync)
   expect(sync).toBeDisabled()
   expect(sync).not.toHaveAttribute("aria-disabled")
-  expect(folder).toHaveAttribute("aria-disabled", "true")
-  fireEvent.click(folder)
+  expect(folder).not.toHaveAttribute("aria-disabled", "true")
   expect(folder).toBeChecked()
   expect(ongoing.setProject).not.toHaveBeenCalled()
 
@@ -2446,7 +2470,7 @@ it("keeps session and byte progress visible through scanning and automatic recov
   expect(sync.querySelectorAll("span").length).toBe(2)
   expect(sync.textContent).toBe("Syncing")
   expect(footer.queryByRole("progressbar")).not.toBeInTheDocument()
-  expect(folder).toHaveAttribute("aria-disabled", "true")
+  expect(folder).not.toHaveAttribute("aria-disabled", "true")
   act(() =>
     emitSync({
       ...saved,
@@ -2467,7 +2491,7 @@ it("keeps session and byte progress visible through scanning and automatic recov
   expect(sync.textContent).toBe("Syncing")
   expect(sync).toBeDisabled()
   expect(sync).toHaveFocus()
-  expect(folder).toHaveAttribute("aria-disabled", "true")
+  expect(folder).not.toHaveAttribute("aria-disabled", "true")
   act(() =>
     emitSync({
       ...saved,
@@ -2978,7 +3002,7 @@ it("focuses a folder from Settings search without changing its choice", async ()
   expect(port.save).not.toHaveBeenCalled()
 })
 
-it("retries the first account read without showing a coming-soon state", async () => {
+it("offers to check again after an account read fails without showing a coming-soon state", async () => {
   const { port, ongoing } = cloudProjectFixture()
   const read = port.read
   port.read = vi
@@ -2987,9 +3011,10 @@ it("retries the first account read without showing a coming-soon state", async (
     .mockImplementation(read)
   const session = new CloudSession(port, { analytics: false })
   render(<Account session={session} />)
-  expect(await screen.findByText("Loading Cloud settings…")).toBeVisible()
+  expect(await screen.findByText("Could not check Cloud sign-in.")).toBeVisible()
   expect(screen.queryByText("Antiburn Cloud is coming soon")).not.toBeInTheDocument()
   expect(screen.queryByRole("button", { name: "Learn more" })).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole("button", { name: "Check again" }))
   expect(await screen.findByRole("switch", { name: /Sync Studio/ })).toBeVisible()
   expect(port.read).toHaveBeenCalledTimes(2)
   expect(ongoing.groups).toHaveBeenCalledOnce()
