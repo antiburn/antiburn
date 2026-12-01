@@ -6,7 +6,7 @@ import { cloudProjectFixture, localToolsStatus } from "./__tests__/cloudProjectF
 
 it.each([
   { phase: "pending", title: "Setting up local tools", detail: "CLI and skill" },
-  { phase: "ready", title: "Local tools ready", detail: "CLI tested · Skill installed" },
+  { phase: "ready", title: "Local tools ready", detail: "CLI installed · Skill installed" },
   {
     phase: "unavailable",
     title: "Local tools unavailable",
@@ -21,7 +21,7 @@ it.each([
   "shows the actual local-tools $phase state without claiming hooks are active",
   async ({ phase, title, detail }) => {
     const { port, emit } = cloudProjectFixture()
-    emit({ syncEnabled: true })
+    emit({ syncEnabled: true, draft: { screen: "complete", folders: [] } })
     vi.mocked(port.localTools.read).mockResolvedValue(localToolsStatus(phase))
     render(
       <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
@@ -38,7 +38,7 @@ it.each([
 
 it("settles pending tool setup from events without account or folder refreshes", async () => {
   const { port, ongoing, emit, emitLocalTools } = cloudProjectFixture()
-  emit({ syncEnabled: true })
+  emit({ syncEnabled: true, draft: { screen: "complete", folders: [] } })
   vi.mocked(port.localTools.read).mockResolvedValue(localToolsStatus("pending"))
   render(
     <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
@@ -65,7 +65,7 @@ it("settles pending tool setup from events without account or folder refreshes",
 it("points a missing CLI to Repair and allows onboarding to finish", async () => {
   const { port, emit, emitLocalTools } = cloudProjectFixture()
   const complete = vi.fn()
-  emit({ syncEnabled: true })
+  emit({ syncEnabled: true, draft: { screen: "complete", folders: [] } })
   render(
     <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={complete} />,
   )
@@ -80,7 +80,7 @@ it("points a missing CLI to Repair and allows onboarding to finish", async () =>
 
 it("does not restore ready from a lower-revision query after a failed tool event", async () => {
   const { port, emit, emitLocalTools } = cloudProjectFixture()
-  emit({ syncEnabled: true })
+  emit({ syncEnabled: true, draft: { screen: "complete", folders: [] } })
   let finish!: (status: LocalToolsStatus) => void
   vi.mocked(port.localTools.read).mockImplementationOnce(
     () =>
@@ -100,7 +100,7 @@ it("does not restore ready from a lower-revision query after a failed tool event
 
 it("shows a newer failed query after an intervening ready event", async () => {
   const { port, emit, emitLocalTools } = cloudProjectFixture()
-  emit({ syncEnabled: true })
+  emit({ syncEnabled: true, draft: { screen: "complete", folders: [] } })
   let finish!: (status: LocalToolsStatus) => void
   vi.mocked(port.localTools.read).mockImplementationOnce(
     () =>
@@ -123,7 +123,7 @@ it("shows a newer failed query after an intervening ready event", async () => {
 
 it("shows an unreadable tool status without exposing raw errors or blocking Done", async () => {
   const { port, emit } = cloudProjectFixture()
-  emit({ syncEnabled: true })
+  emit({ syncEnabled: true, draft: { screen: "complete", folders: [] } })
   vi.mocked(port.localTools.read).mockRejectedValueOnce(
     new Error("Synthetic private diagnostic"),
   )

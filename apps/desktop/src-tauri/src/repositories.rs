@@ -57,7 +57,7 @@ const MAX_NEW_ROOTS_PER_PASS: usize = 64;
 /// Sessions considered when counting per-repository activity.
 const MAX_SESSIONS_CONSIDERED: usize = 2_000;
 
-// Keep the file mirror in the same order as repository policy changes.
+// Keep toggles and refresh I/O in order with the ignored-path file mirror.
 static REPOSITORY_POLICY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(serde::Deserialize)]
@@ -99,44 +99,58 @@ pub async fn refresh(app: &AppHandle) -> anyhow::Result<()> {
 }
 
 async fn refresh_from_store(store: &Store) -> anyhow::Result<()> {
-    retry_repository_refresh(store, |policy| refresh_once(store, policy)).await
+    retry_repository_refresh(|| refresh_once(store)).await
 }
 
-async fn retry_repository_refresh<F>(
-    store: &Store,
-    mut refresh: impl FnMut(RepositoryPolicySnapshot) -> F,
-) -> anyhow::Result<()>
+async fn retry_repository_refresh<F>(mut refresh: impl FnMut() -> F) -> anyhow::Result<()>
 where
     F: Future<Output = anyhow::Result<RepositoryPolicyPublishOutcome>>,
 {
     for _ in 0..2 {
-        let policy = store.repository_policy_snapshot()?;
-        if refresh(policy).await? == RepositoryPolicyPublishOutcome::Published {
+        if refresh().await? == RepositoryPolicyPublishOutcome::Published {
             return Ok(());
         }
     }
     anyhow::bail!("repository refresh was superseded by a policy change");
 }
 
-async fn refresh_once(
-    store: &Store,
-    policy: RepositoryPolicySnapshot,
-) -> anyhow::Result<RepositoryPolicyPublishOutcome> {
-    let mut ignored = policy.ignored_paths.clone();
-    // Import exclusions written by earlier versions into the persisted
-    // repository records during this refresh.
-    ignored.extend(load_ignored_paths(store.state_dir())?);
-
-    // Repository counts use the newest bounded slice of retained local sessions.
-    // The cap protects an always-running utility
-    // from loading an unbounded history into memory at once.
-    let sessions = store.recent_local_sessions_excluding(
-        0,
-        MAX_SESSIONS_CONSIDERED,
-        &DisabledAgents::default(),
-    )?;
-    let known: Vec<RepositoryRecord> = store.repositories()?;
-    let scan_roots: Vec<PathBuf> = store.scan_roots()?.into_iter().map(PathBuf::from).collect();
+async fn refresh_once(store: &Store) -> anyhow::Result<RepositoryPolicyPublishOutcome> {
+    let read_store = store.clone();
+    let guard = REPOSITORY_POLICY_LOCK.lock().await;
+    let (policy, ignored, sessions, known, scan_roots, repository_exclusions) =
+        tauri::async_runtime::spawn_blocking(move || {
+            let _guard = guard;
+            let policy = read_store.repository_policy_snapshot()?;
+            let mut ignored = policy.ignored_paths.clone();
+            // Import exclusions left by earlier versions.
+            ignored.extend(load_ignored_paths(read_store.state_dir())?);
+            let sessions = read_store.recent_local_sessions_excluding(
+                0,
+                MAX_SESSIONS_CONSIDERED,
+                &DisabledAgents::default(),
+            )?;
+            let known = read_store.repositories()?;
+            let scan_roots: Vec<_> = read_store
+                .scan_roots()?
+                .into_iter()
+                .map(PathBuf::from)
+                .collect();
+            let folder_exclusions = read_store
+                .excluded_session_folders()?
+                .iter()
+                .map(|path| ignored_paths::normalize(path))
+                .collect();
+            let repository_exclusions = ignored.difference(&folder_exclusions).cloned().collect();
+            Ok::<_, anyhow::Error>((
+                policy,
+                ignored,
+                sessions,
+                known,
+                scan_roots,
+                repository_exclusions,
+            ))
+        })
+        .await??;
 
     let access = RefreshAccess {
         store,
@@ -160,18 +174,14 @@ async fn refresh_once(
         .map(|repo| to_record(repo, &sessions, &known, &ignored))
         .collect();
     retain_disabled(&mut records, known);
-    let store_for_exclusions = store.clone();
-    let folder_exclusions = tauri::async_runtime::spawn_blocking(move || {
-        store_for_exclusions.excluded_session_folders()
-    })
-    .await??;
-    let folder_exclusions = folder_exclusions
-        .iter()
-        .map(|path| ignored_paths::normalize(path))
-        .collect();
-    let repository_exclusions = ignored.difference(&folder_exclusions).cloned().collect();
     surface_orphaned_opt_outs(&mut records, &repository_exclusions, &access).await;
-    store.publish_repository_refresh(policy.generation, &records, deferred)
+    let store = store.clone();
+    let guard = REPOSITORY_POLICY_LOCK.lock().await;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
+        store.publish_repository_refresh(policy.generation, &records, deferred)
+    })
+    .await?
 }
 
 /// Refresh only the stored session counts after local session deletion.
@@ -271,7 +281,11 @@ async fn surface_orphaned_opt_outs(
             continue;
         }
         let readable = access.path(root).is_allowed();
-        if readable && !root.is_dir() {
+        if readable
+            && !tokio::fs::metadata(root)
+                .await
+                .is_ok_and(|metadata| metadata.is_dir())
+        {
             continue;
         }
         let folder_name = root
@@ -628,7 +642,19 @@ impl std::error::Error for ScanFolderPolicyError {}
 /// The Store owns the policy. The ignored-path file mirrors it for scan readers.
 /// Repeat the request to retry a failed file update or session purge.
 pub async fn set_enabled(store: &Store, key: &str, enabled: bool) -> anyhow::Result<bool> {
-    let _guard = REPOSITORY_POLICY_LOCK.lock().await;
+    let store = store.clone();
+    let key = key.to_owned();
+    let guard = REPOSITORY_POLICY_LOCK.lock().await;
+    // Keep the policy lock until any started blocking write finishes, even if
+    // the caller stops waiting.
+    tauri::async_runtime::spawn(async move {
+        let _guard = guard;
+        update_repository_policy(&store, &key, enabled).await
+    })
+    .await?
+}
+
+async fn update_repository_policy(store: &Store, key: &str, enabled: bool) -> anyhow::Result<bool> {
     if let Some(path) = key.strip_prefix("session-folder:") {
         let owned_store = store.clone();
         let path = path.to_owned();
@@ -676,27 +702,34 @@ pub async fn set_enabled(store: &Store, key: &str, enabled: bool) -> anyhow::Res
         })
         .await?;
     }
-    let Some(record) = store
-        .repositories()?
-        .into_iter()
-        .find(|record| record.key == key)
-    else {
-        return Ok(false);
-    };
-    // Store commits this policy mutation and its generation bump together.
-    // The file mirror and purge follow the commit and remain retryable.
-    let exists = store.set_repository_enabled(key, enabled)?;
+    let owned_store = store.clone();
+    let key = key.to_owned();
+    let (exists, path) = tauri::async_runtime::spawn_blocking(move || {
+        let Some(record) = owned_store
+            .repositories()?
+            .into_iter()
+            .find(|record| record.key == key)
+        else {
+            return Ok((false, None));
+        };
+        // Commit the policy and generation before the retryable mirror and purge.
+        let exists = owned_store.set_repository_enabled(&key, enabled)?;
+        let path = record
+            .repo_root
+            .or(record.suspected_path)
+            .filter(|_| exists);
+        if path.is_some() {
+            // The engine treats read errors as an empty file. Check first so a
+            // failed read cannot discard exclusions or report a successful restore.
+            load_ignored_paths(owned_store.state_dir())?;
+        }
+        Ok::<_, anyhow::Error>((exists, path))
+    })
+    .await??;
     if !exists {
         return Ok(false);
     }
-    if let Some(path) = record
-        .repo_root
-        .as_deref()
-        .or(record.suspected_path.as_deref())
-    {
-        // The engine treats read errors as an empty file. Check it first so a
-        // failed read cannot make restore report success or discard exclusions.
-        load_ignored_paths(store.state_dir())?;
+    if let Some(path) = path.as_deref() {
         if enabled {
             ignored_paths::unignore_path(store.state_dir(), IGNORE_SCOPE, path).await?;
         } else {
@@ -706,7 +739,8 @@ pub async fn set_enabled(store: &Store, key: &str, enabled: bool) -> anyhow::Res
     if !enabled {
         // Excluded means excluded: rows already indexed for this repository
         // leave the Store after the policy change commits.
-        purge_ignored_sessions(store)?;
+        let store = store.clone();
+        tauri::async_runtime::spawn_blocking(move || purge_ignored_sessions(&store)).await??;
     }
     Ok(exists)
 }
@@ -1596,7 +1630,8 @@ mod tests {
         store.grant_dir("Documents").unwrap();
         let mut attempts = 0;
 
-        let mut attempt = |policy: RepositoryPolicySnapshot| {
+        let mut attempt = || {
+            let policy = store.repository_policy_snapshot()?;
             attempts += 1;
             if policy.granted_dirs.contains("Documents") {
                 store.revoke_dir_grant("Documents")?;
@@ -1619,7 +1654,7 @@ mod tests {
                 }],
             )
         };
-        retry_repository_refresh(&store, |policy| std::future::ready(attempt(policy)))
+        retry_repository_refresh(|| std::future::ready(attempt()))
             .await
             .unwrap();
 
@@ -1643,7 +1678,8 @@ mod tests {
         store.grant_dir("Downloads").unwrap();
         let mut grants = ["Documents", "Downloads"].into_iter();
 
-        let mut attempt = |policy: RepositoryPolicySnapshot| {
+        let mut attempt = || {
+            let policy = store.repository_policy_snapshot()?;
             store.revoke_dir_grant(grants.next().unwrap())?;
             store.publish_repository_refresh(
                 policy.generation,
@@ -1651,7 +1687,7 @@ mod tests {
                 Vec::new(),
             )
         };
-        let error = retry_repository_refresh(&store, |policy| std::future::ready(attempt(policy)))
+        let error = retry_repository_refresh(|| std::future::ready(attempt()))
             .await
             .unwrap_err();
 

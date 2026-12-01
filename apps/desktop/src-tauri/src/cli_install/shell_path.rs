@@ -1,0 +1,414 @@
+use std::ffi::{CStr, OsStr};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+use antiburn_cli_runtime::{append_path_config, read_shell_profile, validate_directory_ancestors};
+use anyhow::{Context, Result, bail, ensure};
+
+const POSIX_BLOCK: &str = r#"
+# Antiburn CLI
+case ":${PATH-}:" in
+  *":$HOME/.local/bin:"*) ;;
+  *) export PATH="${PATH:+$PATH:}$HOME/.local/bin" ;;
+esac
+"#;
+
+const FISH_BLOCK: &str = r#"
+# Antiburn CLI
+if not contains -- "$HOME/.local/bin" $PATH
+    set -gx PATH $PATH "$HOME/.local/bin"
+end
+"#;
+
+/// Read the account's configured shell when the app starts without SHELL.
+pub(super) fn account_shell() -> Option<PathBuf> {
+    let mut record = std::mem::MaybeUninit::uninit();
+    let mut result = std::ptr::null_mut();
+    let mut buffer = [0u8; 16 * 1024];
+    // SAFETY: The output pointers refer to writable storage for this call.
+    let status = unsafe {
+        libc::getpwuid_r(
+            libc::getuid(),
+            record.as_mut_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut result,
+        )
+    };
+    if status != 0 || result.is_null() {
+        return None;
+    }
+    // SAFETY: A successful lookup returns a record backed by the live buffer.
+    let shell = unsafe { (*result).pw_shell };
+    if shell.is_null() {
+        return None;
+    }
+    // SAFETY: The shell is a null-terminated string in the live buffer.
+    let shell = unsafe { CStr::from_ptr(shell) };
+    let path = PathBuf::from(OsStr::from_bytes(shell.to_bytes()));
+    path.is_absolute().then_some(path)
+}
+
+/// Check supported PATH assignments in startup order without running the shell.
+/// An unsafe file or a script that needs execution leaves the files untouched.
+pub(super) fn ensure_path(home: &Path, shell: &Path, config: Option<&Path>) -> Result<()> {
+    ensure!(
+        shell.is_absolute(),
+        "The configured shell path is not absolute"
+    );
+    let bin = home.join(".local/bin");
+    std::env::join_paths([&bin]).context("The CLI directory cannot be added to PATH")?;
+    let (profiles, block) = match shell.file_name().and_then(OsStr::to_str) {
+        Some("zsh") => {
+            let root = config.unwrap_or(home);
+            let rc = root.join(".zshrc");
+            let env = root.join(".zshenv");
+            let interactive = vec![env.clone(), rc.clone()];
+            let login = vec![
+                env,
+                root.join(".zprofile"),
+                rc.clone(),
+                root.join(".zlogin"),
+            ];
+            (vec![(login, rc.clone()), (interactive, rc)], POSIX_BLOCK)
+        }
+        Some("bash") => {
+            let login = bash_profile(home)?;
+            let rc = home.join(".bashrc");
+            (
+                vec![(vec![login.clone()], login), (vec![rc.clone()], rc)],
+                POSIX_BLOCK,
+            )
+        }
+        Some("fish") => {
+            let root = config.map_or_else(|| home.join(".config"), Path::to_path_buf);
+            let root = root.join("fish");
+            let variables = read_shell_profile(&root.join("fish_variables"))?;
+            ensure!(
+                !variables.lines().any(|line| line
+                    .split_ascii_whitespace()
+                    .any(|word| word.starts_with("fish_user_paths:") || word.starts_with("PATH:"))),
+                "Fish has saved PATH settings that Desktop cannot verify"
+            );
+            let rc = root.join("config.fish");
+            let mut files = fish_fragments(&root.join("conf.d"))?;
+            files.push(rc.clone());
+            (vec![(files, rc)], FISH_BLOCK)
+        }
+        _ => bail!("Desktop cannot verify PATH for this shell"),
+    };
+
+    let mut edits = Vec::new();
+    for (files, destination) in &profiles {
+        if configured_path(files, home, &bin, block, None)?.contains(&bin) {
+            continue;
+        }
+        ensure!(
+            configured_path(files, home, &bin, block, Some(destination))?.contains(&bin),
+            "A later startup setting removes ~/.local/bin after {}",
+            destination.display()
+        );
+        if !edits.contains(destination) {
+            edits.push(destination.clone());
+        }
+    }
+    for path in &edits {
+        append_path_config(path, block).with_context(|| {
+            format!("Cannot add the CLI directory to PATH in {}", path.display())
+        })?;
+    }
+    for (files, _) in &profiles {
+        ensure!(
+            configured_path(files, home, &bin, block, None)?.contains(&bin),
+            "The startup files still do not include ~/.local/bin"
+        );
+    }
+    Ok(())
+}
+
+fn configured_path(
+    files: &[PathBuf],
+    home: &Path,
+    bin: &Path,
+    block: &str,
+    append: Option<&Path>,
+) -> Result<Vec<PathBuf>> {
+    let mut path = vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin")];
+    for file in files {
+        let mut read = || -> Result<()> {
+            let mut text = read_shell_profile(file)?;
+            ensure!(
+                !text
+                    .chars()
+                    .any(|character| character.is_control() && !matches!(character, '\n' | '\t')),
+                "Shell startup file has unsupported line endings or control characters"
+            );
+            if append == Some(file) && !text.contains(block) {
+                text.push_str(block);
+            }
+            let mut sections = text.split(block);
+            apply_assignments(sections.next().unwrap_or_default(), home, &mut path, block)?;
+            for section in sections {
+                if !path.iter().any(|entry| entry == bin) {
+                    path.push(bin.to_owned());
+                }
+                apply_assignments(section, home, &mut path, block)?;
+            }
+            Ok(())
+        };
+        read().with_context(|| format!("Cannot verify PATH settings in {}", file.display()))?;
+    }
+    Ok(path)
+}
+
+fn apply_assignments(text: &str, home: &Path, path: &mut Vec<PathBuf>, block: &str) -> Result<()> {
+    for line in text
+        .split_terminator('\n')
+        .map(|line| line.trim_matches([' ', '\t']))
+    {
+        if line.is_empty() || line.starts_with('#') || line == "export PATH" {
+            continue;
+        }
+        let value = if block == FISH_BLOCK {
+            line.strip_prefix("set -gx PATH ")
+        } else {
+            line.strip_prefix("export PATH=")
+                .or_else(|| line.strip_prefix("PATH="))
+        }
+        .context("Only simple PATH assignments can be checked without running startup scripts")?;
+        let mut next = Vec::new();
+        if block == FISH_BLOCK {
+            for token in value.split_ascii_whitespace() {
+                let (entry, quote) = path_literal(token)?;
+                ensure!(!entry.contains("${"), "Unsupported Fish PATH entry");
+                apply_entry(entry, quote, home, path, &mut next)?;
+            }
+        } else {
+            let (value, quote) = path_literal(value)?;
+            for entry in value.split(':') {
+                apply_entry(entry, quote, home, path, &mut next)?;
+            }
+        }
+        *path = next;
+    }
+    Ok(())
+}
+
+fn path_literal(value: &str) -> Result<(&str, char)> {
+    let quote = match value.chars().next() {
+        Some(quote @ ('\'' | '"')) => quote,
+        _ => return Ok((value, '\0')),
+    };
+    let literal = value
+        .strip_prefix(quote)
+        .and_then(|value| value.strip_suffix(quote))
+        .context("Invalid PATH assignment")?;
+    Ok((literal, quote))
+}
+
+fn apply_entry(
+    entry: &str,
+    quote: char,
+    home: &Path,
+    previous: &[PathBuf],
+    next: &mut Vec<PathBuf>,
+) -> Result<()> {
+    if quote != '\'' && (entry == "$PATH" || entry == "${PATH}") {
+        next.extend(previous.iter().cloned());
+    } else if quote != '\''
+        && let Some(suffix) = entry
+            .strip_prefix("$HOME/")
+            .or_else(|| entry.strip_prefix("${HOME}/"))
+    {
+        ensure!(
+            plain_path(suffix, quote),
+            "Unsupported home-relative PATH entry"
+        );
+        next.push(home.join(suffix));
+    } else if quote == '\0'
+        && let Some(suffix) = entry.strip_prefix("~/")
+    {
+        ensure!(
+            plain_path(suffix, quote),
+            "Unsupported home-relative PATH entry"
+        );
+        next.push(home.join(suffix));
+    } else if !entry.is_empty() {
+        ensure!(
+            entry.starts_with('/') && plain_path(entry, quote),
+            "Unsupported PATH entry"
+        );
+        next.push(PathBuf::from(entry));
+    }
+    Ok(())
+}
+
+fn plain_path(value: &str, quote: char) -> bool {
+    value
+        .chars()
+        .all(|ch| ch.is_alphanumeric() || "/._-+@".contains(ch) || (quote != '\0' && ch == ' '))
+}
+
+fn bash_profile(home: &Path) -> Result<PathBuf> {
+    for name in [".bash_profile", ".bash_login", ".profile"] {
+        let path = home.join(name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(home.join(".bash_profile"))
+}
+
+fn fish_fragments(directory: &Path) -> Result<Vec<PathBuf>> {
+    match std::fs::symlink_metadata(directory) {
+        Ok(_) => validate_directory_ancestors(directory)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    }
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(directory)? {
+        let file = entry?.path();
+        if file.extension() == Some(OsStr::new("fish")) {
+            ensure!(files.len() < 128, "Too many Fish startup files to check");
+            files.push(file);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn repairs_zsh_once_without_replacing_existing_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("home with 'quotes'");
+        fs::create_dir(&home).unwrap();
+        let startup = home.join(".zshrc");
+        let original = "export PATH=/usr/bin:/bin\n# keep this comment";
+        fs::write(&startup, original).unwrap();
+        fs::set_permissions(&startup, fs::Permissions::from_mode(0o640)).unwrap();
+
+        for _ in 0..2 {
+            ensure_path(&home, Path::new("/bin/zsh"), None).unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(&startup).unwrap(),
+            format!("{original}{POSIX_BLOCK}")
+        );
+        assert_eq!(
+            fs::metadata(&startup).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            let output = std::process::Command::new("/bin/zsh")
+                .args(["-fc", r#". "$1"; printf '%s' "$PATH""#, "fixture"])
+                .arg(&startup)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", &home)
+                .env("ZDOTDIR", &home)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(
+                std::env::split_paths(OsStr::from_bytes(&output.stdout)).collect::<Vec<_>>(),
+                [
+                    PathBuf::from("/usr/bin"),
+                    PathBuf::from("/bin"),
+                    home.join(".local/bin")
+                ]
+            );
+        }
+
+        let configured = "export PATH=\"$HOME/.local/bin:/usr/bin:/bin\"\n";
+        fs::write(&startup, configured).unwrap();
+        ensure_path(&home, Path::new("/bin/zsh"), None).unwrap();
+        assert_eq!(fs::read_to_string(&startup).unwrap(), configured);
+    }
+
+    #[test]
+    fn preserves_simple_fish_settings_and_checks_both_bash_startup_modes() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let fish_config = home.join(".config/fish/config.fish");
+        fs::create_dir_all(fish_config.parent().unwrap()).unwrap();
+        let configured = "set -gx PATH \"$HOME/.local/bin\" $PATH\n";
+        fs::write(&fish_config, configured).unwrap();
+        ensure_path(&home, Path::new("/bin/fish"), None).unwrap();
+        assert_eq!(fs::read_to_string(&fish_config).unwrap(), configured);
+
+        fs::write(
+            home.join(".profile"),
+            "export PATH=\"$HOME/.local/bin:$PATH\"\n",
+        )
+        .unwrap();
+        ensure_path(&home, Path::new("/bin/bash"), None).unwrap();
+        assert!(!home.join(".bash_profile").exists());
+        assert_eq!(
+            fs::read_to_string(home.join(".bashrc")).unwrap(),
+            POSIX_BLOCK
+        );
+    }
+
+    #[test]
+    fn refuses_scripts_redirected_files_and_later_zsh_resets_without_writes() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let shell = Path::new("/bin/zsh");
+        let startup = home.join(".zshrc");
+        let login = home.join(".zlogin");
+        let reset = "export PATH=/usr/bin:/bin\n";
+        let script = "touch \"$HOME/executed\"\n";
+        fs::write(&login, reset).unwrap();
+        assert!(
+            ensure_path(&home, shell, None)
+                .unwrap_err()
+                .to_string()
+                .contains(".zshrc")
+        );
+        assert!(!startup.exists());
+        fs::remove_file(&login).unwrap();
+
+        fs::write(&startup, script).unwrap();
+        assert!(ensure_path(&home, shell, None).is_err());
+        assert_eq!(fs::read_to_string(&startup).unwrap(), script);
+        assert!(!home.join("executed").exists());
+        fs::remove_file(&startup).unwrap();
+
+        fs::write(&login, script).unwrap();
+        symlink(&login, &startup).unwrap();
+        assert!(ensure_path(&home, shell, None).is_err());
+        assert_eq!(fs::read_to_string(&login).unwrap(), script);
+        assert!(fs::symlink_metadata(&startup).unwrap().is_symlink());
+        assert!(!home.join("executed").exists());
+    }
+
+    #[test]
+    fn refuses_crlf_profiles_without_claiming_path_is_configured() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let startup = home.join(".zshrc");
+        for contents in [
+            "export PATH=\"$HOME/.local/bin\"\r\n",
+            "export PATH=/usr/bin:/bin\r\n",
+        ] {
+            fs::write(&startup, contents).unwrap();
+            let error = ensure_path(&home, Path::new("/bin/zsh"), None).unwrap_err();
+            assert!(format!("{error:#}").contains("unsupported line endings"));
+            assert_eq!(fs::read_to_string(&startup).unwrap(), contents);
+        }
+    }
+}

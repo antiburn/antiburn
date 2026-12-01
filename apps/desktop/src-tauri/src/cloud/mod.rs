@@ -27,7 +27,7 @@ pub(crate) mod workspace_grants;
 
 use crate::store::cloud_capture::SourceKind;
 use auth::{Config, EligibleWorkspace, Failure, HttpTransport, Identity, KeyringVault, Workspace};
-use engine::Engine;
+use engine::{Engine, RequestAuthority, SharedEngine};
 use serde::{Deserialize, Serialize};
 use std::{
     path::Path,
@@ -38,7 +38,7 @@ use std::{
 };
 use tauri::{Emitter, Manager};
 use tauri_plugin_opener::OpenerExt;
-use work::{BlockingWork, Priority};
+use work::BlockingWork;
 
 /// Closed renderer-safe authentication outcomes, not permission to capture content.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -163,6 +163,31 @@ impl DestinationBinding {
     }
 }
 
+/// Expected device grant for an internal onboarding draft write.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DraftGrantBinding {
+    grant_id: String,
+    grant_expires_at: i64,
+}
+
+/// Reject a result from a replaced grant before any draft or policy write.
+/// Other draft edits keep their existing account and destination binding.
+fn validate_draft_grant(
+    session: &auth::Session,
+    expected_grant: Option<&DraftGrantBinding>,
+    entering_folders: bool,
+) -> Result<(), String> {
+    let matches = match expected_grant {
+        Some(grant) => session.matches_grant_identity(&grant.grant_id, grant.grant_expires_at),
+        None => !entering_folders,
+    };
+    if !matches {
+        return Err("Cloud device access changed. Check workspaces again.".into());
+    }
+    Ok(())
+}
+
 /// Preserve the stored draft's legacy initialization default when its field is absent.
 fn existing_folder_choices() -> bool {
     true
@@ -195,10 +220,12 @@ pub struct Snapshot {
     draft: Draft,
 }
 
-/// One desktop owner serializes auth and capture operations. Atomic generations
-/// invalidate queued work before it can acquire a mutex or publish old authority.
+/// Separate workers own account changes, sync mutations, and local listing.
+/// Atomic generations invalidate queued work and fence stale replies.
 pub(crate) struct Controller {
-    blocking: BlockingWork,
+    auth_changes: BlockingWork,
+    sync_work: BlockingWork,
+    reads: BlockingWork,
     setup_ready: AtomicBool,
     engine: Mutex<Engine>,
     workspace_cleanup_failed: AtomicBool,
@@ -208,6 +235,7 @@ pub(crate) struct Controller {
     project_listing: BlockingWork,
     project_listing_cache: Mutex<projects::Cache>,
     project_listing_authority: Mutex<Option<projects::ListingAuthority>>,
+    onboarding_locations: Mutex<Option<projects::OnboardingLocations>>,
     attempt_generation: AtomicU64,
     account_generation: AtomicU64,
     recorded_status: Mutex<AuthStatus>,
@@ -297,8 +325,6 @@ fn snapshot(app: &tauri::AppHandle, engine: &Engine) -> Snapshot {
     if session.is_some() && !cfg!(unix) {
         setup_error = Some("Desktop capture is not supported on this platform.".into());
     }
-    let current = current();
-    let session = session.filter(|_| current && engine.session().is_some());
     let team_cleanup_unconfirmed = app
         .state::<Controller>()
         .setup_ready
@@ -314,6 +340,8 @@ fn snapshot(app: &tauri::AppHandle, engine: &Engine) -> Snapshot {
                     })
                 })
         });
+    let current = current();
+    let session = session.filter(|_| current && engine.session().is_some());
     if !current || session.is_none() {
         draft = Draft::default();
         setup_error = None;
@@ -443,7 +471,9 @@ pub fn initialize(
     app.add_capability(include_str!("../../cloud-capabilities/dev.json"))?;
     let logout_app = app.clone();
     app.manage(Controller {
-        blocking: BlockingWork::default(),
+        auth_changes: BlockingWork::default(),
+        sync_work: BlockingWork::default(),
+        reads: BlockingWork::new(4),
         setup_ready: AtomicBool::new(false),
         capture: Mutex::new(capture::Host::new(directory)),
         sync: sync::Scheduler::default(),
@@ -451,6 +481,7 @@ pub fn initialize(
         project_listing: BlockingWork::default(),
         project_listing_cache: Mutex::new(projects::Cache::default()),
         project_listing_authority: Mutex::new(None),
+        onboarding_locations: Mutex::new(None),
         engine: Mutex::new(
             Engine::new(
                 Config::from_build(),
@@ -479,9 +510,9 @@ pub fn initialize(
 /// Publish the durable warning with whichever account is current, without refreshing it.
 fn notify_remote_logout_failure(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
-        let work = app.state::<Controller>().blocking.clone();
+        let work = app.state::<Controller>().reads.clone();
         let _ = work
-            .run(Priority::Cleanup, move || {
+            .run(move || {
                 let controller = app.state::<Controller>();
                 let engine = controller
                     .engine
@@ -497,8 +528,8 @@ fn notify_remote_logout_failure(app: tauri::AppHandle) {
 /// status read closes access. Callers must attach their event listener first.
 #[tauri::command]
 pub async fn cloud_status(app: tauri::AppHandle) -> Result<Snapshot, String> {
-    let work = app.state::<Controller>().blocking.clone();
-    work.run(Priority::Normal, move || {
+    let work = app.state::<Controller>().reads.clone();
+    work.run(move || {
         let controller = app.state::<Controller>();
         let generation = controller.account_generation.load(Ordering::Acquire);
         let mut engine = controller
@@ -527,19 +558,27 @@ pub async fn cloud_workspaces(
 ) -> Result<Vec<EligibleWorkspace>, String> {
     let controller = app.state::<Controller>();
     let generation = controller.account_generation.load(Ordering::Acquire);
-    let work = controller.blocking.clone();
-    work.run(Priority::Normal, move || {
+    let work = controller.reads.clone();
+    work.run(move || {
         let controller = app.state::<Controller>();
         let current = || controller.account_generation.load(Ordering::Acquire) == generation;
-        let mut engine = controller
-            .engine
-            .lock()
-            .map_err(|_| "Cloud is unavailable.")?;
-        if !current() || engine.generation != generation {
-            return Err("Cloud account changed.".into());
-        }
+        let mut engine = SharedEngine::new(&controller.engine, generation);
         let result = engine.eligible_workspaces(&binding, &current);
-        emit_snapshot(&app, snapshot(&app, &engine));
+        let result = engine
+            .with_engine(|engine| {
+                emit_snapshot(&app, snapshot(&app, engine));
+                if result.is_ok()
+                    && (!current()
+                        || engine.generation != generation
+                        || !engine
+                            .session()
+                            .is_some_and(|session| binding.matches(session)))
+                {
+                    return Err(Failure::Cancelled);
+                }
+                result
+            })
+            .map_err(|_| "Cloud is unavailable.")?;
         result.map_err(|failure| {
             match failure {
                 Failure::Cancelled => "Cloud account changed.",
@@ -554,32 +593,14 @@ pub async fn cloud_workspaces(
 }
 
 /// Open the configured browser dashboard without starting device approval.
-/// The renderer can choose only the dashboard root or the fixed API setup entry point.
+/// The renderer cannot supply a URL or send device proof to the browser.
 #[tauri::command]
-pub async fn cloud_open_dashboard(
-    app: tauri::AppHandle,
-    setup: Option<bool>,
-) -> Result<(), String> {
-    let work = app.state::<Controller>().blocking.clone();
-    work.run(Priority::Normal, move || {
-        let controller = app.state::<Controller>();
-        let engine = controller
-            .engine
-            .lock()
-            .map_err(|_| "Cloud is unavailable.")?;
-        let dashboard = engine
-            .config
-            .as_ref()
-            .and_then(|config| {
-                if setup == Some(true) {
-                    Some(&config.desktop_setup)
-                } else {
-                    config.dashboard.as_ref()
-                }
-            })
-            .cloned()
+pub async fn cloud_open_dashboard(app: tauri::AppHandle) -> Result<(), String> {
+    let work = app.state::<Controller>().reads.clone();
+    work.run(move || {
+        let dashboard = Config::from_build()
+            .and_then(|config| config.dashboard)
             .ok_or("The Cloud dashboard is not configured.")?;
-        drop(engine);
         app.opener()
             .open_url(dashboard.as_str(), None::<&str>)
             .map_err(|_| "Could not open the Cloud dashboard.".into())
@@ -587,9 +608,8 @@ pub async fn cloud_open_dashboard(
     .await
 }
 
-/// Open explicit browser approval after normal admission. A busy rejection leaves
-/// the existing attempt intact. Cleanup can invalidate an admitted replacement
-/// before its blocking closure starts, so it must claim the observed generation.
+/// Open browser approval after earlier changes finish. A queued attempt cannot
+/// replace a newer cancellation or sign-out.
 #[tauri::command]
 pub async fn cloud_begin(
     app: tauri::AppHandle,
@@ -605,15 +625,15 @@ pub async fn cloud_begin(
         .state::<Controller>()
         .attempt_generation
         .load(Ordering::Acquire);
-    let work = app.state::<Controller>().blocking.clone();
-    work.run(Priority::Normal, move || {
+    let work = app.state::<Controller>().auth_changes.clone();
+    work.run(move || {
         let controller = app.state::<Controller>();
         let mut engine = controller
             .engine
             .lock()
             .map_err(|_| "Cloud is unavailable.")?;
         if engine.generation != controller.account_generation.load(Ordering::Acquire) {
-            return Err("Cloud account cleanup is still in progress.".to_owned());
+            return Err("Cloud sign-in was cancelled.".to_owned());
         }
         let started_at = now();
         let generation = claim_browser_attempt(
@@ -628,7 +648,7 @@ pub async fn cloud_begin(
         }
         let account_generation = controller.account_generation.load(Ordering::Acquire);
         if engine.generation != account_generation {
-            return Err("Cloud account cleanup is still in progress.".to_owned());
+            return Err("Cloud sign-in was cancelled.".to_owned());
         }
         if engine.config.is_none() {
             engine.status = if app
@@ -705,9 +725,9 @@ pub async fn cloud_begin(
             if !current() {
                 return;
             }
-            let work = callback_app.state::<Controller>().blocking.clone();
+            let work = callback_app.state::<Controller>().auth_changes.clone();
             let result = work
-                .run(Priority::Cleanup, move || {
+                .run(move || {
                     let controller = callback_app.state::<Controller>();
                     let current = || {
                         controller.attempt_generation.load(Ordering::Acquire) == generation
@@ -890,7 +910,7 @@ pub fn invalidate_pending(app: &tauri::AppHandle) {
     }
 }
 
-/// Cancel a browser attempt with cleanup priority. A lost approval leaves a
+/// Cancel a browser attempt. A lost approval leaves a
 /// warning but does not block reconnect. Established auth and requests survive.
 #[tauri::command]
 pub async fn cloud_cancel(app: tauri::AppHandle) -> Result<Snapshot, String> {
@@ -899,8 +919,8 @@ pub async fn cloud_cancel(app: tauri::AppHandle) -> Result<Snapshot, String> {
         .attempt_generation
         .fetch_add(1, Ordering::AcqRel)
         + 1;
-    let work = app.state::<Controller>().blocking.clone();
-    work.run(Priority::Cleanup, move || {
+    let work = app.state::<Controller>().auth_changes.clone();
+    work.run(move || {
         let controller = app.state::<Controller>();
         let mut engine = controller
             .engine
@@ -928,8 +948,8 @@ pub async fn cloud_sign_out(app: tauri::AppHandle) -> Result<Snapshot, String> {
         .account_generation
         .fetch_add(1, Ordering::AcqRel)
         + 1;
-    let work = app.state::<Controller>().blocking.clone();
-    work.run(Priority::Cleanup, move || {
+    let work = app.state::<Controller>().auth_changes.clone();
+    work.run(move || {
         let controller = app.state::<Controller>();
         let mut engine = controller
             .engine
@@ -968,8 +988,8 @@ pub async fn cloud_reset_local(app: tauri::AppHandle) -> Result<Snapshot, String
         .state::<Controller>()
         .account_generation
         .load(Ordering::Acquire);
-    let work = app.state::<Controller>().blocking.clone();
-    work.run(Priority::Cleanup, move || {
+    let work = app.state::<Controller>().auth_changes.clone();
+    work.run(move || {
         let controller = app.state::<Controller>();
         let mut engine = controller
             .engine
@@ -1025,15 +1045,20 @@ fn reset_local_account(
 
 /// Save account-bound preferences in admitted blocking work. Counts are display
 /// data, and no preference write creates content consent or retargets requests.
+/// Entering folders requires the grant that verified destinations. Hold the engine
+/// lock across the grant check and write so a browser approval cannot replace it.
 #[tauri::command]
 pub async fn cloud_save_draft(
     app: tauri::AppHandle,
     mut value: Draft,
     binding: DestinationBinding,
     folders_edited: Option<bool>,
+    expected_grant: Option<DraftGrantBinding>,
 ) -> Result<Snapshot, String> {
-    let work = app.state::<Controller>().blocking.clone();
-    work.run(Priority::Normal, move || {
+    let controller = app.state::<Controller>();
+    let generation = controller.account_generation.load(Ordering::Acquire);
+    let work = controller.sync_work.clone();
+    work.run(move || {
         if value.folders.len() > 100
             || value.folders.iter().any(|folder| {
                 folder.path.is_empty()
@@ -1051,13 +1076,19 @@ pub async fn cloud_save_draft(
         let session = engine
             .session()
             .ok_or("Connect to Cloud before choosing folders.")?;
-        if engine.generation != controller.account_generation.load(Ordering::Acquire)
+        if engine.generation != generation
+            || generation != controller.account_generation.load(Ordering::Acquire)
             || !binding.matches(session)
         {
             return Err("Cloud account changed. Choose folders again.".to_owned());
         }
         let store = app.state::<crate::store::Store>();
         let previous = draft(&app, Some(session))?;
+        validate_draft_grant(
+            session,
+            expected_grant.as_ref(),
+            value.screen == Screen::Folders && previous.screen != Screen::Folders,
+        )?;
         value.folders_initialized = folders_edited.unwrap_or(true) || previous.folders_initialized;
         for folder in &mut value.folders {
             folder.session_count = None;
@@ -1087,8 +1118,7 @@ pub async fn cloud_save_draft(
     .await
 }
 
-/// Read whether leaving onboarding must cancel its browser attempt. SQLite waits
-/// use cleanup admission, so they never block the UI or a Tokio runtime thread.
+/// Read whether leaving onboarding must cancel its browser attempt.
 pub(crate) async fn onboarding_requires_cancel(
     app: tauri::AppHandle,
     requested: crate::store::OnboardingState,
@@ -1096,9 +1126,9 @@ pub(crate) async fn onboarding_requires_cancel(
     if requested == crate::store::OnboardingState::CloudUnavailable {
         return Ok(false);
     }
-    let work = app.state::<Controller>().blocking.clone();
+    let work = app.state::<Controller>().reads.clone();
     let store = app.state::<crate::store::Store>().inner().clone();
-    work.run(Priority::Cleanup, move || {
+    work.run(move || {
         store
             .onboarding_state()
             .map(|state| state == crate::store::OnboardingState::CloudUnavailable)

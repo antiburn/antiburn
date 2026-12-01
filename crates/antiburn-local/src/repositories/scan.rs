@@ -11,6 +11,7 @@
 //! user already granted them.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::{self, DirEntry, ReadDir};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -34,6 +35,9 @@ pub const SCAN_DEPTH: usize = 2;
 /// Excess candidates are dropped with a log rather than silently; parents
 /// confirmed on earlier runs are still re-scanned from the persisted store.
 pub const MAX_PARENT_SCAN_ROOTS: usize = 64;
+
+const SCAN_BATCH_SIZE: usize = 64;
+static SCAN_IO: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 /// Directory names never worth descending into when scanning for repositories.
 const EXCLUDED_SCAN_DIRS: &[&str] = &[
@@ -192,43 +196,75 @@ pub(super) async fn scan_dir_for_repos(
     consent: &dyn ConsentGrants,
     by_root: &mut HashMap<String, LocatedRepo>,
 ) {
-    if !consent.is_current()
-        || !protected::project_path_access(dir, &consent.granted_dirs()).is_allowed()
-    {
-        return;
-    }
     let access = |path: &Path| {
         consent.is_current()
             && protected::git_project_access(path, &consent.granted_dirs()).is_allowed()
             && consent.is_current()
     };
-    let mut entries = match tokio::fs::read_dir(dir).await {
-        Ok(entries) => entries,
-        Err(_) => return,
-    };
+    let mut entries = None;
 
     loop {
+        let Ok(permit) = SCAN_IO.acquire().await else {
+            return;
+        };
+        if !consent.is_current()
+            || (entries.is_none()
+                && !protected::project_path_access(dir, &consent.granted_dirs()).is_allowed())
+        {
+            return;
+        }
+        let dir = dir.to_path_buf();
+        let Ok(Ok((next_entries, batch))) = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            read_scan_batch(&dir, entries)
+        })
+        .await
+        else {
+            return;
+        };
+        entries = next_entries;
+
+        // Check live consent before the worker inspects any child of this
+        // directory. The worker only handles entries that pass the Git gate.
+        let batch: Vec<_> = batch
+            .into_iter()
+            .map(|entry| (entry.path(), entry))
+            .filter(|(path, _)| access(path))
+            .collect();
+        let Ok(permit) = SCAN_IO.acquire().await else {
+            return;
+        };
         if !consent.is_current() {
             return;
         }
-        let Ok(Some(entry)) = entries.next_entry().await else {
-            break;
+        let grants = consent.granted_dirs();
+        let Ok(candidates) = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            inspect_scan_batch(batch, &grants, depth)
+        })
+        .await
+        else {
+            return;
         };
-        let path = entry.path();
-        if !consent.is_current()
-            || !protected::git_project_access(&path, &consent.granted_dirs()).is_allowed()
-        {
-            continue;
-        }
-        if !entry.file_type().await.map(|t| t.is_dir()).unwrap_or(false) {
-            continue;
-        }
 
-        if !access(&path) {
-            continue;
-        }
-        // Is this directory itself a repository?
-        if tokio::fs::symlink_metadata(path.join(".git")).await.is_ok() {
+        for (path, is_repo) in candidates {
+            if !consent.is_current() {
+                return;
+            }
+            if !access(&path) {
+                continue;
+            }
+            if !is_repo {
+                Box::pin(scan_dir_for_repos(
+                    &path,
+                    owner_lower,
+                    depth - 1,
+                    consent,
+                    by_root,
+                ))
+                .await;
+                continue;
+            }
             if let Ok(Some(url)) = git::preferred_remote_url_at_with_access(&path, &access).await {
                 let repo_owner = git::parse_owner_from_url(&url).unwrap_or_default();
                 if repo_owner.to_ascii_lowercase() == owner_lower {
@@ -269,23 +305,51 @@ pub(super) async fn scan_dir_for_repos(
                     }
                 }
             }
-            // A repository directory is a leaf; do not descend into it.
-            continue;
         }
-
-        // Not a repository — descend one more level if budget remains, skipping
-        // hidden and known heavy directories (keeps deep walks cheap).
-        if depth > 1 && !is_excluded_dir(&path) {
-            Box::pin(scan_dir_for_repos(
-                &path,
-                owner_lower,
-                depth - 1,
-                consent,
-                by_root,
-            ))
-            .await;
+        if entries.is_none() {
+            return;
         }
     }
+}
+
+/// Read entry names in directory order without inspecting the child paths.
+fn read_scan_batch(
+    dir: &Path,
+    entries: Option<ReadDir>,
+) -> std::io::Result<(Option<ReadDir>, Vec<DirEntry>)> {
+    let mut entries = match entries {
+        Some(entries) => entries,
+        None => fs::read_dir(dir)?,
+    };
+    let mut batch = Vec::new();
+    for _ in 0..SCAN_BATCH_SIZE {
+        let Some(Ok(entry)) = entries.next() else {
+            return Ok((None, batch));
+        };
+        batch.push(entry);
+    }
+    Ok((Some(entries), batch))
+}
+
+/// Read markers under admitted paths and keep the original directory order.
+fn inspect_scan_batch(
+    batch: Vec<(PathBuf, DirEntry)>,
+    grants: &HashSet<String>,
+    depth: usize,
+) -> Vec<(PathBuf, bool)> {
+    let mut candidates = Vec::new();
+    for (path, entry) in batch {
+        if !protected::project_path_access(&path, grants).is_allowed()
+            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            continue;
+        }
+        let is_repo = fs::symlink_metadata(path.join(".git")).is_ok();
+        if is_repo || (depth > 1 && !is_excluded_dir(&path)) {
+            candidates.push((path, is_repo));
+        }
+    }
+    candidates
 }
 
 /// Parent directories of already-located repositories, used as extra scan roots

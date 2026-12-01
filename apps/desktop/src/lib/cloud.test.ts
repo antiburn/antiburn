@@ -3,9 +3,11 @@ import {
   cloudProjectSelectionKey,
   cloudProjectChoices,
   cloudDisplayPath,
+  mergeCloudProjectGroups,
   selectedCloudProjectPaths,
   desktopCloudPort,
   type CloudProjectGroup,
+  type DesktopCloudProjectGroup,
 } from "./cloud"
 import type { AppInfo } from "./ipcPayloads"
 
@@ -90,8 +92,26 @@ it("does not read or observe desktop tools in a browser preview", async () => {
 it("opens the dashboard without passing a URL or account proof", async () => {
   await desktopCloudPort.openDashboard?.()
   expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("cloud_open_dashboard")
-  await desktopCloudPort.openSetup?.()
-  expect(mocks.invoke).toHaveBeenLastCalledWith("cloud_open_dashboard", { setup: true })
+})
+
+it("sends the exact grant only for the folder continuation draft", async () => {
+  const binding = { accountId: "synthetic-account", destinationId: "synthetic-personal" }
+  const value = { screen: "folders" as const, folders: [] }
+  const expectedGrant = { grantId: "synthetic-grant", grantExpiresAt: 10_000 }
+  await desktopCloudPort.save(value, binding, false, expectedGrant)
+  expect(mocks.invoke).toHaveBeenLastCalledWith("cloud_save_draft", {
+    value,
+    binding,
+    foldersEdited: false,
+    expectedGrant,
+  })
+  const back = { ...value, screen: "identity" as const }
+  await desktopCloudPort.save(back, binding, false)
+  expect(mocks.invoke).toHaveBeenLastCalledWith("cloud_save_draft", {
+    value: back,
+    binding,
+    foldersEdited: false,
+  })
 })
 
 it("passes an access update only when starting a scoped reapproval", async () => {
@@ -124,7 +144,6 @@ it.each(["browser", "ordinary build"])(
       groups: [],
     })
     await expect(desktopCloudPort.openDashboard?.()).rejects.toThrow("Cloud is unavailable.")
-    await expect(desktopCloudPort.openSetup?.()).rejects.toThrow("Cloud is unavailable.")
     expect(mocks.invoke).not.toHaveBeenCalled()
   },
 )
@@ -147,6 +166,61 @@ const projects: readonly CloudProjectGroup[] = [
     worktreeCount: 0,
   },
 ]
+
+it("caps merged repository paths in page order and keeps verified selection anchors", () => {
+  const path = "/Example/Studio"
+  const firstAnchor = {
+    sourceKind: "codex_jsonl" as const,
+    sourcePath: "/Example/codex/sessions",
+    projectPath: path,
+  }
+  const firstPaths = Array.from({ length: 511 }, (_, index) => `/worktrees/studio-${index}`)
+  const firstPage: DesktopCloudProjectGroup = {
+    id: "studio",
+    environment: "native",
+    path,
+    label: "Studio",
+    folderPaths: [...firstPaths, path],
+    worktreeCount: 511,
+    repositoryWide: true,
+    agents: ["codex"],
+    sessionCount: 1,
+    captureSessionCount: 1,
+    captureSupported: true,
+    groupingComplete: true,
+    projects: [firstAnchor],
+  }
+  const laterAnchor = {
+    ...firstAnchor,
+    sourcePath: "/Example/other-codex/sessions",
+    projectPath: "/elsewhere/studio",
+  }
+  const unverifiedAnchor = {
+    ...firstAnchor,
+    sourcePath: "/Example/unverified-codex/sessions",
+    projectPath: "/ignored/studio",
+  }
+  const laterPage = {
+    ...firstPage,
+    path: laterAnchor.projectPath,
+    folderPaths: [
+      ...firstPaths.slice(0, 510),
+      "/worktrees/studio-later",
+      laterAnchor.projectPath,
+    ],
+    projects: [laterAnchor, unverifiedAnchor],
+  }
+
+  const [merged] = mergeCloudProjectGroups([firstPage], [laterPage])
+
+  expect(merged?.path).toBe(path)
+  expect(merged?.folderPaths).toEqual([
+    ...firstPaths.slice(0, 510),
+    path,
+    laterAnchor.projectPath,
+  ])
+  expect(merged?.projects).toEqual([firstAnchor, laterAnchor, unverifiedAnchor])
+})
 
 it("selects new project groups in memory without saving or granting consent", () => {
   const choices = Object.freeze({})

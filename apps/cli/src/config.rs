@@ -118,6 +118,35 @@ struct PriceOutlierOverrides {
 }
 
 impl Config {
+    /// Find the debug profile that owns this installed version. The executable
+    /// lives under Desktop's actual data directory, even with a directory override.
+    /// An uninstalled or release executable cannot supply debug defaults.
+    pub(crate) async fn installed_debug() -> Result<Self, String> {
+        let unavailable =
+            "could not locate the Desktop debug profile; use CLI Repair or pass --config PATH";
+        if !cfg!(all(unix, debug_assertions)) {
+            return Err(unavailable.into());
+        }
+        let executable = std::env::current_exe().map_err(|_| unavailable)?;
+        let executable = tokio::fs::canonicalize(executable)
+            .await
+            .map_err(|_| unavailable)?;
+        let data = installed_cli_data(&executable).ok_or(unavailable)?;
+        let app_identifier = data
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(unavailable)?;
+        let data_root = data.parent().ok_or(unavailable)?.to_path_buf();
+        Ok(Self {
+            data_root: Some(data_root),
+            app_identifier: app_identifier.into(),
+            database_filename: "antiburn-debug.sqlite3".into(),
+            state_file: Some(data.join("cli/terminal-state.json")),
+            log_file: Some(data.join("cli/terminal-calls.log")),
+            ..Self::defaults()
+        })
+    }
+
     pub async fn load(config_path: Option<PathBuf>) -> Result<Self, String> {
         let explicit_path = config_path.is_some();
         let config_path = config_path.or_else(default_config_path);
@@ -262,6 +291,25 @@ impl Config {
                 "could not locate the platform config directory for CLI state".to_owned()
             })
     }
+}
+
+fn installed_cli_data(executable: &Path) -> Option<&Path> {
+    let mut paths = executable.ancestors();
+    if paths.next()?.file_name()? != "antiburn-cli" {
+        return None;
+    }
+    let digest = paths.next()?.file_name()?.to_str()?;
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    if paths.next()?.file_name()? != "versions" || paths.next()?.file_name()? != "cli" {
+        return None;
+    }
+    paths.next()
 }
 
 fn validate_price_outlier_config(config: PriceOutlierConfig) -> Result<(), String> {

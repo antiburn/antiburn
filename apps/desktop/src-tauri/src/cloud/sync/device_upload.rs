@@ -1,4 +1,4 @@
-//! Device upload preference writes under the shared Cloud work permit.
+//! Device upload preference writes under the sync worker permit.
 
 use super::{Controller, DestinationBinding, Engine, Ordering, Scheduler, Store};
 
@@ -17,13 +17,7 @@ pub(super) fn save_switch(
 ) -> Result<(), String> {
     let scheduler = &controller.sync;
     if !enabled {
-        if scheduler.device_pause.load(Ordering::Acquire) != expected_pause {
-            return Err(CHANGED.into());
-        }
-        store
-            .set_cloud_device_upload_enabled(false)
-            .map_err(|_| SAVE_FAILED)?;
-        return scheduler.finish_device_change(expected_pause);
+        return pause(scheduler, store, expected_pause);
     }
 
     let binding = binding.ok_or("Connect to your Personal workspace to turn on Cloud uploads.")?;
@@ -42,8 +36,26 @@ pub(super) fn save_switch(
     )
 }
 
-/// Accept ON before the durable commit. The device CAS orders ON against OFF.
-/// The account recheck rejects a sign-out that races with that CAS.
+/// Save Pause for the current request. Superseded requests leave the new fence
+/// alone. A failed write fences uploads until a later Pause or Resume succeeds.
+pub(super) fn pause(
+    scheduler: &Scheduler,
+    store: &Store,
+    expected_pause: u64,
+) -> Result<(), String> {
+    if scheduler.device_pause.load(Ordering::Acquire) != expected_pause {
+        return Ok(());
+    }
+    store.set_cloud_device_upload_enabled(false).map_err(|_| {
+        scheduler.fail_device_switch(expected_pause);
+        SAVE_FAILED
+    })?;
+    scheduler.confirm_device_switch(expected_pause);
+    Ok(())
+}
+
+/// Reject ON while a Pause is pending. A failed write keeps admission closed
+/// until a durable retry succeeds. A newer Pause always owns its own fence.
 pub(super) fn resume(
     scheduler: &Scheduler,
     store: &Store,
@@ -58,33 +70,22 @@ pub(super) fn resume(
             && engine
                 .session()
                 .is_some_and(|session| binding.matches(session))
-            && scheduler.device_pause.load(Ordering::Acquire) == expected_pause
+            && scheduler.allows_device_resume(expected_pause)
             && account_current()
     };
     if !current() {
         return Err(CHANGED.into());
     }
     match store.resume_cloud_device_uploads(current, || {
-        if scheduler.finish_device_change(expected_pause).is_err() {
-            return false;
-        }
-        if account_current() {
-            return true;
-        }
-        // Restore this fence only if a newer OFF has not replaced it.
-        let _ = scheduler.device_pause.compare_exchange(
-            expected_pause & !1,
-            expected_pause,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-        false
+        scheduler.allows_device_resume(expected_pause) && account_current()
     }) {
-        Ok(true) => Ok(()),
+        Ok(true) => {
+            scheduler.confirm_device_switch(expected_pause);
+            Ok(())
+        }
         Ok(false) => Err(CHANGED.into()),
         Err(_) => {
-            // Keep admission closed if the store cannot confirm the commit.
-            scheduler.device_pause.fetch_or(1, Ordering::AcqRel);
+            scheduler.fail_device_switch(expected_pause);
             Err(SAVE_FAILED.into())
         }
     }

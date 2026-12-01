@@ -4,7 +4,7 @@ use std::{
     io::{BufRead, BufReader, ErrorKind, Write},
     net::{TcpListener, TcpStream},
     os::unix::{fs::PermissionsExt, net::UnixListener},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Output},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -77,10 +77,12 @@ impl Fixture {
     }
 
     fn run_with_broker_reply(&self, command: &mut Command, body: Value) -> Output {
-        let path = self
-            .root
-            .path()
-            .join("ai.antiburn.desktop/cloud-device.sock");
+        let data = self.root.path().join("ai.antiburn.desktop");
+        Self::run_with_broker(command, &data, body)
+    }
+
+    fn run_with_broker(command: &mut Command, data: &Path, body: Value) -> Output {
+        let path = data.join("cloud-device.sock");
         let listener = UnixListener::bind(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -463,6 +465,40 @@ fn searches_cloud_without_opening_the_local_database() {
     assert_cloud_request(
         server,
         &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions?q=A+%2B+B&page%5Bsize%5D=20"),
+    );
+}
+
+#[test]
+fn debug_command_uses_its_installed_cloud_broker_without_a_config() {
+    let (origin, server) = serve(http(
+        "200 OK",
+        &json!({"items": [item(SESSION, "Debug Cloud match", None)], "page": {"next_cursor": null}})
+            .to_string(),
+    ));
+    let fixture = Fixture::new(&origin);
+    let data = fixture.root.path().join("custom-debug");
+    let version = data.join("cli/versions").join("0".repeat(64));
+    std::fs::create_dir_all(&version).unwrap();
+    let runtime = version.join("antiburn-cli");
+    std::fs::copy(env!("CARGO_BIN_EXE_antiburn"), &runtime).unwrap();
+    let debug = fixture.root.path().join("antiburn-dev");
+    std::os::unix::fs::symlink(&runtime, &debug).unwrap();
+    let release = fixture.root.path().join("ai.antiburn.desktop");
+    std::fs::write(release.join("cloud-device.sock"), b"not the debug broker").unwrap();
+
+    let result = read_success(Fixture::run_with_broker(
+        Command::new(debug)
+            .env("HOME", fixture.root.path())
+            .env("XDG_DATA_HOME", fixture.root.path())
+            .args(["search", "debug", "--source", "cloud", "--json"]),
+        &data,
+        json!({"origin": origin, "read_token": KEY, "personal_workspace_id": WORKSPACE}),
+    ));
+    assert_eq!(result["source"], "cloud");
+    assert_eq!(result["sessions"][0]["cloud"]["id"], SESSION);
+    assert_cloud_request(
+        server,
+        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions?q=debug&page%5Bsize%5D=20"),
     );
 }
 

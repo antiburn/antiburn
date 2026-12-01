@@ -57,7 +57,13 @@ This derived result is an estimate, not a bill or a currentness claim. The CLI r
 
 By default, the CLI looks for `antiburn.sqlite3` under `ai.antiburn.desktop` in the platform data directory. It assumes release-build values and does not fall back to debug paths. The database is opened with SQLite read-only flags and `query_only` enabled. `antiburn-local` does not expose a reader for Antiburn's product database; its read-only source-database readers are for agent session formats. The desktop's product `Store` lives in the Tauri app, so the standalone CLI keeps a small read-only query layer for the product tables. The session ID comes only from the command argument; the CLI does not read `PI_SESSION_ID` or another harness variable. It fails closed if the ID matches multiple agent/environment identities.
 
-The optional JSON config lives at `dirs::config_dir()/antiburn/cli.json`. Pass `--config PATH` to use a different file. Omitted values use the release defaults. For example, this config points to a debug database:
+The optional JSON config lives at `dirs::config_dir()/antiburn/cli.json`. Pass `--config PATH` to use a different file. Omitted values in a JSON config use the release defaults.
+
+On macOS and Linux, Desktop installs `antiburn-dev` with the debug app. Without
+`--config`, it uses the database in that app's data directory. Cloud builds
+also use the broker in that directory. Its terminal state and log stay in the
+debug profile. It does not read the default release config. To select a debug
+database explicitly, use a config such as:
 
 ```json
 {

@@ -1,5 +1,8 @@
 import { spawn, spawnSync } from "node:child_process"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { readFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join, sep } from "node:path"
 import { parseEnv } from "node:util"
 import { fileURLToPath } from "node:url"
 import { prepareCliDev } from "./cli-dev.mjs"
@@ -37,7 +40,22 @@ const cloudDev =
       argument.startsWith("--profile="),
   )
 if (cloudDev) inputArgs.splice(1, 0, "--features", "cloud")
-const preparedArgs = prepareCliDev(inputArgs, { cloudDev })
+let cliStage
+let cliPayload
+const preparedArgs = prepareCliDev(inputArgs, {
+  createConfig() {
+    cliStage = mkdtempSync(join(tmpdir(), "antiburn-cli-build-"))
+    process.on("exit", () => rmSync(cliStage, { recursive: true, force: true }))
+    cliPayload = join(cliStage, "payload")
+    mkdirSync(cliPayload)
+    const config = join(cliStage, "tauri.conf.json")
+    writeFileSync(
+      config,
+      JSON.stringify({ bundle: { resources: { [`${cliPayload}${sep}`]: "cli-payload/" } } }),
+    )
+    return config
+  },
+})
 // Node refuses to spawn a `.cmd` file directly since 20.x, so Windows goes
 // through the shell. The shell receives one joined command line, which splits
 // an argument that contains a space, so quote those arguments here.
@@ -46,7 +64,11 @@ const args = preparedArgs.map((argument) => {
   return `"${argument.replaceAll('"', '\\"')}"`
 })
 const child = spawn(command, args, {
-  env: { ...localEnv, ...process.env },
+  env: {
+    ...localEnv,
+    ...process.env,
+    ANTIBURN_STAGE_CLI: cliPayload,
+  },
   stdio: "inherit",
   shell: isWindows,
   detached: !isWindows,

@@ -69,9 +69,7 @@ impl Listener {
                     let result = request(&mut stream).await.and_then(|(target, host)| {
                         validate_callback(&target, &host, config, attempt, super::now())
                     });
-                    let setup =
-                        (attempt.upgrade.is_none() && current()).then_some(&config.desktop_setup);
-                    let response = page::response(result.as_ref(), setup);
+                    let response = page::response(result.as_ref());
                     // A browser response failure must not repeat a valid callback.
                     let _ = timeout(
                         Duration::from_millis(250),
@@ -198,12 +196,12 @@ mod tests {
         assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(reply.contains("<h1>Device access denied</h1>"));
         assert!(!reply.contains("synthetic-state"));
-        assert!(!reply.contains("Continue setup in browser"));
+        assert!(!reply.contains("<a "));
         assert!(matches!(task.await.unwrap(), Some(Callback::Cancelled)));
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn cloud_async_loopback_offers_browser_setup_only_after_initial_approval() {
+    async fn cloud_async_loopback_returns_to_desktop_after_initial_approval_or_update() {
         for access_update in [false, true] {
             let (listener, mut attempt) = pending_listener().await;
             if access_update {
@@ -244,16 +242,10 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"));
-            assert!(reply.contains("<h1>Browser step complete</h1>"));
-            assert_eq!(reply.contains("Continue setup in browser"), !access_update);
-            assert_eq!(
-                reply.contains("https://api.example/v1/devices/setup"),
-                !access_update
-            );
-            assert_eq!(
-                reply.contains("Return to Antiburn to finish signing in."),
-                access_update
-            );
+            assert!(reply.contains("<h1>Device approval received</h1>"));
+            assert!(reply.contains("Your approval reached Antiburn Desktop."));
+            assert!(reply.contains("Return to the app to check your connection."));
+            assert!(!reply.contains("<a "));
             assert!(!reply.contains("synthetic-code"));
             assert!(!reply.contains("synthetic-state"));
             assert!(
@@ -278,7 +270,7 @@ mod tests {
         });
         tokio::task::yield_now().await;
         super::super::work::BlockingWork::default()
-            .run(super::super::work::Priority::Normal, || Ok(()))
+            .run(|| Ok(()))
             .await
             .unwrap();
         assert!(!task.is_finished());
@@ -339,7 +331,7 @@ mod tests {
             .unwrap();
         assert!(reply.starts_with("HTTP/1.1 400"));
         assert!(reply.contains("<h1>Could not finish sign-in</h1>"));
-        assert!(!reply.contains("Continue setup in browser"));
+        assert!(!reply.contains("<a "));
         active.store(false, Ordering::Release);
         assert!(
             timeout(Duration::from_secs(1), task)

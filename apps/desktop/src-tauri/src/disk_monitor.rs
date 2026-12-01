@@ -16,6 +16,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use tauri::async_runtime::spawn_blocking;
 use tauri::{AppHandle, Manager, Runtime};
 
 use crate::store::{DiskSpaceDisplay, Store};
@@ -73,27 +74,26 @@ pub fn spawn_disk_monitor(app: AppHandle) -> tauri::async_runtime::JoinHandle<()
         // Seeded from the persisted stamp so relaunching on an already-full
         // disk is not treated as a fresh crossing. The in-memory trigger resets
         // every launch; the stored row is what remembers.
+        let stamp_app = app.clone();
         let mut trigger = LowDiskTrigger {
-            last_nudge_ms: last_fired_ms(&app),
+            last_nudge_ms: spawn_blocking(move || last_fired_ms(&stamp_app))
+                .await
+                .unwrap_or_default(),
         };
 
         loop {
             interval.tick().await;
-            let Some(bytes) = free_bytes() else {
+            let Ok(Some(bytes)) = spawn_blocking(free_bytes).await else {
                 continue;
             };
             let free_gb = bytes / BYTES_PER_GB;
             LAST_FREE_GB.store(free_gb, Ordering::Relaxed);
             refresh_title(&app);
 
-            // Read fresh every tick: the threshold is a live preference, and a
-            // cached copy would leave the reader's change waiting for a
-            // relaunch. An unreadable store is not a reading, so skip the tick
-            // rather than deciding against a default.
-            let Ok(settings) = app.state::<Store>().settings() else {
-                continue;
-            };
-            let threshold_gb = settings.disk_space_threshold_gb;
+            let threshold_gb = app
+                .state::<Store>()
+                .settings_snapshot()
+                .disk_space_threshold_gb;
             // A shown or deliberately-consumed edge is marked. A suppressed one
             // is left pending and retried on the next poll.
             if trigger.should_nudge(free_gb, threshold_gb)
@@ -101,8 +101,15 @@ pub fn spawn_disk_monitor(app: AppHandle) -> tauri::async_runtime::JoinHandle<()
             {
                 let now_ms = now_ms();
                 trigger.mark_fired(now_ms);
-                if let Some(store) = app.try_state::<Store>() {
-                    store.set_internal_value(LAST_FIRED_KEY, &now_ms.to_string());
+                let stamp_app = app.clone();
+                if let Err(error) = spawn_blocking(move || {
+                    if let Some(store) = stamp_app.try_state::<Store>() {
+                        store.set_internal_value(LAST_FIRED_KEY, &now_ms.to_string());
+                    }
+                })
+                .await
+                {
+                    tracing::warn!(event = "disk_warning_stamp_task_failed", %error);
                 }
             }
         }

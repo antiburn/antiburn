@@ -59,6 +59,15 @@ fn revision_value(
 }
 
 pub(super) async fn admission_revision(log: &SessionLog) -> Option<String> {
+    admission_format(log)?;
+    let log = log.clone();
+    tokio::task::spawn_blocking(move || admission_revision_blocking(&log))
+        .await
+        .ok()?
+}
+
+/// Read the provider revision on the blocking worker that can publish it.
+pub(super) fn admission_revision_blocking(log: &SessionLog) -> Option<String> {
     let expected_format = admission_format(log)?;
     let SessionSource::ProviderDb {
         db_path,
@@ -68,26 +77,20 @@ pub(super) async fn admission_revision(log: &SessionLog) -> Option<String> {
     else {
         return None;
     };
-    let path = db_path.clone();
-    let session = session_id.clone();
-    tokio::task::spawn_blocking(move || {
-        let file = std::fs::File::open(&path).ok()?;
-        let identity = SourceStat::from_open_std_file(&file)?.identity?;
-        let connection = rusqlite::Connection::open_with_flags(
-            &path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .ok()?;
-        let snapshot = connection.unchecked_transaction().ok()?;
-        if db_session_source_format_connection(&snapshot, &session)? != expected_format {
-            return None;
-        }
-        let scope =
-            db_session_admission_revision_connection_with_identity(&snapshot, &session, &identity)?;
-        Some(revision_value(&path, &session, Some(identity), scope))
-    })
-    .await
-    .ok()?
+    let file = std::fs::File::open(db_path).ok()?;
+    let identity = SourceStat::from_open_std_file(&file)?.identity?;
+    let connection = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let snapshot = connection.unchecked_transaction().ok()?;
+    if db_session_source_format_connection(&snapshot, session_id)? != expected_format {
+        return None;
+    }
+    let scope =
+        db_session_admission_revision_connection_with_identity(&snapshot, session_id, &identity)?;
+    Some(revision_value(db_path, session_id, Some(identity), scope))
 }
 
 pub(super) async fn strict_fingerprint(log: &SessionLog, revision: &str) -> Option<String> {
@@ -140,7 +143,8 @@ pub(super) async fn strict_fingerprint(log: &SessionLog, revision: &str) -> Opti
     (unchanged && snapshot_revision == revision).then_some(fingerprint)
 }
 
-pub(super) async fn source_is_deleted(log: &SessionLog) -> bool {
+/// Check for a deleted provider row immediately before the owner updates its retry state.
+pub(super) fn source_is_deleted(log: &SessionLog) -> bool {
     let Some(query) = session_query(log) else {
         return false;
     };
@@ -152,27 +156,20 @@ pub(super) async fn source_is_deleted(log: &SessionLog) -> bool {
     else {
         return false;
     };
-    let path = db_path.clone();
-    let session = session_id.clone();
-    tokio::task::spawn_blocking(move || {
-        if std::fs::File::open(&path)
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-        {
-            return true;
-        }
-        let Ok(connection) = rusqlite::Connection::open_with_flags(
-            path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) else {
-            return false;
-        };
-        matches!(
-            connection.query_row(query, [session], |_| Ok(())),
-            Err(rusqlite::Error::QueryReturnedNoRows)
-        )
-    })
-    .await
-    .unwrap_or(false)
+    if std::fs::File::open(db_path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return true;
+    }
+    let Ok(connection) = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return false;
+    };
+    matches!(
+        connection.query_row(query, [session_id], |_| Ok(())),
+        Err(rusqlite::Error::QueryReturnedNoRows)
+    )
 }
 
 #[cfg(test)]

@@ -22,12 +22,13 @@ export function cloudReadNeedsVerifiedScope(error: unknown) {
   return message === "Cloud account changed." || message === "Cloud workspace sign-in required."
 }
 
-/** Retry reads only. Abort the wait when the account or source scope changes. */
+/** Retry incomplete reads. Folder discovery can also retry temporary read failures. */
 export async function retryCloudRead<T>(
   read: () => Promise<T>,
   signal: AbortSignal,
   retryResult: (value: T) => boolean = () => false,
   onExtendedRetry?: () => void,
+  retryError?: (error: unknown) => boolean,
 ): Promise<T> {
   const delays = onExtendedRetry ? extendedRetryDelays : retryDelays
   for (let attempt = 0; ; attempt++) {
@@ -37,7 +38,7 @@ export async function retryCloudRead<T>(
       const value = await read()
       if (delay === undefined || !retryResult(value)) return value
     } catch (error) {
-      if (delay === undefined || cloudReadScopeMessage(error) !== undefined) throw error
+      if (delay === undefined || !retryError?.(error)) throw error
     }
     signal.throwIfAborted()
     if (attempt === retryDelays.length) onExtendedRetry?.()

@@ -2,7 +2,7 @@
 //! Signed upload locations exist only for one request and never enter storage,
 //! renderer state, tracing, or errors.
 
-use super::{auth, engine::Engine};
+use super::{auth, engine::RequestAuthority};
 use crate::store::cloud_capture::SourceKind;
 use antiburn_cloud_capture::{
     CaptureIdentity, CaptureManifest, Chunk, ChunkKey, Limits, ServerStatus, Transport,
@@ -225,7 +225,7 @@ pub(super) struct CapabilityFailure {
 
 /// Keep server backoff with capability failures before any capture job exists.
 pub(super) fn capabilities(
-    engine: &mut Engine,
+    engine: &mut impl RequestAuthority,
     account: &str,
     destination: (&str, Option<&str>),
     account_current: &dyn Fn() -> bool,
@@ -238,12 +238,13 @@ pub(super) fn capabilities(
         source_id: "capabilities".into(),
     };
     let origin = engine
-        .resource_origin()
+        .with_engine(|engine| engine.resource_origin().map(str::to_owned))
+        .ok()
+        .flatten()
         .ok_or(CapabilityFailure {
             failure: Failure::Unavailable,
             retry_after: None,
-        })?
-        .to_owned();
+        })?;
     let mut transport = HttpTransport::new(engine, account_current, current, &origin, None)
         .with_membership_generation(destination.1);
     let response = transport
@@ -281,10 +282,10 @@ impl Source {
     }
 }
 
-/// A short-lived adapter borrows account authority for one capture or resume step.
-/// A single controller admission slot bounds API calls and part uploads globally.
-pub(super) struct HttpTransport<'a> {
-    engine: &'a mut Engine,
+/// A short-lived adapter uses account authority for one capture or resume step.
+/// One sync worker bounds API calls and part uploads.
+pub(super) struct HttpTransport<'a, A> {
+    engine: &'a mut A,
     account_current: &'a dyn Fn() -> bool,
     current: &'a dyn Fn() -> bool,
     source: Option<Source>,
@@ -298,12 +299,12 @@ pub(super) struct HttpTransport<'a> {
     pub status_renewal_conflict: bool,
 }
 
-impl<'a> HttpTransport<'a> {
-    /// Borrow the engine without copying or exposing its private access proof.
+impl<'a, A: RequestAuthority> HttpTransport<'a, A> {
+    /// Use the engine without exposing its private access proof.
     /// `account_current` excludes content pause. `current` checks both account
     /// and content-policy generations before service or object-storage work.
     pub(super) fn new(
-        engine: &'a mut Engine,
+        engine: &'a mut A,
         account_current: &'a dyn Fn() -> bool,
         current: &'a dyn Fn() -> bool,
         resource_origin: &str,
@@ -346,7 +347,12 @@ impl<'a> HttpTransport<'a> {
 
     /// Keep a local pause or policy change separate from loss of account access.
     fn check_current_authority(&self) -> Result<(), TransportError> {
-        if !(self.account_current)() || self.engine.session().is_none() {
+        if !(self.account_current)()
+            || !self
+                .engine
+                .with_engine(|engine| engine.session().is_some())
+                .unwrap_or(false)
+        {
             return Err(TransportError::Unauthorized);
         }
         if !(self.current)() {
@@ -669,7 +675,7 @@ fn signed_request(
     Ok((url, headers))
 }
 
-impl Transport for HttpTransport<'_> {
+impl<A: RequestAuthority> Transport for HttpTransport<'_, A> {
     fn check_source_authority(&self) -> Result<(), TransportError> {
         self.check_current_authority()?;
         if let Some(check) = self.source_authority {

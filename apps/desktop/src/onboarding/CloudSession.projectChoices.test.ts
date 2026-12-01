@@ -73,7 +73,7 @@ it("keeps confirmed exclusions across reopen while new groups and unconfirmed ed
     partial: false,
   }
   ongoing.groups.mockResolvedValue(discovery)
-  let session = new CloudSession(port, false, true)
+  let session = new CloudSession(port, { analytics: false })
   let stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -86,7 +86,7 @@ it("keeps confirmed exclusions across reopen while new groups and unconfirmed ed
     stop()
 
     ongoing.groups.mockResolvedValue({ ...discovery, groups: [...discovery.groups, added] })
-    session = new CloudSession(port, false, true)
+    session = new CloudSession(port, { analytics: false })
     stop = session.subscribe(vi.fn())
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
     expect(session.getSnapshot().projects?.choices).toEqual({
@@ -100,7 +100,7 @@ it("keeps confirmed exclusions across reopen while new groups and unconfirmed ed
 
     session.selectProject("website", true)
     stop()
-    session = new CloudSession(port, false, true)
+    session = new CloudSession(port, { analytics: false })
     stop = session.subscribe(vi.fn())
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
     expect(session.getSnapshot().projects?.choices.website).toBe(false)
@@ -132,7 +132,7 @@ it("keeps an older policy with unknown choices read-only for Start", async () =>
   })
   delete older.projectChoices
   ongoing.status.mockResolvedValue(older)
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -231,7 +231,7 @@ it.each([
       if (consent.destinationId === team.id) teamStatus = saved
       return saved
     })
-    const session = new CloudSession(port, false, true)
+    const session = new CloudSession(port, { analytics: false })
     const stop = session.subscribe(vi.fn())
     try {
       await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -286,7 +286,7 @@ it.each([
 it("starts Personal only for the explicitly staged folder when Team is already saved", async () => {
   const { port, ongoing, savedTeam, folders } = teamFolderFixture()
   ongoing.enable.mockRejectedValueOnce(new Error("Synthetic failure"))
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -329,7 +329,7 @@ it("keeps the first Settings draft when a newer policy supersedes the save reply
       projectChoices: consent.projectChoices,
     })
   })
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -364,7 +364,7 @@ it.each(["rejected", "unconfirmed"] as const)(
     if (failure === "rejected")
       ongoing.setProject.mockRejectedValueOnce(new Error("Synthetic failure"))
     else ongoing.setProject.mockResolvedValueOnce(updated)
-    const session = new CloudSession(port, false, true)
+    const session = new CloudSession(port, { analytics: false })
     const stop = session.subscribe(vi.fn())
     try {
       await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -423,7 +423,7 @@ it("keeps a Team addition staged until the renewal confirms its grant", async ()
       projects: [...savedTeam.projects, ...folders[0]!.projects],
     })
   ongoing.confirmTeamFolders = confirmTeamFolders
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -449,7 +449,7 @@ it("keeps old Team consent and does not fall back to Personal when a relink is r
   ongoing.setProject.mockRejectedValueOnce(
     "Turn off all folders under the old Team policy before approving new uploads.",
   )
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -485,7 +485,7 @@ it("requires turning off a saved source before staging that folder for another w
     projects: [],
     projectChoices: { ...savedTeam.projectChoices, studio: false },
   })
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))

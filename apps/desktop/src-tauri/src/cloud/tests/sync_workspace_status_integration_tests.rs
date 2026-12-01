@@ -1,4 +1,53 @@
 use super::*;
+
+#[test]
+fn cloud_published_sync_status_keeps_progress_only_for_the_same_account_and_policy() {
+    let mut published = PublishedStatus::default();
+    let status = Status {
+        account_id: Some("account".into()),
+        destination_id: Some("workspace".into()),
+        policy_revision: Some("policy".into()),
+        storage_known: true,
+        full_sync_in_progress: true,
+        queued_count: 2,
+        ..Status::default()
+    };
+    published.record(7, &status);
+    let current = published
+        .get(7, "account", "workspace", Some("policy"))
+        .unwrap();
+    assert!(current.full_sync_in_progress);
+    assert_eq!(current.queued_count, 2);
+    assert!(
+        published
+            .get(7, "another-account", "workspace", Some("policy"))
+            .is_none()
+    );
+    assert!(
+        published
+            .get(7, "account", "workspace", Some("new-policy"))
+            .is_none()
+    );
+    assert!(
+        published
+            .get(8, "account", "workspace", Some("policy"))
+            .is_none()
+    );
+
+    published.record(
+        7,
+        &Status {
+            full_sync_in_progress: false,
+            queued_count: 0,
+            ..status
+        },
+    );
+    let current = published
+        .get(7, "account", "workspace", Some("policy"))
+        .unwrap();
+    assert!(!current.full_sync_in_progress);
+    assert_eq!(current.queued_count, 0);
+}
 use std::cell::Cell;
 
 const ISSUER: &str = "https://issuer.example";
@@ -426,12 +475,12 @@ fn cloud_status_lists_disconnected_team_consent_only_for_the_verified_personal_s
             ..Runner::default()
         },
     );
-    let mut anchor = anchor(directory.path());
+    let anchor = anchor(directory.path());
     let statuses = saved_team_statuses(
         &store,
         Some(&personal()),
-        &runners,
-        (&mut anchor, "synthetic"),
+        |policy| saved_team_runner_status(&runners, &personal(), policy),
+        (&anchor, "synthetic"),
         None,
     )
     .unwrap();
@@ -467,15 +516,15 @@ fn cloud_status_lists_disconnected_team_consent_only_for_the_verified_personal_s
         saved_team_statuses(
             &store,
             Some(&team_principal),
-            &runners,
-            (&mut anchor, "synthetic"),
+            |policy| saved_team_runner_status(&runners, &team_principal, policy),
+            (&anchor, "synthetic"),
             None,
         )
         .unwrap()
         .is_empty()
     );
     assert!(
-        saved_team_statuses(&store, None, &runners, (&mut anchor, "synthetic"), None)
+        saved_team_statuses(&store, None, |_| None, (&anchor, "synthetic"), None)
             .unwrap()
             .is_empty()
     );
@@ -701,7 +750,7 @@ fn cloud_legacy_team_cleanup_warning_does_not_create_a_policy() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open(directory.path()).unwrap();
     store.initialize_cloud_setup().unwrap();
-    let mut anchor = anchor(directory.path());
+    let anchor = anchor(directory.path());
     for workspace in [TEAM, LOST] {
         if workspace == TEAM {
             policy(&store, ACCOUNT, workspace, RESOURCE, ISSUER);
@@ -732,13 +781,13 @@ fn cloud_legacy_team_cleanup_warning_does_not_create_a_policy() {
         assert_eq!(value["localResetAvailable"], false);
         assert_eq!(value["remoteRevocationUnconfirmed"], true);
     };
-    let mut read_as = |principal: &auth::Session| {
+    let read_as = |principal: &auth::Session| {
         serde_json::to_value(Status {
             team_statuses: saved_team_statuses(
                 &store,
                 Some(principal),
-                &BTreeMap::new(),
-                (&mut anchor, "synthetic"),
+                |_| None,
+                (&anchor, "synthetic"),
                 None,
             )
             .unwrap(),
@@ -840,4 +889,46 @@ fn cloud_disconnected_team_off_uses_exact_saved_path_and_current_revision() {
     assert_eq!(disconnected.status, State::ReauthRequired);
     assert!(!disconnected.storage_known);
     assert_eq!(disconnected.saved_folders.unwrap()[0].path, SECOND);
+}
+
+#[test]
+fn cloud_folder_stops_keep_independent_policy_revisions_across_pause() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory(directory.path()).unwrap();
+    store.initialize_cloud_setup().unwrap();
+    let first = policy(&store, ACCOUNT, TEAM, RESOURCE, ISSUER);
+    let second = policy(&store, ACCOUNT, "another-team", RESOURCE, ISSUER);
+    let scheduler = Scheduler::default();
+    scheduler.generation.fetch_add(1, Ordering::AcqRel);
+    scheduler.generation.fetch_add(1, Ordering::AcqRel);
+    scheduler.fence_device_uploads();
+    let first_change = off(&first, FIRST);
+    let second_change = off(&second, SECOND);
+    let current_account = || true;
+
+    let first_saved = disable_team_folder(&store, &first, &first_change, &current_account).unwrap();
+    let second_saved =
+        disable_team_folder(&store, &second, &second_change, &current_account).unwrap();
+    assert_eq!(first_saved.projects[0].project_path, SECOND);
+    assert_eq!(second_saved.projects[0].project_path, FIRST);
+    assert!(disable_team_folder(&store, &first_saved, &first_change, &current_account).is_err());
+    assert!(!scheduler.device_upload_enabled(&store).unwrap());
+}
+
+#[test]
+fn cloud_saved_rules_can_be_read_without_claiming_spool_progress() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory(directory.path()).unwrap();
+    store.initialize_cloud_setup().unwrap();
+    let policy = policy(&store, ACCOUNT, TEAM, RESOURCE, ISSUER);
+    let status = saved_policy_status(&policy, State::Ready);
+    assert_eq!(
+        status.policy_revision.as_deref(),
+        Some(policy.revision.as_str())
+    );
+    assert_eq!(status.projects, policy.projects);
+    assert_eq!(status.saved_folders.unwrap().len(), 2);
+    assert!(!status.storage_known);
+    assert!(!status.retry_available);
+    assert!(status.automatic_recovery_count.is_none());
 }

@@ -16,20 +16,35 @@ const OPENCODE_HINTS: &str = "SELECT session_id FROM session
       AND cwd=?1
     ORDER BY session_id COLLATE BINARY LIMIT ?2";
 const SUGGESTION_PAGE: &str =
-    "SELECT environment_key, cwd, json_group_array(DISTINCT agent), count(*)
+    "SELECT environment_key, cwd, json_group_array(DISTINCT agent), count(*),
+            MAX(updated_at_epoch)
     FROM session
     WHERE cwd IS NOT NULL AND cwd <> '' AND length(CAST(cwd AS BLOB)) <= 4096
       AND (environment_key, cwd) > (?1, ?2)
     GROUP BY environment_key, cwd
     ORDER BY environment_key, cwd
     LIMIT ?3";
+// Limit the index read before grouping paths or filtering by environment.
+const RECENT_WORKTREE_CWDS: &str = "WITH recent_sessions AS MATERIALIZED (
+        SELECT environment_key, cwd, updated_at_epoch
+        FROM session INDEXED BY session_recency_keyset
+        WHERE COALESCE(updated_at_epoch, 0) > 0
+        ORDER BY COALESCE(updated_at_epoch, 0) DESC
+        LIMIT 4096
+    )
+    SELECT cwd FROM recent_sessions
+    WHERE environment_key='native'
+      AND cwd IS NOT NULL AND cwd <> '' AND length(CAST(cwd AS BLOB)) <= 4096
+    GROUP BY cwd
+    ORDER BY MAX(updated_at_epoch) DESC, cwd
+    LIMIT 512";
 const CLAUDE_SOURCE_PAGE: &str = "SELECT DISTINCT source_label FROM session
     WHERE environment_key='native' AND wsl_distro IS NULL
       AND agent='claude-code' AND source_kind='file' AND source_label > ?1
       AND length(CAST(source_label AS BLOB)) <= 4096
     ORDER BY source_label LIMIT ?2";
 
-/// Keyset position across execution environments and recorded CWD suggestions.
+/// Stable keyset position across environments and cached CWD values.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Cursor {
@@ -45,6 +60,7 @@ pub(crate) struct Suggestion {
     pub cwd: String,
     pub agents: Vec<String>,
     pub session_count: u64,
+    pub activity_epoch: Option<i64>,
 }
 
 impl Store {
@@ -99,8 +115,8 @@ impl Store {
         Ok(ids)
     }
 
-    /// Page over every retained CWD, without a recency window or repository cap.
-    /// Run in admitted blocking work. At most 256 small metadata rows are returned.
+    /// Page over every retained CWD. The cursor stays valid as activity changes.
+    /// Run in admitted blocking work. At most 256 metadata rows are returned.
     pub(crate) fn cloud_project_suggestions_page(
         &self,
         after: Option<&Cursor>,
@@ -118,10 +134,11 @@ impl Store {
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, u64>(3)?,
+                row.get::<_, Option<i64>>(4)?,
             ))
         })?;
         rows.map(|row| {
-            let (environment, cwd, agents, session_count) = row?;
+            let (environment, cwd, agents, session_count, activity_epoch) = row?;
             let agents: Vec<String> = serde_json::from_str(&agents)?;
             ensure!(
                 environment.len() <= 256
@@ -134,9 +151,19 @@ impl Store {
                 cwd,
                 agents,
                 session_count,
+                activity_epoch,
             })
         })
         .collect()
+    }
+
+    /// Rank worktree hints from the latest indexed sessions without scanning
+    /// the full history. These paths do not prove checkout membership or access.
+    pub(crate) fn cloud_recent_worktree_cwds(&self) -> Result<Vec<String>> {
+        let connection = self.lock();
+        let mut statement = connection.prepare(RECENT_WORKTREE_CWDS)?;
+        let rows = statement.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
     }
 
     /// Reuse cached native Claude source paths without enumerating provider

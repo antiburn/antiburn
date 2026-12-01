@@ -7,7 +7,11 @@ import type {
   CloudWorkspaceRecovery,
 } from "../lib/cloud"
 import { retryCloudRead } from "./cloudReadRetry"
-import { cloudProjectSourceKey, type CloudViewSnapshot } from "./cloudSessionState"
+import {
+  cloudProjectSourceKey,
+  projectBinding,
+  type CloudViewSnapshot,
+} from "./cloudSessionState"
 
 export const cloudCaptureUnsupported = "Desktop capture is not supported on this platform."
 
@@ -21,14 +25,8 @@ export function cloudDiscoveryRetryMessage(
 }
 
 /** Recheck incomplete metadata when the user returns after restoring a source. */
-export function shouldRecheckCloudFolders({
-  busy,
-  cloud,
-  projects,
-  ongoing,
-}: CloudViewSnapshot) {
+export function shouldRecheckCloudFolders({ cloud, projects, ongoing }: CloudViewSnapshot) {
   return (
-    !busy &&
     !projects?.loading &&
     !projects?.paging &&
     !projects?.scopeInvalid &&
@@ -49,10 +47,9 @@ export function shouldRecheckCloudFolders({
 /** Account events can change the source scope without a Settings action. */
 export function cloudFolderReadChanged(previous: CloudSnapshot, current: CloudViewSnapshot) {
   return (
-    !current.busy &&
-    (!current.projects ||
-      !!previous.setupError !== !!current.cloud.setupError ||
-      cloudProjectSourceKey(previous) !== cloudProjectSourceKey(current.cloud))
+    !current.projects ||
+    !!previous.setupError !== !!current.cloud.setupError ||
+    cloudProjectSourceKey(previous) !== cloudProjectSourceKey(current.cloud)
   )
 }
 
@@ -61,8 +58,7 @@ export function savedUploadStatusBecameUnavailable(
   value: CloudViewSnapshot,
   status: CloudOngoingStatus,
 ) {
-  if (value.busy || status.status !== "storage_unavailable" || !status.destinationId)
-    return false
+  if (status.status !== "storage_unavailable" || !status.destinationId) return false
   const previous =
     status.destinationId === value.cloud.destination?.id
       ? value.ongoing
@@ -112,6 +108,7 @@ export async function readCloudProjectScope(
   signal: AbortSignal,
   observer: ProjectScopeObserver,
   request: <T>(read: () => Promise<T>) => Promise<T>,
+  publishWorkspaces: (workspaces: readonly CloudWorkspace[] | undefined) => void,
   onExtendedRetry?: (stage: "setup" | "workspaces") => void,
 ): Promise<readonly CloudWorkspace[] | null | undefined> {
   const setupError = observer.getSnapshot().cloud.setupError
@@ -130,6 +127,44 @@ export async function readCloudProjectScope(
 
   const revision = observer.policyRevision()
   const previous = observer.getSnapshot()
+  const currentBinding = projectBinding(previous.cloud, true)
+  if (
+    currentBinding?.accountId !== binding.accountId ||
+    currentBinding.destinationId !== binding.destinationId
+  )
+    throw new Error("Cloud account changed.")
+  const verifyWorkspaces = port.workspaces
+  const blockWorkspaceRead =
+    previous.cloud.setupError && previous.cloud.setupError !== cloudCaptureUnsupported
+  // Publish each successful read without waiting for the other one.
+  const workspaceRead =
+    verifyWorkspaces && !blockWorkspaceRead
+      ? retryCloudRead(
+          () => request(() => verifyWorkspaces(binding)),
+          signal,
+          undefined,
+          onExtendedRetry && (() => onExtendedRetry("workspaces")),
+          (error) =>
+            (error instanceof Error ? error.message : error) ===
+            "Could not verify Cloud workspaces.",
+        )
+          .then((workspaces) => {
+            signal.throwIfAborted()
+            if (
+              workspaces &&
+              !workspaces.some(
+                ({ id, kind }) => id === binding.destinationId && kind === "personal",
+              )
+            )
+              throw new Error("The signed-in workspace is not available for selection.")
+            publishWorkspaces(workspaces ?? undefined)
+            return workspaces
+          })
+          .then(
+            (workspaces) => ({ workspaces }),
+            (error: unknown) => ({ error }),
+          )
+      : undefined
   let unavailableReads = 0
   const status = await retryCloudRead(
     () => request(ongoing.status),
@@ -165,19 +200,9 @@ export async function readCloudProjectScope(
   const currentSetupError = observer.getSnapshot().cloud.setupError
   if (currentSetupError && currentSetupError !== cloudCaptureUnsupported) return null
 
-  const verifyWorkspaces = port.workspaces
-  if (!verifyWorkspaces) return previous.projects?.workspaces
-  const missingPersonal = (items: readonly CloudWorkspace[] | null | undefined) =>
-    !!items &&
-    !items.some(({ id, kind }) => id === binding.destinationId && kind === "personal")
-  const workspaces = await retryCloudRead(
-    () => request(() => verifyWorkspaces(binding)),
-    signal,
-    undefined,
-    onExtendedRetry && (() => onExtendedRetry("workspaces")),
-  )
+  if (!workspaceRead) return previous.projects?.workspaces
+  const result = await workspaceRead
   signal.throwIfAborted()
-  if (missingPersonal(workspaces))
-    throw new Error("The signed-in workspace is not available for selection.")
-  return workspaces ?? undefined
+  if ("error" in result) throw result.error
+  return result.workspaces ?? undefined
 }

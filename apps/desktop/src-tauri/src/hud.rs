@@ -9,7 +9,7 @@ use std::sync::Mutex;
 #[cfg(target_os = "macos")]
 use std::time::Duration;
 
-use antiburn_hud::{DockSettings, Placement};
+use antiburn_hud::{DockSettings, Placement, VisibilityRequest};
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 #[cfg(target_os = "macos")]
@@ -27,6 +27,54 @@ const ENABLED_KEY: &str = "internal:hudEnabled";
 
 /// The internal scalar that says whether the HUD was docked, and where.
 const DOCK_KEY: &str = "internal:hudDock";
+
+#[derive(Default)]
+struct VisibilityIntent {
+    manual_revision: u64,
+    manually_hidden: bool,
+}
+
+impl VisibilityIntent {
+    fn set_manual(&mut self, visible: bool) {
+        self.manual_revision = self.manual_revision.wrapping_add(1);
+        self.manually_hidden = !visible;
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn allows_restore(&self, revision: u64) -> bool {
+        !self.manually_hidden && self.manual_revision == revision
+    }
+}
+
+// Never hold the intent lock during storage or native window operations.
+static VISIBILITY_INTENT: Mutex<VisibilityIntent> = Mutex::new(VisibilityIntent {
+    manual_revision: 0,
+    manually_hidden: false,
+});
+static VISIBILITY_WRITES: Mutex<()> = Mutex::new(());
+
+/// Record a manual choice before dispatching its storage and window work.
+pub(crate) fn request_visibility(visible: bool) -> VisibilityRequest {
+    let mut intent = VISIBILITY_INTENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    intent.set_manual(visible);
+    let request = antiburn_hud::request_visibility(visible);
+    if !visible {
+        crate::analytics::cancel_hud_exposure();
+    }
+    request
+}
+
+/// Update exposure for this request only if a newer request has not replaced it.
+pub(crate) fn with_current_visibility(request: VisibilityRequest, update: impl FnOnce()) {
+    let _intent = VISIBILITY_INTENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if antiburn_hud::visibility_request_is_current(request) {
+        update();
+    }
+}
 
 /// Serialize drag intent and storage writes. Never hold this gate for native work.
 static DRAG_PERSISTENCE: DragPersistence = DragPersistence(Mutex::new(()));
@@ -108,8 +156,18 @@ fn should_restore(store: &Store) -> bool {
 }
 
 /// Remember whether the HUD should return at the next launch.
-pub fn save_enabled(store: &Store, enabled: bool) {
+fn save_enabled(store: &Store, enabled: bool) {
     store.set_internal_value(ENABLED_KEY, if enabled { "true" } else { "false" });
+}
+
+/// Serialize writes on blocking workers so an older request cannot finish last.
+pub(crate) fn save_visibility(store: &Store, enabled: bool, request: VisibilityRequest) {
+    let _write = VISIBILITY_WRITES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if antiburn_hud::visibility_request_is_current(request) {
+        save_enabled(store, enabled);
+    }
 }
 
 /// The stored dock state. Anything unreadable means "not docked".
@@ -147,28 +205,59 @@ pub(crate) fn save_settled_drop(
 /// Show the HUD after onboarding unless the reader turned it off.
 #[cfg(target_os = "macos")]
 pub fn restore_if_enabled(app: &AppHandle) {
-    let store = app.state::<Store>();
-    if !should_restore(&store)
-        || app
-            .get_webview_window(antiburn_hud::OVERLAY_LABEL)
-            .is_some_and(|window| window.is_visible().unwrap_or(false))
-    {
+    let Some(onboarding_revision) = crate::onboarding_window::completion_revision(app) else {
+        return;
+    };
+    if !crate::onboarding_window::is_completed(app) {
         return;
     }
-    let entries = load_placements(&store);
-    let dock = load_dock(&store);
-    antiburn_hud::refresh_notch();
-    let request = antiburn_hud::request_visibility(true);
-    crate::analytics::prepare_hud_exposure(crate::analytics::event::Origin::Automatic);
+    let revision = VISIBILITY_INTENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .manual_revision;
     let app = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let interface_scale = crate::interface_scale::current(&app);
-        if let Err(error) =
-            antiburn_hud::open(&app, &entries, interface_scale.factor(), dock, request)
-        {
-            crate::analytics::cancel_hud_exposure();
-            ::tracing::warn!(event = "hud_restore_failed", error = %error);
-        }
+    tauri::async_runtime::spawn(async move {
+        let store = app.state::<Store>().inner().clone();
+        let Ok(Some((entries, dock))) = crate::commands::run_blocking(move || {
+            Ok(should_restore(&store).then(|| (load_placements(&store), load_dock(&store))))
+        })
+        .await
+        else {
+            return;
+        };
+        let Ok(Some(request)) = crate::main_window::on_main_value(&app, move |app| {
+            if crate::onboarding_window::completion_revision(app) != Some(onboarding_revision)
+                || antiburn_hud::work_is_active()
+                || app
+                    .get_webview_window(antiburn_hud::OVERLAY_LABEL)
+                    .is_some_and(|window| window.is_visible().unwrap_or(false))
+            {
+                return None;
+            }
+            antiburn_hud::refresh_notch();
+            let intent = VISIBILITY_INTENT
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !intent.allows_restore(revision) {
+                return None;
+            }
+            let request = antiburn_hud::request_visibility(true);
+            crate::analytics::prepare_hud_exposure(crate::analytics::event::Origin::Automatic);
+            Some(request)
+        })
+        .await
+        else {
+            return;
+        };
+        tauri::async_runtime::spawn_blocking(move || {
+            let interface_scale = crate::interface_scale::current(&app);
+            if let Err(error) =
+                antiburn_hud::open(&app, &entries, interface_scale.factor(), dock, request)
+            {
+                with_current_visibility(request, crate::analytics::cancel_hud_exposure);
+                ::tracing::warn!(event = "hud_restore_failed", error = %error);
+            }
+        });
     });
 }
 
@@ -227,13 +316,28 @@ pub fn spawn_display_watcher(app: &AppHandle) {
             if now == connected {
                 continue;
             }
-            connected = now;
             // The notch may have come or gone with the display.
+            let revision = antiburn_hud::drag_revision();
             let _ =
                 crate::main_window::on_main_value(&app, |_| antiburn_hud::refresh_notch()).await;
-            let entries = load_placements(&app.state::<Store>());
-            if let Err(error) = antiburn_hud::apply_placement(&app, &entries) {
-                ::tracing::warn!(event = "hud_display_change_move_failed", error = %error);
+            let worker_app = app.clone();
+            let watched_visibility = visibility.clone();
+            let applied = tauri::async_runtime::spawn_blocking(move || {
+                let entries = load_placements(&worker_app.state::<Store>());
+                if watched_visibility.has_changed().unwrap_or(true)
+                    || !antiburn_hud::work_is_active()
+                    || antiburn_hud::drag_revision() != revision
+                {
+                    return false;
+                }
+                if let Err(error) = antiburn_hud::apply_placement(&worker_app, &entries) {
+                    ::tracing::warn!(event = "hud_display_change_move_failed", error = %error);
+                }
+                true
+            })
+            .await;
+            if matches!(applied, Ok(true)) {
+                connected = now;
             }
         }
     });
@@ -285,6 +389,23 @@ pub fn reconcile_interface_scale(_app: &AppHandle, _factor: f64) -> tauri::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_manual_visibility_change_invalidates_a_queued_restore() {
+        let mut intent = VisibilityIntent::default();
+        let restore_revision = intent.manual_revision;
+        assert!(intent.allows_restore(restore_revision));
+
+        intent.set_manual(false);
+        let hidden_revision = intent.manual_revision;
+        assert!(!intent.allows_restore(restore_revision));
+        assert!(!intent.allows_restore(hidden_revision));
+
+        intent.set_manual(true);
+        assert!(!intent.allows_restore(restore_revision));
+        assert!(!intent.allows_restore(hidden_revision));
+        assert!(intent.allows_restore(intent.manual_revision));
+    }
 
     #[test]
     fn onboarding_hud_restore_defaults_on_after_completion_and_respects_opt_out() {

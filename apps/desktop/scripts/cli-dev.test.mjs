@@ -7,14 +7,11 @@ for (const host of [
   "x86_64-pc-windows-msvc",
   "aarch64-unknown-linux-gnu",
 ]) {
-  test(`explicit CLI setup builds and maps the host payload: ${host}`, () => {
-    const built = []
+  test(`explicit CLI setup maps the host payload: ${host}`, () => {
     const input = ["dev", "--with-cli", "--config", "src-tauri/tauri.debug.conf.json"]
     const output = prepareCliDev(input, {
       readHost: () => `host: ${host}\n`,
-      buildPayload: (target) => built.push(target),
     })
-    assert.deepEqual(built, [host])
     assert.deepEqual(output, [
       "dev",
       "--config",
@@ -26,15 +23,15 @@ for (const host of [
   })
 }
 
-test("manual launch without CLI preparation does not read the host or build payloads", () => {
+test("manual launch without CLI preparation does not read the host", () => {
   const args = ["dev", "--config", "src-tauri/tauri.debug.conf.json"]
   const fail = () => {
     throw new Error("unexpected preparation")
   }
-  assert.equal(prepareCliDev(args, { readHost: fail, buildPayload: fail }), args)
+  assert.equal(prepareCliDev(args, { readHost: fail }), args)
 })
 
-test("CLI preparation stages the Cloud payload without changing Tauri options", () => {
+test("CLI preparation preserves feature and target options for Cargo", () => {
   const input = [
     "dev",
     "--with-cli",
@@ -48,12 +45,7 @@ test("CLI preparation stages the Cloud payload without changing Tauri options", 
   ]
   assert.deepEqual(
     prepareCliDev(input, {
-      cloudDev: true,
       readHost: () => "host: aarch64-apple-darwin",
-      buildPayload: (target, options) => {
-        assert.equal(target, "aarch64-apple-darwin")
-        assert.deepEqual(options, { cloudDev: true })
-      },
     }),
     [
       ...input.filter((argument) => argument !== "--with-cli"),
@@ -63,32 +55,51 @@ test("CLI preparation stages the Cloud payload without changing Tauri options", 
   )
 })
 
-test("both debug bundle flags prepare the payload and stop on build failure", () => {
-  for (const flag of ["--debug", "-d"]) {
-    assert.throws(
-      () =>
-        prepareCliDev(["build", flag, "--with-cli"], {
-          readHost: () => "host: aarch64-apple-darwin",
-          buildPayload: () => {
-            throw new Error("build failed")
-          },
-        }),
-      /build failed/,
+test("debug and release host bundles map the payload", () => {
+  for (const flags of [[], ["--debug"], ["-d"], ["--features", "cloud"]]) {
+    assert.deepEqual(
+      prepareCliDev(["build", ...flags, "--with-cli"], {
+        readHost: () => "host: aarch64-apple-darwin",
+      }),
+      ["build", ...flags, "--config", "src-tauri/tauri.sidecar.conf.json"],
     )
+  }
+})
+
+test("Windows and Linux manual builds must skip bundling before staging the CLI", () => {
+  for (const host of ["x86_64-pc-windows-msvc", "aarch64-unknown-linux-gnu"]) {
+    const readHost = () => `host: ${host}\n`
+    for (const suffix of [
+      [],
+      ["--bundles", host.includes("linux") ? "appimage" : "nsis"],
+      ["--", "--no-bundle"],
+    ]) {
+      assert.throws(
+        () =>
+          prepareCliDev(["build", "--with-cli", ...suffix], {
+            readHost,
+            createConfig: () => assert.fail("must reject before staging"),
+          }),
+        /Manual CLI bundles on Windows and Linux are unsupported/,
+      )
+    }
+    assert.deepEqual(prepareCliDev(["build", "--with-cli", "--no-bundle"], { readHost }), [
+      "build",
+      "--no-bundle",
+      "--config",
+      "src-tauri/tauri.sidecar.conf.json",
+    ])
   }
 })
 
 test("unsupported and cross-target development requests fail before building", () => {
   for (const args of [
     ["dev", "--with-cli", "--target=x86_64-pc-windows-msvc"],
-    ["build", "--with-cli"],
+    ["info", "--with-cli"],
   ]) {
     assert.throws(() =>
       prepareCliDev(args, {
         readHost: () => "host: aarch64-apple-darwin",
-        buildPayload: () => {
-          assert.fail("must not build")
-        },
       }),
     )
   }
@@ -96,9 +107,6 @@ test("unsupported and cross-target development requests fail before building", (
     () =>
       prepareCliDev(["dev", "--with-cli"], {
         readHost: () => "host: unsupported",
-        buildPayload: () => {
-          assert.fail("must not build")
-        },
       }),
     /Unsupported/,
   )
@@ -110,9 +118,6 @@ test("missing or empty target values fail before building", () => {
       () =>
         prepareCliDev(["dev", "--with-cli", ...suffix], {
           readHost: () => "host: aarch64-apple-darwin",
-          buildPayload: () => {
-            assert.fail("must not build")
-          },
         }),
       /requires a value/,
     )
@@ -121,28 +126,17 @@ test("missing or empty target values fail before building", () => {
 
 test("sidecar options precede the runner separator and preserve all forwarded arguments", () => {
   const forwarded = ["--", "--", "--verbose", "--target", "other-target", "--with-cli"]
-  const built = []
   const args = ["dev", "--with-cli", ...forwarded]
   assert.deepEqual(
     prepareCliDev(args, {
       readHost: () => "host: aarch64-apple-darwin",
-      buildPayload: (target) => built.push(target),
     }),
     ["dev", "--config", "src-tauri/tauri.sidecar.conf.json", ...forwarded],
   )
-  assert.deepEqual(built, ["aarch64-apple-darwin"])
 })
 
-test("forwarded preparation and debug flags do not change Tauri build selection", () => {
+test("forwarded preparation flags do not select the CLI", () => {
   const args = ["dev", "--", "--with-cli", "--target=other-target"]
   const fail = () => assert.fail("forwarded flags must not prepare a payload")
-  assert.equal(prepareCliDev(args, { readHost: fail, buildPayload: fail }), args)
-  assert.throws(
-    () =>
-      prepareCliDev(["build", "--with-cli", "--", "--debug"], {
-        readHost: () => "host: aarch64-apple-darwin",
-        buildPayload: fail,
-      }),
-    /requires dev or build --debug/,
-  )
+  assert.equal(prepareCliDev(args, { readHost: fail }), args)
 })

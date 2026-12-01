@@ -452,13 +452,6 @@
   border-radius: inherit;
 }
 
-.cloud-identity .cloud-invitation-card p {
-  text-wrap: pretty;
-}
-
-.cloud-screen-identity .cloud-footer:has(.onboarding-actions:empty) {
-  visibility: hidden;
-}
 .cloud-identity-icon {
   border-radius: var(--radius-full);
 }

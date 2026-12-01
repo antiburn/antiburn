@@ -11,7 +11,7 @@ import {
 test("build uses the public CLI artifact and stages the private payload name", () => {
   assert.match(
     artifactPaths("x86_64-unknown-linux-gnu").source,
-    /apps[\\/]cli[\\/]target[\\/]sidecar-build[\\/]x86_64-unknown-linux-gnu[\\/]release[\\/]antiburn$/,
+    /apps[\\/]cli[\\/]target-sidecar[\\/]x86_64-unknown-linux-gnu[\\/]release[\\/]antiburn$/,
   );
   const targetDir = join("isolated", "target");
   const paths = artifactPaths("x86_64-unknown-linux-gnu", targetDir);
@@ -27,7 +27,7 @@ test("build uses the public CLI artifact and stages the private payload name", (
   );
   assert.match(windows.destination, /cli-payload[\\/]antiburn-cli\.exe$/);
   const cloud = artifactPaths("aarch64-pc-windows-msvc", targetDir, {
-    cloudDev: true,
+    debug: true,
   });
   assert.equal(
     cloud.source,

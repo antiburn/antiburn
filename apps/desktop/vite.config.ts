@@ -19,6 +19,8 @@ export default defineConfig(async ({ command, mode }) => {
         )
       : undefined
   return {
+    // The visual server aliases Tauri imports. Its optimizer cache cannot serve the real webviews.
+    cacheDir: "node_modules/.vite-desktop",
     plugins: [
       promotionCatalogPlugin(
         command,

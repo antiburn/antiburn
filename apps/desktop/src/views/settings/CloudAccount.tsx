@@ -51,7 +51,6 @@ import { ToggleSwitch } from "../../components/ui/ToggleSwitch"
 import { SettingsRow } from "./SettingsSearchRows"
 import { personalCloudDestination } from "../../lib/cloudDestination"
 import {
-  CLOUD_BUSY_MESSAGE,
   cloudDisplayPath,
   type CloudOngoingStatus,
   type CloudProjectGroup,
@@ -69,6 +68,12 @@ const uploadErrors: Partial<Record<CloudOngoingStatus["status"], string>> = {
 }
 const localRecoveryError = "Some sessions need local recovery. Saved data is kept."
 
+/** Leave automatic offline recovery in the footer status. */
+function savedUploadError(policy: CloudOngoingStatus) {
+  if (policy.status === "offline" && onlyAutomaticRecovery(policy)) return undefined
+  return uploadErrors[savedUploadDisplayState(policy)]
+}
+
 /** Manual retry must not interrupt scheduled recovery or substitute for a connection. */
 function showSavedUploadRetry(policy: CloudOngoingStatus) {
   return policy.status !== "offline" && !onlyAutomaticRecovery(policy)
@@ -76,9 +81,10 @@ function showSavedUploadRetry(policy: CloudOngoingStatus) {
 
 /** A manual sync only scans saved folders in eligible workspaces. */
 function canSyncSavedFolders(value: CloudViewSnapshot) {
-  return [undefined, ...Object.keys(value.teamStatuses ?? {})].some((teamId) =>
-    canBackfillUploads(value, teamId),
-  )
+  return [undefined, ...Object.keys(value.teamStatuses ?? {})].some((teamId) => {
+    const policy = uploadPolicy(value, teamId)
+    return policy && !syncActivityReported(policy) && canBackfillUploads(value, teamId)
+  })
 }
 
 /** Explain why a folder has no editable sync control. */
@@ -263,6 +269,36 @@ function RetryUploadButton({
   )
 }
 
+/** Keep dashboard feedback only while the current account can open the shortcut. */
+function CloudDashboardShortcut({ open }: { open: () => Promise<void> }) {
+  const [opening, setOpening] = useState(false)
+  const [failed, setFailed] = useState(false)
+  return (
+    <>
+      <button
+        type="button"
+        className="inline-flex items-center gap-1 rounded-control border-0 bg-transparent p-0 underline underline-offset-2 hover:text-label aria-disabled:opacity-50"
+        aria-disabled={opening || undefined}
+        onClick={() => {
+          if (opening) return
+          setOpening(true)
+          setFailed(false)
+          void open()
+            .catch(() => setFailed(true))
+            .finally(() => setOpening(false))
+        }}
+      >
+        Open Cloud dashboard <ArrowUpRight size={13} aria-hidden="true" />
+      </button>
+      {failed && (
+        <p className="basis-full text-system-red-text" role="alert">
+          Could not open the Cloud dashboard. Try again.
+        </p>
+      )}
+    </>
+  )
+}
+
 /** Render one observed account. Setup errors block source actions, not revocation.
  * Local reset needs a separate confirmation and cannot claim remote deletion.
  */
@@ -287,14 +323,12 @@ export function CloudAccount({
   const [confirmReset, setConfirmReset] = useState(false)
   const [retryingSignInRead, setRetryingSignInRead] = useState(false)
   const [refreshingWorkspaces, setRefreshingWorkspaces] = useState(false)
-  const [openingBrowser, setOpeningBrowser] = useState(false)
-  const [browserOpenError, setBrowserOpenError] = useState<string | null>(null)
   const accessUpdateWaiting = value.cloud.accessUpdate === "waiting"
   const waitingForBrowser = value.cloud.status === "opening" || value.cloud.status === "waiting"
   const checkingSignIn = value.cloud.status === "returned"
   const readFailed =
     value.loaded && value.accountReadFailed && !value.cloud.identity && !waitingForBrowser
-  const checkingAgain = retryingSignInRead && value.busy && !value.cloud.identity
+  const checkingAgain = retryingSignInRead && !value.cloud.identity
   const checkingAccount = !value.loaded || checkingAgain
   const cleanupPending = cloudAccountCleanupPending(value.cloud)
   const requiresAccountCleanup = cleanupPending && value.cloud.status === "reauth_required"
@@ -311,33 +345,17 @@ export function CloudAccount({
     value.cloud.status === "signed_in" &&
     !!value.cloud.identity &&
     personalCloudDestination(value.cloud.destination ?? null)
-  const browserActions = [
-    {
-      label: "Finish setup in browser",
-      available: session.canOpenSetup(),
-      open: session.openSetup,
-      error: "Could not open Cloud setup in your browser. Try again.",
-    },
-    {
-      label: "Open Cloud dashboard",
-      available: value.cloud.dashboardAvailable,
-      open: session.openDashboard,
-      error: "Could not open the Cloud dashboard. Try again.",
-    },
-  ]
+  const showDashboard = canRefreshWorkspaces && value.cloud.dashboardAvailable
   const accountMessage = readFailed
     ? "Could not check Cloud sign-in."
-    : value.error
-      ? value.error === CLOUD_BUSY_MESSAGE
-        ? "Cloud is busy."
-        : value.error
-      : waitingForBrowser
+    : (value.error ??
+      (waitingForBrowser
         ? cloudStatusMessage("waiting")
         : requiresAccountCleanup
           ? cloudSignOutBeforeSignIn
           : !["idle", "signed_in", "signed_out"].includes(value.cloud.status)
             ? cloudStatusMessage(value.cloud.status)
-            : null
+            : null))
   if (!value.loaded)
     return (
       <>
@@ -387,10 +405,10 @@ export function CloudAccount({
                 <button
                   type="button"
                   className="rounded-control border-0 bg-transparent p-0 underline underline-offset-2 hover:text-label aria-disabled:opacity-50"
-                  aria-disabled={value.busy || refreshingWorkspaces || undefined}
+                  aria-disabled={refreshingWorkspaces || undefined}
                   aria-busy={refreshingWorkspaces || undefined}
                   onClick={() => {
-                    if (value.busy || refreshingWorkspaces) return
+                    if (refreshingWorkspaces) return
                     setRefreshingWorkspaces(true)
                     void session
                       .retryFolderScope()
@@ -400,33 +418,13 @@ export function CloudAccount({
                   Refresh workspaces
                 </button>
               )}
-              {canRefreshWorkspaces &&
-                browserActions
-                  .filter(({ available }) => available)
-                  .map(({ label, open, error }) => (
-                    <button
-                      key={label}
-                      type="button"
-                      className="inline-flex items-center gap-1 rounded-control border-0 bg-transparent p-0 underline underline-offset-2 hover:text-label aria-disabled:opacity-50"
-                      aria-disabled={openingBrowser || undefined}
-                      onClick={() => {
-                        if (openingBrowser) return
-                        setOpeningBrowser(true)
-                        setBrowserOpenError(null)
-                        void open()
-                          .catch(() => setBrowserOpenError(error))
-                          .finally(() => setOpeningBrowser(false))
-                      }}
-                    >
-                      {label} <ArrowUpRight size={13} aria-hidden="true" />
-                    </button>
-                  ))}
+              {showDashboard && (
+                <CloudDashboardShortcut
+                  key={value.cloud.identity.id}
+                  open={session.openDashboard}
+                />
+              )}
             </div>
-          )}
-          {canRefreshWorkspaces && browserOpenError && (
-            <p className="type-footnote text-system-red-text" role="alert">
-              {browserOpenError}
-            </p>
           )}
           {accountMessage && (
             <p
@@ -440,7 +438,7 @@ export function CloudAccount({
         {(readFailed || checkingAgain) && (
           <button
             className="ui-push-button shrink-0"
-            disabled={value.busy || retryingSignInRead}
+            disabled={retryingSignInRead}
             onClick={() => {
               setRetryingSignInRead(true)
               void session.load().finally(() => setRetryingSignInRead(false))
@@ -452,7 +450,7 @@ export function CloudAccount({
         {!checkingAccount && !readFailed && !value.cloud.authEnabled && !needsSignOut && (
           <button
             className="inline-flex min-h-10 shrink-0 items-center gap-1 rounded-control type-callout text-label-secondary hover:text-label disabled:opacity-50"
-            disabled={value.busy}
+            disabled={value.accountBusy}
             onClick={() => void session.begin()}
           >
             Learn more <ArrowUpRight size={13} aria-hidden="true" />
@@ -469,9 +467,9 @@ export function CloudAccount({
           !checkingSignIn && (
             <button
               className="ui-push-button shrink-0 aria-disabled:opacity-50"
-              aria-disabled={value.busy || undefined}
+              aria-disabled={value.accountBusy || undefined}
               onClick={() => {
-                if (value.busy) return
+                if (value.accountBusy) return
                 void (waitingForBrowser ? session.cancel() : session.begin())
               }}
             >
@@ -481,7 +479,7 @@ export function CloudAccount({
         {needsSignOut && (
           <button
             className="ui-push-button shrink-0"
-            disabled={value.busy}
+            disabled={value.accountBusy}
             onClick={() => void session.signOut()}
           >
             {value.cloud.localCleanupPending
@@ -653,6 +651,7 @@ function CloudProjectsAccount({
     revision: string | null
   }>()
   const [syncPhase, setSyncPhase] = useState<"saving" | "starting">()
+  const [checkingWorkspaces, setCheckingWorkspaces] = useState(false)
   const [folderMove, setFolderMove] = useState<{
     accountId: string
     groupId: string
@@ -687,8 +686,12 @@ function CloudProjectsAccount({
           {!isTeam && (
             <button
               className="ui-push-button"
-              disabled={value.busy}
-              onClick={() => void session.load()}
+              disabled={checkingWorkspaces}
+              aria-busy={checkingWorkspaces || undefined}
+              onClick={() => {
+                setCheckingWorkspaces(true)
+                void session.load().finally(() => setCheckingWorkspaces(false))
+              }}
             >
               Check again
             </button>
@@ -709,9 +712,7 @@ function CloudProjectsAccount({
       ? null
       : "Could not read saved uploads. Saved files are kept."
     : policy
-      ? ((uploadState === "interrupted"
-          ? interruptedError
-          : uploadState && uploadErrors[uploadState]) ??
+      ? ((uploadState === "interrupted" ? interruptedError : savedUploadError(policy)) ??
         (policy.fencedCount > 0
           ? uploadErrors.fenced
           : policy.interruptedCount > 0
@@ -964,7 +965,7 @@ function CloudProjectsAccount({
   const scanning = activePolicies.some((policy) => policy.backfillInProgress)
   const hasStagedChoices = !!move || draftFolders.length > 0 || confirmableTeams.length > 0
   const syncWorking = syncPending || unverifiedTeamWorking || activePolicies.length > 0
-  const folderControlsBusy = value.busy || syncWorking
+  const folderControlsBusy = value.busy || syncPhase === "saving"
   const syncActivity =
     syncPhase === "saving"
       ? "Saving folder choices"
@@ -985,7 +986,7 @@ function CloudProjectsAccount({
         syncActivity))
     : null
   const canSubmit =
-    !syncWorking && (canSave || (!hasStagedChoices && canSyncSavedFolders(value)))
+    !syncPending && (canSave || (!hasStagedChoices && canSyncSavedFolders(value)))
   const hasUsableFolder =
     canSubmit ||
     (!storageUnknown &&
@@ -1032,7 +1033,7 @@ function CloudProjectsAccount({
       policy.interruptedCount > 0 ||
       (policy.recoveryRequiredCount ?? 0) > 0,
   )
-  const syncError =
+  const showIdleSyncStatus =
     !!hasError ||
     uploadNeedsAttention ||
     workspaceUnavailable ||
@@ -1050,7 +1051,7 @@ function CloudProjectsAccount({
       (!storageUnknown && !!uploadError) ||
       uploadNeedsAttention,
   })
-  const footerStatus = syncError
+  const footerStatus = showIdleSyncStatus
     ? idleStatus
     : (syncProgressMessage ?? (confirmableTeams.length ? "Review saved folders" : idleStatus))
   const paging = projects?.paging
@@ -1193,12 +1194,13 @@ function CloudProjectsAccount({
   const saveRecoveryLabel =
     saveRecovery === "retry" && canRetryAction
       ? "Try again"
-      : saveRecovery === "retry" || saveRecovery === "check"
+      : saveRecovery === "retry"
         ? "Check Cloud"
         : "Review folders"
   const checkFoldersInPrimary = canCheckFolders && !saveRecovery && !canSubmit
   const primaryBlocked = !saveRecovery && !canSubmit && !checkFoldersInPrimary
-  const primaryLabel = syncWorking
+  const primaryBusy = syncPending || unverifiedTeamWorking || (syncWorking && primaryBlocked)
+  const primaryLabel = primaryBusy
     ? "Syncing"
     : saveRecovery
       ? saveRecoveryLabel
@@ -1207,8 +1209,7 @@ function CloudProjectsAccount({
         : hasSavedFolders
           ? "Sync now"
           : "Start syncing"
-  const keepPrimaryFocusable =
-    syncActionBusy || syncWorking || (primaryBlocked && !!projects?.loading)
+  const keepPrimaryFocusable = syncActionBusy || (primaryBlocked && !!projects?.loading)
   const recoverFolderSave = async () => {
     if (saveRecoveryLabel === "Check Cloud") {
       await session.retryFolderScope()
@@ -1462,7 +1463,9 @@ function CloudProjectsAccount({
                                 foldersId,
                                 undefined,
                                 async () => {
-                                  await session.setSavedProject(value, groupId, false)
+                                  await session.stopSavedProject(value, groupId, undefined, {
+                                    reportSharedError: true,
+                                  })
                                 },
                               )
                             }}
@@ -1539,9 +1542,9 @@ function CloudProjectsAccount({
                   type="button"
                   className="ui-push-button min-h-8 aria-disabled:opacity-50"
                   aria-describedby={folderWarningId}
-                  aria-disabled={syncActionBusy || undefined}
+                  aria-disabled={projects?.retrying || undefined}
                   onClick={(event) => {
-                    if (syncActionBusy) return
+                    if (projects?.retrying) return
                     void changeFolderWithFocus(
                       event.currentTarget,
                       foldersId,
@@ -1589,7 +1592,7 @@ function CloudProjectsAccount({
                 : null
               : (team.recoveryRequiredCount ?? 0) > 0
                 ? localRecoveryError
-                : (uploadErrors[savedUploadDisplayState(team)] ??
+                : (savedUploadError(team) ??
                   (team.fencedCount > 0
                     ? uploadErrors.fenced
                     : team.interruptedCount > 0
@@ -1695,16 +1698,16 @@ function CloudProjectsAccount({
           )}
       </div>
       <footer className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-4 border-t border-separator px-4 py-2 type-footnote text-label-secondary">
-        <CloudSyncActivity message={footerStatus} active={syncWorking && !syncError} />
+        <CloudSyncActivity message={footerStatus} active={syncWorking && !showIdleSyncStatus} />
         {(!unifiedFolders || hasSavedPolicy || checkFoldersInPrimary || saveRecovery) && (
           <button
             type="button"
             className="ui-push-button min-h-8 min-w-28 gap-1 enabled:bg-accent-fill enabled:text-white enabled:hover:bg-accent-hover disabled:bg-surface-tertiary disabled:text-label-secondary aria-disabled:opacity-50"
-            disabled={syncWorking || (primaryBlocked && !keepPrimaryFocusable)}
-            aria-disabled={(!syncWorking && keepPrimaryFocusable) || undefined}
-            aria-busy={syncWorking || undefined}
+            disabled={primaryBusy || (primaryBlocked && !keepPrimaryFocusable)}
+            aria-disabled={(!primaryBusy && keepPrimaryFocusable) || undefined}
+            aria-busy={primaryBusy || undefined}
             aria-describedby={
-              syncWorking
+              primaryBusy
                 ? undefined
                 : saveRecovery
                   ? uploadActionWarningId
@@ -1713,7 +1716,7 @@ function CloudProjectsAccount({
                     : undefined
             }
             aria-description={
-              syncWorking || saveRecovery || checkFoldersInPrimary
+              primaryBusy || saveRecovery || checkFoldersInPrimary
                 ? undefined
                 : move
                   ? "Apply the selected workspace change to this folder."
@@ -1724,7 +1727,7 @@ function CloudProjectsAccount({
                       : "Check saved folders for new or changed sessions."
             }
             onClick={(event) => {
-              if (syncActionBusy || syncWorking) return
+              if (syncActionBusy || primaryBusy) return
               if (checkFoldersInPrimary) {
                 void session.retryFolderScope()
               } else if (scanRetry && canRetryAction) {
@@ -1737,7 +1740,7 @@ function CloudProjectsAccount({
             }}
           >
             <span className="flex w-3.5 shrink-0 items-center justify-center" aria-hidden>
-              {syncWorking && <LoaderCircle size={13} className="motion-safe:animate-spin" />}
+              {primaryBusy && <LoaderCircle size={13} className="motion-safe:animate-spin" />}
             </span>
             <span>{primaryLabel}</span>
           </button>

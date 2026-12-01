@@ -1,8 +1,12 @@
-//! Schedule Cloud turns without holding the blocking permit between turns.
+//! Schedule Cloud turns without holding the sync worker between turns.
 
 use super::{emit_status, turn_team_workspace};
 use crate::{
-    cloud::{Controller, emit_snapshot, ensure_cloud_setup, snapshot, work::Priority},
+    cloud::{
+        Controller, emit_snapshot,
+        engine::{RequestAuthority, SharedEngine},
+        ensure_cloud_setup, snapshot,
+    },
     store::Store,
 };
 use std::{sync::atomic::Ordering, time::Duration};
@@ -13,7 +17,7 @@ const DISCOVERY_CONTINUATION_DELAY: Duration = Duration::from_millis(50);
 const SYNC_TICK_DELAY: Duration = Duration::from_secs(2);
 
 /// Start once from Cloud initialization, regardless of renderer lifetime.
-/// Busy turns wait for the next regular tick or control change.
+/// Wait for the previous turn before requesting another.
 pub(in crate::cloud) fn start(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut next_tick = Instant::now() + SYNC_TICK_DELAY;
@@ -25,10 +29,8 @@ pub(in crate::cloud) fn start(app: AppHandle) {
             let content_generation = controller.sync.generation.load(Ordering::Acquire);
             let worker_app = app.clone();
             continue_discovery = controller
-                .blocking
-                .run(Priority::Normal, move || {
-                    run_tick(&worker_app, regular_tick, content_generation)
-                })
+                .sync_work
+                .run(move || run_tick(&worker_app, regular_tick, content_generation))
                 .await
                 .unwrap_or(false);
             if regular_tick {
@@ -48,14 +50,12 @@ async fn wait_for_sync_tick(wake: &Notify, next_tick: Instant, continue_discover
     }
 }
 
-/// Run under the shared Cloud permit. A discovery tick skips runners that did
+/// Run under the sync worker permit. A discovery tick skips runners that did
 /// not advance an OpenCode slice. Return whether there is another ready slice.
 fn run_tick(app: &AppHandle, regular_tick: bool, content_generation: u64) -> Result<bool, String> {
     let controller = app.state::<Controller>();
-    let mut engine = controller
-        .engine
-        .lock()
-        .map_err(|_| "Cloud is unavailable.")?;
+    let account_generation = controller.account_generation.load(Ordering::Acquire);
+    let mut engine = SharedEngine::new(&controller.engine, account_generation);
     let mut runner = controller
         .sync
         .runner
@@ -63,8 +63,9 @@ fn run_tick(app: &AppHandle, regular_tick: bool, content_generation: u64) -> Res
         .map_err(|_| "Cloud sync is unavailable.")?;
     let store = app.state::<Store>();
     let setup_failed = ensure_cloud_setup(&controller.setup_ready, &store).is_err();
-    let account_generation = controller.account_generation.load(Ordering::Acquire);
-    let engine_generation = engine.generation;
+    let engine_generation = engine
+        .with_engine(|engine| engine.generation)
+        .map_err(|_| "Cloud is unavailable.")?;
     let current = || {
         controller.account_generation.load(Ordering::Acquire) == account_generation
             && controller.sync.generation.load(Ordering::Acquire) == content_generation
@@ -101,20 +102,21 @@ fn run_tick(app: &AppHandle, regular_tick: bool, content_generation: u64) -> Res
                 )
                 .is_err();
         if current() {
-            runner.report_status(
-                &store,
-                &mut host,
-                &engine,
-                failed,
-                &account_current,
-                |status| {
+            let value =
+                runner.report_status(&store, &mut host, &engine, failed, &account_current, |_| {});
+            engine
+                .with_engine(|engine| {
+                    if !current() {
+                        return;
+                    }
                     emit_status(
                         app,
-                        status.with_device_upload_enabled(matches!(device_enabled, Ok(true))),
+                        account_generation,
+                        value.with_device_upload_enabled(matches!(device_enabled, Ok(true))),
                     );
-                },
-            );
-            emit_snapshot(app, snapshot(app, &engine));
+                    emit_snapshot(app, snapshot(app, engine));
+                })
+                .map_err(|_| "Cloud is unavailable.")?;
         }
         personal_continues = !failed && runner.discovery_continuation_due();
     }

@@ -33,7 +33,7 @@ const CONNECTION_PENDING_KEY: &str = "internal:smartChecksConnectionChangePendin
 const CONNECTION_REMOVAL_KEY: &str = "internal:smartChecksCredentialRemovalPendingV1";
 pub(crate) const AVAILABILITY_EVENT: &str = "checks:availability-changed";
 static CREDENTIAL_CHANGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-static CHECK_CHANGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static CHECK_CHANGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static STARTUP_ERRORS: StartupErrors = StartupErrors::new();
 #[cfg(test)]
 static STARTUP_ERROR: &std::sync::Mutex<Option<&'static str>> = &STARTUP_ERRORS.unbound;
@@ -968,14 +968,33 @@ fn restore_selected_connection(
     Ok(())
 }
 
+/// Wait before taking a blocking worker. Keep the guard with the operation so
+/// a dropped IPC request cannot let another operation overtake it.
+async fn run_settings_operation<T: Send + 'static>(
+    lock: &'static tokio::sync::Mutex<()>,
+    operation: impl FnOnce() -> Result<T, &'static str> + Send + 'static,
+) -> Result<T, String> {
+    let guard = lock.lock().await;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
+        operation()
+    })
+    .await
+    .map_err(|_| "Check settings are unavailable.".to_owned())?
+    .map_err(str::to_owned)
+}
+
 #[tauri::command]
 pub(crate) async fn get_system_one_settings(
     window: WebviewWindow,
     store: tauri::State<'_, Store>,
 ) -> Result<SystemOneSettings, String> {
     checks_settings_window(&window).map_err(str::to_owned)?;
-    let _change = CREDENTIAL_CHANGE.lock().await;
-    operation::settings_snapshot(&store).map_err(str::to_owned)
+    let store = store.inner().clone();
+    run_settings_operation(&CREDENTIAL_CHANGE, move || {
+        operation::settings_snapshot(&store)
+    })
+    .await
 }
 
 fn ollama_model_lookup_client(
@@ -1001,11 +1020,12 @@ pub(crate) async fn list_ollama_models(
     draft: SystemOneDraft,
 ) -> Result<Vec<crate::jev_ollama::InstalledOllamaModel>, String> {
     checks_settings_window(&window).map_err(str::to_owned)?;
-    let client = {
-        let _change = CREDENTIAL_CHANGE.lock().await;
-        ensure_no_pending_credential_change(&window.state::<Store>()).map_err(str::to_owned)?;
-        ollama_model_lookup_client(draft, &SystemCredentialVault).map_err(str::to_owned)?
-    };
+    let store = window.state::<Store>().inner().clone();
+    let client = run_settings_operation(&CREDENTIAL_CHANGE, move || {
+        ensure_no_pending_credential_change(&store)?;
+        ollama_model_lookup_client(draft, &SystemCredentialVault)
+    })
+    .await?;
     client.list_installed_models().await.map_err(|error| {
         match error {
             crate::jev_ollama::OllamaError::AuthenticationRejected => "Ollama rejected the credential. Update it and find models again.",
@@ -1023,14 +1043,15 @@ pub(crate) async fn test_system_one_connection(
     checks_settings_window(&window).map_err(str::to_owned)?;
     draft.connection.revision = 1;
     let provider = draft.connection.provider;
+    let store = window.state::<Store>().inner().clone();
     let result = async {
-        {
-            let _change = CREDENTIAL_CHANGE.lock().await;
-            ensure_no_pending_credential_change(&window.state::<Store>()).map_err(str::to_owned)?;
+        let draft = run_settings_operation(&CREDENTIAL_CHANGE, move || {
+            ensure_no_pending_credential_change(&store)?;
             draft.credential =
-                resolve_credential(&draft.connection, draft.credential, &SystemCredentialVault)
-                    .map_err(str::to_owned)?;
-        }
+                resolve_credential(&draft.connection, draft.credential, &SystemCredentialVault)?;
+            Ok(draft)
+        })
+        .await?;
         test_connection(draft).await
     }
     .await;
@@ -1160,18 +1181,20 @@ pub(crate) async fn save_system_one_connection(
     request_id: String,
 ) -> Result<SystemOneSettings, String> {
     checks_settings_window(&window).map_err(str::to_owned)?;
-    let _change = CREDENTIAL_CHANGE.lock().await;
-    let result = lifecycle::save_connection_recording(
-        &app.state::<Store>(),
-        &app.state::<WorkerHandle>(),
-        draft,
-        intent,
-        &request_id,
-        &SystemCredentialVault,
-        |event| crate::analytics::record_model_check_lifecycle(&app, event),
-    );
-    changed(&app);
-    result.map_err(str::to_owned)
+    run_settings_operation(&CREDENTIAL_CHANGE, move || {
+        let result = lifecycle::save_connection_recording(
+            &app.state::<Store>(),
+            &app.state::<WorkerHandle>(),
+            draft,
+            intent,
+            &request_id,
+            &SystemCredentialVault,
+            |event| crate::analytics::record_model_check_lifecycle(&app, event),
+        );
+        changed(&app);
+        result
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1181,16 +1204,18 @@ pub(crate) async fn switch_system_one_connection(
     connection_id: String,
 ) -> Result<SystemOneSettings, String> {
     checks_settings_window(&window).map_err(str::to_owned)?;
-    let _change = CREDENTIAL_CHANGE.lock().await;
-    let result = lifecycle::switch_connection_recording(
-        &app.state::<Store>(),
-        &app.state::<WorkerHandle>(),
-        &connection_id,
-        &SystemCredentialVault,
-        |event| crate::analytics::record_model_check_lifecycle(&app, event),
-    );
-    changed(&app);
-    result.map_err(str::to_owned)
+    run_settings_operation(&CREDENTIAL_CHANGE, move || {
+        let result = lifecycle::switch_connection_recording(
+            &app.state::<Store>(),
+            &app.state::<WorkerHandle>(),
+            &connection_id,
+            &SystemCredentialVault,
+            |event| crate::analytics::record_model_check_lifecycle(&app, event),
+        );
+        changed(&app);
+        result
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1201,17 +1226,19 @@ pub(crate) async fn remove_system_one_connection(
     revision: u64,
 ) -> Result<SystemOneSettings, String> {
     checks_settings_window(&window).map_err(str::to_owned)?;
-    let _change = CREDENTIAL_CHANGE.lock().await;
-    let result = lifecycle::remove_connection_recording(
-        &app.state::<Store>(),
-        &app.state::<WorkerHandle>(),
-        &connection_id,
-        revision,
-        &SystemCredentialVault,
-        |event| crate::analytics::record_model_check_lifecycle(&app, event),
-    );
-    changed(&app);
-    result.map_err(str::to_owned)
+    run_settings_operation(&CREDENTIAL_CHANGE, move || {
+        let result = lifecycle::remove_connection_recording(
+            &app.state::<Store>(),
+            &app.state::<WorkerHandle>(),
+            &connection_id,
+            revision,
+            &SystemCredentialVault,
+            |event| crate::analytics::record_model_check_lifecycle(&app, event),
+        );
+        changed(&app);
+        result
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1221,16 +1248,18 @@ pub(crate) async fn retry_system_one_connection_operation(
     operation_id: String,
 ) -> Result<operation::OperationResult, String> {
     checks_settings_window(&window).map_err(str::to_owned)?;
-    let _change = CREDENTIAL_CHANGE.lock().await;
-    let result = operation::retry_recording(
-        &app.state::<Store>(),
-        &app.state::<WorkerHandle>(),
-        &operation_id,
-        &SystemCredentialVault,
-        |event| crate::analytics::record_model_check_lifecycle(&app, event),
-    );
-    changed(&app);
-    result.map_err(str::to_owned)
+    run_settings_operation(&CREDENTIAL_CHANGE, move || {
+        let result = operation::retry_recording(
+            &app.state::<Store>(),
+            &app.state::<WorkerHandle>(),
+            &operation_id,
+            &SystemCredentialVault,
+            |event| crate::analytics::record_model_check_lifecycle(&app, event),
+        );
+        changed(&app);
+        result
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -1251,12 +1280,13 @@ pub(crate) async fn refresh_system_one_limits(
 ) -> Result<antiburn_local::analysis::jev::capabilities::ModelCapabilities, String> {
     checks_settings_window(&window).map_err(str::to_owned)?;
     connection.revision = 1;
-    let credential = {
-        let _change = CREDENTIAL_CHANGE.lock().await;
-        ensure_no_pending_credential_change(&window.state::<Store>()).map_err(str::to_owned)?;
-        resolve_credential(&connection, credential, &SystemCredentialVault)
-            .map_err(str::to_owned)?
-    };
+    let store = window.state::<Store>().inner().clone();
+    let (connection, credential) = run_settings_operation(&CREDENTIAL_CHANGE, move || {
+        ensure_no_pending_credential_change(&store)?;
+        let credential = resolve_credential(&connection, credential, &SystemCredentialVault)?;
+        Ok((connection, credential))
+    })
+    .await?;
     refresh_limits(connection, credential).await
 }
 
@@ -1290,33 +1320,31 @@ pub(crate) async fn remove_system_one_credential(
     connection_id: String,
 ) -> Result<(), String> {
     checks_settings_window(&window).map_err(str::to_owned)?;
-    let _change = CREDENTIAL_CHANGE.lock().await;
-    let store = app.state::<Store>();
-    let active_impacted = profiles(&store)
-        .map_err(str::to_owned)?
-        .active_id
-        .as_deref()
-        == Some(&connection_id);
-    let result = remove_connection_credential(
-        &store,
-        &app.state::<WorkerHandle>(),
-        &connection_id,
-        &SystemCredentialVault,
-    );
-    if result.is_ok() && active_impacted {
-        STARTUP_ERRORS.set_unbound(None);
-    }
-    if let Ok(Some(provider)) = &result {
-        crate::analytics::record_model_check_lifecycle(
-            &app,
-            crate::analytics::event::ModelCheckLifecycle::ProviderSetup {
-                provider: (*provider).into(),
-                outcome: crate::analytics::event::ProviderSetupOutcome::CredentialRemoved,
-            },
+    run_settings_operation(&CREDENTIAL_CHANGE, move || {
+        let store = app.state::<Store>();
+        let active_impacted = profiles(&store)?.active_id.as_deref() == Some(&connection_id);
+        let result = remove_connection_credential(
+            &store,
+            &app.state::<WorkerHandle>(),
+            &connection_id,
+            &SystemCredentialVault,
         );
-    }
-    changed(&app);
-    result.map(|_| ()).map_err(str::to_owned)
+        if result.is_ok() && active_impacted {
+            STARTUP_ERRORS.set_unbound(None);
+        }
+        if let Ok(Some(provider)) = &result {
+            crate::analytics::record_model_check_lifecycle(
+                &app,
+                crate::analytics::event::ModelCheckLifecycle::ProviderSetup {
+                    provider: (*provider).into(),
+                    outcome: crate::analytics::event::ProviderSetupOutcome::CredentialRemoved,
+                },
+            );
+        }
+        changed(&app);
+        result.map(|_| ())
+    })
+    .await
 }
 
 fn remove_connection_credential(
@@ -1604,47 +1632,55 @@ pub(crate) async fn set_smart_burn_checks_enabled(
 }
 
 #[tauri::command]
-pub(crate) fn get_check_availability(app: AppHandle) -> Result<CheckAvailability, String> {
-    availability(&app).map_err(str::to_owned)
+pub(crate) async fn get_check_availability(app: AppHandle) -> Result<CheckAvailability, String> {
+    run_settings_operation(&CHECK_CHANGE, move || availability(&app)).await
 }
 
 #[tauri::command]
-pub(crate) fn set_check_enabled(
+pub(crate) async fn set_check_enabled(
     app: AppHandle,
     window: WebviewWindow,
     detector: BurnCheckDetectorId,
     enabled: bool,
 ) -> Result<CheckAvailability, String> {
     checks_settings_window(&window).map_err(str::to_owned)?;
-    let _change = CHECK_CHANGE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    run_settings_operation(&CHECK_CHANGE, move || {
+        set_check_preference(&app, detector, enabled)
+    })
+    .await
+}
+
+fn set_check_preference(
+    app: &AppHandle,
+    detector: BurnCheckDetectorId,
+    enabled: bool,
+) -> Result<CheckAvailability, &'static str> {
     let detector = DetectorId::from(detector);
     let store = app.state::<Store>();
     if store
         .check_enabled(detector)
-        .map_err(|_| "Could not read the check preference.".to_owned())?
+        .map_err(|_| "Could not read the check preference.")?
         == enabled
     {
-        return availability(&app).map_err(str::to_owned);
+        return availability(app);
     }
     let changed_preference = store
         .set_check_enabled(detector, enabled)
-        .map_err(|_| "Could not save the check preference.".to_owned())?;
+        .map_err(|_| "Could not save the check preference.")?;
     if !changed_preference {
-        return availability(&app).map_err(str::to_owned);
+        return availability(app);
     }
     app.state::<crate::insights_ipc::InsightsController>()
         .cancel();
     crate::session_lifecycle::report(
-        &app,
+        app,
         crate::session_lifecycle::SyncObservation::IndexChanged {
             reason: crate::session_lifecycle::IndexChangeReason::Invalidated,
         },
     );
-    changed(&app);
-    crate::analytics::record_check_enablement_saved(&app, detector, enabled);
-    availability(&app).map_err(str::to_owned)
+    changed(app);
+    crate::analytics::record_check_enablement_saved(app, detector, enabled);
+    availability(app)
 }
 
 fn resume_after_key_save(was_enabled: bool, replacing: bool, was_configured: bool) -> bool {

@@ -64,19 +64,17 @@ fn cloud_startup_and_onboarding_prereads_use_the_worker_boundary() {
         .unwrap()
         .0;
     assert!(
-        begin.find("work.run(Priority::Normal").unwrap()
-            < begin.find("claim_browser_attempt(").unwrap()
+        begin.find("work.run(move ||").unwrap() < begin.find("claim_browser_attempt(").unwrap()
     );
     assert!(
-        begin.find("let expected_generation =").unwrap()
-            < begin.find("work.run(Priority::Normal").unwrap()
+        begin.find("let expected_generation =").unwrap() < begin.find("work.run(move ||").unwrap()
     );
     assert!(!begin.contains("fetch_add("));
     let preread = source
         .split_once("pub(crate) async fn onboarding_requires_cancel(")
         .unwrap()
         .1;
-    let admission = preread.find("work.run(Priority::Cleanup").unwrap();
+    let admission = preread.find("work.run(move ||").unwrap();
     let read = preread.find(".onboarding_state()").unwrap();
     assert!(admission < read);
     let commands = include_str!("../commands/mod.rs");
@@ -191,6 +189,7 @@ struct FakeTransport {
     on_exchange: Option<Arc<dyn Fn() + Send + Sync>>,
     on_session: Option<Arc<dyn Fn() + Send + Sync>>,
     on_revoke: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_workspaces: Option<Arc<dyn Fn() + Send + Sync>>,
     returned_session: Mutex<Option<Session>>,
     returned_workspaces: Mutex<Option<Vec<Workspace>>>,
     workspace_failure: Mutex<Option<Failure>>,
@@ -278,7 +277,11 @@ impl Transport for Arc<FakeTransport> {
         Ok(())
     }
     fn workspaces(&self, _: &Config, _: &str) -> Result<Vec<EligibleWorkspace>, Failure> {
-        if let Some(failure) = *self.workspace_failure.lock().unwrap() {
+        let failure = *self.workspace_failure.lock().unwrap();
+        if let Some(action) = &self.on_workspaces {
+            action();
+        }
+        if let Some(failure) = failure {
             return Err(failure);
         }
         Ok(self
@@ -296,6 +299,56 @@ impl Transport for Arc<FakeTransport> {
             })
             .collect())
     }
+}
+
+#[test]
+fn cloud_slow_workspace_reply_cannot_block_another_read_or_clear_rotated_access() {
+    let mut fixture = Fixture::new();
+    let (started, start) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let wait = Mutex::new(Some(wait));
+    let armed = Arc::new(AtomicBool::new(false));
+    let started_read = armed.clone();
+    fixture.transport = Arc::new(FakeTransport {
+        on_workspaces: Some(Arc::new(move || {
+            if !started_read.load(Ordering::Acquire) {
+                return;
+            }
+            let wait = wait.lock().unwrap().take();
+            if let Some(wait) = wait {
+                started.send(()).unwrap();
+                wait.recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+            }
+        })),
+        ..FakeTransport::default()
+    });
+    fixture.engine = fixture.reopen();
+    fixture.sign_in();
+    *fixture.transport.workspace_failure.lock().unwrap() = Some(Failure::ReauthRequired);
+    armed.store(true, Ordering::Release);
+    let engine = Mutex::new(fixture.engine);
+    let binding = DestinationBinding {
+        account_id: session().user.id,
+        destination_id: session().workspace.id,
+    };
+    std::thread::scope(|scope| {
+        let old =
+            scope.spawn(|| SharedEngine::new(&engine, 0).eligible_workspaces(&binding, &|| true));
+        start
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        *fixture.transport.workspace_failure.lock().unwrap() = None;
+        engine.lock().unwrap().refresh(145, || true).unwrap();
+        let new = SharedEngine::new(&engine, 0)
+            .eligible_workspaces(&binding, &|| true)
+            .unwrap();
+        assert_eq!(new[0].workspace.id, binding.destination_id);
+        release.send(()).unwrap();
+        assert!(matches!(old.join().unwrap(), Err(Failure::Cancelled)));
+        assert!(engine.lock().unwrap().session().is_some());
+        assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 2);
+    });
 }
 
 #[test]
@@ -482,54 +535,6 @@ impl Fixture {
     }
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn cloud_busy_begin_preserves_the_pending_attempt_and_its_callback() {
-    let work = BlockingWork::default();
-    let running = work.clone();
-    let generation = Arc::new(AtomicU64::new(7));
-    let active_generation = generation.clone();
-    let (started, start) = tokio::sync::oneshot::channel();
-    let (release, wait) = std::sync::mpsc::channel();
-    let first = tokio::spawn(async move {
-        running
-            .run(Priority::Normal, move || {
-                let mut fixture = Fixture::new();
-                let (_, _listener, attempt) = fixture.engine.begin(100, 7).unwrap();
-                started.send(()).unwrap();
-                wait.recv_timeout(std::time::Duration::from_secs(5))
-                    .map_err(|_| "test release".to_owned())?;
-                assert_eq!(active_generation.load(Ordering::Acquire), 7);
-                assert_eq!(
-                    fixture.engine.attempt.as_ref().unwrap().epoch,
-                    attempt.epoch
-                );
-                fixture
-                    .engine
-                    .callback(
-                        &attempt,
-                        auth::Callback::Code("synthetic-code".into()),
-                        101,
-                        || active_generation.load(Ordering::Acquire) == 7,
-                    )
-                    .unwrap();
-                assert!(fixture.engine.session().is_some());
-                Ok(())
-            })
-            .await
-    });
-    start.await.unwrap();
-    assert_eq!(
-        work.run(Priority::Normal, move || {
-            generation.fetch_add(1, Ordering::AcqRel);
-            Ok(())
-        })
-        .await,
-        Err(work::BUSY.into())
-    );
-    release.send(()).unwrap();
-    first.await.unwrap().unwrap();
-}
-
 #[test]
 fn cloud_pkce_matches_rfc7636() {
     assert_eq!(
@@ -545,13 +550,6 @@ fn cloud_configuration_pins_public_routes_and_rejects_noncanonical_inputs() {
     assert_eq!(
         config().authorization.as_str(),
         "https://api.example/devices/authorize/account"
-    );
-    assert_eq!(
-        Config::parse("https://issuer.example", "https://api.example")
-            .unwrap()
-            .desktop_setup
-            .as_str(),
-        "https://api.example/v1/devices/setup"
     );
     assert_eq!(
         config().session.as_str(),
@@ -1240,6 +1238,49 @@ fn offer_session_access_update(fixture: &Fixture, account_id: &str) {
     replacement.grant_id = grant_id.into();
     replacement.scope = scope.into();
     *fixture.transport.returned_session.lock().unwrap() = Some(replacement);
+}
+
+#[test]
+fn cloud_folder_draft_rejects_grant_replaced_after_destination_check() {
+    let mut fixture = Fixture::new();
+    fixture.sign_in();
+    let original = fixture.engine.session().unwrap();
+    let binding = DestinationBinding {
+        account_id: original.user.id.clone(),
+        destination_id: original.workspace.id.clone(),
+    };
+    let expected_grant = DraftGrantBinding {
+        grant_id: original.grant_id.clone(),
+        grant_expires_at: original.expires_at,
+    };
+    assert!(
+        fixture
+            .engine
+            .eligible_workspaces(&binding, &|| true)
+            .is_ok()
+    );
+    let attempt = begin_session_access_update(&mut fixture);
+    offer_session_access_update(&fixture, &binding.account_id);
+    return_session_access_update(&mut fixture, &attempt).unwrap();
+
+    let current = fixture.engine.session().unwrap();
+    assert!(binding.matches(current));
+    assert!(validate_draft_grant(current, Some(&expected_grant), true).is_err());
+    assert!(validate_draft_grant(current, None, true).is_err());
+    assert!(validate_draft_grant(current, None, false).is_ok());
+
+    fixture
+        .engine
+        .eligible_workspaces(&binding, &|| true)
+        .unwrap();
+    let current = fixture.engine.session().unwrap();
+    let mut refreshed_grant = DraftGrantBinding {
+        grant_id: current.grant_id.clone(),
+        grant_expires_at: current.expires_at,
+    };
+    assert!(validate_draft_grant(current, Some(&refreshed_grant), true).is_ok());
+    refreshed_grant.grant_expires_at -= 1;
+    assert!(validate_draft_grant(current, Some(&refreshed_grant), true).is_err());
 }
 
 #[test]

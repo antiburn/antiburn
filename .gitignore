@@ -33,5 +33,6 @@ node_modules
 !/.aislop/config.yml
 
 /worktrees
+/apps/cli/target-sidecar/
 /apps/desktop/src-tauri/cli-payload/
 /apps/desktop/src-tauri/resources/agent-integrations/payload/

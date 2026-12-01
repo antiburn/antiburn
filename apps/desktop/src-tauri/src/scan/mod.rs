@@ -902,16 +902,17 @@ pub fn spawn_scheduler(app: &AppHandle) -> tauri::async_runtime::JoinHandle<()> 
                     );
                     overflowed = true;
                 } else {
-                    let work = scoped::classify_burst(&burst.paths, &home, &|source_labels| {
-                        store
-                            .native_file_session_activity_keys(source_labels)
-                            .unwrap_or_default()
-                    });
-                    // Before any floor or describe: this is the realtime
-                    // path to the lifecycle bus. The wait is for inbox room
-                    // only; no store guard is held across it.
-                    report_touched(&app, &store, &mut ledger, &work).await;
-                    pending_work.merge(work);
+                    match scoped::classify_store_burst(&store, home, burst.paths).await {
+                        Ok(work) => {
+                            // Report the touch before a floor or describe can delay it.
+                            report_touched(&app, &store, &mut ledger, &work).await;
+                            pending_work.merge(work);
+                        }
+                        Err(error) => {
+                            ::tracing::warn!(event = "scan_burst_classification_failed", %error);
+                            overflowed = true;
+                        }
+                    }
                 }
             }
 
@@ -1482,12 +1483,15 @@ async fn pass(
     // A history pass must not move them either, because it covers a wider
     // window than the row shows.
     let full_pass = progress_pass(trigger, scope);
-    let write_fence = store.capture_destructive_write_epoch();
     let since_secs = history_retention
         .and_then(|days| history::window_secs(days, now))
         .unwrap_or(CURRENT_WINDOW_SECS);
 
-    let repository_policy = store.repository_policy_snapshot()?;
+    let (write_fence, repository_policy) = store_task(&store, |store| {
+        let fence = store.capture_destructive_write_epoch();
+        Ok((fence, store.repository_policy_snapshot()?))
+    })
+    .await?;
     let include_non_repo_folders = store.settings_snapshot().include_non_repo_folders;
     let home = home_dir().unwrap_or_default();
 
@@ -1557,13 +1561,15 @@ async fn pass(
 
     // Keep the last discovery totals when a retry pass checks a subset.
     if !matches!(trigger, ScanTrigger::SourceRefresh { .. }) {
-        for (agent, seen, cursor) in per_agent_totals(records) {
-            checked(
-                app,
-                "The scan bookkeeping",
-                store.record_agent_scan(&agent, cursor, seen),
-            )?;
-        }
+        let totals = per_agent_totals(records);
+        let saved = store_task(&store, move |store| {
+            for (agent, seen, cursor) in totals {
+                store.record_agent_scan(&agent, cursor, seen)?;
+            }
+            Ok(())
+        })
+        .await;
+        checked(app, "The scan bookkeeping", saved)?;
     }
 
     Ok(PassSummary {
@@ -1589,7 +1595,11 @@ async fn report_touched(
     let activity_keys = work.sessions.iter().cloned().collect::<Vec<_>>();
     // Read only identity evidence before awaiting any report. A failed lookup reports
     // no keyed touch. Later checked writes can report storage-health failures.
-    let identities = match store.session_keys_for_activity_keys(&activity_keys) {
+    let identities = match store_task(store, move |store| {
+        store.session_keys_for_activity_keys(&activity_keys)
+    })
+    .await
+    {
         Ok(identities) => Some(identities),
         Err(error) => {
             ::tracing::warn!(event = "scan_touch_lookup_failed", error = %error);
@@ -1804,6 +1814,7 @@ struct Described {
     superseded_project_deferrals: Option<HashSet<SessionKey>>,
 }
 
+#[derive(Clone)]
 enum AdmissionIo {
     App(AppHandle),
     #[cfg(test)]
@@ -1872,6 +1883,16 @@ impl AdmissionIo {
         })
         .await;
     }
+}
+
+/// Await one store operation without blocking an async worker. The scan owner
+/// awaits writes in order before it reports their results.
+async fn store_task<T: Send + 'static>(
+    store: &Store,
+    operation: impl FnOnce(Store) -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    let store = store.clone();
+    tokio::task::spawn_blocking(move || operation(store)).await?
 }
 
 /// Tell if a session source that the evidence worker reported as missing is
@@ -1951,22 +1972,20 @@ async fn source_is_available(source: &SessionSource, record: &SessionRecord) -> 
         Some(RawSource::CopilotCliBundle { events_path, .. }) => vec![events_path],
         _ => return false,
     };
-    for path in paths {
-        if !tokio::fs::metadata(path)
-            .await
-            .is_ok_and(|metadata| metadata.is_file())
-        {
-            return false;
-        }
-    }
-    true
+    tokio::task::spawn_blocking(move || {
+        paths
+            .iter()
+            .all(|path| std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()))
+    })
+    .await
+    .unwrap_or(false)
 }
 
 struct IncrementalAdmission<'a> {
     io: AdmissionIo,
     store: &'a Store,
     previous_records: std::collections::HashMap<SessionActivityKey, SessionRecord>,
-    evidence_agents: Vec<&'a str>,
+    evidence_agents: Vec<&'static str>,
     write_fence: u64,
     error: Option<anyhow::Error>,
     outcomes: std::collections::HashMap<SessionKey, AttemptOutcome>,
@@ -2003,7 +2022,7 @@ impl IncrementalAdmission<'_> {
     #[cfg(test)]
     async fn commit(
         &mut self,
-        guard: &SessionWriteGuard,
+        guard: &Arc<SessionWriteGuard>,
         record: &SessionRecord,
         changed: bool,
     ) -> bool {
@@ -2014,19 +2033,29 @@ impl IncrementalAdmission<'_> {
 
     async fn commit_with_incarnation(
         &mut self,
-        guard: &SessionWriteGuard,
+        guard: &Arc<SessionWriteGuard>,
         record: &SessionRecord,
         changed: bool,
         source: Option<&SessionSource>,
     ) -> Option<crate::store::Incarnation> {
         self.outcomes
             .insert(record.key.clone(), AttemptOutcome::Failed);
-        if self.io.cancelled() || self.store.capture_destructive_write_epoch() != self.write_fence {
+        if self.io.cancelled() {
             return None;
         }
-        let keys = [record.key.clone()];
-        let was_missing = match self.store.sessions_with_missing_source_for(&keys) {
-            Ok(missing) => missing.contains(&record.key),
+        let key = record.key.clone();
+        let write_fence = self.write_fence;
+        let was_missing = match store_task(self.store, move |store| {
+            if store.capture_destructive_write_epoch() != write_fence {
+                return Ok(None);
+            }
+            let missing = store.sessions_with_missing_source_for(std::slice::from_ref(&key))?;
+            Ok(Some(missing.contains(&key)))
+        })
+        .await
+        {
+            Ok(Some(missing)) => missing,
+            Ok(None) => return None,
             Err(error) => {
                 self.fail(error);
                 return None;
@@ -2037,8 +2066,20 @@ impl IncrementalAdmission<'_> {
                 Some(source) => source_is_available(source, record).await,
                 None => false,
             };
+        if self.io.cancelled() {
+            return None;
+        }
+        let write_guard = Arc::clone(guard);
+        let io = self.io.clone();
         if !changed && !source_confirmed {
-            return match self.io.checked(self.store.accept_session_if_current(guard)) {
+            let accepted = store_task(self.store, move |store| {
+                if io.cancelled() {
+                    return Ok(false);
+                }
+                store.accept_session_if_current(&write_guard)
+            })
+            .await;
+            return match self.io.checked(accepted) {
                 Ok(true) => {
                     self.outcomes.insert(
                         record.key.clone(),
@@ -2053,33 +2094,39 @@ impl IncrementalAdmission<'_> {
                 }
             };
         }
-        let membership_added = match self.io.checked(self.store.session_presence_for_keys(&keys)) {
-            Ok((presence, _)) => presence.is_empty(),
+        let write_record = record.clone();
+        let evidence_agents = self.evidence_agents.clone();
+        let committed = store_task(self.store, move |store| {
+            if io.cancelled() {
+                return Ok(None);
+            }
+            let (presence, _) =
+                store.session_presence_for_keys(std::slice::from_ref(&write_record.key))?;
+            if io.cancelled() {
+                return Ok(None);
+            }
+            let outcome = if source_confirmed {
+                store.upsert_discovered_session_if_current(
+                    &write_guard,
+                    &write_record,
+                    &evidence_agents,
+                    true,
+                )
+            } else {
+                store.upsert_session_if_current(&write_guard, &write_record, &evidence_agents)
+            }?;
+            Ok(Some((presence.is_empty(), outcome)))
+        })
+        .await;
+        let (membership_added, outcome) = match self.io.checked(committed) {
+            Ok(Some(result)) => result,
+            Ok(None) => return None,
             Err(error) => {
                 self.fail(error);
                 return None;
             }
         };
-        let committed = if source_confirmed {
-            self.store.upsert_discovered_session_if_current(
-                guard,
-                record,
-                &self.evidence_agents,
-                true,
-            )
-        } else {
-            self.store
-                .upsert_session_if_current(guard, record, &self.evidence_agents)
-        };
-        let Some((incarnations, revision)) = (match self.io.checked(committed) {
-            Ok(SessionCommitOutcome::Upserted(result)) => Some(result),
-            Ok(SessionCommitOutcome::Deleted(_)) => None,
-            Ok(SessionCommitOutcome::Rejected(_)) => None,
-            Err(error) => {
-                self.fail(error);
-                return None;
-            }
-        }) else {
+        let SessionCommitOutcome::Upserted((incarnations, revision)) = outcome else {
             ::tracing::warn!(
                 event = "scan_incremental_commit_stale",
                 session_id = %record.key.session_id,
@@ -2116,13 +2163,22 @@ impl IncrementalAdmission<'_> {
         Some(incarnations[0].1)
     }
 
-    async fn delete_rejected(&mut self, guard: &SessionWriteGuard, key: &SessionKey) -> bool {
+    async fn delete_rejected(&mut self, guard: &Arc<SessionWriteGuard>, key: &SessionKey) -> bool {
         self.outcomes.insert(key.clone(), AttemptOutcome::Failed);
         if self.io.cancelled() {
             return false;
         }
-        match self.io.checked(self.store.delete_session_if_current(guard)) {
-            Ok(SessionCommitOutcome::Deleted(removed)) => {
+        let guard = Arc::clone(guard);
+        let io = self.io.clone();
+        let deleted = store_task(self.store, move |store| {
+            if io.cancelled() {
+                return Ok(None);
+            }
+            store.delete_session_if_current(&guard).map(Some)
+        })
+        .await;
+        match self.io.checked(deleted) {
+            Ok(Some(SessionCommitOutcome::Deleted(removed))) => {
                 if let Some((incarnation, revision)) = removed {
                     self.list_changed = true;
                     self.io.wake_workers();
@@ -2204,13 +2260,16 @@ async fn prepare_description_logs(
     Ok(prepared)
 }
 
+#[cfg(test)]
 fn session_write_guard(
     store: &Store,
     log: &SessionLog,
     key: &SessionKey,
     epoch: u64,
-) -> anyhow::Result<SessionWriteGuard> {
-    store.begin_session_write_for_source_at(epoch, key, &log.source_label(), &physical_source(log))
+) -> anyhow::Result<Arc<SessionWriteGuard>> {
+    store
+        .begin_session_write_for_source_at(epoch, key, &log.source_label(), &physical_source(log))
+        .map(Arc::new)
 }
 
 fn evidence_agents_for_scope(scope: &PassScope) -> Vec<&'static str> {
@@ -3148,7 +3207,12 @@ struct DescriptionQueueContext<'a> {
 
 #[cfg(test)]
 fn spawn_pending_descriptions(
-    set: &mut JoinSet<(SessionKey, DescribeOutcome, bool, Option<SessionWriteGuard>)>,
+    set: &mut JoinSet<(
+        SessionKey,
+        DescribeOutcome,
+        bool,
+        Option<Arc<SessionWriteGuard>>,
+    )>,
     in_flight: &mut std::collections::HashMap<SessionKey, tokio::task::Id>,
     pending: &mut Vec<DescriptionLog>,
     context: &DescriptionQueueContext<'_>,
@@ -3344,35 +3408,36 @@ async fn stat_activity_cursor(log: &SessionLog) -> Option<String> {
         return None;
     };
     let size = tokio::fs::metadata(path).await.ok()?.len();
-    let children = match log.agent_type {
-        AgentKind::Claude | AgentKind::Codex => {
-            Explorers::DISK
-                .list_subagents_for_transcript(&log.agent_type, path)
-                .await
-        }
-        _ => Vec::new(),
-    };
-    let mut child_sizes = Vec::with_capacity(children.len());
-    for child in &children {
-        let child_size = tokio::fs::metadata(child).await.ok().map(|meta| meta.len());
-        child_sizes.push((child.clone(), child_size));
-    }
-    source_activity_cursor(log.agent_type, path, size, child_sizes).await
+    let children = subagent_children_for(log).await;
+    source_activity_cursor(log.agent_type, path, size, &children).await
 }
 
-/// Include Claude delegation metadata without changing other agents' activity cursors.
+/// Stat the children and read Claude sidecars in one blocking task per parent.
+/// Keep the child order for Claude sidecars and the stored cursor format.
 async fn source_activity_cursor(
     agent: AgentKind,
     parent: &std::path::Path,
     size: u64,
-    children: Vec<(std::path::PathBuf, Option<u64>)>,
+    children: &[PathBuf],
 ) -> Option<String> {
-    let cursor = activity_cursor(parent, size, &children);
-    if agent != AgentKind::Claude || children.is_empty() {
-        return Some(cursor);
+    if children.is_empty() {
+        return Some(activity_cursor(parent, size, &[]));
     }
+    let parent = parent.to_path_buf();
+    let children = children.to_vec();
     tokio::task::spawn_blocking(move || {
-        let sidecars = children
+        let child_sizes = children
+            .into_iter()
+            .map(|path| {
+                let size = std::fs::metadata(&path).ok().map(|meta| meta.len());
+                (path, size)
+            })
+            .collect::<Vec<_>>();
+        let cursor = activity_cursor(&parent, size, &child_sizes);
+        if agent != AgentKind::Claude {
+            return Some(cursor);
+        }
+        let sidecars = child_sizes
             .iter()
             .map(|(path, _)| {
                 antiburn_local::discovery::source_version::claude_sidecar_fingerprint(path)
@@ -3432,12 +3497,7 @@ async fn semantic_activity_for_log(
         return (log.updated_at, "mtime".to_string(), String::new());
     };
 
-    let mut child_sizes = Vec::with_capacity(children.len());
-    for child in children {
-        let child_size = tokio::fs::metadata(child).await.ok().map(|meta| meta.len());
-        child_sizes.push((child.clone(), child_size));
-    }
-    let cursor = source_activity_cursor(log.agent_type, path, size, child_sizes)
+    let cursor = source_activity_cursor(log.agent_type, path, size, children)
         .await
         .unwrap_or_default();
 

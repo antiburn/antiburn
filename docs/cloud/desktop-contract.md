@@ -78,8 +78,11 @@ trailing slash. It must use HTTPS, or loopback HTTP in a build with debug
 assertions.
 **Open Cloud dashboard** opens the root of this origin in the system browser.
 An invalid or missing dashboard origin hides this shortcut. It does not
-change device approval or **Finish setup in browser**. Desktop opens setup
-through the configured resource origin.
+change device sign-in.
+
+Users can open invitations in their browser after sign-in. After joining a
+workspace, users signed in to a verified Personal workspace can select
+**Refresh workspaces** in **Settings > Sessions** to check current access.
 
 The explicit feature command also works for a debug build:
 
@@ -117,9 +120,11 @@ workspace. Reset permits a new connection without waiting for remote
 revocation. An unresolved team approval does not block Personal sign-in. An
 explicit browser denial does not need a reset.
 
-The browser must show the account, permitted actions, and device before the user
-approves the connection. The approved scope covers the first-party device
-connection only. It does not grant general API-client or third-party authorization.
+The user signs in through the browser. The browser may require work email
+verification and show matching workspace invitations before approval. It must
+show the account, permitted actions, and device before approval. The approved
+scope covers the first-party device connection only. It does not grant general
+API-client or third-party authorization.
 Token responses bind opaque credentials to an account grant, user,
 fixed grant deadline, scope, resource, and issuer. The session
 response supplies those same bindings, a nullable display name,
@@ -189,9 +194,13 @@ for each folder. With only Personal available, Desktop shows a folder switch.
 If workspace discovery is temporarily unavailable, Desktop retries while the
 folder pane is open. In Settings, choose **Check again** if Desktop could not
 read the account or verify its Personal workspace. This does not enable upload.
-Desktop checks for current destinations when the user selects **Continue**
-after sign-in. A signed-in user can also select **Refresh workspaces** in
-**Settings > Sessions**. Both actions use the same workspace list request.
+When the user selects **Continue to folders** after sign-in, Desktop checks
+destinations for the same account and grant before it shows folder choices.
+Desktop checks the grant again when saving the new step. If the list check
+fails or the grant changed, the user can retry with the same action while
+signed in. **Refresh workspaces** is available in **Settings > Sessions**
+when the user is signed in to a verified Personal workspace. Both actions
+use the same workspace list request.
 They do not issue a grant or change consent.
 A workspace list response of `401` clears cached access and asks the user to
 sign in again. It does not revoke the saved grant. A `403` tells the user that
@@ -206,25 +215,13 @@ back to Personal. An old workspace grant does not become an account grant.
 Sign in again to use the account flow. Old refresh proof can only sign out the
 grant it belongs to.
 
-### Browser workspace setup
+### Return to Desktop
 
-After the loopback listener validates an initial approval callback, the
-browser can select **Continue setup in browser**. Desktop exchanges the
-approval code without waiting for this action. If the browser page is closed,
-**Finish setup in browser** opens the same route after sign-in. The action is
-available in onboarding and in **Settings > Sessions**.
-
-Both actions open `GET /v1/devices/setup` on the configured resource origin.
-The service redirects the browser to `/desktop/setup` on its dashboard. The
-loopback page does not send its URL as the referrer. Neither action sends
-device proof, an email address, an invite token, or a redirect parameter.
-
-The dashboard verifies the work email and offers a matching workspace invite.
-Device approval does not wait for email verification or workspace admission.
-Desktop does not accept a browser assertion about membership. After the user
-returns and selects **Continue**, Desktop checks the current destinations with
-its existing device grant before it shows folder choices. This flow does not
-approve folders or turn on sync.
+The loopback page reports approval, denial, or an invalid return link. When it
+receives a valid approval, it asks the user to return to Desktop. Desktop
+confirms sign-in only after it exchanges the approval code, verifies the
+connection, and saves the refresh credential in the OS keyring. Desktop uses
+the workspace list, not the browser return, to determine eligible destinations.
 
 ## Credential and logout safety
 
@@ -269,18 +266,15 @@ them in memory. Only the OS keyring stores rotating refresh
 tokens. There is no plaintext or database fallback. The connection has a fixed
 one-year deadline. Refresh does not extend that deadline.
 
-A single Cloud blocking-work permit admits synchronous keyring, SQLite, source,
-state-file, and short HTTP operations before they enter Tokio's blocking pool.
-Ordinary requests fail clearly as busy without starting work. Cleanup waits
-asynchronously for the permit. Sign-out and browser cancellation invalidate
-their account or browser generation before waiting. A local reset invalidates
-late work only after it succeeds. A busy connection attempt
-does not invalidate the pending browser attempt. An admitted connection attempt
-cannot replace a newer cancellation while it waits for a blocking worker.
-An awaiting caller cannot release a permit still owned by running work.
-Cloud table initialization runs lazily in that worker before table access, not
-during UI startup. Failed initialization remains retryable and does not hide
-credential cleanup.
+Desktop bounds synchronous Cloud work before it enters Tokio's blocking pool.
+Workspace and folder reads can run while a save or scan is in progress.
+Credential changes and folder policy writes keep their required order.
+Sign-out and browser cancellation invalidate the earlier account or browser
+generation before waiting for cleanup. A request that has lost its account or
+browser attempt cannot replace newer state. A local reset invalidates late work
+after it succeeds. Cloud tables initialize before the first operation that
+needs them. A failed initialization can be retried and does not hide credential
+cleanup.
 
 Loopback accept, read, write, cancellation polling, and expiry use Tokio async I/O
 outside the controller mutex and blocking-work permit. The existing HTTP transport
@@ -366,13 +360,15 @@ storage limit. It also keeps accepted receipts and deletion markers for the
 same resource, account, and workspace.
 
 Sign-in, source access, and the legacy local **Upload sessions** preference do
-not grant upload consent. Use **Start syncing** to approve the first folder
-choices. Use **Sync now** to approve later choices in Settings. Onboarding can
-approve folders for more than one workspace in one action. Desktop saves each
-workspace separately and checks whether it saved the exact folders. A failed
-route stays selected for retry. Settings saves one workspace at a time.
-To change a verified saved folder's destination, choose the new workspace and
-select **Sync now**. Desktop removes the old rule before it approves the new one.
+not grant upload consent. In onboarding, choose where to sync each folder and
+select **Start syncing**. If you change a saved choice, select **Save folder
+changes**. Desktop saves each workspace separately and checks the exact
+folders in each result.
+Settings shows a change as soon as you confirm it. If Desktop cannot save it,
+Settings shows the last confirmed choice and what to do next. A failed
+onboarding choice stays selected for retry.
+To move a folder, choose and confirm the new workspace. Desktop removes the old
+rule before it approves the new one.
 This does not move sessions already in Cloud. The new rule may upload older local
 sessions. If Desktop confirms the removal but cannot save the new rule, the old
 rule stays off. Choose a workspace to start syncing the folder again.
@@ -411,9 +407,18 @@ The upgrade uses its current origin because the old rule did not store one.
 Desktop keeps the exact rule if an old exclusion or another workspace could
 conflict. The upgrade does not resume uploads or override a source exclusion.
 
+For a repository with a supported origin, Desktop checks up to 512 checkouts
+per Git worktree list for display. Entries Git marks as prunable do not count.
+The list limit does not block approval of a verified checkout or restrict
+which checkouts of that remote can sync under the saved rule.
+
 The project list uses cached local session metadata from all discovered agents.
-It can show projects for agents that cannot upload. By default, folder rows
-show indexed local sessions. For an approved row in one verified workspace,
+Within each page, Desktop checks folders with the latest indexed session
+activity first. For a repository, Desktop checks worktrees that contain
+recent session folders first. It uses Git's list order for worktrees without
+an activity hint. The list can also show projects for agents that cannot
+upload. By default, folder rows show indexed local sessions. For an approved
+row in one verified workspace,
 Settings can instead show `N sessions found` from sync discovery. That count
 includes only sessions assigned to the row's saved rules. It is not a total or
 a count of new uploads. A session without one verified rule does not add to a
@@ -529,18 +534,20 @@ saved bytes.
 ### Background sync and saved bytes
 
 **Start syncing** moves onboarding to completion without waiting for capture,
-transfer, or integrity acceptance. **Done** remains available while setup or
+transfer, or integrity acceptance. Saved folders count as selected. Starting
+again with only saved folders keeps their destinations and upload settings.
+**Done** remains available while setup or
 uploads are pending. Closing onboarding stops renderer observation, not the
 saved ongoing policy or desktop scheduler. Local tools setup remains
 independent of Cloud sync.
 
 Settings → Sessions shows the account, verified workspace count, device upload
 switch, folder choices, and a short sync status.
-Folder-read and saved-upload failures use brief messages, with recovery actions
-when available. Known blocked or interrupted work remains visible while other
-uploads run or the policy is paused.
-Errors use an inline alert rather than muted routine status. Jobs excluded by the
-current folder policy retain their bytes but do not count as current upload failures.
+Settings shows a brief inline message for failures that need attention. Offline
+uploads retry automatically. Settings shows their status without an alert. Blocked
+or interrupted work remains visible while other uploads run or uploads are paused.
+Jobs excluded by the current folder policy keep their bytes and do not count as
+current upload failures.
 
 While the first account and sync-status reads are pending, Settings shows skeletons
 for the content that depends on those reads. It announces one accessible
@@ -556,8 +563,10 @@ still publishes `storage_unavailable` when it cannot read saved files. Last-know
 values must match the current account, destination, and service.
 **Upload sessions to Antiburn Cloud** pauses or resumes uploads to every
 destination on this device. Before the first folder approval, Settings shows the
-folder choices without a device switch. The switch does not change folder
-approval or start a retry.
+folder choices without a device switch. The switch shows the requested choice
+while Desktop applies it. Pause stops new upload work as soon as Desktop
+receives the request. Resume uses the current connection and does not change
+folder approval or start a retry.
 Folder changes while the device is paused do not resume uploads. On upgrade,
 an old workspace pause starts the device switch off. The old workspace pause
 stays in force until that workspace is reviewed, because it can also mean the
@@ -575,16 +584,15 @@ The scan skips sessions when the accepted receipt matches their current version.
 Desktop keeps deletion markers, existing jobs and bytes, and upload retry delays.
 The scan does not resume paused uploads or retry failed jobs. Starting a scan
 does not confirm any uploads. While Desktop runs, scheduled sync continues with
-Settings closed. It skips matching receipts, reads sources in bounded pages,
-and uses one blocking Cloud worker. When it reaches the last discovery page, it
-sets the next discovery time 60 seconds ahead. After an
+Settings closed. It skips matching receipts and reads sources in bounded pages.
+When it reaches the last discovery page, it schedules the next discovery
+60 seconds later. After an
 upgrade, an unchanged Claude, Codex, or Pi file can be offered again if its
 receipt uses the old observation format. That receipt does not prove a match with
 `file-generation-v1`, so the re-offer can require more capture and transfer work.
-Desktop lets one scan request wait up to five seconds for its Cloud worker.
-If the worker stays busy, the request does not start. Try again when the
-worker is free. Before scheduling, Desktop checks the account, upload controls,
-and saved folder policy again.
+If the same scan is already active, Desktop reports its progress. Before
+scheduling a new scan, Desktop checks the account, upload controls, and saved
+folder policy again.
 The full scan starts at the first retained source key and reads bounded pages.
 The desktop activity date range does not limit this scan. When the Claude
 metadata read budget or OpenCode content check budget is reached, the scan

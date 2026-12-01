@@ -53,6 +53,8 @@ export function createCloudDevPort(scenario: CloudDevScenario): CloudPort {
         ? "idle"
         : (scenario as CloudStatus),
     identity: signedIn ? identity : null,
+    grantId: signedIn ? "cloud-dev-grant" : null,
+    grantExpiresAt: signedIn ? 10_000 : null,
     destination: {
       id: "cloud-dev-personal",
       name: "Example personal workspace",
@@ -158,6 +160,7 @@ export function createCloudDevPort(scenario: CloudDevScenario): CloudPort {
       }, 3500)
   }
   return {
+    workspaces: async () => (value.destination ? [value.destination] : null),
     ongoing: {
       groups: async () => ({
         groups,
@@ -251,6 +254,8 @@ export function createCloudDevPort(scenario: CloudDevScenario): CloudPort {
           ...value,
           status: "signed_in",
           identity,
+          grantId: "cloud-dev-grant",
+          grantExpiresAt: 10_000,
           draft: { ...value.draft, screen: "identity" },
         }
         publish()
