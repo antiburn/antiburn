@@ -5,10 +5,10 @@ import type {
   CloudProjectSelection,
   DesktopCloudProjectGroup,
 } from "../lib/cloud"
-import type { CloudProjectReader } from "./cloudProjectReader"
 import {
   confirmsSavedWrite,
   expectedFolderRoute,
+  sameCloudPolicyVersion,
   type CloudViewSnapshot,
 } from "./cloudSessionState"
 
@@ -26,7 +26,6 @@ export function createSavedProjectUpdate({
   reviewableSelections,
   supportedSelections,
   getGeneration,
-  getPolicyRevision,
   getAuthority,
   publish,
   finishRead,
@@ -47,10 +46,9 @@ export function createSavedProjectUpdate({
   ) => CloudProjectSelection[]
   supportedSelections: (group: DesktopCloudProjectGroup) => CloudProjectSelection[]
   getGeneration: () => number | undefined
-  getPolicyRevision: () => number
   getAuthority: () => number
   publish: (patch: Partial<CloudViewSnapshot>) => void
-  finishRead: () => ReturnType<CloudProjectReader["finishRead"]>
+  finishRead: () => void
   receive: (status: CloudOngoingStatus) => void
 }) {
   return async (
@@ -107,14 +105,12 @@ export function createSavedProjectUpdate({
         ? [savedFolder.path]
         : []
     const generation = getGeneration()
-    const revision = getPolicyRevision()
     const authority = getAuthority()
     const currentGeneration = () => generation !== undefined && generation === getGeneration()
     const currentScope = () => currentGeneration() && authority === getAuthority()
     publish({ busy: true, uploadActionError: null })
     try {
-      const read = selected ? finishRead() : undefined
-      if (read) await read
+      if (selected) finishRead()
       if (
         !isCurrentConfirmation(context) ||
         (selected && !canUseChoices()) ||
@@ -129,12 +125,7 @@ export function createSavedProjectUpdate({
         folderPaths,
         expectedPolicyRevision: policyRevision,
       })
-      if (
-        currentScope() &&
-        (team
-          ? policyOf(getSnapshot())?.policyRevision === policyRevision
-          : revision === getPolicyRevision())
-      )
+      if (currentScope() && sameCloudPolicyVersion(policyOf(getSnapshot()), policy))
         receive(status)
       if (reviewSavedSource && currentScope())
         return confirmsSavedWrite(

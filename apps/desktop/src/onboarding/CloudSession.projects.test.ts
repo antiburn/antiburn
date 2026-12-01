@@ -101,6 +101,48 @@ it("does not use an older rendered selection to authorize folder sync", async ()
   }
 })
 
+it("applies a verified folder save after the workspace list refreshes", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const personal = { id: "synthetic-personal", name: "Personal", kind: "personal" } as const
+  const team = { id: "synthetic-team", name: "Team", kind: "team" } as const
+  const workspaces = vi.fn<NonNullable<typeof port.workspaces>>().mockResolvedValue([personal])
+  port.workspaces = workspaces
+  let finishSave!: (status: ReturnType<typeof ongoingStatus>) => void
+  ongoing.enable.mockReturnValueOnce(new Promise((resolve) => (finishSave = resolve)))
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
+    session.selectProject("studio", true, personal.id, true)
+    const save = session.startPendingProjects(session.getSnapshot())
+    expect(ongoing.enable).toHaveBeenCalledOnce()
+
+    workspaces.mockResolvedValue([personal, team])
+    await session.retryFolderScope()
+    expect(session.getSnapshot()).toMatchObject({
+      busy: true,
+      projects: { workspaces: [personal, team] },
+    })
+
+    const saved = ongoingStatus({
+      status: "ready",
+      consentVersion: "desktop-project-sync-v1",
+      policyRevision: "saved",
+      projects: projectGroup().projects,
+      projectChoices: { studio: true },
+    })
+    finishSave(saved)
+    expect(await save).toBe(true)
+    expect(session.getSnapshot()).toMatchObject({
+      busy: false,
+      ongoing: { policyRevision: "saved" },
+      projects: { workspaces: [personal, team] },
+    })
+  } finally {
+    stop()
+  }
+})
+
 it("attaches both listeners before reads and keeps initial group defaults in memory", async () => {
   const { port, ongoing } = cloudProjectFixture()
   const session = new CloudSession(port, { analytics: false })

@@ -21,14 +21,8 @@ export function cloudDiscoveryRetryMessage(
 }
 
 /** Recheck incomplete metadata when the user returns after restoring a source. */
-export function shouldRecheckCloudFolders({
-  busy,
-  cloud,
-  projects,
-  ongoing,
-}: CloudViewSnapshot) {
+export function shouldRecheckCloudFolders({ cloud, projects, ongoing }: CloudViewSnapshot) {
   return (
-    !busy &&
     !projects?.loading &&
     !projects?.paging &&
     !projects?.scopeInvalid &&
@@ -49,10 +43,9 @@ export function shouldRecheckCloudFolders({
 /** Account events can change the source scope without a Settings action. */
 export function cloudFolderReadChanged(previous: CloudSnapshot, current: CloudViewSnapshot) {
   return (
-    !current.busy &&
-    (!current.projects ||
-      !!previous.setupError !== !!current.cloud.setupError ||
-      cloudProjectSourceKey(previous) !== cloudProjectSourceKey(current.cloud))
+    !current.projects ||
+    !!previous.setupError !== !!current.cloud.setupError ||
+    cloudProjectSourceKey(previous) !== cloudProjectSourceKey(current.cloud)
   )
 }
 
@@ -61,8 +54,7 @@ export function savedUploadStatusBecameUnavailable(
   value: CloudViewSnapshot,
   status: CloudOngoingStatus,
 ) {
-  if (value.busy || status.status !== "storage_unavailable" || !status.destinationId)
-    return false
+  if (status.status !== "storage_unavailable" || !status.destinationId) return false
   const previous =
     status.destinationId === value.cloud.destination?.id
       ? value.ongoing
@@ -175,6 +167,8 @@ export async function readCloudProjectScope(
     signal,
     undefined,
     onExtendedRetry && (() => onExtendedRetry("workspaces")),
+    (error) =>
+      (error instanceof Error ? error.message : error) === "Could not verify Cloud workspaces.",
   )
   signal.throwIfAborted()
   if (missingPersonal(workspaces))

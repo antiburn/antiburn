@@ -425,9 +425,10 @@ it("cancels setup backoff when recovery arrives during an account reload", async
         }),
     )
     const pending = session.load()
-    expect(session.getSnapshot().busy).toBe(true)
+    expect(session.getSnapshot()).toMatchObject({ accountLoading: true, busy: false })
     emit({ setupError: null })
-    expect(ongoing.groups).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(ongoing.groups).toHaveBeenCalledTimes(2)
 
     finishAccountRead()
     await pending

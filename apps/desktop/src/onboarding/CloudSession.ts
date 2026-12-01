@@ -1,9 +1,9 @@
 import {
   emptyCloudSnapshot,
-  CLOUD_BUSY_MESSAGE,
   desktopCloudPort,
   cloudProjectChoices,
   type CloudAccessUpdate,
+  type CloudDraftGrantBinding,
   type CloudPort,
   type CloudScreen,
   type CloudSnapshot,
@@ -45,7 +45,6 @@ import {
   type RequestedFolderRoute,
   folderSaveError,
   hasSavedProjectPermission,
-  isCloudBusy,
   matchesUploadPolicy,
   ongoingDestination,
   projectBinding,
@@ -54,6 +53,7 @@ import {
   projectSyncChoices,
   retryTarget,
   reviewableProjectSelections,
+  sameCloudPolicyVersion,
   selectedProjects,
   supportedProjectSelections,
   teamFoldersToConfirm,
@@ -81,6 +81,21 @@ export const cloudGithubSignInLabel = "Sign in with GitHub"
 /** Use the same discovery and analytics settings in Sessions and its preloader. */
 export const cloudFolderSessionOptions = { analytics: false, projectMode: "automatic" } as const
 
+/** Check the Personal account and grant that verified the folder destinations. */
+function matchesFolderGrant(
+  cloud: CloudSnapshot,
+  binding: CloudDestinationBinding,
+  grant: CloudDraftGrantBinding,
+) {
+  const current = projectBinding(cloud, false)
+  return (
+    current?.accountId === binding.accountId &&
+    current.destinationId === binding.destinationId &&
+    cloud.grantId === grant.grantId &&
+    cloud.grantExpiresAt === grant.grantExpiresAt
+  )
+}
+
 /**
  * Own one surface's Cloud view, timers, and explicit Start actions.
  * Desktop state owns credentials and durable requests. Events can arrive before
@@ -96,6 +111,7 @@ export class CloudSession {
     sync: { status: "unavailable" },
     localTools: null,
     localToolsError: false,
+    accountLoading: false,
     busy: false,
     error: null,
     loaded: false,
@@ -109,6 +125,7 @@ export class CloudSession {
   private localToolsEventGeneration = 0
   private localToolsStatusRevision = -1
   private accountRead: AbortController | undefined
+  private accountActionPending = false
   private workspaceRead: AbortController | undefined
   private projectPages: ProjectPages | undefined
   private previewPages: ProjectPages | undefined
@@ -155,7 +172,9 @@ export class CloudSession {
       getSnapshot: this.getSnapshot,
       accountRevision: () => this.revision,
       policyRevision: () => this.ongoingRevision,
-      receiveAccount: (cloud) => this.receive(cloud),
+      receiveAccount: (cloud) => {
+        if (!this.accountActionPending) this.receive(cloud)
+      },
       receivePolicy: (status) => this.receiveOngoing(status),
       receiveWorkspace: (recovery) => this.receiveWorkspaceRecovery(recovery),
       isActive: () => this.active,
@@ -205,6 +224,7 @@ export class CloudSession {
         this.stopLocalTools?.()
         this.stopLocalTools = undefined
         this.localToolsLoading = false
+        this.accountActionPending = false
         this.projectReader.abort()
         this.accountRead?.abort()
         this.workspaceRead?.abort()
@@ -212,6 +232,7 @@ export class CloudSession {
         document.removeEventListener("visibilitychange", this.visibility)
         window.removeEventListener("focus", this.refreshIncompleteProjects)
         this.viewed = null
+        this.publish({ busy: false, accountLoading: false, canPauseBackfill: false })
       }
     }
   }
@@ -229,8 +250,8 @@ export class CloudSession {
     this.recordView()
   }
   private refreshIncompleteProjects = () => {
-    const { busy, projects } = this.snapshot
-    if (!this.active || !this.visible || busy) return
+    const { projects } = this.snapshot
+    if (!this.active || !this.visible) return
     if (this.projectReader.queueFailedPageRecheck()) return
     if (
       !this.projectReader.hasRead &&
@@ -266,9 +287,8 @@ export class CloudSession {
     // A cancelled folder request can release its worker before the save finishes.
     if (wasBusy && !this.snapshot.busy) void this.projectReader.resumeAfterWrite()
   }
-  /** Desktop state owns bindings. Clear consent on authority/root changes and let
-   * completed desktop work clear a transient admission warning, not a real failure.
-   * Setup failures fence pending discovery and keep cached choices available.
+  /** Desktop state owns bindings. Authority and root changes clear pending consent.
+   * Setup failures stop pending discovery and keep cached choices available.
    */
   private receive(value: CloudSnapshot) {
     this.revision++
@@ -339,14 +359,14 @@ export class CloudSession {
       this.active &&
       this.visible &&
       !document.hidden &&
-      !this.snapshot.busy &&
+      !this.accountActionPending &&
       this.snapshot.cloud.authEnabled &&
       ["opening", "waiting"].includes(this.snapshot.cloud.status)
     ) {
       const expiresAt = this.snapshot.cloud.expiresAt
       if (expiresAt) {
         const delay = expiresAt * 1000 - Date.now() + 100
-        // Desktop code owns expiry. An elapsed timer must not turn busy replies into polling.
+        // Desktop owns expiry. Do not poll after the deadline passes.
         if (delay > 0) this.timer = setTimeout(() => void this.refresh(), delay)
       }
     }
@@ -357,15 +377,18 @@ export class CloudSession {
     const revision = this.revision
     const previousError = this.snapshot.error
     const current = () =>
-      this.active && generation === this.generation && revision === this.revision
+      this.active &&
+      !this.accountActionPending &&
+      generation === this.generation &&
+      revision === this.revision
     try {
       const value = await this.port.read()
       if (current()) this.receive(value)
-    } catch (error) {
+    } catch {
       if (current() && !this.snapshot.busy && this.snapshot.error === previousError)
         this.publish({
           accountReadFailed: true,
-          error: isCloudBusy(error) ? CLOUD_BUSY_MESSAGE : "Could not check Cloud. Try again.",
+          error: "Could not check Cloud. Try again.",
         })
     }
   }
@@ -418,10 +441,18 @@ export class CloudSession {
       this.active && generation === this.generation && this.accountRead === read
     const accountTimeout = new Error("Cloud account read timed out.")
     const timeout = setTimeout(() => read.abort(accountTimeout), 30_000)
-    this.publish({ busy: true, canPauseBackfill: false, error: null, accountReadFailed: false })
+    this.publish({
+      accountLoading: true,
+      ...(this.snapshot.accountReadFailed ? { error: null, accountReadFailed: false } : {}),
+    })
     void this.loadLocalTools()
     let readRevision: number | undefined
-    let accountReadFinished = false
+    let startedDuringAction = this.accountActionPending
+    let projectsAtDispatch = this.snapshot.projects
+    const acceptsReply = () =>
+      (readRevision === undefined || readRevision === this.revision) &&
+      !startedDuringAction &&
+      !this.accountActionPending
     try {
       if (!this.stop) {
         const stop = await this.port.watch((value) => {
@@ -472,36 +503,40 @@ export class CloudSession {
           })
       }
       readRevision = this.revision
+      startedDuringAction = this.accountActionPending
+      projectsAtDispatch = this.snapshot.projects
       const value = await retryCloudRead(
         () => this.projectReader.request(this.port.read, signal),
         signal,
         (value) => value.status === "signed_in" && !value.destination,
       )
       if (signal.aborted || !currentLoad()) return
-      clearTimeout(timeout)
-      accountReadFinished = true
-      if (readRevision === this.revision) this.receive(value)
-      this.publish({ busy: false })
-      if (this.snapshot.cloud.identity) await this.loadProjects()
-    } catch (error) {
+      if (acceptsReply()) this.receive(value)
+    } catch {
       if ((signal.aborted && signal.reason !== accountTimeout) || !currentLoad()) return
-      if (readRevision !== undefined && readRevision !== this.revision) {
-        this.publish({ busy: false })
-        if (this.snapshot.cloud.status === "signed_in") await this.loadProjects()
+      if (acceptsReply() && !this.snapshot.busy) {
+        this.publish({
+          loaded: true,
+          accountReadFailed: true,
+          error: "Could not load Cloud. Try again or continue locally.",
+        })
         return
       }
-      this.publish({
-        busy: false,
-        loaded: true,
-        accountReadFailed: !accountReadFinished,
-        error: isCloudBusy(error)
-          ? CLOUD_BUSY_MESSAGE
-          : "Could not load Cloud. Try again or continue locally.",
-      })
     } finally {
       clearTimeout(timeout)
-      if (this.accountRead === read) this.accountRead = undefined
+      if (this.accountRead === read) {
+        this.accountRead = undefined
+        if (this.active && generation === this.generation)
+          this.publish({ accountLoading: false })
+      }
     }
+    if (
+      this.active &&
+      generation === this.generation &&
+      this.snapshot.cloud.identity &&
+      (!this.snapshot.projects || projectsAtDispatch === this.snapshot.projects)
+    )
+      await this.loadProjects()
   }
   /** Apply legacy cleanup only to the active account. It does not change consent. */
   private receiveWorkspace(recovery: CloudWorkspaceRecovery) {
@@ -529,7 +564,11 @@ export class CloudSession {
       }
       return
     }
-    const recheck = includeTeams && savedUploadStatusBecameUnavailable(this.snapshot, status)
+    // A pending folder change owns the readback for its write.
+    const recheck =
+      includeTeams &&
+      !this.syncInFlight &&
+      savedUploadStatusBecameUnavailable(this.snapshot, status)
     if (destination === "team" && status.destinationId) {
       this.publish({
         ...device,
@@ -886,7 +925,6 @@ export class CloudSession {
     reviewableSelections: (group, policy) => this.reviewableProjectSelections(group, policy),
     supportedSelections: (group) => this.supportedProjectSelections(group),
     getGeneration: () => (this.active ? this.generation : undefined),
-    getPolicyRevision: () => this.ongoingRevision,
     getAuthority: () => this.folderMoveScope.authority,
     publish: (patch) => this.publish(patch),
     finishRead: () => this.projectReader.finishRead(),
@@ -1010,23 +1048,26 @@ export class CloudSession {
     if (this.snapshot.busy) return false
     if (this.analytics && action) noteCloudAction(this.snapshot.screen, action)
     const generation = this.generation
+    this.accountActionPending = true
+    // An account read already in flight can hold state from before this action.
+    const revision = ++this.revision
     this.publish({ busy: true, error: null, accountReadFailed: false })
-    const revision = this.revision
     try {
       const value = await task()
       if (!this.active || generation !== this.generation) return false
       const fresh = revision === this.revision
       if (fresh) this.receive(value)
-      this.publish({ busy: false })
       const consistent = fresh || JSON.stringify(this.snapshot.cloud) === JSON.stringify(value)
       return consistent && value.status !== "credential_failed"
     } catch (error) {
       if (this.active && generation === this.generation)
-        this.publish({
-          busy: false,
-          error: isCloudBusy(error) ? CLOUD_BUSY_MESSAGE : failureMessage(error),
-        })
+        this.publish({ error: failureMessage(error) })
       return false
+    } finally {
+      if (this.active && generation === this.generation) {
+        this.accountActionPending = false
+        this.publish({ busy: false })
+      }
     }
   }
   /** Start browser approval, optionally for an action missing from the active grant. */
@@ -1042,6 +1083,7 @@ export class CloudSession {
   cancelSilently = () => this.run(null, this.port.cancel)
   /** Close the account connection and let desktop code clean up old Team grants. */
   signOut = () => {
+    if (this.snapshot.busy) return Promise.resolve(false)
     this.folderMoveScope.authority++
     this.invalidateContentConfirmation()
     this.projectReader.suspend()
@@ -1084,12 +1126,10 @@ export class CloudSession {
           remoteRevocationUnconfirmed: true,
         })
       return true
-    } catch (error) {
+    } catch {
       if (current())
         this.publish({
-          error: isCloudBusy(error)
-            ? CLOUD_BUSY_MESSAGE
-            : "Could not clear the old Team connection. Try again.",
+          error: "Could not clear the old Team connection. Try again.",
         })
       return false
     } finally {
@@ -1146,29 +1186,26 @@ export class CloudSession {
     const binding = this.folderContinuationBinding(this.snapshot)
     if (!binding) return
     const generation = this.generation
-    const saved = await this.run(
+    const grant = grantId && grantExpiresAt != null ? { grantId, grantExpiresAt } : null
+    let savedWithAuthority: number | undefined
+    await this.run(
       "continue",
       async () => {
-        if (!grantId || grantExpiresAt == null)
-          throw new Error("Could not verify the current Cloud connection.")
+        if (!grant) throw new Error("Could not verify the current Cloud connection.")
         this.projectReader.suspend()
         // The native check can rotate the grant before reading destinations.
-        // Wait for its HTTP deadlines and the current read in the account lane.
         const read = (this.workspaceRead = new AbortController())
         const workspaces = await this.projectReader
           .request(() => this.port.workspaces?.(binding) ?? Promise.resolve(null), read.signal)
           .finally(() => {
             if (this.workspaceRead === read) this.workspaceRead = undefined
           })
-        const { cloud: current } = this.snapshot
-        const currentBinding = this.folderContinuationBinding(this.snapshot)
+        const { cloud: current, screen } = this.snapshot
         if (
           !this.active ||
           this.generation !== generation ||
-          currentBinding?.accountId !== binding.accountId ||
-          currentBinding.destinationId !== binding.destinationId ||
-          current.grantId !== grantId ||
-          current.grantExpiresAt !== grantExpiresAt ||
+          screen !== "identity" ||
+          !matchesFolderGrant(current, binding, grant) ||
           !workspaces?.some(
             ({ id, kind }) => id === binding.destinationId && kind === "personal",
           )
@@ -1176,20 +1213,32 @@ export class CloudSession {
           throw new Error("Could not verify Cloud workspaces.")
         if (this.projectPages && this.projectReader.canUseChoices)
           this.publishProjectGroups(this.projectPages, workspaces)
-        return this.port.save({ ...current.draft, screen: "folders" }, binding, false, {
-          grantId,
-          grantExpiresAt,
-        })
+        const authority = this.folderMoveScope.authority
+        const saved = await this.port.save(
+          { ...current.draft, screen: "folders" },
+          binding,
+          false,
+          grant,
+        )
+        if (saved.draft.screen === "folders" && matchesFolderGrant(saved, binding, grant))
+          savedWithAuthority = authority
+        return saved
       },
       (error) =>
         this.snapshot.cloud.status === "reauth_required"
           ? null
           : (cloudReadScopeMessage(error) ?? "Could not continue to Cloud folders. Try again."),
     )
+    // The workspace check can publish an account event before the save returns.
+    // Use the confirmed save for local navigation and keep the latest desktop snapshot.
     if (
-      saved &&
+      grant &&
+      this.active &&
+      this.generation === generation &&
+      savedWithAuthority === this.folderMoveScope.authority &&
       this.returnedFromFolderDraftFor === binding.accountId &&
-      this.canContinueToFolders(this.snapshot) &&
+      this.snapshot.screen === "identity" &&
+      matchesFolderGrant(this.snapshot.cloud, binding, grant) &&
       this.snapshot.cloud.draft.screen === "folders"
     ) {
       this.returnedFromFolderDraftFor = undefined
@@ -1394,8 +1443,7 @@ export class CloudSession {
         sync: starting,
         uploadActionError: null,
       })
-      const read = this.projectReader.finishRead()
-      if (read) await read
+      this.projectReader.finishRead()
       if (!current() || !this.projectReader.canUseChoices) return
       const policy = this.projectPolicy(destinationId)
       let confirmed: boolean
@@ -1420,10 +1468,7 @@ export class CloudSession {
         )
         if (!stillBound()) return
         const observed = this.projectPolicy(destinationId)
-        if (observed === policy) {
-          if (!current()) return
-          this.receiveOngoing(status)
-        }
+        if (sameCloudPolicyVersion(observed, policy)) this.receiveOngoing(status)
         if (isTeam) this.publish({ lastTeamSync: this.projectPolicy(destinationId) ?? null })
         confirmed = confirmsSavedWrite(
           this.projectPolicy(destinationId),
@@ -1493,8 +1538,7 @@ export class CloudSession {
     this.publish({ busy: true, error: null, accountReadFailed: false, sync: starting })
     if (this.analytics) noteCloudAction(this.snapshot.screen, "start_sync")
     try {
-      const read = this.projectReader.finishRead()
-      if (read) await read
+      this.projectReader.finishRead()
       if (consentRevision !== this.consentRevision) return
       for (const route of routes) {
         if (!current()) return
@@ -1530,7 +1574,7 @@ export class CloudSession {
             )
             if (!current()) return
             const observed = this.projectPolicy(id)
-            if (observed === policy) this.receiveOngoing(status)
+            if (sameCloudPolicyVersion(observed, policy)) this.receiveOngoing(status)
             if (!confirmsSavedWrite(this.projectPolicy(id), status, target, expected))
               throw new Error("Cloud did not confirm these folders.")
             this.clearCommittedChoices(
@@ -1601,7 +1645,8 @@ export class CloudSession {
         expectedPolicyRevision: policy.policyRevision,
       })
       if (!stillBound()) return
-      if (this.projectPolicy(binding.destinationId) === policy) this.receiveOngoing(status)
+      if (sameCloudPolicyVersion(this.projectPolicy(binding.destinationId), policy))
+        this.receiveOngoing(status)
       const confirmed = confirmsSavedWrite(
         this.projectPolicy(binding.destinationId),
         status,

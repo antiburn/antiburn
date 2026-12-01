@@ -400,7 +400,7 @@ it("resumes Settings after a hidden pending page releases without overlapping re
 })
 
 it.each(["same", "changed"] as const)(
-  "checks the %s account before resuming Settings paging after a save",
+  "keeps Settings paging scoped to the %s account during a save",
   async (account) => {
     const { port, ongoing, emit } = cloudProjectFixture()
     const savedPolicy = ongoingStatus({
@@ -410,11 +410,13 @@ it.each(["same", "changed"] as const)(
     })
     ongoing.status.mockResolvedValue(savedPolicy)
     let finishPage!: (page: ProjectPage) => void
+    let finishRetry!: (page: ProjectPage) => void
     let finishSave!: (status: typeof savedPolicy) => void
     ongoing.groups
       .mockResolvedValueOnce(projectPage([projectGroup()], firstCursor))
       .mockImplementationOnce(() => new Promise((resolve) => (finishPage = resolve)))
-      .mockResolvedValueOnce(projectPage([projectGroup({ id: "later" })]))
+      .mockImplementationOnce(() => new Promise((resolve) => (finishRetry = resolve)))
+      .mockResolvedValueOnce(projectPage([projectGroup({ id: "second-account-folder" })]))
     ongoing.setProject.mockImplementationOnce(
       () => new Promise((resolve) => (finishSave = resolve)),
     )
@@ -430,8 +432,8 @@ it.each(["same", "changed"] as const)(
       finishPage(projectPage([projectGroup({ id: "ignored" })], secondCursor))
       await vi.advanceTimersByTimeAsync(0)
       expect(session.getSnapshot().busy).toBe(true)
-      expect(session.getSnapshot().projects?.paging).toBeUndefined()
-      expect(ongoing.groups).toHaveBeenCalledTimes(2)
+      expect(session.getSnapshot().projects?.paging).toBe("loading")
+      expect(ongoing.groups).toHaveBeenCalledTimes(3)
       if (account === "changed")
         emit({
           identity: { id: "second-account", login: "Second" },
@@ -442,12 +444,20 @@ it.each(["same", "changed"] as const)(
         projects: projectGroup().projects,
         projectChoices: { studio: true },
       })
+      finishRetry(projectPage([projectGroup({ id: "later" })]))
       await save
       await vi.advanceTimersByTimeAsync(0)
       expect(session.getSnapshot().busy).toBe(false)
       if (account === "changed") {
-        expect(ongoing.groups).toHaveBeenCalledTimes(2)
-        expect(session.getSnapshot().projects).toBeNull()
+        expect(ongoing.groups).toHaveBeenCalledTimes(4)
+        expect(ongoing.groups).toHaveBeenLastCalledWith(
+          { accountId: "second-account", destinationId: "second-personal" },
+          null,
+        )
+        expect(session.getSnapshot().projects?.groups.map(({ id }) => id)).toEqual([
+          "second-account-folder",
+        ])
+        expect(session.getSnapshot().ongoing).toBeNull()
       } else {
         expect(ongoing.groups.mock.calls.map(([, cursor]) => cursor)).toEqual([
           null,
@@ -522,6 +532,7 @@ it.each(["more pages", "a page error", "another account"] as const)(
       .mockResolvedValueOnce(
         outcome === "a page error" ? deferred : projectPage([projectGroup({ id: "last" })]),
       )
+      .mockResolvedValueOnce(projectPage([projectGroup({ id: "second-account-folder" })]))
     ongoing.setProject.mockImplementationOnce(
       () => new Promise((resolve) => (finishRemoval = resolve)),
     )
@@ -539,7 +550,7 @@ it.each(["more pages", "a page error", "another account"] as const)(
       await vi.advanceTimersByTimeAsync(150)
       expect(session.getSnapshot().busy).toBe(true)
       expect(session.getSnapshot().projects?.groups.map(({ id }) => id)).toContain("later")
-      expect(ongoing.groups).toHaveBeenCalledTimes(outcome === "a page error" ? 3 : 2)
+      expect(ongoing.groups).toHaveBeenCalledTimes(3)
       if (outcome === "another account")
         emit({
           identity: { id: "second-account", login: "Second" },
@@ -550,8 +561,11 @@ it.each(["more pages", "a page error", "another account"] as const)(
       await vi.advanceTimersByTimeAsync(30_000)
       expect(session.getSnapshot().busy).toBe(false)
       if (outcome === "another account") {
-        expect(ongoing.groups).toHaveBeenCalledTimes(2)
-        expect(session.getSnapshot().projects).toBeNull()
+        expect(ongoing.groups).toHaveBeenCalledTimes(4)
+        expect(session.getSnapshot().projects?.groups.map(({ id }) => id)).toEqual([
+          "second-account-folder",
+        ])
+        expect(session.getSnapshot().ongoing).toBeNull()
       } else if (outcome === "a page error") {
         expect(ongoing.groups.mock.calls.map(([, cursor]) => cursor)).toEqual([
           null,

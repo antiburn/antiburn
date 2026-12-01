@@ -105,40 +105,58 @@ it("returns from folders to sign-in when the account needs reauthentication", as
   expect(ongoing.enable).not.toHaveBeenCalled()
 })
 
-it("returns to account setup without a Personal workspace and checks again before opening folders", async () => {
-  const personal: CloudWorkspace = {
-    id: "synthetic-personal",
-    name: "Personal",
-    kind: "personal",
-  }
-  const { port, emit, ongoing } = fixture({ destination: null })
-  const workspaces = vi.fn<NonNullable<typeof port.workspaces>>().mockResolvedValue([personal])
-  port.workspaces = workspaces
-  const onBack = vi.fn()
-  render(<CloudOnboarding port={port} analytics={false} onBack={onBack} onComplete={vi.fn()} />)
-  await screen.findByRole("heading", { name: "Choose sources for antiburn" })
-  fireEvent.click(screen.getByRole("button", { name: "Back" }))
-  expect(await screen.findByRole("status")).toHaveTextContent(
-    "Desktop could not verify your Personal workspace.",
-  )
-  expect(port.save).not.toHaveBeenCalled()
+it.each(["before", "after"])(
+  "reopens folders when the save event arrives %s its reply after a workspace check event",
+  async (eventOrder) => {
+    const personal: CloudWorkspace = {
+      id: "synthetic-personal",
+      name: "Personal",
+      kind: "personal",
+    }
+    const { port, emit, ongoing } = fixture({ destination: null })
+    const workspaces = vi
+      .fn<NonNullable<typeof port.workspaces>>()
+      .mockResolvedValue([personal])
+    port.workspaces = workspaces
+    const onBack = vi.fn()
+    render(
+      <CloudOnboarding port={port} analytics={false} onBack={onBack} onComplete={vi.fn()} />,
+    )
+    await screen.findByRole("heading", { name: "Choose sources for antiburn" })
+    fireEvent.click(screen.getByRole("button", { name: "Back" }))
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Desktop could not verify your Personal workspace.",
+    )
+    expect(port.save).not.toHaveBeenCalled()
 
-  act(() => emit({ destination: personal }))
-  await waitFor(() => expect(workspaces).toHaveBeenCalledOnce())
-  const next = screen.getByRole("button", { name: "Continue to folders" })
-  expect(next).toBeEnabled()
-  fireEvent.click(next)
-  await screen.findByRole("heading", { name: "Choose sources for antiburn" })
-  expect(workspaces).toHaveBeenCalledTimes(2)
-  expect(port.save).toHaveBeenCalledExactlyOnceWith(
-    { screen: "folders", folders: [] },
-    { accountId: "synthetic-account", destinationId: personal.id },
-    false,
-    { grantId: "synthetic-grant", grantExpiresAt: 10_000 },
-  )
-  expect(onBack).not.toHaveBeenCalled()
-  expect(ongoing.enable).not.toHaveBeenCalled()
-})
+    act(() => emit({ destination: personal }))
+    await waitFor(() => expect(workspaces).toHaveBeenCalledOnce())
+    workspaces.mockImplementationOnce(async () => {
+      emit({ captureUpdateAvailable: true })
+      return [personal]
+    })
+    const saved: CloudSnapshot = { ...(await port.read()), captureUpdateAvailable: false }
+    vi.mocked(port.save).mockImplementationOnce(async (draft) => {
+      if (eventOrder === "before") emit({ ...saved, draft })
+      return { ...saved, draft }
+    })
+    const next = screen.getByRole("button", { name: "Continue to folders" })
+    expect(next).toBeEnabled()
+    fireEvent.click(next)
+    await screen.findByRole("heading", { name: "Choose sources for antiburn" })
+    if (eventOrder === "after") act(() => emit(saved))
+    expect(screen.getByRole("heading", { name: "Choose sources for antiburn" })).toBeVisible()
+    expect(workspaces).toHaveBeenCalledTimes(2)
+    expect(port.save).toHaveBeenCalledExactlyOnceWith(
+      { screen: "folders", folders: [] },
+      { accountId: "synthetic-account", destinationId: personal.id },
+      false,
+      { grantId: "synthetic-grant", grantExpiresAt: 10_000 },
+    )
+    expect(onBack).not.toHaveBeenCalled()
+    expect(ongoing.enable).not.toHaveBeenCalled()
+  },
+)
 
 it("disables device access updates while the parent is busy or destinations are refreshing", async () => {
   const { port } = fixture({

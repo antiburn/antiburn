@@ -512,8 +512,6 @@ export interface CloudPort {
     watch(listener: (status: LocalToolsStatus) => void): Promise<() => void>
   }
 }
-/** Safe busy rejection means desktop work did not start; never surface other raw errors. */
-export const CLOUD_BUSY_MESSAGE = "Cloud is busy. Try again."
 /** Closed renderer default for a browser or a desktop build without Cloud. */
 export const emptyCloudSnapshot: CloudSnapshot = {
   authEnabled: false,

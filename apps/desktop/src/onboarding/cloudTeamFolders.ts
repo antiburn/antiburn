@@ -1,15 +1,13 @@
-import {
-  CLOUD_BUSY_MESSAGE,
-  type CloudOngoingStatus,
-  type CloudPort,
-  type CloudProjectChoices,
-  type CloudProjectSelection,
+import type {
+  CloudOngoingStatus,
+  CloudPort,
+  CloudProjectChoices,
+  CloudProjectSelection,
 } from "../lib/cloud"
 import type { ProjectPages } from "./cloudProjectPages"
 import {
   confirmsSavedWrite,
   expectedFolderRoute,
-  isCloudBusy,
   projectBinding,
   projectConfirmationKey,
   savedFolderRoute,
@@ -31,7 +29,7 @@ interface TeamFolderSession {
   canStart: (context: CloudViewSnapshot) => boolean
   canUseChoices: () => boolean
   hasSavedProject: (id: string) => boolean
-  finishRead: () => Promise<void> | undefined
+  finishRead: () => void
   publish: (patch: Partial<CloudViewSnapshot>) => void
   receive: (status: CloudOngoingStatus) => void
   clearCommittedChoices: (ids: string[], draft: CloudProjectChoices) => void
@@ -95,8 +93,7 @@ export function createTeamFolderConfirmation(session: TeamFolderSession) {
     }
     session.publish({ busy: true, uploadActionError: null })
     try {
-      const read = addedGroups.length ? session.finishRead() : undefined
-      if (read) await read
+      if (addedGroups.length) session.finishRead()
       if (
         !stillBound() ||
         (addedGroups.length && (!session.canStart(context) || !session.canUseChoices())) ||
@@ -130,12 +127,10 @@ export function createTeamFolderConfirmation(session: TeamFolderSession) {
         if (confirmed && addedGroups.length) session.clearCommittedChoices(addedGroups, choices)
         return confirmed
       }
-    } catch (error) {
+    } catch {
       if (stillBound())
         session.publish({
-          uploadActionError: isCloudBusy(error)
-            ? CLOUD_BUSY_MESSAGE
-            : "Could not save folders. Try again.",
+          uploadActionError: "Could not save folders. Try again.",
         })
     } finally {
       if (generation === session.generation()) session.publish({ busy: false })

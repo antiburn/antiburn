@@ -1,5 +1,4 @@
 import {
-  CLOUD_BUSY_MESSAGE,
   cloudProjectSelectionKey,
   cloudSourceKey,
   type CloudDestinationBinding,
@@ -32,6 +31,9 @@ export interface CloudViewSnapshot {
   localTools: LocalToolsStatus | null
   /** A failed status read or subscription cannot establish current tool readiness. */
   localToolsError: boolean
+  /** An account read is pending. It does not block other reads or an available action. */
+  accountLoading: boolean
+  /** An interactive write or account action is pending on this surface. */
   busy: boolean
   /** Pause is the only Cloud change allowed while the backfill request waits. */
   canPauseBackfill?: boolean
@@ -331,6 +333,25 @@ export const cloudSignOutBeforeSignIn = "Sign out on this device before you sign
 export const cloudUploadStatusUnknown = (value: CloudOngoingStatus | null | undefined) =>
   !!value && !value.storageKnown && value.status !== "consent_required"
 
+/** Status reads can update counters without changing the saved rules or their authority. */
+export function sameCloudPolicyVersion(
+  current: CloudOngoingStatus | null | undefined,
+  previous: CloudOngoingStatus | null | undefined,
+) {
+  return (
+    current === previous ||
+    (!!current &&
+      !!previous &&
+      current.accountId === previous.accountId &&
+      current.destinationId === previous.destinationId &&
+      current.consentVersion === previous.consentVersion &&
+      current.policyRevision === previous.policyRevision &&
+      current.storageKnown === previous.storageKnown &&
+      !!current.folderConfirmationRequired === !!previous.folderConfirmationRequired &&
+      !!current.sourceConfirmationRequired === !!previous.sourceConfirmationRequired)
+  )
+}
+
 /** Retry only when desktop reports a bound job it can retry now. */
 export const canRetryPersonalUploads = (value: CloudViewSnapshot) =>
   value.deviceUploadEnabled === true &&
@@ -451,14 +472,6 @@ export const cloudOngoingStatusMessage = (value: CloudOngoingStatus) => {
   }[value.status]
 }
 
-/** Accept only the exact nonsecret admission error, not arbitrary desktop/provider text. */
-export function isCloudBusy(error: unknown) {
-  return (
-    error === CLOUD_BUSY_MESSAGE ||
-    (error instanceof Error && error.message === CLOUD_BUSY_MESSAGE)
-  )
-}
-
 const folderSaveFailures = {
   changed: {
     message: "The folders or session files changed. Review the folder choices.",
@@ -485,8 +498,6 @@ const folderSaveFailures = {
 /** Explain known Desktop save failures without exposing provider errors or paths. */
 export function folderSaveError(message: unknown) {
   switch (message) {
-    case CLOUD_BUSY_MESSAGE:
-      return CLOUD_BUSY_MESSAGE
     case "Turn off all folders under the old Team policy before approving new uploads.":
       return folderSaveFailures.team.message
     case "A session source changed. Reload projects and confirm again.":
@@ -508,8 +519,6 @@ export function folderSaveError(message: unknown) {
 /** Match an action to a known folder save error, not an unrelated upload error. */
 export function folderSaveRecovery(message: string | null | undefined) {
   switch (message) {
-    case CLOUD_BUSY_MESSAGE:
-      return "check"
     case "Could not start sync.":
     case "Could not save folders. Try again.":
       return "retry"
@@ -536,7 +545,6 @@ export function folderSaveRecovery(message: string | null | undefined) {
 /** Map upload errors to safe copy for the action that failed. */
 export function uploadActionError(error: unknown, backfill: boolean, team: boolean) {
   const message = error instanceof Error ? error.message : error
-  if (isCloudBusy(error)) return CLOUD_BUSY_MESSAGE
   if (message === "Cloud folder choices changed. Reload before retrying saved work.")
     return backfill
       ? "The saved folder choices changed."
@@ -610,9 +618,7 @@ export function accountViewPatch(
           : screen,
     loaded: true,
     accountReadFailed: false,
-    ...(previous.accountReadFailed || previous.error === CLOUD_BUSY_MESSAGE
-      ? { error: null }
-      : {}),
+    ...(previous.accountReadFailed ? { error: null } : {}),
     ...(contextChanged ? { sync: { status: "unavailable" as const } } : {}),
   }
 }

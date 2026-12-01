@@ -27,7 +27,6 @@ import {
 const folderForegroundTimeout = 7_000
 const folderReadTimeout = 30_000
 const nativeContinuationLimit = 4
-const writeWaitTimeout = 1_000
 const folderReadError = "Could not check session folders."
 const scopeReadError = "Could not check Cloud setup or workspaces."
 
@@ -54,8 +53,8 @@ interface ProjectReaderObserver extends ProjectScopeObserver {
   ) => void
 }
 
-/** Keep native requests separate across workers. An abort stops waiting, not IPC work. */
-class CloudReadLane {
+/** Avoid requesting the same folder page twice when a view stops waiting for IPC. */
+class FolderPageRequests {
   pending: Promise<void> | undefined
 
   async request<T>(
@@ -83,8 +82,7 @@ export class CloudProjectReader {
   private scopeRead: Promise<void> | undefined
   private failedPendingPage: { request: Promise<void>; recheckQueued: boolean } | undefined
   private pendingPageRelease: Promise<void> | undefined
-  private readonly accountLane = new CloudReadLane()
-  private readonly folderLane = new CloudReadLane()
+  private readonly folderLane = new FolderPageRequests()
   private pageScope: string | undefined
   private readonly port: CloudPort
   private readonly observer: ProjectReaderObserver
@@ -190,20 +188,11 @@ export class CloudProjectReader {
     }
   }
 
-  /** Stop discovery before a write. Desktop still controls admission if a read does not finish. */
+  /** Freeze the displayed folder selection before a write. Desktop reads can finish independently. */
   finishRead() {
     const scope = this.hasPendingAutomaticPages ? this.pageScope : undefined
     this.suspend()
     this.interruptedWriteScope = scope
-    const pending = this.accountLane.pending
-    if (!pending) return
-    const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), writeWaitTimeout)
-    return waitForRequest(pending, controller.signal)
-      .catch(() => {
-        // The explicit write can report desktop admission without waiting on this read.
-      })
-      .finally(() => clearTimeout(timeout))
   }
 
   /** Resume paging that a write paused in the same verified scope. Call after busy clears. */
@@ -223,9 +212,10 @@ export class CloudProjectReader {
     return this.load(true, true)
   }
 
-  /** Account and scope reads use the same native worker. */
+  /** Stop waiting when the caller loses its scope. Native IPC can finish independently. */
   request<T>(read: () => Promise<T>, signal: AbortSignal): Promise<T> {
-    return this.accountLane.request(read, signal)
+    signal.throwIfAborted()
+    return waitForRequest(read(), signal)
   }
 
   /** Retry the folder pane, or share the current scope read. */
@@ -245,11 +235,10 @@ export class CloudProjectReader {
       void Promise.all([failed.request, this.pagesRead]).then(() => {
         if (this.failedPendingPage !== failed) return
         this.failedPendingPage = undefined
-        const { busy, projects } = this.observer.getSnapshot()
+        const { projects } = this.observer.getSnapshot()
         if (
           this.observer.isActive() &&
           this.observer.isVisible() &&
-          !busy &&
           !this.hasRead &&
           this.canUseChoices &&
           projects?.hasMore &&
@@ -297,10 +286,6 @@ export class CloudProjectReader {
         this.observer.publishProjects({ ...projects, refreshError: folderReadError })
         return
       }
-      if (this.observer.getSnapshot().busy) {
-        this.interruptedWriteScope = this.pageScope
-        return
-      }
       loaded = await this.readProjects(true, retryInBackground)
     }
   }
@@ -317,11 +302,7 @@ export class CloudProjectReader {
         const projects = this.observer.getSnapshot().projects
         if (this.observer.isActive() && !this.hasRead && projects?.paging === "pending") {
           this.observer.publishProjects({ ...projects, paging: undefined })
-          if (
-            this.observer.isVisible() &&
-            !this.observer.getSnapshot().busy &&
-            this.hasPendingAutomaticPages
-          )
+          if (this.observer.isVisible() && this.hasPendingAutomaticPages)
             void this.load(true, true)
         }
       })
@@ -401,10 +382,7 @@ export class CloudProjectReader {
     let checkedGroupIds = new Set<string>()
     let continueSamePage = false
     const nativeCanContinue = () =>
-      !!port.previewGroups &&
-      retrySamePage &&
-      observer.isVisible() &&
-      !observer.getSnapshot().busy
+      !!port.previewGroups && retrySamePage && observer.isVisible()
     const foreground = setTimeout(() => {
       if (port.previewGroups) return
       retryDeadline.abort(timeoutError)
@@ -499,6 +477,7 @@ export class CloudProjectReader {
               )
             },
             onExtendedRetry && (() => onExtendedRetry("folders")),
+            (error) => cloudReadScopeMessage(error) === undefined,
           )
       ).then(
         () => ({ ok: true as const }),

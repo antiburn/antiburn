@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { CloudSession } from "./CloudSession"
-import { CLOUD_BUSY_MESSAGE, emptyCloudSnapshot, type CloudSnapshot } from "../lib/cloud"
+import { emptyCloudSnapshot, type CloudSnapshot } from "../lib/cloud"
 import { cloudProjectFixture } from "./__tests__/cloudProjectFixtures"
 
 const analytics = vi.hoisted(() => ({ view: vi.fn(), action: vi.fn() }))
@@ -163,6 +163,31 @@ it("does not replace a newer verified event with a late browser launch response"
   stop()
 })
 
+it("starts sign-in while an account reload is pending and keeps the newer browser state", async () => {
+  const signedOut = { ...emptyCloudSnapshot, authEnabled: true, status: "signed_out" } as const
+  const { port } = fixture(signedOut)
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(vi.fn())
+  await settle()
+
+  let finishRead!: (value: CloudSnapshot) => void
+  let finishSignIn!: (value: CloudSnapshot) => void
+  vi.mocked(port.read).mockReturnValueOnce(new Promise((resolve) => (finishRead = resolve)))
+  vi.mocked(port.begin).mockReturnValueOnce(new Promise((resolve) => (finishSignIn = resolve)))
+  const reload = session.load()
+  expect(session.getSnapshot()).toMatchObject({ accountLoading: true, busy: false })
+  const signIn = session.begin()
+  expect(port.begin).toHaveBeenCalledOnce()
+
+  finishRead(signedOut)
+  await reload
+  expect(session.getSnapshot()).toMatchObject({ accountLoading: false, busy: true })
+  finishSignIn({ ...signedOut, status: "waiting" })
+  expect(await signIn).toBe(true)
+  expect(session.getSnapshot()).toMatchObject({ busy: false, cloud: { status: "waiting" } })
+  stop()
+})
+
 it("keeps a newer sign-out when an older folder navigation finishes", async () => {
   const { port, emit } = fixture(signedIn)
   let resolve!: (value: CloudSnapshot) => void
@@ -229,7 +254,7 @@ it("ignores marketing expiry when authentication is disabled", async () => {
 })
 
 it.each([0, 2_000])(
-  "does not poll an elapsed browser deadline after a busy status read from clock %i",
+  "does not poll an elapsed browser deadline after a failed status read from clock %i",
   async (clock) => {
     vi.useFakeTimers()
     vi.setSystemTime(clock)
@@ -240,7 +265,9 @@ it.each([0, 2_000])(
       expiresAt: 1,
     }
     const { port, emit } = fixture(waiting)
-    vi.mocked(port.read).mockResolvedValueOnce(waiting).mockRejectedValue(CLOUD_BUSY_MESSAGE)
+    vi.mocked(port.read)
+      .mockResolvedValueOnce(waiting)
+      .mockRejectedValue(new Error("Synthetic read failure"))
     const session = new CloudSession(port, { analytics: false })
     const stop = session.subscribe(vi.fn())
     await settle()
@@ -290,14 +317,12 @@ it("does not navigate an unsupported connection through a failing draft save", a
   stop()
 })
 
-it.each([
-  [CLOUD_BUSY_MESSAGE, CLOUD_BUSY_MESSAGE],
-  ["synthetic private provider detail", "Cloud could not complete that action. Try again."],
-])("keeps authority and folder choices when a draft save fails", async (error, message) => {
+it("keeps authority and folder choices when a draft save fails", async () => {
   const { port, ongoing, emit } = fixture(signedIn)
   port.save = vi.fn(async () => {
-    throw new Error(error)
+    throw new Error("Synthetic private provider detail")
   })
+  const message = "Cloud could not complete that action. Try again."
   const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   await settle()
@@ -305,7 +330,7 @@ it.each([
   expect(session.getSnapshot()).toMatchObject({ error: message, cloud: signedIn })
   expect(ongoing.enable).not.toHaveBeenCalled()
   emit(signedIn)
-  expect(session.getSnapshot().error).toBe(error === CLOUD_BUSY_MESSAGE ? null : message)
+  expect(session.getSnapshot().error).toBe(message)
   stop()
 })
 

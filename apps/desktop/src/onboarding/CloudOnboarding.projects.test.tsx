@@ -197,7 +197,7 @@ it("orders folders by name and path even when refresh changes their arrival orde
     "Sync destination for Zulu: /Example/Zulu",
   ]
   expect(labels()).toEqual(expected)
-  ongoing.groups.mockResolvedValue({ ...listing, groups: listing.groups.toReversed() })
+  ongoing.groups.mockResolvedValue({ ...listing, groups: [...listing.groups].reverse() })
   await act(async () => session.loadProjects())
   expect(labels()).toEqual(expected)
   expect(screen.getByRole("combobox", { name: /Sync destination for Studio/ })).toBe(picker)
