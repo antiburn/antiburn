@@ -41,7 +41,6 @@ export interface CloudOnboardingProps {
   visible?: boolean
   port?: CloudPort
   analytics?: boolean
-  holdIdentity?: boolean
   session?: CloudSession
 }
 function CloudIdentityAvatar({ avatar }: { avatar: string | undefined }) {
@@ -83,7 +82,7 @@ function CloudHandoff({
         </h1>
         <p className="type-onboarding-body text-onboarding-muted">
           {authEnabled
-            ? "Use GitHub in your browser to approve this device. Signing in doesn’t start uploads."
+            ? "Sign in with GitHub, then approve this device in your browser. Choose which folders to sync in Desktop."
             : "Learn about bringing your session insights together across devices."}
         </p>
         {children}
@@ -103,7 +102,6 @@ export function CloudOnboarding({
   visible = true,
   port,
   analytics = true,
-  holdIdentity = false,
   session: sharedSession,
 }: CloudOnboardingProps) {
   const documentVisible = useSyncExternalStore(
@@ -112,10 +110,8 @@ export function CloudOnboarding({
     () => true,
   )
   const [session] = useState(
-    () => sharedSession ?? new CloudSession(port, analytics, holdIdentity, "onboarding"),
+    () => sharedSession ?? new CloudSession(port, analytics, "onboarding"),
   )
-  const [openingSetup, setOpeningSetup] = useState(false)
-  const [setupOpenFailed, setSetupOpenFailed] = useState(false)
   const [checkingWorkspaces, setCheckingWorkspaces] = useState(false)
   const foldersId = useId()
   const value = useSyncExternalStore(
@@ -123,13 +119,13 @@ export function CloudOnboarding({
     session.getSnapshot,
     session.getSnapshot,
   )
-  const disabled = busy || value.busy || openingSetup
   const personalSyncReady =
     value.cloud.destination?.kind === "personal" &&
     value.ongoing?.storageKnown &&
     value.ongoing.destinationId === value.cloud.destination.id &&
     ["ready", "syncing"].includes(value.ongoing.status)
-  const browserSetup = session.canOpenSetup() && value.cloud.status === "signed_in"
+  const disabled = busy || value.busy
+  const continueDisabled = disabled || checkingWorkspaces || value.cloud.status !== "signed_in"
   const projects = value.projects
   const accessUpdateWaiting = value.cloud.accessUpdate === "waiting"
   const waiting =
@@ -149,7 +145,6 @@ export function CloudOnboarding({
       "credential_failed",
       "revocation_unconfirmed",
     ].includes(value.cloud.status)
-  const identityRetryError = value.screen === "identity" && !browserSetup ? value.error : null
   const footerError = error ?? (value.screen !== "complete" ? value.error : null)
   const ongoing = value.lastTeamSync ?? value.ongoing
   const syncFailed =
@@ -326,7 +321,7 @@ export function CloudOnboarding({
           ? "Unavailable for this setup."
           : "CLI and skill"
   const finish = async () => {
-    if (openingSetup || busy || (value.screen !== "complete" && value.busy)) return
+    if (busy || (value.screen !== "complete" && value.busy)) return
     if (analytics)
       noteCloudAction(
         value.screen,
@@ -337,11 +332,11 @@ export function CloudOnboarding({
   }
   const back = async () => {
     if (disabled) return
-    if (["handoff", "identity", "folders"].includes(value.screen)) {
+    if (value.screen === "handoff" || value.screen === "identity") {
       if (analytics) noteCloudAction(value.screen, "back")
       if (waiting && !(await session.cancelSilently())) return
       onBack()
-    } else await session.go("handoff", "back")
+    } else if (value.screen === "folders") await session.goBackToIdentity()
   }
   return (
     <main
@@ -424,31 +419,6 @@ export function CloudOnboarding({
             <h1 className="type-onboarding-title" tabIndex={-1} ref={focusHeading}>
               You’re signed in to antiburn
             </h1>
-            {browserSetup && (
-              <>
-                <button
-                  className="onboarding-secondary"
-                  aria-disabled={disabled || undefined}
-                  aria-busy={openingSetup || undefined}
-                  onClick={() => {
-                    if (disabled) return
-                    setOpeningSetup(true)
-                    setSetupOpenFailed(false)
-                    void session
-                      .openSetup()
-                      .catch(() => setSetupOpenFailed(true))
-                      .finally(() => setOpeningSetup(false))
-                  }}
-                >
-                  Check workspace invitations <ArrowUpRight size={16} aria-hidden />
-                </button>
-                {setupOpenFailed && (
-                  <p className="type-callout text-system-red-text" role="alert">
-                    Could not open Cloud setup in your browser. Try again.
-                  </p>
-                )}
-              </>
-            )}
             <DeviceAccessUpdate
               value={value.cloud}
               busy={disabled}
@@ -471,20 +441,6 @@ export function CloudOnboarding({
                   onClick={() => void finish()}
                 >
                   Continue locally
-                </button>
-              </>
-            )}
-            {identityRetryError && (
-              <>
-                <p className="type-callout text-system-red-text" role="alert">
-                  {identityRetryError}
-                </p>
-                <button
-                  className="onboarding-primary"
-                  disabled={disabled}
-                  onClick={() => void session.go("folders")}
-                >
-                  Try again
                 </button>
               </>
             )}
@@ -762,13 +718,11 @@ export function CloudOnboarding({
                 Checking workspaces…
               </span>
             )}
-            {value.screen !== "folders" &&
-              footerError &&
-              footerError !== identityRetryError && (
-                <span className="type-footnote text-system-red-text" role="alert">
-                  {footerError}
-                </span>
-              )}
+            {value.screen !== "folders" && footerError && (
+              <span className="type-footnote text-system-red-text" role="alert">
+                {footerError}
+              </span>
+            )}
             {value.screen === "handoff" && !value.cloud.authEnabled && (
               <button
                 className={
@@ -797,18 +751,16 @@ export function CloudOnboarding({
             )}
             {value.screen === "identity" && !value.cloud.setupError && (
               <button
-                className="onboarding-primary"
-                disabled={disabled}
+                className="onboarding-primary aria-disabled:opacity-50"
+                aria-disabled={continueDisabled || undefined}
                 aria-busy={checkingWorkspaces || undefined}
                 onClick={() => {
+                  if (continueDisabled) return
                   setCheckingWorkspaces(true)
-                  const advance = browserSetup
-                    ? session.continueFromDashboard()
-                    : session.go("folders")
-                  void advance.finally(() => setCheckingWorkspaces(false))
+                  void session.continueToFolders().finally(() => setCheckingWorkspaces(false))
                 }}
               >
-                Select folders to sync
+                Continue to folders
               </button>
             )}
             {value.screen === "folders" && (

@@ -78,8 +78,7 @@ trailing slash. It must use HTTPS, or loopback HTTP in a build with debug
 assertions.
 **Open Cloud dashboard** opens the root of this origin in the system browser.
 An invalid or missing dashboard origin hides this shortcut. It does not
-change device approval or **Finish setup in browser**. Desktop opens setup
-through the configured resource origin.
+change device sign-in.
 
 The explicit feature command also works for a debug build:
 
@@ -117,9 +116,11 @@ workspace. Reset permits a new connection without waiting for remote
 revocation. An unresolved team approval does not block Personal sign-in. An
 explicit browser denial does not need a reset.
 
-The browser must show the account, permitted actions, and device before the user
-approves the connection. The approved scope covers the first-party device
-connection only. It does not grant general API-client or third-party authorization.
+The browser handles sign-in, any required email verification, and optional
+workspace invitations before the user approves the connection. It must show
+the account, permitted actions, and device before approval. The approved scope
+covers the first-party device connection only. It does not grant general
+API-client or third-party authorization.
 Token responses bind opaque credentials to an account grant, user,
 fixed grant deadline, scope, resource, and issuer. The session
 response supplies those same bindings, a nullable display name,
@@ -189,8 +190,10 @@ for each folder. With only Personal available, Desktop shows a folder switch.
 If workspace discovery is temporarily unavailable, Desktop retries while the
 folder pane is open. In Settings, choose **Check again** if Desktop could not
 read the account or verify its Personal workspace. This does not enable upload.
-Desktop checks for current destinations when the user selects **Continue**
-after sign-in. A signed-in user can also select **Refresh workspaces** in
+When the user selects **Continue to folders** after sign-in, Desktop checks
+destinations for the same account and grant before it shows folder choices.
+If the check fails and the account remains signed in, the user can retry with
+the same action. A signed-in user can also select **Refresh workspaces** in
 **Settings > Sessions**. Both actions use the same workspace list request.
 They do not issue a grant or change consent.
 A workspace list response of `401` clears cached access and asks the user to
@@ -206,25 +209,13 @@ back to Personal. An old workspace grant does not become an account grant.
 Sign in again to use the account flow. Old refresh proof can only sign out the
 grant it belongs to.
 
-### Browser workspace setup
+### Return to Desktop
 
-After the loopback listener validates an initial approval callback, the
-browser can select **Continue setup in browser**. Desktop exchanges the
-approval code without waiting for this action. If the browser page is closed,
-**Finish setup in browser** opens the same route after sign-in. The action is
-available in onboarding and in **Settings > Sessions**.
-
-Both actions open `GET /v1/devices/setup` on the configured resource origin.
-The service redirects the browser to `/desktop/setup` on its dashboard. The
-loopback page does not send its URL as the referrer. Neither action sends
-device proof, an email address, an invite token, or a redirect parameter.
-
-The dashboard verifies the work email and offers a matching workspace invite.
-Device approval does not wait for email verification or workspace admission.
-Desktop does not accept a browser assertion about membership. After the user
-returns and selects **Continue**, Desktop checks the current destinations with
-its existing device grant before it shows folder choices. This flow does not
-approve folders or turn on sync.
+The loopback page reports approval, denial, or an invalid return link. When it
+receives a valid approval, it asks the user to return to Desktop. Desktop
+confirms sign-in only after it exchanges the approval code, verifies the
+connection, and saves the refresh credential in the OS keyring. Desktop uses
+the workspace list, not the browser return, to determine eligible destinations.
 
 ## Credential and logout safety
 

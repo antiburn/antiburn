@@ -158,6 +158,7 @@ export function createCloudDevPort(scenario: CloudDevScenario): CloudPort {
       }, 3500)
   }
   return {
+    workspaces: async () => (value.destination ? [value.destination] : null),
     ongoing: {
       groups: async () => ({
         groups,

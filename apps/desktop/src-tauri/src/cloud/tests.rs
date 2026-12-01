@@ -547,13 +547,6 @@ fn cloud_configuration_pins_public_routes_and_rejects_noncanonical_inputs() {
         "https://api.example/devices/authorize/account"
     );
     assert_eq!(
-        Config::parse("https://issuer.example", "https://api.example")
-            .unwrap()
-            .desktop_setup
-            .as_str(),
-        "https://api.example/v1/devices/setup"
-    );
-    assert_eq!(
         config().session.as_str(),
         "https://api.example/v1/devices/grants/current"
     );

@@ -471,7 +471,7 @@ it("shows local scan and Cloud sync on the same folder row without changing uplo
 it("keeps the same eligible Settings dropdown while folder discovery retries", async () => {
   mockCloud(false, false)
   const { port, ongoing } = cloudProjectFixture()
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   const stop = session.subscribe(() => {})
   const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
   const menu = await screen.findByRole("combobox", { name: studioLabel })
@@ -522,7 +522,7 @@ it("can pause and revoke during a setup error but cannot resume or approve new f
     paused: true,
     deviceUploadEnabled: false,
   })
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   const stop = session.subscribe(() => {})
   const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
   await screen.findByRole("combobox", { name: studioLabel })

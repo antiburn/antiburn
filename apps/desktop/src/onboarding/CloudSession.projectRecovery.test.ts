@@ -33,7 +33,7 @@ it("continues the same page once without blocking usable folder choices", async 
         finish = () => resolve({ ...incomplete, groups: [...incomplete.groups, laterFolder] })
       }),
   )
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(finish).toBeTypeOf("function"))
@@ -64,7 +64,7 @@ it("continues again when the recheck verifies another folder", async () => {
     .mockResolvedValueOnce({ ...complete, partial: true, retrySamePage: true })
     .mockResolvedValueOnce(complete)
   vi.useFakeTimers()
-  const session = new CloudSession(port, false, true, "automatic")
+  const session = new CloudSession(port, false, "automatic")
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(550)
@@ -100,7 +100,7 @@ it("shows later-page rows while the same-page continuation keeps paging pending"
           finish = () => resolve({ ...secondPage, partial: false, retrySamePage: false })
         }),
     )
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => {
@@ -137,7 +137,7 @@ it("resumes an interrupted later page before reading its next cursor", async () 
     )
     .mockResolvedValueOnce(complete)
   vi.useFakeTimers()
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(0)
@@ -181,7 +181,7 @@ it.each(["status", "groups"] as const)(
           }),
       )
     }
-    const session = new CloudSession(port, false, true)
+    const session = new CloudSession(port, false)
     const stop = session.subscribe(vi.fn())
     try {
       await vi.waitFor(() => expect(finish).toBeTypeOf("function"))
@@ -212,7 +212,7 @@ it("keeps cached exclusions through a setup failure and automatic recheck", asyn
   const { port, ongoing, emit } = cloudProjectFixture()
   ongoing.status.mockResolvedValue(ongoingStatus({ projectChoices: { studio: false } }))
   ongoing.groups.mockResolvedValue({ ...discovery, partial: true })
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => {
@@ -268,7 +268,7 @@ it("accepts usable partial rows immediately and rechecks on focus", async () => 
   const { port, ongoing } = cloudProjectFixture()
   ongoing.groups.mockResolvedValueOnce({ ...discovery, partial: true })
   vi.useFakeTimers()
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(0)
@@ -304,7 +304,7 @@ it("keeps usable cached rows without retrying an empty partial refresh", async (
     .mockResolvedValue({ ...discovery, groups: [], sourceRoots: [], partial: true })
     .mockResolvedValueOnce({ ...discovery, partial: true })
   vi.useFakeTimers()
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(0)
@@ -329,7 +329,7 @@ it("rechecks an empty partial listing once and settles without another retry", a
   const { port, ongoing } = cloudProjectFixture()
   ongoing.groups.mockResolvedValue({ ...discovery, groups: [], sourceRoots: [], partial: true })
   vi.useFakeTimers()
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(150)
@@ -352,7 +352,7 @@ it("ignores an account read failure after a newer signed-in event", async () => 
   const { port, ongoing, emit } = cloudProjectFixture()
   const read = vi.mocked(port.read)
   vi.useFakeTimers()
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(0)
@@ -379,7 +379,7 @@ it("ignores an account read failure after a newer signed-in event", async () => 
 it("reloads folders immediately when an event clears a setup error during backoff", async () => {
   const { port, ongoing, emit } = cloudProjectFixture()
   vi.useFakeTimers()
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(0)
@@ -408,7 +408,7 @@ it("cancels setup backoff when recovery arrives during an account reload", async
   const { port, ongoing, emit } = cloudProjectFixture()
   const read = vi.mocked(port.read)
   vi.useFakeTimers()
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(0)
@@ -449,7 +449,7 @@ it.each(["sign-out", "source change", "pane exit", "pane hidden"] as const)(
     const { port, ongoing, emit } = cloudProjectFixture()
     ongoing.groups.mockRejectedValueOnce(new Error("Synthetic file read failure"))
     vi.useFakeTimers()
-    const session = new CloudSession(port, false, true)
+    const session = new CloudSession(port, false)
     const stop = session.subscribe(vi.fn())
     try {
       await vi.advanceTimersByTimeAsync(0)
@@ -485,7 +485,7 @@ it("ends automatic retries and can recover on a new check", async () => {
     return discovery
   })
   vi.useFakeTimers()
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(600)
@@ -520,7 +520,7 @@ it("stops when Desktop rejects the exact account scope", async () => {
   const { port, ongoing } = cloudProjectFixture()
   ongoing.groups.mockRejectedValue("Cloud account changed.")
   vi.useFakeTimers()
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(60_000)
@@ -542,7 +542,7 @@ it("retries a local authority failure once after workspace verification", async 
   )
   ongoing.groups.mockRejectedValueOnce("Cloud account changed.")
   vi.useFakeTimers()
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(600)
@@ -574,7 +574,7 @@ it("ends cold folder progress after seven seconds but accepts a late valid page"
     () => new Promise((resolve) => (finish = () => resolve(discovery))),
   )
   vi.useFakeTimers()
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(7_000)
@@ -613,7 +613,7 @@ it("reuses a pending workspace check without setting global busy", async () => {
     () => new Promise((resolve) => (finish = () => resolve(null))),
   )
   vi.useFakeTimers()
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(7_000)
@@ -649,7 +649,7 @@ it("shows local rows before verifying workspaces without selecting or saving the
   vi.mocked(port.workspaces!).mockImplementationOnce(
     () => new Promise((resolve) => (finishWorkspaceCheck = resolve)),
   )
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() =>
@@ -689,7 +689,7 @@ it("shows local rows before verifying workspaces without selecting or saving the
 
 it("blocks approval if a new workspace check denies access to cached rows", async () => {
   const { port, ongoing } = cloudProjectFixture()
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -713,7 +713,7 @@ it("keeps verified choices usable after a workspace refresh times out", async ()
   const { port, ongoing } = cloudProjectFixture()
   const workspaces = vi.mocked(port.workspaces!)
   vi.useFakeTimers()
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(0)
@@ -746,7 +746,7 @@ it("keeps verified choices usable after a workspace refresh times out", async ()
 it("keeps cached choices usable when a folder refresh hangs without dispatching another read", async () => {
   const { port, ongoing } = cloudProjectFixture()
   vi.useFakeTimers()
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(0)
@@ -791,7 +791,7 @@ it("keeps cached choices usable when a folder refresh hangs without dispatching 
 
 it("requires a new rendered approval after setup fails and recovers", async () => {
   const { port, ongoing, emit } = cloudProjectFixture()
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))

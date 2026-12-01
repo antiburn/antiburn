@@ -104,7 +104,7 @@ it("updates a saved folder count from its own scan and leaves other rows alone",
       },
     })
   ongoing.status.mockResolvedValue(scan(20))
-  render(<Account session={new CloudSession(port, false, true)} />)
+  render(<Account session={new CloudSession(port, false)} />)
   expect(await screen.findByText("20 sessions found")).toBeVisible()
   expect(screen.getByText("3 sessions")).toBeVisible()
   act(() => emitSync(scan(28)))
@@ -125,7 +125,7 @@ it.each([false, true])(
         fencedCount: 1,
       }),
     )
-    const session = new CloudSession(port, false, true)
+    const session = new CloudSession(port, false)
     render(
       hasSwitch ? (
         <Account session={session} uploadSwitchRowId="upload-switch" />
@@ -156,7 +156,7 @@ it("shows loading settings until the account and saved upload status arrive", as
   ongoing.status.mockImplementationOnce(
     () => new Promise((resolve) => (finishStatus = resolve)),
   )
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
 
   expect(footerStatus()).toHaveTextContent(/^Loading Cloud settings…$/)
@@ -202,7 +202,7 @@ it("shows saved controls before cold grouping and reuses grouped rows during ref
   let finish!: (value: typeof page) => void
   const deferPage = () => new Promise<typeof page>((resolve) => (finish = resolve))
   ongoing.groups.mockImplementation(deferPage)
-  const cold = render(<Account session={new CloudSession(port, false, true)} />)
+  const cold = render(<Account session={new CloudSession(port, false)} />)
   await waitFor(() => expect(ongoing.groups).toHaveBeenCalledOnce())
   await showOtherSavedFolders()
   const exact = screen.getByRole("switch", { name: `Sync ${group.path} to Personal` })
@@ -213,7 +213,7 @@ it("shows saved controls before cold grouping and reuses grouped rows during ref
   expect(screen.getAllByRole("switch")).toHaveLength(1)
   cold.unmount()
 
-  render(<Account session={new CloudSession(port, false, true)} />)
+  render(<Account session={new CloudSession(port, false)} />)
   const control = await screen.findByRole("switch", { name: /Sync Studio/ })
   await waitFor(() => expect(ongoing.groups).toHaveBeenCalledTimes(2))
   expect(control).toBeEnabled()
@@ -237,7 +237,7 @@ it("keeps the exact saved path manageable when project discovery fails", async (
     }),
   )
   ongoing.groups.mockRejectedValue(new Error("Synthetic discovery unavailable"))
-  render(<Account session={new CloudSession(port, false, true)} />)
+  render(<Account session={new CloudSession(port, false)} />)
   expect(await screen.findByText(/Still checking session folders/)).toBeVisible()
   expect(screen.queryByRole("alert")).not.toBeInTheDocument()
   expect(ongoing.groups).toHaveBeenCalledTimes(3)
@@ -281,7 +281,7 @@ it("uses the saved repository ID across checkouts and revokes that ID on request
       savedFolders: [{ groupId: group.id, path: anchor.projectPath }],
     }),
   )
-  render(<Account session={new CloudSession(port, false, true)} />)
+  render(<Account session={new CloudSession(port, false)} />)
 
   const control = await screen.findByRole("switch", { name: `Sync Studio: ${path}` })
   expect(control).toBeChecked()
@@ -314,7 +314,7 @@ it.each([
     const { port, ongoing } = cloudProjectFixture()
     const workspaces = vi.fn().mockRejectedValue(failure)
     port.workspaces = workspaces
-    render(<Account session={new CloudSession(port, false, true)} />)
+    render(<Account session={new CloudSession(port, false)} />)
     expect(await screen.findByText(message)).toBeVisible()
     expect(screen.queryByText(/can access your session files/)).not.toBeInTheDocument()
     expect(workspaces).toHaveBeenCalledTimes(reads)
@@ -356,7 +356,7 @@ it("counts workspace deliveries and replaces progress only for an upload error",
     queuedCount: 1,
   }
   ongoing.status.mockResolvedValue({ ...personal, teamStatuses: [team] })
-  render(<Account session={new CloudSession(port, false, true)} />)
+  render(<Account session={new CloudSession(port, false)} />)
   await screen.findByText("2 workspaces")
   const message = await screen.findByText("Syncing 8 of 98 session uploads found")
   const activity = within(message.closest("footer")!).getByRole("status")
@@ -400,7 +400,7 @@ it.each(["paused", "consent_required"] as const)(
       },
     }
     ongoing.status.mockResolvedValue({ ...personal, teamStatuses: [team] })
-    render(<Account session={new CloudSession(port, false, true)} />)
+    render(<Account session={new CloudSession(port, false)} />)
     await screen.findByText("2 workspaces")
     expect(footerStatus()).toHaveTextContent(/^Syncing 1 of 5 sessions \(12 MB transferred\)$/)
     act(() =>
@@ -431,7 +431,7 @@ it.each(["fencedCount", "interruptedCount", "recoveryRequiredCount"] as const)(
     })
     const team = { ...personal, destinationId: "synthetic-team" }
     ongoing.status.mockResolvedValue({ ...personal, teamStatuses: [team] })
-    render(<Account session={new CloudSession(port, false, true)} />)
+    render(<Account session={new CloudSession(port, false)} />)
     await screen.findByText("2 workspaces")
     expect(footerStatus()).toHaveTextContent(/^Syncing 2 of 10 session uploads$/)
     act(() => emitSync({ ...team, [failureCount]: 1 }))
@@ -450,7 +450,7 @@ it("offers manual upload retry only after Desktop stops automatic verification",
     automaticRecoveryCount: 1,
   })
   ongoing.status.mockResolvedValue(policy)
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
   expect(await screen.findByText("1 saved upload pending")).toBeVisible()
   expect(session.getSnapshot()).toMatchObject({
@@ -508,7 +508,7 @@ it("keeps indexed folder counts and the sync label stable during background reco
     ...readGroups,
     groups: [projectGroup({ sessionCount: 12, captureSessionCount: 48 })],
   })
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
   expect(await screen.findByText("12 sessions", { exact: true })).toBeVisible()
   const folders = screen.getByRole("group", { name: "Cloud folders" })
@@ -543,7 +543,7 @@ it("does not offer a second sync while scheduled work waits for the connection",
     queuedCount: 1,
   })
   ongoing.status.mockResolvedValue(policy)
-  render(<Account session={new CloudSession(port, false, true)} />)
+  render(<Account session={new CloudSession(port, false)} />)
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "Cloud is offline. Saved uploads are kept.",
   )
@@ -585,7 +585,7 @@ it("waits for Team workspace verification before showing its active counts", asy
     backgroundProgress: { uploaded: 2, total: 5 },
   }
   ongoing.status.mockResolvedValue({ ...personal, teamStatuses: [team] })
-  render(<Account session={new CloudSession(port, false, true)} />)
+  render(<Account session={new CloudSession(port, false)} />)
   const sync = await screen.findByRole("button", { name: "Syncing" })
   expect(sync).toBeDisabled()
   expect(footerStatus()).toHaveTextContent(/^Syncing sessions$/)
@@ -611,7 +611,7 @@ it("keeps offline uploads without promising to retry interrupted work", async ()
       deviceUploadEnabled: true,
     }),
   )
-  render(<Account session={new CloudSession(port, false, true)} />)
+  render(<Account session={new CloudSession(port, false)} />)
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "Cloud is offline. Saved uploads are kept.",
   )
@@ -625,7 +625,7 @@ it("shows the verified workspace count instead of the Personal grant name", asyn
     { id: "synthetic-personal", name: "My workspace", kind: "personal" as const },
     { id: "synthetic-team", name: "Example Team", kind: "team" as const },
   ])
-  render(<Account session={new CloudSession(port, false, true)} />)
+  render(<Account session={new CloudSession(port, false)} />)
   expect(await screen.findByText("2 workspaces")).toBeVisible()
   expect(screen.queryByText("My workspace", { selector: "p" })).not.toBeInTheDocument()
 })
@@ -647,7 +647,7 @@ it("keeps the primary button and workspace picker mounted after saving to Team",
   ])
   let finishSave!: (status: typeof team) => void
   ongoing.enable.mockImplementationOnce(() => new Promise((resolve) => (finishSave = resolve)))
-  render(<Account session={new CloudSession(port, false, true)} />)
+  render(<Account session={new CloudSession(port, false)} />)
   const picker = await screen.findByRole("combobox", { name: /Sync Studio/ })
   fireEvent.change(picker, { target: { value: "synthetic-team" } })
   expect(ongoing.enable).not.toHaveBeenCalled()
@@ -698,7 +698,7 @@ it.each([
         ? saved
         : ongoingStatus({ deviceUploadEnabled: true, teamStatuses: [saved] }),
     )
-    const session = new CloudSession(port, false, true)
+    const session = new CloudSession(port, false)
     const moveSavedProject = vi
       .spyOn(session, "moveSavedProject")
       .mockResolvedValue("clear_draft")
@@ -749,7 +749,7 @@ it("keeps a staged workspace change editable when its target disappears", async 
       projects: projectGroup().projects,
     }),
   )
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
   const picker = await screen.findByRole("combobox", { name: /Sync Studio/ })
   const save = screen.getByRole("button", { name: "Sync now" })
@@ -781,7 +781,7 @@ it("requires a new workspace choice when a staged move's saved policy changes", 
     { id: "synthetic-team", name: "Example Team", kind: "team" as const },
   ])
   ongoing.status.mockResolvedValue(saved)
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   const move = vi.spyOn(session, "moveSavedProject")
   render(<Account session={session} />)
   const picker = await screen.findByRole("combobox", { name: /Sync Studio/ })
@@ -821,7 +821,7 @@ it("keeps a staged move if Desktop could not verify the target before removal", 
     { id: "synthetic-personal", name: "Personal", kind: "personal" as const },
     { id: "synthetic-team", name: "Example Team", kind: "team" as const },
   ])
-  render(<Account session={new CloudSession(port, false, true)} />)
+  render(<Account session={new CloudSession(port, false)} />)
   const picker = await screen.findByRole("combobox", { name: /Sync Studio/ })
   fireEvent.change(picker, { target: { value: "synthetic-team" } })
   ongoing.status.mockRejectedValueOnce(new Error("Synthetic Team verification failure"))
@@ -855,7 +855,7 @@ it("does not restore folder focus when the user moved it during a save", async (
   ongoing.enable.mockImplementationOnce(() => new Promise((resolve) => (finishSave = resolve)))
   render(
     <>
-      <Account session={new CloudSession(port, false, true)} />
+      <Account session={new CloudSession(port, false)} />
       <button>Other setting</button>
     </>,
   )
@@ -885,7 +885,7 @@ it("revokes immediately and stages a new approval until the primary sync action"
       projectChoices: { studio: true },
     }),
   )
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
   const toggle = () => screen.getByRole("switch", { name: /Sync Studio/ })
   await screen.findByRole("switch", { name: /Sync Studio/ })
@@ -936,7 +936,7 @@ it("does not redirect a draft when its Team disappears from the verified list", 
       personal,
       { id: "synthetic-team", kind: "team", name: "Example Team" },
     ])
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
   const picker = await screen.findByRole("combobox", { name: /Sync Studio/ })
   const start = screen.getByRole("button", { name: "Start syncing" })
@@ -964,7 +964,7 @@ it("does not apply a folder choice from an older saved policy", async () => {
     projectChoices: { studio: false },
   })
   ongoing.status.mockResolvedValue(saved)
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
   await screen.findByRole("switch", { name: /Sync Studio/ })
   const context = session.getSnapshot()
@@ -991,7 +991,7 @@ it.each([false, true])(
           reject = fail
         }),
     )
-    const session = new CloudSession(port, false, true)
+    const session = new CloudSession(port, false)
     render(<Account session={session} />)
     const toggle = await screen.findByRole("switch", { name: /Sync Studio/ })
     fireEvent.click(toggle)
@@ -1027,7 +1027,7 @@ it("turns off a discovered but disconnected team folder by exact saved path", as
     if (change.groupId !== "saved-discovered") throw new Error("Unrelated path is unreadable")
     return { ...team, projects: projects.slice(1), savedFolders: savedFolders.slice(1) }
   })
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
   await waitFor(() => expect(session.getSnapshot().projects?.groups[0]?.path).toBe(path))
   expect(screen.queryByRole("switch", { name: /Sync Studio:/ })).toBeNull()
@@ -1076,7 +1076,7 @@ it("keeps a missing saved rule removable without listing it as a folder choice",
     nextCursor: null,
     partial: false,
   })
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
   const summary = await screen.findByText("Manage other saved folders")
   expect(summary.closest("details")).not.toHaveAttribute("open")
@@ -1110,7 +1110,7 @@ it("shows current counts for a saved folder outside the indexed list", async () 
     uploadProgress: { uploaded: 12, total: 12, folderFound: { [groupId]: 12 } },
   })
   ongoing.status.mockResolvedValue(status)
-  render(<Account session={new CloudSession(port, false, true)} />)
+  render(<Account session={new CloudSession(port, false)} />)
   await showOtherSavedFolders()
   const row = screen.getByRole("switch", { name: `Sync ${path} to Personal` }).parentElement!
   expect(within(row).queryByText("12 sessions found")).not.toBeInTheDocument()
@@ -1146,7 +1146,7 @@ it("keeps a saved team folder bound to that team after membership is lost", asyn
     projects: [],
     policyRevision: "synthetic-team-off",
   })
-  render(<Account session={new CloudSession(port, false, true)} />)
+  render(<Account session={new CloudSession(port, false)} />)
   const toggle = await screen.findByRole("switch", { name: /Sync Studio: .* to Example Team/ })
   expect(footerStatus()).toHaveTextContent("Workspace unavailable")
   act(() => emitSync({ ...team, status: "reauth_required", storageKnown: false }))
@@ -1194,7 +1194,7 @@ it("can confirm verified saved Team folders even if folder discovery fails", asy
     }),
   )
   ongoing.groups.mockRejectedValue(new Error("Synthetic discovery failure"))
-  render(<Account session={new CloudSession(port, false, true)} />)
+  render(<Account session={new CloudSession(port, false)} />)
   expect(await screen.findByText(/Still checking session folders/)).toBeVisible()
   expect(footerStatus()).toHaveTextContent("Review saved folders")
   const confirm = screen.getByRole("button", { name: "Sync now" })
@@ -1233,7 +1233,7 @@ it("lets a separate nested folder use Team even when the Personal parent is appr
       projects: group.projects,
     }),
   )
-  render(<Account session={new CloudSession(port, false, true)} />)
+  render(<Account session={new CloudSession(port, false)} />)
   const picker = await screen.findByRole("combobox", { name: /Sync Studio/ })
   const sync = screen.getByRole("button", { name: "Sync now" })
   expect(sync).toBeEnabled()
@@ -1273,7 +1273,7 @@ it("can turn off a saved-only Personal folder whose source no longer appears", a
   })
   ongoing.status.mockResolvedValue(saved)
   ongoing.setProject.mockResolvedValue({ ...saved, projects: [], savedFolders: [] })
-  render(<Account session={new CloudSession(port, false, true)} />)
+  render(<Account session={new CloudSession(port, false)} />)
   const toggle = await screen.findByRole("switch", { name: `Sync ${path} to Personal` })
   expect(toggle).toBeChecked()
   fireEvent.click(toggle)
@@ -1298,7 +1298,7 @@ it("does not report queued work as active without a syncing state", async () => 
       projects: projectGroup().projects,
     }),
   )
-  render(<Account session={new CloudSession(port, false, true)} />)
+  render(<Account session={new CloudSession(port, false)} />)
   const folder = await screen.findByRole("switch", { name: /Sync Studio/ })
   expect(folder).toBeChecked()
   expect(screen.queryByRole("alert")).not.toBeInTheDocument()
@@ -1332,7 +1332,7 @@ it("rechecks only the exact saved source paths and keeps the device pause", asyn
       projects: saved,
     }),
   )
-  render(<Account session={new CloudSession(port, false, true)} />)
+  render(<Account session={new CloudSession(port, false)} />)
   expect(await screen.findByText("Sync now checks changed sources.")).toBeVisible()
   const save = screen.getByRole("button", { name: "Sync now" })
   expect(save).toBeEnabled()
@@ -1368,7 +1368,7 @@ it("does not pick a second stale Team after saving the chosen Team", async () =>
     })),
   ])
   ongoing.status.mockResolvedValue(ongoingStatus({ teamStatuses: teams }))
-  render(<Account session={new CloudSession(port, false, true)} />)
+  render(<Account session={new CloudSession(port, false)} />)
   const choice = await screen.findByRole("combobox", { name: "Save folders for" })
   const save = screen.getByRole("button", { name: "Sync now" })
   expect(save).toBeDisabled()
@@ -1404,7 +1404,7 @@ it.each([false, true])(
     if (!overlappingGroup)
       ongoing.groups.mockRejectedValue(new Error("Synthetic discovery failure"))
     ongoing.setProject.mockResolvedValue({ ...team, projects: [], savedFolders: [] })
-    const session = new CloudSession(port, false, true)
+    const session = new CloudSession(port, false)
     render(<Account session={session} />)
     if (overlappingGroup) {
       await waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -1452,7 +1452,7 @@ it.each([
         projects: [{ ...projectGroup().projects[0]!, projectPath: String(projectPath) }],
       }),
     )
-    const session = new CloudSession(port, false, true)
+    const session = new CloudSession(port, false)
     render(<Account session={session} />)
     const toggle = await screen.findByRole("switch", { name: /Sync Studio/ })
     expect(toggle).toHaveAttribute("aria-checked", String(selected))
@@ -1483,7 +1483,7 @@ it("does not show a remote folder as approved by a matching local path", async (
     nextCursor: null,
     partial: false,
   })
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
   expect(await screen.findByRole("switch", { name: /^Sync Studio:/ })).toBeChecked()
   expect(screen.queryByRole("switch", { name: /^Sync Remote Studio:/ })).toBeNull()
@@ -1506,7 +1506,7 @@ it("hides a missing folder even when sessions were found", async () => {
     nextCursor: null,
     partial: false,
   })
-  render(<Account session={new CloudSession(port, false, true)} />)
+  render(<Account session={new CloudSession(port, false)} />)
   expect(await screen.findByText(/No session folders found/)).toBeVisible()
   expect(screen.queryByText("2 sessions")).toBeNull()
   expect(screen.queryByText("/Example/Studio")).toBeNull()
@@ -1551,7 +1551,7 @@ it.each([
   async (failure, message, action, reads, saves) => {
     const { port, ongoing } = cloudProjectFixture()
     ongoing.enable.mockRejectedValueOnce(failure)
-    render(<Account session={new CloudSession(port, false, true)} />)
+    render(<Account session={new CloudSession(port, false)} />)
     await screen.findByRole("switch", { name: /^Sync Studio:/ })
     const save = screen.getByRole("button", { name: "Start syncing" })
     const footer = within(save.closest("footer")!)
@@ -1590,7 +1590,7 @@ it("saves the first folders before manually syncing their current policy", async
   let finishSave!: (status: typeof saved) => void
   ongoing.enable.mockImplementationOnce(() => new Promise((resolve) => (finishSave = resolve)))
   ongoing.backfill.mockResolvedValueOnce(saved)
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
   await screen.findByRole("switch", { name: "Sync Studio: /Example/Studio" })
   const start = screen.getByRole("button", { name: "Start syncing" })
@@ -1661,7 +1661,7 @@ it("does not scan an unconfirmed folder save even when another saved workspace c
   ])
   ongoing.status.mockResolvedValue(saved)
   ongoing.enable.mockResolvedValue(saved)
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
   const picker = await screen.findByRole("combobox", { name: /Sync Studio/ })
   fireEvent.change(picker, { target: { value: "synthetic-team" } })
@@ -1674,7 +1674,7 @@ it("does not scan an unconfirmed folder save even when another saved workspace c
 
 it("keeps usable cached choices and focus after a background read fails", async () => {
   const { port, ongoing } = cloudProjectFixture()
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
   const choice = await screen.findByRole("switch", { name: /Sync Studio/ })
   choice.focus()
@@ -1703,7 +1703,7 @@ it("shows upload recovery without a background folder warning", async () => {
       deviceUploadEnabled: true,
     }),
   )
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
   await screen.findByRole("switch", { name: /Sync Studio/ })
   ongoing.groups.mockRejectedValue(new Error("Synthetic discovery failure"))
@@ -1742,7 +1742,7 @@ it.each([false, true])(
           deviceUploadEnabled: true,
         }),
       )
-    const session = new CloudSession(port, false, true)
+    const session = new CloudSession(port, false)
     render(<Account session={session} />)
     await waitFor(() => {
       expect(session.getSnapshot().projects).toMatchObject({ partial: true, loaded: true })
@@ -1764,7 +1764,7 @@ it("rechecks an incomplete folder list when no folder choices are available", as
     null,
   )
   ongoing.groups.mockResolvedValue({ ...healthy, sourceRoots: [], partial: true })
-  render(<Account session={new CloudSession(port, false, true)} />)
+  render(<Account session={new CloudSession(port, false)} />)
 
   const retry = await screen.findByRole("button", { name: "Check again" })
   expect(retry).toBeEnabled()
@@ -1793,7 +1793,7 @@ it("keeps folder recovery calm while the original workspace check is pending", a
   let finish!: (workspaces: null) => void
   workspaces.mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)))
   vi.useFakeTimers()
-  const view = render(<Account session={new CloudSession(port, false, true)} />)
+  const view = render(<Account session={new CloudSession(port, false)} />)
   try {
     await act(() => vi.advanceTimersByTimeAsync(7_000))
     const retry = screen.getByRole("button", { name: "Check again" })
@@ -1847,7 +1847,7 @@ it.each([
       nextCursor: null,
       partial: true,
     })
-    const session = new CloudSession(port, false, true)
+    const session = new CloudSession(port, false)
     render(<Account session={session} />)
     expect(await screen.findByText("No sessions ready to upload")).toBeVisible()
     expect(screen.queryByRole("switch", { name: /Sync Studio/ })).toBeNull()
@@ -1889,7 +1889,7 @@ it("keeps source access reachable for an unqualified group beside a qualified gr
     nextCursor: { environment: "native", cwd: "/Example/Next" },
     partial: true,
   })
-  const session = new CloudSession(port, false, true, "automatic")
+  const session = new CloudSession(port, false, "automatic")
   render(<Account session={session} />)
   expect(await screen.findByText("No sessions ready to upload")).toBeVisible()
   expect(screen.queryByRole("switch", { name: /Sync Website/ })).toBeNull()
@@ -1911,7 +1911,7 @@ it("saves the verified folders while a later page is retrying", async () => {
     nextCursor: { environment: "native", cwd: "/Example/Next" },
     partial: true,
   })
-  render(<Account session={new CloudSession(port, false, true, "automatic")} />)
+  render(<Account session={new CloudSession(port, false, "automatic")} />)
   await waitFor(() =>
     expect(screen.getByText("Still checking for more folders.")).toBeVisible(),
   )
@@ -1938,7 +1938,7 @@ it("saves the verified choices without waiting for a later folder page", async (
       partial: true,
     })
     .mockImplementationOnce(() => new Promise((_, reject) => (finish = reject)))
-  render(<Account session={new CloudSession(port, false, true, "automatic")} />)
+  render(<Account session={new CloudSession(port, false, "automatic")} />)
   expect(await screen.findByText("Loading more folders…")).toBeVisible()
   await waitFor(() => expect(ongoing.groups).toHaveBeenCalledTimes(2))
   const save = screen.getByRole("button", { name: "Start syncing" })
@@ -1968,7 +1968,7 @@ it("keeps verified choices usable and silently rechecks later pages on focus", a
       if (cursor) throw new Error("Synthetic folder page error")
       return firstPage
     })
-    render(<Account session={new CloudSession(port, false, true, "automatic")} />)
+    render(<Account session={new CloudSession(port, false, "automatic")} />)
     await act(async () => vi.advanceTimersByTimeAsync(4_000))
     expect(ongoing.groups.mock.calls.some(([, cursor]) => !!cursor)).toBe(true)
     expect(screen.queryByRole("alert")).not.toBeInTheDocument()
@@ -2006,7 +2006,7 @@ it("keeps verified choices usable and silently rechecks later pages on focus", a
 
 it("retries only the saved desktop policy when a new external worktree awaits confirmation", async () => {
   const { port, ongoing, emitSync } = cloudProjectFixture()
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
   await screen.findByRole("switch")
   fireEvent.click(screen.getByRole("button", { name: "Start syncing" }))
@@ -2077,7 +2077,7 @@ it("syncs the saved revision without retrying or changing upload settings", asyn
   ongoing.backfill.mockImplementationOnce(
     () => new Promise((resolve) => (finishBackfill = resolve)),
   )
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
   const button = await findEnabledSyncButton()
   const footer = within(button.closest("footer")!)
@@ -2161,7 +2161,7 @@ it("retries a failed scan through the same button without approving a new draft"
   ongoing.backfill
     .mockRejectedValueOnce(new Error("Synthetic failure"))
     .mockResolvedValue(saved)
-  render(<Account session={new CloudSession(port, false, true)} />)
+  render(<Account session={new CloudSession(port, false)} />)
   const sync = await findEnabledSyncButton()
   const footer = within(sync.closest("footer")!)
   fireEvent.click(sync)
@@ -2195,7 +2195,7 @@ it("keeps newer recovery progress when an older scan reply arrives", async () =>
   ongoing.backfill.mockImplementationOnce(
     () => new Promise((resolve) => (finishBackfill = resolve)),
   )
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
   const sync = await findEnabledSyncButton()
   fireEvent.click(sync)
@@ -2235,7 +2235,7 @@ it("reviews changed saved folders without writing or scanning again", async () =
   ongoing.backfill.mockRejectedValueOnce(
     new Error("Cloud folder choices changed. Reload before retrying saved work."),
   )
-  render(<Account session={new CloudSession(port, false, true)} />)
+  render(<Account session={new CloudSession(port, false)} />)
   const sync = await findEnabledSyncButton()
   fireEvent.click(sync)
   expect(await screen.findByRole("alert")).toHaveTextContent(
@@ -2278,7 +2278,7 @@ it("keeps workspace delivery counts together in the idle summary", async () => {
       },
     ],
   })
-  render(<Account session={new CloudSession(port, false, true)} />)
+  render(<Account session={new CloudSession(port, false)} />)
   await screen.findByText("2 workspaces")
   const button = await findEnabledSyncButton()
   const footer = within(button.closest("footer")!)
@@ -2320,7 +2320,7 @@ it("omits combined counters until every workspace has scan progress", async () =
     queuedCount: 1,
   })
   ongoing.status.mockResolvedValue({ ...personal, teamStatuses: [team] })
-  render(<Account session={new CloudSession(port, false, true)} />)
+  render(<Account session={new CloudSession(port, false)} />)
   await screen.findByText("2 workspaces")
   expect(footerStatus()).toHaveTextContent(/^2 saved uploads pending$/)
   expect(screen.getByRole("button", { name: "Syncing" })).toBeDisabled()
@@ -2349,7 +2349,7 @@ it("keeps session and byte progress visible through scanning and automatic recov
     projectChoices: { studio: true },
   })
   ongoing.status.mockResolvedValue(saved)
-  render(<Account session={new CloudSession(port, false, true)} />)
+  render(<Account session={new CloudSession(port, false)} />)
   const sync = await findEnabledSyncButton()
   const folder = await screen.findByRole("switch", { name: /Sync Studio/ })
   const footer = within(sync.closest("footer")!)
@@ -2496,7 +2496,7 @@ it("reports one final receipt summary without a false total", async () => {
     projects: projectGroup().projects,
   })
   ongoing.status.mockResolvedValue(saved)
-  render(<Account session={new CloudSession(port, false, true)} />)
+  render(<Account session={new CloudSession(port, false)} />)
   await findEnabledSyncButton()
   act(() => emitSync({ ...saved, uploadProgress: { uploaded: 2, total: null } }))
   const status = footerStatus()
@@ -2533,7 +2533,7 @@ it("reports one final receipt summary without a false total", async () => {
 
 it("hides cached totals and progress after saved upload storage becomes unknown", async () => {
   const { port, ongoing, emitSync } = cloudProjectFixture()
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
   await screen.findByRole("switch")
   const healthy = ongoingStatus({
@@ -2598,7 +2598,7 @@ it("keeps progress unavailable when saved upload storage stays unreadable", asyn
       },
     }),
   )
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
   expect(
     await screen.findByText("Could not read saved uploads. Saved files are kept."),
@@ -2613,7 +2613,7 @@ it("keeps progress unavailable when saved upload storage stays unreadable", asyn
 it("reads folders on verified-account mount without a manual refresh action", async () => {
   const { port, ongoing, emit } = cloudProjectFixture()
   emit({ identity: null, status: "signed_out" })
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
   await screen.findByRole("button", { name: "Sign in with GitHub" })
   expect(ongoing.groups).not.toHaveBeenCalled()
@@ -2671,7 +2671,7 @@ it("keeps cached exclusions during a failed read and leaves new groups unapprove
   })
   ongoing.status.mockResolvedValue(saved)
   ongoing.groups.mockResolvedValue(page)
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
   const studio = await screen.findByRole("switch", { name: /Sync Studio/ })
   expect(studio).not.toBeChecked()
@@ -2725,7 +2725,7 @@ it("does not turn an initial folder read failure into an empty list", async () =
     }),
   )
   ongoing.groups.mockRejectedValue(new Error("Synthetic read failure"))
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
   expect(await screen.findByText(/Still checking session folders/)).toBeVisible()
   expect(screen.queryByText("No session folders found.")).not.toBeInTheDocument()
@@ -2753,7 +2753,7 @@ it("retries an incomplete empty folder listing without saving upload permission"
         finish = resolve
       }),
   )
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
   await waitFor(() => expect(ongoing.groups).toHaveBeenCalledTimes(2))
   expect(ongoing.groups).toHaveBeenLastCalledWith(expect.anything(), null)
@@ -2789,7 +2789,7 @@ it("does not claim an empty discovery with another page is complete", async () =
       nextCursor: { environment: "native", cwd: "/Example/Next" },
     })
     .mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)))
-  const session = new CloudSession(port, false, true, "automatic")
+  const session = new CloudSession(port, false, "automatic")
   render(<Account session={session} />)
   await waitFor(() => expect(ongoing.groups).toHaveBeenCalledTimes(2))
   expect(screen.queryByText("No session folders found.")).not.toBeInTheDocument()
@@ -2832,7 +2832,7 @@ it.each([
         ...patch,
       }),
     )
-    const session = new CloudSession(port, false, true)
+    const session = new CloudSession(port, false)
     render(<Account session={session} />)
     expect(await screen.findByText(message)).toBeVisible()
     expect(screen.getAllByText(message)).toHaveLength(1)
@@ -2859,7 +2859,7 @@ it.each([
       ...patch,
     }),
   )
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
   const message = await screen.findByText(
     "Some sessions need local recovery. Saved data is kept.",
@@ -2893,7 +2893,7 @@ it.each([
       ...patch,
     }),
   )
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
   const retry = await screen.findByRole("button", { name: "Retry saved uploads" })
   expect(retry).toBeEnabled()
@@ -2924,7 +2924,7 @@ it("keeps interrupted upload retry compatible with an older status without a rec
   })
   delete saved.recoveryRequiredCount
   ongoing.status.mockResolvedValue(saved)
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
   expect(await screen.findByText("Some sessions could not be prepared.")).toBeVisible()
   expect(screen.queryByText(/Some sessions need local recovery/)).not.toBeInTheDocument()
@@ -2937,7 +2937,7 @@ it("keeps interrupted upload retry compatible with an older status without a rec
 it("does not expose an unsupported team destination or route it to personal", async () => {
   const { port, ongoing, emit } = cloudProjectFixture()
   emit({ destination: { id: "requested-team", name: "Example team", kind: "team" } })
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
   expect(
     await screen.findByText("Personal uploads are unavailable for this connection."),
@@ -2952,7 +2952,7 @@ it("does not expose an unsupported team destination or route it to personal", as
 
 it("focuses a folder from Settings search without changing its choice", async () => {
   const { port, ongoing } = cloudProjectFixture()
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   const container = document.createElement("div")
   document.body.append(container)
   render(<Account session={session} />, { container })
@@ -2973,7 +2973,7 @@ it("retries the first account read without showing a coming-soon state", async (
     .fn<typeof port.read>()
     .mockRejectedValueOnce(new Error("Synthetic account read failure"))
     .mockImplementation(read)
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
   expect(await screen.findByText("Loading Cloud settings…")).toBeVisible()
   expect(screen.queryByText("Antiburn Cloud is coming soon")).not.toBeInTheDocument()

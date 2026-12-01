@@ -25,7 +25,7 @@ it("stops the scan batch and preserves the error when Pause fails", async () => 
     () => new Promise((_, reject) => (rejectScan = reject)),
   )
   ongoing.setEnabled.mockRejectedValueOnce(new Error("Synthetic Pause failure"))
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.workspaces).toHaveLength(2))

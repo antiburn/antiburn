@@ -173,9 +173,9 @@ it("keeps a newer sign-out when an older folder navigation finishes", async () =
   const session = new CloudSession(port)
   const stop = session.subscribe(vi.fn())
   await settle()
-  const pending = session.go("complete")
+  const pending = session.goBackToIdentity()
   emit({ ...emptyCloudSnapshot, status: "signed_out" })
-  resolve({ ...signedIn, draft: { ...signedIn.draft, screen: "complete" } })
+  resolve({ ...signedIn, draft: { ...signedIn.draft, screen: "identity" } })
   await pending
   expect(session.getSnapshot()).toMatchObject({
     screen: "handoff",
@@ -256,22 +256,18 @@ it.each([0, 2_000])(
   },
 )
 
-it("advances verified identity automatically and suspends the delay when hidden", async () => {
-  vi.stubGlobal(
-    "matchMedia",
-    vi.fn(() => ({ matches: false })),
-  )
+it("keeps verified identity visible until the user continues", async () => {
   vi.useFakeTimers()
-  const { port } = fixture({ ...signedIn, draft: { ...signedIn.draft, screen: "identity" } })
+  const identity = { ...signedIn, draft: { ...signedIn.draft, screen: "identity" as const } }
+  const { port, emit } = fixture(identity)
   const session = new CloudSession(port, false)
   const stop = session.subscribe(vi.fn())
   await settle()
-  session.setVisible(false)
-  await vi.advanceTimersByTimeAsync(4000)
+  await vi.advanceTimersByTimeAsync(2_000)
+  emit(identity)
+  await vi.advanceTimersByTimeAsync(5_000)
   expect(session.getSnapshot().screen).toBe("identity")
-  session.setVisible(true)
-  await vi.advanceTimersByTimeAsync(3000)
-  expect(session.getSnapshot().screen).toBe("folders")
+  expect(port.save).not.toHaveBeenCalled()
   stop()
 })
 
@@ -302,10 +298,10 @@ it.each([
   port.save = vi.fn(async () => {
     throw new Error(error)
   })
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   const stop = session.subscribe(vi.fn())
   await settle()
-  await session.go("folders")
+  await session.goBackToIdentity()
   expect(session.getSnapshot()).toMatchObject({ error: message, cloud: signedIn })
   expect(ongoing.enable).not.toHaveBeenCalled()
   emit(signedIn)
@@ -325,8 +321,8 @@ it("invalidates a rendered Start on every surface when a status read closes auth
     for (const listener of listeners) listener(cloud)
     return cloud
   }
-  const first = new CloudSession(port, false, true)
-  const second = new CloudSession(port, false, true)
+  const first = new CloudSession(port, false)
+  const second = new CloudSession(port, false)
   const stopFirst = first.subscribe(vi.fn())
   const stopSecond = second.subscribe(vi.fn())
   await settle()

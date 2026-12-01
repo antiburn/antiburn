@@ -63,7 +63,6 @@ function fixture(initial?: CloudSnapshot) {
       save,
     },
     false,
-    true,
   )
   return {
     session,
@@ -93,7 +92,9 @@ it("lets the user cancel a pending browser approval from Settings", async () => 
     status: "waiting",
   })
   render(<Account session={session} />)
-  expect(await screen.findByText(/Waiting for browser approval/)).toBeVisible()
+  expect(
+    await screen.findByText("Complete sign-in in your browser, then return here."),
+  ).toBeVisible()
   const action = screen.getByRole("button", { name: "Cancel sign-in" })
   action.focus()
   fireEvent.click(action)
@@ -166,7 +167,7 @@ it("refreshes eligible workspaces without signing in again or changing a saved T
     .mockResolvedValue([personal, saved])
   port.workspaces = workspaces
   const signIn = vi.spyOn(port, "begin")
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
   await screen.findByText("2 workspaces")
   expect(screen.queryByRole("button", { name: "Open Cloud dashboard" })).toBeNull()
@@ -198,7 +199,7 @@ it("recovers workspace access without reading folders when capture is unsupporte
   const team = { id: "joined-team", name: "Joined Team", kind: "team" } as const
   const workspaces = vi.fn<NonNullable<typeof port.workspaces>>().mockResolvedValue([personal])
   port.workspaces = workspaces
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
   await screen.findByText("1 workspace")
 
@@ -232,7 +233,7 @@ it("opens the configured dashboard without changing the desktop account", async 
   openDashboard.mockResolvedValueOnce(undefined)
   port.openDashboard = openDashboard
   const signIn = vi.spyOn(port, "begin")
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
 
   const open = await screen.findByRole("button", { name: "Open Cloud dashboard" })
@@ -249,19 +250,13 @@ it("opens the configured dashboard without changing the desktop account", async 
   expect(screen.getByText("Signed in as Example")).toBeVisible()
 })
 
-it("offers browser workspace setup in Settings even without the dashboard shortcut", async () => {
-  const { port, ongoing } = cloudProjectFixture()
-  const openSetup = vi.fn().mockResolvedValue(undefined)
-  port.openSetup = openSetup
-  const signIn = vi.spyOn(port, "begin")
-  render(<Account session={new CloudSession(port, false, true)} />)
-
-  fireEvent.click(await screen.findByRole("button", { name: "Finish setup in browser" }))
-  expect(openSetup).toHaveBeenCalledExactlyOnceWith()
+it("keeps account controls available without a configured dashboard", async () => {
+  const { port } = cloudProjectFixture()
+  render(<Account session={new CloudSession(port, false)} />)
+  expect(await screen.findByRole("button", { name: "Refresh workspaces" })).toBeVisible()
+  expect(screen.getByRole("button", { name: "Sign out" })).toBeVisible()
   expect(screen.queryByRole("button", { name: "Open Cloud dashboard" })).toBeNull()
-  expect(signIn).not.toHaveBeenCalled()
-  expect(port.save).not.toHaveBeenCalled()
-  expect(ongoing.enable).not.toHaveBeenCalled()
+  expect(screen.queryByRole("button", { name: /setup in browser/i })).toBeNull()
 })
 
 it("keeps session access updates cancellable in Settings after sign-in is lost", async () => {
@@ -279,7 +274,7 @@ it("keeps session access updates cancellable in Settings after sign-in is lost",
     .mockResolvedValueOnce({ ...current, accessUpdate: "waiting" })
     .mockResolvedValueOnce({ ...disconnected, status: "waiting" })
   const cancel = vi.spyOn(port, "cancel").mockResolvedValue(disconnected)
-  render(<Account session={new CloudSession(port, false, true)} />)
+  render(<Account session={new CloudSession(port, false)} />)
   const updateAccess = await screen.findByRole("button", {
     name: "Update device access to search and read Cloud sessions",
   })
@@ -341,7 +336,7 @@ it("resets only the team that needs local recovery without leaving a remote warn
   port.resetWorkspace = resetWorkspace
   const resetLocal = vi.spyOn(port, "resetLocal")
   const signOut = vi.spyOn(port, "signOut")
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
   fireEvent.click(
     await screen.findByRole("button", { name: "Clear old connection for Example Team" }),
@@ -434,7 +429,7 @@ it.each([
 ])("does not grant folder sync without current Personal authority: %j", async (patch) => {
   const { port, ongoing, emit } = cloudProjectFixture()
   emit(patch)
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, false)
   render(<Account session={session} />)
   await waitFor(() => expect(session.getSnapshot().loaded).toBe(true))
   if ("setupError" in patch) {

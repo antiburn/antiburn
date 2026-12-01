@@ -29,7 +29,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
   const partialSettingsFolders = params.has("partialSettingsFolders")
   const pagedSettingsFolders = params.has("pagedSettingsFolders")
   const joinedTeam = name === "settings-folders" && params.has("joinedTeam")
-  const browserSetup = params.has("browserSetup")
+  const dashboardAvailable = params.has("dashboard")
   const hideGroupedFolderOnRefresh = params.has("reverseFolderFocus")
   const firstPersonalSaveFailure =
     name === "settings-folders" && params.has("personalSaveFailure")
@@ -73,6 +73,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
   ].includes(name)
   let value: CloudSnapshot = {
     ...emptyCloudSnapshot,
+    dashboardAvailable,
     authEnabled: !["marketing", "marketing_failed"].includes(name),
     syncEnabled:
       name === "settings-progress" ||
@@ -367,20 +368,11 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
       : ongoing
   return {
     displayHome: async () => "/Users/avery",
-    ...(browserSetup && {
-      openSetup: async () => {
-        document.body.dataset.browserSetupOpened = "true"
+    ...(dashboardAvailable && {
+      openDashboard: async () => {
+        document.body.dataset.dashboardOpened = "true"
       },
     }),
-    ...(browserSetup &&
-      name === "identity" && {
-        workspaces: async () => [
-          { id: "synthetic-personal", name: "Personal", kind: "personal" as const },
-          ...(document.body.dataset.browserSetupOpened === "true"
-            ? [{ id: "synthetic-team", name: teamName, kind: "team" as const }]
-            : []),
-        ],
-      }),
     ...(name === "native-preview"
       ? {
           workspaces: async () => [
@@ -391,6 +383,14 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
           ],
         }
       : {}),
+    ...(name.startsWith("identity") && {
+      workspaces: async () => [
+        { id: "synthetic-personal", name: "Personal", kind: "personal" as const },
+      ...(params.has("longTeamName") || document.body.dataset.joinedTeam === "true"
+          ? [{ id: "synthetic-team", name: teamName, kind: "team" as const }]
+          : []),
+      ],
+    }),
     ...(name === "settings-team-confirmation"
       ? {
           workspaces: async () => [
@@ -840,7 +840,6 @@ export function CloudFixture() {
     <CloudOnboarding
       port={cloudFixture(name)}
       analytics={false}
-      holdIdentity={name === "identity"}
       onBack={() => {}}
       onComplete={() => {
         document.body.dataset.completed = "true"
@@ -855,7 +854,6 @@ function CloudSettingsFixture({ name }: { name: string }) {
     const session = new CloudSession(
       cloudFixture(name, () => void session.loadProjects()),
       false,
-      true,
       "automatic",
     )
     return session

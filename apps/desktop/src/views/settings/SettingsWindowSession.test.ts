@@ -133,7 +133,6 @@ describe("SettingsWindowSession", () => {
     const folders = new CloudSession(
       { ...port, watchWorkspace: async () => () => {} },
       false,
-      true,
       "automatic",
     )
     const session = new SettingsWindowSession(folders)
@@ -177,7 +176,6 @@ describe("SettingsWindowSession", () => {
     const folders = new CloudSession(
       { ...port, watchWorkspace: async () => () => {} },
       false,
-      true,
       "automatic",
     )
     const session = new SettingsWindowSession(folders)

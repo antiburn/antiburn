@@ -554,12 +554,9 @@ pub async fn cloud_workspaces(
 }
 
 /// Open the configured browser dashboard without starting device approval.
-/// The renderer can choose only the dashboard root or the fixed API setup entry point.
+/// The renderer cannot supply a URL or send device proof to the browser.
 #[tauri::command]
-pub async fn cloud_open_dashboard(
-    app: tauri::AppHandle,
-    setup: Option<bool>,
-) -> Result<(), String> {
+pub async fn cloud_open_dashboard(app: tauri::AppHandle) -> Result<(), String> {
     let work = app.state::<Controller>().blocking.clone();
     work.run(Priority::Normal, move || {
         let controller = app.state::<Controller>();
@@ -570,13 +567,7 @@ pub async fn cloud_open_dashboard(
         let dashboard = engine
             .config
             .as_ref()
-            .and_then(|config| {
-                if setup == Some(true) {
-                    Some(&config.desktop_setup)
-                } else {
-                    config.dashboard.as_ref()
-                }
-            })
+            .and_then(|config| config.dashboard.as_ref())
             .cloned()
             .ok_or("The Cloud dashboard is not configured.")?;
         drop(engine);

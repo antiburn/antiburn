@@ -46,7 +46,6 @@ function Preview({ scenario }: { scenario: CloudDevScenario }) {
     <CloudOnboarding
       port={port}
       analytics={false}
-      holdIdentity={scenario === "identity"}
       onBack={() => select("walkthrough")}
       onComplete={() => void invoke("cloud_preview_window", { action: "close" })}
     />

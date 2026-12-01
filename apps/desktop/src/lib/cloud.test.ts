@@ -90,8 +90,6 @@ it("does not read or observe desktop tools in a browser preview", async () => {
 it("opens the dashboard without passing a URL or account proof", async () => {
   await desktopCloudPort.openDashboard?.()
   expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("cloud_open_dashboard")
-  await desktopCloudPort.openSetup?.()
-  expect(mocks.invoke).toHaveBeenLastCalledWith("cloud_open_dashboard", { setup: true })
 })
 
 it("passes an access update only when starting a scoped reapproval", async () => {
@@ -124,7 +122,6 @@ it.each(["browser", "ordinary build"])(
       groups: [],
     })
     await expect(desktopCloudPort.openDashboard?.()).rejects.toThrow("Cloud is unavailable.")
-    await expect(desktopCloudPort.openSetup?.()).rejects.toThrow("Cloud is unavailable.")
     expect(mocks.invoke).not.toHaveBeenCalled()
   },
 )

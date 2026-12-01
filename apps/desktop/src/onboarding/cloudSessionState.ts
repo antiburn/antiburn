@@ -300,8 +300,8 @@ export function teamFoldersToConfirm(value: CloudViewSnapshot, destinationId: st
 const messages = {
   idle: "",
   opening: "Opening your browser…",
-  waiting: "Waiting for browser approval. Finish in your browser, then return here.",
-  returned: "Browser step complete. Checking your sign-in…",
+  waiting: "Complete sign-in in your browser, then return here.",
+  returned: "Approval received. Checking your sign-in…",
   signed_in: "Your account is verified.",
   signed_out: "You’re signed out on this device.",
   cancelled: "Sign-in cancelled.",

@@ -122,7 +122,6 @@ export class CloudSession {
   private projectSyncState: "pending" | "started" | undefined
   private onboardingSavedRoutes: RequestedFolderRoute[] = []
   private timer: ReturnType<typeof setTimeout> | undefined
-  private identityTimer = false
   private generation = 0
   private revision = 0
   private active = false
@@ -133,19 +132,16 @@ export class CloudSession {
   private folderMoveScope = { authority: 0, account: 0 }
   private readonly port: CloudPort
   private readonly analytics: boolean
-  private readonly holdIdentity: boolean
   private readonly onboardingProjectPicker: boolean
   private readonly requireOnboardingDestination: boolean
   /** Set folder paging and consent defaults for the caller. */
   constructor(
     port: CloudPort = desktopCloudPort,
     analytics = true,
-    holdIdentity = false,
     projectMode: "manual" | "automatic" | "onboarding" = "manual",
   ) {
     this.port = port
     this.analytics = analytics
-    this.holdIdentity = holdIdentity
     this.onboardingProjectPicker = projectMode !== "automatic"
     this.requireOnboardingDestination =
       projectMode === "onboarding" ||
@@ -324,37 +320,9 @@ export class CloudSession {
     }
     this.publish(patch)
   }
-  /** Schedule only visible identity handoff or browser expiry; never poll signed-in accounts. */
+  /** Check browser expiry while visible; never poll signed-in accounts. */
   private schedule() {
-    const handoff =
-      this.active &&
-      this.visible &&
-      !document.hidden &&
-      !this.snapshot.busy &&
-      this.snapshot.screen === "identity" &&
-      !this.holdIdentity &&
-      !this.canOpenSetup() &&
-      !this.snapshot.cloud.setupError &&
-      !this.snapshot.error
-    if (handoff && this.identityTimer) return
     clearTimeout(this.timer)
-    this.identityTimer = false
-    if (handoff) {
-      this.identityTimer = true
-      const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches
-      const token = reduced ? "--cloud-identity-handoff-reduced" : "--cloud-identity-handoff"
-      const delay = Number.parseFloat(
-        getComputedStyle(document.documentElement).getPropertyValue(token),
-      )
-      this.timer = setTimeout(
-        () => {
-          this.identityTimer = false
-          void this.go("folders")
-        },
-        Number.isFinite(delay) ? delay : reduced ? 2400 : 2960,
-      )
-      return
-    }
     if (
       this.active &&
       this.visible &&
@@ -1132,28 +1100,20 @@ export class CloudSession {
       foldersEdited,
     )
   }
-  /** Persist nested navigation only when desktop account/setup state permits it. */
-  go = async (screen: CloudDraft["screen"], action: "back" | "continue" = "continue") => {
-    if (screen !== "handoff" && !this.snapshot.cloud.identity) return
-    await this.run(action, () =>
-      this.saveDraft({ ...this.snapshot.cloud.draft, screen }, false),
+  /** Return to the signed-in screen without changing folder consent. */
+  goBackToIdentity = async () => {
+    if (this.snapshot.screen !== "folders" || !this.snapshot.cloud.identity) return
+    await this.run("back", () =>
+      this.saveDraft({ ...this.snapshot.cloud.draft, screen: "identity" }, false),
     )
-    if (screen === "folders" && !this.snapshot.projects?.loaded) await this.loadProjects()
   }
   /** Open the configured dashboard root without sending device proof. */
   openDashboard = () =>
     this.port.openDashboard?.() ??
     Promise.reject(new Error("The Cloud dashboard is unavailable."))
 
-  /** Simulated ports may omit the browser setup handoff. */
-  canOpenSetup = () => !!this.port.openSetup
-
-  /** The browser owns email verification and workspace admission. */
-  openSetup = () =>
-    this.port.openSetup?.() ?? Promise.reject(new Error("Cloud setup is unavailable."))
-
   /** Require a fresh destination list for the same device grant before showing folders. */
-  continueFromDashboard = async () => {
+  continueToFolders = async () => {
     const { cloud } = this.snapshot
     const binding = this.projectBinding()
     if (!binding || this.snapshot.screen !== "identity") return

@@ -566,8 +566,6 @@ motion:
   --cloud-status-first: 400ms
   --cloud-status-second: 1000ms
   --cloud-sync-pulse-duration: 2000ms
-  --cloud-identity-handoff: 2960ms
-  --cloud-identity-handoff-reduced: 2400ms
   # Recipes, for the timings the tokens above do not carry. Animation timings
   # stay with the keyframes that own them.
   button: "opacity 120ms ease-out; :active opacity 0.85, no transform"
@@ -2129,7 +2127,7 @@ Settings shows a plain checking label in the destination column until the first 
 A verified or saved picker keeps its label during a recheck. Local-only rows provide a
 reason on hover and keyboard focus.
 The folder footer has no separator. Hidden windows pause Cloud entrances;
-reduced motion shows all text immediately. Verified identity advances automatically after the prototype’s identity handoff delay; hidden windows suspend the delay.
+reduced motion shows all text immediately.
 
 Cloud completion uses a 6px green dot in a 10px icon column and an 8px text gap.
 Active background sync pulses opacity from 1 to 0.4 with
@@ -2187,9 +2185,10 @@ chip; the selected group count sits above the list. Back, underlined Continue
 locally, and Start syncing are the folder footer's only content.
 Normal Settings shows the account, folder choices, and a short sync status.
 Show workspace names when they distinguish active destinations, not as a
-separate Personal status section. After sign-in, onboarding offers browser
-workspace setup and waits for Continue. Check current destinations before
-showing folder choices. Do not show old remote sign-out warnings.
+separate Personal status section. After sign-in, onboarding waits for
+**Continue to folders** and checks current destinations before showing folder
+choices. Keep the signed-in screen and the same action if the check fails.
+Do not show old remote sign-out warnings.
 The folder footer has one primary action: **Start syncing** for the first
 approval and **Sync now** after approval. A failure can change the action in
 place to **Try again**, **Review folders**, or **Check Cloud**. Do not add a

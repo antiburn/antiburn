@@ -90,7 +90,6 @@ pub struct Config {
     pub resource: String,
     pub authorization: Url,
     /// Browser entry point for email verification and workspace setup. No device proof.
-    pub desktop_setup: Url,
     pub token: Url,
     pub session: Url,
     pub workspaces: Url,
@@ -135,7 +134,6 @@ impl Config {
             issuer: issuer.to_owned(),
             resource: resource.to_owned(),
             authorization: resource_url.join("devices/authorize/account").ok()?,
-            desktop_setup: resource_url.join("v1/devices/setup").ok()?,
             token: resource_url.join("v1/devices/token").ok()?,
             revocation: resource_url.join("v1/devices/grants/current/revoke").ok()?,
             session: resource_url.join("v1/devices/grants/current").ok()?,

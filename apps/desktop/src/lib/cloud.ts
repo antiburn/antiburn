@@ -472,8 +472,6 @@ export interface CloudPort {
   displayHome?(): Promise<string | null>
   /** Open the configured dashboard root without sending device proof. */
   openDashboard?(): Promise<void>
-  /** Open the browser setup route on the configured resource origin without device proof. */
-  openSetup?(): Promise<void>
   /** List verified destinations for this account. Listing does not grant folder consent. */
   workspaces?(binding: CloudDestinationBinding): Promise<CloudWorkspace[] | null>
   /** Clear an old Team connection locally. This does not close its remote grant. */
@@ -555,10 +553,6 @@ export const desktopCloudPort: CloudPort = {
   openDashboard: async () => {
     if (!(await cloudBuildEnabled())) throw new Error("Cloud is unavailable.")
     await invoke("cloud_open_dashboard")
-  },
-  openSetup: async () => {
-    if (!(await cloudBuildEnabled())) throw new Error("Cloud is unavailable.")
-    await invoke("cloud_open_dashboard", { setup: true })
   },
   workspaces: async (binding) =>
     (await cloudBuildEnabled())

@@ -4,21 +4,25 @@ Cloud is optional. Standard builds do not include Cloud controls. In a
 Cloud-enabled build, you can finish onboarding locally without signing in,
 joining a workspace, or enabling sync.
 
-## Sign in and check for a workspace invite
+## Sign in
 
-1. Select **Sign in with GitHub** in Desktop. Sign in and approve the device in
-   your browser.
-2. To accept a workspace invite, select **Check workspace invitations** and use
-   the same GitHub account. Verify your work email and accept any matching invite
-   in the dashboard.
-3. Return to Desktop and select **Select folders to sync**. Desktop checks which
-   of your workspaces can accept uploads before it shows the folder choices.
+1. Select **Sign in with GitHub** in Desktop. Complete sign-in in your browser.
+   If prompted, verify your work email. The browser can also show matching
+   workspace invitations. You can join a workspace or skip the invitations.
+2. Approve the device in the browser, then return to Desktop. The browser
+   reports when approval reaches the app. Wait for Desktop to confirm sign-in.
+   If you denied access or the browser link expired, start sign-in again in
+   Desktop. If you closed the browser and Desktop is still waiting, select
+   **Cancel sign-in** and try again.
+3. Select **Continue to folders**. Desktop checks which workspaces can accept
+   uploads before it shows folder choices. If the check fails, select
+   **Continue to folders** again or choose **Continue locally**.
 
-If you skip browser setup during onboarding, you can open it later with
-**Finish setup in browser** in **Settings > Sessions**. Use **Refresh workspaces**
-there after you return. A workspace will not appear as a destination until it
-is ready to accept uploads. Neither joining a workspace nor refreshing the list
-approves folders, starts uploads, or changes saved destinations.
+To check for new destinations later, select **Refresh workspaces** in
+**Settings > Sessions**. A workspace appears as a destination only when it
+can accept uploads from your account. Joining a workspace or refreshing the
+list does not approve folders or change saved destinations. Desktop needs
+folder approval before it can sync.
 
 ## Choose folders
 

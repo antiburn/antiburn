@@ -323,7 +323,7 @@ export function OnboardingView({
   visible = true,
   cloudEnabled = false,
 }: OnboardingViewProps) {
-  const [cloudSession] = useState(() => new CloudSession(undefined, true, false, "onboarding"))
+  const [cloudSession] = useState(() => new CloudSession(undefined, true, "onboarding"))
   const step =
     !cloudEnabled && (requestedStep === "cloud" || requestedStep === "cloudUnavailable")
       ? "checks"

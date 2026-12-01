@@ -288,7 +288,7 @@ export function CloudAccount({
   const [retryingSignInRead, setRetryingSignInRead] = useState(false)
   const [refreshingWorkspaces, setRefreshingWorkspaces] = useState(false)
   const [openingBrowser, setOpeningBrowser] = useState(false)
-  const [browserOpenError, setBrowserOpenError] = useState<string | null>(null)
+  const [browserOpenFailed, setBrowserOpenFailed] = useState(false)
   const accessUpdateWaiting = value.cloud.accessUpdate === "waiting"
   const waitingForBrowser = value.cloud.status === "opening" || value.cloud.status === "waiting"
   const checkingSignIn = value.cloud.status === "returned"
@@ -311,20 +311,6 @@ export function CloudAccount({
     value.cloud.status === "signed_in" &&
     !!value.cloud.identity &&
     personalCloudDestination(value.cloud.destination ?? null)
-  const browserActions = [
-    {
-      label: "Finish setup in browser",
-      available: session.canOpenSetup(),
-      open: session.openSetup,
-      error: "Could not open Cloud setup in your browser. Try again.",
-    },
-    {
-      label: "Open Cloud dashboard",
-      available: value.cloud.dashboardAvailable,
-      open: session.openDashboard,
-      error: "Could not open the Cloud dashboard. Try again.",
-    },
-  ]
   const accountMessage = readFailed
     ? "Could not check Cloud sign-in."
     : value.error
@@ -400,32 +386,29 @@ export function CloudAccount({
                   Refresh workspaces
                 </button>
               )}
-              {canRefreshWorkspaces &&
-                browserActions
-                  .filter(({ available }) => available)
-                  .map(({ label, open, error }) => (
-                    <button
-                      key={label}
-                      type="button"
-                      className="inline-flex items-center gap-1 rounded-control border-0 bg-transparent p-0 underline underline-offset-2 hover:text-label aria-disabled:opacity-50"
-                      aria-disabled={openingBrowser || undefined}
-                      onClick={() => {
-                        if (openingBrowser) return
-                        setOpeningBrowser(true)
-                        setBrowserOpenError(null)
-                        void open()
-                          .catch(() => setBrowserOpenError(error))
-                          .finally(() => setOpeningBrowser(false))
-                      }}
-                    >
-                      {label} <ArrowUpRight size={13} aria-hidden="true" />
-                    </button>
-                  ))}
+              {canRefreshWorkspaces && value.cloud.dashboardAvailable && (
+                <button
+                  type="button"
+                  className="inline-flex items-center gap-1 rounded-control border-0 bg-transparent p-0 underline underline-offset-2 hover:text-label aria-disabled:opacity-50"
+                  aria-disabled={openingBrowser || undefined}
+                  onClick={() => {
+                    if (openingBrowser) return
+                    setOpeningBrowser(true)
+                    setBrowserOpenFailed(false)
+                    void session
+                      .openDashboard()
+                      .catch(() => setBrowserOpenFailed(true))
+                      .finally(() => setOpeningBrowser(false))
+                  }}
+                >
+                  Open Cloud dashboard <ArrowUpRight size={13} aria-hidden="true" />
+                </button>
+              )}
             </div>
           )}
-          {canRefreshWorkspaces && browserOpenError && (
+          {canRefreshWorkspaces && value.cloud.dashboardAvailable && browserOpenFailed && (
             <p className="type-footnote text-system-red-text" role="alert">
-              {browserOpenError}
+              Could not open the Cloud dashboard. Try again.
             </p>
           )}
           {accountMessage && (

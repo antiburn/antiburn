@@ -25,7 +25,7 @@ it("keeps sign-in available when opening the browser fails", async () => {
   }
   vi.mocked(port.read).mockResolvedValue(signedOut)
   port.begin = vi.fn(async () => signedOut).mockRejectedValueOnce(new Error(CLOUD_BUSY_MESSAGE))
-  render(<Account session={new CloudSession(port, false, true)} />)
+  render(<Account session={new CloudSession(port, false)} />)
   const signIn = await screen.findByRole("button", { name: "Sign in with GitHub" })
   fireEvent.click(signIn)
   expect(await screen.findByRole("alert")).toHaveTextContent("Cloud is busy.")
@@ -56,7 +56,7 @@ it.each([
       read.mockResolvedValueOnce({ ...healthy, destination: null })
     }
   port.read = read.mockResolvedValue(healthy)
-  render(<Account session={new CloudSession(port, false, true)} />)
+  render(<Account session={new CloudSession(port, false)} />)
 
   expect(await screen.findByText(message)).toBeVisible()
   expect(read).toHaveBeenCalledTimes(3)
