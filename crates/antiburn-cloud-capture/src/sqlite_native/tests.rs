@@ -1,12 +1,15 @@
 use super::SqliteNativeWriter;
 use crate::{Error, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use rusqlite::{Connection, DatabaseName, OpenFlags, params, types::Value};
+use rusqlite::{
+    Connection, DatabaseName, OpenFlags, params,
+    types::{Value, ValueRef},
+};
 use std::time::{Duration, Instant};
 
 #[path = "test_decode.rs"]
 mod test_decode;
-use test_decode::{Envelope, NativeCell, NativeColumn, NativeTable, decode};
+use test_decode::{Envelope, NativeCell, NativeTable, decode, observable_columns};
 
 fn snapshot(connection: &Connection) {
     connection
@@ -49,18 +52,7 @@ fn observable_table(
     order: Vec<usize>,
     rowids: &[i64],
 ) -> NativeTable {
-    let columns: Vec<NativeColumn> = connection
-        .prepare("SELECT name, type FROM pragma_table_info(?1) ORDER BY cid")
-        .unwrap()
-        .query_map([name], |row| {
-            Ok(NativeColumn {
-                name: row.get(0)?,
-                declared_type: row.get(1)?,
-            })
-        })
-        .unwrap()
-        .map(|column| column.unwrap())
-        .collect();
+    let columns = observable_columns(connection, name);
     let rows = rowids
         .iter()
         .map(|rowid| {
@@ -70,22 +62,21 @@ fn observable_table(
                     let column = sql_name(&column.name);
                     let query = format!(
                         "SELECT typeof({column}), \
-                         CASE WHEN typeof({column}) IN ('integer', 'real') THEN {column} END, \
-                         CASE WHEN typeof({column}) IN ('text', 'blob') THEN CAST({column} AS BLOB) END \
+                         CASE WHEN typeof({column}) = 'text' THEN CAST({column} AS BLOB) ELSE {column} END \
                          FROM {} WHERE _rowid_ = ?1",
                         sql_name(name),
                     );
                     connection
                         .query_row(&query, [rowid], |row| {
-                            let kind: String = row.get(0)?;
-                            Ok(match kind.as_str() {
-                                "null" => NativeCell::Null,
-                                "integer" => NativeCell::Integer(row.get(1)?),
-                                "real" => NativeCell::Real(row.get::<_, f64>(1)?.to_bits()),
-                                "text" => NativeCell::Text(row.get(2)?),
-                                "blob" => NativeCell::Blob(row.get(2)?),
-                                _ => panic!("unexpected SQLite storage class"),
-                            })
+                            let value = row.get_ref(1)?;
+                            // The cast keeps native TEXT bytes in UTF-16 databases.
+                            if row.get::<_, String>(0)? == "text" {
+                                let ValueRef::Blob(bytes) = value else {
+                                    panic!("expected a BLOB from the TEXT cast");
+                                };
+                                return Ok(NativeCell::from(ValueRef::Text(bytes)));
+                            }
+                            Ok(NativeCell::from(value))
                         })
                         .unwrap()
                 })

@@ -1,4 +1,5 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
+use rusqlite::{Connection, types::ValueRef};
 use serde::Deserialize;
 use std::collections::BTreeSet;
 
@@ -16,11 +17,39 @@ pub(super) enum NativeCell {
     Blob(Vec<u8>),
 }
 
+impl From<ValueRef<'_>> for NativeCell {
+    fn from(value: ValueRef<'_>) -> Self {
+        match value {
+            ValueRef::Null => Self::Null,
+            ValueRef::Integer(value) => Self::Integer(value),
+            ValueRef::Real(value) => Self::Real(value.to_bits()),
+            ValueRef::Text(bytes) => Self::Text(bytes.to_vec()),
+            ValueRef::Blob(bytes) => Self::Blob(bytes.to_vec()),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct NativeColumn {
     pub(super) name: String,
     pub(super) declared_type: String,
+}
+
+/// Read column names and declared types in SQLite column order.
+pub(super) fn observable_columns(connection: &Connection, table: &str) -> Vec<NativeColumn> {
+    connection
+        .prepare("SELECT name, type FROM pragma_table_info(?1) ORDER BY cid")
+        .unwrap()
+        .query_map([table], |row| {
+            Ok(NativeColumn {
+                name: row.get(0)?,
+                declared_type: row.get(1)?,
+            })
+        })
+        .unwrap()
+        .map(|column| column.unwrap())
+        .collect()
 }
 
 #[derive(Debug, PartialEq, Eq)]

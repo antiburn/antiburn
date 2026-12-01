@@ -2,7 +2,7 @@
 
 use antiburn_cloud_capture::*;
 use flate2::read::GzDecoder;
-use rusqlite::{Connection, types::ValueRef};
+use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io::Read;
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 #[path = "../src/sqlite_native/test_decode.rs"]
 mod test_decode;
-use test_decode::{NativeCell, decode};
+use test_decode::{NativeCell, decode, observable_columns};
 
 const CURRENT: &str = include_str!("../../../fixtures/cloud/opencode/current.sql");
 
@@ -230,25 +230,9 @@ fn saved_native_rows_match_projection_fixture_cells_and_order() {
     );
 
     for (captured, &(table, filter, order)) in tables.iter().zip(selections) {
-        let schema = connection
-            .prepare("SELECT name, type FROM pragma_table_info(?1) ORDER BY cid")
-            .unwrap()
-            .query_map([table], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .unwrap()
-            .map(|column| column.unwrap())
-            .collect::<Vec<_>>();
         assert_eq!(
-            captured
-                .columns
-                .iter()
-                .map(|column| (column.name.as_str(), column.declared_type.as_str()))
-                .collect::<Vec<_>>(),
-            schema
-                .iter()
-                .map(|(name, declared_type)| (name.as_str(), declared_type.as_str()))
-                .collect::<Vec<_>>(),
+            captured.columns,
+            observable_columns(&connection, table),
             "{table} column names, declared types, and order",
         );
         let key_columns = connection
@@ -278,13 +262,7 @@ fn saved_native_rows_match_projection_fixture_cells_and_order() {
         while let Some(row) = rows.next().unwrap() {
             let mut cells = Vec::with_capacity(columns);
             for column in 0..columns {
-                cells.push(match row.get_ref(column).unwrap() {
-                    ValueRef::Null => NativeCell::Null,
-                    ValueRef::Integer(value) => NativeCell::Integer(value),
-                    ValueRef::Real(value) => NativeCell::Real(value.to_bits()),
-                    ValueRef::Text(bytes) => NativeCell::Text(bytes.to_vec()),
-                    ValueRef::Blob(bytes) => NativeCell::Blob(bytes.to_vec()),
-                });
+                cells.push(NativeCell::from(row.get_ref(column).unwrap()));
             }
             expected.push(cells);
         }
