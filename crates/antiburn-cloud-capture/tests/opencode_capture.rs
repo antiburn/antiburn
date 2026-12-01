@@ -202,7 +202,7 @@ fn saved_native_rows_match_projection_fixture_cells_and_order() {
         ),
         (
             "blob",
-            "WHERE data IN (X'68656c6c6f', X'616263', X'6576656e742d6f6e6c79', X'7175657565642d6f6e6c79') ORDER BY hash",
+            "WHERE data IN (X'68656c6c6f', X'616263', X'73706c69742d6f6e6c79', X'6576656e742d6f6e6c79', X'7175657565642d6f6e6c79') ORDER BY hash",
         ),
     ] {
         let table_start = records

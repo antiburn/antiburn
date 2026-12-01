@@ -93,11 +93,12 @@ INSERT INTO session_message VALUES
 ('msg_child', 'ses_child', 'user', 1, 1, 1, '{"text":"CHILD-ONLY-CONTENT"}'),
 ('msg_detached', 'ses_detached', 'user', 1, 1, 1, '{"text":"detached request"}'),
 ('msg_fork', 'ses_fork', 'user', 1, 1, 1, '{"text":"fork-owned retained context"}');
+-- Ordinal 3 omits JSON time to test the reader's fallback to matched events.
 INSERT INTO session_part VALUES
 ('msg_split', 'ses_main', 3, 'reasoning', NULL, 139, 139, '{"type":"reasoning","text":"Reasoning with event timing."}'),
 ('msg_split', 'ses_main', 0, 'text', NULL, 4, 4, '{"type":"text","text":"split answer","state":{"status":false,"content":"opaque provider state"}}'),
 ('msg_split', 'ses_main', 2, 'reasoning', NULL, 139, 139, '{"type":"reasoning","text":"","native":{"synthetic":{"summary":"Recorded separately from reasoning text."}},"time":{"created":100,"completed":125}}'),
-('msg_split', 'ses_main', 1, 'tool', 'call_split', 4, 4, '{"type":"tool","id":"call_split","name":"fixture_file","time":{"created":4,"completed":4},"state":{"status":"completed","input":{},"content":[{"type":"text","text":"split tool output"},{"type":"file","mime":"text/plain","name":"../missing.txt","uri":"media:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}]}}'),
+('msg_split', 'ses_main', 1, 'tool', 'call_split', 4, 4, '{"type":"tool","id":"call_split","name":"fixture_file","time":{"created":4,"completed":4},"state":{"status":"completed","input":{},"content":[{"type":"text","text":"split tool output"},{"type":"file","mime":"text/plain","name":"split.txt","uri":"media:798a865ab962cce4f3bdb48a5da9da36124c4ecfb0eceea6fafb88c8ad216755"},{"type":"file","mime":"text/plain","name":"../missing.txt","uri":"media:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}]}}'),
 ('msg_split', 'ses_main', 4, 'reasoning', NULL, 139, 139, '{"type":"reasoning","text":"Reasoning without a duration."}'),
 ('msg_split', 'ses_main', 5, 'tool', 'call_shell_saved', 130, 131, '{"type":"tool","id":"call_shell_saved","name":"shell","time":{"created":130,"ran":130,"completed":131},"state":{"status":"completed","input":{"command":"printf sample","background":true},"metadata":{"status":"running","shellID":"sh_saved","truncated":false},"content":[{"type":"text","text":"Command moved to the background (shell ID: sh_saved).\nOutput is streaming to: /synthetic/output/sh_saved"}]}}'),
 ('msg_split', 'ses_main', 6, 'tool', 'call_shell_consumed', 130, 131, '{"type":"tool","id":"call_shell_consumed","name":"shell","time":{"created":130,"ran":130,"completed":131},"state":{"status":"completed","input":{"command":"printf sample","background":true},"metadata":{"status":"running","shellID":"sh_consumed","truncated":false},"content":[{"type":"text","text":"Command moved to the background (shell ID: sh_consumed).\nOutput is streaming to: /synthetic/output/sh_consumed"}]}}');
@@ -132,7 +133,7 @@ INSERT INTO session_inbox VALUES
 ('inbox_current', 'ses_main', 'user', '{"text":"queued request","files":[{"mime":"text/plain","uri":"media:a8dfbdec100174316bc8656e1e50cdbf96c2fa90c9dcf43f72d92b59fa96046e"}]}', 'queued', 29, 155);
 INSERT INTO instruction_entry VALUES
 ('ses_main', 'rules', '"current"', 0, 1, 130),
-('ses_main', 'deleted', '"initial"', 1, 1, 6);
+('ses_main', 'deleted', NULL, 1, 1, 6);
 INSERT INTO instruction_state VALUES
 ('ses_main', 1, 15, '{"api/deleted":"4f1cf8d86a66caf554db9ac662dfe98a531cc614c2c4309a5e04c5f74912d3fd","api/rules":"4f1cf8d86a66caf554db9ac662dfe98a531cc614c2c4309a5e04c5f74912d3fd"}', '{"api/rules":"694df57a7909d9f9edbd3acb4ccfce5fbee156fab749383121f17fef16bbab57"}');
 INSERT INTO instruction_blob VALUES
@@ -144,9 +145,11 @@ INSERT INTO instruction_blob VALUES
 INSERT INTO blob VALUES
 ('2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824', 'text/plain', 5, NULL, NULL, X'68656c6c6f', 1),
 ('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad', 'text/plain', 3, NULL, NULL, X'616263', 1),
+('798a865ab962cce4f3bdb48a5da9da36124c4ecfb0eceea6fafb88c8ad216755', 'text/plain', 10, NULL, NULL, X'73706c69742d6f6e6c79', 4),
 ('dd2bf3282325d2e67286772e2f8119ec7a19f73a416f1a41e4b0c4c514d7acd5', 'text/plain', 10, NULL, NULL, X'6576656e742d6f6e6c79', 1),
 ('a8dfbdec100174316bc8656e1e50cdbf96c2fa90c9dcf43f72d92b59fa96046e', 'text/plain', 11, NULL, NULL, X'7175657565642d6f6e6c79', 1),
 ('34dd830a7088d2242b635c33961974c34d0b3f8398d12f4d50a8d97cde9c5996', 'text/plain', 9, NULL, NULL, X'756e72656c61746564', 1);
+-- Omit a blob_ref for the split tool so the tool descriptor is its only proof.
 INSERT INTO blob_ref VALUES ('ses_main', 'msg_user', '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824', 2);
 INSERT INTO job VALUES
 ('msg_shell_saved', 'sh_saved', 'ses_main', NULL, 'shell', 'printf sample', 'completed', 'sample', NULL, '{"kind":"shell","sessionID":"ses_main","shellID":"sh_saved","command":"printf sample"}', 130, 140),

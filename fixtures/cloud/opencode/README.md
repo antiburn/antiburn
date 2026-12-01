@@ -45,18 +45,19 @@ the compressed body is not a database file or normalized session document.
 
 | Evidence | Retained source and limits |
 | --- | --- |
-| Instruction history | `evt_instruction_initial` has a delta and no rendered text or message. `msg_instruction` and `msg_instruction_current` match their update events by ID and sequence. `instruction_state`, `instruction_entry`, and `instruction_blob` retain the initial, retired, and current values, and the removal of `api/deleted`. Read the rendered update from its recorded row. Do not use the current value for an older update. |
+| Instruction history | `evt_instruction_initial` has a delta and no rendered text or message. `msg_instruction` and `msg_instruction_current` match their update events by ID and sequence. `instruction_state` and `instruction_blob` preserve the initial, retired, and current values. The `instruction_entry` row for `deleted` has `removed = 1` and a SQL `NULL` value. Read the rendered update from its recorded row. Do not use the current value for an older update. |
 | Nested instructions and revert | `msg_nested` has `metadata.instruction.paths` and matches `evt_nested`. It has the same timestamp as the next system update. `evt_nested_reverted` remains after the committed revert, but `msg_nested_reverted` is absent. The event is not a surviving message. |
 | Background shell | The two `shell` calls in `msg_split` keep their call IDs and `state.metadata.shellID`. The completion messages keep `metadata.source`, `shellID`, `jobID`, and `state`, and their inbox events keep the message IDs in `inboxID`. Only `msg_shell_saved` has a matching `job.notification_id`. The other report still has a completed status. |
 | Subagent reports | `msg_child_first` and `msg_child_next` have identical text, timestamp, and child ID, but different message IDs and sequences. Their wrapper text says `running` while `metadata.state` says `completed`. Neither has a matching job row. The retained parent-owned job for the same child is not a match by itself. |
-| Split reasoning | `msg_split` has split ordinals `0` through `6`, followed by an inline text suffix. The stored JSON at ordinal `2` has empty reasoning text, opaque provider data, and `time.created` and `time.completed` values 25 ms apart. Ordinal `3` has no JSON time. Its retained start and end events identify the same assistant message and ordinal, 3 ms apart. Ordinal `4` has no timing evidence. The part row write times and the assistant message time do not give the duration of any reasoning part. |
-| Media | `msg_user` and the terminal tool in `msg_inline` have named `media:` references that resolve to the exact stored BLOB bytes `hello` and `abc`. `msg_missing_media` has only a file descriptor, and the tool at `msg_split` ordinal `1` has another unresolved descriptor with a path-like name. The descriptors survive even when no matching BLOB exists. Missing bytes and local files outside SQLite are not recoverable from this capture. |
+| Split reasoning | `msg_split` has split ordinals `0` through `6`, followed by an inline text suffix. The stored JSON at ordinal `2` has empty reasoning text, opaque provider data, and `time.created` and `time.completed` values 25 ms apart. The fixture omits JSON time at ordinal `3` to test the reader's fallback. Its retained start and end events identify the same assistant message and ordinal, 3 ms apart. Ordinal `4` has no timing evidence. The part row write times and the assistant message time do not give the duration of any reasoning part. |
+| Media | `msg_user` and the terminal tool in `msg_inline` have named `media:` references that resolve to the exact stored BLOB bytes `hello` and `abc`. The terminal tool at `msg_split` ordinal `1` is the only reference to the stored bytes `split-only`; the fixture omits its `blob_ref` row to test selection by the tool descriptor. The same tool has an unresolved descriptor with a path-like name. `msg_missing_media` also has a descriptor without stored bytes. Missing bytes and local files outside SQLite are not recoverable from this capture. |
 
 The [pinned OpenCode history reader][history] specifies split-part order. Its
 [projector][projector] stores inbox notifications under their inbox IDs and
 removes message rows on committed revert. The [message updater][updater]
 derives instruction message IDs from event IDs and records reasoning times.
-See the [event schema][events], [instruction state writer][instruction-state], [nested file load][instructions],
+See the [event schema][events], [instruction state writer][instruction-state],
+[instruction entry removal][instruction-removal], [nested file load][instructions],
 [shell notice writer][shell], [subagent notice writer][subagent], and
 [stored media types][media] for the native fields. This fixture includes
 selected retained events. It does not prove that a producer keeps those events
@@ -67,6 +68,7 @@ in every store or that an absent job, part time, or BLOB can be recreated.
 [updater]: https://github.com/anomalyco/opencode/blob/a6b15d33daf6ab7d35569f6d711fdb630b9f04e7/packages/core/src/session/message-updater.ts
 [events]: https://github.com/anomalyco/opencode/blob/a6b15d33daf6ab7d35569f6d711fdb630b9f04e7/packages/schema/src/session-event.ts
 [instruction-state]: https://github.com/anomalyco/opencode/blob/a6b15d33daf6ab7d35569f6d711fdb630b9f04e7/packages/core/src/session/instruction-state.ts
+[instruction-removal]: https://github.com/anomalyco/opencode/blob/a6b15d33daf6ab7d35569f6d711fdb630b9f04e7/packages/core/src/session/instruction-entry.ts#L148-L159
 [instructions]: https://github.com/anomalyco/opencode/blob/a6b15d33daf6ab7d35569f6d711fdb630b9f04e7/packages/core/src/session/instructions.ts
 [shell]: https://github.com/anomalyco/opencode/blob/a6b15d33daf6ab7d35569f6d711fdb630b9f04e7/packages/core/src/tool/plugin/shell.ts
 [subagent]: https://github.com/anomalyco/opencode/blob/a6b15d33daf6ab7d35569f6d711fdb630b9f04e7/packages/core/src/session/subagent-completion.ts

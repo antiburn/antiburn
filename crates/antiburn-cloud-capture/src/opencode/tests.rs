@@ -101,7 +101,7 @@ fn current_snapshot_keeps_all_owned_source_and_scoped_dependencies() {
             ("job".into(), 2),
             ("blob_ref".into(), 1),
             ("instruction_blob".into(), 3),
-            ("blob".into(), 4),
+            ("blob".into(), 5),
         ])
     );
     for value in [
@@ -290,7 +290,7 @@ fn missing_native_dependencies_are_absence_not_invented_values() {
         )
         .unwrap();
     let (records, _) = exported(&source(&path, "ses_main"));
-    assert_eq!(row_counts(&records)["blob"], 3);
+    assert_eq!(row_counts(&records)["blob"], 4);
     assert_eq!(row_counts(&records)["instruction_blob"], 2);
     assert_eq!(row_counts(&records)["event"], 21);
 }
@@ -667,7 +667,7 @@ fn blob_refs_retain_absent_targets_and_accept_owned_queued_inputs() {
             .unwrap();
         let (records, _) = exported(&source(&path, "ses_main"));
         assert_eq!(row_counts(&records)["blob_ref"], 1);
-        assert_eq!(row_counts(&records)["blob"], 5);
+        assert_eq!(row_counts(&records)["blob"], 6);
         assert!(has_native_text(&records, target));
     }
 }
