@@ -245,7 +245,13 @@ export function CloudOnboarding({
       !editedDestinations.has(group.id) &&
       projects?.choices[group.id] === true,
   )
-  const selectedFolders = selectedProjects.length
+  const selectedFolders =
+    selectedProjects.length +
+    visibleGroups.filter(({ id }) =>
+      editedDestinations.has(id)
+        ? editedDestinations.get(id) !== null
+        : savedDestinations.has(id),
+    ).length
   const selectionNeedsReview = session.onboardingSelectionNeedsReview
   const needsWorkspaceChoice = selectedProjects.some((group) => !projects?.targets?.[group.id])
   const selectedWorkspaceIds = [

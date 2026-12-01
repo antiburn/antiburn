@@ -525,7 +525,9 @@ saved bytes.
 ### Background sync and saved bytes
 
 **Start syncing** moves onboarding to completion without waiting for capture,
-transfer, or integrity acceptance. **Done** remains available while setup or
+transfer, or integrity acceptance. Saved folders count as selected. Starting
+again with only saved folders keeps their destinations and upload settings.
+**Done** remains available while setup or
 uploads are pending. Closing onboarding stops renderer observation, not the
 saved ongoing policy or desktop scheduler. Local tools setup remains
 independent of Cloud sync.

@@ -187,6 +187,34 @@ export function createFolderRouteWriter(session: FolderRouteSession) {
     return true
   }
 
+  function completeOnboarding(team?: CloudOngoingStatus) {
+    session.setSyncState("started")
+    session.publish({
+      screen: "complete",
+      sync: { status: "idle" },
+      error: null,
+      ...(team && { lastTeamSync: team }),
+    })
+    return true
+  }
+
+  /** Finish setup with the existing rules after the caller checks the account and folder read. */
+  function continueWithSavedFolders() {
+    const { ongoing, projects, teamStatuses } = session.getSnapshot()
+    if (!projects?.groups.some(({ id }) => session.hasSavedProject(id))) return
+    const team = !ongoing?.projects.length
+      ? Object.values(teamStatuses ?? {}).find(
+          (policy) =>
+            policy.storageKnown &&
+            policy.projects.length > 0 &&
+            (policy.status === "ready" || policy.status === "syncing"),
+        )
+      : undefined
+    session.recordStart()
+    session.finishRead()
+    return completeOnboarding(team)
+  }
+
   /** Keep a failed route staged and skip routes already confirmed. */
   async function startOnboardingRoutes(
     port: CloudOngoingPort,
@@ -290,9 +318,7 @@ export function createFolderRouteWriter(session: FolderRouteSession) {
       savedRoutes = result.error ? result.savedRoutes : []
       if (result.error) return session.publish({ screen: "folders", error: result.error })
       if (keepReviewing?.()) return true
-      session.setSyncState("started")
-      session.publish({ screen: "complete", sync: { status: "idle" } })
-      return true
+      return completeOnboarding()
     } finally {
       session.setInFlight(false)
       if (generation === session.generation())
@@ -304,6 +330,7 @@ export function createFolderRouteWriter(session: FolderRouteSession) {
   }
 
   return {
+    continueWithSavedFolders,
     startOnboardingRoutes,
     addPendingProjects,
     reset: () => {

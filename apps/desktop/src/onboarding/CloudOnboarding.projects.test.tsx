@@ -290,7 +290,8 @@ it("keeps the folder byline and recognizes a saved repository at a new checkout"
   expect(
     saved.closest(".cloud-folder-row")?.querySelector("[data-selected=true]"),
   ).not.toBeNull()
-  expect(screen.getByRole("button", { name: "Start syncing" })).toBeDisabled()
+  expect(screen.getByText("1 folder selected")).toBeVisible()
+  expect(screen.getByRole("button", { name: "Start syncing" })).toBeEnabled()
   expect(ongoing.enable).not.toHaveBeenCalled()
   expect(ongoing.setProject).not.toHaveBeenCalled()
 })
@@ -615,8 +616,14 @@ it("reopens an active Personal destination without saving folder choices", async
   expect(
     picker.closest(".cloud-folder-row")?.querySelector("[data-selected=true]"),
   ).not.toBeNull()
-  expect(screen.getByRole("button", { name: "Start syncing" })).toBeDisabled()
+  expect(screen.getByText("1 folder selected")).toBeVisible()
+  const start = screen.getByRole("button", { name: "Start syncing" })
+  expect(start).toBeEnabled()
+  fireEvent.click(start)
+  expect(await screen.findByRole("button", { name: "Done" })).toBeEnabled()
   expect(ongoing.enable).not.toHaveBeenCalled()
+  expect(ongoing.setProject).not.toHaveBeenCalled()
+  expect(ongoing.setEnabled).not.toHaveBeenCalled()
 })
 
 it("requires review when another window changes a staged folder's saved source", async () => {
@@ -743,6 +750,7 @@ it.each([
   const save = await screen.findByRole("button", { name: "Save folder changes" })
   expect(save).toBeEnabled()
   expect(picker).toHaveValue("")
+  expect(screen.getByText("0 folders selected")).toBeVisible()
   expect(ongoing.setProject).toHaveBeenCalledTimes(2)
   expect(ongoing.setProject).toHaveBeenLastCalledWith(
     expect.objectContaining({ destinationId: to.id, selected: true }),
@@ -801,8 +809,14 @@ it("keeps one saved destination of a folder with rules in several workspaces", a
       expect.objectContaining({ destinationId: personal.id, selected: false }),
     ),
   )
-  expect(await screen.findByRole("button", { name: "Start syncing" })).toBeDisabled()
+  const start = await screen.findByRole("button", { name: "Start syncing" })
+  expect(start).toBeEnabled()
   expect(picker).toHaveValue(team.id)
+  expect(screen.getByText("1 folder selected")).toBeVisible()
+  fireEvent.click(start)
+  expect(await screen.findByRole("button", { name: "Done" })).toBeEnabled()
+  expect(screen.getByRole("heading", { name: "Syncing your sessions" })).toBeVisible()
+  expect(ongoing.setProject).toHaveBeenCalledOnce()
   expect(ongoing.enable).not.toHaveBeenCalled()
 })
 
@@ -847,8 +861,10 @@ it("keeps the saved Team destination when starting another folder in Personal", 
   await waitFor(() => expect(savedPicker).toHaveValue(team.id))
   expect(savedPicker).toBeEnabled()
   expect(savedPicker).toHaveDisplayValue(team.name)
+  expect(screen.getByText("1 folder selected")).toBeVisible()
   const next = screen.getByRole("combobox", { name: /Sync destination for Local/ })
   fireEvent.change(next, { target: { value: personal.id } })
+  expect(screen.getByText("2 folders selected")).toBeVisible()
   fireEvent.click(screen.getByRole("button", { name: "Start syncing" }))
   await waitFor(() => expect(ongoing.enable).toHaveBeenCalledOnce())
   expect(ongoing.enable).toHaveBeenCalledWith(

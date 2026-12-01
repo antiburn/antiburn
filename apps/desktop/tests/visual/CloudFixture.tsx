@@ -246,7 +246,11 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
       ],
     }
   }
-  if (name === "settings-progress" || name === "settings-storage-error")
+  if (
+    name === "settings-progress" ||
+    name === "settings-storage-error" ||
+    params.has("savedOnboarding")
+  )
     ongoing = {
       ...ongoing,
       storageKnown: true,

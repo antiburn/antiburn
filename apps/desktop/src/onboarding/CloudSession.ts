@@ -1481,10 +1481,11 @@ export class CloudSession {
       !this.snapshot.cloud.captureEnabled ||
       !projects ||
       (!settings && (projects.preview || this.onboardingSelectionNeedsReview)) ||
-      !this.projectReader.canUseChoices ||
-      !selected.length
+      !this.projectReader.canUseChoices
     )
       return
+    if (!selected.length)
+      return settings ? undefined : this.folderRouteWriter.continueWithSavedFolders()
     const groups = projects.groups.filter(
       (group) => group.captureSupported && choicesForStart[group.id],
     )
