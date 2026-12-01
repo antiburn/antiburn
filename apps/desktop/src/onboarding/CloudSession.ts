@@ -1294,15 +1294,13 @@ export class CloudSession {
   }
 
   settingsFolderDestinations(id: string, context = this.snapshot): string[] {
+    const group = this.projectPages?.groups.find((item) => item.id === id)
+    const policies = Object.entries(context.teamStatuses ?? {})
     const personal = context.cloud.destination?.id
-    return [
-      ...(personal && this.projectHasSavedPermission(id, context.ongoing ?? null, true)
-        ? [personal]
-        : []),
-      ...Object.entries(context.teamStatuses ?? {}).flatMap(([idOfTeam, policy]) =>
-        this.projectHasSavedPermission(id, policy, true) ? [idOfTeam] : [],
-      ),
-    ]
+    if (personal && context.ongoing) policies.unshift([personal, context.ongoing])
+    return policies.flatMap(([destination, policy]) =>
+      hasSavedProjectPermission(group, policy, true) ? [destination] : [],
+    )
   }
   /** Check that a folder draft still applies to the saved source routes it displayed. */
   folderEditRoutesMatch = (context: CloudViewSnapshot, id: string) => {
