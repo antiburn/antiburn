@@ -312,15 +312,18 @@ struct RetryGrant {
     grant_id: String,
 }
 
+const DEVICE_PAUSE_PENDING: u64 = 1;
+const DEVICE_WRITE_FAILED: u64 = 2;
+const DEVICE_FENCE_FLAGS: u64 = DEVICE_PAUSE_PENDING | DEVICE_WRITE_FAILED;
+
 /// Controller-owned wakeup and content fence. Pause invalidates sensitive work
 /// before waiting for the shared blocking permit.
 #[derive(Default)]
 pub(super) struct Scheduler {
     wake: Arc<Notify>,
     pub generation: AtomicU64,
-    // An odd value means OFF is not yet confirmed in storage. Only a successful
-    // OFF can clear it. An even value still requires the durable switch.
-    // Each OFF changes the value so an older ON cannot undo a newer pause.
+    // The low bits record a pending Pause or a failed write. Both stop uploads,
+    // but only a pending Pause blocks Resume. The high bits identify each Pause.
     device_pause: AtomicU64,
     runner: Mutex<Runner>,
     team_runners: Mutex<BTreeMap<(String, String), Runner>>,
@@ -369,33 +372,52 @@ impl PublishedStatus {
 
 impl Scheduler {
     fn device_admission_open(&self) -> bool {
-        self.device_pause.load(Ordering::Acquire) & 1 == 0
+        self.device_pause.load(Ordering::Acquire) & DEVICE_FENCE_FLAGS == 0
     }
 
     fn fence_device_uploads(&self) -> u64 {
+        let next_pause = |value: u64| {
+            (value & !DEVICE_FENCE_FLAGS).wrapping_add(DEVICE_FENCE_FLAGS + 1)
+                | DEVICE_PAUSE_PENDING
+        };
         let previous = self
             .device_pause
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-                Some(value.wrapping_add(2) | 1)
+                Some(next_pause(value))
             })
             .expect("device pause always advances");
         self.generation.fetch_add(1, Ordering::AcqRel);
-        previous.wrapping_add(2) | 1
+        next_pause(previous)
     }
 
-    /// Release the latest OFF fence after its durable write succeeds.
-    fn confirm_device_pause(&self, expected: u64) -> Result<(), String> {
+    /// Clear a fence only after its own durable write succeeds.
+    fn confirm_device_switch(&self, expected: u64) -> bool {
         self.device_pause
-            .compare_exchange(expected, expected & !1, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| ())
-            .map_err(|_| "Cloud upload controls changed. Try again.".into())
+            .compare_exchange(
+                expected,
+                expected & !DEVICE_FENCE_FLAGS,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Keep uploads fenced without marking a failed write as a pending Pause.
+    fn fail_device_switch(&self, expected: u64) {
+        let _ = self.device_pause.compare_exchange(
+            expected,
+            (expected & !DEVICE_FENCE_FLAGS) | DEVICE_WRITE_FAILED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     fn allows_device_resume(&self, expected: u64) -> bool {
-        expected & 1 == 0 && self.device_pause.load(Ordering::Acquire) == expected
+        expected & DEVICE_PAUSE_PENDING == 0
+            && self.device_pause.load(Ordering::Acquire) == expected
     }
 
-    /// Read the durable preference unless a newer OFF still fences work locally.
+    /// Read the saved preference only if no local fence blocks uploads.
     pub(super) fn device_upload_enabled(&self, store: &Store) -> Result<bool, String> {
         if !self.device_admission_open() {
             return Ok(false);
@@ -3735,7 +3757,11 @@ pub(crate) async fn cloud_set_sync_enabled(
         .run(move || {
             let controller = app.state::<Controller>();
             let store = app.state::<Store>();
-            ensure_cloud_setup(&controller.setup_ready, &store)?;
+            ensure_cloud_setup(&controller.setup_ready, &store).inspect_err(|_| {
+                if !enabled {
+                    controller.sync.fail_device_switch(expected_pause);
+                }
+            })?;
             device_upload::save_switch(
                 &controller,
                 &store,

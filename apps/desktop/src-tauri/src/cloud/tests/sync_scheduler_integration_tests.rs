@@ -1841,11 +1841,11 @@ fn cloud_device_upload_fence_blocks_older_work_until_off_is_saved() {
         admitted_generation
     );
     assert!(!scheduler.device_upload_enabled(&store).unwrap());
-    assert!(scheduler.confirm_device_pause(earlier_on).is_err());
+    assert!(!scheduler.confirm_device_switch(earlier_on));
     assert!(!scheduler.device_upload_enabled(&store).unwrap());
 
     store.set_cloud_device_upload_enabled(false).unwrap();
-    scheduler.confirm_device_pause(off).unwrap();
+    assert!(scheduler.confirm_device_switch(off));
     assert!(!scheduler.device_upload_enabled(&store).unwrap());
 }
 
@@ -1866,7 +1866,7 @@ fn cloud_device_upload_resume_requires_the_current_personal_binding() {
         .unwrap();
     let scheduler = Scheduler::default();
     let pause = scheduler.fence_device_uploads();
-    scheduler.confirm_device_pause(pause).unwrap();
+    assert!(scheduler.confirm_device_switch(pause));
     let expected_pause = scheduler.device_pause.load(Ordering::Acquire);
     let resume = |account: &str, workspace: &str, generation, current| {
         device_upload::resume(
@@ -1905,7 +1905,7 @@ fn cloud_device_upload_resume_rolls_back_if_sign_out_races_the_commit() {
         .unwrap();
     let scheduler = Scheduler::default();
     let off = scheduler.fence_device_uploads();
-    scheduler.confirm_device_pause(off).unwrap();
+    assert!(scheduler.confirm_device_switch(off));
     let expected_pause = scheduler.device_pause.load(Ordering::Acquire);
     let checks = std::cell::Cell::new(0);
     let generation = AtomicU64::new(0);
@@ -1980,7 +1980,7 @@ fn cloud_device_upload_resume_orders_new_off_requests_at_commit() {
             .store
             .set_cloud_device_upload_enabled(false)
             .unwrap();
-        scheduler.confirm_device_pause(off.get().unwrap()).unwrap();
+        assert!(scheduler.confirm_device_switch(off.get().unwrap()));
         assert!(!scheduler.device_upload_enabled(&fixture.store).unwrap());
     }
 }
@@ -2013,11 +2013,75 @@ fn cloud_device_upload_resume_cannot_clear_pending_off_before_or_after_its_commi
         .store
         .set_cloud_device_upload_enabled(false)
         .unwrap();
-    scheduler.confirm_device_pause(pending_off).unwrap();
+    assert!(scheduler.confirm_device_switch(pending_off));
     assert!(resume(pending_off).is_err());
     assert!(!scheduler.device_upload_enabled(&fixture.store).unwrap());
     resume(scheduler.device_pause.load(Ordering::Acquire)).unwrap();
     assert!(scheduler.device_upload_enabled(&fixture.store).unwrap());
+}
+
+#[test]
+fn cloud_device_upload_failed_pause_and_resume_allow_a_later_resume() {
+    let fixture = Fixture::new(READY, 0);
+    let binding = DestinationBinding {
+        account_id: "account".into(),
+        destination_id: "personal".into(),
+    };
+    for pause in [true, false] {
+        fixture
+            .store
+            .set_cloud_device_upload_enabled(pause)
+            .unwrap();
+        fixture
+            .store
+            .lock()
+            .execute_batch(
+                "CREATE TRIGGER reject_upload_switch BEFORE INSERT ON cloud_device_upload
+             BEGIN SELECT RAISE(FAIL, 'synthetic write failure'); END;",
+            )
+            .unwrap();
+        let scheduler = Scheduler::default();
+        let resume = |expected| {
+            device_upload::resume(
+                &scheduler,
+                &fixture.store,
+                &fixture.engine,
+                &binding,
+                expected,
+                0,
+                || true,
+            )
+        };
+        let failed = if pause {
+            device_upload::pause(&scheduler, &fixture.store, scheduler.fence_device_uploads())
+        } else {
+            resume(scheduler.device_pause.load(Ordering::Acquire))
+        };
+        assert!(failed.is_err());
+        assert_eq!(fixture.store.cloud_device_upload_enabled().unwrap(), pause);
+        assert!(!scheduler.device_admission_open());
+        assert!(!scheduler.device_upload_enabled(&fixture.store).unwrap());
+
+        fixture
+            .store
+            .lock()
+            .execute_batch("DROP TRIGGER reject_upload_switch;")
+            .unwrap();
+        resume(scheduler.device_pause.load(Ordering::Acquire)).unwrap();
+        assert!(scheduler.device_upload_enabled(&fixture.store).unwrap());
+    }
+}
+
+#[test]
+fn cloud_device_upload_late_write_completion_cannot_release_a_newer_pause() {
+    let scheduler = Scheduler::default();
+    let earlier_pause = scheduler.fence_device_uploads();
+    let newer_pause = scheduler.fence_device_uploads();
+    scheduler.fail_device_switch(earlier_pause);
+    assert!(!scheduler.confirm_device_switch(earlier_pause));
+    assert_eq!(scheduler.device_pause.load(Ordering::Acquire), newer_pause);
+    assert!(!scheduler.allows_device_resume(newer_pause));
+    assert!(!scheduler.device_admission_open());
 }
 
 #[test]

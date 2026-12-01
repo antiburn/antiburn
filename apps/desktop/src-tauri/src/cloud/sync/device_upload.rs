@@ -17,15 +17,7 @@ pub(super) fn save_switch(
 ) -> Result<(), String> {
     let scheduler = &controller.sync;
     if !enabled {
-        if scheduler.device_pause.load(Ordering::Acquire) != expected_pause {
-            return Ok(());
-        }
-        store
-            .set_cloud_device_upload_enabled(false)
-            .map_err(|_| SAVE_FAILED)?;
-        // A newer OFF still owns its fence. This write already saved OFF.
-        let _ = scheduler.confirm_device_pause(expected_pause);
-        return Ok(());
+        return pause(scheduler, store, expected_pause);
     }
 
     let binding = binding.ok_or("Connect to your Personal workspace to turn on Cloud uploads.")?;
@@ -44,8 +36,26 @@ pub(super) fn save_switch(
     )
 }
 
-/// Accept ON only after the latest OFF is saved. A newer OFF fences uploads
-/// even if it arrives just after ON is accepted inside the transaction.
+/// Save Pause for the current request. Superseded requests leave the new fence
+/// alone. A failed write fences uploads until a later Pause or Resume succeeds.
+pub(super) fn pause(
+    scheduler: &Scheduler,
+    store: &Store,
+    expected_pause: u64,
+) -> Result<(), String> {
+    if scheduler.device_pause.load(Ordering::Acquire) != expected_pause {
+        return Ok(());
+    }
+    store.set_cloud_device_upload_enabled(false).map_err(|_| {
+        scheduler.fail_device_switch(expected_pause);
+        SAVE_FAILED
+    })?;
+    scheduler.confirm_device_switch(expected_pause);
+    Ok(())
+}
+
+/// Reject ON while a Pause is pending. A failed write keeps admission closed
+/// until a durable retry succeeds. A newer Pause always owns its own fence.
 pub(super) fn resume(
     scheduler: &Scheduler,
     store: &Store,
@@ -69,11 +79,13 @@ pub(super) fn resume(
     match store.resume_cloud_device_uploads(current, || {
         scheduler.allows_device_resume(expected_pause) && account_current()
     }) {
-        Ok(true) => Ok(()),
+        Ok(true) => {
+            scheduler.confirm_device_switch(expected_pause);
+            Ok(())
+        }
         Ok(false) => Err(CHANGED.into()),
         Err(_) => {
-            // Keep admission closed if the store cannot confirm the commit.
-            scheduler.device_pause.fetch_or(1, Ordering::AcqRel);
+            scheduler.fail_device_switch(expected_pause);
             Err(SAVE_FAILED.into())
         }
     }
