@@ -221,8 +221,7 @@ export function CloudOnboarding({
     projects.partial &&
     selectableGroups.every((group) => savedDestinations.has(group.id))
   const folderInventoryPaused = session.folderInventoryPaused
-  const canCheckForMoreFolders =
-    folderInventoryPaused && selectableGroups.length > 0 && !folderDiscoveryFailed
+  const canCheckForMoreFolders = folderInventoryPaused && !folderDiscoveryFailed
   const folderUploadCheckFailed =
     projects?.loaded &&
     !projects.loading &&
@@ -244,15 +243,11 @@ export function CloudOnboarding({
             ? "Uploads are unavailable on this device."
             : projects?.needsChoiceReview
               ? "Review your folders before starting sync."
-              : canCheckForMoreFolders
-                ? "More folders may be available."
-                : folderInventoryPaused
-                  ? "Couldn’t finish checking folders."
-                  : emptyPartialListing
-                    ? "Some folders couldn’t be checked."
-                    : folderUploadCheckFailed
-                      ? "Could not check uploads for some folders."
-                      : "")
+              : emptyPartialListing
+                ? "Some folders couldn’t be checked."
+                : folderUploadCheckFailed
+                  ? "Could not check uploads for some folders."
+                  : "")
   const projectListComplete =
     projects?.loaded &&
     !projects.loading &&
@@ -290,11 +285,13 @@ export function CloudOnboarding({
     (initialCheck
       ? ""
       : checkingFolders
-        ? (retryMessage ?? "Checking more folders")
+        ? (retryMessage ??
+          (hideFooterLoading ? "Checking more folders" : "Checking more folders…"))
         : projectListComplete && !selectableFolders
           ? "No folders available to sync"
           : "")
-  const showFoundCount = checkingFolders || selectableFolders > 0 || projectListComplete
+  const showFoundCount =
+    checkingFolders || canCheckForMoreFolders || selectableFolders > 0 || projectListComplete
   const folderStatusFailed =
     !!error ||
     !!value.error ||
@@ -592,7 +589,11 @@ export function CloudOnboarding({
               </span>
               {canRetryFolderCheck && (
                 <button
-                  className="cloud-folder-retry"
+                  className={
+                    canCheckForMoreFolders
+                      ? "min-h-10! shrink-0 whitespace-nowrap px-0! text-onboarding-muted underline underline-offset-2"
+                      : "cloud-folder-retry"
+                  }
                   aria-disabled={disabled || projects?.loading || undefined}
                   onClick={(event) => {
                     if (disabled || projects?.loading) return

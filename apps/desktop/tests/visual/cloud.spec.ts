@@ -1307,7 +1307,15 @@ test("onboarding keeps a known folder destination visible during continuation", 
   await expect(page.getByRole("button", { name: "Retry folder check" })).toHaveCount(0)
   await expect(destination).toBeDisabled()
   await expect(destination.locator("option:checked")).toHaveText("Don't sync")
-  await expect(page.getByText("Checking more folders…", { exact: true })).toBeVisible()
+  const checkingMore = page.getByText("Checking more folders…", { exact: true })
+  const footer = page.locator(".cloud-folder-footer")
+  const count = footer.getByText("1 found", { exact: true })
+  await expect(checkingMore).toBeVisible()
+  await expect(checkingMore).toHaveCSS(
+    "color",
+    await count.evaluate((el) => getComputedStyle(el).color),
+  )
+  await expect(footer.getByRole("button", { name: "Check more folders" })).toHaveCount(0)
   await expect(page.getByRole("button", { name: "Start syncing" })).toBeDisabled()
   await page.screenshot({
     path: testInfo.outputPath("onboarding-rechecking-destination-light.png"),
@@ -1316,7 +1324,37 @@ test("onboarding keeps a known folder destination visible during continuation", 
   await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:finish-folders")))
   await expect(destination).toBeEnabled()
   await expect(destination.locator("option:checked")).toHaveText("Don't sync")
+  await destination.selectOption({ label: "Personal" })
+  await expect(count).toBeVisible()
+  await expect(footer.getByText("1 folder selected")).toBeVisible()
+  await expect(footer.getByText("More folders may be available.")).toHaveCount(0)
+  await expect(footer.getByRole("button", { name: "Check more folders" })).toHaveCount(0)
+  await expect(checkingMore).toHaveCount(0)
 })
+
+for (const theme of ["light", "dark"] as const) {
+  test(`paused folder discovery uses a neutral underlined action in ${theme}`, async ({
+    page,
+  }, testInfo) => {
+    await openCloud(page, "native-preview&pausedFolderCheck=1", theme)
+    const footer = page.locator(".cloud-folder-footer")
+    const checkMore = footer.getByRole("button", { name: "Check more folders" })
+    await expect(checkMore).toBeEnabled()
+    await expect(checkMore).toHaveCSS("text-decoration-line", "underline")
+    const count = footer.getByText(/\d+ found/)
+    await expect(count).toBeVisible()
+    await expect(checkMore).toHaveCSS(
+      "color",
+      await count.evaluate((element) => getComputedStyle(element).color),
+    )
+    await expect(footer.getByText("0 folders selected")).toBeVisible()
+    await expect(page.getByText("More folders may be available.")).toHaveCount(0)
+    await page.screenshot({
+      path: testInfo.outputPath(`onboarding-folder-check-paused-${theme}.png`),
+      animations: "disabled",
+    })
+  })
+}
 
 for (const theme of ["light", "dark"] as const) {
   test(`local tool setup settles live without claiming vendor readiness in ${theme}`, async ({

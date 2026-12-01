@@ -801,6 +801,7 @@ it("automatically finishes additional native discovery batches", async () => {
     await act(() => vi.advanceTimersByTimeAsync(7_100))
     expect(screen.getByText("Checking more folders…", { exact: true })).toBeVisible()
     expect(screen.getByText("7 sessions")).toBeVisible()
+    expect(screen.getByText("1 found")).toBeVisible()
     expect(screen.queryByRole("button", { name: "Check more folders" })).not.toBeInTheDocument()
     expect(screen.queryByRole("button", { name: "Retry folder check" })).not.toBeInTheDocument()
     const destination = screen.getByRole("combobox", { name: /Sync destination for Studio/ })
@@ -811,6 +812,11 @@ it("automatically finishes additional native discovery batches", async () => {
     expect(start).toBeDisabled()
     await act(async () => finishBatch(pending))
     expect(screen.getByText("7 sessions")).toBeVisible()
+    expect(screen.getByText("1 found")).toBeVisible()
+    expect(screen.getByText("1 folder selected")).toBeVisible()
+    expect(screen.queryByText("Checking more folders…")).not.toBeInTheDocument()
+    expect(screen.queryByText("More folders may be available.")).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Check more folders" })).not.toBeInTheDocument()
     expect(destination).toHaveValue(personal.id)
     expect(ongoing.groups.mock.calls.map(([, cursor]) => cursor)).toEqual([
       null,
@@ -853,7 +859,10 @@ it.each([
     )
 
     const retry = await screen.findByRole("button", { name: "Check more folders" })
-    expect(screen.getByText("More folders may be available.")).toBeVisible()
+    expect(retry).toHaveClass("text-onboarding-muted", "underline")
+    expect(screen.getByText("1 found")).toBeVisible()
+    expect(screen.queryByText("More folders may be available.")).not.toBeInTheDocument()
+    expect(screen.queryByText("Checking more folders…")).not.toBeInTheDocument()
     expect(screen.getByText("7 sessions")).toBeVisible()
     expect(screen.queryByText(/Calculating count/)).not.toBeInTheDocument()
     const destination = screen.getByRole("combobox", { name: /Sync destination for Studio/ })
@@ -876,9 +885,7 @@ it.each([
     } else {
       recovered = true
       fireEvent.click(retry)
-      await waitFor(() =>
-        expect(screen.queryByText("More folders may be available.")).not.toBeInTheDocument(),
-      )
+      await waitFor(() => expect(retry).not.toBeInTheDocument())
       expect(destination).toHaveValue(workspace.id)
       expect(start).toBeEnabled()
       expect(ongoing.enable).not.toHaveBeenCalled()
