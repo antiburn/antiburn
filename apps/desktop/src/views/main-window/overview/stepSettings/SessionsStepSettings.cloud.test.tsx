@@ -578,7 +578,7 @@ it("shows each confirmed folder choice while saving and only rolls back the fail
     await act(async () => studioApproval.resolve(true))
     expect(studioPicker).toHaveValue(personalBinding.destinationId)
     expect(studioPicker).toBeDisabled()
-    expect(screen.getByText("Saving sync destination for Studio…")).toBeVisible()
+    expect(studioPicker).toHaveAccessibleDescription(expect.stringContaining("Saving…"))
     const more = screen.getByRole("button", { name: "Load more folders" })
     expect(more).toBeEnabled()
     fireEvent.click(more)
@@ -587,7 +587,7 @@ it("shows each confirmed folder choice while saving and only rolls back the fail
     )
     selectPersonal(otherPicker)
     await waitFor(() => expect(otherPicker).toHaveValue(personalBinding.destinationId))
-    expect(screen.getByText("Saving sync destination for Other…")).toBeVisible()
+    expect(otherPicker).toHaveAccessibleDescription(expect.stringContaining("Saving…"))
     expect(save).toHaveBeenCalledTimes(2)
 
     await act(async () => otherWrite.resolve())
@@ -602,9 +602,7 @@ it("shows each confirmed folder choice while saving and only rolls back the fail
     expect(studioPicker).toHaveValue("")
     expect(studioPicker).toBeEnabled()
     expect(otherPicker).toHaveValue(personalBinding.destinationId)
-    expect(
-      screen.getByText("Could not update the sync destination for Studio. Try again."),
-    ).toBeVisible()
+    expect(screen.getByText("Could not save. Try again.")).toBeVisible()
   } finally {
     unmount()
     stop()
@@ -668,16 +666,12 @@ it("shows the folder is off when a move stops the old rule but cannot save the n
     fireEvent.change(picker, { target: { value: team.id } })
     await waitFor(() => expect(picker).toHaveValue(team.id))
     expect(confirm).toHaveBeenCalledWith(
-      expect.stringContaining("The team's owners and admins can read these sessions."),
+      expect.stringContaining("Team owners and admins can read them."),
       expect.objectContaining({ title: "Change sync destination?" }),
     )
     await act(async () => move.resolve())
     expect(picker).toHaveValue("")
-    expect(
-      screen.getByText(
-        "Could not save the new sync destination for Studio. Choose a destination to start syncing again.",
-      ),
-    ).toBeVisible()
+    expect(screen.getByText("Sync stopped. Choose a destination to restart.")).toBeVisible()
   } finally {
     unmount()
     stop()
@@ -719,7 +713,7 @@ it("keeps other saved-folder stop buttons available while a revocation is pendin
     expect(second).toBeEnabled()
     await act(async () => write.resolve())
     expect(first).toBeEnabled()
-    expect(screen.getByText("Could not stop syncing /Example/First. Try again.")).toBeVisible()
+    expect(screen.getByText("Could not stop sync. Try again.")).toBeVisible()
     expect(ongoing.setProject).toHaveBeenCalledWith(
       expect.objectContaining({ groupId: "first-saved", selected: false }),
     )

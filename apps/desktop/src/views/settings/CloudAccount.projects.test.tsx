@@ -1682,6 +1682,12 @@ it("refreshes eligible workspaces and signs out while a folder save is pending",
     identity: null,
     destination: null,
   }))
+  port.begin = vi.fn(async () => ({
+    ...signedIn,
+    status: "waiting" as const,
+    identity: null,
+    destination: null,
+  }))
   workspaces.mockResolvedValue([personal])
   const newWorkspaces = [
     personal,
@@ -1704,8 +1710,13 @@ it("refreshes eligible workspaces and signs out while a folder save is pending",
   expect(signOut).toBeEnabled()
   fireEvent.click(signOut)
   await screen.findByText("Not signed in")
+  const signIn = screen.getByRole("button", { name: "Sign in with GitHub" })
+  expect(signIn).toBeEnabled()
+  fireEvent.click(signIn)
+  await screen.findByRole("button", { name: "Cancel sign-in" })
   await act(async () => finishSave(ongoingStatus()))
   expect(session.getSnapshot().cloud.identity).toBeNull()
+  expect(session.getSnapshot().cloud.status).toBe("waiting")
   expect(ongoing.backfill).not.toHaveBeenCalled()
 })
 

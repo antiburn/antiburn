@@ -444,7 +444,7 @@ export function CloudAccount({
         {!checkingAccount && !readFailed && !value.cloud.authEnabled && !needsSignOut && (
           <button
             className="inline-flex min-h-10 shrink-0 items-center gap-1 rounded-control type-callout text-label-secondary hover:text-label disabled:opacity-50"
-            disabled={value.busy}
+            disabled={value.accountBusy}
             onClick={() => void session.begin()}
           >
             Learn more <ArrowUpRight size={13} aria-hidden="true" />
@@ -461,9 +461,9 @@ export function CloudAccount({
           !checkingSignIn && (
             <button
               className="ui-push-button shrink-0 aria-disabled:opacity-50"
-              aria-disabled={value.busy || undefined}
+              aria-disabled={value.accountBusy || undefined}
               onClick={() => {
-                if (value.busy) return
+                if (value.accountBusy) return
                 void (waitingForBrowser ? session.cancel() : session.begin())
               }}
             >

@@ -289,7 +289,7 @@ function AccountSessionFolders({
         settled = { ...action, phase: "failed" }
       } finally {
         pendingActions.current.delete(key)
-        updateAction(key, settled)
+        if (folderAccount(cloud.getSnapshot()) === account) updateAction(key, settled)
       }
     })
   }
@@ -308,15 +308,9 @@ function AccountSessionFolders({
       return
     const previous = saved[0]
     const target = destination ? nameFor(destination) : ""
-    const related =
-      (group.cloneCount ?? 0) > 1
-        ? "its grouped clones and linked worktrees"
-        : "its linked worktrees"
-    const scope = `${group.path} and ${related}`
+    const related = (group.cloneCount ?? 0) > 1 ? "clones and worktrees" : "linked worktrees"
     const teamNotice =
-      destination && destination !== personal.id
-        ? " The team's owners and admins can read these sessions."
-        : ""
+      destination && destination !== personal.id ? " Team owners and admins can read them." : ""
     void saveFolderChoice(
       group.id,
       { destination, group, ...(previous ? { previous } : {}) },
@@ -328,9 +322,7 @@ function AccountSessionFolders({
       destination
         ? () =>
             confirm(
-              (previous
-                ? `Stop syncing ${group.name} to its current destination and upload full sessions from ${scope} to ${target}?`
-                : `Upload full sessions from ${scope} to ${target}?`) + teamNotice,
+              `Upload full sessions from ${group.path} and ${related} to ${target}?${teamNotice}`,
               {
                 title: previous ? "Change sync destination?" : "Sync this folder?",
                 kind: "warning",
@@ -531,7 +523,7 @@ function AccountSessionFolders({
                     role="status"
                     className="basis-full text-right type-footnote text-label-secondary"
                   >
-                    Saving sync destination for {group.name}…
+                    Saving…
                   </p>
                 )}
                 {hasError && (
@@ -541,8 +533,8 @@ function AccountSessionFolders({
                     className="basis-full text-right type-footnote text-system-red-text"
                   >
                     {previousPolicy?.storageKnown && action.destination && !savedTarget
-                      ? `Could not save the new sync destination for ${group.name}. Choose a destination to start syncing again.`
-                      : `Could not update the sync destination for ${group.name}. Try again.`}
+                      ? "Sync stopped. Choose a destination to restart."
+                      : "Could not save. Try again."}
                   </p>
                 )}
               </li>
@@ -637,7 +629,7 @@ function AccountSessionFolders({
                     role="alert"
                     className="basis-full text-right type-footnote text-system-red-text"
                   >
-                    Could not stop syncing {path}. Try again.
+                    Could not stop sync. Try again.
                   </p>
                 )}
               </li>
