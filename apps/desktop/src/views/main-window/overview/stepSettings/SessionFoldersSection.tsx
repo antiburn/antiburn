@@ -524,11 +524,7 @@ function AccountSessionFolders({
                   )}
                 </div>
                 {saving && (
-                  <p
-                    id={statusId}
-                    role="status"
-                    className="basis-full text-right type-footnote text-label-secondary"
-                  >
+                  <p id={statusId} role="status" className="sr-only">
                     Saving…
                   </p>
                 )}
