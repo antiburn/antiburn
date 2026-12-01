@@ -532,11 +532,11 @@ independent of Cloud sync.
 
 Settings → Sessions shows the account, verified workspace count, device upload
 switch, folder choices, and a short sync status.
-Folder-read and saved-upload failures use brief messages, with recovery actions
-when available. Known blocked or interrupted work remains visible while other
-uploads run or the policy is paused.
-Errors use an inline alert rather than muted routine status. Jobs excluded by the
-current folder policy retain their bytes but do not count as current upload failures.
+Settings shows a brief inline message for failures that need attention. Offline
+uploads retry automatically. Settings shows their status without an alert. Blocked
+or interrupted work remains visible while other uploads run or uploads are paused.
+Jobs excluded by the current folder policy keep their bytes and do not count as
+current upload failures.
 
 While the first account and sync-status reads are pending, Settings shows skeletons
 for the content that depends on those reads. It announces one accessible
@@ -574,8 +574,8 @@ Desktop keeps deletion markers, existing jobs and bytes, and upload retry delays
 The scan does not resume paused uploads or retry failed jobs. Starting a scan
 does not confirm any uploads. While Desktop runs, scheduled sync continues with
 Settings closed. It skips matching receipts and reads sources in bounded pages.
-When it reaches the last discovery page, it
-sets the next discovery time 60 seconds ahead. After an
+When it reaches the last discovery page, it schedules the next discovery
+60 seconds later. After an
 upgrade, an unchanged Claude, Codex, or Pi file can be offered again if its
 receipt uses the old observation format. That receipt does not prove a match with
 `file-generation-v1`, so the re-offer can require more capture and transfer work.
