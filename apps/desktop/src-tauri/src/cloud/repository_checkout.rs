@@ -703,26 +703,19 @@ mod tests {
         );
     }
 
-    async fn register_linked_checkout(common: &Path, linked: &Path) {
-        async_fs::create_dir(linked).await.unwrap();
+    async fn register_linked_checkout(common: &Path, linked: &Path) -> std::io::Result<()> {
+        async_fs::create_dir(linked).await?;
         let marker = linked.join(".git");
         let registration = common.join("worktrees/linked");
-        async_fs::create_dir_all(&registration).await.unwrap();
-        async_fs::write(&marker, format!("gitdir: {}\n", registration.display()))
-            .await
-            .unwrap();
+        async_fs::create_dir_all(&registration).await?;
+        async_fs::write(&marker, format!("gitdir: {}\n", registration.display())).await?;
         async_fs::write(
             registration.join("gitdir"),
             format!("{}\n", marker.display()),
         )
-        .await
-        .unwrap();
-        async_fs::write(registration.join("commondir"), "../..\n")
-            .await
-            .unwrap();
-        async_fs::write(registration.join("HEAD"), "ref: refs/heads/synthetic\n")
-            .await
-            .unwrap();
+        .await?;
+        async_fs::write(registration.join("commondir"), "../..\n").await?;
+        async_fs::write(registration.join("HEAD"), "ref: refs/heads/synthetic\n").await
     }
 
     #[tokio::test]
@@ -734,7 +727,9 @@ mod tests {
         git(&bare, &["init", "--bare", "--quiet"]).await;
         git(&bare, &["config", "--local", "remote.origin.url", ORIGIN]).await;
         let linked = root.join("linked");
-        register_linked_checkout(&bare, &linked).await;
+        register_linked_checkout(&bare, &linked)
+            .await
+            .expect("register linked checkout");
 
         let (origin, primary) = CheckoutOriginCache::default()
             .lookup_with_primary(&linked)
@@ -751,7 +746,9 @@ mod tests {
         let linked = root.join("linked");
         repo(&project).await;
         let common = project.join(".git");
-        register_linked_checkout(&common, &linked).await;
+        register_linked_checkout(&common, &linked)
+            .await
+            .expect("register linked checkout");
 
         let path = common.join("config");
         let mut config = async_fs::read_to_string(&path).await.unwrap();
