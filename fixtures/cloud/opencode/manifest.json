@@ -2,9 +2,9 @@
   "capture_version": 1,
   "files": [
     {
-      "bytes": 7853,
+      "bytes": 8233,
       "path": "README.md",
-      "sha256": "50196ca2cd508bd405a5d2933d03492aed4240a65597bd4621cce106e99f9945"
+      "sha256": "184d54a5599bc84335579c0e27c94a1574debb470949751d2e2d1e4bd85a79da"
     },
     {
       "bytes": 657,
@@ -14,17 +14,17 @@
     {
       "bytes": 18615,
       "path": "current.sql",
-      "sha256": "4daf0f99e3eb921627a079e409c0e531e7abcecc476bc71421559413ff63313c"
+      "sha256": "dcab14fc18518a6bb5ac3934dd7046ebd7efab05515edf048650d28f2e275495"
     },
     {
       "bytes": 1687,
       "path": "reference/main.capture.json",
-      "sha256": "751d40694486fab4ce49b195b173c6b497bb15b2bc5170a5f037c0eaefab9213"
+      "sha256": "6bb6648301a78dd6d71daf774ded5c1da670476303fb84c359ddbfb168327070"
     },
     {
-      "bytes": 6852,
+      "bytes": 6854,
       "path": "reference/main.native-rows.chunk-00000.gz",
-      "sha256": "7fe3ca5469d74d3944a298b2d519d02aae070179e0d929b2f1f145ca67c9b4e2"
+      "sha256": "b77508aa283aa719a33cc65a4d53347973e5e737a7abad1f5374f1180a0035c2"
     },
     {
       "bytes": 198,
