@@ -1143,7 +1143,7 @@ impl RequestOrigins {
         if let Some(saved) = self.paths.get(path) {
             return saved.clone();
         }
-        let checked = inspect_origin(&mut self.checkouts, path, self.deadline, || {
+        let checked = inspect_origin(&mut self.checkouts, path, self.deadline, false, || {
             let probe = Path::new(path).canonicalize();
             classify_unverified_path(
                 path,
@@ -1157,12 +1157,14 @@ impl RequestOrigins {
     }
 }
 
-/// Resolve checkout evidence before the caller's deadline. The caller owns
-/// filesystem admission for the fallback that distinguishes missing paths.
+/// Resolve checkout evidence before the caller's deadline. Only display
+/// lookups need the primary path. The caller owns filesystem admission for
+/// the fallback that distinguishes missing paths.
 fn inspect_origin(
     checkouts: &mut CheckoutOriginCache,
     path: &str,
     deadline: tokio::time::Instant,
+    include_primary: bool,
     probe_unverified: impl FnOnce() -> ProjectOrigin,
 ) -> ProjectOrigin {
     if cfg!(not(unix)) {
@@ -1172,9 +1174,18 @@ fn inspect_origin(
         if tokio::time::Instant::now() >= deadline {
             return None;
         }
-        tokio::time::timeout_at(deadline, checkouts.lookup_with_primary(Path::new(path)))
-            .await
-            .ok()
+        if include_primary {
+            Some(
+                checkouts
+                    .lookup_with_primary(Path::new(path), deadline)
+                    .await,
+            )
+        } else {
+            let origin = tokio::time::timeout_at(deadline, checkouts.lookup(Path::new(path)))
+                .await
+                .ok()?;
+            Some((origin, None))
+        }
     });
     match checked {
         Some((CheckoutOrigin::Plain, _)) => ProjectOrigin::Plain,

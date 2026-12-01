@@ -191,7 +191,7 @@ fn inspect_context(
     deadline: Instant,
     worktrees: Arc<ListingWorktrees>,
 ) -> Context {
-    match inspect_origin(checkouts, path, deadline, || {
+    match inspect_origin(checkouts, path, deadline, true, || {
         filesystem_before(path, deadline, |path| {
             classify_unverified_path(&path, Some(Path::new(&path).canonicalize()))
         })

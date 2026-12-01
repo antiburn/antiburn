@@ -58,20 +58,28 @@ impl CheckoutOriginCache {
     /// Return fresh local checkout evidence without retaining paths, raw config,
     /// or permission to upload in the cache.
     pub(super) async fn lookup(&mut self, cwd: &Path) -> CheckoutOrigin {
-        self.lookup_evidence(cwd, false).await.0
+        self.lookup_evidence(cwd, None).await.0
     }
 
     /// Also return the primary path from the verified Git metadata. Listing
     /// callers still check access to that path before displaying the checkout.
-    pub(super) async fn lookup_with_primary(&mut self, cwd: &Path) -> CheckoutWithPrimary {
-        self.lookup_evidence(cwd, true).await
+    pub(super) async fn lookup_with_primary(
+        &mut self,
+        cwd: &Path,
+        deadline: tokio::time::Instant,
+    ) -> CheckoutWithPrimary {
+        self.lookup_evidence(cwd, Some(deadline)).await
     }
 
-    async fn lookup_evidence(&mut self, cwd: &Path, include_primary: bool) -> CheckoutWithPrimary {
+    async fn lookup_evidence(
+        &mut self,
+        cwd: &Path,
+        listing_deadline: Option<tokio::time::Instant>,
+    ) -> CheckoutWithPrimary {
         #[cfg(unix)]
         {
             let Some((result, parsed)) =
-                unix::lookup(cwd, Arc::clone(&self.origins), include_primary).await
+                unix::lookup(cwd, Arc::clone(&self.origins), listing_deadline).await
             else {
                 return (CheckoutOrigin::UnverifiedGit, None);
             };
@@ -92,7 +100,7 @@ impl CheckoutOriginCache {
         }
         #[cfg(not(unix))]
         {
-            let _ = (cwd, include_primary);
+            let _ = (cwd, listing_deadline);
             (CheckoutOrigin::UnverifiedGit, None)
         }
     }
@@ -171,9 +179,10 @@ mod unix {
     pub(super) async fn lookup(
         cwd: &Path,
         origins: Arc<ParsedOrigins>,
-        include_primary: bool,
+        listing_deadline: Option<Instant>,
     ) -> Option<(CheckoutWithPrimary, Option<ParsedOrigin>)> {
-        let deadline = Instant::now() + LOOKUP_TIMEOUT;
+        let lookup_deadline = Instant::now() + LOOKUP_TIMEOUT;
+        let deadline = listing_deadline.map_or(lookup_deadline, |limit| limit.min(lookup_deadline));
         let cwd = cwd.to_owned();
         // Let in-flight filesystem work finish with its permit held if the
         // caller times out. No further stage starts after the deadline.
@@ -182,7 +191,7 @@ mod unix {
                 .await
                 .ok()?
                 .ok()?;
-            inspect(&cwd, &origins, deadline, include_primary).await
+            inspect(&cwd, &origins, deadline, listing_deadline.is_some()).await
         });
         timeout_at(deadline, task).await.ok()?.ok()?
     }
@@ -732,7 +741,10 @@ mod tests {
             .expect("register linked checkout");
 
         let (origin, primary) = CheckoutOriginCache::default()
-            .lookup_with_primary(&linked)
+            .lookup_with_primary(
+                &linked,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+            )
             .await;
         assert_origin(origin, &linked, ORIGIN_LABEL);
         assert_eq!(primary.as_deref(), Some(bare.as_path()));
@@ -759,7 +771,12 @@ mod tests {
 
         let mut cache = CheckoutOriginCache::default();
         assert_origin(cache.lookup(&linked).await, &linked, ORIGIN_LABEL);
-        let (origin, primary) = cache.lookup_with_primary(&linked).await;
+        let (origin, primary) = cache
+            .lookup_with_primary(
+                &linked,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+            )
+            .await;
         assert_origin(origin, &linked, ORIGIN_LABEL);
         assert_eq!(primary, None);
         assert_origin(cache.lookup(&project).await, &project, ORIGIN_LABEL);
