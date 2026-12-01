@@ -2531,7 +2531,10 @@ fn a_session_folder_can_be_excluded_when_its_sessions_use_both_path_spellings() 
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn exclusions_name_the_nested_folder_when_settings_cannot_show_it() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("antiburn-session-folders-")
+        .tempdir()
+        .unwrap();
     let store = Store::open_in_memory(dir.path()).unwrap();
     let mut settings = store.settings_snapshot();
     settings.include_non_repo_folders = true;
@@ -2560,7 +2563,10 @@ async fn exclusions_name_the_nested_folder_when_settings_cannot_show_it() {
 
 #[tokio::test]
 async fn excluding_a_folder_preserves_an_enabled_linked_worktree_without_sessions() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("antiburn-session-folders-")
+        .tempdir()
+        .unwrap();
     let main = dir.path().join("main");
     let folder = dir.path().join("other");
     let linked = folder.join("linked");
