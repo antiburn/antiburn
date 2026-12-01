@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { confirm } from "@tauri-apps/plugin-dialog"
 import { beforeEach, expect, it, vi } from "vitest"
 import { emptyCloudSnapshot, type CloudOngoingStatus } from "../../../../lib/cloud"
 import { DEFAULT_SETTINGS, type RepositoryItemPayload } from "../../../../lib/ipc"
@@ -18,6 +19,14 @@ const personalBinding = { accountId: "synthetic-account", destinationId: "synthe
 vi.mock("@tauri-apps/api/core", () => ({ invoke, isTauri: () => true }))
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }))
 vi.mock("@tauri-apps/plugin-dialog", () => ({ confirm: vi.fn(), open: vi.fn() }))
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((finish) => {
+    resolve = finish
+  })
+  return { promise, resolve }
+}
 
 function mockCloud(
   consented: boolean,
@@ -194,6 +203,7 @@ function mockCloud(
 
 beforeEach(() => {
   vi.clearAllMocks()
+  vi.mocked(confirm).mockReset()
 })
 
 it("shows placeholders instead of upload controls while checking Cloud availability", async () => {
@@ -325,29 +335,37 @@ it.each(["pause", "scan"])(
     const sync = await screen.findByRole("button", { name: "Sync now" })
     const upload = () => screen.getByRole("switch", { name: uploadLabel })
     const folder = screen.getByRole("combobox", { name: studioLabel })
-    const expectDisabledFolderSwitch = () => {
+    const expectAvailableFolderPicker = () => {
       expect(screen.getByRole("combobox", { name: studioLabel })).toBe(folder)
       expect(folder).toHaveValue(personalBinding.destinationId)
-      expect(folder).toBeDisabled()
+      expect(folder).toBeEnabled()
     }
     fireEvent.click(sync)
     expect(screen.getByText("Starting sync", { exact: true })).toBeVisible()
     expect(screen.getByRole("button", { name: "Syncing" })).toBeDisabled()
     expect(upload()).toBeChecked()
     expect(upload()).toBeEnabled()
-    expectDisabledFolderSwitch()
+    expectAvailableFolderPicker()
     expect(screen.queryByText("Updating…")).not.toBeInTheDocument()
-    expect(screen.getByRole("button", { name: "Sign out" })).toBeDisabled()
+    expect(screen.getByRole("button", { name: "Sign out" })).toBeEnabled()
 
-    fireEvent.click(upload())
+    const uploadSwitch = upload()
+    uploadSwitch.focus()
+    fireEvent.click(uploadSwitch)
     expect(invoke).toHaveBeenCalledWith("cloud_set_sync_enabled", { enabled: false })
-    expect(screen.queryByRole("switch", { name: uploadLabel })).not.toBeInTheDocument()
+    const expectPausedSwitch = () => {
+      expect(upload()).toBe(uploadSwitch)
+      expect(uploadSwitch).not.toBeChecked()
+      expect(uploadSwitch).toBeEnabled()
+      expect(uploadSwitch).toHaveFocus()
+    }
+    expectPausedSwitch()
     expect(screen.getByText("Updating uploads…")).toBeVisible()
     const [finishFirst, finishLast] =
       first === "pause" ? [finishPause, finishBackfill] : [finishBackfill, finishPause]
     await act(async () => finishFirst())
-    expect(screen.queryByRole("switch", { name: uploadLabel })).not.toBeInTheDocument()
-    expectDisabledFolderSwitch()
+    expectPausedSwitch()
+    expectAvailableFolderPicker()
     await act(async () => finishLast())
 
     expect(upload()).not.toBeChecked()
@@ -500,6 +518,216 @@ it("keeps the same eligible Settings dropdown while folder discovery retries", a
   expect(ongoing.enable).not.toHaveBeenCalled()
   unmount()
   stop()
+})
+
+it("shows each confirmed folder choice while saving and only rolls back the failed folder", async () => {
+  mockCloud(false, false)
+  const { port, ongoing, emitSync } = cloudProjectFixture()
+  const studio = projectGroup()
+  const other = projectGroup({
+    id: "other",
+    label: "Other",
+    path: "/Example/Other",
+    folderPaths: ["/Example/Other"],
+    projects: [{ ...studio.projects[0]!, projectPath: "/Example/Other" }],
+  })
+  const initialListing = await ongoing.groups.getMockImplementation()!(personalBinding, null)
+  const nextCursor = { environment: "native", cwd: other.path }
+  const nextPage = deferred<typeof initialListing>()
+  ongoing.groups.mockImplementation(async (_, cursor) =>
+    cursor ? nextPage.promise : { ...initialListing, groups: [studio, other], nextCursor },
+  )
+  const studioApproval = deferred<boolean>()
+  const studioWrite = deferred<void>()
+  const otherWrite = deferred<void>()
+  vi.mocked(confirm).mockReturnValueOnce(studioApproval.promise).mockResolvedValueOnce(true)
+  const session = new CloudSession(port, { analytics: false })
+  const save = vi
+    .spyOn(session, "changeSettingsFolder")
+    .mockImplementation(async (_context, groupId) => {
+      if (groupId === "studio") {
+        await studioWrite.promise
+        return false
+      }
+      await otherWrite.promise
+      emitSync(
+        ongoingStatus({
+          status: "ready",
+          consentVersion: "desktop-project-sync-v1",
+          projects: other.projects,
+          projectChoices: { other: true },
+        }),
+      )
+      return true
+    })
+  const stop = session.subscribe(() => {})
+  const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
+  try {
+    const studioPicker = await screen.findByRole("combobox", { name: studioLabel })
+    const otherPicker = screen.getByRole("combobox", {
+      name: "Sync destination for Other: /Example/Other",
+    })
+    await waitFor(() => expect(studioPicker).toBeEnabled())
+    const selectPersonal = (picker: HTMLElement) =>
+      fireEvent.change(picker, { target: { value: personalBinding.destinationId } })
+    selectPersonal(studioPicker)
+    expect(studioPicker).toHaveValue("")
+    expect(save).not.toHaveBeenCalled()
+    expect(otherPicker).toBeEnabled()
+
+    await act(async () => studioApproval.resolve(true))
+    expect(studioPicker).toHaveValue(personalBinding.destinationId)
+    expect(studioPicker).toBeDisabled()
+    expect(screen.getByText("Saving sync destination for Studio…")).toBeVisible()
+    const more = screen.getByRole("button", { name: "Load more folders" })
+    expect(more).toBeEnabled()
+    fireEvent.click(more)
+    await waitFor(() =>
+      expect(ongoing.groups).toHaveBeenCalledWith(personalBinding, nextCursor),
+    )
+    selectPersonal(otherPicker)
+    await waitFor(() => expect(otherPicker).toHaveValue(personalBinding.destinationId))
+    expect(screen.getByText("Saving sync destination for Other…")).toBeVisible()
+    expect(save).toHaveBeenCalledTimes(2)
+
+    await act(async () => otherWrite.resolve())
+    expect(otherPicker).toBeEnabled()
+    expect(otherPicker).toHaveValue(personalBinding.destinationId)
+    expect(studioPicker).toBeDisabled()
+    await act(async () => nextPage.resolve({ ...initialListing, groups: [] }))
+    expect(screen.getByRole("combobox", { name: studioLabel })).toBe(studioPicker)
+    expect(studioPicker).toHaveValue(personalBinding.destinationId)
+
+    await act(async () => studioWrite.resolve())
+    expect(studioPicker).toHaveValue("")
+    expect(studioPicker).toBeEnabled()
+    expect(otherPicker).toHaveValue(personalBinding.destinationId)
+    expect(
+      screen.getByText("Could not update the sync destination for Studio. Try again."),
+    ).toBeVisible()
+  } finally {
+    unmount()
+    stop()
+  }
+})
+
+it("discards a pending confirmation when the device grant changes", async () => {
+  mockCloud(false, false)
+  const { port, ongoing, emit } = cloudProjectFixture()
+  const approval = deferred<boolean>()
+  vi.mocked(confirm).mockReturnValueOnce(approval.promise)
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(() => {})
+  const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
+  try {
+    const picker = await screen.findByRole("combobox", { name: studioLabel })
+    await waitFor(() => expect(picker).toBeEnabled())
+    fireEvent.change(picker, { target: { value: personalBinding.destinationId } })
+    expect(confirm).toHaveBeenCalledTimes(1)
+
+    act(() => emit({ grantId: "new-grant" }))
+    await act(async () => approval.resolve(true))
+    const newPicker = await screen.findByRole("combobox", { name: studioLabel })
+    await waitFor(() => expect(newPicker).toBeEnabled())
+    expect(newPicker).toHaveValue("")
+    expect(ongoing.enable).not.toHaveBeenCalled()
+    expect(ongoing.setProject).not.toHaveBeenCalled()
+  } finally {
+    unmount()
+    stop()
+  }
+})
+
+it("shows the folder is off when a move stops the old rule but cannot save the new one", async () => {
+  mockCloud(false, false)
+  const { port, ongoing, emitSync } = cloudProjectFixture()
+  const team = { id: "synthetic-team", name: "Example Team", kind: "team" as const }
+  const saved = ongoingStatus({
+    status: "ready",
+    consentVersion: "desktop-project-sync-v1",
+    projects: projectGroup().projects,
+  })
+  ongoing.status.mockResolvedValue(saved)
+  port.workspaces = vi.fn(async () => [
+    { id: personalBinding.destinationId, name: "Personal", kind: "personal" as const },
+    team,
+  ])
+  const move = deferred<void>()
+  vi.mocked(confirm).mockResolvedValueOnce(true)
+  const session = new CloudSession(port, { analytics: false })
+  vi.spyOn(session, "changeSettingsFolder").mockImplementation(async () => {
+    await move.promise
+    emitSync({ ...saved, projects: [], projectChoices: { studio: false } })
+    return false
+  })
+  const stop = session.subscribe(() => {})
+  const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
+  try {
+    const picker = await screen.findByRole("combobox", { name: studioLabel })
+    await waitFor(() => expect(picker).toHaveValue(personalBinding.destinationId))
+    fireEvent.change(picker, { target: { value: team.id } })
+    await waitFor(() => expect(picker).toHaveValue(team.id))
+    expect(confirm).toHaveBeenCalledWith(
+      expect.stringContaining("The team's owners and admins can read these sessions."),
+      expect.objectContaining({ title: "Change sync destination?" }),
+    )
+    await act(async () => move.resolve())
+    expect(picker).toHaveValue("")
+    expect(
+      screen.getByText(
+        "Could not save the new sync destination for Studio. Choose a destination to start syncing again.",
+      ),
+    ).toBeVisible()
+  } finally {
+    unmount()
+    stop()
+  }
+})
+
+it("keeps other saved-folder stop buttons available while a revocation is pending", async () => {
+  mockCloud(false, false)
+  const { port, ongoing } = cloudProjectFixture()
+  const savedFolders = [
+    { groupId: "first-saved", path: "/Example/First" },
+    { groupId: "second-saved", path: "/Example/Second" },
+  ]
+  ongoing.status.mockResolvedValue(
+    ongoingStatus({
+      status: "ready",
+      consentVersion: "desktop-project-sync-v1",
+      savedFolders,
+    }),
+  )
+  const write = deferred<void>()
+  ongoing.setProject.mockImplementationOnce(async () => {
+    await write.promise
+    throw new Error("Synthetic saved-folder update failure")
+  })
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(() => {})
+  const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
+  try {
+    const first = await screen.findByRole("button", {
+      name: "Stop syncing /Example/First to Personal",
+    })
+    const second = screen.getByRole("button", {
+      name: "Stop syncing /Example/Second to Personal",
+    })
+    fireEvent.click(first)
+    expect(await screen.findByText("Stopping sync…")).toBeVisible()
+    expect(first).toBeDisabled()
+    expect(second).toBeEnabled()
+    await act(async () => write.resolve())
+    expect(first).toBeEnabled()
+    expect(screen.getByText("Could not stop syncing /Example/First. Try again.")).toBeVisible()
+    expect(ongoing.setProject).toHaveBeenCalledWith(
+      expect.objectContaining({ groupId: "first-saved", selected: false }),
+    )
+    expect(confirm).not.toHaveBeenCalled()
+  } finally {
+    unmount()
+    stop()
+  }
 })
 
 it("can pause and revoke during a setup error but cannot resume or approve new folders", async () => {
@@ -877,7 +1105,10 @@ it("focuses the paused upload switch and resumes only when activated", async () 
   ).toBe(false)
   fireEvent.click(upload)
   expect(screen.getByText("Updating uploads…")).toBeVisible()
-  expect(screen.queryByRole("switch", { name: uploadLabel })).not.toBeInTheDocument()
+  expect(screen.getByRole("switch", { name: uploadLabel })).toBe(upload)
+  expect(upload).toBeChecked()
+  expect(upload).toBeEnabled()
+  expect(upload).toHaveFocus()
   await act(async () => finishResume())
   await waitFor(() => {
     const resumed = screen.getByRole("switch", { name: uploadLabel })
