@@ -202,7 +202,7 @@ it("leaves another workspace's rule alone when it replaces a queued move's displ
     expect(ongoing.setProject).toHaveBeenCalledOnce()
     expect(ongoing.enable).not.toHaveBeenCalled()
     expect(session.settingsFolderDestinations(group.id)).toEqual([otherTeam])
-    expect(session.getSnapshot().uploadActionError).toBe("Folder changed. Choose again.")
+    expect(session.getSnapshot().uploadActionError).toBeFalsy()
   } finally {
     stop()
   }
@@ -263,6 +263,50 @@ it("queues exact saved-folder stops and uses the revision from the preceding rec
     stop()
   }
 })
+
+it.each(["add", "move", "remove", "stop", "legacy stop"] as const)(
+  "reports a failed %s only on the requested surface",
+  async (action) => {
+    const { session, ongoing, emitSync, stop } = await savedProjectFixture()
+    try {
+      const exact = { groupId: "unlisted-folder", path: "/Example/Unlisted folder" }
+      emitSync({ ...policy(personal, "before", action !== "add"), savedFolders: [exact] })
+      ongoing.setProject
+        .mockRejectedValueOnce(new Error("Synthetic shared failure"))
+        .mockRejectedValueOnce(new Error("Synthetic row failure"))
+      await session.setSavedProject(session.getSnapshot(), group.id, false)
+      const context = session.getSnapshot()
+      expect(context.uploadActionError).toBe("Could not update the folder. Try again.")
+
+      const published: (string | null | undefined)[] = []
+      const stopObserving = session.subscribeSnapshot(() =>
+        published.push(session.getSnapshot().uploadActionError),
+      )
+      try {
+        const legacy = action === "legacy stop"
+        const result =
+          action === "stop" || legacy
+            ? session.stopSavedProject(context, exact.groupId, undefined, {
+                reportSharedError: legacy,
+              })
+            : session.changeSettingsFolder(context, group.id, action === "remove" ? null : team)
+        await expect(result).resolves.toBe(false)
+        expect(ongoing.setProject).toHaveBeenCalledTimes(2)
+        expect(published.length).toBeGreaterThan(0)
+        const messages = legacy ? published.slice(0, -1) : published
+        expect(messages.every((message) => message === context.uploadActionError)).toBe(true)
+        expect(published.at(-1)).toBe(
+          legacy ? "Could not stop sync. Try again." : context.uploadActionError,
+        )
+        expect(session.getSnapshot().sync).toBe(context.sync)
+      } finally {
+        stopObserving()
+      }
+    } finally {
+      stop()
+    }
+  },
+)
 
 it("signs out during a confirmed folder write and ignores its late receipt", async () => {
   const { session, port, ongoing, stop } = await savedProjectFixture()

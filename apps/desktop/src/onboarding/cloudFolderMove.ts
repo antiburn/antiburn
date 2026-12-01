@@ -67,7 +67,7 @@ export function createFolderMove(session: FolderMoveSession) {
     canStart,
     scope,
     setInFlight,
-    publish,
+    publish: publishShared,
     receiveStatus,
   } = session
   return async (
@@ -75,7 +75,16 @@ export function createFolderMove(session: FolderMoveSession) {
     id: string,
     from: string,
     to: string | undefined,
+    {
+      onError,
+      onVerifiedRemoval,
+    }: { onError?: (message: string) => void; onVerifiedRemoval?: () => void } = {},
   ): Promise<FolderMoveOutcome> => {
+    const publish: FolderMoveSession["publish"] = (patch) => {
+      if (!onError) return publishShared(patch)
+      if (patch.uploadActionError) onError(patch.uploadActionError)
+      if (patch.busy !== undefined) publishShared({ busy: patch.busy })
+    }
     const port = getPort()
     const snapshot = getSnapshot()
     const anchor = projectBinding(snapshot.cloud, false)
@@ -327,15 +336,16 @@ export function createFolderMove(session: FolderMoveSession) {
             policy.status !== "storage_unavailable" &&
             !hasSavedProjectPermission(group, policy, false),
         )
+        const verifiedOff = oldOff && noCheckedGrant && !hasGrant(getSnapshot(), group)
+        if (verifiedOff) onVerifiedRemoval?.()
         publish({
-          uploadActionError:
-            oldOff && noCheckedGrant && !hasGrant(getSnapshot(), group)
-              ? "Sync stopped for this folder. Choose a workspace to sync it again."
-              : oldOff
-                ? "Sync stopped in the old workspace. Check the saved folder before choosing a workspace."
-                : removalUnconfirmed
-                  ? removalUnknownMessage
-                  : "Could not confirm where this folder syncs. Check the saved folder before choosing a workspace.",
+          uploadActionError: verifiedOff
+            ? "Sync stopped for this folder. Choose a workspace to sync it again."
+            : oldOff
+              ? "Sync stopped in the old workspace. Check the saved folder before choosing a workspace."
+              : removalUnconfirmed
+                ? removalUnknownMessage
+                : "Could not confirm where this folder syncs. Check the saved folder before choosing a workspace.",
         })
         return "clear_draft"
       }

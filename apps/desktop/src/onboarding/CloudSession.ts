@@ -63,7 +63,6 @@ import {
   createFolderDestinationChange,
   createFolderWriteQueue,
   createSavedProjectUpdate,
-  folderEditChangedMessage,
 } from "./cloudSavedProjectUpdate"
 import { createSyncControl } from "./cloudSyncControl"
 import { createTeamFolderConfirmation } from "./cloudTeamFolders"
@@ -1344,22 +1343,37 @@ export class CloudSession {
     return { binding, current }
   }
 
-  /** Queue removal of the exact saved rule shown, including folders outside discovery. */
+  /** Queue an exact stop. Return false for the row to report without changing shared errors. */
   stopSavedProject = createExactSavedProjectStop({
     getSnapshot: this.getSnapshot,
     scopeFor: (context) => this.folderWriteScope(context, true),
     queue: this.queueFolderWrite,
+    reportFailure: (uploadActionError) => this.publish({ uploadActionError }),
     remove: (context, id, team, path) =>
-      this.setSavedProject(context, id, false, team, false, path),
+      this.setSavedProject(context, id, false, team, false, {
+        exactStopPath: path,
+        reportSharedError: false,
+      }),
   })
 
-  /** Queue a confirmed folder change and verify its saved result. */
+  /** Queue a confirmed row change. The caller reports a failed result on that row. */
   changeSettingsFolder = createFolderDestinationChange({
     getSnapshot: this.getSnapshot,
     getGroup: (id) => this.projectPages?.groups.find((group) => group.id === id),
     scopeFor: (context, allowSetupError) => this.folderWriteScope(context, allowSetupError),
     queue: this.queueFolderWrite,
-    move: (context, id, from, to) => this.moveSavedProject(context, id, from, to),
+    move: async (context, id, from, to) => {
+      let outcome: "saved" | "removed" | "failed" = "saved"
+      await this.moveSavedProject(context, id, from, to, {
+        onError: () => {
+          if (outcome !== "removed") outcome = "failed"
+        },
+        onVerifiedRemoval: () => {
+          outcome = "removed"
+        },
+      })
+      return outcome
+    },
     add: async (id, destination) => {
       this.selectProject(id, true, destination, true)
       return (
@@ -1368,8 +1382,8 @@ export class CloudSession {
         (await this.startProjectSync(true, true, id)) === true
       )
     },
-    remove: (context, id, team) => this.setSavedProject(context, id, false, team),
-    reportChanged: () => this.publish({ uploadActionError: folderEditChangedMessage }),
+    remove: (context, id, team) =>
+      this.setSavedProject(context, id, false, team, false, { reportSharedError: false }),
   })
 
   /** Save new choices and renew a stale saved selection only for the same Team. */
@@ -1498,10 +1512,11 @@ export class CloudSession {
       )
     }
     if (destinations.length > 1) {
-      this.publish({
-        uploadActionError:
-          "Enable folders for one workspace at a time. No folder choices were saved.",
-      })
+      if (!onlyId)
+        this.publish({
+          uploadActionError:
+            "Enable folders for one workspace at a time. No folder choices were saved.",
+        })
       return
     }
     const destinationId = destinations[0]
@@ -1512,9 +1527,10 @@ export class CloudSession {
       isTeam &&
       !projects.workspaces?.some(({ id, kind }) => id === destinationId && kind === "team")
     ) {
-      this.publish({
-        uploadActionError: "A selected team is unavailable. Check the folder choices.",
-      })
+      if (!onlyId)
+        this.publish({
+          uploadActionError: "A selected team is unavailable. Check the folder choices.",
+        })
       return
     }
     const target = { ...binding, destinationId }
@@ -1537,8 +1553,7 @@ export class CloudSession {
       this.publish({
         ...(!pendingOnly ? { screen: "complete" as const } : {}),
         busy: pendingOnly,
-        sync: starting,
-        uploadActionError: null,
+        ...(!onlyId && { sync: starting, uploadActionError: null }),
       })
       this.projectReader.finishRead()
       if (!current() || !this.projectReader.canUseChoices) return
@@ -1584,17 +1599,18 @@ export class CloudSession {
       }
       if (!stillBound()) return false
       if (!confirmed) {
-        this.publish({
-          sync: { status: "ambiguous" },
-          uploadActionError: folderSaveError(undefined),
-        })
+        if (!onlyId)
+          this.publish({
+            sync: { status: "ambiguous" },
+            uploadActionError: folderSaveError(undefined),
+          })
         return false
       }
       if (this.snapshot.sync === starting) this.publish({ sync: { status: "idle" } })
       return true
     } catch (error) {
       const message = error instanceof Error ? error.message : error
-      if (stillBound() && (pendingOnly || current()))
+      if (!onlyId && stillBound() && (pendingOnly || current()))
         this.publish({
           sync: { status: "ambiguous" },
           uploadActionError: folderSaveError(message),

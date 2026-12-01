@@ -22,7 +22,6 @@ import {
 import { CloudProjectFolders, orderOnboardingProjectGroups } from "./CloudOnboardingFolders"
 import { changeFolderWithFocus } from "./cloudFolderFocus"
 import { cloudCaptureUnsupported, cloudDiscoveryRetryMessage } from "./cloudProjectScope"
-import { folderEditChangedMessage } from "./cloudSavedProjectUpdate"
 import { cloudAccountCleanupPending, cloudSignOutBeforeSignIn } from "./cloudSessionState"
 import "./onboarding.css"
 import "../styles/session-rows.css"
@@ -418,7 +417,13 @@ export function CloudOnboarding({
       })
     } else session.selectProject(id, selected, workspace)
   }
-  const reconcileFolderEdit = (id: string, edit: FolderEdit, saved: boolean, stale = false) => {
+  const reconcileFolderEdit = (
+    id: string,
+    edit: FolderEdit,
+    saved: boolean,
+    stale = false,
+    verifiedEmpty?: CloudViewSnapshot,
+  ) => {
     const context = session.getSnapshot()
     const destinations = session.settingsFolderDestinations(id, context)
     const confirmed =
@@ -433,7 +438,10 @@ export function CloudOnboarding({
       const draft = current[id]
       if (!draft) return current
       const next = { ...current }
-      if (draft === edit && (saved || stale)) delete next[id]
+      if (verifiedEmpty && (draft === edit || draft.after === edit)) {
+        if (draft.destinationId === null) delete next[id]
+        else next[id] = { destinationId: draft.destinationId, context: verifiedEmpty }
+      } else if (draft === edit && (saved || stale)) delete next[id]
       else if (confirmed && draft.after === edit)
         next[id] = { destinationId: draft.destinationId, context }
       else return current
@@ -468,13 +476,22 @@ export function CloudOnboarding({
     try {
       const results = await Promise.all(
         [...stagedEdits].map(async ([id, edit]) => {
-          const saved = await session.changeSettingsFolder(edit.context, id, edit.destinationId)
-          const changed = !saved && !session.folderEditRoutesMatch(edit.context, id)
-          reconcileFolderEdit(id, edit, saved, changed)
+          let verifiedEmpty: CloudViewSnapshot | undefined
+          const saved = await session.changeSettingsFolder(
+            edit.context,
+            id,
+            edit.destinationId,
+            (context) => {
+              verifiedEmpty = context
+            },
+          )
+          const changed =
+            !saved && !verifiedEmpty && !session.folderEditRoutesMatch(edit.context, id)
+          reconcileFolderEdit(id, edit, saved, changed, verifiedEmpty)
           return saved
             ? null
             : changed
-              ? folderEditChangedMessage
+              ? "Folder changed. Choose again."
               : "Could not save changes. Try again."
         }),
       )

@@ -22,9 +22,6 @@ type FolderWriteScope = {
   current: () => boolean
 }
 
-/** Prompt for a new choice when the saved source no longer matches. */
-export const folderEditChangedMessage = "Folder changed. Choose again."
-
 /** Keep confirmed folder writes in order. A request waits only while its scope still exists. */
 export function createFolderWriteQueue(
   writing: () => boolean,
@@ -53,12 +50,13 @@ export function createFolderWriteQueue(
   }
 }
 
-/** Stop exactly the saved rule shown, including folders outside discovery. */
+/** Stop the exact saved rule shown. Row callers report failures themselves. */
 export function createExactSavedProjectStop({
   getSnapshot,
   scopeFor,
   queue,
   remove,
+  reportFailure,
 }: {
   getSnapshot: () => CloudViewSnapshot
   scopeFor: (context: CloudViewSnapshot) => FolderWriteScope | null
@@ -69,13 +67,19 @@ export function createExactSavedProjectStop({
     team: string | undefined,
     path: string,
   ) => Promise<boolean | undefined>
+  reportFailure: (message: string) => void
 }) {
-  return (context: CloudViewSnapshot, id: string, team?: string) => {
+  return async (
+    context: CloudViewSnapshot,
+    id: string,
+    team?: string,
+    { reportSharedError = false } = {},
+  ) => {
     const scope = scopeFor(context)
     const saved = uploadPolicy(context, team)?.savedFolders?.find(
       (folder) => folder.groupId === id,
     )
-    if (!scope || !saved) return Promise.resolve(false)
+    if (!scope || !saved) return false
     const binding = { ...scope.binding, destinationId: team ?? scope.binding.destinationId }
     const checkedPolicy = (view: CloudViewSnapshot) => {
       const policy = uploadPolicy(view, team)
@@ -86,8 +90,8 @@ export function createExactSavedProjectStop({
         ? policy
         : null
     }
-    if (!checkedPolicy(context)) return Promise.resolve(false)
-    return queue(scope.current, async () => {
+    if (!checkedPolicy(context)) return false
+    const stopped = await queue(scope.current, async () => {
       const snapshot = getSnapshot()
       const policy = checkedPolicy(snapshot)
       if (!policy?.savedFolders) return false
@@ -103,10 +107,15 @@ export function createExactSavedProjectStop({
         !current.savedFolders.some((folder) => folder.groupId === id)
       )
     })
+    if (!stopped && reportSharedError && scope.current())
+      reportFailure("Could not stop sync. Try again.")
+    return stopped
   }
 }
 
-/** Apply a confirmed destination change only to the exact rules shown at confirmation. */
+/** Apply a change only to the displayed saved rules.
+ * A failed move can supply a verified empty route for the caller's retry draft.
+ */
 export function createFolderDestinationChange({
   getSnapshot,
   getGroup,
@@ -115,22 +124,30 @@ export function createFolderDestinationChange({
   move,
   add,
   remove,
-  reportChanged,
 }: {
   getSnapshot: () => CloudViewSnapshot
   getGroup: (id: string) => DesktopCloudProjectGroup | undefined
   scopeFor: (context: CloudViewSnapshot, allowSetupError: boolean) => FolderWriteScope | null
   queue: ReturnType<typeof createFolderWriteQueue>
-  move: (context: CloudViewSnapshot, id: string, from: string, to: string) => Promise<unknown>
+  move: (
+    context: CloudViewSnapshot,
+    id: string,
+    from: string,
+    to: string,
+  ) => Promise<"saved" | "removed" | "failed">
   add: (id: string, destination: string) => Promise<boolean>
   remove: (
     context: CloudViewSnapshot,
     id: string,
     team?: string,
   ) => Promise<boolean | undefined>
-  reportChanged: () => void
 }) {
-  return (context: CloudViewSnapshot, id: string, destination: string | null) => {
+  return (
+    context: CloudViewSnapshot,
+    id: string,
+    destination: string | null,
+    onVerifiedRemoval?: (context: CloudViewSnapshot) => void,
+  ) => {
     const scope = scopeFor(context, !destination)
     const group = getGroup(id)
     const confirmation = context.projects?.groups.find(
@@ -145,26 +162,24 @@ export function createFolderDestinationChange({
         (row) => row.id === id && row.confirmationKey === confirmation && !row.discoveryStale,
       )
     const routesMatch = () => sameSavedProjectRoutes(readRoutes(), routes)
-    const review = () => {
-      reportChanged()
-      return false
-    }
     return queue(current, async () => {
-      if (!routesMatch()) return review()
+      if (!routesMatch()) return false
       const { ongoing } = getSnapshot()
       if (!ongoing || cloudUploadStatusUnknown(ongoing)) return false
       if (destination && !routes.has(destination)) {
         if (routes.size > 1) return false
         const [from] = routes.keys()
         if (from) {
-          await move(getSnapshot(), id, from, destination)
-          if (getSnapshot().uploadActionError) return false
+          const outcome = await move(getSnapshot(), id, from, destination)
+          if (outcome === "removed" && current() && !readRoutes().size)
+            onVerifiedRemoval?.(getSnapshot())
+          if (outcome !== "saved") return false
         } else if (!(await add(id, destination))) return false
       } else {
         for (const previous of routes.keys()) {
           if (previous === destination) continue
           if (!current()) return false
-          if (!routesMatch()) return review()
+          if (!routesMatch()) return false
           const removed = await remove(
             getSnapshot(),
             id,
@@ -226,7 +241,10 @@ export function createSavedProjectUpdate({
     selected: boolean,
     team?: string,
     reviewSavedSource = false,
-    exactStopPath?: string,
+    {
+      exactStopPath,
+      reportSharedError = true,
+    }: { exactStopPath?: string; reportSharedError?: boolean } = {},
   ) => {
     const port = getPort()
     const anchor = getBinding(!selected)
@@ -282,7 +300,7 @@ export function createSavedProjectUpdate({
     const authority = getAuthority()
     const currentGeneration = () => generation !== undefined && generation === getGeneration()
     const currentScope = () => currentGeneration() && authority === getAuthority()
-    publish({ busy: true, uploadActionError: null })
+    publish({ busy: true, ...(reportSharedError && { uploadActionError: null }) })
     try {
       if (selected) finishRead()
       if (
@@ -320,6 +338,7 @@ export function createSavedProjectUpdate({
         )
     } catch {
       if (
+        reportSharedError &&
         currentScope() &&
         getSnapshot().cloud.identity?.id === binding.accountId &&
         getSnapshot().cloud.destination?.id === anchor?.destinationId

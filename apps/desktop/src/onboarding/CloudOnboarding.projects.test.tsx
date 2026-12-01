@@ -650,6 +650,52 @@ it("requires review when another window changes a staged folder's saved source",
   expect(ongoing.enable).not.toHaveBeenCalled()
 })
 
+it("keeps the destination staged after verifying that only the old rule was removed", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const saved = ongoingStatus({
+    status: "ready",
+    consentVersion: "desktop-project-sync-v1",
+    projects: projectGroup().projects,
+    projectChoices: { studio: true },
+  })
+  const removed = {
+    ...saved,
+    policyRevision: "removed",
+    projects: [],
+    projectChoices: { studio: false },
+  }
+  ongoing.status.mockResolvedValue(saved)
+  port.workspaces = vi.fn(async () => [personal, team])
+  ongoing.setProject.mockImplementationOnce(async () => {
+    ongoing.status.mockResolvedValue(removed)
+    return removed
+  })
+  ongoing.enable
+    .mockRejectedValueOnce(new Error("Synthetic destination failure"))
+    .mockResolvedValueOnce({ ...saved, destinationId: team.id, policyRevision: "saved-team" })
+  render(
+    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+  )
+  const picker = await screen.findByRole("combobox", { name: /Sync destination for Studio/ })
+  await waitFor(() => expect(picker).toHaveValue(personal.id))
+  fireEvent.change(picker, { target: { value: team.id } })
+  fireEvent.click(screen.getByRole("button", { name: "Save folder changes" }))
+
+  expect(await screen.findByText("Could not save changes. Try again.")).toBeVisible()
+  expect(picker).toHaveValue(team.id)
+  expect(ongoing.setProject).toHaveBeenCalledOnce()
+  expect(ongoing.enable).toHaveBeenCalledOnce()
+  fireEvent.click(screen.getByRole("button", { name: "Save folder changes" }))
+
+  await screen.findByRole("button", { name: "Start syncing" })
+  expect(picker).toHaveValue(team.id)
+  expect(ongoing.setProject).toHaveBeenCalledOnce()
+  expect(ongoing.enable).toHaveBeenNthCalledWith(
+    2,
+    expect.objectContaining({ destinationId: team.id }),
+  )
+})
+
 it.each([
   [personal, team],
   [team, personal],
