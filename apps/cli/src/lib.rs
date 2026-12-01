@@ -112,14 +112,23 @@ async fn write_output(
 }
 
 pub async fn run(cli: cli::Cli) -> Result<Response, CliError> {
-    run_command(cli, false).await
+    run_command(cli, false, false).await
 }
 
 pub async fn run_with_tracing(cli: cli::Cli) -> Result<Response, CliError> {
-    run_command(cli, true).await
+    let debug_terminal = std::env::args_os().next().is_some_and(|name| {
+        std::path::Path::new(&name)
+            .file_name()
+            .is_some_and(|name| name == "antiburn-dev")
+    });
+    run_command(cli, true, debug_terminal).await
 }
 
-async fn run_command(cli: cli::Cli, tracing: bool) -> Result<Response, CliError> {
+async fn run_command(
+    cli: cli::Cli,
+    tracing: bool,
+    debug_terminal: bool,
+) -> Result<Response, CliError> {
     let cli::Cli { config, command } = cli;
     let (session_id, delivery_v1, consumer, ack) = match command {
         Command::Capabilities { .. } => {
@@ -129,14 +138,14 @@ async fn run_command(cli: cli::Cli, tracing: bool) -> Result<Response, CliError>
             }));
         }
         Command::Search(args) => {
-            return sessions::search(args, load_config(config).await?)
+            return sessions::search(args, load_config(config, debug_terminal).await?)
                 .await
                 .map(Response::Sessions)
                 .map_err(CliError::runtime);
         }
         Command::Get(args) => {
             validate_id(&args.session_id).map_err(CliError::usage)?;
-            return sessions::get(args, load_config(config).await?)
+            return sessions::get(args, load_config(config, debug_terminal).await?)
                 .await
                 .map(Response::Sessions)
                 .map_err(CliError::runtime);
@@ -149,7 +158,7 @@ async fn run_command(cli: cli::Cli, tracing: bool) -> Result<Response, CliError>
         } => (session_id, delivery_v1, consumer, ack),
     };
     validate_id(&session_id).map_err(CliError::usage)?;
-    let config = load_config(config).await?;
+    let config = load_config(config, debug_terminal).await?;
 
     if tracing {
         let tracing = config
@@ -182,7 +191,15 @@ async fn run_command(cli: cli::Cli, tracing: bool) -> Result<Response, CliError>
     Ok(Response::Checks(response))
 }
 
-async fn load_config(path: Option<std::path::PathBuf>) -> Result<config::Config, CliError> {
+async fn load_config(
+    path: Option<std::path::PathBuf>,
+    debug_terminal: bool,
+) -> Result<config::Config, CliError> {
+    if debug_terminal && path.is_none() {
+        return config::Config::installed_debug()
+            .await
+            .map_err(CliError::runtime);
+    }
     config::Config::load(path).await.map_err(CliError::runtime)
 }
 

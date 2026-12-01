@@ -31,9 +31,9 @@ fn public_command_help_and_version_use_antiburn_name() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, debug_assertions))]
 #[test]
-fn debug_command_requires_its_own_data_configuration() {
+fn debug_command_uses_its_installed_profile_and_allows_an_override() {
     let temp = tempdir().unwrap();
     let debug = temp.path().join("antiburn-dev");
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_antiburn"), &debug).unwrap();
@@ -53,21 +53,40 @@ fn debug_command_requires_its_own_data_configuration() {
         ["get", "argument-session"],
     ] {
         let output = call(&args);
-        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
         assert!(String::from_utf8_lossy(&output.stderr).contains("pass --config PATH"));
     }
     assert!(call(&["capabilities", "--json"]).status.success());
 
-    let debug_data = data_root.join("ai.antiburn.desktop.debug");
-    std::fs::create_dir_all(&debug_data).unwrap();
+    let debug_data = data_root.join("custom-debug-profile");
+    let version = debug_data.join("cli/versions").join("0".repeat(64));
+    std::fs::create_dir_all(&version).unwrap();
+    let runtime = version.join("antiburn-cli");
+    std::fs::copy(env!("CARGO_BIN_EXE_antiburn"), &runtime).unwrap();
+    std::fs::remove_file(&debug).unwrap();
+    std::os::unix::fs::symlink(&runtime, &debug).unwrap();
+
+    let missing = call(&["checks", "argument-session"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("antiburn-debug.sqlite3"));
+
     create_fixture_database(&debug_data.join("antiburn-debug.sqlite3"));
+    let output = call(&["checks", "argument-session"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(debug_data.join("cli/terminal-calls.log").is_file());
+    assert!(debug_data.join("cli/terminal-state.json").is_file());
+
     let config = temp.path().join("debug.json");
     std::fs::write(
         &config,
         json!({
             "data_root": data_root,
-            "app_identifier": "ai.antiburn.desktop.debug",
+            "app_identifier": "custom-debug-profile",
             "database_filename":"antiburn-debug.sqlite3",
             "state_file": temp.path().join("debug-state.json"),
             "log_file": temp.path().join("debug-calls.log"),

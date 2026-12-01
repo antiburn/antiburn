@@ -34,19 +34,13 @@ reads startup files in shell order without running them. It only adds
 startup scripts it cannot verify untouched. If a later file such as `.zlogin`
 replaces PATH, add `~/.local/bin` there. Open a new terminal after a PATH change.
 
-`antiburn-dev` requires `--config PATH` for data commands. It never opens the
-release profile by default. `capabilities` and `--help` need no config. To use
-debug data without setting up OpenCode, create a JSON config with these fields.
-Use absolute paths for the writable files.
-
-```json
-{
-  "app_identifier": "ai.antiburn.desktop.debug",
-  "database_filename": "antiburn-debug.sqlite3",
-  "state_file": "/path/to/debug/cli-state.json",
-  "log_file": "/path/to/debug/calls.log"
-}
-```
+`antiburn-dev` uses the data directory that owns its installed CLI. It reads the
+debug database and, when built with Cloud, uses the debug Cloud broker. This
+works with a custom Desktop data directory and needs no OpenCode setup. The CLI
+saves its terminal state and log in that profile's `cli` directory. Pass
+`--config PATH` to select a different profile. Without an installed debug
+runtime, the command asks for CLI Repair or an explicit config. It never falls
+back to the release profile.
 
 The shared `antiburn-cli-runtime` crate owns private-runtime filesystem policy.
 The desktop adapter calls it without a Tauri or product-database dependency in
@@ -144,9 +138,8 @@ CLI and passes `--config <debug-data>/cli/tools/config.json`. This config binds
 `ai.antiburn.desktop.debug` and `antiburn-debug.sqlite3` under the debug data
 directory's parent. CLI state and logs stay in `cli/tools`; prices use the debug
 profile's `model-pricing.json`. Skill setup does not change global CLI config,
-shell startup files, the release skill, or vendor hooks. Use this config with
-`antiburn-dev --config <debug-data>/cli/tools/config.json` to read the debug
-database from a terminal.
+shell startup files, the release skill, or vendor hooks. The terminal command
+`antiburn-dev` works without this skill and keeps its own state and log.
 
 Setup runs after CLI startup and explicit CLI Repair. It first tests the validated
 runtime with an empty PATH. A private write-ahead receipt in `cli/tools` owns the
