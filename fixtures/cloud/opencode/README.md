@@ -87,5 +87,5 @@ cargo run --manifest-path crates/antiburn-cloud-capture/Cargo.toml --features cl
 ```
 
 This command regenerates both public capture packages. See the
-[OpenCode capture contract](https://github.com/antiburn/antiburn/blob/main/docs/cloud/opencode.md)
-and [SQLite native format](https://github.com/antiburn/antiburn/blob/main/docs/cloud/sqlite-native.md).
+[OpenCode capture contract](../../../docs/cloud/opencode.md)
+and [SQLite native format](../../../docs/cloud/sqlite-native.md).

@@ -1,14 +1,16 @@
 #![cfg(all(unix, feature = "cloud"))]
 
 use antiburn_cloud_capture::*;
-use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::read::GzDecoder;
 use rusqlite::{Connection, types::ValueRef};
-use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+
+#[path = "support/sqlite_native.rs"]
+mod sqlite_native;
+use sqlite_native::{NativeCell, decode};
 
 const CURRENT: &str = include_str!("../../../fixtures/cloud/opencode/current.sql");
 
@@ -168,12 +170,13 @@ fn saved_native_rows_match_projection_fixture_cells_and_order() {
         .find(|stream| stream.stream_id == "native-rows")
         .unwrap();
     let bytes = expanded(&root, &identity, stream);
-    let records = serde_json::Deserializer::from_slice(&bytes)
-        .into_iter::<Value>()
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .unwrap();
+    let (encoding, tables) = decode(&bytes).expect("decode saved OpenCode native rows");
+    assert_eq!(encoding, "UTF-8");
 
-    for (table, selection) in [
+    // Specify the fixture's expected ownership and order independently of the
+    // provider selector so changes in either cannot silently change the result.
+    let selections = [
+        ("session_v2", "WHERE id = 'ses_main' ORDER BY id"),
         (
             "session_message",
             "WHERE session_id = 'ses_main' ORDER BY seq, id",
@@ -182,15 +185,22 @@ fn saved_native_rows_match_projection_fixture_cells_and_order() {
             "session_part",
             "WHERE session_id = 'ses_main' ORDER BY message_id, ordinal",
         ),
+        (
+            "event_sequence",
+            "WHERE aggregate_id = 'ses_main' ORDER BY aggregate_id",
+        ),
         ("event", "WHERE aggregate_id = 'ses_main' ORDER BY seq, id"),
+        (
+            "session_inbox",
+            "WHERE session_id = 'ses_main' ORDER BY enqueued_seq, id",
+        ),
         (
             "instruction_entry",
             "WHERE session_id = 'ses_main' ORDER BY key",
         ),
-        ("instruction_state", "WHERE session_id = 'ses_main'"),
         (
-            "instruction_blob",
-            "WHERE value IN ('\"initial\"', '\"retired\"', '\"current\"') ORDER BY hash",
+            "instruction_state",
+            "WHERE session_id = 'ses_main' ORDER BY session_id",
         ),
         (
             "job",
@@ -201,51 +211,53 @@ fn saved_native_rows_match_projection_fixture_cells_and_order() {
             "WHERE session_id = 'ses_main' ORDER BY seq, message_id, hash",
         ),
         (
+            "instruction_blob",
+            "WHERE value IN ('\"initial\"', '\"retired\"', '\"current\"') ORDER BY hash",
+        ),
+        (
             "blob",
             "WHERE data IN (X'68656c6c6f', X'616263', X'73706c69742d6f6e6c79', X'6576656e742d6f6e6c79', X'7175657565642d6f6e6c79') ORDER BY hash",
         ),
-    ] {
-        let table_start = records
+    ];
+    assert_eq!(
+        tables
             .iter()
-            .position(|record| record["kind"] == "table" && record["name"] == table)
-            .unwrap();
-        let captured: Vec<_> = records[table_start + 1..]
-            .iter()
-            .take_while(|record| record["kind"] != "table" && record["kind"] != "end")
-            .cloned()
-            .collect();
+            .map(|table| table.name.as_str())
+            .collect::<Vec<_>>(),
+        selections.map(|(name, _)| name),
+        "saved OpenCode table names and order",
+    );
+
+    for (captured, (table, selection)) in tables.iter().zip(selections) {
         let mut statement = connection
             .prepare(&format!("SELECT * FROM {table} {selection}"))
             .unwrap();
+        assert_eq!(
+            captured
+                .columns
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect::<Vec<_>>(),
+            statement.column_names(),
+            "{table} column names and order",
+        );
         let columns = statement.column_count();
         let mut rows = statement.query([]).unwrap();
         let mut expected = Vec::new();
         while let Some(row) = rows.next().unwrap() {
-            expected.push(json!({"kind":"row"}));
+            let mut cells = Vec::with_capacity(columns);
             for column in 0..columns {
-                let cell = row.get_ref(column).unwrap();
-                match cell {
-                    ValueRef::Null => expected.push(json!({"kind":"cell","type":"null"})),
-                    ValueRef::Integer(value) => expected
-                        .push(json!({"kind":"cell","type":"integer","decimal":value.to_string()})),
-                    ValueRef::Text(bytes) | ValueRef::Blob(bytes) => {
-                        let kind = if matches!(cell, ValueRef::Text(_)) {
-                            "text"
-                        } else {
-                            "blob"
-                        };
-                        expected.push(json!({"kind":"cell","type":kind,"bytes":bytes.len()}));
-                        // Every value in this fixture fits in a single data record.
-                        if !bytes.is_empty() {
-                            expected.push(json!({"kind":"data","base64":STANDARD.encode(bytes)}));
-                        }
-                    }
-                    ValueRef::Real(_) => panic!("Unexpected real cell in {table}"),
-                }
+                cells.push(match row.get_ref(column).unwrap() {
+                    ValueRef::Null => NativeCell::Null,
+                    ValueRef::Integer(value) => NativeCell::Integer(value),
+                    ValueRef::Real(value) => NativeCell::Real(value.to_bits()),
+                    ValueRef::Text(bytes) => NativeCell::Text(bytes.to_vec()),
+                    ValueRef::Blob(bytes) => NativeCell::Blob(bytes.to_vec()),
+                });
             }
-            expected.push(json!({"kind":"row_end"}));
+            expected.push(cells);
         }
-        assert_eq!(captured, expected, "{table}");
+        assert_eq!(captured.rows, expected, "{table} selected rows and order");
     }
 }
 
