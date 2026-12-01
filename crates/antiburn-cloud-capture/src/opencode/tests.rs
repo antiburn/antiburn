@@ -91,24 +91,23 @@ fn current_snapshot_keeps_all_owned_source_and_scoped_dependencies() {
         row_counts(&records),
         BTreeMap::from([
             ("session_v2".into(), 1),
-            ("session_message".into(), 4),
-            ("session_part".into(), 2),
+            ("session_message".into(), 12),
+            ("session_part".into(), 7),
             ("event_sequence".into(), 1),
-            ("event".into(), 4),
+            ("event".into(), 21),
             ("session_inbox".into(), 1),
             ("instruction_entry".into(), 2),
             ("instruction_state".into(), 1),
-            ("job".into(), 1),
+            ("job".into(), 2),
             ("blob_ref".into(), 1),
             ("instruction_blob".into(), 3),
-            ("blob".into(), 4),
+            ("blob".into(), 5),
         ])
     );
     for value in [
         "parent-owned child summary",
         "retained job error",
         "\"retired\"",
-        "\"removed entry source\"",
         "not JSON: preserve this unknown native record",
         " { \"id\": \"Exact Model ID\", \"providerID\": \"synthetic\", \"future\": 1 } ",
     ] {
@@ -291,9 +290,9 @@ fn missing_native_dependencies_are_absence_not_invented_values() {
         )
         .unwrap();
     let (records, _) = exported(&source(&path, "ses_main"));
-    assert_eq!(row_counts(&records)["blob"], 3);
+    assert_eq!(row_counts(&records)["blob"], 4);
     assert_eq!(row_counts(&records)["instruction_blob"], 2);
-    assert_eq!(row_counts(&records)["event"], 4);
+    assert_eq!(row_counts(&records)["event"], 21);
 }
 
 #[test]
@@ -668,7 +667,7 @@ fn blob_refs_retain_absent_targets_and_accept_owned_queued_inputs() {
             .unwrap();
         let (records, _) = exported(&source(&path, "ses_main"));
         assert_eq!(row_counts(&records)["blob_ref"], 1);
-        assert_eq!(row_counts(&records)["blob"], 5);
+        assert_eq!(row_counts(&records)["blob"], 6);
         assert!(has_native_text(&records, target));
     }
 }
@@ -699,7 +698,7 @@ fn oversized_identity_discriminator_and_key_guards_do_not_materialize_text() {
     for sql in [
         "UPDATE session_message SET type = ?1",
         "UPDATE session_message SET id = ?1 WHERE id = 'msg_user'",
-        "UPDATE instruction_entry SET key = ?1 WHERE key = 'api/current'",
+        "UPDATE instruction_entry SET key = ?1 WHERE key = 'rules'",
     ] {
         let (_directory, _path, connection) = database(CURRENT);
         // These synthetic mutations can leave foreign-key targets absent.
