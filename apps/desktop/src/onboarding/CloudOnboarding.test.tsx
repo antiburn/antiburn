@@ -38,6 +38,28 @@ it("offers folder selection or local completion after sign-in without another br
   expect(ongoing.enable).not.toHaveBeenCalled()
 })
 
+it("explains why folders are unavailable without a verified Personal workspace", async () => {
+  const { port, ongoing } = fixture({
+    destination: null,
+    draft: { screen: "identity", folders: [] },
+  })
+  const done = vi.fn()
+  render(<CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={done} />)
+  await screen.findByRole("heading", { name: "You’re signed in to antiburn" })
+  expect(screen.getByRole("status")).toHaveTextContent(
+    "Desktop could not verify your Personal workspace.",
+  )
+  const next = screen.getByRole("button", { name: "Continue to folders" })
+  expect(next).toHaveAttribute("aria-disabled", "true")
+  fireEvent.click(next)
+  expect(port.workspaces).not.toHaveBeenCalled()
+  expect(port.save).not.toHaveBeenCalled()
+
+  fireEvent.click(screen.getByRole("button", { name: "Continue locally" }))
+  expect(done).toHaveBeenCalledOnce()
+  expect(ongoing.enable).not.toHaveBeenCalled()
+})
+
 it("disables device access updates while the parent is busy or destinations are refreshing", async () => {
   const { port } = fixture({
     captureUpdateAvailable: true,

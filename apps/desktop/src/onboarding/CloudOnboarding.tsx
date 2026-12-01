@@ -25,7 +25,11 @@ import {
 } from "./CloudOnboardingFolders"
 import { changeFolderWithFocus } from "./cloudFolderFocus"
 import { cloudCaptureUnsupported, cloudDiscoveryRetryMessage } from "./cloudProjectScope"
-import { cloudAccountCleanupPending, cloudSignOutBeforeSignIn } from "./cloudSessionState"
+import {
+  cloudAccountCleanupPending,
+  cloudSignOutBeforeSignIn,
+  projectBinding,
+} from "./cloudSessionState"
 import "./onboarding.css"
 import "../styles/session-rows.css"
 import "./cloud.css"
@@ -125,7 +129,8 @@ export function CloudOnboarding({
     value.ongoing.destinationId === value.cloud.destination.id &&
     ["ready", "syncing"].includes(value.ongoing.status)
   const disabled = busy || value.busy
-  const continueDisabled = disabled || checkingWorkspaces || value.cloud.status !== "signed_in"
+  const canContinueToFolders = projectBinding(value.cloud, false) !== null
+  const continueDisabled = disabled || checkingWorkspaces || !canContinueToFolders
   const projects = value.projects
   const accessUpdateWaiting = value.cloud.accessUpdate === "waiting"
   const waiting =
@@ -426,6 +431,13 @@ export function CloudOnboarding({
               cancel={session.cancel}
               onboarding
             />
+            {value.cloud.status === "signed_in" &&
+              !value.cloud.setupError &&
+              !canContinueToFolders && (
+                <p className="type-callout text-onboarding-muted" role="status">
+                  Desktop could not verify your Personal workspace. You can continue locally.
+                </p>
+              )}
             {value.cloud.setupError && (
               <>
                 <p
