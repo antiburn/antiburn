@@ -3,7 +3,8 @@
 //! Every helper here takes an explicit file path: the engine never decides
 //! where local state lives. Writes are atomic and durable so a concurrent
 //! reader never observes a truncated file and two concurrent writers cannot
-//! interleave.
+//! interleave. On Windows, replacement retries access and sharing errors for
+//! a limited time.
 
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -140,6 +141,8 @@ fn replace_file(tmp: &Path, path: &Path) -> io::Result<()> {
 #[cfg(windows)]
 fn replace_file(tmp: &Path, path: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
+    use std::time::Duration;
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
     use windows_sys::Win32::Storage::FileSystem::{
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     };
@@ -150,18 +153,33 @@ fn replace_file(tmp: &Path, path: &Path) -> io::Result<()> {
 
     let tmp = wide(tmp);
     let path = wide(path);
-    // SAFETY: both buffers are NUL-terminated and outlive the call.
-    let ok = unsafe {
-        MoveFileExW(
-            tmp.as_ptr(),
-            path.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
+    let mut retry_delays_ms = [5, 10, 20, 40, 80, 160, 160, 160].into_iter();
+    loop {
+        // SAFETY: both buffers are NUL-terminated and outlive the call.
+        let ok = unsafe {
+            MoveFileExW(
+                tmp.as_ptr(),
+                path.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+
+        // A concurrent handle can cause either error. Both can also persist,
+        // so limit retries and return the last Windows error.
+        let error = io::Error::last_os_error();
+        if !matches!(
+            error.raw_os_error().map(|code| code as u32),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+        ) {
+            return Err(error);
+        }
+        let Some(delay_ms) = retry_delays_ms.next() else {
+            return Err(error);
+        };
+        std::thread::sleep(Duration::from_millis(delay_ms));
     }
 }
 
