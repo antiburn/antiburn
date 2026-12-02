@@ -1305,7 +1305,7 @@ test("onboarding keeps a known folder destination visible during continuation", 
   const destination = page.getByRole("combobox", { name: /Sync destination for Studio:/ })
   await expect(page.locator("body")).toHaveAttribute("data-folder-read-calls", "2")
   await expect(page.getByRole("button", { name: "Retry folder check" })).toHaveCount(0)
-  await expect(destination).toBeDisabled()
+  await expect(destination).toBeEnabled()
   await expect(destination.locator("option:checked")).toHaveText("Don't sync")
   const checkingMore = page.getByText("Checking more folders…", { exact: true })
   const footer = page.locator(".cloud-folder-footer")
@@ -1321,10 +1321,11 @@ test("onboarding keeps a known folder destination visible during continuation", 
     path: testInfo.outputPath("onboarding-rechecking-destination-light.png"),
     animations: "disabled",
   })
+  await destination.selectOption({ label: "Personal" })
+  await expect(page.getByRole("button", { name: "Start syncing" })).toBeEnabled()
   await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:finish-folders")))
   await expect(destination).toBeEnabled()
-  await expect(destination.locator("option:checked")).toHaveText("Don't sync")
-  await destination.selectOption({ label: "Personal" })
+  await expect(destination.locator("option:checked")).toHaveText("Personal")
   await expect(count).toBeVisible()
   await expect(footer.getByText("1 folder selected")).toBeVisible()
   await expect(footer.getByText("More folders may be available.")).toHaveCount(0)
@@ -1355,6 +1356,40 @@ for (const theme of ["light", "dark"] as const) {
     })
   })
 }
+
+test("folder recheck keeps the destination usable with a mouse and keyboard", async ({
+  page,
+}) => {
+  await openCloud(page, "native-preview&pausedFolderCheck=1&recheckFolderDetails=1", "dark")
+  const checkMore = page.getByRole("button", { name: "Check more folders" })
+  await expect(checkMore).toBeEnabled()
+  const destinations = page.getByRole("combobox", { name: /Sync destination for/ })
+  await expect(destinations.first()).toHaveAccessibleName(/Sync destination for Website/)
+  const destination = page.getByRole("combobox", { name: /Sync destination for Studio/ })
+  await destination.selectOption({ label: "Personal" })
+  await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:recheck-folders")))
+  await checkMore.click()
+  await destination.click()
+  await expect(page.getByText("Checking folder details…")).toBeVisible()
+  await expect(destination).toBeFocused()
+  await page.keyboard.press("Escape")
+  await page.keyboard.press("Tab")
+  await expect(destination).not.toBeFocused()
+  await page.keyboard.press("Shift+Tab")
+  await expect(destination).toBeFocused()
+  await destination.selectOption({ label: "Design Studio" })
+  await expect(destination.locator("option:checked")).toHaveText("Design Studio")
+  const start = page.getByRole("button", { name: "Start syncing" })
+  await expect(start).toBeDisabled()
+  const otherDestination = page.getByRole("combobox", { name: /Sync destination for Website/ })
+  await otherDestination.focus()
+  await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:finish-folders")))
+  await expect(page.getByText("Checking folder details…")).toHaveCount(0)
+  await expect(destinations.first()).toHaveAccessibleName(/Sync destination for Studio/)
+  await expect(otherDestination).toBeFocused()
+  await expect(destination.locator("option:checked")).toHaveText("Design Studio")
+  await expect(start).toBeEnabled()
+})
 
 for (const theme of ["light", "dark"] as const) {
   test(`local tool setup settles live without claiming vendor readiness in ${theme}`, async ({

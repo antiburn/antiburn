@@ -2128,6 +2128,10 @@ names truncate on one line and retain their full names in the option and tooltip
 Settings shows a plain checking label in the destination column until the first result.
 A verified or saved picker keeps its label during a recheck. Local-only rows provide a
 reason on hover and keyboard focus.
+In onboarding, a folder that awaits another check keeps its destination picker
+editable. The folder byline shows verification status. Start waits for selected
+folders to pass verification. If the verified folder paths change, show a prompt
+to choose again. Show a status in place of the picker when a folder is unavailable.
 The folder footer has no separator. Hidden windows pause Cloud entrances;
 reduced motion shows all text immediately. Verified identity advances automatically after the prototype’s identity handoff delay; hidden windows suspend the delay.
 

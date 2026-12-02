@@ -746,6 +746,16 @@ function repositoryGroupIds(groups: readonly CloudProjectGroup[]) {
   return groups.filter((group) => group.repositoryWide).map(({ id }) => id)
 }
 
+type ProjectConfirmation = [
+  id: string,
+  environment: string,
+  path: string,
+  groupingComplete: boolean,
+  repositoryWide: boolean,
+  folderPaths: string[],
+  selections: string[],
+]
+
 /** Fence one Settings confirmation even while its group is excluded from Start. */
 export function projectConfirmationKey(
   group: DesktopCloudProjectGroup,
@@ -759,7 +769,32 @@ export function projectConfirmationKey(
     group.repositoryWide === true,
     [...group.folderPaths].sort(),
     selections.map(exactProjectKey).sort(),
-  ])
+  ] satisfies ProjectConfirmation)
+}
+
+/** Check whether unread pages can still restore the previous folder scope. */
+export function projectConfirmationMayBeIncomplete(currentKey: string, previousKey: string) {
+  const [id, environment, path, complete, repository, folders, selections] = JSON.parse(
+    currentKey,
+  ) as ProjectConfirmation
+  const [
+    previousId,
+    previousEnvironment,
+    previousPath,
+    previousComplete,
+    previousRepository,
+    previousFolders,
+    previousSelections,
+  ] = JSON.parse(previousKey) as ProjectConfirmation
+  return (
+    id === previousId &&
+    environment === previousEnvironment &&
+    complete === previousComplete &&
+    repository === previousRepository &&
+    (path === previousPath || !folders.includes(previousPath)) &&
+    folders.every((folder) => previousFolders.includes(folder)) &&
+    selections.every((selection) => previousSelections.includes(selection))
+  )
 }
 
 /** Keep only saved Personal bindings eligible for source recovery. */
@@ -860,7 +895,8 @@ export function projectSyncChoices(
     Object.keys(snapshot.teamStatuses ?? {}).length > 0
   const choicesForStart = { ...snapshot.projects?.choices }
   for (const group of snapshot.projects?.groups ?? []) {
-    if (group.discoveryStale) delete choicesForStart[group.id]
+    if (group.pendingConfirmationKey) choicesForStart[group.id] = false
+    else if (group.discoveryStale) delete choicesForStart[group.id]
     else if (hasSavedProject(group.id) || (explicitOnly && !targets[group.id]))
       choicesForStart[group.id] = false
   }

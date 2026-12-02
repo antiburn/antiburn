@@ -66,11 +66,16 @@ export interface CloudProjectGroup {
   groupingComplete?: boolean
   /** This row was outside the refreshed page chain. It cannot add permission. */
   discoveryStale?: boolean
+  /** The complete result no longer includes this previously visible folder. */
+  discoveryMissing?: boolean
   captureSupported?: boolean
   /** Agents with sessions indexed for this group. */
   indexedAgents?: readonly string[]
   /** The previous read verified capture for this group. */
   previouslyEligible?: boolean
+  /** Bind a local destination draft while the current read checks this row. */
+  pendingConfirmationKey?: string
+  destinationNeedsReview?: boolean
   /** Freeze this group's exact paths and source bindings, including when unchecked. */
   confirmationKey?: string
 }

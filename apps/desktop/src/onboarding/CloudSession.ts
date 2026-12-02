@@ -52,6 +52,7 @@ import {
   ongoingDestination,
   projectBinding,
   projectConfirmationKey,
+  projectConfirmationMayBeIncomplete,
   projectSelectionKey,
   projectSyncChoices,
   retryTarget,
@@ -110,7 +111,6 @@ export class CloudSession {
   private accountRead: AbortController | undefined
   private workspaceRead: AbortController | undefined
   private projectPages: ProjectPages | undefined
-  private previewPages: ProjectPages | undefined
   private discoveryChoices = new Map<string, string>()
   private suggestedProjectIds = new Set<string>()
   private readonly projectReader: CloudProjectReader
@@ -280,7 +280,6 @@ export class CloudSession {
     const setupFailed = !!value.setupError && !this.snapshot.cloud.setupError
     if (resetProjects || sourcesChanged || setupFailed) {
       this.projectReader.abort()
-      this.previewPages = undefined
       for (const id of this.discoveryChoices.keys()) {
         delete this.projectChoices[id]
         delete this.projectTargets[id]
@@ -643,40 +642,114 @@ export class CloudSession {
   ) {
     const provisional = state === "provisional"
     const preview = state === "preview"
-    if (preview) this.previewPages = pages
-    else if (!provisional) this.projectPages = pages
+    if (!preview && !provisional) this.projectPages = pages
     const listing = this.projectReader.viewProjects(pages, provisional, state === "paused")
     const { hasMore } = listing
+    const prior = this.snapshot.projects
     const keepPrevious =
-      !this.snapshot.projects?.scopeInvalid && (state !== undefined || hasMore || pages.partial)
+      !prior?.scopeInvalid && (state !== undefined || hasMore || pages.partial)
     const groups = listing.groups
-    if (keepPrevious) {
-      const current = new Map(groups.map((group) => [group.id, group]))
-      for (const previous of this.snapshot.projects?.groups ?? []) {
+    const keepOnboardingPicker =
+      this.onboardingProjectPicker &&
+      !provisional &&
+      !prior?.scopeInvalid &&
+      (prior?.loaded || prior?.preview)
+    if (prior && (keepPrevious || keepOnboardingPicker)) {
+      const indexes = new Map(groups.map(({ id }, index) => [id, index]))
+      for (const previous of prior.groups) {
         if (!previous.captureSupported && !previous.previouslyEligible) continue
-        const next = current.get(previous.id)
-        if (next?.captureSupported) continue
-        if (next) next.previouslyEligible = true
-        else
-          groups.push({
-            ...previous,
-            captureSupported: false,
-            discoveryStale: true,
-            previouslyEligible: true,
-          })
+        const index = indexes.get(previous.id)
+        const next = index === undefined ? undefined : groups[index]
+        if (next?.captureSupported) {
+          if (keepOnboardingPicker && previous.destinationNeedsReview)
+            next.destinationNeedsReview = true
+          continue
+        }
+        if (!keepOnboardingPicker) {
+          if (next) next.previouslyEligible = true
+          else {
+            const retained = {
+              ...previous,
+              captureSupported: false,
+              discoveryStale: true,
+              previouslyEligible: true,
+            }
+            delete retained.pendingConfirmationKey
+            groups.push(retained)
+          }
+          continue
+        }
+        const key =
+          previous.pendingConfirmationKey ??
+          (previous.captureSupported ? previous.confirmationKey : undefined)
+        const row: CloudProjectGroup = {
+          ...(next ?? previous),
+          captureSupported: false,
+          previouslyEligible: true,
+        }
+        delete row.pendingConfirmationKey
+        if (keepPrevious && key) {
+          row.name = previous.name
+          row.path = previous.path
+          row.sessionCount = null
+          row.discoveryStale = true
+          row.pendingConfirmationKey = key
+          delete row.confirmationKey
+        } else if (!keepPrevious) {
+          row.discoveryStale = false
+          row.discoveryMissing = !next
+        }
+        if (index === undefined) groups.push(row)
+        else groups[index] = row
       }
     }
-    if (!provisional && !preview && !hasMore && state === undefined) {
+    if (!provisional && !preview) {
+      const inventorySettled = !hasMore && state === undefined
+      const inventoryIncomplete = hasMore || pages.partial
+      const groupsById = new Map(groups.map((group) => [group.id, group]))
+      const priorGroupsById = new Map(prior?.groups.map((group) => [group.id, group]))
       for (const [id, binding] of this.discoveryChoices) {
-        const group = pages.groups.find((item) => item.id === id)
-        if (group?.captureSupported && this.projectConfirmationKey(group) === binding) continue
+        const group = groupsById.get(id)
+        if (group?.captureSupported) {
+          if (group.confirmationKey === binding) continue
+          if (
+            inventoryIncomplete &&
+            group.confirmationKey &&
+            projectConfirmationMayBeIncomplete(group.confirmationKey, binding)
+          ) {
+            const previous = priorGroupsById.get(id)
+            if (previous) {
+              group.path = previous.path
+              group.name = previous.name
+            }
+            group.captureSupported = false
+            group.previouslyEligible = true
+            group.discoveryStale = true
+            group.sessionCount = null
+            group.pendingConfirmationKey = binding
+            delete group.confirmationKey
+            continue
+          }
+        } else if (!inventorySettled || group?.pendingConfirmationKey) {
+          continue
+        }
         this.discoveryChoices.delete(id)
         delete this.projectTargets[id]
-        if (group) this.projectChoices[id] = false
-        else delete this.projectChoices[id]
+        if (this.suggestedProjectIds.has(id)) {
+          this.suggestedProjectIds = new Set(this.suggestedProjectIds)
+          this.suggestedProjectIds.delete(id)
+        }
+        if (group) {
+          this.projectChoices[id] = false
+          if (group.captureSupported) group.destinationNeedsReview = true
+        } else delete this.projectChoices[id]
       }
-      this.previewPages = undefined
-      if (this.port.ongoing?.previewGroups && this.onboardingProjectPicker && !pages.partial) {
+      if (
+        inventorySettled &&
+        this.port.ongoing?.previewGroups &&
+        this.onboardingProjectPicker &&
+        !pages.partial
+      ) {
         const suggested = new Set<string>()
         const previousSuggestions = this.suggestedProjectIds
         const savedChoices = [
@@ -777,8 +850,8 @@ export class CloudSession {
   get onboardingSelectionNeedsReview() {
     const projects = this.snapshot.projects
     return Object.keys(this.projectTargets).some((id) => {
-      if (this.hasSavedProject(id)) return false
-      const group = projects?.groups.find((item) => item.id === id)
+      if (!projects?.choices[id] || this.hasSavedProject(id)) return false
+      const group = projects.groups.find((item) => item.id === id)
       const staged = this.discoveryChoices.get(id)
       return (
         !group?.captureSupported ||
@@ -808,30 +881,27 @@ export class CloudSession {
     const projects = this.snapshot.projects
     const group = projects?.groups.find((item) => item.id === id)
     const binding = this.projectBinding()
+    const pendingKey = settings ? undefined : group?.pendingConfirmationKey
     if (
       !binding ||
       !projects ||
+      projects.scopeInvalid ||
       (!projects.preview && !this.projectReader.canUseChoices) ||
       !!projects.error ||
       this.snapshot.busy ||
       !group ||
       (selected &&
-        (!group.captureSupported ||
+        ((!group.captureSupported && !pendingKey) ||
           this.hasSavedProject(id, settings) ||
           (target &&
             target !== binding.destinationId &&
             !projects.workspaces?.some(({ id, kind }) => id === target && kind === "team"))))
     )
       return
-    if (!settings) this.discoveryChoices.delete(id)
-    if (!settings && selected && target) {
-      const pages = projects.preview ? this.previewPages : this.projectPages
-      const row = pages?.groups.find((item) => item.id === id)
-      if (row && pages)
-        this.discoveryChoices.set(
-          id,
-          projectConfirmationKey(row, supportedProjectSelections(row, pages.sources)),
-        )
+    if (!settings) {
+      const key = pendingKey ?? group.confirmationKey
+      if (selected && target && key) this.discoveryChoices.set(id, key)
+      else this.discoveryChoices.delete(id)
     }
     this.invalidateContentConfirmation()
     if (this.suggestedProjectIds.has(id)) {
@@ -846,6 +916,11 @@ export class CloudSession {
     this.publish({
       projects: {
         ...projects,
+        groups: group.destinationNeedsReview
+          ? projects.groups.map((row) =>
+              row === group ? { ...row, destinationNeedsReview: false } : row,
+            )
+          : projects.groups,
         choices,
         targets: this.projectTargets,
         suggestedProjectIds: this.suggestedProjectIds,

@@ -25,7 +25,11 @@ import {
 } from "./CloudOnboardingFolders"
 import { changeFolderWithFocus } from "./cloudFolderFocus"
 import { cloudCaptureUnsupported, cloudDiscoveryRetryMessage } from "./cloudProjectScope"
-import { cloudAccountCleanupPending, cloudSignOutBeforeSignIn } from "./cloudSessionState"
+import {
+  cloudAccountCleanupPending,
+  cloudSignOutBeforeSignIn,
+  teamFoldersToConfirm,
+} from "./cloudSessionState"
 import "./onboarding.css"
 import "../styles/session-rows.css"
 import "./cloud.css"
@@ -184,12 +188,16 @@ export function CloudOnboarding({
   const selectableGroups = projects?.groups.filter((group) => group.captureSupported) ?? []
   const visibleGroups =
     projects?.groups.filter((group) => group.captureSupported || group.previouslyEligible) ?? []
-  const checkingDestinations =
-    !!projects && !projects.preview && (projects.loading || projects.retrying === true)
-  const selectedProjects = selectableGroups.filter(
-    (group) => !savedDestinations.has(group.id) && projects?.choices[group.id] === true,
+  const selectedProjects = visibleGroups.filter(
+    (group) =>
+      (group.captureSupported || group.pendingConfirmationKey) &&
+      !savedDestinations.has(group.id) &&
+      projects?.choices[group.id] === true,
   )
   const selectedFolders = selectedProjects.length
+  const selectedFoldersNeedCheck = selectedProjects.some(
+    (group) => group.pendingConfirmationKey,
+  )
   const selectionNeedsReview = session.onboardingSelectionNeedsReview
   const needsWorkspaceChoice = selectedProjects.some((group) => !projects?.targets?.[group.id])
   const selectedWorkspaceIds = [
@@ -203,15 +211,10 @@ export function CloudOnboarding({
   const workspaceUnavailable = selectedWorkspaceIds.some(
     (id) => !workspaces.some((workspace) => workspace.id === id),
   )
-  const workspaceNote = workspaceUnavailable
-    ? "A selected workspace can’t receive uploads. Choose another destination or Don't sync."
-    : selectionNeedsReview
-      ? "Review the destination for any folder whose check changed."
-      : needsWorkspaceChoice
-        ? "Choose a workspace or Don't sync for each marked folder before starting."
-        : hasWorkspaceChoice
-          ? "Each folder uploads only to its selected workspace."
-          : null
+  const workspaceNeedsReview = selectedWorkspaceIds.some((id) =>
+    teamFoldersToConfirm(value, id),
+  )
+  const uploadStatusUnknown = cloudUploadStatusUnknown(value.ongoing)
   const showWorkspaceNote = projects?.loaded && !projects.error
   const folderDiscoveryFailed =
     !!projects?.error ||
@@ -231,7 +234,10 @@ export function CloudOnboarding({
     !projects.hasMore &&
     !projects.partial &&
     projects.groups.some(
-      (group) => group.captureSupported === false && !cloudFolderLocalOnlyReason(group),
+      (group) =>
+        group.captureSupported === false &&
+        !group.discoveryMissing &&
+        !cloudFolderLocalOnlyReason(group),
     )
   const folderMessage =
     error ??
@@ -268,7 +274,32 @@ export function CloudOnboarding({
       (projects.hasMore && !!projects.paging))
   const canRetryFolderCheck =
     !checkingFolders &&
-    (projects?.error || folderInventoryPaused || emptyPartialListing || value.cloud.setupError)
+    (projects?.error ||
+      folderInventoryPaused ||
+      emptyPartialListing ||
+      (projects?.loaded &&
+        !projects.loading &&
+        !projects.retrying &&
+        (uploadStatusUnknown || (!projects.hasMore && selectedFoldersNeedCheck))) ||
+      value.cloud.setupError)
+  const syncBlocker = uploadStatusUnknown
+    ? "Couldn’t check saved uploads."
+    : workspaceUnavailable
+      ? "A selected workspace can’t receive uploads. Choose another destination or Don’t sync."
+      : workspaceNeedsReview
+        ? "Review saved folders for the selected Team in Settings, or choose another destination."
+        : selectedFoldersNeedCheck
+          ? checkingFolders
+            ? "Checking selected folders. Choose Don’t sync to skip them."
+            : "Selected folders need another check. Retry the folder check or choose Don’t sync."
+          : selectionNeedsReview
+            ? "Review the destination for any folder whose check changed."
+            : needsWorkspaceChoice
+              ? "Choose a workspace or Don’t sync for each marked folder before starting."
+              : null
+  const workspaceNote =
+    syncBlocker ??
+    (hasWorkspaceChoice ? "Each folder uploads only to its selected workspace." : null)
   const selectableFolders = selectableGroups.length
   const folderStatus = useRef<HTMLSpanElement>(null)
   const [inlineStatusVisible, setInlineStatusVisible] = useState(true)
@@ -504,7 +535,11 @@ export function CloudOnboarding({
             </p>
           </header>
           {showWorkspaceNote && workspaceNote && (
-            <p id="cloud-workspace-note" className="sr-only">
+            <p
+              id="cloud-workspace-note"
+              role={syncBlocker ? "status" : undefined}
+              className={syncBlocker ? "type-callout text-onboarding-muted" : "sr-only"}
+            >
               {workspaceNote}
             </p>
           )}
@@ -522,8 +557,7 @@ export function CloudOnboarding({
               choices={projects.choices}
               disabled={
                 disabled ||
-                (checkingDestinations &&
-                  (!session.usesContinuousFolderDiscovery || projects.loading)) ||
+                (projects.loading && !projects.preview) ||
                 (!projects.loaded && !projects.preview) ||
                 !!projects.scopeInvalid ||
                 !!projects.error ||
@@ -827,12 +861,13 @@ export function CloudOnboarding({
                     value.cloud.destination?.kind !== "personal" ||
                     !value.cloud.destination.id ||
                     !projects?.loaded ||
-                    cloudUploadStatusUnknown(value.ongoing) ||
+                    uploadStatusUnknown ||
                     projects.loading ||
                     projects.scopeInvalid ||
                     !!projects.error ||
                     needsWorkspaceChoice ||
                     workspaceUnavailable ||
+                    workspaceNeedsReview ||
                     selectionNeedsReview ||
                     selectedFolders === 0
                   }
