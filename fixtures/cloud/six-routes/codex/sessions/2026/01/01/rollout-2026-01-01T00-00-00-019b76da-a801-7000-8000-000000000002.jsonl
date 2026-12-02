@@ -1,0 +1,3 @@
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"session_meta","payload":{"id":"019b76da-a801-7000-8000-000000000002","timestamp":"2026-01-01T00:00:00.000Z","cwd":"__SYNTHETIC_PROJECT__","originator":"synthetic","cli_version":"0.0.0-synthetic","source":"cli","model_provider":"synthetic"}}
+{"timestamp":"2026-01-01T00:00:01.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Synthetic request."}]}}
+{"timestamp":"2026-01-01T00:00:02.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Synthetic response."}]}}

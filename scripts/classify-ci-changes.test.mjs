@@ -152,6 +152,8 @@ test("routes capture inputs to capture and shell checks", () => {
     "fixtures/cloud/cursor/ide-chunked.sql",
     "fixtures/cloud/cursor/ide-global.sql",
     "fixtures/cloud/cursor/ide-workspace.sql",
+    "fixtures/cloud/six-routes/pi/session.jsonl",
+    "fixtures/cloud/six-routes/cursor-ide/workspace.sql",
     "fixtures/cloud/opencode/manifest.json",
     "fixtures/cloud/opencode/current.sql",
     "fixtures/cloud/opencode/earlier.sql",
