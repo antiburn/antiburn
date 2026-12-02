@@ -28,9 +28,10 @@ pub(crate) struct SessionDocument {
     #[serde(skip_serializing_if = "Option::is_none")]
     workspace_id: Option<String>,
     session_id: String,
-    /// The service's display title. The recorded title stays in the document header.
+    /// Local documents omit this field. Cloud documents require a string or explicit null.
+    #[cfg_attr(feature = "cloud", serde(deserialize_with = "read_cloud_title"))]
     #[serde(skip_serializing_if = "Option::is_none")]
-    title: Option<String>,
+    title: Option<Option<String>>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     environment_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -38,6 +39,13 @@ pub(crate) struct SessionDocument {
     #[serde(skip_serializing_if = "Option::is_none")]
     stale: Option<bool>,
     document: Document,
+}
+
+#[cfg(feature = "cloud")]
+fn read_cloud_title<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(decoder).map(Some)
 }
 
 #[derive(Serialize, PartialEq, Eq)]
@@ -401,7 +409,8 @@ impl SessionDocument {
         write_escaped_text(
             output,
             self.title
-                .as_deref()
+                .as_ref()
+                .and_then(Option::as_deref)
                 .or(header.title.as_deref())
                 .unwrap_or("Untitled session"),
         )?;

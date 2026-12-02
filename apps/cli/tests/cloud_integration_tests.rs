@@ -694,6 +694,7 @@ fn document(session: &str, text: &str) -> Value {
     json!({
         "schema_version": 1,
         "source": "cloud",
+        "title": null,
         "workspace_id": WORKSPACE,
         "session_id": session,
         "revision": REVISION,
@@ -1338,9 +1339,7 @@ fn a_list_hit_selects_the_document_and_revision_used_for_a_citation() {
         let list = json!({"items":[{"session_id":SESSION,"title":title,"revision":REVISION}]});
         let hit = &list["items"][0];
         let mut body = document(SESSION, "Quoted synthetic evidence.");
-        if let Some(title) = title {
-            body["title"] = json!(title);
-        }
+        body["title"] = json!(title);
         body["document"]["header"]["title"] = json!("Recorded title");
         let (origin, server) = serve(http("200 OK", &body.to_string()));
         let result = read_success(Fixture::new(&origin).run(&[
@@ -1356,13 +1355,36 @@ fn a_list_hit_selects_the_document_and_revision_used_for_a_citation() {
         assert_cloud_request(server, &format!("{list_path}/{SESSION}/document"));
         assert_eq!(result["revision"], REVISION);
         assert_eq!(result["session_id"], SESSION);
-        assert_eq!(result.get("title").and_then(Value::as_str), title);
+        assert_eq!(result.get("title"), Some(&json!(title)));
         assert_eq!(result["document"]["header"]["title"], "Recorded title");
         let message = &result["document"]["messages"][0];
         assert_eq!(message["id"], "message:1");
         assert_eq!(message["parts"][0]["id"], "part:1");
         assert_eq!(message["parts"][0]["text"], "Quoted synthetic evidence.");
     }
+}
+
+#[test]
+fn a_document_with_only_the_legacy_display_title_cannot_supply_a_citation() {
+    let mut body = document(SESSION, "Unusable evidence.");
+    body.as_object_mut().unwrap().remove("title");
+    body["display_title"] = json!("Legacy title");
+    let (origin, server) = serve(http("200 OK", &body.to_string()));
+    assert_private_error(
+        Fixture::new(&origin).run(&[
+            "get",
+            SESSION,
+            "--source",
+            "cloud",
+            "--matched-revision",
+            REVISION,
+        ]),
+        "invalid response",
+    );
+    assert_cloud_request(
+        server,
+        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document"),
+    );
 }
 
 #[test]
