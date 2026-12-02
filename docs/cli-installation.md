@@ -347,6 +347,18 @@ The test installs the debug skill in a temporary OpenCode profile. It removes th
 installed CLI entry point, repairs it, then runs the skill's local search and get
 examples with an empty PATH. Both commands use a synthetic session.
 
+To test a POSIX terminal upgrade, stage a different native CLI payload in a
+second directory with `node scripts/build-cli-sidecar.mjs --target <triple> --output
+<directory>`. Set `ANTIBURN_TEST_PREVIOUS_CLI_PAYLOAD` to that directory, then run:
+
+```sh
+cargo nextest run --manifest-path apps/desktop/src-tauri/Cargo.toml --lib --run-ignored only -E 'test(new_terminal_uses_the_installed_command)'
+```
+
+The test installs the previous payload, upgrades it to the current payload,
+and repeats Repair. It opens a new Bash shell for each step and checks the
+release and debug command names in separate temporary homes.
+
 The ignored runtime test
 `native_payload_installs_repairs_and_runs_after_bundle_removal` can run
 locally after generating a native payload. It copies into a temporary root,
