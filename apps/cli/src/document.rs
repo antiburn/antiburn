@@ -410,8 +410,7 @@ impl SessionDocument {
             output,
             self.title
                 .as_ref()
-                .and_then(Option::as_deref)
-                .or(header.title.as_deref())
+                .map_or(header.title.as_deref(), Option::as_deref)
                 .unwrap_or("Untitled session"),
         )?;
         output.write_all(b"\nSession ")?;

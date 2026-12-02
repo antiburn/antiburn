@@ -824,7 +824,8 @@ fn reads_a_document_at_the_wire_size_limit() {
 fn displays_document_status_and_escapes_text() {
     let mut body = document(SESSION, "Synthetic reply.\x1b[2J");
     body["environment_key"] = json!("synthetic-cloud-environment");
-    body["document"]["header"]["title"] = json!("Synthetic title\nsecond line");
+    body["title"] = json!("Synthetic title\nsecond line");
+    body["document"]["header"]["title"] = json!("Recorded title");
     body["document"]["coverage"]["source"] = json!("partial");
     let (origin, server) = serve(http("200 OK", &body.to_string()));
     let fixture = Fixture::new(&origin);
@@ -845,6 +846,27 @@ fn displays_document_status_and_escapes_text() {
     assert!(text.contains("Document projection is partial."));
     assert!(text.contains("Assistant: \"Synthetic reply.\\u{1b}[2J\""));
     assert!(!text.contains('\x1b'));
+    assert_cloud_request(
+        server,
+        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document"),
+    );
+}
+
+#[test]
+fn an_unknown_cloud_display_title_does_not_fall_back_to_the_recorded_header() {
+    let mut body = document(SESSION, "Synthetic reply.");
+    body["document"]["header"]["title"] = json!("Recorded title");
+    let (origin, server) = serve(http("200 OK", &body.to_string()));
+    let fixture = Fixture::new(&origin);
+    let output = fixture.run_connected(
+        fixture
+            .command()
+            .args(["get", SESSION, "--source", "cloud"]),
+    );
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.starts_with("Untitled session\n"));
+    assert!(!text.contains("Recorded title"));
     assert_cloud_request(
         server,
         &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document"),
