@@ -21,7 +21,10 @@ version and refuses the release if there is none.
 
 ### Added
 
-- Replace the active scan roots in one write with `paths::scan_roots::replace_scan_roots`.
+- `paths::scan_roots::replace_scan_roots` saves a new list in one write and drops
+  any existing roots omitted from the input. It silently skips empty paths,
+  `/`, the home directory, and duplicates after normalization. It assigns a new
+  `added_at` timestamp to every saved root, including retained paths.
 - Query a Git checkout's unique origin URL and registered worktree paths independently.
 
 ### Changed
