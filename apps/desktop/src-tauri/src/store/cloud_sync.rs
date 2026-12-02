@@ -17,7 +17,8 @@ use std::{
 
 /// Full session content and ongoing capture require a separate explicit confirmation.
 pub(crate) const ONGOING_CONSENT_VERSION: &str = "desktop-project-sync-v1";
-/// Bound active jobs across all accounts, including fenced and interrupted work.
+/// Bound active jobs across accounts, including fenced and interrupted work.
+/// Keep completed jobs, accepted fingerprints, and suppressions after this queue drains.
 pub(crate) const MAX_ACTIVE_JOBS: usize = 128;
 /// Keep frozen routing evidence within the existing job and discovery budgets.
 pub(crate) const MAX_RECORDED_PROJECT_PATH_BYTES: usize = 8192;
@@ -27,8 +28,6 @@ pub(crate) const MAX_SYNC_SOURCE_ROOTS: usize = 100;
 pub(crate) const MAX_SYNC_PROJECT_PATHS: usize = 100;
 /// Bound exact provider-root and project-directory pairs in a saved policy.
 pub(crate) const MAX_SYNC_PROJECT_BINDINGS: usize = 512;
-const MAX_SOURCES: u64 = 16_384;
-const MAX_JOBS: u64 = 32_768;
 
 type PolicyBinding<'a> = (
     &'a str,
@@ -1855,9 +1854,6 @@ impl Store {
             }
         }
         ensure!(active < MAX_ACTIVE_JOBS, "Cloud queue is full");
-        let count: u64 =
-            transaction.query_row("SELECT count(*) FROM cloud_sync_job", [], |row| row.get(0))?;
-        ensure!(count < MAX_JOBS, "Cloud job storage is full");
         let job = Job {
             identity,
             resource_origin: policy.resource_origin.clone(),
@@ -2030,14 +2026,6 @@ impl Store {
                 .is_none_or(|source| source.resource_origin == job.resource_origin),
             "Cloud source service changed"
         );
-        let count: u64 =
-            transaction.query_row("SELECT count(*) FROM cloud_sync_source", [], |row| {
-                row.get(0)
-            })?;
-        ensure!(
-            previous.is_some() || count < MAX_SOURCES,
-            "Cloud source storage is full"
-        );
         let mut source = previous.unwrap_or(SourceState {
             resource_origin: job.resource_origin.clone(),
             fingerprint: None,
@@ -2101,14 +2089,6 @@ impl Store {
                 .as_ref()
                 .is_none_or(|source| source.resource_origin == job.resource_origin),
             "Cloud accepted source service changed"
-        );
-        let count: u64 =
-            transaction.query_row("SELECT count(*) FROM cloud_sync_source", [], |row| {
-                row.get(0)
-            })?;
-        ensure!(
-            previous.is_some() || count < MAX_SOURCES,
-            "Cloud source storage is full"
         );
         let source = SourceState {
             resource_origin: job.resource_origin.clone(),
