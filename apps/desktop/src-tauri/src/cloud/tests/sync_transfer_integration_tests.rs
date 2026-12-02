@@ -79,7 +79,7 @@ fn cloud_scheduler_backfill_transfer_survives_integrity_verification_and_retry()
     let grant_id = fixture.engine.session().unwrap().grant_id.clone();
     let retried = fixture
         .runner
-        .retry_status(&BTreeSet::new(), &grant_id, |_, _| Ok(pending))
+        .retry_status(&SavedRetries::default(), &grant_id, |_, _| Ok(pending))
         .unwrap();
     assert_eq!(transfer(&retried), expected);
     fixture.service.mode.store(READY, Ordering::Release);

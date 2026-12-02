@@ -36,6 +36,15 @@ impl Runner {
         self.codex_retention_retries
             .retain(|id, _| entries.iter().any(|entry| entry.identity.capture_id == *id));
         let now = Instant::now();
+        if self
+            .codex_retention_sync_retry
+            .is_none_or(|until| until <= now)
+        {
+            self.codex_retention_sync_retry = spool.sync_codex_exclusions().err().map(|error| {
+                tracing::warn!(event = "cloud_codex_retention_sync_deferred", failure = ?error);
+                now + RESERVATION_RETRY_DELAY
+            });
+        }
         entries.retain(|entry| {
             let identity = &entry.identity;
             if entry.state == CaptureState::Accepted
@@ -238,6 +247,12 @@ pub(super) fn check_job_codex_state(
     }
 }
 
+#[derive(Debug, Default)]
+pub(super) struct SavedRetries {
+    pub(super) capture_ids: BTreeSet<String>,
+    pub(super) excluded_sources: Vec<String>,
+}
+
 /// Apply an explicit Retry without changing saved upload bytes. A record without
 /// a reservation is before payload capture. Keep every later interrupted record.
 /// Recovery intent survives a crash between spool cancellation and the terminal
@@ -247,7 +262,7 @@ pub(super) fn retry_saved_jobs(
     spool: &mut Spool,
     policy: &Policy,
     current: &dyn Fn() -> bool,
-) -> Result<BTreeSet<String>, String> {
+) -> Result<SavedRetries, String> {
     if policy.paused {
         return Err("Confirm the changed Cloud folders before retrying saved work.".into());
     }
@@ -258,7 +273,7 @@ pub(super) fn retry_saved_jobs(
     let entries = spool
         .entries()
         .map_err(|_| "Could not read saved captures.")?;
-    let mut retried = BTreeSet::new();
+    let mut retried = SavedRetries::default();
     let mut codex_problem = None;
     for mut job in store
         .cloud_sync_jobs(&policy.account_id, &policy.destination_id, origin)
@@ -289,7 +304,7 @@ pub(super) fn retry_saved_jobs(
                     store
                         .defer_cloud_sync_local_capture(&job, super::now())
                         .map_err(|_| "Could not save verified Codex capture eligibility.")?;
-                    retried.insert(job.identity.capture_id);
+                    retried.capture_ids.insert(job.identity.capture_id);
                 }
                 Ok(()) if empty => {
                     store
@@ -297,19 +312,20 @@ pub(super) fn retry_saved_jobs(
                         .map_err(|_| "Could not save capture recovery intent.")?;
                     job.state = JobState::Recovering;
                     finish_empty_recovery(store, spool, &job, entry)?;
-                    retried.insert(job.identity.capture_id);
+                    retried.capture_ids.insert(job.identity.capture_id);
                 }
                 Ok(()) => {
                     store
                         .set_cloud_sync_job_state(&job, JobState::Queued)
                         .map_err(|_| "Could not save verified Codex capture eligibility.")?;
-                    retried.insert(job.identity.capture_id);
+                    retried.capture_ids.insert(job.identity.capture_id);
                 }
                 Err(CaptureError::SourceExcluded) => {
                     store
                         .set_cloud_sync_job_state(&job, JobState::CodexExcluded)
                         .map_err(|_| "Could not save Codex capture eligibility.")?;
-                    retried.insert(job.identity.capture_id);
+                    retried.excluded_sources.push(job.identity.source_id);
+                    retried.capture_ids.insert(job.identity.capture_id);
                 }
                 Err(error) => {
                     codex_problem.get_or_insert(match error {
@@ -329,17 +345,17 @@ pub(super) fn retry_saved_jobs(
                 job.state = JobState::Recovering;
             }
             finish_empty_recovery(store, spool, &job, entry)?;
-            retried.insert(job.identity.capture_id);
+            retried.capture_ids.insert(job.identity.capture_id);
         } else if action == Some(SavedRetry::Requeue) {
             store
                 .set_cloud_sync_job_state(&job, JobState::Queued)
                 .map_err(|_| "Could not retry saved capture state.")?;
-            retried.insert(job.identity.capture_id);
+            retried.capture_ids.insert(job.identity.capture_id);
         } else if action == Some(SavedRetry::ClearDelay) {
-            retried.insert(job.identity.capture_id);
+            retried.capture_ids.insert(job.identity.capture_id);
         }
     }
-    if retried.is_empty()
+    if retried.capture_ids.is_empty()
         && let Some(problem) = codex_problem
     {
         return Err(problem.into());

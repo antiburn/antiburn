@@ -72,9 +72,9 @@ pub(super) use discovery::{discover_root_page, metadata_limits, source_observati
 use folder_move::{verify_project_move, verify_project_move_to_new_policy};
 use project_directories::{exact_project_directories, validate_project_directories};
 use saved_captures::{
-    SavedRetry, check_job_codex_state, check_saved_codex_eligibility, empty_preparation,
-    finish_empty_recovery, read_upload_codex_thread, restore_jobs, retry_saved_jobs,
-    saved_job_paths_allowed, saved_retry, waiting_project_directories,
+    SavedRetries, SavedRetry, check_job_codex_state, check_saved_codex_eligibility,
+    empty_preparation, finish_empty_recovery, read_upload_codex_thread, restore_jobs,
+    retry_saved_jobs, saved_job_paths_allowed, saved_retry, waiting_project_directories,
 };
 pub(super) use scheduler_tick::start;
 use transfer_progress::{Progress, UploadTransfer, saved_transfer_progress};
@@ -272,6 +272,7 @@ struct Runner {
     retry_deadlines: BTreeMap<String, (Instant, upload::Failure)>,
     codex_state_waits: BTreeMap<String, Instant>,
     codex_retention_retries: BTreeMap<String, Instant>,
+    codex_retention_sync_retry: Option<Instant>,
     /// A successful capability lookup did not advertise this saved job's format.
     unsupported_saved_uploads: BTreeSet<String>,
     /// Rejections of both the saved request and its recovery. Stop probing a
@@ -909,11 +910,14 @@ impl Runner {
     /// Return the current backfill progress without treating Retry as a new scan.
     fn retry_status(
         &mut self,
-        saved: &BTreeSet<String>,
+        saved: &SavedRetries,
         grant_id: &str,
         read_status: impl FnOnce(State, Option<&mut Self>) -> Result<Status, String>,
     ) -> Result<Status, String> {
-        let state = self.retry(saved);
+        for source in &saved.excluded_sources {
+            self.observe_codex_exclusion(source);
+        }
+        let state = self.retry(&saved.capture_ids);
         let status = read_status(state, Some(self))?;
         Ok(self.backfill_status(status, Some(grant_id)))
     }
@@ -1510,7 +1514,6 @@ impl Runner {
             if let Err(error) = eligibility {
                 return self.hold_saved_codex(store, job, error);
             }
-            self.codex_state_waits.remove(&job.identity.capture_id);
             let origin = job
                 .resource_origin
                 .as_deref()
@@ -1749,6 +1752,7 @@ impl Runner {
                 return Ok(());
             }
             if result.is_ok() {
+                self.codex_state_waits.remove(&job.identity.capture_id);
                 self.observe_backfill_problem(&job.identity.source_id, None);
                 self.conflict_attempts.remove(&job.identity.capture_id);
                 self.retry_deadlines.remove(&job.identity.capture_id);
@@ -1893,7 +1897,6 @@ impl Runner {
                 .retain(|selection| selection.candidate.source_id() != job.identity.source_id);
             match candidate {
                 Ok(candidate) => {
-                    self.codex_state_waits.remove(&job.identity.capture_id);
                     self.candidates.push_front(Selection {
                         candidate,
                         scope: job.source_scope_id.clone(),
@@ -2502,6 +2505,9 @@ impl Runner {
             self.state = transport_state(transport.failure, &result);
             if transport.failure == Some(upload::Failure::RouteDenied) {
                 self.defer_route_denial(transport.retry_after);
+            }
+            if result.is_ok() {
+                self.codex_state_waits.remove(&job.identity.capture_id);
             }
             let codex_failure = transport.codex_failure.take();
             let capacity_refused = matches!(
@@ -4016,7 +4022,10 @@ async fn change_saved_upload_work(
             if !still_authorized() {
                 return Err("Cloud account changed. Saved work is kept.".into());
             }
-            Ok((emit_status(&app, generation, result), !retried.is_empty()))
+            Ok((
+                emit_status(&app, generation, result),
+                !retried.capture_ids.is_empty(),
+            ))
         })
         .await?;
     if retry_scheduled {

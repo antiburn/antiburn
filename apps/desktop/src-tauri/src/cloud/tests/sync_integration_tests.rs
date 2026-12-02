@@ -244,8 +244,8 @@ fn cloud_retry_rejects_a_stale_team_revision_and_only_changes_exact_saved_jobs()
     };
     // Another window reapproved the same Team after this window saw the old policy.
     assert_eq!(
-        retry_from_window(&previous.revision),
-        Err("Cloud folder choices changed. Reload before retrying saved work.".into())
+        retry_from_window(&previous.revision).unwrap_err(),
+        "Cloud folder choices changed. Reload before retrying saved work."
     );
     assert_eq!(
         store
@@ -256,7 +256,7 @@ fn cloud_retry_rejects_a_stale_team_revision_and_only_changes_exact_saved_jobs()
         JobState::Interrupted
     );
     assert_eq!(
-        retry_from_window(&team.revision).unwrap(),
+        retry_from_window(&team.revision).unwrap().capture_ids,
         BTreeSet::from([current.identity.capture_id.clone()]),
     );
     for (job, state) in [

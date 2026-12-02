@@ -74,6 +74,11 @@ fn session_progress(status: &Status) -> serde_json::Value {
     progress
 }
 
+enum CodexStateChange {
+    Exclude(PathBuf),
+    Unrecord(PathBuf),
+}
+
 struct Service {
     origin: String,
     mode: Arc<AtomicUsize>,
@@ -86,7 +91,7 @@ struct Service {
     capacity_rejections: Arc<AtomicUsize>,
     reserve_identities: Arc<Mutex<Vec<CaptureIdentity>>>,
     reserve_database: Arc<Mutex<Option<std::path::PathBuf>>>,
-    codex_exclusion_after_request: Arc<Mutex<Option<(&'static str, PathBuf)>>>,
+    codex_state_after_request: Arc<Mutex<Option<(&'static str, CodexStateChange)>>>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -106,8 +111,9 @@ impl Service {
         let capacity_rejections = Arc::new(AtomicUsize::new(0));
         let reserve_identities = Arc::new(Mutex::new(Vec::new()));
         let reserve_database = Arc::new(Mutex::new(None::<std::path::PathBuf>));
-        let codex_exclusion_after_request = Arc::new(Mutex::new(None::<(&'static str, PathBuf)>));
-        let worker_codex_exclusion = codex_exclusion_after_request.clone();
+        let codex_state_after_request =
+            Arc::new(Mutex::new(None::<(&'static str, CodexStateChange)>));
+        let worker_codex_state = codex_state_after_request.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let (worker_mode, worker_requests, worker_reserves, worker_stop) = (
             mode.clone(),
@@ -144,15 +150,21 @@ impl Service {
                 };
                 let (line, headers, body) = read_request(&mut stream);
                 worker_requests.fetch_add(1, Ordering::AcqRel);
-                let mut exclusion = worker_codex_exclusion.lock().unwrap();
-                if exclusion
+                let mut change = worker_codex_state.lock().unwrap();
+                if change
                     .as_ref()
                     .is_some_and(|(route, _)| line.contains(route))
                 {
-                    let (_, database) = exclusion.take().unwrap();
-                    exclude_codex_child(&database);
+                    match change.take().unwrap().1 {
+                        CodexStateChange::Exclude(database) => exclude_codex_child(&database),
+                        CodexStateChange::Unrecord(database) => {
+                            create_codex_state(&database)
+                                .execute("DELETE FROM threads WHERE id = ?1", [CODEX_CHILD])
+                                .unwrap();
+                        }
+                    }
                 }
-                drop(exclusion);
+                drop(change);
                 let mode = worker_mode.load(Ordering::Acquire);
                 let object = line.starts_with("PUT /object?");
                 assert_eq!(headers.contains_key("authorization"), !object);
@@ -519,7 +531,7 @@ impl Service {
             capacity_rejections,
             reserve_identities,
             reserve_database,
-            codex_exclusion_after_request,
+            codex_state_after_request,
             stop,
             worker: Some(worker),
         }
@@ -1135,13 +1147,9 @@ fn codex_reserve_rechecks_state_after_capabilities() {
     let mut fixture = Fixture::new(CODEX_AND_PI, 0);
     let root = fixture.select_codex();
     write_codex_rollout(&root, &fixture.project, CODEX_CHILD, "cli".into());
-    *fixture
-        .service
-        .codex_exclusion_after_request
-        .lock()
-        .unwrap() = Some((
+    *fixture.service.codex_state_after_request.lock().unwrap() = Some((
         "/capabilities ",
-        root.parent().unwrap().join("state_5.sqlite"),
+        CodexStateChange::Exclude(root.parent().unwrap().join("state_5.sqlite")),
     ));
 
     fixture.schedule_backfill();
@@ -1152,7 +1160,7 @@ fn codex_reserve_rechecks_state_after_capabilities() {
     assert!(
         fixture
             .service
-            .codex_exclusion_after_request
+            .codex_state_after_request
             .lock()
             .unwrap()
             .is_none()
@@ -1314,17 +1322,16 @@ fn codex_finalize_rechecks_state_after_status() {
     }
     assert_eq!(fixture.service.part_keys.lock().unwrap().len(), chunk_count);
     let route = "GET /v1/captures/";
-    *fixture
-        .service
-        .codex_exclusion_after_request
-        .lock()
-        .unwrap() = Some((route, root.parent().unwrap().join("state_5.sqlite")));
+    *fixture.service.codex_state_after_request.lock().unwrap() = Some((
+        route,
+        CodexStateChange::Exclude(root.parent().unwrap().join("state_5.sqlite")),
+    ));
 
     fixture.turn();
     assert!(
         fixture
             .service
-            .codex_exclusion_after_request
+            .codex_state_after_request
             .lock()
             .unwrap()
             .is_none()
@@ -1354,6 +1361,102 @@ fn codex_finalize_rechecks_state_after_status() {
     assert_eq!(entry.identity, job.identity);
     assert_eq!(entry.state, CaptureState::AwaitingIntegrity);
     assert!(!entry.completion_submitted);
+}
+
+#[test]
+fn codex_dispatch_wait_survives_passing_preflight_and_retry_exclusion_updates_scan() {
+    let mut fixture = Fixture::new(CODEX_AND_PI, 0);
+    let root = fixture.select_codex();
+    write_codex_rollout(&root, &fixture.project, CODEX_CHILD, "cli".into());
+    let database = root.parent().unwrap().join("state_5.sqlite");
+    let state = create_codex_state(&database);
+    let record_thread = || {
+        state
+            .execute("INSERT INTO threads VALUES (?1, 'cli')", [CODEX_CHILD])
+            .unwrap();
+    };
+    record_thread();
+    let job = fixture.stage_legacy_codex(&root, CODEX_CHILD);
+    let chunk_count = fixture.host.spool().unwrap().entries().unwrap()[0]
+        .manifest
+        .as_ref()
+        .unwrap()
+        .chunks()
+        .count();
+    for _ in 0..chunk_count {
+        fixture.turn();
+    }
+
+    let unrecord_after_status = |fixture: &Fixture| {
+        *fixture.service.codex_state_after_request.lock().unwrap() = Some((
+            "GET /v1/captures/",
+            CodexStateChange::Unrecord(database.clone()),
+        ));
+    };
+    unrecord_after_status(&fixture);
+    fixture.turn();
+    let id = &job.identity.capture_id;
+    *fixture.runner.codex_state_waits.get_mut(id).unwrap() -= Duration::from_secs(61);
+
+    record_thread();
+    fixture.runner.retry_deadlines.get_mut(id).unwrap().0 = Instant::now();
+    unrecord_after_status(&fixture);
+    fixture.turn();
+    assert_eq!(
+        fixture.store.cloud_sync_job(id).unwrap().unwrap().state,
+        JobState::CodexEligibilityUnverified
+    );
+    assert_eq!(fixture.service.finalizations.load(Ordering::Acquire), 0);
+
+    fixture.schedule_backfill();
+    let candidate = antiburn_cloud_capture::reopen_codex(
+        &codex_rollout(&root, CODEX_CHILD),
+        CODEX_CHILD,
+        &Limits::default(),
+    )
+    .unwrap()
+    .in_source_scope(&job.source_scope_id)
+    .unwrap();
+    let selection = Selection {
+        candidate,
+        scope: job.source_scope_id.clone(),
+        project: job.project_path.clone(),
+        repository_origin: None,
+        observation: job.observation_key.clone(),
+        folder_group_id: None,
+    };
+    fixture
+        .runner
+        .backfill_progress
+        .as_mut()
+        .unwrap()
+        .observe_page(&fixture.store, [&selection], false);
+    assert_eq!(session_progress(&fixture.published_status())["found"], 1);
+    exclude_codex_child(&database);
+    let retried = retry_saved_jobs(
+        &fixture.store,
+        fixture.host.spool().unwrap(),
+        &fixture.policy,
+        &|| true,
+    )
+    .unwrap();
+    let grant_id = fixture.engine.session().unwrap().grant_id.clone();
+    let after = fixture
+        .runner
+        .retry_status(&retried, &grant_id, |state, runner| {
+            status_for_destination(
+                &fixture.store,
+                &mut fixture.host,
+                &fixture.engine,
+                state,
+                None,
+                runner,
+            )
+        })
+        .unwrap();
+    assert!(session_progress(&after)["found"].is_null());
+    assert_eq!(after.interrupted_count, 0);
+    assert!(!after.retry_available);
 }
 
 #[test]
@@ -1658,6 +1761,7 @@ fn codex_saved_transfer_stops_legacy_children_and_resumes_eligible_frozen_bytes(
                 &|| true
             )
             .unwrap()
+            .capture_ids
             .is_empty()
         );
         for _ in 0..3 {
@@ -1749,7 +1853,8 @@ fn codex_saved_transfer_rechecks_an_unverified_hold_only_on_retry() {
             &fixture.policy,
             &|| true
         )
-        .unwrap(),
+        .unwrap()
+        .capture_ids,
         BTreeSet::from([job.identity.capture_id.clone()])
     );
     fixture.accept_first();
@@ -1863,7 +1968,8 @@ fn codex_capacity_reopen_holds_newly_excluded_rollouts() {
                 &fixture.policy,
                 &|| true
             )
-            .unwrap(),
+            .unwrap()
+            .capture_ids,
             BTreeSet::from([id.clone()])
         );
         fixture.service.mode.store(CODEX_AND_PI, Ordering::Release);
@@ -3911,7 +4017,7 @@ fn cloud_scheduler_stops_probing_persistent_conflicts_until_explicit_retry() {
         &|| true,
     )
     .unwrap();
-    fixture.runner.retry(&retried);
+    fixture.runner.retry(&retried.capture_ids);
     fixture.accept_first();
     assert_eq!(fixture.service.renewals.load(Ordering::Acquire), 4);
     assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 1);
@@ -5162,7 +5268,7 @@ fn cloud_scheduler_backfill_tracks_the_requested_grant_and_retry_keeps_progress(
     assert_eq!(
         fixture
             .runner
-            .retry_status(&BTreeSet::new(), &grant_id, |_, _| Ok(old_status))
+            .retry_status(&SavedRetries::default(), &grant_id, |_, _| Ok(old_status))
             .unwrap()
             .upload_progress,
         progress

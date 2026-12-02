@@ -62,6 +62,7 @@ pub struct Spool {
     root: Directory,
     limits: Limits,
     _lock: File,
+    codex_archive_sync_pending: bool,
 }
 
 impl Spool {
@@ -93,6 +94,7 @@ impl Spool {
         };
         lock.try_lock().map_err(|_| Error::Busy)?;
         let spool = Self {
+            codex_archive_sync_pending: root.open_dir(CODEX_EXCLUSIONS).is_ok(),
             root,
             limits,
             _lock: lock,
@@ -116,9 +118,10 @@ impl Spool {
     }
 
     /// The host must obtain consent and bind this source to the destination
-    /// before calling. This full capture reads no native content until reserve
+    /// before calling. A policy-bearing Codex capture reads its bounded first
+    /// header before reserve. Capture saves native payload only after reserve
     /// succeeds. Separately authorized local project-evidence scans can read
-    /// bounded transcript content before capture; they never upload it.
+    /// bounded transcript content before capture. Those scans upload no content.
     ///
     /// Use a scoped candidate and a fresh, globally unique capture ID. Repeating
     /// an existing identity returns its saved entry without reading new source
@@ -637,7 +640,19 @@ impl Spool {
         if entry_bytes(&directory)? > remaining {
             return Err(Error::SpoolCapacity);
         }
-        self.root.move_to(name, &archive, name)
+        self.root.rename_to(name, &archive, name)?;
+        self.codex_archive_sync_pending = true;
+        self.sync_codex_exclusions()
+    }
+
+    /// Finish directory syncs for an archive move. Retry after an I/O failure.
+    pub fn sync_codex_exclusions(&mut self) -> Result<()> {
+        if self.codex_archive_sync_pending {
+            self.root.open_dir(CODEX_EXCLUSIONS)?.sync()?;
+            self.root.sync()?;
+            self.codex_archive_sync_pending = false;
+        }
+        Ok(())
     }
 
     /// Use only for an explicit capture cancellation, not logout or executor stop.
@@ -1200,4 +1215,30 @@ fn step_result(entry: QueueEntry, uploaded_chunk: Option<ChunkKey>) -> Result<Re
         progress,
         uploaded_chunk,
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excluded_directory_sync_stays_pending_until_both_directories_sync() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap().join("spool");
+        let archive = root.join(CODEX_EXCLUSIONS);
+        let displaced = root.join("displaced");
+        let spool = Spool::open(&root, Limits::default()).unwrap();
+        spool.root.create_dir(CODEX_EXCLUSIONS).unwrap();
+        drop(spool);
+
+        let mut spool = Spool::open(&root, Limits::default()).unwrap();
+        assert!(spool.codex_archive_sync_pending);
+        std::fs::rename(&archive, &displaced).unwrap();
+        assert!(spool.sync_codex_exclusions().is_err());
+        assert!(spool.codex_archive_sync_pending);
+
+        std::fs::rename(&displaced, &archive).unwrap();
+        spool.sync_codex_exclusions().unwrap();
+        assert!(!spool.codex_archive_sync_pending);
+    }
 }
