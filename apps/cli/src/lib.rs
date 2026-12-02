@@ -58,6 +58,8 @@ pub enum Response {
     Checks(checks::PendingChecks),
     Delivery(delivery::DeliveryResponse),
     Sessions(sessions::SessionOutput),
+    #[cfg(feature = "cloud")]
+    Workspaces(String),
 }
 
 impl Response {
@@ -84,6 +86,11 @@ impl Response {
                     .await
                     .map_err(|error| format!("could not flush delivery response: {error}"))
             }
+            #[cfg(feature = "cloud")]
+            Self::Workspaces(text) => writer
+                .write_all(text.as_bytes())
+                .await
+                .map_err(|e| e.to_string()),
             Self::Sessions(response) => response.write(writer).await,
         }
     }
@@ -141,6 +148,14 @@ async fn run_command(
             return sessions::search(args, load_config(config, debug_terminal).await?)
                 .await
                 .map(Response::Sessions)
+                .map_err(CliError::runtime);
+        }
+        #[cfg(feature = "cloud")]
+        Command::Workspaces(args) => {
+            let config = load_config(config, debug_terminal).await?;
+            return cloud::workspaces::list(args, &config)
+                .await
+                .map(Response::Workspaces)
                 .map_err(CliError::runtime);
         }
         Command::Get(args) => {
