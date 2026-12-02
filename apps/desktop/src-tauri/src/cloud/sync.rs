@@ -58,12 +58,9 @@ use repository_policy::{
 use backfill_progress::{BackfillProgress, SourceProblem, UploadProgress};
 #[cfg(all(test, unix, debug_assertions))]
 use discovery::legacy_file_observation;
-use discovery::{
-    DiscoveryCursor, Selection, check_retry_observation, discover_policy_page,
-    reopen_waiting_source,
-};
+use discovery::{DiscoveryCursor, Selection, check_retry_observation, reopen_waiting_source};
 #[cfg(all(test, unix))]
-use discovery::{discover_policy, discover_root};
+use discovery::{discover_policy, discover_policy_page, discover_root};
 pub(super) use discovery::{discover_root_page, metadata_limits, source_observation};
 use folder_move::{verify_project_move, verify_project_move_to_new_policy};
 use project_directories::{exact_project_directories, validate_project_directories};
@@ -275,6 +272,8 @@ struct Runner {
     retry_grant: Option<RetryGrant>,
     binding: Option<(String, String, Option<String>, String)>,
     discovery_cursor: Option<DiscoveryCursor>,
+    tree_inventory: Option<(usize, super::file_sources::TreeScan)>,
+    waiting_inventory: Option<(String, super::file_sources::TreeScan)>,
     continue_discovery: bool,
     backfill_revision: Option<String>,
     backfill_progress: Option<BackfillProgress>,
@@ -303,7 +302,7 @@ struct Runner {
 enum DiscoveryRefresh {
     Unchanged,
     ReadPage,
-    YieldedOpenCodeSlice,
+    YieldedDiscoverySlice,
 }
 
 struct RetryGrant {
@@ -813,8 +812,8 @@ impl Runner {
     /// clear the cursor between the turn that requested this and the short tick.
     fn discovery_continuation_due(&self) -> bool {
         self.continue_discovery
-            && self.discovery_cursor.is_some()
-            && self.candidates.is_empty()
+            && (self.waiting_inventory.is_some()
+                || (self.discovery_cursor.is_some() && self.candidates.is_empty()))
             && self.state != State::StorageUnavailable
     }
 
@@ -1033,6 +1032,7 @@ impl Runner {
             self.next_reconcile = None;
             self.next_reservation = None;
             self.discovery_unavailable = false;
+            self.waiting_inventory = None;
             self.binding = Some(binding);
             if self
                 .backfill_progress
@@ -1069,7 +1069,17 @@ impl Runner {
             self.start_background_scan(policy);
         }
         let cursor = self.discovery_cursor.clone().unwrap_or_default();
-        match discover_policy_page(policy, current, cache, &cursor) {
+        if self.discovery_cursor.is_none() {
+            self.tree_inventory = None;
+        }
+        match discovery::scan_policy_page(
+            policy,
+            current,
+            cache,
+            &cursor,
+            Instant::now,
+            &mut self.tree_inventory,
+        ) {
             Ok((candidates, next_cursor, coverage)) => {
                 self.discovery_unavailable = false;
                 let slice_advanced = coverage.opencode_slice_yielded
@@ -1108,8 +1118,8 @@ impl Runner {
                     .discovery_cursor
                     .is_none()
                     .then(|| Instant::now() + Duration::from_secs(60));
-                if slice_advanced {
-                    DiscoveryRefresh::YieldedOpenCodeSlice
+                if slice_advanced || coverage.tree_slice_yielded {
+                    DiscoveryRefresh::YieldedDiscoverySlice
                 } else {
                     DiscoveryRefresh::ReadPage
                 }
@@ -1834,12 +1844,17 @@ impl Runner {
             if !current() {
                 return Ok(());
             }
-            let candidate = reopen_waiting_source(&policy, job);
+            let candidate = reopen_waiting_source(&policy, job, &mut self.waiting_inventory);
             if !current() {
                 return Ok(());
             }
             match candidate {
-                Ok(candidate) => {
+                Ok(None) => {
+                    self.continue_discovery = true;
+                    return Ok(());
+                }
+                Ok(Some(candidate)) => {
+                    self.waiting_inventory = None;
                     self.candidates.retain(|selection| {
                         selection.candidate.source_id() != candidate.source_id()
                     });
@@ -1853,6 +1868,7 @@ impl Runner {
                     });
                 }
                 Err(_) => {
+                    self.waiting_inventory = None;
                     store
                         .set_cloud_sync_job_state(job, JobState::Interrupted)
                         .map_err(|_| "Could not save the changed capture source state.")?;
@@ -2505,7 +2521,7 @@ impl Runner {
         } else {
             State::Ready
         };
-        self.continue_discovery = matches!(discovery, DiscoveryRefresh::YieldedOpenCodeSlice);
+        self.continue_discovery = matches!(discovery, DiscoveryRefresh::YieldedDiscoverySlice);
         Ok(())
     }
 }
@@ -3082,7 +3098,7 @@ pub(crate) async fn cloud_enable_sync(
             let (_, repository_anchors) = super::projects::confirm_project_choices_with_origins(
                 &store,
                 &mut *controller
-                    .project_cache
+                    .project_listing_cache
                     .lock()
                     .map_err(|_| "Project discovery is unavailable.")?,
                 &anchor,
@@ -3294,7 +3310,7 @@ pub(crate) async fn cloud_reapprove_team_sync(
                 (_, repository_anchors) = super::projects::confirm_project_choices_with_origins(
                     &store,
                     &mut *controller
-                        .project_cache
+                        .project_listing_cache
                         .lock()
                         .map_err(|_| "Project discovery is unavailable.")?,
                     &anchor,
@@ -3530,7 +3546,7 @@ pub(crate) async fn cloud_set_sync_project(
                  let (allowed_roots, verified_anchors) = confirm_project_choices_with_origins(
                     &store,
                     &mut *controller
-                        .project_cache
+                        .project_listing_cache
                         .lock()
                         .map_err(|_| "Project discovery is unavailable.")?,
                     &anchor,

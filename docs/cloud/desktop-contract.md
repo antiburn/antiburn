@@ -500,19 +500,20 @@ background refresh does not block already verified choices in the same scope.
 
 Listings can return partial results. Listing stops starting new provider
 reads after its 3-second work budget. An in-progress read can take longer.
-If Desktop checked some folder paths before deferring the rest, Settings
-can check the same page once in the background. These results do not replace
-the fresh checks required for approval.
-Folder approval checks current evidence and can inspect up to 4,096
-candidates across up to 100 source roots. Each provider page holds at most
-512 candidates. Desktop gives each root a first
-turn, then uses the remaining budget on later pages. Cursor IDE uses its full
-assigned share because it does not report how many IDs it inspected. Codex
-and Pi count each inspected ID, even when opening the file fails. These pages
-use native ID order, not session dates. Before opening any session file, each
-Codex or Pi page indexes at most 4,096 directory entries. It descends at most
-three levels for Codex and one for Pi. Later folder pages add cached project
-suggestions. They do not scan all provider history.
+For Codex and Pi, Settings can show a folder as soon as a native header proves
+its path. The same listing page can continue while the user confirms the folder.
+Confirmation reopens the source and checks the folder evidence. The header does
+not establish that the session ID is unique for upload.
+
+Desktop shares a budget of 4,096 visits across up to 100 source roots per
+listing call. Each root gets a first turn before later pages use the remaining
+budget. A Codex or Pi directory open, entry read, header check, or directory
+validation uses one visit. Desktop descends at most three levels for Codex and
+one for Pi. It keeps unfinished scans in memory. After restart, it uses saved
+folder choices and starts a fresh scan. Before uploading, the scheduler finishes
+the inventory and withholds conflicting IDs. Accepted receipts prevent a new
+upload of an unchanged source. Cursor IDE uses its assigned share because it
+does not report how many IDs it inspected.
 Claude folder checks share a 64 MiB budget for uncached metadata reads. The
 first uncached transcript can use up to 128 MiB on its own. Evidence that does
 not fit the remaining budget makes the result partial.

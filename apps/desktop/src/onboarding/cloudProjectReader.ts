@@ -406,14 +406,14 @@ export class CloudProjectReader {
         refreshError: keepChoices ? message : undefined,
       })
     }, folderForegroundTimeout)
-    const publish = (pages: ProjectPages, phase?: "settled" | "paused") => {
+    const publish = (pages: ProjectPages, phase?: "settled" | "paused" | "paging") => {
       const foregroundExpired = retryDeadline.signal.aborted
       if (scopeVerified) {
         projectPagesByPort.set(this.port, { binding: scopeKey, pages })
         this.pageScope = scopeKey
         const state =
-          phase === "paused"
-            ? "paused"
+          phase === "paused" || phase === "paging"
+            ? phase
             : phase === "settled" || foregroundExpired
               ? undefined
               : more
@@ -455,7 +455,8 @@ export class CloudProjectReader {
       const continuing = continueSamePage && !retrySignal.aborted
       if (this.automaticPaging && current())
         this.automaticCursor = page.retrySamePage ? cursor : (page.nextCursor ?? undefined)
-      if (current() && (!more ? latest.groups.length : continuing)) publish(latest)
+      if (current() && (!more ? latest.groups.length : continuing))
+        publish(latest, scopeVerified && retrySamePage ? "paging" : undefined)
       return page
     }
     const readPage = () =>

@@ -1,6 +1,10 @@
 //! Find project-only session sources in the provider roots used by local discovery.
 //! The capture library validates native ownership before reading payload.
 
+pub(super) mod tree_scan;
+
+pub(super) use tree_scan::TreeScan;
+
 use crate::store::cloud_capture::{SourceKind, SourceSelection};
 use antiburn_cloud_capture::{Candidate, Error, Limits, reopen_codex, reopen_pi};
 #[cfg(unix)]
@@ -182,7 +186,12 @@ fn paths(
     Ok(files)
 }
 
-fn open(kind: SourceKind, path: &Path, id: &str, limits: &Limits) -> Result<Candidate, Error> {
+pub(super) fn open(
+    kind: SourceKind,
+    path: &Path,
+    id: &str,
+    limits: &Limits,
+) -> Result<Candidate, Error> {
     match kind {
         SourceKind::CodexJsonl => reopen_codex(path, id, limits),
         SourceKind::PiJsonl => reopen_pi(path, id, limits),
@@ -199,29 +208,6 @@ pub(super) struct Page {
     pub(super) visited: usize,
 }
 
-/// Check cached IDs against the full set of native rollout names.
-pub(super) fn discover_codex_hints(
-    root: &Path,
-    ids: &[String],
-    limits: Limits,
-) -> Result<Page, Error> {
-    let kind = SourceKind::CodexJsonl;
-    let limits = root_limits(kind, limits);
-    let mut files = paths(kind, root, &limits)?;
-    let candidates = ids
-        .iter()
-        .filter_map(|id| open(kind, &files.remove(id)??, id, &limits).ok())
-        .collect();
-    Ok(Page {
-        candidates,
-        next_cursor: None,
-        partial: false,
-        visited: ids.len(),
-    })
-}
-
-/// Keep healthy candidates when another file cannot be opened or has a bad header.
-/// Report the gap because the unreadable session may belong to a saved folder.
 pub(super) fn discover_page(
     kind: SourceKind,
     root: &Path,

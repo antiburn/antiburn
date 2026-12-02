@@ -102,6 +102,8 @@ struct CachedEvidence {
 pub(super) struct Cache {
     evidence: BTreeMap<String, CachedEvidence>,
     listing_progress: Option<ListingProgress>,
+    provider_progress: Option<ProviderProgress>,
+    folder_files: BTreeMap<ProjectSelection, (PathBuf, String)>,
     bytes: usize,
     scan_bytes: u64,
 }
@@ -236,7 +238,7 @@ impl Cache {
 
 /// An exact folder group or a repository group with local anchor folders.
 /// Discovery does not store selected state.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Group {
     id: String,
@@ -1272,6 +1274,18 @@ pub(super) fn confirm_project_choices_with_origins(
     )?;
     known.extend(super::file_sources::roots().0);
     let (roots, _) = merge_sources(known, &saved.folders)?;
+    confirm_project_choices_in_roots(store, cache, binding, choices, projects, current, roots)
+}
+
+fn confirm_project_choices_in_roots(
+    store: &Store,
+    cache: &mut Cache,
+    binding: &DestinationBinding,
+    choices: &BTreeMap<String, bool>,
+    projects: &BTreeSet<ProjectSelection>,
+    current: &dyn Fn() -> bool,
+    roots: Vec<SourceSelection>,
+) -> Result<(Vec<SourceSelection>, BTreeMap<String, String>), String> {
     let mut by_source = BTreeMap::<&SourceSelection, ConfirmationTargets>::new();
     let mut contexts = ConfirmationContexts::default();
     let mut origins = RequestOrigins::default();
@@ -1324,19 +1338,50 @@ pub(super) fn confirm_project_choices_with_origins(
     }
     cache.begin_scan();
     let (selected_roots, mut targets): (Vec<_>, Vec<_>) = by_source.into_iter().unzip();
+    // Reopen the file seen by Settings. The header must still prove the chosen
+    // folder. This locator cannot prove that a session ID is unique for upload.
+    let mut located = Vec::new();
+    for (index, root) in selected_roots.iter().enumerate() {
+        for project in projects.iter().filter(|project| {
+            project.source_kind == root.source_kind && project.source_path == root.path
+        }) {
+            if !current() {
+                return Err("Cloud account or upload controls changed.".into());
+            }
+            if let Some((path, id)) = cache.folder_files.get(project)
+                && let Ok(candidate) =
+                    super::file_sources::open(root.source_kind, path, id, &sync::metadata_limits())
+            {
+                located.push((
+                    index,
+                    Ok(super::file_sources::Page {
+                        candidates: vec![candidate],
+                        visited: 1,
+                        partial: false,
+                        next_cursor: None,
+                    }),
+                ));
+            }
+        }
+    }
     let mut scans = ProjectScans::new(selected_roots.clone());
     let mut partial = vec![false; selected_roots.len()];
-    while let Some((index, listing)) = scans.next(
-        current,
-        |index| !targets[index].is_confirmed(),
-        |index| {
-            let paths = targets[index].paths.iter().cloned().collect::<Vec<_>>();
-            store
-                .cloud_opencode_session_ids(&paths, PROJECT_SCAN_PAGE_CANDIDATES)
-                .map(Cow::Owned)
-                .map_err(|_| "Could not read cached session identities.".into())
-        },
-    ) {
+    while targets.iter().any(|target| !target.is_confirmed()) {
+        let Some((index, listing)) = located.pop().or_else(|| {
+            scans.next(
+                current,
+                |index| !targets[index].is_confirmed(),
+                |index| {
+                    let paths = targets[index].paths.iter().cloned().collect::<Vec<_>>();
+                    store
+                        .cloud_opencode_session_ids(&paths, PROJECT_SCAN_PAGE_CANDIDATES)
+                        .map(Cow::Owned)
+                        .map_err(|_| "Could not read cached session identities.".into())
+                },
+            )
+        }) else {
+            break;
+        };
         let root = selected_roots[index];
         let target = &mut targets[index];
         let listing = listing?;
@@ -1606,14 +1651,32 @@ fn add_suggestion(
     group.agents.dedup();
 }
 
-/// Keep provider continuations only for this call. Give each root a first turn
+/// Owned by the native listing cache. A restart or a changed listing key drops the scan.
+struct PendingHeaders {
+    root: usize,
+    candidates: VecDeque<antiburn_cloud_capture::Candidate>,
+    paths_done: usize,
+    matched: BTreeSet<String>,
+}
+
+struct ProviderProgress {
+    headers: Option<PendingHeaders>,
+    key: [u8; 32],
+    policy_generation: u64,
+    first: usize,
+    pending: VecDeque<(usize, ProjectRootScan)>,
+    groups: BTreeMap<(String, bool, String), Group>,
+    qualified: Vec<bool>,
+    partial: bool,
+}
+
+/// Give each root a first turn
 /// before spending the rest of the same budget on continuations.
 struct ProjectScans<'a> {
     roots: Vec<&'a SourceSelection>,
     first: usize,
     pending: VecDeque<(usize, ProjectRootScan)>,
     remaining: usize,
-    codex_hints: BTreeMap<usize, BTreeSet<String>>,
 }
 
 impl<'a> ProjectScans<'a> {
@@ -1623,31 +1686,7 @@ impl<'a> ProjectScans<'a> {
             first: 0,
             pending: VecDeque::new(),
             remaining: PROJECT_SCAN_CANDIDATES,
-            codex_hints: BTreeMap::new(),
         }
-    }
-
-    /// Check the displayed folders before the other providers use the shared budget.
-    fn read_codex_hints(
-        &mut self,
-        index: usize,
-        ids: &[String],
-    ) -> Option<super::file_sources::Page> {
-        if ids.is_empty() || ids.len() >= self.remaining {
-            return None;
-        }
-        let root = Path::new(&self.roots[index].path);
-        self.remaining -= ids.len();
-        let page =
-            super::file_sources::discover_codex_hints(root, ids, sync::metadata_limits()).ok()?;
-        self.codex_hints.insert(
-            index,
-            page.candidates
-                .iter()
-                .map(|candidate| candidate.source_id().into())
-                .collect(),
-        );
-        Some(page)
     }
 
     /// Charge a failed read its full share. Only the first read uses cached IDs.
@@ -1665,10 +1704,7 @@ impl<'a> ProjectScans<'a> {
             let share = (self.remaining / (self.roots.len() - index))
                 .clamp(1, PROJECT_SCAN_PAGE_CANDIDATES);
             self.first += 1;
-            let mut scan = ProjectRootScan::new(self.roots[index]);
-            if let Some(hints) = self.codex_hints.remove(&index) {
-                scan.hinted_ids = hints;
-            }
+            let scan = ProjectRootScan::new(self.roots[index]);
             (index, scan, share, true)
         } else {
             let (index, scan) = loop {
@@ -1721,6 +1757,8 @@ impl<'a> ProjectScans<'a> {
 }
 
 struct ProjectRootScan {
+    tree: Option<super::file_sources::TreeScan>,
+    tree_turn: usize,
     after: Option<String>,
     cursor: Option<super::file_sources::CursorScan>,
     hinted_ids: BTreeSet<String>,
@@ -1729,6 +1767,8 @@ struct ProjectRootScan {
 impl ProjectRootScan {
     fn new(root: &SourceSelection) -> Self {
         Self {
+            tree: None,
+            tree_turn: 0,
             after: None,
             cursor: matches!(
                 root.source_kind,
@@ -1748,6 +1788,24 @@ impl ProjectRootScan {
         remaining: &mut usize,
         current: &dyn Fn() -> bool,
     ) -> Result<super::file_sources::Page, String> {
+        if root.source_kind.is_codex_or_pi() {
+            if self.tree.is_none() {
+                self.tree = Some(
+                    super::file_sources::TreeScan::new(root.source_kind, Path::new(&root.path))
+                        .map_err(|_| "Could not inspect the selected session folder.")?,
+                );
+            }
+            let scan = self.tree.as_mut().expect("initialized above");
+            let turn = scan.turn(*remaining, &sync::metadata_limits());
+            *remaining -= turn.visited;
+            self.tree_turn += 1;
+            return Ok(super::file_sources::Page {
+                candidates: turn.preview,
+                visited: turn.visited,
+                next_cursor: (!turn.complete).then(|| self.tree_turn.to_string()),
+                partial: turn.partial,
+            });
+        }
         if let Some(cursor) = &mut self.cursor {
             let page = cursor
                 .read(
@@ -1883,6 +1941,8 @@ fn discover_project_preview(
                 antiburn_cloud_capture::discover_opencode_page(source, None, &limits)
                     .map(|page| page.candidates)
             }
+            kind if kind.is_codex_or_pi() => super::file_sources::TreeScan::new(kind, source)
+                .map(|mut scan| scan.turn(limits.discovery_entries, &limits).preview),
             _ => super::file_sources::discover_page(root.source_kind, source, None, &limits)
                 .map(|page| page.candidates),
         };
@@ -2008,7 +2068,7 @@ fn discover_projects(
     };
     let within_budget = || (window.now)() < window.deadline;
     let scanning = || current() && within_budget();
-    let (saved, roots, saved_partial) = project_listing_sources(store, binding, known.0)?;
+    let (saved, mut roots, saved_partial) = project_listing_sources(store, binding, known.0)?;
     let mut partial = known.1 || saved_partial;
     let mut suggestions = store
         .cloud_project_suggestions_page(after, PROJECT_PAGE_SIZE)
@@ -2036,6 +2096,12 @@ fn discover_projects(
         .chain(page_cwds)
         .filter(|path| path_allowed("native", path) && seen.insert(path.clone()))
         .collect();
+    if suggestions
+        .iter()
+        .any(|row| row.agents.iter().any(|agent| agent == "codex"))
+    {
+        roots.sort_by_key(|root| root.source_kind != SourceKind::CodexJsonl);
+    }
     let mut groups = BTreeMap::new();
     let progress_key =
         ListingProgress::key(authority, sync_generation, after, &saved.folders, &roots);
@@ -2088,88 +2154,100 @@ fn discover_projects(
     } else {
         Vec::new()
     };
+    let mut scans = ProjectScans::new(roots.iter().collect());
+    let mut qualified = vec![false; roots.len()];
+    let mut headers = None;
+    if let Some(saved) = cache.provider_progress.take()
+        && saved.key == progress_key
+        && saved.policy_generation == policy.generation
+    {
+        headers = saved.headers;
+        groups = saved.groups;
+        qualified = saved.qualified;
+        partial |= saved.partial;
+        scans.first = saved.first;
+        scans.pending = saved.pending;
+    }
     let mut folder_path_bytes = groups
         .values()
         .flat_map(|group| &group.folder_paths)
         .map(String::len)
         .sum::<usize>();
-    let mut qualified = vec![false; roots.len()];
-    let mut project_choices = 0usize;
+    let mut project_choices: usize = groups.values().map(|group| group.projects.len()).sum();
     let mut deferred_evidence = false;
     let mut cached_claude_evidence = false;
     let mut remaining_preview_candidates = 8;
-    let mut scans = ProjectScans::new(roots.iter().collect());
-    let mut codex_roots = roots
-        .iter()
-        .enumerate()
-        .filter(|(_, root)| root.source_kind == SourceKind::CodexJsonl)
-        .map(|(index, _)| index)
-        .take(2)
-        .peekable();
-    let cached_codex_ids = if codex_roots.peek().is_some() && scanning() {
-        store
-            .cloud_codex_session_ids(&suggested_native_paths)
-            .map_err(|_| "Could not read cached session identities.")?
-    } else {
-        Vec::new()
-    };
+    let mut tree_advanced = false;
     'providers: while scanning() {
-        let codex_page = codex_roots
-            .by_ref()
-            .take_while(|_| scanning())
-            .find_map(|index| {
-                scans
-                    .read_codex_hints(index, &cached_codex_ids)
-                    .map(|page| (index, Ok(page)))
-            });
-        let Some((index, listing)) = codex_page.or_else(|| {
-            scans.next(
+        let mut paths_done = 0;
+        let mut prior_matches = BTreeSet::new();
+        let (index, candidates, preview) = if let Some(saved) = headers.take() {
+            tree_advanced = true;
+            paths_done = saved.paths_done;
+            prior_matches = saved.matched;
+            (saved.root, saved.candidates, false)
+        } else {
+            let Some((index, listing)) = scans.next(
                 &scanning,
                 |_| true,
                 |_| Ok(Cow::Borrowed(&cached_opencode_ids)),
-            )
-        }) else {
-            break;
+            ) else {
+                break;
+            };
+            let root = &roots[index];
+            let (candidates, preview) = match listing {
+                Ok(page) => {
+                    partial |= page.partial;
+                    qualified[index] = true;
+                    (page.candidates, false)
+                }
+                Err(_) => {
+                    partial = true;
+                    if !within_budget() {
+                        lookups.defer_provider_work();
+                        break;
+                    }
+                    if root.source_kind != SourceKind::ClaudeJsonl
+                        || remaining_preview_candidates == 0
+                    {
+                        continue;
+                    }
+                    // An oversized history can still suggest a folder. The preview
+                    // cannot qualify a source or supply upload selections.
+                    let share = remaining_preview_candidates.min(4);
+                    remaining_preview_candidates -= share;
+                    let limits = antiburn_cloud_capture::Limits {
+                        discovery_entries: 256,
+                        discovery_sessions: share,
+                        ..sync::metadata_limits()
+                    };
+                    let Ok(candidates) =
+                        antiburn_cloud_capture::preview_claude(Path::new(&root.path), &limits)
+                    else {
+                        continue;
+                    };
+                    (candidates, true)
+                }
+            };
+            tree_advanced |= root.source_kind.is_codex_or_pi();
+            (index, VecDeque::from(candidates), preview)
         };
         let root = &roots[index];
-        let (candidates, preview) = match listing {
-            Ok(page) => {
-                partial |= page.partial;
-                qualified[index] = true;
-                (page.candidates, false)
-            }
-            Err(_) => {
-                partial = true;
-                if !within_budget() {
-                    lookups.defer_provider_work();
-                    break;
-                }
-                if root.source_kind != SourceKind::ClaudeJsonl || remaining_preview_candidates == 0
-                {
-                    continue;
-                }
-                // An oversized history can still suggest a folder. The preview
-                // cannot qualify a source or supply upload selections.
-                let share = remaining_preview_candidates.min(4);
-                remaining_preview_candidates -= share;
-                let limits = antiburn_cloud_capture::Limits {
-                    discovery_entries: 256,
-                    discovery_sessions: share,
-                    ..sync::metadata_limits()
-                };
-                let Ok(candidates) =
-                    antiburn_cloud_capture::preview_claude(Path::new(&root.path), &limits)
-                else {
-                    continue;
-                };
-                (candidates, true)
-            }
-        };
-        for candidate in candidates {
+        let mut candidates = candidates;
+        while let Some(candidate) = candidates.pop_front() {
             if !current() {
                 break 'providers;
             }
             if !within_budget() {
+                if root.source_kind.is_codex_or_pi() {
+                    candidates.push_front(candidate);
+                    headers = Some(PendingHeaders {
+                        root: index,
+                        candidates,
+                        paths_done,
+                        matched: prior_matches,
+                    });
+                }
                 lookups.defer_provider_work();
                 break 'providers;
             }
@@ -2195,13 +2273,16 @@ fn discover_projects(
                 }
             };
             partial |= !evidence.scan_complete();
-            let mut matched = BTreeSet::new();
+            let mut matched = std::mem::take(&mut prior_matches);
             let project_paths = evidence
                 .project_paths()
                 .iter()
                 .map(PathBuf::as_path)
                 .filter(|path| !preview || Some(*path) == evidence.initial_project_path());
-            for path in project_paths {
+            for (offset, path) in project_paths
+                .enumerate()
+                .skip(std::mem::take(&mut paths_done))
+            {
                 if !current() {
                     break 'providers;
                 }
@@ -2213,6 +2294,15 @@ fn discover_projects(
                     continue;
                 }
                 if !within_budget() {
+                    if root.source_kind.is_codex_or_pi() {
+                        candidates.push_front(candidate.clone());
+                        headers = Some(PendingHeaders {
+                            root: index,
+                            candidates,
+                            paths_done: offset,
+                            matched,
+                        });
+                    }
                     lookups.defer_provider_work();
                     break 'providers;
                 }
@@ -2293,11 +2383,24 @@ fn discover_projects(
                             }
                             continue;
                         }
-                        group.projects.push(ProjectSelection {
+                        let selection = ProjectSelection {
                             source_kind: root.source_kind,
                             source_path: root.path.clone(),
                             project_path: folder.clone(),
-                        });
+                        };
+                        if root.source_kind.is_codex_or_pi() {
+                            if cache.folder_files.len() >= 512 {
+                                cache.folder_files.pop_first();
+                            }
+                            cache.folder_files.insert(
+                                selection.clone(),
+                                (
+                                    candidate.source_path().to_owned(),
+                                    candidate.native_session_id().to_owned(),
+                                ),
+                            );
+                        }
+                        group.projects.push(selection);
                         project_choices += 1;
                         added_anchor |= repository;
                     }
@@ -2320,20 +2423,34 @@ fn discover_projects(
     if !current() {
         return Err("Cloud account changed.".into());
     }
-    if !within_budget() {
-        partial = true;
-        if scans.has_remaining() {
-            lookups.defer_provider_work();
-        }
+    let expired = !within_budget();
+    if expired && scans.has_remaining() {
+        lookups.defer_provider_work();
     }
-    partial |= !scans.pending.is_empty();
+    let provider_incomplete =
+        headers.is_some() || !scans.pending.is_empty() || scans.first < roots.len();
+    let provider_retry = !deferred_evidence
+        && provider_incomplete
+        && (scans.remaining == 0 || (expired && tree_advanced));
     if !store
         .repository_policy_is_current(policy.generation)
         .unwrap_or(false)
     {
         groups.clear();
         qualified.fill(false);
+    } else if provider_retry {
+        cache.provider_progress = Some(ProviderProgress {
+            headers,
+            key: progress_key,
+            policy_generation: policy.generation,
+            first: scans.first,
+            pending: scans.pending,
+            groups: groups.clone(),
+            qualified: qualified.clone(),
+            partial,
+        });
     }
+    partial |= provider_incomplete || expired;
     let (progress, retry_same_page) = lookups.finish();
     cache.listing_progress = progress;
     let mut groups: Vec<_> = groups.into_values().collect();
@@ -2352,7 +2469,9 @@ fn discover_projects(
             .collect(),
         next_cursor,
         partial: partial || deferred_evidence,
-        retry_same_page: retry_same_page || (deferred_evidence && cached_claude_evidence),
+        retry_same_page: cache.provider_progress.is_some()
+            || retry_same_page
+            || (deferred_evidence && cached_claude_evidence),
     })
 }
 
@@ -2496,7 +2615,7 @@ pub(crate) async fn cloud_project_groups(
 
 #[cfg(all(test, unix))]
 #[path = "tests/projects_integration_tests.rs"]
-mod tests;
+pub(super) mod tests;
 
 /// Open a folder from the current onboarding listing.
 #[tauri::command]
