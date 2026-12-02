@@ -38,6 +38,48 @@ it("offers folder selection or local completion after sign-in without another br
   expect(ongoing.enable).not.toHaveBeenCalled()
 })
 
+it.each(["load", "error", "missing"] as const)(
+  "shows the appropriate signed-in avatar when the image is %s",
+  async (imageStatus) => {
+    const avatar = "https://avatars.githubusercontent.com/u/9007199254740993?s=128"
+    const { port } = fixture({
+      draft: { screen: "identity", folders: [] },
+      identity: {
+        id: "synthetic-account",
+        login: "example",
+        ...(imageStatus === "missing" ? {} : { avatar }),
+      },
+    })
+    const { container } = render(
+      <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+    )
+    await screen.findByRole("heading", { name: "You’re signed in to antiburn" })
+    const image = container.querySelector(".cloud-identity-icon img")
+    const fallback = () => container.querySelector(".cloud-identity-icon > svg")
+    expect(fallback()).toBeVisible()
+    if (imageStatus === "missing") {
+      expect(image).toBeNull()
+    } else {
+      expect(image).toHaveAttribute("src", avatar)
+      expect(image).toHaveAttribute("hidden")
+      if (imageStatus === "load") {
+        fireEvent.load(image!)
+        expect(image).toBeVisible()
+        expect(fallback()).toBeNull()
+      } else {
+        fireEvent.error(image!)
+        expect(image).toHaveAttribute("hidden")
+        expect(fallback()).toBeVisible()
+      }
+    }
+    expect(container.querySelector(".cloud-verified")).toBeVisible()
+    expect(screen.getByRole("button", { name: "Continue locally" })).toBeEnabled()
+    expect(screen.getByRole("button", { name: "Continue to folders" })).not.toHaveAttribute(
+      "aria-disabled",
+    )
+  },
+)
+
 it("explains why folders are unavailable without a verified Personal workspace", async () => {
   const { port, ongoing } = fixture({
     destination: null,
