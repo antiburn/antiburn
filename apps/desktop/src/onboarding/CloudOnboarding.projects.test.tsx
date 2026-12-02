@@ -1278,6 +1278,71 @@ it.each([
   },
 )
 
+it("suggests Teams for all verified pages when a later page pauses", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const githubOrganization = "example-org"
+  const group = projectGroup({ githubOrganization })
+  const nextGroup = (id: string, label: string) => {
+    const path = `/Example/${label}`
+    return projectGroup({
+      id,
+      label,
+      path,
+      folderPaths: [path],
+      projects: [{ ...group.projects[0]!, projectPath: path }],
+      githubOrganization,
+    })
+  }
+  const second = nextGroup("second", "Second")
+  const cached = nextGroup("cached", "Cached")
+  const secondCursor = { environment: "native", cwd: second.path } as const
+  const cachedCursor = { environment: "native", cwd: cached.path } as const
+  const sourceRoots = [
+    { sourceKind: "claude_jsonl" as const, path: group.projects[0]!.sourcePath },
+  ]
+  const firstPage = { groups: [group], sourceRoots, nextCursor: secondCursor, partial: false }
+  const secondPage = { groups: [second], sourceRoots, nextCursor: cachedCursor, partial: false }
+  const cachedPage = { groups: [cached], sourceRoots, nextCursor: null, partial: false }
+  let workspaces: CloudWorkspace[] = [personal, team]
+  port.workspaces = vi.fn(async () => workspaces)
+  port.ongoing!.previewGroups = vi.fn(async () => firstPage)
+  ongoing.groups
+    .mockResolvedValueOnce(firstPage)
+    .mockResolvedValueOnce(secondPage)
+    .mockResolvedValue(cachedPage)
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+  render(
+    <CloudOnboarding
+      session={session}
+      analytics={false}
+      onBack={vi.fn()}
+      onComplete={vi.fn()}
+    />,
+  )
+
+  const cachedDestination = await screen.findByRole("combobox", {
+    name: /Sync destination for Cached/,
+  })
+  expect(cachedDestination).toHaveValue("")
+
+  workspaces = [personal, { ...team, githubOrganization }]
+  ongoing.groups.mockResolvedValueOnce(firstPage).mockResolvedValue({
+    ...secondPage,
+    partial: true,
+    retrySamePage: true,
+  })
+  await act(async () => session.loadProjects())
+  await screen.findByRole("button", { name: "Check more folders" })
+  expect(screen.getByRole("combobox", { name: /Sync destination for Studio/ })).toHaveValue(
+    team.id,
+  )
+  expect(screen.getByRole("combobox", { name: /Sync destination for Second/ })).toHaveValue(
+    team.id,
+  )
+  expect(cachedDestination).toHaveValue("")
+  expect(ongoing.enable).not.toHaveBeenCalled()
+})
+
 it("keeps a cached folder unselected until a paused scan verifies it", async () => {
   const { port, ongoing } = cloudProjectFixture()
   const workspace = { ...team, githubOrganization: "example-org" }

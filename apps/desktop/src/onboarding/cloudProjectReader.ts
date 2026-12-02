@@ -87,6 +87,7 @@ export class CloudProjectReader {
   private pendingPageRelease: Promise<void> | undefined
   private readonly folderLane = new FolderPageRequests()
   private pageScope: string | undefined
+  private verifiedPages = new WeakSet<object>()
   private readonly port: CloudPort
   private readonly observer: ProjectReaderObserver
   private automaticCursor: CloudProjectCursor | null | undefined
@@ -159,6 +160,23 @@ export class CloudProjectReader {
     const hasMore =
       !provisional && (this.hasUnreadAutomaticPages || nextProjectCursor(pages) !== undefined)
     return { groups, hasMore }
+  }
+
+  /** Only suggest folders whose contributing pages were checked in this scan. */
+  private verifiedGroupIds(pages: ProjectPages) {
+    const verified = new Set<string>()
+    const cached = new Set<string>()
+    for (const page of pages.pages.values()) {
+      if (this.verifiedPages.has(page)) {
+        for (const group of page.groups) {
+          if (group.captureSupported) verified.add(group.id)
+        }
+      } else {
+        for (const group of page.groups) cached.add(group.id)
+      }
+    }
+    for (const id of cached) verified.delete(id)
+    return verified
   }
 
   /** Cancel retries without publishing state during account or source changes. */
@@ -257,7 +275,10 @@ export class CloudProjectReader {
   load(more: boolean, retryInBackground: boolean) {
     if (this.hasRead) return Promise.resolve()
     this.failedPendingPage = undefined
-    if (!more) this.automaticCursor = undefined
+    if (!more) {
+      this.automaticCursor = undefined
+      this.verifiedPages = new WeakSet<object>()
+    }
     const read = this.readProjectPages(more, retryInBackground, ++this.generation)
     this.pagesRead = read
     if (!more) this.scopeRead = read
@@ -379,7 +400,6 @@ export class CloudProjectReader {
           : undefined
     const cursor = more ? (next ?? null) : null
     let latest: ProjectPages | undefined
-    let latestVerifiedGroupIds = new Set<string>()
     let retrySamePage = false
     let remainingEmptyRechecks = 1
     let pageContinuations = 0
@@ -430,7 +450,7 @@ export class CloudProjectReader {
           pages,
           workspaces,
           state,
-          state === "paused" ? latestVerifiedGroupIds : undefined,
+          state === "paused" ? this.verifiedGroupIds(pages) : undefined,
         )
       } else if (!usableChoices && !foregroundExpired) {
         this.pageScope = undefined
@@ -466,7 +486,7 @@ export class CloudProjectReader {
         latest = { ...fallback, partial: true, deferred: page.retrySamePage ? null : undefined }
       } else {
         latest = mergeProjectPage(previous, cursor, page)
-        latestVerifiedGroupIds = verifiedGroupIds
+        this.verifiedPages.add(page)
       }
       const continuing = continueSamePage && !retrySignal.aborted
       if (this.automaticPaging && current())
