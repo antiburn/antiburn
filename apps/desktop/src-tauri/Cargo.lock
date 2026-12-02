@@ -117,6 +117,7 @@ dependencies = [
  "jiff",
  "keyring",
  "libc",
+ "md-5",
  "notify",
  "objc2",
  "objc2-app-kit",

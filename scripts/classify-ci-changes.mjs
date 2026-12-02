@@ -178,6 +178,7 @@ export const CROSS_WORKSPACE_INPUTS = {
   "fixtures/cloud/cursor/ide-workspace.sql": ["cloud-capture"],
   "fixtures/cloud/opencode/current.sql": ["cloud-capture", "shell"],
   "fixtures/cloud/opencode/earlier.sql": ["cloud-capture"],
+  "fixtures/cloud/six-routes": ["cloud-capture"],
   "plugins/antiburn-live/hooks/catalog.ts": ["engine"],
 };
 
@@ -370,6 +371,7 @@ export function routeChanges(files) {
       direct.add("engine");
       route.ci_scripts = true;
     } else if (
+      file.startsWith("fixtures/cloud/six-routes/") ||
       file.startsWith("fixtures/cloud/capture-v1/") ||
       file.startsWith("fixtures/cloud/opencode/")
     ) {
