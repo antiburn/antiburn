@@ -72,27 +72,11 @@ pub(super) enum AccessUpdateStatus {
     Failed,
 }
 
-/// Extra actions a Desktop control can request. The native engine binds the account.
+/// Request replacement of the current grant for the installed release.
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccessUpdate {
-    SessionReads,
-    Capture,
-}
-
-impl AccessUpdate {
-    /// The CLI broker and Desktop capture require Unix.
-    fn platform_available(&self) -> bool {
-        cfg!(unix)
-    }
-
-    fn actions(&self) -> &'static [auth::DeviceAction] {
-        use auth::DeviceAction::*;
-        match self {
-            Self::SessionReads => &[SessionList, SessionRead],
-            Self::Capture => &[CaptureWrite],
-        }
-    }
+    Required,
 }
 
 impl From<Failure> for AuthStatus {
@@ -200,9 +184,7 @@ fn existing_folder_choices() -> bool {
 pub struct Snapshot {
     auth_enabled: bool,
     dashboard_available: bool,
-    session_reads_allowed: bool,
-    session_read_update_available: bool,
-    capture_update_available: bool,
+    access_update_available: bool,
     access_update: Option<AccessUpdateStatus>,
     capture_enabled: bool,
     sync_enabled: bool,
@@ -363,23 +345,13 @@ fn snapshot(app: &tauri::AppHandle, engine: &Engine) -> Snapshot {
                 expires_at,
             });
     }
-    let session_reads_allowed = session.is_some_and(|session| {
-        session.allows(auth::DeviceAction::SessionList)
-            && session.allows(auth::DeviceAction::SessionRead)
-    });
     Snapshot {
         auth_enabled: engine.config.is_some(),
         dashboard_available: engine
             .config
             .as_ref()
             .is_some_and(|config| config.dashboard.is_some()),
-        session_reads_allowed,
-        session_read_update_available: AccessUpdate::SessionReads.platform_available()
-            && session.is_some()
-            && !session_reads_allowed,
-        capture_update_available: cfg!(unix)
-            && setup_error.is_none()
-            && session.is_some_and(|session| !session.allows(auth::DeviceAction::CaptureWrite)),
+        access_update_available: session.is_some_and(auth::Session::needs_access_update),
         access_update: engine.access_update.filter(|status| {
             current && (session.is_some() || matches!(status, AccessUpdateStatus::Waiting))
         }),
@@ -615,12 +587,6 @@ pub async fn cloud_begin(
     app: tauri::AppHandle,
     access_update: Option<AccessUpdate>,
 ) -> Result<Snapshot, String> {
-    if access_update
-        .as_ref()
-        .is_some_and(|update| !update.platform_available())
-    {
-        return Err("Cloud device access updates are not supported on this platform.".into());
-    }
     let expected_generation = app
         .state::<Controller>()
         .attempt_generation
@@ -651,6 +617,9 @@ pub async fn cloud_begin(
             return Err("Cloud sign-in was cancelled.".to_owned());
         }
         if engine.config.is_none() {
+            if access_update.is_some() {
+                return Err("Cloud device access is unavailable.".into());
+            }
             engine.status = if app
                 .opener()
                 .open_url("https://antiburn.com/cloud", None::<&str>)
@@ -665,9 +634,9 @@ pub async fn cloud_begin(
         let account_current =
             || controller.account_generation.load(Ordering::Acquire) == account_generation;
         let begun = match &access_update {
-            Some(update) => engine
-                .begin_access_update(started_at, generation, update.actions(), account_current)
-                .map(Some),
+            Some(AccessUpdate::Required) => {
+                engine.begin_access_update(started_at, generation, account_current)
+            }
             None => engine.begin_account_sign_in(started_at, generation, account_current),
         };
         let (url, listener, attempt) = match begun {

@@ -1616,3 +1616,54 @@ test("unchecked upload support uses compact generic help, not an unsupported-pro
   await expect(page.locator("footer p")).toHaveCount(0)
   await capture(page, "light-unchecked-help")
 })
+
+for (const [grant, team] of [
+  ["missing-one", false],
+  ["missing-multiple", true],
+  ["complete", false],
+  ["complete", true],
+] as const) {
+  test(`release device access in Settings: ${grant}, team=${team}`, async ({ page }) => {
+    await page.goto(
+      `/tests/visual/?surface=cloud&cloud=settings-folders&deviceGrant=${grant}&joinedTeam=1`,
+    )
+    if (team) {
+      await page.evaluate(() => {
+        document.body.dataset.joinedTeam = "true"
+      })
+      await page.getByRole("button", { name: "Refresh workspaces" }).click()
+    }
+    await expect(
+      page.getByText(team ? "2 workspaces" : "1 workspace", { exact: true }),
+    ).toBeVisible()
+    const update = page.getByRole("button", { name: "Update device access", exact: true })
+    await expect(page.locator("body")).not.toHaveAttribute("data-update-attempts", /.+/)
+    if (grant === "complete") {
+      await expect(update).toHaveCount(0)
+      return
+    }
+    await expect(update).toHaveCount(1)
+    for (
+      let step = 0;
+      step < 80 && !(await update.evaluate((el) => el === document.activeElement));
+      step++
+    )
+      await page.keyboard.press("Tab")
+    await expect(update).toBeFocused()
+    await page.keyboard.press("Enter")
+    const cancel = page.getByRole("button", { name: "Cancel access update" })
+    await expect(cancel).toBeFocused()
+    await page.keyboard.press("Space")
+    await expect(update).toBeFocused()
+    await page.keyboard.press("Enter")
+    await expect(page.getByText(/Could not update device access/)).toBeVisible()
+    await expect(update).toBeFocused()
+    await page.keyboard.press("Space")
+    await expect(cancel).toBeFocused()
+    await page.evaluate(() => window.dispatchEvent(new Event("fixture:approve-device")))
+    await expect(update).toHaveCount(0)
+    await expect(cancel).toHaveCount(0)
+    await expect(page.getByRole("button", { name: "Sign out", exact: true })).toBeEnabled()
+    await expect(page.locator("body")).toHaveAttribute("data-update-attempts", "3")
+  })
+}

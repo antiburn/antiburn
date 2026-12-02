@@ -602,17 +602,19 @@ impl Engine {
         &mut self,
         now: i64,
         generation: u64,
-        actions: &[DeviceAction],
         account_current: impl Fn() -> bool,
-    ) -> Result<(String, Listener, Attempt), Failure> {
+    ) -> Result<Option<(String, Listener, Attempt)>, Failure> {
         self.refresh(now, account_current)?;
         let session = self.session().ok_or(Failure::ReauthRequired)?;
-        if self.cleanup_only || !actions.iter().any(|&action| !session.allows(action)) {
+        if self.cleanup_only {
             return Err(Failure::Unavailable);
+        }
+        if !session.needs_access_update() {
+            return Ok(None);
         }
         let config = self.config.as_ref().ok_or(Failure::Unavailable)?;
         let mut scope = auth::scope_names(&session.scope).ok_or(Failure::InvalidResponse)?;
-        scope.extend(actions.iter().map(|action| action.name()));
+        scope.extend(auth::REQUIRED_ACTIONS.iter().map(|action| action.name()));
         let upgrade = AccessUpgrade {
             grant_id: session.grant_id.clone(),
             account_id: session.user.id.clone(),
@@ -634,7 +636,7 @@ impl Engine {
         )?;
         self.attempt = Some(attempt.clone());
         self.access_update = Some(AccessUpdateStatus::Waiting);
-        Ok((url, listener, attempt))
+        Ok(Some((url, listener, attempt)))
     }
 
     fn browser_attempt(

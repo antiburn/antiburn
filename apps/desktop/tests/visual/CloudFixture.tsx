@@ -28,6 +28,8 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
   const backgroundProgress = params.has("backgroundProgress")
   const partialSettingsFolders = params.has("partialSettingsFolders")
   const pagedSettingsFolders = params.has("pagedSettingsFolders")
+  const grantCase = params.get("deviceGrant")
+  let updateAttempts = 0
   const joinedTeam = name === "settings-folders" && params.has("joinedTeam")
   const dashboardAvailable = params.has("dashboard")
   const hideGroupedFolderOnRefresh = params.has("reverseFolderFocus")
@@ -74,6 +76,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
   let value: CloudSnapshot = {
     ...emptyCloudSnapshot,
     dashboardAvailable,
+    accessUpdateAvailable: !!grantCase && grantCase !== "complete",
     authEnabled: !["marketing", "marketing_failed"].includes(name),
     syncEnabled:
       name === "settings-progress" ||
@@ -760,7 +763,17 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
         )
       return value
     },
-    watch: async () => {
+    watch: async (publish) => {
+      const approve = () => {
+        value = {
+          ...value,
+          accessUpdateAvailable: false,
+          accessUpdate: null,
+          grantId: "synthetic-replacement",
+        }
+        publish(value)
+      }
+      window.addEventListener("fixture:approve-device", approve)
       const releaseFolders = () => {
         // Keep an early release for the next read. A remount can replace this watcher.
         if (folderWatcher !== releaseFolders) return
@@ -778,6 +791,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
         window.addEventListener("cloud-fixture:finish-folders", releaseFolders)
       }
       return () => {
+        window.removeEventListener("fixture:approve-device", approve)
         window.removeEventListener("cloud-fixture:recheck-folders", recheckFolders)
         window.removeEventListener("cloud-fixture:finish-folders", releaseFolders)
         if (folderWatcher !== releaseFolders) return
@@ -786,11 +800,21 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
         folderReleasePending = false
       }
     },
-    begin: async () => {
+    begin: async (update) => {
+      if (update === "required") {
+        updateAttempts++
+        document.body.dataset.updateAttempts = String(updateAttempts)
+        value = { ...value, accessUpdate: updateAttempts === 2 ? "failed" : "waiting" }
+        return value
+      }
       value = { ...value, status: value.authEnabled ? "waiting" : "idle" }
       return value
     },
     cancel: async () => {
+      if (value.accessUpdate === "waiting") {
+        value = { ...value, accessUpdate: null }
+        return value
+      }
       value = { ...value, status: "cancelled" }
       return value
     },

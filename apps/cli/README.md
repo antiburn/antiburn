@@ -178,8 +178,9 @@ human authorship.
 
 Standard builds use only local sessions. A Cloud-enabled CLI on macOS or Linux
 can reuse the Cloud connection in a running Antiburn Desktop app. Sign in
-there and approve session reads. If your existing connection allows only
-uploads, choose **Update device access** in Desktop and approve reads. The CLI
+there. If a command reports missing device access, open Antiburn Desktop Settings,
+choose **Update device access**, then retry. Settings shows one update for all
+actions missing from this release. Canceling leaves your current connection in place. The CLI
 does not ask for a separate key or store a credential. Use a matching Desktop build that
 provides a read-only token. If Cloud is disabled, the app is closed,
 or the device is not connected, search uses only the local index. Pass

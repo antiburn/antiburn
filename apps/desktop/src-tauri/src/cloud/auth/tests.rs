@@ -1,7 +1,7 @@
 use super::{
-    AccountSession, Config, Credential, EligibleWorkspace, Failure, HttpTransport, TokenRequest,
-    Tokens, Transport, Vault, Workspace, WorkspaceKind, WorkspaceResponse, canonical_origin,
-    short_hostname,
+    AccountSession, Config, Credential, EligibleWorkspace, Failure, HttpTransport, Session,
+    TokenRequest, Tokens, Transport, Vault, Workspace, WorkspaceKind, WorkspaceResponse,
+    canonical_origin, short_hostname,
 };
 use crate::cloud::{engine::Engine, state::StateStore};
 use std::{
@@ -239,6 +239,51 @@ fn cloud_legacy_keyring_record_can_revoke_but_never_refresh() {
     assert!(logout.send(engine.transport.as_ref()));
     assert_eq!(*revoked.lock().unwrap(), ["synthetic-legacy-refresh"]);
     assert!(engine.vault.read().unwrap().is_none());
+}
+
+/// Synthetic proof: a legacy keyring session without any new fields still
+/// parses, no new field is emitted, and unknown scope names on downgrade do
+/// not invalidate an otherwise valid connection. `members:read` is a scope
+/// string, never a strict keyring field, and an unknown scope never enables a
+/// known action. No keyring migration, namespace change, or reset is needed.
+#[test]
+fn cloud_old_shape_keyring_and_unknown_scope_preserve_valid_session() {
+    let origin = "https://api.example";
+    let config = Config::parse(origin, origin).unwrap();
+    let session_json = |scope: &str| {
+        serde_json::json!({
+            "user": { "id": "synthetic-user", "display_name": "Example account" },
+            "grant_id": "synthetic-grant", "device_name": "Example desktop",
+            "workspace": { "id": "synthetic-workspace", "name": "Personal", "kind": "personal" },
+            "resource": origin, "scope": scope, "iss": origin,
+            "expires_at": 10000, "access_expires_at": 160
+        })
+    };
+
+    // Legacy shape with no `members:read`, no `role`, no extra fields.
+    let legacy = serde_json::from_value::<Session>(session_json("capture:write")).unwrap();
+    assert!(legacy.validate_grant(&config, 100).is_ok());
+    let serialized = serde_json::to_value(&legacy).unwrap();
+    assert!(serialized.get("role").is_none());
+    assert!(serialized["workspace"].get("role").is_none());
+    assert!(serialized["workspace"].get("members").is_none());
+    let roundtrip = serde_json::from_value::<Session>(serialized).unwrap();
+    assert!(legacy.same_grant(&roundtrip));
+
+    // Expanded grant plus an unknown scope on downgrade stays valid.
+    let expanded_scope = "capture:write sessions:list sessions:read members:read future:read";
+    let expanded = serde_json::from_value::<Session>(session_json(expanded_scope)).unwrap();
+    assert!(expanded.validate_grant(&config, 100).is_ok());
+    assert!(expanded.allows(crate::cloud::auth::DeviceAction::MembersRead));
+    // An unknown scope never enables a known action and never drops proof.
+    let expanded_roundtrip =
+        serde_json::from_value::<Session>(serde_json::to_value(&expanded).unwrap()).unwrap();
+    assert!(expanded.same_grant(&expanded_roundtrip));
+    // Unknown scope names are preserved, not normalized away.
+    assert!(
+        crate::cloud::auth::scope_names(expanded_scope)
+            .is_some_and(|names| names.contains("future:read") && names.contains("members:read"))
+    );
 }
 
 #[test]

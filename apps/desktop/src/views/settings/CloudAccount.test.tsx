@@ -276,9 +276,9 @@ it("clears the dashboard error when the shortcut disappears", async () => {
   expect(port.openDashboard).toHaveBeenCalledOnce()
 })
 
-it("keeps session access updates cancellable in Settings after sign-in is lost", async () => {
+it("keeps access updates cancellable in Settings after sign-in is lost", async () => {
   const { port, emit, ongoing } = cloudProjectFixture()
-  emit({ sessionReadsAllowed: false, sessionReadUpdateAvailable: true })
+  emit({ accessUpdateAvailable: true })
   const signOut = vi.spyOn(port, "signOut")
   const current = await port.read()
   const disconnected: CloudSnapshot = {
@@ -293,13 +293,13 @@ it("keeps session access updates cancellable in Settings after sign-in is lost",
   const cancel = vi.spyOn(port, "cancel").mockResolvedValue(disconnected)
   render(<Account session={new CloudSession(port, { analytics: false })} />)
   const updateAccess = await screen.findByRole("button", {
-    name: "Update device access to search and read Cloud sessions",
+    name: "Update device access",
   })
-  expect(screen.getByText(/approve this device to search and read/i)).toBeVisible()
+  expect(screen.getByText(/sign in again to approve access/i)).toBeVisible()
   expect(begin).not.toHaveBeenCalled()
   fireEvent.click(updateAccess)
   expect(await screen.findByRole("button", { name: "Cancel access update" })).toBeVisible()
-  expect(begin).toHaveBeenCalledExactlyOnceWith("session_reads")
+  expect(begin).toHaveBeenCalledExactlyOnceWith("required")
   expect(screen.getByText("Signed in as Example")).toBeVisible()
   expect(screen.getByText(/your current connection stays active/i)).toBeVisible()
 

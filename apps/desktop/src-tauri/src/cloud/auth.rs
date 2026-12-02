@@ -40,14 +40,27 @@ pub const CAPTURE_AND_SESSION_SCOPE: &str = "capture:write sessions:list session
 #[cfg(test)]
 pub const CAPTURE_SESSION_AND_TEAM_JOIN_SCOPE: &str =
     "capture:write sessions:list sessions:read workspaces:join";
+/// CLI read scope plus workspace member listing. Used only in tests.
+#[cfg(test)]
+pub const CAPTURE_SESSION_AND_MEMBERS_SCOPE: &str =
+    "capture:write sessions:list sessions:read members:read";
 
 /// Device actions this version understands. Unknown names never enable a feature.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum DeviceAction {
     CaptureWrite,
     SessionList,
     SessionRead,
+    MembersRead,
 }
+
+/// Actions this release needs for Desktop and its bundled CLI. The server checks workspace permissions separately.
+pub(super) const REQUIRED_ACTIONS: &[DeviceAction] = &[
+    DeviceAction::CaptureWrite,
+    DeviceAction::SessionList,
+    DeviceAction::SessionRead,
+    DeviceAction::MembersRead,
+];
 
 impl DeviceAction {
     pub(super) const fn name(self) -> &'static str {
@@ -55,6 +68,7 @@ impl DeviceAction {
             Self::CaptureWrite => "capture:write",
             Self::SessionList => "sessions:list",
             Self::SessionRead => "sessions:read",
+            Self::MembersRead => "members:read",
         }
     }
 }
@@ -287,6 +301,10 @@ impl Session {
     /// Callers must check account and destination authority separately.
     pub(super) fn matches_grant_identity(&self, grant_id: &str, expires_at: i64) -> bool {
         self.grant_id == grant_id && self.expires_at == expires_at
+    }
+
+    pub(super) fn needs_access_update(&self) -> bool {
+        REQUIRED_ACTIONS.iter().any(|&action| !self.allows(action))
     }
 
     /// Pin account grant authority and the local Personal anchor across rotation.

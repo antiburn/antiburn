@@ -51,6 +51,9 @@ pub enum Command {
     #[cfg(feature = "cloud")]
     #[command(hide = !cfg!(unix))]
     Workspaces(WorkspacesArgs),
+    /// Browse a Team workspace directory or filter its members.
+    #[cfg(feature = "cloud")]
+    Members(MembersArgs),
 }
 
 /// Search terms, optional filters, paging, and result limit supplied on the command line.
@@ -180,6 +183,30 @@ pub struct WorkspacesArgs {
     #[arg(long, value_parser = ["workspace_id", "-workspace_id"], allow_hyphen_values = true)]
     pub(crate) sort: Option<String>,
     /// Print the items and page metadata as JSON.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+#[cfg(feature = "cloud")]
+#[derive(Debug, Args)]
+pub struct MembersArgs {
+    /// Team workspace ID from the readable workspace list.
+    #[arg(long)]
+    pub(crate) workspace: uuid::Uuid,
+    /// Match the start of a display name, ignoring case.
+    #[arg(long, conflicts_with = "email")]
+    pub(crate) name_prefix: Option<String>,
+    /// Match a verified email address exactly after normalization.
+    #[arg(long)]
+    pub(crate) email: Option<String>,
+    /// Page size from 1 through 100. The service defaults to 10.
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=100))]
+    pub(crate) limit: Option<u16>,
+    #[arg(long, conflicts_with = "before", allow_hyphen_values = true)]
+    pub(crate) after: Option<String>,
+    #[arg(long, allow_hyphen_values = true)]
+    pub(crate) before: Option<String>,
+    /// Print member IDs, display names, and page metadata as JSON.
     #[arg(long)]
     pub(crate) json: bool,
 }

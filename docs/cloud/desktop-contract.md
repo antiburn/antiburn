@@ -134,6 +134,7 @@ Desktop checks each action in the space-delimited `scope` field:
 - `capture:write` permits session uploads to workspaces that allow uploads.
 - `sessions:list` permits session search and metadata lists.
 - `sessions:read` permits reading complete session documents.
+- `members:read` permits member lookup where the account has directory access.
 
 The service still checks current workspace access. Unknown action names do
 not enable or disable any known action. Desktop checks that the action set,
@@ -141,9 +142,13 @@ including any unknown actions, stays the same across refresh.
 
 Desktop requires the token and session bindings to match before it saves a
 refresh credential. A changed grant, account, scope, or fixed deadline
-cannot restore the saved connection. To add missing actions, choose
-**Update device access**. Desktop asks the same account to approve its current
-actions and the missing actions in the browser. An access update cannot overlap
+cannot restore the saved connection. Settings compares the signed-in grant with the four actions this release requires.
+If any are missing, Settings shows one **Update device access** button, regardless
+of workspace or role. If all are present, Settings shows no update prompt.
+Desktop asks the same account to approve the union of its existing actions and
+all required actions. This preserves existing actions, including unknown ones.
+The CLI uses this same connection. It does not start browser approval.
+An access update cannot overlap
 another browser approval. Once the approval expires, a new attempt can start.
 You can still cancel an access update if Desktop loses the current session.
 Desktop keeps the current grant until it verifies and securely saves the
@@ -230,8 +235,11 @@ the workspace list, not the browser return, to determine eligible destinations.
 On macOS and Linux, a Cloud-enabled CLI can reuse an active, read-capable
 device connection from a running Antiburn Desktop app. The app owns sign-in
 and refresh. Desktop requests a read-only token with `POST
-/v1/devices/grants/current/read-token`. It sends the current device bearer and
-no body, cookies, or `Origin` header. The response is `{access_token}`.
+/v1/devices/grants/current/token`. It sends the device bearer and a JSON body
+with a nonempty `scope`. For session commands it requests `sessions:list
+sessions:read`; for member lookup it requests `members:read`. Desktop checks
+that the response contains a distinct access token and exactly the requested
+actions. It sends no cookies or `Origin` header.
 The read token cannot upload or claim membership. It expires with the original
 access token, within 15 minutes, and has no refresh token.
 
@@ -244,13 +252,14 @@ same OS user.
 The CLI starts with the Personal workspace. It can request another workspace
 by ID. The service checks current workspace and session permissions on every
 search and document read. It uses the workspace session API, not a device-only
-or CLI-only endpoint. A connection approved only for upload cannot serve
-CLI reads. In Antiburn Desktop, choose **Update device access** to approve
-session reads without signing out.
+or CLI-only endpoint. If the device grant lacks an action needed by the command, the CLI gives this
+instruction: Open Antiburn Desktop Settings, choose **Update device access**,
+then retry. Cancel or retry without signing out. A grant update does not change
+folder selections or workspace roles.
 
 | Request | Device scope | Response |
 | --- | --- | --- |
-| `GET /v1/workspaces/{workspace_id}/sessions` with `q` and `page[size]` | `sessions:list` | Session metadata with `items` and `page.next_cursor` |
+| `POST /v1/workspaces/{workspace_id}/sessions/search` with JSON filters and paging | `sessions:list` and `sessions:read` | Session metadata with `items` and `page.next_cursor` |
 | `GET /v1/workspaces/{workspace_id}/sessions/{session_id}/document` | `sessions:read` | One projected document with `schema_version`, `source`, `workspace_id`, `session_id`, `revision`, and `stale` |
 
 Send the access token as `Authorization: Bearer <token>`. A document read

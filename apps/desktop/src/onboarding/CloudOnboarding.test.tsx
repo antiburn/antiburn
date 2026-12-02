@@ -132,10 +132,10 @@ it.each(["before", "after"])(
     act(() => emit({ destination: personal }))
     await waitFor(() => expect(workspaces).toHaveBeenCalledOnce())
     workspaces.mockImplementationOnce(async () => {
-      emit({ captureUpdateAvailable: true })
+      emit({ accessUpdateAvailable: true })
       return [personal]
     })
-    const saved: CloudSnapshot = { ...(await port.read()), captureUpdateAvailable: false }
+    const saved: CloudSnapshot = { ...(await port.read()), accessUpdateAvailable: false }
     vi.mocked(port.save).mockImplementationOnce(async (draft) => {
       if (eventOrder === "before") emit({ ...saved, draft })
       return { ...saved, draft }
@@ -160,7 +160,7 @@ it.each(["before", "after"])(
 
 it("disables device access updates while the parent is busy or destinations are refreshing", async () => {
   const { port } = fixture({
-    captureUpdateAvailable: true,
+    accessUpdateAvailable: true,
     draft: { screen: "identity", folders: [] },
   })
   const personal: CloudWorkspace = {
@@ -173,7 +173,7 @@ it("disables device access updates while the parent is busy or destinations are 
   const props = { port, analytics: false, onBack: vi.fn(), onComplete: vi.fn() }
   const { rerender } = render(<CloudOnboarding {...props} busy />)
   const update = await screen.findByRole("button", {
-    name: "Update device access to upload sessions",
+    name: "Update device access",
   })
   expect(update).toBeDisabled()
 
@@ -191,9 +191,9 @@ it("disables device access updates while the parent is busy or destinations are 
   expect(update).toBeEnabled()
 })
 
-it("keeps an upload access update cancellable in onboarding after sign-in is lost", async () => {
+it("keeps an access update cancellable in onboarding after sign-in is lost", async () => {
   const { port, emit, ongoing } = fixture({
-    captureUpdateAvailable: true,
+    accessUpdateAvailable: true,
     draft: { screen: "identity", folders: [] },
   })
   const disconnected: CloudSnapshot = {
@@ -211,11 +211,9 @@ it("keeps an upload access update cancellable in onboarding after sign-in is los
   render(
     <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
   )
-  fireEvent.click(
-    await screen.findByRole("button", { name: "Update device access to upload sessions" }),
-  )
+  fireEvent.click(await screen.findByRole("button", { name: "Update device access" }))
   expect(await screen.findByText(/your current connection stays active/i)).toBeVisible()
-  expect(begin).toHaveBeenCalledExactlyOnceWith("capture")
+  expect(begin).toHaveBeenCalledExactlyOnceWith("required")
 
   act(() => emit({ ...disconnected, destination: null, accessUpdate: "waiting" }))
   expect(screen.getByRole("heading", { name: "Sign in to Antiburn" })).toBeVisible()

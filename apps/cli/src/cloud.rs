@@ -13,6 +13,7 @@ use crate::{
 
 mod combined;
 mod device;
+pub(crate) mod members;
 mod receipt;
 mod search;
 pub(crate) mod workspaces;
@@ -21,7 +22,10 @@ pub(crate) use search::{CloudSession, SearchRequest, SessionFilters, search};
 
 /// Shown when no signed-in Cloud device is available or the access token is rejected.
 pub(crate) const SIGNED_OUT: &str =
-    "not signed in to Cloud; open Antiburn Desktop, sign in, approve session reads, and try again";
+    "not signed in to Cloud; sign in to Antiburn Desktop and try again";
+
+pub(crate) const UPDATE_REQUIRED: &str =
+    "Open Antiburn Desktop Settings, choose Update device access, then retry.";
 
 pub(crate) const ACCESS_DENIED: &str = "Cloud access denied";
 
@@ -39,7 +43,14 @@ pub(crate) struct CloudClient {
 impl CloudClient {
     /// Load the app's current access proof. Absence means Cloud is not available.
     pub(crate) async fn connect(config: &Config) -> Result<Option<Self>, String> {
-        let Some(connection) = device::current(config).await? else {
+        Self::connect_for(config, device::ReadScope::Sessions).await
+    }
+
+    async fn connect_for(
+        config: &Config,
+        scope: device::ReadScope,
+    ) -> Result<Option<Self>, String> {
+        let Some(connection) = device::current(config, scope).await? else {
             return Ok(None);
         };
         let origin = validate_origin(&connection.origin)?;

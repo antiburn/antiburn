@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react"
 import type { CloudAccessUpdate, CloudSnapshot } from "../lib/cloud"
 
 type Props = {
@@ -10,6 +11,15 @@ type Props = {
 
 /** Request more access and let the user cancel a pending update even without a session. */
 export function DeviceAccessUpdate({ value, busy, update, cancel, onboarding }: Props) {
+  const actionButton = useRef<HTMLButtonElement>(null)
+  const requested = useRef(false)
+  const waiting = value.accessUpdate === "waiting"
+  useEffect(() => {
+    if (!busy && requested.current) {
+      actionButton.current?.focus()
+      if (!waiting) requested.current = false
+    }
+  }, [busy, waiting, value.accessUpdate])
   const row = onboarding
     ? "flex flex-wrap items-center gap-2"
     : "flex flex-wrap items-center gap-2 border-t border-separator px-4 py-3"
@@ -24,26 +34,18 @@ export function DeviceAccessUpdate({ value, busy, update, cancel, onboarding }: 
           Review device access in your browser.
           {value.identity && " Your current connection stays active."}
         </p>
-        <button type="button" className={button} disabled={busy} onClick={() => void cancel()}>
+        <button
+          ref={actionButton}
+          type="button"
+          className={button}
+          disabled={busy}
+          onClick={() => void cancel()}
+        >
           Cancel access update
         </button>
       </div>
     )
   }
-  const options = [
-    {
-      action: "session_reads",
-      show: !onboarding && value.sessionReadUpdateAvailable,
-      description: "Approve this device to search and read Cloud sessions in the CLI.",
-      label: "Update device access to search and read Cloud sessions",
-    },
-    {
-      action: "capture",
-      show: value.captureUpdateAvailable,
-      description: "Approve this device to upload sessions.",
-      label: "Update device access to upload sessions",
-    },
-  ] as const
   return (
     <>
       {value.accessUpdate && (
@@ -62,22 +64,26 @@ export function DeviceAccessUpdate({ value, busy, update, cancel, onboarding }: 
           </p>
         </div>
       )}
-      {options
-        .filter((option) => option.show)
-        .map(({ action, description, label }) => (
-          <div key={action} className={row}>
-            <p className={text}>{description}</p>
-            <button
-              type="button"
-              className={button}
-              aria-label={label}
-              disabled={busy}
-              onClick={() => void update(action)}
-            >
-              Update device access
-            </button>
-          </div>
-        ))}
+      {value.accessUpdateAvailable && value.identity && value.status === "signed_in" && (
+        <div className={row}>
+          <p className={text}>
+            Sign in again to approve access for this version of Antiburn. Your current
+            connection stays active.
+          </p>
+          <button
+            ref={actionButton}
+            type="button"
+            className={button}
+            disabled={busy}
+            onClick={() => {
+              requested.current = true
+              void update("required")
+            }}
+          >
+            Update device access
+          </button>
+        </div>
+      )}
     </>
   )
 }

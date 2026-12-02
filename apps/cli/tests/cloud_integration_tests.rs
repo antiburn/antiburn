@@ -81,6 +81,15 @@ impl Fixture {
     }
 
     fn run_with_broker(command: &mut Command, data: &Path, body: Value) -> Output {
+        Self::run_with_scope(command, data, body, "device-read-session-v1\n")
+    }
+
+    fn run_with_scope(
+        command: &mut Command,
+        data: &Path,
+        body: Value,
+        request_line: &str,
+    ) -> Output {
         let path = data.join("cloud-device.sock");
         let listener = UnixListener::bind(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -97,7 +106,7 @@ impl Fixture {
                                 .unwrap();
                             let mut request = String::new();
                             BufReader::new(&stream).read_line(&mut request).unwrap();
-                            assert_eq!(request, "device-read-session-v1\n");
+                            assert_eq!(request, request_line);
                             writeln!(stream, "{body}").unwrap();
                             break;
                         }
@@ -1756,6 +1765,164 @@ fn changed_revision_requires_reading_the_current_document_before_citation() {
         assert_cloud_request(
             server,
             &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document"),
+        );
+    }
+}
+
+fn member_exchange(args: &[&str], query: Value, status: &str, response: &str) -> Output {
+    const TOKEN: &str = "synthetic-directory-only-child";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
+    let reply = http(status, response);
+    let server = serve_request(listener, move |stream, body| {
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), query);
+        stream.write_all(reply.as_bytes()).unwrap();
+    });
+    let output = Fixture::run_with_scope(
+        fixture
+            .command()
+            .args(["members", "--workspace", OTHER, "--json"])
+            .args(args),
+        &fixture.root.path().join("ai.antiburn.desktop"),
+        json!({"origin":fixture.origin,"personal_workspace_id":WORKSPACE,"read_token":TOKEN}),
+        "device-read-members-v1\n",
+    );
+    let lines = server.join().unwrap();
+    assert_eq!(
+        lines[0],
+        format!("POST /v1/workspaces/{OTHER}/members/search HTTP/1.1")
+    );
+    assert!(lines.contains(&format!("authorization: Bearer {TOKEN}")));
+    assert!(lines.contains(&"content-type: application/json".to_string()));
+    assert!(!lines.iter().any(|h| h.starts_with("cookie:")
+        || h.starts_with("origin:")
+        || h.starts_with("x-csrf-token:")));
+    output
+}
+
+#[test]
+fn member_directory_sends_only_the_selected_filter_and_opaque_page() {
+    let page = json!({"items":[{"user_id":"74000000-0000-4000-8000-000000000004","display_name":"Robin Sample"}],"page":{"size":10,"next_cursor":null,"previous_cursor":null,"total_count":null}});
+    for (args, query) in [
+        (vec![], json!({})),
+        (
+            vec!["--email", " ROBIN@example.test "],
+            json!({"email":" ROBIN@example.test "}),
+        ),
+        (vec!["--name-prefix", "Ro%_"], json!({"name_prefix":"Ro%_"})),
+    ] {
+        assert_eq!(
+            read_success(member_exchange(&args, query, "200 OK", &page.to_string())),
+            page
+        );
+    }
+    let mut first = page.clone();
+    first["page"]["size"] = json!(1);
+    first["page"]["next_cursor"] = json!("s+/=1");
+    let first = read_success(member_exchange(
+        &["--limit", "1"],
+        json!({"page":{"size":1}}),
+        "200 OK",
+        &first.to_string(),
+    ));
+    let mut next = page;
+    next["items"][0] =
+        json!({"user_id":"74000000-0000-4000-8000-000000000005","display_name":null});
+    next["page"] = json!({"size":1,"next_cursor":null,"previous_cursor":"b&?","total_count":null});
+    assert_eq!(
+        read_success(member_exchange(
+            &[
+                "--limit",
+                "1",
+                "--after",
+                first["page"]["next_cursor"].as_str().unwrap()
+            ],
+            json!({"page":{"size":1,"after":"s+/=1"}}),
+            "200 OK",
+            &next.to_string()
+        )),
+        next
+    );
+    assert_eq!(
+        read_success(member_exchange(
+            &[
+                "--limit",
+                "1",
+                "--before",
+                next["page"]["previous_cursor"].as_str().unwrap()
+            ],
+            json!({"page":{"size":1,"before":"b&?"}}),
+            "200 OK",
+            &first.to_string()
+        )),
+        first
+    );
+}
+
+#[test]
+fn member_directory_reports_denial_without_an_empty_success_or_retry() {
+    for (status, code) in [
+        ("400 Bad Request", "invalid_query"),
+        ("401 Unauthorized", "unauthenticated"),
+        ("403 Forbidden", "forbidden"),
+        ("404 Not Found", "not_found"),
+        ("503 Service Unavailable", "service_unavailable"),
+    ] {
+        assert_private_error(
+            member_exchange(&[], json!({}), status, "private-synthetic-body"),
+            code,
+        );
+    }
+}
+
+#[test]
+fn member_directory_rejects_conflicting_or_unsupported_options_before_connecting() {
+    let fixture = Fixture::new("http://127.0.0.1");
+    for args in [
+        &["--after", "x", "--before", "y"][..],
+        &["--email", "r@example.test", "--name-prefix", "r"],
+        &["--limit", "101"],
+        &["--limit", "0"],
+        &["--include-total"],
+        &["--api-key", "example"],
+    ] {
+        assert_eq!(
+            fixture
+                .command()
+                .args(["members", "--workspace", OTHER])
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .code(),
+            Some(2)
+        );
+    }
+}
+
+#[test]
+fn missing_device_actions_use_one_settings_recovery_instruction() {
+    let fixture = Fixture::new("http://127.0.0.1");
+    for (args, wire) in [
+        (vec!["workspaces"], "device-read-session-v1\n"),
+        (
+            vec!["search", "invoice", "--source", "cloud"],
+            "device-read-session-v1\n",
+        ),
+        (
+            vec!["members", "--workspace", WORKSPACE],
+            "device-read-members-v1\n",
+        ),
+    ] {
+        let output = Fixture::run_with_scope(
+            fixture.command().args(args),
+            &fixture.root.path().join("ai.antiburn.desktop"),
+            json!({"status":"update_required"}),
+            wire,
+        );
+        assert_private_error(
+            output,
+            "Open Antiburn Desktop Settings, choose Update device access, then retry.",
         );
     }
 }

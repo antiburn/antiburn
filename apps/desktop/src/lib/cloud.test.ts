@@ -117,9 +117,9 @@ it("sends the exact grant only for the folder continuation draft", async () => {
 it("passes an access update only when starting a scoped reapproval", async () => {
   await desktopCloudPort.begin()
   expect(mocks.invoke).toHaveBeenLastCalledWith("cloud_begin")
-  await desktopCloudPort.begin("session_reads")
+  await desktopCloudPort.begin("required")
   expect(mocks.invoke).toHaveBeenLastCalledWith("cloud_begin", {
-    accessUpdate: "session_reads",
+    accessUpdate: "required",
   })
 })
 

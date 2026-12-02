@@ -1195,19 +1195,15 @@ fn cloud_sign_in_keeps_known_actions_when_a_new_action_is_present() {
 fn begin_session_access_update(fixture: &mut Fixture) -> auth::Attempt {
     let (url, _listener, attempt) = fixture
         .engine
-        .begin_access_update(
-            102,
-            1,
-            &[
-                auth::DeviceAction::SessionList,
-                auth::DeviceAction::SessionRead,
-            ],
-            || true,
-        )
+        .begin_access_update(102, 1, || true)
+        .unwrap()
         .unwrap();
     let url = url::Url::parse(&url).unwrap();
     let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
-    assert_eq!(query["scope"], auth::CAPTURE_AND_SESSION_SCOPE);
+    assert_eq!(
+        query["scope"],
+        "capture:write members:read sessions:list sessions:read"
+    );
     assert_eq!(query["account_id"], "synthetic-user");
     assert_eq!(
         fixture.engine.session().unwrap().grant_id,
@@ -1230,7 +1226,7 @@ fn return_session_access_update(
 
 fn offer_session_access_update(fixture: &Fixture, account_id: &str) {
     let grant_id = "replacement-grant";
-    let scope = auth::CAPTURE_AND_SESSION_SCOPE;
+    let scope = auth::CAPTURE_SESSION_AND_MEMBERS_SCOPE;
     *fixture.transport.token_grant.lock().unwrap() = Some(grant_id.into());
     *fixture.transport.token_scope.lock().unwrap() = Some(scope);
     let mut replacement = session();
@@ -1289,13 +1285,10 @@ fn rejected_browser_starts_leave_the_live_access_update_current() {
     fixture.sign_in();
     let generation = AtomicU64::new(0);
     let first = claim_browser_attempt(&mut fixture.engine, &generation, 0, 102, true).unwrap();
-    let actions = [
-        auth::DeviceAction::SessionList,
-        auth::DeviceAction::SessionRead,
-    ];
     let (_, listener, attempt) = fixture
         .engine
-        .begin_access_update(102, first, &actions, || true)
+        .begin_access_update(102, first, || true)
+        .unwrap()
         .unwrap();
     assert!(launch_account_browser(&mut fixture.engine, &attempt, || true, || Ok(())).unwrap());
 
@@ -1351,7 +1344,8 @@ fn expired_access_update_allows_retry_with_revocation_uncertainty() {
 
     let (_, _listener, retry) = fixture
         .engine
-        .begin_access_update(retry_at, next, &[auth::DeviceAction::SessionRead], || true)
+        .begin_access_update(retry_at, next, || true)
+        .unwrap()
         .unwrap();
     assert_eq!(retry.generation, next);
     assert!(fixture.engine.session().is_some());
@@ -2276,9 +2270,7 @@ fn cloud_snapshot_includes_grant_identifier_without_credentials() {
     let value = Snapshot {
         auth_enabled: true,
         dashboard_available: true,
-        session_reads_allowed: true,
-        session_read_update_available: false,
-        capture_update_available: false,
+        access_update_available: false,
         access_update: None,
         capture_enabled: true,
         sync_enabled: false,
@@ -2296,7 +2288,7 @@ fn cloud_snapshot_includes_grant_identifier_without_credentials() {
         draft: Draft::default(),
     };
     let encoded = serde_json::to_value(&value).unwrap();
-    assert_eq!(encoded["sessionReadUpdateAvailable"], false);
+    assert_eq!(encoded["accessUpdateAvailable"], false);
     // Onboarding uses this identifier to ignore workspace results for an old grant.
     assert_eq!(encoded["grantId"], "synthetic-grant");
     for field in [
@@ -2311,12 +2303,6 @@ fn cloud_snapshot_includes_grant_identifier_without_credentials() {
     ] {
         assert!(encoded.get(field).is_none());
     }
-}
-
-#[test]
-fn cloud_cli_access_update_requires_a_supported_platform() {
-    assert_eq!(AccessUpdate::SessionReads.platform_available(), cfg!(unix));
-    assert_eq!(AccessUpdate::Capture.platform_available(), cfg!(unix));
 }
 
 #[test]
@@ -2375,9 +2361,8 @@ fn cloud_browser_cancellation_during_access_update_refresh_does_not_revoke_the_a
     fixture.engine.transport = Arc::new(transport.clone());
     let (_, _listener, attempt) = fixture
         .engine
-        .begin_access_update(200, 1, &[auth::DeviceAction::SessionRead], || {
-            account_generation.load(Ordering::Acquire) == 0
-        })
+        .begin_access_update(200, 1, || account_generation.load(Ordering::Acquire) == 0)
+        .unwrap()
         .unwrap();
     assert!(
         !launch_account_browser(
@@ -2687,4 +2672,39 @@ fn cloud_corrupt_state_cannot_clear_an_earlier_connection_warning() {
     fixture.restart();
     fixture.engine.refresh(200, || true).unwrap();
     assert!(fixture.engine.cleanup == state::Cleanup::RemoteUnconfirmed);
+}
+
+#[test]
+fn release_access_update_requests_current_and_required_actions_without_changing_the_active_grant() {
+    for (scope, needs_update) in [
+        (
+            "capture:write sessions:list sessions:read future:read",
+            true,
+        ),
+        ("members:read future:read", true),
+        (
+            "sessions:read members:read sessions:list capture:write future:read",
+            false,
+        ),
+    ] {
+        let mut fixture = Fixture::new();
+        *fixture.transport.token_scope.lock().unwrap() = Some(scope);
+        *fixture.transport.returned_session.lock().unwrap() = Some(Session {
+            scope: scope.into(),
+            ..session()
+        });
+        fixture.sign_in();
+        assert_eq!(
+            fixture.engine.session().unwrap().needs_access_update(),
+            needs_update
+        );
+        let attempt = fixture.engine.begin_access_update(102, 1, || true).unwrap();
+        assert_eq!(attempt.is_some(), needs_update);
+        if let Some((url, _, _)) = attempt {
+            let url = url::Url::parse(&url).unwrap();
+            assert!(url.query_pairs().any(|(k, v)| k == "scope"
+                && v == "capture:write future:read members:read sessions:list sessions:read"));
+        }
+        assert_eq!(fixture.engine.session().unwrap().scope, scope);
+    }
 }

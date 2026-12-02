@@ -42,7 +42,7 @@ Use `local.identity` from a search result to read one local document. Omit agent
 antiburn get '<session_id>' --source local --agent '<agent>' --environment '<environment_key>' --json
 ```
 
-Cloud search requires a Cloud-enabled build and an active Antiburn device connection. Use `cloud.workspace_id`, `cloud.session_id`, and `cloud.revision` from the same result. Do not substitute local content for a failed Cloud read.
+Cloud search requires a Cloud-enabled build and an active Antiburn device connection. Use `cloud.workspace_id`, `cloud.session_id`, and `cloud.revision` from the same result. Do not substitute local content for a failed Cloud read. If the CLI reports missing device access, open Antiburn Desktop Settings, choose **Update device access**, then retry.
 
 List readable workspaces and choose the workspace the requester means. Follow the next cursor if needed:
 

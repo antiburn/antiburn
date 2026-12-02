@@ -8,7 +8,14 @@ use super::{
     engine::{RequestAuthority, SharedEngine},
     snapshot,
 };
-use socket::DeviceSession;
+use socket::{BrokerReply, DeviceSession};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReadScope {
+    Sessions,
+    Members,
+}
+
 use std::{path::PathBuf, sync::atomic::Ordering};
 use tauri::Manager;
 
@@ -29,7 +36,7 @@ pub(super) fn start(app: tauri::AppHandle, directory: PathBuf) {
             listener,
             {
                 let app = app.clone();
-                move || load_session(app.clone())
+                move |scope| load_session(app.clone(), scope)
             },
             move |generation| account_generation(&app) == generation,
         )
@@ -45,7 +52,7 @@ fn account_generation(app: &tauri::AppHandle) -> u64 {
 
 /// Fetch the read token without delaying other Cloud work. Carry the account
 /// generation out so the socket can reject a late response.
-async fn load_session(app: tauri::AppHandle) -> Option<(u64, DeviceSession)> {
+async fn load_session(app: tauri::AppHandle, scope: ReadScope) -> Option<(u64, BrokerReply)> {
     let generation = account_generation(&app);
     let work = app.state::<Controller>().reads.clone();
     work.run(move || {
@@ -53,28 +60,28 @@ async fn load_session(app: tauri::AppHandle) -> Option<(u64, DeviceSession)> {
         let mut engine = SharedEngine::new(&controller.engine, generation);
         let current = || account_generation(&app) == generation;
 
-        let result = engine.cli_device_session(&current);
-        let signed_in = engine
+        let result = engine.cli_device_session(scope, &current);
+        engine
             .with_engine(|engine| {
                 emit_snapshot(&app, snapshot(&app, engine));
-                engine.generation == generation && engine.session().is_some()
-            })
-            .map_err(|_| "Cloud is unavailable.")?;
-        if !current() || !signed_in {
-            return Ok(None);
-        }
-        Ok(result
-            .ok()
-            .map(|(origin, read_token, personal_workspace_id)| {
-                (
+                if !current() || engine.generation != generation {
+                    return None;
+                }
+                let session = engine.session()?;
+                if !scope.actions().iter().all(|&action| session.allows(action)) {
+                    return Some((generation, BrokerReply::UpdateRequired));
+                }
+                let (origin, read_token, personal_workspace_id) = result.ok()?;
+                Some((
                     generation,
-                    DeviceSession {
+                    BrokerReply::Connected(DeviceSession {
                         origin,
                         read_token,
                         personal_workspace_id,
-                    },
-                )
-            }))
+                    }),
+                ))
+            })
+            .map_err(|_| "Cloud is unavailable.".to_string())
     })
     .await
     .ok()

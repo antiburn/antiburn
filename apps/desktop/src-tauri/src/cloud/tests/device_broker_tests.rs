@@ -25,7 +25,10 @@ fn directory() -> tempfile::TempDir {
 
 async fn start(
     directory: &Path,
-    load: impl FnOnce() -> std::future::Ready<Option<(u64, DeviceSession)>> + Clone + Send + 'static,
+    load: impl FnOnce(ReadScope) -> std::future::Ready<Option<(u64, BrokerReply)>>
+    + Clone
+    + Send
+    + 'static,
     current: impl Fn(u64) -> bool + Clone + Send + 'static,
 ) -> (PathBuf, JoinHandle<()>) {
     let path = directory.join(SOCKET_NAME);
@@ -59,7 +62,7 @@ async fn sends_only_the_current_device_claim_as_a_single_line() {
     let directory = directory();
     let (path, task) = start(
         directory.path(),
-        || std::future::ready(Some((7, claim()))),
+        |_| std::future::ready(Some((7, BrokerReply::Connected(claim())))),
         |generation| generation == 7,
     )
     .await;
@@ -85,9 +88,9 @@ async fn rejects_stale_and_invalid_requests_without_sending_proof() {
         directory.path(),
         {
             let loads = loads.clone();
-            move || {
+            move |_| {
                 loads.fetch_add(1, Ordering::Relaxed);
-                std::future::ready(Some((7, claim())))
+                std::future::ready(Some((7, BrokerReply::Connected(claim()))))
             }
         },
         |generation| generation == 8,
@@ -110,10 +113,10 @@ async fn returns_unavailable_instead_of_truncating_a_claim() {
     let directory = directory();
     let (path, task) = start(
         directory.path(),
-        || {
+        |_| {
             let mut session = claim();
             session.read_token = "x".repeat(MAX_RESPONSE);
-            std::future::ready(Some((7, session)))
+            std::future::ready(Some((7, BrokerReply::Connected(session))))
         },
         |_| true,
     )
@@ -155,4 +158,24 @@ fn rejects_shared_directories_and_symlinked_entries() {
     assert!(bind(directory.path()).is_err());
     assert!(fs::symlink_metadata(&socket).unwrap().is_symlink());
     assert_eq!(fs::read(target).unwrap(), b"keep");
+}
+
+#[tokio::test]
+async fn member_request_selects_only_the_member_read_scope() {
+    let directory = directory();
+    let (path, task) = start(
+        directory.path(),
+        |scope| {
+            assert_eq!(scope, ReadScope::Members);
+            std::future::ready(Some((7, BrokerReply::Connected(claim()))))
+        },
+        |_| true,
+    )
+    .await;
+    let response = exchange(&path, MEMBER_REQUEST).await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&response).unwrap()["read_token"],
+        "synthetic-read-token"
+    );
+    task.abort();
 }

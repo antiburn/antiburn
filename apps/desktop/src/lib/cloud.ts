@@ -457,9 +457,8 @@ export interface CloudSnapshot {
   authEnabled: boolean
   /** A configured system-browser dashboard can open without device approval. */
   dashboardAvailable?: boolean
-  sessionReadsAllowed?: boolean
-  sessionReadUpdateAvailable?: boolean
-  captureUpdateAvailable?: boolean
+  /** The current grant lacks at least one action required by this Desktop release. */
+  accessUpdateAvailable?: boolean
   accessUpdate?: "waiting" | "denied" | "failed" | null
   grantId?: string | null
   syncEnabled: boolean
@@ -477,7 +476,7 @@ export interface CloudSnapshot {
   draft: CloudDraft
 }
 /** Additional actions a signed-in device can request in the browser. */
-export type CloudAccessUpdate = "session_reads" | "capture"
+export type CloudAccessUpdate = "required"
 /** Cleanup state for a legacy Team connection. Upload failure alone does not allow reset. */
 export interface CloudWorkspaceRecovery {
   accountId: string
