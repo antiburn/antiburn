@@ -498,15 +498,16 @@ It uses the current signed-in account without refreshing the Cloud session.
 Settings can show local suggestions while it checks workspace access. A
 background refresh does not block already verified choices in the same scope.
 
-Listings can return partial results. Listing stops starting new provider
-reads after its 3-second work budget. An in-progress read can take longer.
+Listings can return partial results. Desktop checks the standard Pi and Codex
+locations before paging the Claude index and Cursor directories. A provider
+scan gets its own 3-second budget. An in-progress read can take longer.
 For Codex and Pi, Settings can show a folder as soon as a native header proves
 its path. The same listing page can continue while the user confirms the folder.
 Confirmation reopens the source and checks the folder evidence. The header does
 not establish that the session ID is unique for upload.
 
-Desktop shares a budget of 4,096 visits across up to 100 source roots per
-listing call. Each root gets a first turn before later pages use the remaining
+Desktop shares a budget of 4,096 visits across source roots per listing call.
+Each root gets a first turn before later pages use the remaining
 budget. A Codex or Pi directory open, entry read, header check, or directory
 validation uses one visit. Desktop descends at most three levels for Codex and
 one for Pi. It keeps unfinished scans in memory. After restart, it uses saved
@@ -604,7 +605,8 @@ The scan cannot recover history the coding tool removed, use files outside
 approved source roots, or read sources that exceed the provider limits.
 Settings shows when the scan is active. The scan can finish before Cloud
 accepts every upload.
-If Desktop restarts before the scan finishes, select **Sync now** again.
+After Desktop restarts, background sync scans the saved folders again.
+Select **Sync now** to start a new explicit scan with its own progress counts.
 Each destination can report `uploadProgress` for its last explicit scan in
 the current Desktop run and sign-in. `uploaded` counts Cloud acceptance for
 source versions found in that scan. `total` counts sources that match the saved

@@ -146,8 +146,33 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
     }
 
-    /// Reuse cached native Claude source paths without enumerating provider
-    /// directories. The capture library must still qualify each source root.
+    /// Confirm an indexed main transcript or a child under `session/subagents`.
+    /// A child does not make its `subagents` directory a selectable root.
+    pub(crate) fn cloud_has_claude_source_root(&self, root: &str) -> Result<bool> {
+        // In binary order, the range [root/, root0) contains exactly this prefix.
+        let prefix = format!("{root}/");
+        self.lock()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM (
+            SELECT substr(source_label, length(?1)+1) AS relative FROM session
+            WHERE environment_key='native' AND wsl_distro IS NULL AND agent='claude-code'
+              AND source_kind='file' AND source_label >= ?1 AND source_label < ?3
+              AND length(CAST(source_label AS BLOB)) <= 4096
+        ) WHERE relative<>'' AND ((?2 AND instr(relative,'/')=0) OR (
+            instr(relative,'/')>1 AND substr(relative,instr(relative,'/')+1,10)='subagents/'
+            AND length(relative)>instr(relative,'/')+10
+            AND instr(substr(relative,instr(relative,'/')+11),'/')=0)))",
+                params![
+                    prefix,
+                    !std::path::Path::new(root).ends_with("subagents"),
+                    format!("{root}0")
+                ],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+    }
+
+    /// Page indexed paths in binary order. The caller advances past examined paths only.
     pub(crate) fn cloud_claude_source_paths_page(
         &self,
         after: &str,

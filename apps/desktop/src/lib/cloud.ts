@@ -201,6 +201,8 @@ interface CloudProjectDiscovery {
   partial: boolean
   /** Desktop finished some folder lookups and deferred the rest on this page. */
   retrySamePage?: boolean
+  /** The native scan saved a later position for the next call. */
+  scanAdvanced?: boolean
 }
 
 // Match the desktop limit for repository display paths.
