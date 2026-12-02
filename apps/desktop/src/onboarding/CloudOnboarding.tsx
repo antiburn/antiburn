@@ -268,6 +268,11 @@ export function CloudOnboarding({
   const workspaceUnavailable = selectedWorkspaceIds.some(
     (id) => !workspaces.some((workspace) => workspace.id === id),
   )
+  const hasTeamSelection = workspaces.some(
+    ({ id, kind }) =>
+      kind === "team" &&
+      (selectedWorkspaceIds.includes(id) || [...editedDestinations.values()].includes(id)),
+  )
   const workspaceNote =
     workspaceUnavailable || editUnavailable
       ? "A selected workspace can’t receive uploads. Choose another destination or Don't sync."
@@ -646,6 +651,8 @@ export function CloudOnboarding({
               className="type-onboarding-body text-onboarding-muted"
             >
               Sync full sessions from selected folders and their linked worktrees.
+              {hasTeamSelection &&
+                " Team owners and admins can read sessions synced to their workspace."}
             </p>
           </header>
           {showWorkspaceNote && workspaceNote && (

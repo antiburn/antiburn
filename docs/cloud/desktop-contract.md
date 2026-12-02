@@ -188,6 +188,10 @@ not follow redirects or retry automatically.
 The workspace list returns `{workspaces:[{workspace_id,name,type,membership_generation}]}`.
 Each `workspace_id` is a UUID string and `type` is `personal` or `team`.
 `membership_generation` is an opaque string for Team and `null` for Personal.
+Desktop sends `Antiburn-Workspace-Metadata: github-organization`. A Team entry
+can include an optional `github_organization` login. Desktop uses it for the
+organization badge and a suggested folder destination. Folder approval is
+still required before syncing.
 Desktop verifies that the list includes the signed-in account's Personal
 workspace. With multiple eligible workspaces, the user chooses a destination
 for each folder. With only Personal available, Desktop shows a folder switch.

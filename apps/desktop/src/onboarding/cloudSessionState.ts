@@ -764,7 +764,9 @@ export function projectSelectionKey(
     repositoryGroupIds(groups.filter((group) => choices[group.id] ?? true)).sort(),
     selections,
     Object.entries(targets).sort(),
-    (workspaces ?? []).map((workspace) => [workspace.id, workspace.kind]).sort(),
+    (workspaces ?? [])
+      .map(({ id, kind, githubOrganization }) => [id, kind, githubOrganization])
+      .sort(),
   ])
 }
 

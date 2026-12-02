@@ -29,7 +29,10 @@ destinations. Desktop needs folder approval before it can sync.
 
 After you sign in, continue locally or review the folders you want to sync.
 Choose a destination for each folder you want to sync, even when Personal is
-your only destination. Leave the other folders set to **Don't sync**.
+your only destination. Desktop shows a GitHub organization badge when a
+repository matches one eligible Team. It can preselect that Team for a folder
+it verified, even if the folder check pauses. Review the suggestions and leave
+the folders you want to keep local set to **Don't sync**.
 Onboarding shows saved destinations next to new choices. To change a saved
 destination or turn it off, choose the new value and select **Save folder
 changes**. A folder with rules in multiple workspaces can keep one of its

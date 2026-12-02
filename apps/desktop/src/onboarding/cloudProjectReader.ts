@@ -1,5 +1,6 @@
 import type { CloudPort, CloudProjectCursor, CloudWorkspace } from "../lib/cloud"
 import { traceEvent } from "../lib/perfTrace"
+import type { ProjectPublishState } from "./cloudProjectDraft"
 import {
   mergeProjectPage,
   nextProjectCursor,
@@ -50,7 +51,8 @@ interface ProjectReaderObserver extends ProjectScopeObserver {
   publishGroups: (
     pages: ProjectPages,
     workspaces: readonly CloudWorkspace[] | undefined,
-    state?: "provisional" | "preview" | "refreshing" | "paging" | "paused",
+    state?: ProjectPublishState,
+    verifiedPausedGroupIds?: ReadonlySet<string>,
   ) => void
 }
 
@@ -377,6 +379,7 @@ export class CloudProjectReader {
           : undefined
     const cursor = more ? (next ?? null) : null
     let latest: ProjectPages | undefined
+    let latestVerifiedGroupIds = new Set<string>()
     let retrySamePage = false
     let remainingEmptyRechecks = 1
     let pageContinuations = 0
@@ -390,7 +393,8 @@ export class CloudProjectReader {
       if (!current()) return
       const keepChoices = this.canUseChoices
       const checkedPages = latest ?? previous
-      if (scopeVerified && keepChoices && checkedPages) publish(checkedPages, "paused")
+      if (scopeVerified && keepChoices && checkedPages)
+        publish(checkedPages, "paused-after-error")
       const projects = observer.getSnapshot().projects!
       const message = scopeVerified ? folderReadError : scopeReadError
       const pendingPage = this.folderLane.pending
@@ -406,20 +410,28 @@ export class CloudProjectReader {
         refreshError: keepChoices ? message : undefined,
       })
     }, folderForegroundTimeout)
-    const publish = (pages: ProjectPages, phase?: "settled" | "paused") => {
+    const publish = (
+      pages: ProjectPages,
+      phase?: "settled" | "paused" | "paused-after-error",
+    ) => {
       const foregroundExpired = retryDeadline.signal.aborted
       if (scopeVerified) {
         projectPagesByPort.set(this.port, { binding: scopeKey, pages })
         this.pageScope = scopeKey
         const state =
-          phase === "paused"
-            ? "paused"
+          phase === "paused" || phase === "paused-after-error"
+            ? phase
             : phase === "settled" || foregroundExpired
               ? undefined
               : more
                 ? "paging"
                 : "refreshing"
-        observer.publishGroups(pages, workspaces, state)
+        observer.publishGroups(
+          pages,
+          workspaces,
+          state,
+          state === "paused" ? latestVerifiedGroupIds : undefined,
+        )
       } else if (!usableChoices && !foregroundExpired) {
         this.pageScope = undefined
         observer.publishGroups(pages, undefined, "provisional")
@@ -443,15 +455,19 @@ export class CloudProjectReader {
             [...verifiedGroupIds].some((id) => !checkedGroupIds.has(id))))
       checkedGroupIds = verifiedGroupIds
       const fallback = latest ?? (!existing?.scopeInvalid ? previous : undefined)
-      latest =
+      if (
         !more &&
         page.partial &&
         !page.groups.length &&
         !page.nextCursor &&
         !fallback?.next &&
         fallback?.groups.length
-          ? { ...fallback, partial: true, deferred: page.retrySamePage ? null : undefined }
-          : mergeProjectPage(previous, cursor, page)
+      ) {
+        latest = { ...fallback, partial: true, deferred: page.retrySamePage ? null : undefined }
+      } else {
+        latest = mergeProjectPage(previous, cursor, page)
+        latestVerifiedGroupIds = verifiedGroupIds
+      }
       const continuing = continueSamePage && !retrySignal.aborted
       if (this.automaticPaging && current())
         this.automaticCursor = page.retrySamePage ? cursor : (page.nextCursor ?? undefined)
@@ -567,7 +583,7 @@ export class CloudProjectReader {
         const keepChoices = this.canUseChoices && !scopeInvalid
         const checkedPages = latest ?? previous
         if (scopeVerified && keepChoices && checkedPages) {
-          publish(checkedPages, "paused")
+          publish(checkedPages, "paused-after-error")
           projects = observer.getSnapshot().projects!
         }
         if (more && observer.automaticPaging && keepChoices)
