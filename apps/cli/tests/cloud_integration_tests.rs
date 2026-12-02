@@ -1,7 +1,7 @@
 #![cfg(all(feature = "cloud", debug_assertions, unix))]
 
 use std::{
-    io::{BufRead, BufReader, ErrorKind, Write},
+    io::{BufRead, BufReader, ErrorKind, Read, Write},
     net::{TcpListener, TcpStream},
     os::unix::{fs::PermissionsExt, net::UnixListener},
     path::{Path, PathBuf},
@@ -16,7 +16,6 @@ use std::{
 
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 const WORKSPACE: &str = "18bb7532-8c59-45bc-b4b7-fc11ad27c5c1";
@@ -243,6 +242,13 @@ fn serve_with(
     listener: TcpListener,
     respond: impl FnOnce(&mut TcpStream) + Send + 'static,
 ) -> JoinHandle<Vec<String>> {
+    serve_request(listener, move |stream, _| respond(stream))
+}
+
+fn serve_request(
+    listener: TcpListener,
+    respond: impl FnOnce(&mut TcpStream, Vec<u8>) + Send + 'static,
+) -> JoinHandle<Vec<String>> {
     listener.set_nonblocking(true).unwrap();
     thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -263,12 +269,20 @@ fn serve_with(
         stream
             .set_write_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let lines: Vec<_> = BufReader::new(&mut stream)
+        let mut reader = BufReader::new(&mut stream);
+        let lines: Vec<_> = reader
+            .by_ref()
             .lines()
             .map(Result::unwrap)
             .take_while(|line| !line.is_empty())
             .collect();
-        respond(&mut stream);
+        let size = lines
+            .iter()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .map_or(0, |v| v.parse().unwrap());
+        let mut body = vec![0; size];
+        reader.read_exact(&mut body).unwrap();
+        respond(&mut stream, body);
         lines
     })
 }
@@ -281,14 +295,16 @@ fn http(status: &str, body: &str) -> String {
 }
 
 fn assert_cloud_request(server: JoinHandle<Vec<String>>, target: &str) {
+    assert_request(server, "GET", target);
+}
+
+fn assert_cloud_post(server: JoinHandle<Vec<String>>, target: &str) {
+    assert_request(server, "POST", target);
+}
+
+fn assert_request(server: JoinHandle<Vec<String>>, method: &str, target: &str) {
     let lines = server.join().unwrap();
-    assert_eq!(lines[0], format!("GET {target} HTTP/1.1"));
-    assert!(
-        !lines
-            .iter()
-            .any(|line| line.starts_with("transfer-encoding:")
-                || (line.starts_with("content-length:") && line != "content-length: 0"))
-    );
+    assert_eq!(lines[0], format!("{method} {target} HTTP/1.1"), "{lines:?}");
     assert!(lines.contains(&format!("authorization: Bearer {KEY}")));
     assert!(!lines.iter().any(|line| line.starts_with("cookie:")));
     assert!(!lines.iter().any(|line| line.starts_with("origin:")));
@@ -313,28 +329,17 @@ fn assert_private_error(output: Output, expected: &str) {
     assert!(!error.contains("private-synthetic-body"), "{error}");
 }
 
-fn item(id: &str, title: &str, key: Option<&str>) -> Value {
-    let source_key = key.map(|value| {
-        Sha256::digest(value.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-    });
-    json!({
-        "id": id,
-        "title": title,
-        "agent": {"name": "claude-code", "version": null},
-        "started_at": "1970-01-01T00:00:15Z",
-        "source_key": source_key
-    })
+fn item(id: &str, title: &str, _: Option<&str>) -> Value {
+    json!({"workspace_id":WORKSPACE,"session_id":id,"revision":REVISION,"title":title,"author":{"user_id":THIRD,"display_name":"Robin Vale"},"agent":{"name":null,"version":null},"activity_started_at":"1970-01-01T00:00:15Z","activity_ended_at":"1970-01-02T02:00:00Z","match":null})
 }
-
-fn list(workspace: &str, items: Vec<Value>) -> String {
-    http(
-        "200 OK",
-        &json!({"workspace_id": workspace, "items": items, "page": {"next_cursor": null}})
-            .to_string(),
-    )
+fn search_page(items: Vec<Value>, size: u16, next: Option<&str>) -> Value {
+    json!({"items":items,"page":{"size":size,"next_cursor":next,"previous_cursor":null,"total_count":null},"author_filter_applied":false,"rank_version":1})
+}
+fn list(workspace: &str, mut items: Vec<Value>) -> String {
+    for item in &mut items {
+        item["workspace_id"] = json!(workspace);
+    }
+    http("200 OK", &search_page(items, 10, None).to_string())
 }
 
 #[test]
@@ -401,9 +406,9 @@ fn a_redirect_is_not_followed_or_included_in_the_error() {
     fixture.set_cloud_option("request_timeout_secs", json!(1));
     let output = fixture.run(&["search", "sample", "--source", "cloud", "--limit", "2"]);
     assert_private_error(output, "Cloud request failed");
-    assert_cloud_request(
+    assert_cloud_post(
         server,
-        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions?q=sample&page%5Bsize%5D=2"),
+        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
     );
     assert!(
         matches!(listener.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock),
@@ -459,18 +464,23 @@ fn reports_cloud_timeout_without_returning_response_data() {
 fn searches_cloud_without_opening_the_local_database() {
     let (origin, server) = serve(http(
         "200 OK",
-        &json!({"items": [item(SESSION, "Cloud match", None)], "page": {"next_cursor": "another-page"}}).to_string(),
+        &search_page(
+            vec![item(SESSION, "Cloud match", None)],
+            10,
+            Some("another-page"),
+        )
+        .to_string(),
     ));
     let fixture = Fixture::new(&origin);
     let result = read_success(fixture.run(&["search", "A + B", "--source", "cloud"]));
     assert_eq!(result["source"], "cloud");
     assert_eq!(result["workspace_id"], WORKSPACE);
-    assert_eq!(result["sessions"][0]["cloud"]["id"], SESSION);
+    assert_eq!(result["sessions"][0]["cloud"]["session_id"], SESSION);
     assert!(result["sources"].get("local").is_none());
     assert_eq!(result["sources"]["cloud"]["truncated"], true);
-    assert_cloud_request(
+    assert_cloud_post(
         server,
-        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions?q=A+%2B+B&page%5Bsize%5D=20"),
+        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
     );
 }
 
@@ -478,8 +488,7 @@ fn searches_cloud_without_opening_the_local_database() {
 fn debug_command_uses_its_installed_cloud_broker_without_a_config() {
     let (origin, server) = serve(http(
         "200 OK",
-        &json!({"items": [item(SESSION, "Debug Cloud match", None)], "page": {"next_cursor": null}})
-            .to_string(),
+        &search_page(vec![item(SESSION, "Debug Cloud match", None)], 10, None).to_string(),
     ));
     let fixture = Fixture::new(&origin);
     let data = fixture.root.path().join("custom-debug");
@@ -501,10 +510,10 @@ fn debug_command_uses_its_installed_cloud_broker_without_a_config() {
         json!({"origin": origin, "read_token": KEY, "personal_workspace_id": WORKSPACE}),
     ));
     assert_eq!(result["source"], "cloud");
-    assert_eq!(result["sessions"][0]["cloud"]["id"], SESSION);
-    assert_cloud_request(
+    assert_eq!(result["sessions"][0]["cloud"]["session_id"], SESSION);
+    assert_cloud_post(
         server,
-        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions?q=debug&page%5Bsize%5D=20"),
+        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
     );
 }
 
@@ -544,56 +553,47 @@ fn rejects_an_unprotected_device_socket_but_local_search_ignores_it() {
 }
 
 #[test]
-fn merges_only_exact_accepted_source_bindings() {
+fn keeps_local_and_cloud_matches_separate_with_an_unbound_receipt() {
     let mut older = item(OTHER, "Cloud two", Some("scope/sample-two"));
-    older["started_at"] = json!("1970-01-01T00:00:15.100Z");
+    older["activity_started_at"] = json!("1970-01-01T00:00:15.100Z");
     let mut newer = item(THIRD, "Cloud three", Some("scope/sample-three"));
-    newer["started_at"] = json!("1970-01-01T00:00:15.900Z");
-    let (origin, server) = serve(list(
-        WORKSPACE,
-        vec![
-            item(SESSION, "Cloud one", Some("scope/sample-one")),
-            older,
-            newer,
-        ],
+    newer["activity_started_at"] = json!("1970-01-01T00:00:15.900Z");
+    let (origin, server) = serve(http(
+        "200 OK",
+        &search_page(
+            vec![
+                item(SESSION, "Cloud one", Some("scope/sample-one")),
+                older,
+                newer,
+            ],
+            7,
+            None,
+        )
+        .to_string(),
     ));
     let fixture = Fixture::new(&origin);
     let database = fixture.local_database(&origin);
     let before = std::fs::read(&database).unwrap();
-    let result = read_success(fixture.run(&["search", "sample", "--limit", "6"]));
+    let result = read_success(fixture.run(&["search", "sample", "--limit", "7"]));
     assert_eq!(result["source"], "all");
     assert_eq!(result["sources"]["cloud"]["truncated"], false);
     assert_eq!(result["sources"]["local"]["truncated"], false);
     let matches = result["sessions"].as_array().unwrap();
-    assert_eq!(matches.len(), 6);
-    assert_eq!(matches[0]["local"]["identity"]["session_id"], "sample-one");
-    assert_eq!(matches[0]["cloud"]["id"], SESSION);
-    assert!(matches[0]["cloud"].get("source_key").is_none());
-    assert_eq!(
-        matches[1]["local"]["identity"]["environment_key"],
-        "wsl:synthetic"
-    );
-    assert!(matches[1].get("cloud").is_none());
-    assert_eq!(matches[2]["local"]["identity"]["session_id"], "sample-two");
-    assert!(matches[2].get("cloud").is_none());
-    assert_eq!(
-        matches[3]["local"]["identity"]["session_id"],
-        "sample-three"
-    );
-    assert!(matches[3].get("cloud").is_none());
-    assert_eq!(matches[4]["cloud"]["id"], THIRD);
-    assert!(matches[4].get("local").is_none());
-    assert_eq!(matches[5]["cloud"]["id"], OTHER);
-    assert!(matches[5].get("local").is_none());
-    assert_cloud_request(
+    assert_eq!(matches.len(), 7);
+    assert_eq!(matches[0]["cloud"]["session_id"], SESSION);
+    assert_eq!(matches[1]["cloud"]["session_id"], OTHER);
+    assert_eq!(matches[2]["cloud"]["session_id"], THIRD);
+    assert!(matches[3..].iter().all(|row| row.get("cloud").is_none()));
+    assert_eq!(matches[3]["local"]["identity"]["session_id"], "sample-one");
+    assert_cloud_post(
         server,
-        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions?q=sample&page%5Bsize%5D=6"),
+        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
     );
     assert_eq!(std::fs::read(database).unwrap(), before);
 }
 
 #[test]
-fn opencode_merging_requires_the_exact_bound_database_path() {
+fn a_matching_opencode_path_does_not_prove_the_connected_account() {
     const SOURCE: &str = "scope-opencode/opencode/b3BlbmNvZGUuZGI/c2FtcGxl";
     let mut remote = item(SESSION, "Cloud OpenCode", Some(SOURCE));
     remote["agent"]["name"] = json!("opencode");
@@ -620,14 +620,14 @@ fn opencode_merging_requires_the_exact_bound_database_path() {
     insert_receipt(&db, SOURCE, &origin, true);
     let args = ["search", "Select this", "--source", "all"];
     let result = read_success(fixture.run(&args));
-    assert_eq!(result["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(result["sessions"].as_array().unwrap().len(), 2);
     assert_eq!(
-        result["sessions"][0]["local"]["identity"]["session_id"],
+        result["sessions"][1]["local"]["identity"]["session_id"],
         "sample"
     );
-    assert_eq!(result["sessions"][0]["cloud"]["id"], SESSION);
-    let route = format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions?q=Select+this&page%5Bsize%5D=20");
-    assert_cloud_request(server, &route);
+    assert_eq!(result["sessions"][0]["cloud"]["session_id"], SESSION);
+    let route = format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search");
+    assert_cloud_post(server, &route);
 
     let (new_origin, server) = serve(list(WORKSPACE, vec![remote]));
     fixture.origin.clone_from(&new_origin);
@@ -645,28 +645,33 @@ fn opencode_merging_requires_the_exact_bound_database_path() {
     .unwrap();
     let result = read_success(fixture.run(&args));
     assert_eq!(result["sessions"].as_array().unwrap().len(), 2);
-    assert_cloud_request(server, &route);
+    assert_cloud_post(server, &route);
 }
 
 #[test]
 fn explicit_combined_search_cannot_hide_cloud_access_denial() {
-    let (origin, server) = serve(http("401 Unauthorized", "private-synthetic-body"));
-    let fixture = Fixture::new(&origin);
-    fixture.local_database(&origin);
-    assert_private_error(
-        fixture.run(&["search", "sample", "--source", "all"]),
-        "Cloud access denied",
-    );
-    assert_cloud_request(
-        server,
-        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions?q=sample&page%5Bsize%5D=20"),
-    );
+    for (status, expected) in [
+        ("401 Unauthorized", "not signed in to Cloud"),
+        ("403 Forbidden", "Cloud access denied"),
+    ] {
+        let (origin, server) = serve(http(status, "private-synthetic-body"));
+        let fixture = Fixture::new(&origin);
+        fixture.local_database(&origin);
+        assert_private_error(
+            fixture.run(&["search", "sample", "--source", "all"]),
+            expected,
+        );
+        assert_cloud_post(
+            server,
+            &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
+        );
+    }
 }
 
 #[test]
 fn rejects_the_wrong_workspace_and_duplicate_cloud_ids() {
     for response in [
-        list(OTHER, vec![]),
+        list(OTHER, vec![item(SESSION, "other", None)]),
         list(
             WORKSPACE,
             vec![item(SESSION, "a", None), item(SESSION, "b", None)],
@@ -678,9 +683,9 @@ fn rejects_the_wrong_workspace_and_duplicate_cloud_ids() {
             fixture.run(&["search", "sample", "--source", "cloud"]),
             "does not match the request",
         );
-        assert_cloud_request(
+        assert_cloud_post(
             server,
-            &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions?q=sample&page%5Bsize%5D=20"),
+            &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
         );
     }
 }
@@ -904,10 +909,6 @@ fn reports_cloud_version_errors_even_if_v1_fields_are_invalid() {
 #[test]
 fn rejects_overlong_cloud_requests_before_network_io() {
     let fixture = Fixture::new("http://127.0.0.1:1");
-    assert_private_error(
-        fixture.run(&["search", "sample", "--source", "cloud", "--limit", "51"]),
-        "Cloud search allows 1 to 50 results and queries up to 200 bytes",
-    );
     for args in [
         ["search", &"a".repeat(201), "--source", "cloud"],
         ["search", &"©".repeat(101), "--source", "cloud"],
@@ -952,12 +953,9 @@ fn accepts_a_cloud_query_of_200_utf8_bytes() {
     let fixture = Fixture::new(&origin);
     let result = read_success(fixture.run(&["search", &query, "--source", "cloud"]));
     assert_eq!(result["sessions"], json!([]));
-    assert_cloud_request(
+    assert_cloud_post(
         server,
-        &format!(
-            "{ROUTE_PREFIX}/{WORKSPACE}/sessions?q={}&page%5Bsize%5D=20",
-            "%C2%A9".repeat(100)
-        ),
+        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
     );
 }
 
@@ -1122,6 +1120,166 @@ fn readable_workspaces_rejects_invalid_options_before_connecting() {
                 .status
                 .code(),
             Some(2)
+        );
+    }
+}
+
+fn expect_search(
+    listener: &TcpListener,
+    fixture: &Fixture,
+    args: &[&str],
+    body: Value,
+    reply: Value,
+) -> Value {
+    let server = serve_request(listener.try_clone().unwrap(), move |stream, bytes| {
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), body);
+        stream
+            .write_all(http("200 OK", &reply.to_string()).as_bytes())
+            .unwrap();
+    });
+    let output = fixture.run(args);
+    let lines = server.join().unwrap();
+    assert_eq!(
+        lines[0],
+        format!("POST /v1/workspaces/{WORKSPACE}/sessions/search HTTP/1.1")
+    );
+    assert!(lines.contains(&format!("authorization: Bearer {KEY}")));
+    assert!(lines.contains(&"content-type: application/json".to_string()));
+    read_success(output)
+}
+
+#[test]
+fn scoped_author_activity_and_reverse_page_use_the_search_wire_contract() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
+    let mut row = item(SESSION, "Supply list", None);
+    row["match"] = json!({"field":"title","turn_ref":null});
+    let response = expect_search(
+        &listener,
+        &fixture,
+        &[
+            "search",
+            "suply",
+            "--workspace",
+            WORKSPACE,
+            "--active-from",
+            "2026-11-20T00:00:00Z",
+            "--active-before",
+            "2026-11-21T00:00:00Z",
+            "--author-name",
+            "Robin Vale",
+            "--before",
+            "x+/=",
+            "--limit",
+            "100",
+        ],
+        json!({"q":"suply","filter":{"active_from":"2026-11-20T00:00:00Z","active_before":"2026-11-21T00:00:00Z","author":{"name":"Robin Vale"}},"page":{"before":"x+/=","size":100}}),
+        search_page(vec![row.clone()], 100, None),
+    );
+    assert_eq!(response["author_filter_applied"], false);
+    assert_eq!(response["sessions"][0]["cloud"], row);
+    for (flag, key, value) in [
+        ("--author-id", "id", OTHER),
+        ("--author-email", "email", "robin@example.test"),
+    ] {
+        let mut reply = search_page(vec![], 10, None);
+        reply["author_filter_applied"] = json!(true);
+        let result = expect_search(
+            &listener,
+            &fixture,
+            &["search", flag, value],
+            json!({"filter":{"author":{key:value}}}),
+            reply,
+        );
+        assert_eq!(result["author_filter_applied"], true);
+        assert_eq!(result["sessions"], json!([]));
+    }
+}
+
+#[test]
+fn combined_one_row_pages_exhaust_cloud_before_each_distinct_local_identity() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let fixture = Fixture::new(&origin);
+    fixture.local_database(&origin);
+    let args = ["search", "sample", "--source", "all", "--limit", "1"];
+    let mut cursor = None::<String>;
+    let mut local = Vec::new();
+    for index in 0..6 {
+        let mut cmd = args.to_vec();
+        if let Some(cursor) = &cursor {
+            cmd.extend(["--after", cursor]);
+        }
+        let mut query = json!({"q":"sample","page":{"size":1}});
+        if index == 1 {
+            query["page"]["after"] = json!("server-cursor");
+        }
+        let id = if index == 1 { OTHER } else { SESSION };
+        let reply = search_page(
+            vec![item(id, "sample-one", None)],
+            1,
+            (index != 1).then_some("server-cursor"),
+        );
+        let page = expect_search(&listener, &fixture, &cmd, query, reply);
+        if index < 2 {
+            assert_eq!(page["sessions"][0]["cloud"]["session_id"], id);
+        } else {
+            local.push(page["sessions"][0]["local"]["identity"].to_string());
+        }
+        cursor = page["next_cursor"].as_str().map(str::to_owned);
+        assert_eq!(cursor.is_some(), index < 5);
+    }
+    local.sort();
+    local.dedup();
+    assert_eq!(local.len(), 4);
+}
+
+#[test]
+fn search_reports_pinned_errors_without_disclosing_local_results() {
+    for (status, code) in [
+        ("400 Bad Request", "invalid_query"),
+        ("401 Unauthorized", "unauthenticated"),
+        ("403 Forbidden", "forbidden"),
+        ("404 Not Found", "not_found"),
+        ("409 Conflict", "author_ambiguous"),
+        ("503 Service Unavailable", "service_unavailable"),
+    ] {
+        let (origin, server) = serve(http(status, "private-synthetic-body"));
+        let fixture = Fixture::new(&origin);
+        fixture.local_database(&origin);
+        assert_private_error(fixture.run(&["search", "sample", "--source", "all"]), code);
+        assert_cloud_post(
+            server,
+            &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
+        );
+    }
+}
+
+#[test]
+fn changed_revision_requires_reading_the_current_document_before_citation() {
+    for expected in [OTHER, REVISION] {
+        let (origin, server) = serve(http(
+            "200 OK",
+            &document(SESSION, "updated synthetic evidence").to_string(),
+        ));
+        let output = Fixture::new(&origin).run(&[
+            "get",
+            SESSION,
+            "--workspace",
+            WORKSPACE,
+            "--source",
+            "cloud",
+            "--matched-revision",
+            expected,
+        ]);
+        if expected == REVISION {
+            assert_eq!(read_success(output)["revision"], REVISION);
+        } else {
+            assert_private_error(output, "matched revision changed");
+        }
+        assert_cloud_request(
+            server,
+            &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document"),
         );
     }
 }

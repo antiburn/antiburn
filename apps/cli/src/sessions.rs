@@ -24,7 +24,7 @@ pub(crate) struct SessionMatch {
 }
 
 impl SessionMatch {
-    fn local(row: SearchSession) -> Self {
+    pub(crate) fn local(row: SearchSession) -> Self {
         Self {
             local: Some(row),
             #[cfg(feature = "cloud")]
@@ -53,7 +53,11 @@ impl SessionMatch {
         }
         #[cfg(feature = "cloud")]
         if let Some(cloud) = &self.cloud {
-            let _ = writeln!(text, "  Cloud: {}", cloud.id);
+            let _ = writeln!(
+                text,
+                "  Cloud: {} · workspace {} · revision {}",
+                cloud.session_id, cloud.workspace_id, cloud.revision
+            );
         }
     }
 }
@@ -83,6 +87,16 @@ pub(crate) struct SearchResponse {
     pub workspace_id: Option<uuid::Uuid>,
     pub sessions: Vec<SessionMatch>,
     pub truncated: bool,
+    /// Cloud page cursor for the next `--after`, when more results exist.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_cursor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rank_version: Option<u32>,
+    /// Whether the service applied a requested author filter. Absent when no author filter was set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author_filter_applied: Option<bool>,
 }
 
 /// Keep the requested display mode with the typed session result.
@@ -125,6 +139,18 @@ impl SessionOutput {
                 if response.truncated {
                     text.push_str("More matches may exist. Narrow the query or raise --limit.\n");
                 }
+                if let Some(cursor) = &response.next_cursor {
+                    let _ = writeln!(
+                        text,
+                        "More Cloud results. Continue with --after {}.",
+                        safe_text(cursor)
+                    );
+                }
+                if response.author_filter_applied == Some(false) {
+                    text.push_str(
+                        "The service did not apply the author filter; results are not attributed to that author.\n",
+                    );
+                }
             }
             SessionResult::Get(response) => {
                 return super::write_output(writer, &response.to_text()?).await;
@@ -136,22 +162,84 @@ impl SessionOutput {
 
 /// Search local metadata by default. Cloud requires the feature and read setup.
 pub(crate) async fn search(args: SearchArgs, config: Config) -> Result<SessionOutput, String> {
+    #[cfg(feature = "cloud")]
+    let filters = cloud::SessionFilters {
+        active_from: args.active_from.clone(),
+        active_before: args.active_before.clone(),
+        author_id: args.author_id.clone(),
+        author_name: args.author_name.clone(),
+        author_email: args.author_email.clone(),
+    };
+    #[cfg(feature = "cloud")]
+    let cloud_only = args.workspace.is_some()
+        || filters.has_author()
+        || filters.active_from.is_some()
+        || filters.active_before.is_some()
+        || args.before.is_some();
+    #[cfg(feature = "cloud")]
+    let args = {
+        let mut args = args;
+        if cloud_only {
+            if matches!(args.source, Some(SearchMode::Local | SearchMode::All)) {
+                return Err(
+                    "workspace, time, author and backward paging require Cloud search".into(),
+                );
+            }
+            args.source = Some(SearchMode::Cloud);
+        }
+        if args.after.is_some() && args.source.is_none() {
+            args.source = Some(SearchMode::All);
+        }
+        if args.after.is_some() && matches!(args.source, Some(SearchMode::Local)) {
+            return Err("--after requires Cloud or combined search".into());
+        }
+        args
+    };
+    let query = args.query.unwrap_or_default();
     let response = match args.source {
-        Some(SearchMode::Local) => local_search(args.query, args.limit, config).await?,
+        Some(SearchMode::Local) => local_search(query, args.limit, config).await?,
         #[cfg(feature = "cloud")]
         Some(mode) => {
             let client = cloud_client(&config).await?;
-            cloud::search(args.query, args.limit, mode, config, client).await?
+            let workspace_id = args.workspace.unwrap_or_else(|| client.workspace_id());
+            cloud::search(
+                mode,
+                cloud::SearchRequest {
+                    query,
+                    limit: args.limit,
+                    filters,
+                    after: args.after,
+                    before: args.before,
+                    workspace_id,
+                },
+                config,
+                client,
+            )
+            .await?
         }
         #[cfg(feature = "cloud")]
         None => match cloud::CloudClient::connect(&config).await? {
             Some(client) => {
-                cloud::search(args.query, args.limit, SearchMode::All, config, client).await?
+                let workspace_id = args.workspace.unwrap_or_else(|| client.workspace_id());
+                cloud::search(
+                    SearchMode::All,
+                    cloud::SearchRequest {
+                        query,
+                        limit: args.limit,
+                        filters,
+                        after: args.after,
+                        before: args.before,
+                        workspace_id,
+                    },
+                    config,
+                    client,
+                )
+                .await?
             }
-            None => local_search(args.query, args.limit, config).await?,
+            None => local_search(query, args.limit, config).await?,
         },
         #[cfg(not(feature = "cloud"))]
-        None => local_search(args.query, args.limit, config).await?,
+        None => local_search(query, args.limit, config).await?,
     };
     Ok(SessionOutput {
         json: args.json,
@@ -182,6 +270,10 @@ async fn local_search(
             .map(SessionMatch::local)
             .collect(),
         truncated: result.truncated,
+        next_cursor: None,
+        previous_cursor: None,
+        rank_version: None,
+        author_filter_applied: None,
     })
 }
 
@@ -192,10 +284,18 @@ pub(crate) async fn get(args: GetArgs, config: Config) -> Result<SessionOutput, 
         source,
         agent,
         environment,
+        #[cfg(feature = "cloud")]
+        workspace,
+        #[cfg(feature = "cloud")]
+        matched_revision,
         json,
     } = args;
     let response = match source {
         GetSource::Local => {
+            #[cfg(feature = "cloud")]
+            if matched_revision.is_some() {
+                return Err("--matched-revision requires --source cloud".into());
+            }
             search::get_local_document(session_id, agent, environment, config).await?
         }
         #[cfg(feature = "cloud")]
@@ -204,7 +304,14 @@ pub(crate) async fn get(args: GetArgs, config: Config) -> Result<SessionOutput, 
                 return Err("--agent and --environment select a local session only".into());
             }
             let client = cloud_client(&config).await?;
-            cloud::get(&session_id, client).await?
+            let workspace_id = workspace.unwrap_or_else(|| client.workspace_id());
+            let doc = cloud::get(&session_id, workspace_id, client).await?;
+            if let Some(expected) = matched_revision
+                && doc.cloud_revision() != Some(expected)
+            {
+                return Err("the matched revision changed; read the current document again without --matched-revision and locate the evidence before citing it".into());
+            }
+            doc
         }
     };
     Ok(SessionOutput {
@@ -217,7 +324,7 @@ pub(crate) async fn get(args: GetArgs, config: Config) -> Result<SessionOutput, 
 async fn cloud_client(config: &Config) -> Result<cloud::CloudClient, String> {
     cloud::CloudClient::connect(config)
         .await?
-        .ok_or_else(|| "connect Antiburn Desktop to Cloud to use this command".into())
+        .ok_or_else(|| cloud::SIGNED_OUT.to_string())
 }
 
 /// Render untrusted metadata on one terminal line without control codes.

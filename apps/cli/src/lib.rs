@@ -2,8 +2,6 @@ pub mod checks;
 pub mod cli;
 #[cfg(feature = "cloud")]
 mod cloud;
-#[cfg(feature = "cloud")]
-mod cloud_identity;
 mod config;
 mod delivery;
 mod document;
