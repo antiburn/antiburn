@@ -2948,18 +2948,17 @@ fn selected_sources(folders: &[Folder]) -> Result<Vec<SourceSelection>, String> 
     {
         return Err("Choose valid session sources before confirming Cloud sync.".into());
     }
-    let provider_roots = if roots.iter().any(|root| root.source_kind.is_project_only()) {
-        file_sources::roots().0
-    } else {
-        Vec::new()
-    };
+    let home = antiburn_local::discovery::home_dir();
     for root in &roots {
         let path = Path::new(&root.path);
         if !path.is_absolute()
             || root.path.len() > 4096
             || root.path.chars().any(char::is_control)
             || path.canonicalize().ok().as_deref() != Some(path)
-            || (root.source_kind.is_project_only() && !provider_roots.contains(root))
+            || (root.source_kind.is_project_only()
+                && !home
+                    .as_deref()
+                    .is_some_and(|home| file_sources::is_default_root(home, root)))
             || if root.source_kind.is_directory() {
                 !path.is_dir()
             } else {
@@ -3401,7 +3400,7 @@ pub(crate) async fn cloud_set_sync_project(
     app: tauri::AppHandle,
     mut change: ProjectChange,
 ) -> Result<Status, String> {
-    use super::projects::confirm_project_choices_with_origins;
+    use super::projects::confirm_project_sources;
     use crate::store::cloud_capture::sync::valid_project_path;
 
     if change.projects.len() > MAX_SYNC_PROJECT_BINDINGS
@@ -3543,7 +3542,7 @@ pub(crate) async fn cloud_set_sync_project(
              let (projects, clear_source_hold) = if change.selected {
                 let projects: BTreeSet<_> = std::mem::take(&mut change.projects).into_iter().collect();
                 validate_project_directories(projects.iter())?;
-                 let (allowed_roots, verified_anchors) = confirm_project_choices_with_origins(
+                 let (allowed_roots, verified_anchors) = confirm_project_sources(
                     &store,
                     &mut *controller
                         .project_listing_cache
@@ -3553,6 +3552,8 @@ pub(crate) async fn cloud_set_sync_project(
                     &[(change.group_id.clone(), true)].into(),
                     &projects,
                     &account_current,
+                    antiburn_local::discovery::home_dir().as_deref(),
+                    if policy.paused { &policy.roots } else { &[] },
                  )?;
                  repository_anchors = verified_anchors;
                 let clear_source_hold = policy.paused

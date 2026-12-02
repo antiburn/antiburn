@@ -52,7 +52,6 @@ const PROJECT_LISTING_BUDGET: Duration = Duration::from_secs(3);
 const REPOSITORY_WORKTREE_LIMIT: usize = 512;
 const PROJECT_PAGE_SIZE: usize = 32;
 const WORKTREE_PATH_BYTES: usize = 64 * 1024;
-const PROVIDER_ROOT_LIMIT: usize = 512;
 const PROJECT_DISCOVERY_INCOMPLETE: &str =
     "Project discovery is incomplete. Restore access or choose fewer sources and retry.";
 const PROJECT_SCAN_CANDIDATES: usize = 4096;
@@ -103,6 +102,10 @@ pub(super) struct Cache {
     evidence: BTreeMap<String, CachedEvidence>,
     listing_progress: Option<ListingProgress>,
     provider_progress: Option<ProviderProgress>,
+    root_scan: Option<(ListingAuthority, u64, RootInventory)>,
+    claude_aliases: BTreeMap<String, BTreeSet<String>>,
+    #[cfg(test)]
+    claude_scan_limit: Option<u64>,
     folder_files: BTreeMap<ProjectSelection, (PathBuf, String)>,
     bytes: usize,
     scan_bytes: u64,
@@ -153,30 +156,32 @@ impl Cache {
             return Ok(Some(saved.evidence.clone()));
         }
         let claude_limits;
-        let limits = if candidate.source_kind()
-            == antiburn_cloud_capture::CaptureSourceKind::ClaudeJsonl
-        {
-            let bytes = std::fs::symlink_metadata(candidate.source_path())
-                .map_err(|_| "Session source metadata is unavailable.")?
-                .len();
-            if bytes > limits.source_bytes.min(CLAUDE_FIRST_SOURCE_BYTES) {
-                return Err("Could not read recorded project metadata.".into());
-            }
-            let bytes = bytes.max(1);
-            if self.scan_bytes != 0 && bytes > CLAUDE_SCAN_BYTES.saturating_sub(self.scan_bytes) {
-                return Ok(None);
-            }
-            self.scan_bytes += bytes;
-            // The reader checks the opened file size before streaming. If the
-            // file grows, it cannot read more than this reservation.
-            claude_limits = antiburn_cloud_capture::Limits {
-                source_bytes: bytes,
-                ..limits.clone()
+        let limits =
+            if candidate.source_kind() == antiburn_cloud_capture::CaptureSourceKind::ClaudeJsonl {
+                let bytes = std::fs::symlink_metadata(candidate.source_path())
+                    .map_err(|_| "Session source metadata is unavailable.")?
+                    .len();
+                if bytes > limits.source_bytes.min(CLAUDE_FIRST_SOURCE_BYTES) {
+                    return Err("Could not read recorded project metadata.".into());
+                }
+                let bytes = bytes.max(1);
+                let budget = CLAUDE_SCAN_BYTES;
+                #[cfg(test)]
+                let budget = self.claude_scan_limit.unwrap_or(budget);
+                if self.scan_bytes != 0 && bytes > budget.saturating_sub(self.scan_bytes) {
+                    return Ok(None);
+                }
+                self.scan_bytes += bytes;
+                // The reader checks the opened file size before streaming. If the
+                // file grows, it cannot read more than this reservation.
+                claude_limits = antiburn_cloud_capture::Limits {
+                    source_bytes: bytes,
+                    ..limits.clone()
+                };
+                &claude_limits
+            } else {
+                limits
             };
-            &claude_limits
-        } else {
-            limits
-        };
         let evidence = candidate
             .project_evidence_with_limits(limits)
             .map_err(|_| "Could not read recorded project metadata.")?;
@@ -285,6 +290,9 @@ pub(crate) struct Discovery {
     /// A retry of this cursor can continue Git listing work. This is not consent.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     retry_same_page: bool,
+    /// This call advanced a scan and saved its next position.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    scan_advanced: bool,
 }
 
 #[derive(Clone)]
@@ -937,32 +945,31 @@ fn context_for_path(
 
 /// Derive provider roots from existing local metadata and the provider adapter.
 /// This does not enumerate a second copy of provider directory layouts.
-fn known_sources(
-    store: &Store,
-    opencode_databases: impl IntoIterator<Item = PathBuf>,
-    scanning: &dyn Fn() -> bool,
-) -> Result<(Vec<SourceSelection>, bool), String> {
-    let mut roots = BTreeSet::new();
-    let mut claude_parents = BTreeSet::new();
-    let mut after = String::new();
-    let mut partial = false;
-    'claude: loop {
-        if !scanning() {
-            partial = true;
-            break;
-        }
+#[derive(Default)]
+struct ClaudeSourceRoots {
+    after: String,
+    roots: BTreeSet<SourceSelection>,
+    complete: bool,
+}
+
+impl ClaudeSourceRoots {
+    /// Advance only past examined paths. A deadline can interrupt a database page.
+    fn advance(
+        &mut self,
+        store: &Store,
+        aliases: &mut BTreeMap<String, BTreeSet<String>>,
+        scanning: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
         let paths = store
-            .cloud_claude_source_paths_page(&after, 512)
+            .cloud_claude_source_paths_page(&self.after, 512)
             .map_err(|_| "Could not read cached session source metadata.")?;
-        if paths.is_empty() {
-            break;
-        }
-        after = paths.last().cloned().unwrap_or_default();
-        for path in paths {
-            if !scanning() {
-                partial = true;
-                break 'claude;
+        let last_page = paths.len() < 512;
+        let mut claude_parents = BTreeSet::new();
+        for (index, path) in paths.into_iter().enumerate() {
+            if index != 0 && !scanning() {
+                return Ok(());
             }
+            self.after.clone_from(&path);
             let path = PathBuf::from(path);
             let root = if path
                 .parent()
@@ -988,20 +995,45 @@ fn known_sources(
                 .ok()
                 .and_then(|path| path.to_str().map(str::to_owned))
             {
-                roots.insert(SourceSelection {
+                if let Some(recorded) = root.to_str()
+                    && recorded != path
+                {
+                    aliases
+                        .entry(path.clone())
+                        .or_default()
+                        .insert(recorded.to_owned());
+                }
+                self.roots.insert(SourceSelection {
                     source_kind: SourceKind::ClaudeJsonl,
                     path,
                 });
             }
-            if roots.len() > PROVIDER_ROOT_LIMIT {
-                partial = true;
-                break;
-            }
         }
-        if partial {
-            break;
-        }
+        self.complete = last_page;
+        Ok(())
     }
+}
+
+#[cfg(test)]
+fn known_sources(
+    store: &Store,
+    opencode_databases: impl IntoIterator<Item = PathBuf>,
+    scanning: &dyn Fn() -> bool,
+) -> Result<(Vec<SourceSelection>, bool), String> {
+    let mut scan = ClaudeSourceRoots::default();
+    while !scan.complete && scanning() {
+        scan.advance(store, &mut BTreeMap::new(), scanning)?;
+    }
+    Ok(known_database_sources(&scan, opencode_databases, scanning))
+}
+
+fn known_database_sources(
+    scan: &ClaudeSourceRoots,
+    opencode_databases: impl IntoIterator<Item = PathBuf>,
+    scanning: &dyn Fn() -> bool,
+) -> (Vec<SourceSelection>, bool) {
+    let mut roots = scan.roots.clone();
+    let mut partial = !scan.complete;
     for path in opencode_databases {
         if !scanning() {
             partial = true;
@@ -1019,10 +1051,7 @@ fn known_sources(
             });
         }
     }
-    if roots.len() > PROVIDER_ROOT_LIMIT {
-        partial = true;
-    }
-    Ok((roots.into_iter().collect(), partial))
+    (roots.into_iter().collect(), partial)
 }
 
 /// Saved provider opt-outs override discovery defaults. Explicit selections get
@@ -1034,15 +1063,17 @@ fn merge_sources(
     if folders.len() > 100 {
         return Err("Saved provider sources exceed the source limit.".into());
     }
+    let valid_path = |value: &str| {
+        !value.is_empty()
+            && value.len() <= 4096
+            && !value.chars().any(char::is_control)
+            && Path::new(value).is_absolute()
+    };
     let canonical = |kind, value: &str| {
-        let path = Path::new(value);
-        if value.is_empty()
-            || value.len() > 4096
-            || value.chars().any(char::is_control)
-            || !path.is_absolute()
-        {
+        if !valid_path(value) {
             return None;
         }
+        let path = Path::new(value);
         path.canonicalize().ok().and_then(|path| {
             path.to_str().map(|path| SourceSelection {
                 source_kind: kind,
@@ -1069,31 +1100,14 @@ fn merge_sources(
     selected.retain(|source| !excluded.contains(source));
     let mut defaults = BTreeSet::new();
     for source in known {
-        if let Some(source) = canonical(source.source_kind, &source.path) {
+        // Discovery already canonicalized each default when it admitted the root.
+        if valid_path(&source.path) {
             if !excluded.contains(&source) && !selected.contains(&source) {
                 defaults.insert(source);
             }
         } else {
             partial = true;
         }
-    }
-    let available = PROVIDER_ROOT_LIMIT - selected.len();
-    if defaults.len() > available {
-        partial = true;
-        let mut providers: BTreeSet<_> = selected.iter().map(|root| root.source_kind).collect();
-        let mut admitted: BTreeSet<_> = defaults
-            .iter()
-            .filter(|root| providers.insert(root.source_kind))
-            .take(available)
-            .cloned()
-            .collect();
-        for root in defaults {
-            if admitted.len() == available {
-                break;
-            }
-            admitted.insert(root);
-        }
-        defaults = admitted;
     }
     Ok((selected.into_iter().chain(defaults).collect(), partial))
 }
@@ -1260,6 +1274,29 @@ pub(super) fn confirm_project_choices_with_origins(
     projects: &BTreeSet<ProjectSelection>,
     current: &dyn Fn() -> bool,
 ) -> Result<(Vec<SourceSelection>, BTreeMap<String, String>), String> {
+    confirm_project_sources(
+        store,
+        cache,
+        binding,
+        choices,
+        projects,
+        current,
+        antiburn_local::discovery::home_dir().as_deref(),
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn confirm_project_sources(
+    store: &Store,
+    cache: &mut Cache,
+    binding: &DestinationBinding,
+    choices: &BTreeMap<String, bool>,
+    projects: &BTreeSet<ProjectSelection>,
+    current: &dyn Fn() -> bool,
+    home: Option<&Path>,
+    restore: &[crate::store::cloud_capture::RootScope],
+) -> Result<(Vec<SourceSelection>, BTreeMap<String, String>), String> {
     let saved = store
         .cloud_draft(&binding.account_id, &binding.destination_id)
         .map_err(|_| "Could not read saved provider sources.")?
@@ -1267,12 +1304,53 @@ pub(super) fn confirm_project_choices_with_origins(
         .transpose()
         .map_err(|_| "Could not read saved provider sources.")?
         .unwrap_or_default();
-    let (mut known, _) = known_sources(
-        store,
-        antiburn_local::discovery::agents::opencode::native_database_paths(),
-        &|| true,
-    )?;
-    known.extend(super::file_sources::roots().0);
+    let requested = projects
+        .iter()
+        .map(|project| SourceSelection {
+            source_kind: project.source_kind,
+            path: project.source_path.clone(),
+        })
+        .chain(restore.iter().map(|root| SourceSelection {
+            source_kind: root.source_kind,
+            path: root.path.clone(),
+        }))
+        .collect::<BTreeSet<_>>();
+    let mut known = Vec::new();
+    for root in requested {
+        if !current() {
+            return Err("Cloud account or upload controls changed.".into());
+        }
+        let verified = match root.source_kind {
+            SourceKind::ClaudeJsonl => {
+                let mut verified = false;
+                for recorded in std::iter::once(&root.path)
+                    .chain(cache.claude_aliases.get(&root.path).into_iter().flatten())
+                {
+                    if Path::new(recorded).canonicalize().ok().as_deref()
+                        == Some(Path::new(&root.path))
+                        && store
+                            .cloud_has_claude_source_root(recorded)
+                            .map_err(|_| "Could not read cached session source metadata.")?
+                    {
+                        verified = true;
+                        break;
+                    }
+                }
+                verified
+            }
+            SourceKind::OpenCodeSqliteV2 => {
+                antiburn_local::discovery::agents::opencode::native_database_paths()
+                    .into_iter()
+                    .any(|p| p.canonicalize().ok().as_deref() == Some(Path::new(&root.path)))
+            }
+            _ => home.is_some_and(|home| super::file_sources::is_default_root(home, &root)),
+        };
+        if verified
+            && Path::new(&root.path).canonicalize().ok().as_deref() == Some(Path::new(&root.path))
+        {
+            known.push(root);
+        }
+    }
     let (roots, _) = merge_sources(known, &saved.folders)?;
     confirm_project_choices_in_roots(store, cache, binding, choices, projects, current, roots)
 }
@@ -1653,6 +1731,7 @@ fn add_suggestion(
 
 /// Owned by the native listing cache. A restart or a changed listing key drops the scan.
 struct PendingHeaders {
+    preview: bool,
     root: usize,
     candidates: VecDeque<antiburn_cloud_capture::Candidate>,
     paths_done: usize,
@@ -1929,6 +2008,7 @@ fn discover_project_preview(
         next_cursor: None,
         partial: false,
         retry_same_page: false,
+        scan_advanced: false,
     };
     'sources: for root in roots.into_iter().take(2) {
         if !current() {
@@ -2157,10 +2237,12 @@ fn discover_projects(
     let mut scans = ProjectScans::new(roots.iter().collect());
     let mut qualified = vec![false; roots.len()];
     let mut headers = None;
+    let mut resumed = false;
     if let Some(saved) = cache.provider_progress.take()
         && saved.key == progress_key
         && saved.policy_generation == policy.generation
     {
+        resumed = true;
         headers = saved.headers;
         groups = saved.groups;
         qualified = saved.qualified;
@@ -2175,20 +2257,23 @@ fn discover_projects(
         .sum::<usize>();
     let mut project_choices: usize = groups.values().map(|group| group.projects.len()).sum();
     let mut deferred_evidence = false;
-    let mut cached_claude_evidence = false;
     let mut remaining_preview_candidates = 8;
-    let mut tree_advanced = false;
+    let mut scan_advanced = false;
     'providers: while scanning() {
         let mut paths_done = 0;
         let mut prior_matches = BTreeSet::new();
         let (index, candidates, preview) = if let Some(saved) = headers.take() {
-            tree_advanced = true;
             paths_done = saved.paths_done;
             prior_matches = saved.matched;
-            (saved.root, saved.candidates, false)
+            (saved.root, saved.candidates, saved.preview)
         } else {
+            // A bounded page already in flight can finish after the deadline. Never
+            // consume a provider cursor for a page we did not read.
+            if !within_budget() {
+                break;
+            }
             let Some((index, listing)) = scans.next(
-                &scanning,
+                current,
                 |_| true,
                 |_| Ok(Cow::Borrowed(&cached_opencode_ids)),
             ) else {
@@ -2197,6 +2282,7 @@ fn discover_projects(
             let root = &roots[index];
             let (candidates, preview) = match listing {
                 Ok(page) => {
+                    scan_advanced |= page.visited > 0;
                     partial |= page.partial;
                     qualified[index] = true;
                     (page.candidates, false)
@@ -2229,25 +2315,26 @@ fn discover_projects(
                     (candidates, true)
                 }
             };
-            tree_advanced |= root.source_kind.is_codex_or_pi();
             (index, VecDeque::from(candidates), preview)
         };
         let root = &roots[index];
         let mut candidates = candidates;
         while let Some(candidate) = candidates.pop_front() {
+            // A saved offset and match set belong only to this candidate.
+            let offset = std::mem::take(&mut paths_done);
+            let mut matched = std::mem::take(&mut prior_matches);
             if !current() {
                 break 'providers;
             }
             if !within_budget() {
-                if root.source_kind.is_codex_or_pi() {
-                    candidates.push_front(candidate);
-                    headers = Some(PendingHeaders {
-                        root: index,
-                        candidates,
-                        paths_done,
-                        matched: prior_matches,
-                    });
-                }
+                candidates.push_front(candidate);
+                headers = Some(PendingHeaders {
+                    preview,
+                    root: index,
+                    candidates,
+                    paths_done: offset,
+                    matched,
+                });
                 lookups.defer_provider_work();
                 break 'providers;
             }
@@ -2260,12 +2347,20 @@ fn discover_projects(
                 &sync::metadata_limits(),
             ) {
                 Ok(Some(evidence)) => {
-                    cached_claude_evidence |= cache.scan_bytes > scan_bytes_before;
+                    scan_advanced |= cache.scan_bytes > scan_bytes_before;
                     evidence
                 }
                 Ok(None) => {
                     deferred_evidence = true;
-                    continue;
+                    candidates.push_front(candidate);
+                    headers = Some(PendingHeaders {
+                        preview,
+                        root: index,
+                        candidates,
+                        paths_done: offset,
+                        matched,
+                    });
+                    break 'providers;
                 }
                 Err(_) => {
                     partial = true;
@@ -2273,16 +2368,12 @@ fn discover_projects(
                 }
             };
             partial |= !evidence.scan_complete();
-            let mut matched = std::mem::take(&mut prior_matches);
             let project_paths = evidence
                 .project_paths()
                 .iter()
                 .map(PathBuf::as_path)
                 .filter(|path| !preview || Some(*path) == evidence.initial_project_path());
-            for (offset, path) in project_paths
-                .enumerate()
-                .skip(std::mem::take(&mut paths_done))
-            {
+            for (offset, path) in project_paths.enumerate().skip(offset) {
                 if !current() {
                     break 'providers;
                 }
@@ -2294,18 +2385,18 @@ fn discover_projects(
                     continue;
                 }
                 if !within_budget() {
-                    if root.source_kind.is_codex_or_pi() {
-                        candidates.push_front(candidate.clone());
-                        headers = Some(PendingHeaders {
-                            root: index,
-                            candidates,
-                            paths_done: offset,
-                            matched,
-                        });
-                    }
+                    candidates.push_front(candidate.clone());
+                    headers = Some(PendingHeaders {
+                        preview,
+                        root: index,
+                        candidates,
+                        paths_done: offset,
+                        matched,
+                    });
                     lookups.defer_provider_work();
                     break 'providers;
                 }
+                scan_advanced = true;
                 let mut context = lookups.context("native", project);
                 if SessionFolderPaths::is_hidden(Path::new(&context.main)) {
                     continue;
@@ -2429,9 +2520,8 @@ fn discover_projects(
     }
     let provider_incomplete =
         headers.is_some() || !scans.pending.is_empty() || scans.first < roots.len();
-    let provider_retry = !deferred_evidence
-        && provider_incomplete
-        && (scans.remaining == 0 || (expired && tree_advanced));
+    let provider_retry = provider_incomplete
+        && (deferred_evidence || scans.remaining == 0 || (expired && (scan_advanced || resumed)));
     if !store
         .repository_policy_is_current(policy.generation)
         .unwrap_or(false)
@@ -2469,10 +2559,102 @@ fn discover_projects(
             .collect(),
         next_cursor,
         partial: partial || deferred_evidence,
-        retry_same_page: cache.provider_progress.is_some()
-            || retry_same_page
-            || (deferred_evidence && cached_claude_evidence),
+        retry_same_page: cache.provider_progress.is_some() || retry_same_page,
+        scan_advanced: (cache.provider_progress.is_some() && scan_advanced) || retry_same_page,
     })
+}
+
+struct RootInventory {
+    claude: ClaudeSourceRoots,
+    cursor: super::file_sources::CursorRoots,
+    started: bool,
+}
+
+/// Run the same provider-root inventory for Settings and onboarding. The first turn
+/// can check standard Pi and Codex roots before touching the Claude index or Cursor directories.
+#[allow(clippy::too_many_arguments)]
+fn list_project_roots_and_groups(
+    store: &Store,
+    cache: &mut Cache,
+    authority: &ListingAuthority,
+    sync_generation: u64,
+    after: Option<&Cursor>,
+    preview: bool,
+    home: Option<&Path>,
+    opencode: impl IntoIterator<Item = PathBuf>,
+    current: &dyn Fn() -> bool,
+) -> Result<Discovery, String> {
+    let mut inventory = (!preview)
+        .then(|| cache.root_scan.take())
+        .flatten()
+        .filter(|(saved, sync, _)| {
+            saved.matches(&authority.binding, authority.generation, now())
+                && *sync == sync_generation
+        })
+        .map(|(_, _, scan)| scan)
+        .unwrap_or_else(|| RootInventory {
+            claude: ClaudeSourceRoots::default(),
+            cursor: super::file_sources::CursorRoots::new(home),
+            started: false,
+        });
+    if !preview && !inventory.started {
+        cache.claude_aliases.clear();
+    }
+    let mut advanced = !inventory.started;
+    let resume_provider = cache.provider_progress.is_some();
+    if inventory.started && !resume_provider {
+        let cursor_deadline = tokio::time::Instant::now() + PROJECT_LISTING_BUDGET / 8;
+        advanced |= inventory
+            .cursor
+            .advance(&|| current() && tokio::time::Instant::now() < cursor_deadline);
+        let previous = inventory.claude.after.clone();
+        if !inventory.claude.complete && current() {
+            let deadline = tokio::time::Instant::now() + PROJECT_LISTING_BUDGET / 8;
+            inventory
+                .claude
+                .advance(store, &mut cache.claude_aliases, &|| {
+                    current() && tokio::time::Instant::now() < deadline
+                })?;
+            advanced |= previous != inventory.claude.after;
+        }
+    }
+    inventory.started = true;
+    let (mut known, _) = known_database_sources(&inventory.claude, opencode, current);
+    known.extend(
+        home.into_iter()
+            .flat_map(super::file_sources::standard_roots),
+    );
+    known.extend(inventory.cursor.roots.iter().cloned());
+    let deadline = tokio::time::Instant::now()
+        + if preview {
+            Duration::from_millis(250)
+        } else {
+            PROJECT_LISTING_BUDGET
+        };
+    if preview {
+        return discover_project_preview(store, &authority.binding, known, deadline, &|| {
+            current() && tokio::time::Instant::now() < deadline
+        });
+    }
+    let mut page = discover_projects(
+        store,
+        cache,
+        (authority, sync_generation),
+        after,
+        (known, inventory.cursor.partial),
+        current,
+        ListingWindow::new(deadline),
+    )?;
+    if !inventory.claude.complete || !inventory.cursor.complete() {
+        let continue_roots = advanced || (resume_provider && cache.provider_progress.is_none());
+        page.partial = true;
+        page.retry_same_page |= continue_roots;
+        page.scan_advanced |= continue_roots;
+    }
+    if page.retry_same_page || page.next_cursor.is_some() {
+        cache.root_scan = Some((authority.clone(), sync_generation, inventory));
+    }
+    Ok(page)
 }
 
 /// Page cached suggestions without saving initial ON rows or changing consent.
@@ -2517,13 +2699,6 @@ pub(crate) async fn cloud_project_groups(
         if !controller.setup_ready.load(Ordering::Acquire) {
             return Err("Cloud folder settings are unavailable.".into());
         }
-        let budget = if preview {
-            Duration::from_millis(250)
-        } else {
-            PROJECT_LISTING_BUDGET
-        };
-        let deadline = tokio::time::Instant::now() + budget;
-        let scanning = || current() && tokio::time::Instant::now() < deadline;
         let store = app
             .state::<Store>()
             .open_reader(Duration::from_millis(100))
@@ -2532,30 +2707,17 @@ pub(crate) async fn cloud_project_groups(
             .project_listing_cache
             .lock()
             .map_err(|_| "Project discovery is unavailable.")?;
-        let (mut known, partial) = known_sources(
+        let discovery = list_project_roots_and_groups(
             &store,
+            &mut cache,
+            &authority,
+            sync_generation,
+            after.as_ref(),
+            preview,
+            antiburn_local::discovery::home_dir().as_deref(),
             antiburn_local::discovery::agents::opencode::native_database_paths(),
-            &scanning,
+            &current,
         )?;
-        let (file_roots, file_partial) = if scanning() {
-            super::file_sources::roots()
-        } else {
-            (Vec::new(), true)
-        };
-        known.extend(file_roots);
-        let discovery = if preview {
-            discover_project_preview(&store, &binding, known, deadline, &scanning)
-        } else {
-            discover_projects(
-                &store,
-                &mut cache,
-                (&authority, sync_generation),
-                after.as_ref(),
-                (known, partial || file_partial),
-                &current,
-                ListingWindow::new(deadline),
-            )
-        };
         let active = controller
             .project_listing_authority
             .lock()
@@ -2570,7 +2732,7 @@ pub(crate) async fn cloud_project_groups(
         if !scope_current() {
             return Err("Cloud folder settings changed.".into());
         }
-        let mut discovery = discovery?;
+        let mut discovery = discovery;
         if onboarding {
             let mut locations = controller
                 .onboarding_locations

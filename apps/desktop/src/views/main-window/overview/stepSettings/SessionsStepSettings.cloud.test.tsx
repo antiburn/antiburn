@@ -519,7 +519,7 @@ it("shows Checking in place of the destination picker while discovery retries", 
   stop()
 })
 
-it("saves the verified Pi folder while its next listing turn is held", async () => {
+it("shows the early Pi folder and saves the late folder after 40 seconds of progress", async () => {
   mockCloud(false, false)
   const { port, ongoing } = cloudProjectFixture()
   const source = { sourceKind: "pi_jsonl" as const, path: "/Example/Pi/sessions" }
@@ -535,31 +535,53 @@ it("saves the verified Pi folder while its next listing turn is held", async () 
     nextCursor: null,
     partial: true,
     retrySamePage: true,
+    scanAdvanced: true,
   }
-  const held = deferred<typeof page>()
+  const late = projectGroup({
+    ...studio,
+    id: "late",
+    label: "Late",
+    path: "/Example/Late",
+    folderPaths: ["/Example/Late"],
+    projects: [{ ...project, projectPath: "/Example/Late" }],
+  })
   port.ongoing!.previewGroups = vi.fn(async () => page)
-  ongoing.groups.mockResolvedValueOnce(page).mockImplementation(() => held.promise)
+  let turns = 0
+  ongoing.groups.mockImplementation(async () => {
+    if (++turns > 8)
+      return {
+        ...page,
+        groups: [studio, late],
+        partial: false,
+        retrySamePage: false,
+        scanAdvanced: false,
+      }
+    await new Promise((resolve) => setTimeout(resolve, 5_000))
+    return page
+  })
   vi.mocked(confirm).mockResolvedValue(true)
   vi.useFakeTimers()
   const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(() => {})
   const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
   try {
-    await act(() => vi.advanceTimersByTimeAsync(7_100))
-    expect(ongoing.groups.mock.calls.length).toBeGreaterThan(1)
-    const picker = screen.getByRole("combobox", { name: studioLabel })
+    await act(() => vi.advanceTimersByTimeAsync(7_000))
+    expect(screen.getByRole("combobox", { name: studioLabel })).toBeEnabled()
+    await act(() => vi.advanceTimersByTimeAsync(35_000))
+    expect(turns).toBe(9)
+    expect(session.getSnapshot().projects?.hasMore).toBe(false)
+    const picker = screen.getByRole("combobox", { name: /Sync destination for Late/ })
     expect(picker).toBeEnabled()
     await act(async () =>
       fireEvent.change(picker, { target: { value: personalBinding.destinationId } }),
     )
     expect(ongoing.enable.mock.calls[0]?.[0]).toMatchObject({
-      projects: [project],
-      projectChoices: { studio: true },
+      projects: late.projects,
+      projectChoices: { late: true },
     })
   } finally {
     unmount()
     stop()
-    held.resolve(page)
     vi.useRealTimers()
   }
 })

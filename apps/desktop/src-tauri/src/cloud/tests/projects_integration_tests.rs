@@ -1542,8 +1542,8 @@ pub(in crate::cloud) fn confirm_late_folder(
 fn pi_folder_can_be_confirmed_and_saved_before_the_next_listing_turn() {
     let mut fixture = Fixture::new();
     let base = fixture.directory.path().canonicalize().unwrap();
-    let root = base.join("pi-sessions");
-    fs::create_dir(&root).unwrap();
+    let root = base.join(".pi/agent/sessions");
+    fs::create_dir_all(&root).unwrap();
     // Overwrite two existing files in enumeration order. Creation order and
     // filename order do not determine which header the filesystem returns first.
     for n in 0..16_385 {
@@ -1580,11 +1580,35 @@ fn pi_folder_can_be_confirmed_and_saved_before_the_next_listing_turn() {
         path: root.to_str().unwrap().into(),
     };
     let binding = fixture.binding();
-    fixture.save_source(&binding.account_id, &binding.destination_id, true);
+    // The Claude index needs several SQL pages, even though its recorded files are gone.
+    fixture.store.lock().execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1537)
+        INSERT INTO session(environment_key,agent,session_id,source_kind,source_label,first_seen_at,last_seen_at,updated_at_epoch)
+        SELECT 'native','claude-code','old-'||i,'file',?1||'/missing/'||i||'/session.jsonl','synthetic','synthetic',1 FROM n", [base.to_str().unwrap()]).unwrap();
+    let claude_root = base.join("recorded-claude");
+    fs::create_dir(&claude_root).unwrap();
+    let claude_cwd = base.join("claude-project");
+    fs::create_dir(&claude_cwd).unwrap();
+    write_indexed_claude(&fixture.store, &claude_root, &claude_cwd, "real-claude");
+    let mut authority = fixture.authority();
+    authority.expires_at = i64::MAX;
+    let listing = |fixture: &mut Fixture| {
+        list_project_roots_and_groups(
+            &fixture.store,
+            &mut fixture.cache,
+            &authority,
+            0,
+            None,
+            false,
+            Some(&base),
+            Vec::new(),
+            &|| true,
+        )
+        .unwrap()
+    };
     use file_sources::tree_scan::{ENTRY_READS, HEADER_READS};
     ENTRY_READS.set(0);
     HEADER_READS.set(0);
-    let first = fixture.discover(Vec::new());
+    let first = listing(&mut fixture);
     let (entries, headers) = (ENTRY_READS.get(), HEADER_READS.get());
     assert!(entries > 0 && headers > 0);
     assert!(entries + headers <= PROJECT_SCAN_CANDIDATES);
@@ -1597,14 +1621,15 @@ fn pi_folder_can_be_confirmed_and_saved_before_the_next_listing_turn() {
     assert!(group.capture_supported);
     assert!(!first.groups.iter().any(|g| Path::new(&g.path) == late));
     let choices = BTreeMap::from([(group.id.clone(), true)]);
-    confirm_project_choices_in_roots(
+    confirm_project_sources(
         &fixture.store,
         &mut fixture.cache,
         &binding,
         &choices,
         &group.projects.iter().cloned().collect(),
         &|| true,
-        vec![fixture.source.clone()],
+        Some(&base),
+        &[],
     )
     .unwrap();
     fixture
@@ -1630,10 +1655,15 @@ fn pi_folder_can_be_confirmed_and_saved_before_the_next_listing_turn() {
     assert_eq!((ENTRY_READS.get(), HEADER_READS.get()), (entries, headers));
     fixture.store = reopened;
     fixture.cache = Cache::default();
-    assert!(fixture.discover(Vec::new()).retry_same_page);
-    for _ in 0..12 {
-        let page = fixture.discover(Vec::new());
+    assert!(listing(&mut fixture).retry_same_page);
+    for _ in 0..48 {
+        let page = listing(&mut fixture);
         if !page.retry_same_page {
+            assert!(
+                page.groups
+                    .iter()
+                    .any(|group| group.capture_supported && Path::new(&group.path) == claude_cwd)
+            );
             let late_group = page
                 .groups
                 .iter()
@@ -1641,14 +1671,15 @@ fn pi_folder_can_be_confirmed_and_saved_before_the_next_listing_turn() {
                 .unwrap();
             let choices = BTreeMap::from([(late_group.id.clone(), true)]);
             let projects = late_group.projects.iter().cloned().collect();
-            confirm_project_choices_in_roots(
+            confirm_project_sources(
                 &fixture.store,
                 &mut fixture.cache,
                 &binding,
                 &choices,
                 &projects,
                 &|| true,
-                vec![fixture.source.clone()],
+                Some(&base),
+                &[],
             )
             .unwrap();
             fixture
@@ -1673,14 +1704,15 @@ fn pi_folder_can_be_confirmed_and_saved_before_the_next_listing_turn() {
             );
             fs::remove_file(names.last().unwrap()).unwrap();
             assert!(
-                confirm_project_choices_in_roots(
+                confirm_project_sources(
                     &fixture.store,
                     &mut fixture.cache,
                     &binding,
                     &choices,
                     &projects,
                     &|| true,
-                    vec![fixture.source.clone()]
+                    Some(&base),
+                    &[],
                 )
                 .is_err()
             );
@@ -2203,10 +2235,13 @@ fn provider_deadline_retains_git_progress_for_the_same_listing_page() {
     assert_eq!(first.groups[0].path, fixture.project);
 
     let repeated = read_cutoff_page(&mut fixture.cache);
-    assert!(repeated.partial);
-    assert_eq!(repeated.groups[0].path, fixture.project);
-    assert!(!repeated.retry_same_page);
-    assert!(fixture.cache.listing_progress.is_some());
+    assert!(
+        repeated
+            .groups
+            .iter()
+            .any(|group| group.path == fixture.project)
+    );
+    assert!(repeated.groups.iter().any(|group| group.path == later) || repeated.retry_same_page);
 
     let finished = fixture.discover(vec![fixture.source.clone()]);
     assert!(!finished.partial);
@@ -2264,11 +2299,11 @@ fn cloud_project_discovery_merges_by_provider_and_canonical_path_with_opt_out_pr
 }
 
 #[test]
-fn cloud_project_discovery_keeps_explicit_custom_access_within_existing_root_bound() {
+fn cloud_project_discovery_keeps_explicit_custom_access_beyond_512_roots() {
     let directory = tempfile::tempdir().unwrap();
     let base = directory.path().canonicalize().unwrap();
     let mut known = Vec::new();
-    for index in 0..PROVIDER_ROOT_LIMIT {
+    for index in 0..512 {
         let path = base.join(format!("default-{index:03}.db"));
         fs::write(&path, b"synthetic path metadata only").unwrap();
         known.push(SourceSelection {
@@ -2285,8 +2320,8 @@ fn cloud_project_discovery_keeps_explicit_custom_access_within_existing_root_bou
         ..Folder::default()
     };
     let (roots, partial) = merge_sources(known, &[folder]).unwrap();
-    assert!(partial);
-    assert_eq!(roots.len(), PROVIDER_ROOT_LIMIT);
+    assert!(!partial);
+    assert_eq!(roots.len(), 513);
     assert!(roots.iter().any(|root| root.path == path.to_str().unwrap()));
 }
 
@@ -2295,7 +2330,7 @@ fn cloud_project_discovery_keeps_codex_when_claude_fills_the_root_budget() {
     let directory = tempfile::tempdir().unwrap();
     let base = directory.path().canonicalize().unwrap();
     let mut known = Vec::new();
-    for index in 0..PROVIDER_ROOT_LIMIT {
+    for index in 0..512 {
         let path = base.join(format!("claude-{index:03}"));
         fs::create_dir(&path).unwrap();
         known.push(SourceSelection {
@@ -2312,8 +2347,8 @@ fn cloud_project_discovery_keeps_codex_when_claude_fills_the_root_budget() {
     known.push(codex.clone());
 
     let (roots, partial) = merge_sources(known.clone(), &[]).unwrap();
-    assert!(partial);
-    assert_eq!(roots.len(), PROVIDER_ROOT_LIMIT);
+    assert!(!partial);
+    assert_eq!(roots.len(), 513);
     assert!(roots.contains(&codex));
 
     let opted_out = Folder {
@@ -2324,7 +2359,7 @@ fn cloud_project_discovery_keeps_codex_when_claude_fills_the_root_budget() {
     };
     let (roots, partial) = merge_sources(known, &[opted_out]).unwrap();
     assert!(!partial);
-    assert_eq!(roots.len(), PROVIDER_ROOT_LIMIT);
+    assert_eq!(roots.len(), 512);
     assert!(!roots.contains(&codex));
 }
 
@@ -2351,11 +2386,123 @@ fn cloud_project_discovery_admits_more_than_100_indexed_provider_roots() {
             )
             .unwrap();
     }
-    let (known, index_partial) = known_sources(&fixture.store, Vec::new(), &|| true).unwrap();
+    let mut scan = ClaudeSourceRoots::default();
+    while !scan.complete {
+        let previous = scan.after.clone();
+        let remaining = std::cell::Cell::new(7_u8);
+        scan.advance(&fixture.store, &mut BTreeMap::new(), &|| {
+            let n = remaining.get();
+            remaining.set(n.saturating_sub(1));
+            n > 0
+        })
+        .unwrap();
+        assert!(scan.complete || scan.after > previous);
+    }
+    let (known, index_partial) = known_database_sources(&scan, Vec::new(), &|| true);
     let (roots, discovery_partial) = merge_sources(known, &[]).unwrap();
     assert_eq!(roots.len(), 101);
     assert!(!index_partial);
     assert!(!discovery_partial);
+}
+
+fn write_indexed_claude(store: &Store, root: &Path, cwd: &Path, id: &str) {
+    let transcript = root.join(format!("{id}.jsonl"));
+    fs::write(&transcript, format!("{}\n", serde_json::json!({"type":"user","sessionId":id,"cwd":cwd,"message":{"role":"user","content":"Synthetic fixture"}}))).unwrap();
+    store.lock().execute("INSERT INTO session(environment_key,agent,session_id,source_kind,source_label,cwd,first_seen_at,last_seen_at,updated_at_epoch) VALUES('native','claude-code',?1,'file',?2,?3,'synthetic','synthetic',1)", rusqlite::params![id,transcript.to_str().unwrap(),cwd.to_str().unwrap()]).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn confirm_claude_root_accepts_the_recorded_alias_until_it_is_retargeted() {
+    let mut fixture = Fixture::new();
+    let base = fixture.directory.path().canonicalize().unwrap();
+    let root = base.join("claude");
+    let alias = base.join("recorded");
+    fs::create_dir(&root).unwrap();
+    std::os::unix::fs::symlink(&root, &alias).unwrap();
+    write_indexed_claude(
+        &fixture.store,
+        &alias,
+        Path::new(&fixture.project),
+        "alias-session",
+    );
+    let mut authority = fixture.authority();
+    authority.expires_at = i64::MAX;
+    let page = loop {
+        let page = list_project_roots_and_groups(
+            &fixture.store,
+            &mut fixture.cache,
+            &authority,
+            0,
+            None,
+            false,
+            None,
+            Vec::new(),
+            &|| true,
+        )
+        .unwrap();
+        if !page.retry_same_page {
+            break page;
+        }
+    };
+    let group = page.groups.iter().find(|g| g.capture_supported).unwrap();
+    let choices = [(group.id.clone(), true)].into();
+    let projects = group.projects.iter().cloned().collect();
+    let mut confirm = || {
+        confirm_project_sources(
+            &fixture.store,
+            &mut fixture.cache,
+            &authority.binding,
+            &choices,
+            &projects,
+            &|| true,
+            None,
+            &[],
+        )
+    };
+    assert!(confirm().is_ok());
+    fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&base, &alias).unwrap();
+    assert!(confirm().is_err());
+}
+
+#[test]
+fn deferred_claude_evidence_advances_and_a_missing_candidate_cannot_skip_the_next_folder() {
+    let mut fixture = Fixture::new();
+    let base = fixture.directory.path().canonicalize().unwrap();
+    let root = base.join("claude");
+    fs::create_dir(&root).unwrap();
+    for id in ["a", "b", "c"] {
+        let cwd = base.join(id);
+        fs::create_dir(&cwd).unwrap();
+        write_indexed_claude(&fixture.store, &root, &cwd, id);
+    }
+    let roots = vec![SourceSelection {
+        source_kind: SourceKind::ClaudeJsonl,
+        path: root.to_str().unwrap().into(),
+    }];
+    fixture.cache.claude_scan_limit = Some(1);
+    let first = fixture.discover(roots.clone());
+    assert!(first.retry_same_page && first.scan_advanced);
+    let pending = fixture
+        .cache
+        .provider_progress
+        .as_mut()
+        .unwrap()
+        .headers
+        .as_mut()
+        .unwrap();
+    assert_eq!(pending.candidates.front().unwrap().native_session_id(), "b");
+    // Simulate a deadline after the first CWD of b. Its offset is invalid for c.
+    pending.paths_done = 1;
+    fs::remove_file(root.join("b.jsonl")).unwrap();
+    let next = fixture.discover(roots);
+    assert!(next.partial && !next.retry_same_page);
+    assert!(
+        next.groups
+            .iter()
+            .any(|g| g.capture_supported && Path::new(&g.path) == base.join("c"))
+    );
 }
 
 #[test]

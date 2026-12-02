@@ -963,7 +963,6 @@ fn scheduler_restarts_large_pi_inventory_and_withholds_duplicate_ids() {
     assert!(fixture.runner.discovery_continuation_due());
     assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 0);
     fixture.restart_scheduler();
-    fixture.schedule_backfill();
     for _ in 0..50 {
         fixture.turn();
         if fixture.service.reserves.load(Ordering::Acquire) != 0 {
@@ -988,7 +987,6 @@ fn scheduler_restarts_large_pi_inventory_and_withholds_duplicate_ids() {
     }
     fixture.accept_count(1);
     fixture.restart_scheduler();
-    fixture.schedule_backfill();
     for _ in 0..45 {
         fixture.turn();
     }
