@@ -333,3 +333,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[path = "tests/packaged_terminal_tests.rs"]
+mod packaged_terminal_tests;
