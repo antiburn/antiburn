@@ -337,7 +337,17 @@ Do not copy private session data or captured machine paths into public docs.
    RELEASE Claude usage mod's payload hash, immutable pin and app/CLI independence.
    Run every vendor route with empty PATH and an injected `ANTIBURN_EXECUTABLE`.
 
-The ignored backend test
+After staging the native CLI payload, run the macOS skill test:
+
+```sh
+cargo nextest run --manifest-path apps/desktop/src-tauri/Cargo.toml --lib --run-ignored only -E 'test(packaged_debug_skill)'
+```
+
+The test installs the debug skill in a temporary OpenCode profile. It removes the
+installed CLI entry point, repairs it, then runs the skill's local search and get
+examples with an empty PATH. Both commands use a synthetic session.
+
+The ignored runtime test
 `native_payload_installs_repairs_and_runs_after_bundle_removal` can run
 locally after generating a native payload. It copies into a temporary root,
 removes its synthetic bundle, and invokes only capabilities with an empty PATH.

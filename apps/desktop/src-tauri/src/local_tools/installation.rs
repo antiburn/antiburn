@@ -384,3 +384,7 @@ fn quote(path: &Path) -> Result<String> {
 #[cfg(all(test, target_os = "macos"))]
 #[path = "tests/installation_tests.rs"]
 mod tests;
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "tests/packaged_skill_integration_tests.rs"]
+mod packaged_skill_integration_tests;
