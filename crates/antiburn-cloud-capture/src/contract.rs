@@ -785,6 +785,8 @@ pub enum Error {
     SourceExcluded,
     /// The host cannot establish automatic capture eligibility.
     EligibilityUnverified,
+    /// Codex has not made the required state available yet.
+    CodexStatePending,
     /// The source database uses unsupported or unsafe schema or ownership rules.
     UnsupportedSource,
     /// A metadata envelope, evidence digest, or source position is invalid.

@@ -1632,14 +1632,22 @@ impl<'a> ProjectScans<'a> {
         &mut self,
         index: usize,
         ids: &[String],
+        deadline: Instant,
+        current: &dyn Fn() -> bool,
     ) -> Option<super::file_sources::Page> {
         if ids.is_empty() || ids.len() >= self.remaining {
             return None;
         }
         let root = Path::new(&self.roots[index].path);
         self.remaining -= ids.len();
-        let page =
-            super::file_sources::discover_codex_hints(root, ids, sync::metadata_limits()).ok()?;
+        let page = super::file_sources::discover_codex_hints(
+            root,
+            ids,
+            sync::metadata_limits(),
+            deadline,
+            current,
+        )
+        .ok()?;
         self.codex_hints.insert(
             index,
             page.candidates
@@ -2122,7 +2130,12 @@ fn discover_projects(
             .take_while(|_| scanning())
             .find_map(|index| {
                 scans
-                    .read_codex_hints(index, &cached_codex_ids)
+                    .read_codex_hints(
+                        index,
+                        &cached_codex_ids,
+                        window.deadline.into_std(),
+                        current,
+                    )
                     .map(|page| (index, Ok(page)))
             });
         let Some((index, listing)) = codex_page.or_else(|| {

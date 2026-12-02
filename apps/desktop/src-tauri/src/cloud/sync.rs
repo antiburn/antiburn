@@ -270,6 +270,7 @@ struct Runner {
     route_denied_until: Option<Instant>,
     /// Bound retries of saved requests without delaying unrelated captures.
     retry_deadlines: BTreeMap<String, (Instant, upload::Failure)>,
+    codex_state_waits: BTreeMap<String, Instant>,
     codex_retention_retries: BTreeMap<String, Instant>,
     /// A successful capability lookup did not advertise this saved job's format.
     unsupported_saved_uploads: BTreeSet<String>,
@@ -1416,6 +1417,8 @@ impl Runner {
         }
         self.retry_deadlines
             .retain(|id, _| jobs.iter().any(|job| &job.identity.capture_id == id));
+        self.codex_state_waits
+            .retain(|id, _| jobs.iter().any(|job| &job.identity.capture_id == id));
         self.unsupported_saved_uploads
             .retain(|id| jobs.iter().any(|job| &job.identity.capture_id == id));
         self.conflict_attempts
@@ -1507,6 +1510,7 @@ impl Runner {
             if let Err(error) = eligibility {
                 return self.hold_saved_codex(store, job, error);
             }
+            self.codex_state_waits.remove(&job.identity.capture_id);
             let origin = job
                 .resource_origin
                 .as_deref()
@@ -1880,7 +1884,8 @@ impl Runner {
             if !current() {
                 return Ok(());
             }
-            let candidate = reopen_waiting_source(&policy, job);
+            let candidate = check_job_codex_state(store, &policy, job)
+                .and_then(|()| reopen_waiting_source(&policy, job));
             if !current() {
                 return Ok(());
             }
@@ -1888,6 +1893,7 @@ impl Runner {
                 .retain(|selection| selection.candidate.source_id() != job.identity.source_id);
             match candidate {
                 Ok(candidate) => {
+                    self.codex_state_waits.remove(&job.identity.capture_id);
                     self.candidates.push_front(Selection {
                         candidate,
                         scope: job.source_scope_id.clone(),
@@ -1897,22 +1903,13 @@ impl Runner {
                         folder_group_id: None,
                     });
                 }
-                Err(CaptureError::SourceExcluded) => {
-                    return self.hold_saved_codex(store, job, CaptureError::SourceExcluded);
-                }
-                Err(CaptureError::Busy | CaptureError::EligibilityUnverified) => {
-                    self.retry_deadlines.insert(
-                        job.identity.capture_id.clone(),
-                        (
-                            Instant::now() + RESERVATION_RETRY_DELAY,
-                            upload::Failure::Offline,
-                        ),
-                    );
-                    self.observe_backfill_problem(
-                        &job.identity.source_id,
-                        Some(SourceProblem::Blocked),
-                    );
-                    return Ok(());
+                Err(
+                    error @ (CaptureError::SourceExcluded
+                    | CaptureError::Busy
+                    | CaptureError::CodexStatePending
+                    | CaptureError::EligibilityUnverified),
+                ) => {
+                    return self.hold_saved_codex(store, job, error);
                 }
                 Err(_) => {
                     store
@@ -2059,6 +2056,14 @@ impl Runner {
                                 .map_err(|_| "Could not save Codex capture eligibility.")?;
                         }
                         self.observe_codex_exclusion(selection.candidate.source_id());
+                        continue;
+                    }
+                    Err(error) if let Some(job) = waiting => {
+                        self.hold_saved_codex(store, job, error)?;
+                        continue;
+                    }
+                    Ok(Some(CodexThreadState::Unrecorded)) if let Some(job) = waiting => {
+                        self.hold_saved_codex(store, job, CaptureError::CodexStatePending)?;
                         continue;
                     }
                     Err(_) | Ok(Some(CodexThreadState::Unrecorded)) => {
@@ -2528,7 +2533,11 @@ impl Runner {
                     JobState::Queued
                 }
                 (_, Some(entry))
-                    if (capacity_refused || matches!(codex_failure, Some(CaptureError::Busy)))
+                    if (capacity_refused
+                        || matches!(
+                            codex_failure,
+                            Some(CaptureError::Busy | CaptureError::CodexStatePending)
+                        ))
                         && entry.state == CaptureState::Preparing
                         && entry.reservation_id.is_none()
                         && entry.manifest.is_none()
@@ -2548,7 +2557,10 @@ impl Runner {
                 let delay = transport.retry_after.unwrap_or(RESERVATION_RETRY_DELAY);
                 self.next_reservation = Some(Instant::now() + delay);
                 self.candidates.push_front(selection);
-                if matches!(codex_failure, Some(CaptureError::Busy)) {
+                if matches!(
+                    codex_failure,
+                    Some(CaptureError::Busy | CaptureError::CodexStatePending)
+                ) {
                     self.state = State::Syncing;
                 }
                 // Round up persisted seconds so a restart cannot shorten the delay.
@@ -2577,7 +2589,10 @@ impl Runner {
             }
             if result.is_err()
                 && transport.failure.is_none()
-                && state != JobState::WaitingForLocalCapacity
+                && !matches!(
+                    state,
+                    JobState::WaitingForCapacity | JobState::WaitingForLocalCapacity
+                )
             {
                 self.state = State::Interrupted;
             }
@@ -2602,12 +2617,8 @@ impl Runner {
         }
         self.state = if jobs.iter().any(|job| {
             job.allowed(&policy)
-                && matches!(
-                    job.state,
-                    JobState::CodexEligibilityUnverified
-                        | JobState::Interrupted
-                        | JobState::Recovering
-                )
+                && (job.state.codex_unverified()
+                    || matches!(job.state, JobState::Interrupted | JobState::Recovering))
         }) {
             State::Interrupted
         } else if self.unsupported_format
@@ -2753,7 +2764,7 @@ fn status_for_destination(
         if job.state == JobState::CodexExcluded {
             continue;
         }
-        if job.state == JobState::CodexEligibilityUnverified {
+        if job.state.codex_unverified() {
             status.interrupted_count += 1;
             status.recovery_required_count += 1;
             if can_offer_retry && saved_retry(job, entry).is_some() {
@@ -2815,7 +2826,8 @@ fn status_for_destination(
             | JobState::Suppressed
             | JobState::Abandoned
             | JobState::CodexExcluded
-            | JobState::CodexEligibilityUnverified => {}
+            | JobState::CodexEligibilityUnverified
+            | JobState::CodexLocalEligibilityUnverified => {}
         }
     }
     status.retry_available = !retryable.is_empty();

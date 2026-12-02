@@ -154,6 +154,18 @@ fn paths(
     root: &Path,
     limits: &Limits,
 ) -> Result<BTreeMap<String, Option<PathBuf>>, Error> {
+    paths_while(kind, root, limits, &|| true)
+}
+
+fn paths_while(
+    kind: SourceKind,
+    root: &Path,
+    limits: &Limits,
+    current: &dyn Fn() -> bool,
+) -> Result<BTreeMap<String, Option<PathBuf>>, Error> {
+    if !current() {
+        return Err(Error::Busy);
+    }
     if !root.is_absolute() || root.canonicalize().ok().as_deref() != Some(root) {
         return Err(Error::InvalidSource);
     }
@@ -167,6 +179,9 @@ fn paths(
     let mut files = BTreeMap::new();
     while let Some((directory, depth)) = directories.pop() {
         for entry in std::fs::read_dir(directory).map_err(|_| Error::InvalidSource)? {
+            if !current() {
+                return Err(Error::Busy);
+            }
             if entries >= limits.discovery_entries {
                 return Err(Error::Limit);
             }
@@ -261,15 +276,16 @@ pub(super) fn preview_codex(
     current: &dyn Fn() -> bool,
 ) -> Result<Vec<Candidate>, Error> {
     let kind = SourceKind::CodexJsonl;
-    let files = paths(kind, root, limits)?;
-    if !current() {
+    let scanning = || current() && Instant::now() < deadline;
+    let files = paths_while(kind, root, limits, &scanning)?;
+    if !scanning() {
         return Ok(Vec::new());
     }
     let excluded = read_codex_exclusions(root, Some(deadline))?;
     Ok(files
         .into_iter()
         .rev()
-        .take_while(|_| current())
+        .take_while(|_| scanning())
         .filter_map(|(id, path)| open(kind, path.as_deref(), &id, limits, &excluded).ok())
         .take(limits.discovery_sessions)
         .collect())
@@ -280,14 +296,21 @@ pub(super) fn discover_codex_hints(
     root: &Path,
     ids: &[String],
     limits: Limits,
+    deadline: Instant,
+    current: &dyn Fn() -> bool,
 ) -> Result<Page, Error> {
     let kind = SourceKind::CodexJsonl;
     let limits = root_limits(kind, limits);
-    let mut files = paths(kind, root, &limits)?;
-    let excluded = codex_exclusions(root)?;
+    let scanning = || current() && Instant::now() < deadline;
+    let excluded = read_codex_exclusions(root, Some(deadline))?;
+    let mut files = paths_while(kind, root, &limits, &scanning)?;
     let mut candidates = Vec::new();
     let mut partial = false;
     for id in ids {
+        if !scanning() {
+            partial = true;
+            break;
+        }
         if let Some(path) = files.remove(id) {
             match open(kind, path.as_deref(), id, &limits, &excluded) {
                 Ok(candidate) => candidates.push(candidate),

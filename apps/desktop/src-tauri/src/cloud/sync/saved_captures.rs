@@ -1,6 +1,7 @@
 //! Recover saved uploads and verify Codex eligibility before dispatch.
 
 use super::super::{file_sources, upload};
+use super::discovery::reopen_waiting_source;
 use super::project_directories::exact_project_directories;
 use super::{RESERVATION_RETRY_DELAY, Runner, State, backfill_progress::SourceProblem};
 use crate::{
@@ -20,8 +21,10 @@ use antiburn_local::discovery::agents::codex::{
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
 };
+
+const CODEX_STATE_WAIT: Duration = Duration::from_secs(60);
 
 impl Runner {
     pub(super) fn retire_saved_codex(
@@ -71,17 +74,18 @@ impl Runner {
         job: &Job,
         error: CaptureError,
     ) -> Result<(), String> {
+        let id = &job.identity.capture_id;
+        let now = Instant::now();
+        if matches!(error, CaptureError::Busy)
+            || (matches!(error, CaptureError::CodexStatePending)
+                && *self.codex_state_waits.entry(id.clone()).or_insert(now) + CODEX_STATE_WAIT
+                    > now)
+        {
+            self.defer_saved_codex(id, now);
+            return Ok(());
+        }
+        self.codex_state_waits.remove(id);
         match error {
-            CaptureError::Busy => {
-                self.retry_deadlines.insert(
-                    job.identity.capture_id.clone(),
-                    (
-                        Instant::now() + RESERVATION_RETRY_DELAY,
-                        upload::Failure::Offline,
-                    ),
-                );
-                self.state = State::Syncing;
-            }
             CaptureError::SourceExcluded => {
                 store
                     .set_cloud_sync_job_state(job, JobState::CodexExcluded)
@@ -89,8 +93,13 @@ impl Runner {
                 self.observe_codex_exclusion(&job.identity.source_id);
             }
             _ => {
+                let state = if job.state == JobState::WaitingForLocalCapacity {
+                    JobState::CodexLocalEligibilityUnverified
+                } else {
+                    JobState::CodexEligibilityUnverified
+                };
                 store
-                    .set_cloud_sync_job_state(job, JobState::CodexEligibilityUnverified)
+                    .set_cloud_sync_job_state(job, state)
                     .map_err(|_| "Could not save Codex capture eligibility.")?;
                 self.observe_backfill_problem(
                     &job.identity.source_id,
@@ -100,6 +109,14 @@ impl Runner {
             }
         }
         Ok(())
+    }
+
+    fn defer_saved_codex(&mut self, id: &str, now: Instant) {
+        self.retry_deadlines.insert(
+            id.into(),
+            (now + RESERVATION_RETRY_DELAY, upload::Failure::Offline),
+        );
+        self.state = State::Syncing;
     }
 }
 
@@ -153,7 +170,7 @@ fn upload_codex_state<T>(
         .cloud_sync_codex_state_required(root, present)
         .map_err(|_| CaptureError::Busy)?;
     match state {
-        CodexState::Missing if required => Err(CaptureError::Busy),
+        CodexState::Missing if required => Err(CaptureError::CodexStatePending),
         CodexState::Missing => Ok(None),
         CodexState::Present(result) => result.map(Some).map_err(file_sources::codex_state_error),
     }
@@ -216,7 +233,7 @@ pub(super) fn check_job_codex_state(
         .ok_or(CaptureError::InvalidIdentity)?;
     match read_upload_codex_thread(store, policy, &job.source_scope_id, id)? {
         Some(CodexThreadState::Excluded) => Err(CaptureError::SourceExcluded),
-        Some(CodexThreadState::Unrecorded) => Err(CaptureError::Busy),
+        Some(CodexThreadState::Unrecorded) => Err(CaptureError::CodexStatePending),
         Some(CodexThreadState::Eligible) | None => Ok(()),
     }
 }
@@ -242,6 +259,7 @@ pub(super) fn retry_saved_jobs(
         .entries()
         .map_err(|_| "Could not read saved captures.")?;
     let mut retried = BTreeSet::new();
+    let mut codex_problem = None;
     for mut job in store
         .cloud_sync_jobs(&policy.account_id, &policy.destination_id, origin)
         .map_err(|_| "Could not read saved capture jobs.")?
@@ -255,11 +273,32 @@ pub(super) fn retry_saved_jobs(
         let entry = entries.iter().find(|entry| entry.identity == job.identity);
         let action = saved_retry(&job, entry);
         if action == Some(SavedRetry::VerifyCodex) {
-            let result = check_saved_codex_eligibility(store, spool, policy, &job);
+            let empty = entry.is_some_and(empty_preparation);
+            let local = job.state == JobState::CodexLocalEligibilityUnverified;
+            let result = if empty || local {
+                check_job_codex_state(store, policy, &job)
+                    .and_then(|()| reopen_waiting_source(policy, &job).map(|_| ()))
+            } else {
+                check_saved_codex_eligibility(store, spool, policy, &job)
+            };
             if !current() {
                 return Err("Cloud upload controls changed. Saved captures are kept.".into());
             }
             match result {
+                Ok(()) if local => {
+                    store
+                        .defer_cloud_sync_local_capture(&job, super::now())
+                        .map_err(|_| "Could not save verified Codex capture eligibility.")?;
+                    retried.insert(job.identity.capture_id);
+                }
+                Ok(()) if empty => {
+                    store
+                        .set_cloud_sync_job_state(&job, JobState::Recovering)
+                        .map_err(|_| "Could not save capture recovery intent.")?;
+                    job.state = JobState::Recovering;
+                    finish_empty_recovery(store, spool, &job, entry)?;
+                    retried.insert(job.identity.capture_id);
+                }
                 Ok(()) => {
                     store
                         .set_cloud_sync_job_state(&job, JobState::Queued)
@@ -270,8 +309,17 @@ pub(super) fn retry_saved_jobs(
                     store
                         .set_cloud_sync_job_state(&job, JobState::CodexExcluded)
                         .map_err(|_| "Could not save Codex capture eligibility.")?;
+                    retried.insert(job.identity.capture_id);
                 }
-                Err(_) => {}
+                Err(error) => {
+                    codex_problem.get_or_insert(match error {
+                        CaptureError::Busy => "Codex state is busy. Try again in a moment.",
+                        CaptureError::CodexStatePending => {
+                            "Codex state is unavailable or has not recorded this session yet. Try again when it is available."
+                        }
+                        _ => "Could not verify Codex capture eligibility. Saved captures are kept.",
+                    });
+                }
             }
         } else if action == Some(SavedRetry::RecoverEmpty) {
             if job.state != JobState::Recovering {
@@ -290,6 +338,11 @@ pub(super) fn retry_saved_jobs(
         } else if action == Some(SavedRetry::ClearDelay) {
             retried.insert(job.identity.capture_id);
         }
+    }
+    if retried.is_empty()
+        && let Some(problem) = codex_problem
+    {
+        return Err(problem.into());
     }
     Ok(retried)
 }
@@ -322,6 +375,7 @@ pub(super) enum SavedRetry {
 /// Use the same saved evidence to offer Retry and to apply it.
 pub(super) fn saved_retry(job: &Job, entry: Option<&QueueEntry>) -> Option<SavedRetry> {
     match (job.state, entry) {
+        (JobState::CodexLocalEligibilityUnverified, None) => Some(SavedRetry::VerifyCodex),
         (JobState::CodexEligibilityUnverified, Some(entry))
             if matches!(
                 entry.state,
@@ -332,7 +386,7 @@ pub(super) fn saved_retry(job: &Job, entry: Option<&QueueEntry>) -> Option<Saved
         }
         (JobState::Recovering, None) => Some(SavedRetry::RecoverEmpty),
         (JobState::CodexEligibilityUnverified, Some(entry)) if empty_preparation(entry) => {
-            Some(SavedRetry::RecoverEmpty)
+            Some(SavedRetry::VerifyCodex)
         }
         (
             JobState::Interrupted | JobState::Pending | JobState::Recovering | JobState::Fenced,

@@ -129,6 +129,8 @@ fn codex_automatic_discovery_filters_full_pages_hints_and_exact_reopen() {
             parent.clone(),
         ],
         limits.clone(),
+        Instant::now() + Duration::from_secs(1),
+        &|| true,
     )
     .unwrap();
     assert!(!hints.partial);
@@ -1687,6 +1689,14 @@ fn onboarding_codex_preview_does_not_wait_for_a_state_lock() {
 
     let start = std::time::Instant::now();
     let deadline = start + Duration::from_millis(250);
+    let hints = file_sources::discover_codex_hints(
+        &sessions,
+        &["12345678-1234-1234-1234-123456789abc".into()],
+        sync::metadata_limits(),
+        deadline,
+        &|| true,
+    );
+    assert!(matches!(hints, Err(antiburn_cloud_capture::Error::Busy)));
     let result =
         file_sources::preview_codex(&sessions, &sync::metadata_limits(), deadline, &|| true);
     assert!(matches!(result, Err(antiburn_cloud_capture::Error::Busy)));

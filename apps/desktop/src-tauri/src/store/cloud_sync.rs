@@ -271,6 +271,8 @@ pub(crate) enum JobState {
     Fenced,
     CodexExcluded,
     CodexEligibilityUnverified,
+    /// Eligibility is unverified after local capacity refused spool publication.
+    CodexLocalEligibilityUnverified,
     Accepted,
     Suppressed,
     Recovering,
@@ -279,7 +281,14 @@ pub(crate) enum JobState {
 
 impl JobState {
     pub(crate) fn codex_held(self) -> bool {
-        matches!(self, Self::CodexExcluded | Self::CodexEligibilityUnverified)
+        self == Self::CodexExcluded || self.codex_unverified()
+    }
+
+    pub(crate) fn codex_unverified(self) -> bool {
+        matches!(
+            self,
+            Self::CodexEligibilityUnverified | Self::CodexLocalEligibilityUnverified
+        )
     }
 
     /// Terminal jobs keep their IDs after the spool releases its receipt.

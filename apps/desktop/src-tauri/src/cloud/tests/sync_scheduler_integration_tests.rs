@@ -1721,12 +1721,25 @@ fn codex_saved_transfer_rechecks_an_unverified_hold_only_on_retry() {
             &fixture.policy,
             &|| true
         )
-        .unwrap()
-        .is_empty()
+        .unwrap_err()
+        .contains("Codex state is unavailable")
     );
     create_codex_state(&database)
         .execute("INSERT INTO threads VALUES (?1, 'cli')", [CODEX_PARENT])
         .unwrap();
+    let state = rusqlite::Connection::open(&database).unwrap();
+    state.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    assert_eq!(
+        retry_saved_jobs(
+            &fixture.store,
+            fixture.host.spool().unwrap(),
+            &fixture.policy,
+            &|| true,
+        )
+        .unwrap_err(),
+        "Codex state is busy. Try again in a moment."
+    );
+    state.execute_batch("ROLLBACK").unwrap();
     fixture.turn();
     assert_eq!(fixture.service.requests.load(Ordering::Acquire), requests);
     assert_eq!(
@@ -1816,7 +1829,43 @@ fn codex_capacity_reopen_holds_newly_excluded_rollouts() {
                 .unwrap();
         }
 
+        fixture.restart_scheduler();
+        let database = root.parent().unwrap().join("state_5.sqlite");
+        let state = create_codex_state(&database);
+        state.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        fixture.turn();
+        let id = &job.identity.capture_id;
+        assert!(fixture.runner.retry_deadlines[id].0 > Instant::now());
+        state.execute_batch("ROLLBACK").unwrap();
+
+        fixture.runner.retry_deadlines.get_mut(id).unwrap().0 = Instant::now();
+        fixture.turn();
+        let pending_since = fixture.runner.codex_state_waits.get_mut(id).unwrap();
+        *pending_since -= Duration::from_secs(61);
+        fixture.runner.retry_deadlines.get_mut(id).unwrap().0 = Instant::now();
+        fixture.turn();
+        assert_eq!(
+            fixture.store.cloud_sync_job(id).unwrap().unwrap().state,
+            if local_capacity {
+                JobState::CodexLocalEligibilityUnverified
+            } else {
+                JobState::CodexEligibilityUnverified
+            }
+        );
+        state
+            .execute("INSERT INTO threads VALUES (?1, 'cli')", [CODEX_CHILD])
+            .unwrap();
         write_codex_rollout(&root, &fixture.project, CODEX_CHILD, codex_spawn_origin());
+        assert_eq!(
+            retry_saved_jobs(
+                &fixture.store,
+                fixture.host.spool().unwrap(),
+                &fixture.policy,
+                &|| true
+            )
+            .unwrap(),
+            BTreeSet::from([id.clone()])
+        );
         fixture.service.mode.store(CODEX_AND_PI, Ordering::Release);
         let reserves = fixture.service.reserves.load(Ordering::Acquire);
         fixture.restart_scheduler();
