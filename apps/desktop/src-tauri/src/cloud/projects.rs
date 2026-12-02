@@ -103,7 +103,9 @@ pub(super) struct Cache {
     listing_progress: Option<ListingProgress>,
     provider_progress: Option<ProviderProgress>,
     root_scan: Option<(ListingAuthority, u64, RootInventory)>,
+    // Keep the last complete alias inventory while Settings refreshes the same scope.
     claude_aliases: BTreeMap<String, BTreeSet<String>>,
+    alias_scope: Option<(ListingAuthority, u64)>,
     #[cfg(test)]
     claude_scan_limit: Option<u64>,
     folder_files: BTreeMap<ProjectSelection, (PathBuf, String)>,
@@ -947,6 +949,7 @@ fn context_for_path(
 /// This does not enumerate a second copy of provider directory layouts.
 #[derive(Default)]
 struct ClaudeSourceRoots {
+    aliases: BTreeMap<String, BTreeSet<String>>,
     after: String,
     roots: BTreeSet<SourceSelection>,
     complete: bool,
@@ -954,12 +957,7 @@ struct ClaudeSourceRoots {
 
 impl ClaudeSourceRoots {
     /// Advance only past examined paths. A deadline can interrupt a database page.
-    fn advance(
-        &mut self,
-        store: &Store,
-        aliases: &mut BTreeMap<String, BTreeSet<String>>,
-        scanning: &dyn Fn() -> bool,
-    ) -> Result<(), String> {
+    fn advance(&mut self, store: &Store, scanning: &dyn Fn() -> bool) -> Result<(), String> {
         let paths = store
             .cloud_claude_source_paths_page(&self.after, 512)
             .map_err(|_| "Could not read cached session source metadata.")?;
@@ -998,7 +996,7 @@ impl ClaudeSourceRoots {
                 if let Some(recorded) = root.to_str()
                     && recorded != path
                 {
-                    aliases
+                    self.aliases
                         .entry(path.clone())
                         .or_default()
                         .insert(recorded.to_owned());
@@ -1022,7 +1020,7 @@ fn known_sources(
 ) -> Result<(Vec<SourceSelection>, bool), String> {
     let mut scan = ClaudeSourceRoots::default();
     while !scan.complete && scanning() {
-        scan.advance(store, &mut BTreeMap::new(), scanning)?;
+        scan.advance(store, scanning)?;
     }
     Ok(known_database_sources(&scan, opencode_databases, scanning))
 }
@@ -1325,6 +1323,14 @@ pub(super) fn confirm_project_sources(
                 let mut verified = false;
                 for recorded in std::iter::once(&root.path)
                     .chain(cache.claude_aliases.get(&root.path).into_iter().flatten())
+                    .chain(
+                        cache
+                            .root_scan
+                            .as_ref()
+                            .and_then(|(_, _, inventory)| inventory.claude.aliases.get(&root.path))
+                            .into_iter()
+                            .flatten(),
+                    )
                 {
                     if Path::new(recorded).canonicalize().ok().as_deref()
                         == Some(Path::new(&root.path))
@@ -2272,6 +2278,7 @@ fn discover_projects(
             if !within_budget() {
                 break;
             }
+            let first_before = scans.first;
             let Some((index, listing)) = scans.next(
                 current,
                 |_| true,
@@ -2279,6 +2286,7 @@ fn discover_projects(
             ) else {
                 break;
             };
+            scan_advanced |= scans.first > first_before;
             let root = &roots[index];
             let (candidates, preview) = match listing {
                 Ok(page) => {
@@ -2597,8 +2605,14 @@ fn list_project_roots_and_groups(
             cursor: super::file_sources::CursorRoots::new(home),
             started: false,
         });
-    if !preview && !inventory.started {
+    if !preview
+        && !cache.alias_scope.as_ref().is_some_and(|(previous, sync)| {
+            previous.matches(&authority.binding, authority.generation, now())
+                && *sync == sync_generation
+        })
+    {
         cache.claude_aliases.clear();
+        cache.alias_scope = Some((authority.clone(), sync_generation));
     }
     let mut advanced = !inventory.started;
     let resume_provider = cache.provider_progress.is_some();
@@ -2610,11 +2624,12 @@ fn list_project_roots_and_groups(
         let previous = inventory.claude.after.clone();
         if !inventory.claude.complete && current() {
             let deadline = tokio::time::Instant::now() + PROJECT_LISTING_BUDGET / 8;
-            inventory
-                .claude
-                .advance(store, &mut cache.claude_aliases, &|| {
-                    current() && tokio::time::Instant::now() < deadline
-                })?;
+            inventory.claude.advance(store, &|| {
+                current() && tokio::time::Instant::now() < deadline
+            })?;
+            if inventory.claude.complete {
+                cache.claude_aliases = std::mem::take(&mut inventory.claude.aliases);
+            }
             advanced |= previous != inventory.claude.after;
         }
     }
