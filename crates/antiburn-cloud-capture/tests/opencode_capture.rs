@@ -8,6 +8,10 @@ use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+#[path = "../src/sqlite_native/test_decode.rs"]
+mod test_decode;
+use test_decode::{NativeCell, decode, observable_columns};
+
 const CURRENT: &str = include_str!("../../../fixtures/cloud/opencode/current.sql");
 
 #[derive(Default)]
@@ -142,6 +146,128 @@ fn expanded(root: &Path, identity: &CaptureIdentity, stream: &CapturedStream) ->
         GzDecoder::new(file).read_to_end(&mut bytes).unwrap();
     }
     bytes
+}
+
+#[test]
+fn saved_native_rows_match_projection_fixture_cells_and_order() {
+    let (_temporary, database, connection) = fixture();
+    let candidate = selected(&database, "ses_main");
+    let identity = identity(&candidate, "fixture-row-comparison");
+    let root = database.parent().unwrap().join("spool");
+    let entry = Spool::open(&root, Limits::default())
+        .unwrap()
+        .capture(
+            identity.clone(),
+            &candidate,
+            Default::default(),
+            &mut SavedTransport::default(),
+        )
+        .unwrap();
+    let manifest = entry.manifest.unwrap();
+    let stream = manifest
+        .streams
+        .iter()
+        .find(|stream| stream.stream_id == "native-rows")
+        .unwrap();
+    let bytes = expanded(&root, &identity, stream);
+    let (encoding, tables) = decode(&bytes).expect("decode saved OpenCode native rows");
+    assert_eq!(encoding, "UTF-8");
+
+    // Specify the fixture's expected ownership and order independently of the
+    // provider selector so changes in either cannot silently change the result.
+    let selections: &[(&str, &str, &[&str])] = &[
+        ("session_v2", "id = 'ses_main'", &["id"]),
+        ("session_message", "session_id = 'ses_main'", &["seq", "id"]),
+        (
+            "session_part",
+            "session_id = 'ses_main'",
+            &["message_id", "ordinal"],
+        ),
+        (
+            "event_sequence",
+            "aggregate_id = 'ses_main'",
+            &["aggregate_id"],
+        ),
+        ("event", "aggregate_id = 'ses_main'", &["seq", "id"]),
+        (
+            "session_inbox",
+            "session_id = 'ses_main'",
+            &["enqueued_seq", "id"],
+        ),
+        ("instruction_entry", "session_id = 'ses_main'", &["key"]),
+        (
+            "instruction_state",
+            "session_id = 'ses_main'",
+            &["session_id"],
+        ),
+        ("job", "session_id = 'ses_main'", &["notification_id"]),
+        (
+            "blob_ref",
+            "session_id = 'ses_main'",
+            &["seq", "message_id", "hash"],
+        ),
+        (
+            "instruction_blob",
+            "value IN ('\"initial\"', '\"retired\"', '\"current\"')",
+            &["hash"],
+        ),
+        (
+            "blob",
+            "data IN (X'68656c6c6f', X'616263', X'73706c69742d6f6e6c79', X'6576656e742d6f6e6c79', X'7175657565642d6f6e6c79')",
+            &["hash"],
+        ),
+    ];
+    assert_eq!(
+        tables
+            .iter()
+            .map(|table| table.name.as_str())
+            .collect::<Vec<_>>(),
+        selections
+            .iter()
+            .map(|&(name, _, _)| name)
+            .collect::<Vec<_>>(),
+        "saved OpenCode table names and order",
+    );
+
+    for (captured, &(table, filter, order)) in tables.iter().zip(selections) {
+        assert_eq!(
+            captured.columns,
+            observable_columns(&connection, table),
+            "{table} column names, declared types, and order",
+        );
+        let key_columns = connection
+            .prepare("SELECT cid FROM pragma_table_info(?1) WHERE pk > 0 ORDER BY pk")
+            .unwrap()
+            .query_map([table], |row| row.get::<_, usize>(0))
+            .unwrap()
+            .map(|column| column.unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(captured.key_columns, key_columns, "{table} key columns");
+        let order_columns = captured
+            .order_columns
+            .iter()
+            .map(|&index| captured.columns[index].name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(order_columns, order, "{table} order columns");
+
+        let mut statement = connection
+            .prepare(&format!(
+                "SELECT * FROM {table} WHERE {filter} ORDER BY {}",
+                order.join(", ")
+            ))
+            .unwrap();
+        let columns = statement.column_count();
+        let mut rows = statement.query([]).unwrap();
+        let mut expected = Vec::new();
+        while let Some(row) = rows.next().unwrap() {
+            let mut cells = Vec::with_capacity(columns);
+            for column in 0..columns {
+                cells.push(NativeCell::from(row.get_ref(column).unwrap()));
+            }
+            expected.push(cells);
+        }
+        assert_eq!(captured.rows, expected, "{table} selected rows and order");
+    }
 }
 
 #[test]

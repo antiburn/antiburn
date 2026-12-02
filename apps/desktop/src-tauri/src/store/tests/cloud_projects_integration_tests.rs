@@ -54,22 +54,43 @@ fn cloud_folder_queries_do_not_wait_for_the_writer_connection() {
 }
 
 #[test]
-fn cloud_project_pages_include_old_rows_all_agents_and_separate_environments() {
+fn recent_worktree_hints_seek_the_session_activity_index() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open_in_memory(directory.path()).unwrap();
-    for (index, environment, agent, cwd) in [
-        (1, "native", "claude-code", "/Example/project"),
-        (2, "native", "codex", "/Example/project"),
-        (3, "wsl:example", "claude-code", "/Example/project"),
-        (4, "native", "pi", "/Example/older"),
+    let connection = store.lock();
+    let mut statement = connection
+        .prepare(&format!("EXPLAIN QUERY PLAN {RECENT_WORKTREE_CWDS}"))
+        .unwrap();
+    let steps = statement
+        .query_map([], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert!(
+        steps
+            .iter()
+            .any(|step| step.contains("SEARCH session USING INDEX session_recency_keyset")),
+        "{steps:?}"
+    );
+}
+
+#[test]
+fn cloud_project_pages_stay_complete_when_session_activity_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory(directory.path()).unwrap();
+    for (index, environment, agent, cwd, activity) in [
+        (1, "native", "claude-code", "/Example/project", 400),
+        (2, "native", "codex", "/Example/project", 100),
+        (3, "wsl:example", "claude-code", "/Example/project", 300),
+        (4, "native", "pi", "/Example/older", 300),
     ] {
         store
             .lock()
             .execute(
                 "INSERT INTO session(environment_key,agent,session_id,source_kind,source_label,cwd,recorded_cwd,
                 first_seen_at,last_seen_at,updated_at_epoch)
-             VALUES(?1,?2,?3,'file','/Example/native/session.jsonl',?4,?4,'synthetic','synthetic',1)",
-                params![environment, agent, format!("session-{index}"), cwd],
+             VALUES(?1,?2,?3,'file','/Example/native/session.jsonl',?4,?4,'synthetic','synthetic',?5)",
+                 params![environment, agent, format!("session-{index}"), cwd, activity],
             )
             .unwrap();
     }
@@ -79,23 +100,38 @@ fn cloud_project_pages_include_old_rows_all_agents_and_separate_environments() {
             "INSERT INTO session(environment_key,agent,session_id,source_kind,source_label,cwd,
             first_seen_at,last_seen_at,updated_at_epoch)
          VALUES('native','claude-code','inferred','file','/Example/native/session.jsonl',
-            '/Example/inferred','synthetic','synthetic',1)",
+             '/Example/inferred','synthetic','synthetic',NULL)",
             [],
         )
         .unwrap();
     let first = store.cloud_project_suggestions_page(None, 1).unwrap();
-    assert_eq!(first[0].cwd, "/Example/older");
+    assert_eq!(first[0].cwd, "/Example/inferred");
     let cursor = Cursor {
         environment: first[0].environment.clone(),
         cwd: first[0].cwd.clone(),
     };
-    let next = store
-        .cloud_project_suggestions_page(Some(&cursor), 2)
+    store
+        .lock()
+        .execute(
+            "UPDATE session SET updated_at_epoch=500 WHERE agent='pi'",
+            [],
+        )
         .unwrap();
-    assert_eq!(next.len(), 2);
-    assert_eq!(next[0].agents.len(), 2);
-    assert_eq!(next[0].session_count, 2);
-    assert_eq!(next[1].environment, "wsl:example");
+    let next = store
+        .cloud_project_suggestions_page(Some(&cursor), 3)
+        .unwrap();
+    assert_eq!(next.len(), 3);
+    assert_eq!(next[0].cwd, "/Example/older");
+    assert_eq!(next[0].activity_epoch, Some(500));
+    assert_eq!(next[1].cwd, "/Example/project");
+    assert_eq!(next[1].agents.len(), 2);
+    assert_eq!(next[1].session_count, 2);
+    assert_eq!(next[1].activity_epoch, Some(400));
+    assert_eq!(next[2].environment, "wsl:example");
+    assert_eq!(
+        store.cloud_recent_worktree_cwds().unwrap(),
+        ["/Example/older", "/Example/project"]
+    );
     assert_eq!(
         store.cloud_claude_source_paths_page("", 512).unwrap(),
         vec!["/Example/native/session.jsonl"]

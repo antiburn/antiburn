@@ -18,24 +18,27 @@ pub async fn open_overlay_window(
         return Ok(());
     }
 
-    let request = antiburn_hud::request_visibility(true);
+    let request = crate::hud::request_visibility(true);
     let store = app.state::<Store>().inner().clone();
     let (entries, dock) = run_blocking(move || {
         // A manual open saves the preference for the next launch.
-        if antiburn_hud::visibility_request_is_current(request) {
-            crate::hud::save_enabled(&store, true);
-        }
+        crate::hud::save_visibility(&store, true, request);
         Ok((
             crate::hud::load_placements(&store),
             crate::hud::load_dock(&store),
         ))
     })
     .await?;
-    let needs_exposure = hud_needs_exposure(&app);
+    let needs_exposure = crate::main_window::on_main_value(&app, |app| {
+        antiburn_hud::refresh_notch();
+        hud_needs_exposure(app)
+    })
+    .await?;
     if needs_exposure {
-        crate::analytics::prepare_hud_exposure(origin);
+        crate::hud::with_current_visibility(request, || {
+            crate::analytics::prepare_hud_exposure(origin);
+        });
     }
-    crate::main_window::on_main_value(&app, |_| antiburn_hud::refresh_notch()).await?;
     let hud_app = app.clone();
     let opened = run_blocking(move || {
         let interface_scale = crate::interface_scale::current(&hud_app);
@@ -45,7 +48,7 @@ pub async fn open_overlay_window(
     .await;
     if let Err(error) = opened {
         if needs_exposure {
-            crate::analytics::cancel_hud_exposure();
+            crate::hud::with_current_visibility(request, crate::analytics::cancel_hud_exposure);
         }
         return Err(error);
     }
@@ -67,7 +70,7 @@ pub fn hud_drag_ended(reason: String, origin_known: bool) {
 /// one.
 #[tauri::command]
 pub async fn tear_off_overlay(app: tauri::AppHandle) -> CommandResult<bool> {
-    let revision = crate::hud::request_drag();
+    let revision = run_blocking(|| Ok(crate::hud::request_drag())).await?;
     crate::main_window::on_main_value(&app, |_| antiburn_hud::refresh_notch()).await?;
     run_blocking(move || {
         let was_docked = antiburn_hud::begin_drag(&app, revision);
@@ -188,10 +191,12 @@ pub async fn record_hud_position(app: tauri::AppHandle) -> CommandResult<()> {
 /// Hide the usage HUD and cancel any pending reveal.
 #[tauri::command]
 pub async fn hide_overlay_window(app: tauri::AppHandle) -> CommandResult<()> {
-    let request = antiburn_hud::request_visibility(false);
-    crate::analytics::cancel_hud_exposure();
-    crate::hud::save_enabled(&app.state::<Store>(), false);
-    run_blocking(move || antiburn_hud::hide(&app, request).map_err(fail)).await
+    let request = crate::hud::request_visibility(false);
+    run_blocking(move || {
+        crate::hud::save_visibility(&app.state::<Store>(), false, request);
+        antiburn_hud::hide(&app, request).map_err(fail)
+    })
+    .await
 }
 
 /// Return whether the HUD should run while its retained renderer mounts.

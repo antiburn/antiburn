@@ -96,12 +96,12 @@ fn connected(directory: &Path, origin: &str) -> Engine {
         .unwrap()
         .replace(Phase::Active, Cleanup::None)
         .unwrap();
-    engine.access = Some(Access {
+    engine.access = Some(Arc::new(Access {
         token: "synthetic-api-access".into(),
         expires_at: 900,
         epoch: record.epoch,
         session,
-    });
+    }));
     engine.status = AuthStatus::SignedIn;
     engine
 }

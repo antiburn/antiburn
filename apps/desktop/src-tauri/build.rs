@@ -2,6 +2,10 @@ include!("src/app_commands.rs");
 
 use std::env;
 use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use sha2::{Digest, Sha256};
 
 macro_rules! command_names {
     ($( $(#[$meta:meta])* $handler:path => $name:literal, )*) => {
@@ -77,11 +81,162 @@ fn configure_windows_common_controls() {
     }
 }
 
-fn main() {
-    println!(
-        "cargo:rustc-env=ANTIBURN_CLI_TARGET={}",
-        env::var("TARGET").expect("Cargo target")
+fn configure_cli_payload(target: &str) {
+    const PACKAGER: &str = "../../../scripts/build-cli-sidecar.mjs";
+    println!("cargo:rerun-if-env-changed=ANTIBURN_STAGE_CLI");
+    let config: serde_json::Value = env::var("TAURI_CONFIG")
+        .ok()
+        .map(|config| serde_json::from_str(&config).expect("invalid Tauri configuration"))
+        .unwrap_or_default();
+    let resources = &config["bundle"]["resources"];
+    let runtime_directory = Path::new("cli-payload");
+    let cli_sources = resources
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(source, destination)| {
+            let destination = Path::new(destination.as_str()?);
+            if !destination.starts_with(runtime_directory) {
+                return None;
+            }
+            assert_eq!(
+                destination, runtime_directory,
+                "Map the complete CLI payload directory"
+            );
+            Some(PathBuf::from(source))
+        })
+        .chain(
+            resources
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .map(Path::new)
+                .filter(|source| source.starts_with(runtime_directory))
+                .map(|source| {
+                    assert_eq!(
+                        source, runtime_directory,
+                        "Map the complete CLI payload directory"
+                    );
+                    source.to_owned()
+                }),
+        )
+        .collect::<Vec<_>>();
+    let stage = env::var_os("ANTIBURN_STAGE_CLI").map(PathBuf::from);
+    let Some(payload) = cli_sources.first() else {
+        assert!(stage.is_none(), "Tauri did not map the staged CLI payload");
+        return;
+    };
+    assert_eq!(
+        cli_sources.len(),
+        1,
+        "Tauri must map exactly one CLI payload"
     );
+    let profile = env::var("PROFILE").expect("Cargo profile");
+    let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo build output directory"));
+    let profile_directory = output
+        .ancestors()
+        .find(|path| path.file_name().is_some_and(|name| name == "build"))
+        .and_then(Path::parent)
+        .and_then(Path::file_name);
+    assert_eq!(
+        profile_directory,
+        Some(std::ffi::OsStr::new(&profile)),
+        "CLI payload builds require the standard debug or release Cargo profile"
+    );
+    if let Some(stage) = stage {
+        assert_eq!(stage, *payload, "Tauri mapped a different CLI payload");
+        assert_eq!(
+            env::var("HOST").as_deref(),
+            Ok(target),
+            "CLI setup requires the host target"
+        );
+        for path in [
+            PACKAGER,
+            "../../cli/Cargo.toml",
+            "../../cli/Cargo.lock",
+            "../../cli/src",
+            "../../../crates/antiburn-local/src",
+            "../../../crates/antiburn-checks-store/src",
+        ] {
+            println!("cargo:rerun-if-changed={path}");
+        }
+        let mut packager = Command::new("node");
+        packager
+            .args([PACKAGER, "--target", target, "--output"])
+            .arg(payload);
+        if profile == "debug" {
+            packager.arg("--debug");
+        }
+        if cfg!(feature = "cloud") {
+            packager.arg("--cloud");
+        }
+        let status = packager.status().expect("could not start the CLI packager");
+        assert!(status.success(), "CLI packager failed: {status}");
+    }
+    let audit: serde_json::Value = serde_json::from_slice(
+        &fs::read(payload.join("native-dependencies.json"))
+            .expect("CLI payload metadata is missing; build it or pass --with-cli"),
+    )
+    .expect("invalid CLI payload metadata");
+    assert_eq!(
+        audit["target"].as_str(),
+        Some(target),
+        "CLI payload has a different target from Desktop; rebuild it or pass --with-cli"
+    );
+    assert_eq!(
+        audit["cloud"].as_bool(),
+        Some(cfg!(feature = "cloud")),
+        "CLI payload has a different Cloud feature from Desktop; rebuild it or pass --with-cli"
+    );
+    assert_eq!(
+        audit["profile"].as_str(),
+        Some(profile.as_str()),
+        "CLI payload has a different Cargo profile from Desktop; rebuild it or pass --with-cli"
+    );
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &fs::read(payload.join("manifest.json")).expect("missing CLI manifest"),
+    )
+    .expect("invalid CLI manifest");
+    let executable = if target.contains("windows") {
+        "antiburn-cli.exe"
+    } else {
+        "antiburn-cli"
+    };
+    assert_eq!(
+        manifest["executable"].as_str(),
+        Some(executable),
+        "invalid CLI executable name"
+    );
+    let bytes = fs::read(payload.join(executable)).expect("missing CLI payload");
+    let digest: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(
+        manifest["sha256"].as_str(),
+        Some(digest.as_str()),
+        "CLI manifest digest does not match the executable"
+    );
+    assert_eq!(
+        audit["sha256"].as_str(),
+        Some(digest.as_str()),
+        "CLI build metadata does not match the executable"
+    );
+    println!("cargo:rustc-env=ANTIBURN_CLI_PAYLOAD_SHA256={digest}");
+    if tauri_build::is_dev() {
+        let source =
+            fs::canonicalize(payload).expect("cannot locate the validated dev CLI payload");
+        println!(
+            "cargo:rustc-env=ANTIBURN_DEV_CLI_PAYLOAD={}",
+            source.to_str().expect("dev CLI payload path must be UTF-8")
+        );
+    }
+}
+
+fn main() {
+    let target = env::var("TARGET").expect("Cargo target");
+    println!("cargo:rustc-env=ANTIBURN_CLI_TARGET={target}");
     // `analytics::config` reads these with `option_env!`, which is
     // resolved at compile time. Cargo does not track an environment variable
     // as an input unless it is told to, so without these two lines changing
@@ -100,6 +255,7 @@ fn main() {
     println!("cargo:rerun-if-changed=permissions");
     validate_command_permissions();
     configure_windows_common_controls();
+    configure_cli_payload(&target);
     let attributes = tauri_build::Attributes::new()
         .app_manifest(tauri_build::AppManifest::new().commands(APP_COMMANDS));
     tauri_build::try_build(attributes).expect("failed to build the Tauri application");

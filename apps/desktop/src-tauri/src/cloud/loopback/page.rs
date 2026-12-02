@@ -14,42 +14,26 @@ static STYLE_SOURCE: LazyLock<String> =
     LazyLock::new(|| STANDARD.encode(Sha256::digest(STYLE.replace("\r\n", "\n"))));
 
 /// Report the browser result only. The app still has to exchange a valid code.
-/// Only pass the configured setup URL for initial sign-in, never an access update.
-pub(super) fn response(callback: Option<&Callback>, setup: Option<&url::Url>) -> String {
+pub(super) fn response(callback: Option<&Callback>) -> String {
     let (status, title, detail, next) = match callback {
         Some(Callback::Code(_)) => (
             "200 OK",
-            "Browser step complete",
-            "Your approval reached Antiburn.",
-            "Return to Antiburn to finish signing in.",
+            "Device approval received",
+            "Your approval reached Antiburn Desktop.",
+            "Return to the app to check your connection.",
         ),
         Some(Callback::Cancelled) => (
             "200 OK",
             "Device access denied",
             "This sign-in request was not approved.",
-            "Return to Antiburn if you want to try again.",
+            "Return to the app if you want to try again.",
         ),
         None => (
             "400 Bad Request",
             "Could not finish sign-in",
             "This browser return link is not valid.",
-            "Return to Antiburn and start sign-in again.",
+            "Return to the app and start sign-in again.",
         ),
-    };
-    let next = match (callback, setup) {
-        (Some(Callback::Code(_)), Some(setup)) => {
-            let href = setup
-                .as_str()
-                .replace('&', "&amp;")
-                .replace('"', "&quot;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;");
-            format!(
-                r#"<p>Verify your work email to check for a workspace invite before you return to Antiburn.</p>
-        <p class="next"><a href="{href}" rel="noreferrer">Continue setup in browser</a></p>"#
-            )
-        }
-        _ => format!(r#"<p class="next">{next}</p>"#),
     };
     let body = format!(
         r#"<!doctype html>
@@ -57,7 +41,7 @@ pub(super) fn response(callback: Option<&Callback>, setup: Option<&url::Url>) ->
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <title>{title} | Antiburn</title><style>{STYLE}</style></head>
         <body><main><header><span aria-hidden="true">{BRAND_MARK}</span>Antiburn Cloud</header>
-        <h1>{title}</h1><p>{detail}</p>{next}
+        <h1>{title}</h1><p>{detail}</p><p class="next">{next}</p>
         </main></body></html>"#
     );
     format!(
@@ -78,11 +62,11 @@ mod tests {
     fn feedback_reports_only_the_browser_step_and_loads_no_assets() {
         let code = Callback::Code("synthetic-callback-code".into());
         for (input, status, heading) in [
-            (Some(&code), "200 OK", "Browser step complete"),
+            (Some(&code), "200 OK", "Device approval received"),
             (Some(&Callback::Cancelled), "200 OK", "Device access denied"),
             (None, "400 Bad Request", "Could not finish sign-in"),
         ] {
-            let reply = response(input, None);
+            let reply = response(input);
             let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
             assert!(headers.starts_with(&format!("HTTP/1.1 {status}\r\n")));
             assert!(headers.contains("\r\nContent-Type: text/html; charset=utf-8\r\n"));
@@ -94,30 +78,12 @@ mod tests {
             )));
             assert!(headers.ends_with(&format!("\r\nContent-Length: {}", body.len())));
             assert!(body.contains(&format!("<h1>{heading}</h1>")));
-            assert!(body.contains("Return to Antiburn"));
+            assert!(body.contains("Return to the app"));
             assert!(body.contains(&format!("<style>{STYLE}</style>")));
             assert!(!body.contains("synthetic-callback-code"));
             for tag in ["<script", "<link", "<img", "<form", "<a "] {
                 assert!(!body.contains(tag), "{tag}");
             }
-        }
-    }
-
-    #[test]
-    fn setup_link_only_follows_a_valid_code_and_does_not_echo_proof() {
-        let setup = url::Url::parse("https://api.example/v1/devices/setup").unwrap();
-        let code = Callback::Code("synthetic-callback-code".into());
-        let reply = response(Some(&code), Some(&setup));
-        assert!(reply.contains("\r\nReferrer-Policy: no-referrer\r\n"));
-        assert!(reply.contains(
-            r#"<a href="https://api.example/v1/devices/setup" rel="noreferrer">Continue setup in browser</a>"#
-        ));
-        assert!(!reply.contains("synthetic-callback-code"));
-        assert!(!reply.contains("Return to Antiburn to finish signing in."));
-        for callback in [Some(&Callback::Cancelled), None] {
-            let reply = response(callback, Some(&setup));
-            assert!(!reply.contains("<a "));
-            assert!(!reply.contains(setup.as_str()));
         }
     }
 }

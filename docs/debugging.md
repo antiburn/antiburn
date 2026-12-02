@@ -11,7 +11,7 @@ Run commands from the repository root.
 | -------------------------------------------- | -------------------------------------------------------- | -------------------------------------------------------------- |
 | `pnpm --filter @antiburn/desktop dev`        | Normal desktop work with the Tauri shell and Vite reload | Runs an unbundled debug build                                  |
 | `pnpm --filter @antiburn/desktop dev:web`    | Fast frontend layout and interaction work in a browser   | Has no native tray, shell, scanner, local database, or updater |
-| `pnpm --filter @antiburn/desktop dev:bundle` | Tests that need a bundled debug application or installer | Does not create or sign updater artifacts                      |
+| `pnpm --filter @antiburn/desktop dev:bundle` | Tests that need a bundled macOS debug application | Does not create or sign updater artifacts                      |
 
 Use the package scripts. Do not use a bare `cargo run`, `cargo build`, or
 `pnpm tauri dev` to launch the app. Those commands omit

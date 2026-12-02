@@ -3,7 +3,11 @@
 
 mod socket;
 
-use super::{Controller, emit_snapshot, snapshot, work::Priority};
+use super::{
+    Controller, emit_snapshot,
+    engine::{RequestAuthority, SharedEngine},
+    snapshot,
+};
 use socket::DeviceSession;
 use std::{path::PathBuf, sync::atomic::Ordering};
 use tauri::Manager;
@@ -39,25 +43,24 @@ fn account_generation(app: &tauri::AppHandle) -> u64 {
         .load(Ordering::Acquire)
 }
 
-/// Fetch the read token in the existing Cloud worker. Carry the account
+/// Fetch the read token without delaying other Cloud work. Carry the account
 /// generation out so the socket can reject a late response.
 async fn load_session(app: tauri::AppHandle) -> Option<(u64, DeviceSession)> {
     let generation = account_generation(&app);
-    let work = app.state::<Controller>().blocking.clone();
-    work.run(Priority::Normal, move || {
+    let work = app.state::<Controller>().reads.clone();
+    work.run(move || {
         let controller = app.state::<Controller>();
-        let mut engine = controller
-            .engine
-            .lock()
-            .map_err(|_| "Cloud is unavailable.")?;
+        let mut engine = SharedEngine::new(&controller.engine, generation);
         let current = || account_generation(&app) == generation;
-        if !current() || engine.generation != generation {
-            return Ok(None);
-        }
 
         let result = engine.cli_device_session(&current);
-        emit_snapshot(&app, snapshot(&app, &engine));
-        if !current() || engine.session().is_none() {
+        let signed_in = engine
+            .with_engine(|engine| {
+                emit_snapshot(&app, snapshot(&app, engine));
+                engine.generation == generation && engine.session().is_some()
+            })
+            .map_err(|_| "Cloud is unavailable.")?;
+        if !current() || !signed_in {
             return Ok(None);
         }
         Ok(result

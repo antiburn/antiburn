@@ -58,8 +58,11 @@ maintainer agreement first.
 
 ## Rust
 
-Use Tokio async I/O. Run blocking filesystem, SQLite, or library work with bounded
-`spawn_blocking` tasks or workers, never on UI or async runtime threads.
+Use Tokio for async network, process, and timer work. Keep blocking filesystem,
+SQLite, and library calls off the UI thread and Tokio's async worker threads.
+Use `tokio::fs` for isolated file operations. Group a directory walk or other
+sequence of related file operations in one bounded `spawn_blocking` task with
+`std::fs`. See [Tokio's file I/O guide](https://docs.rs/tokio/latest/tokio/fs/#tuning-your-file-io).
 
 Do not suppress dead-code or deprecated-code lints. Remove dead code and replace
 deprecated APIs instead.

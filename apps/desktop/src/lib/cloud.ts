@@ -62,7 +62,7 @@ export interface CloudProjectGroup {
   isRepository?: boolean
   /** Approval covers checkouts of the same Git repository. */
   repositoryWide?: boolean
-  /** False when Desktop could not verify the full set of worktree paths. */
+  /** False when Desktop could not verify the grouping needed for this row. */
   groupingComplete?: boolean
   /** This row was outside the refreshed page chain. It cannot add permission. */
   discoveryStale?: boolean
@@ -149,7 +149,7 @@ const cloudSourceKind = (source: CloudFolder): CloudSourceKind =>
 export const cloudSourceKey = (source: CloudFolder) =>
   JSON.stringify([cloudSourceKind(source), source.path])
 /** Account-bound UI preferences, never permission to read or upload content. */
-export interface CloudDraft {
+interface CloudDraft {
   screen: CloudScreen
   folders: CloudFolder[]
 }
@@ -157,6 +157,11 @@ export interface CloudDraft {
 export interface CloudDestinationBinding {
   accountId: string
   destinationId: string
+}
+/** Pin an onboarding draft write to the grant that verified its destinations. */
+export interface CloudDraftGrantBinding {
+  grantId: string
+  grantExpiresAt: number
 }
 /** Desktop recorded project/CWD selection for one supported source. */
 export interface CloudProjectSelection {
@@ -202,6 +207,10 @@ interface CloudProjectDiscovery {
   /** Desktop finished some folder lookups and deferred the rest on this page. */
   retrySamePage?: boolean
 }
+
+// Match the desktop limit for repository display paths.
+const repositoryFolderPathLimit = 512
+
 /** Merge desktop pages by stable group ID without making new membership claims.
  * Cached counts cover separate CWD pages; capture counts can repeat across pages.
  */
@@ -225,10 +234,27 @@ export function mergeCloudProjectGroups(
       const key = projectKey(project)
       if (!projects.has(key)) projects.set(key, project)
     }
+    const mergedProjects = [...projects.values()]
+    let folderPaths = [...new Set([...existing.folderPaths, ...group.folderPaths])]
+    if (!group.repositoryWide) {
+      folderPaths.sort()
+    } else if (folderPaths.length > repositoryFolderPathLimit) {
+      // Keep verified anchors before filling the remaining slots in page order.
+      // A selection alone does not prove that its path belongs to the group.
+      const anchors = new Set(mergedProjects.map(({ projectPath }) => projectPath))
+      const keptPaths = new Set(
+        folderPaths.filter((path) => anchors.has(path)).slice(0, repositoryFolderPathLimit),
+      )
+      for (const path of folderPaths) {
+        if (keptPaths.size === repositoryFolderPathLimit) break
+        keptPaths.add(path)
+      }
+      folderPaths = folderPaths.filter((path) => keptPaths.has(path))
+    }
     groups.set(group.id, {
       ...group,
       ...(group.repositoryWide && { path: existing.path, label: existing.label }),
-      folderPaths: [...new Set([...existing.folderPaths, ...group.folderPaths])].sort(),
+      folderPaths,
       worktreeCount: Math.max(existing.worktreeCount, group.worktreeCount),
       ...((existing.cloneCount !== undefined || group.cloneCount !== undefined) && {
         cloneCount: Math.max(existing.cloneCount ?? 0, group.cloneCount ?? 0),
@@ -239,7 +265,7 @@ export function mergeCloudProjectGroups(
       captureSupported: existing.captureSupported || group.captureSupported,
       ...((existing.canOpen || group.canOpen) && { canOpen: true }),
       groupingComplete: existing.groupingComplete && group.groupingComplete,
-      projects: [...projects.values()],
+      projects: mergedProjects,
     })
   }
   return [...groups.values()]
@@ -477,8 +503,6 @@ export interface CloudPort {
   displayHome?(): Promise<string | null>
   /** Open the configured dashboard root without sending device proof. */
   openDashboard?(): Promise<void>
-  /** Open the browser setup route on the configured resource origin without device proof. */
-  openSetup?(): Promise<void>
   /** List verified destinations for this account. Listing does not grant folder consent. */
   workspaces?(binding: CloudDestinationBinding): Promise<CloudWorkspace[] | null>
   /** Clear an old Team connection locally. This does not close its remote grant. */
@@ -495,11 +519,12 @@ export interface CloudPort {
   begin(accessUpdate?: CloudAccessUpdate): Promise<CloudSnapshot>
   /** Cancel a pending browser attempt only; keep established auth and saved requests. */
   cancel(): Promise<CloudSnapshot>
-  /** Save preferences only for the exact current personal account binding. */
+  /** Save account-bound preferences. Entering folders also needs the verified grant. */
   save(
     draft: CloudDraft,
     binding: CloudDestinationBinding,
     foldersEdited?: boolean,
+    expectedGrant?: CloudDraftGrantBinding,
   ): Promise<CloudSnapshot>
   /** Close local access first, then revoke this grant and finish secure cleanup. */
   signOut(): Promise<CloudSnapshot>
@@ -513,8 +538,6 @@ export interface CloudPort {
     watch(listener: (status: LocalToolsStatus) => void): Promise<() => void>
   }
 }
-/** Safe busy rejection means desktop work did not start; never surface other raw errors. */
-export const CLOUD_BUSY_MESSAGE = "Cloud is busy. Try again."
 /** Closed renderer default for a browser or a desktop build without Cloud. */
 export const emptyCloudSnapshot: CloudSnapshot = {
   authEnabled: false,
@@ -560,10 +583,6 @@ export const desktopCloudPort: CloudPort = {
   openDashboard: async () => {
     if (!(await cloudBuildEnabled())) throw new Error("Cloud is unavailable.")
     await invoke("cloud_open_dashboard")
-  },
-  openSetup: async () => {
-    if (!(await cloudBuildEnabled())) throw new Error("Cloud is unavailable.")
-    await invoke("cloud_open_dashboard", { setup: true })
   },
   workspaces: async (binding) =>
     (await cloudBuildEnabled())
@@ -621,8 +640,13 @@ export const desktopCloudPort: CloudPort = {
   begin: (accessUpdate) =>
     cloudCommand("cloud_begin", accessUpdate ? { accessUpdate } : undefined),
   cancel: () => cloudCommand("cloud_cancel"),
-  save: (value, binding, foldersEdited = true) =>
-    cloudCommand("cloud_save_draft", { value, binding, foldersEdited }),
+  save: (value, binding, foldersEdited = true, expectedGrant) =>
+    cloudCommand("cloud_save_draft", {
+      value,
+      binding,
+      foldersEdited,
+      ...(expectedGrant && { expectedGrant }),
+    }),
   signOut: () => cloudCommand("cloud_sign_out"),
   resetLocal: () => cloudCommand("cloud_reset_local"),
   localTools: {

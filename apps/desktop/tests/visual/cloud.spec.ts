@@ -36,21 +36,25 @@ async function expectWarningAboveFooter(warning: Locator, footer: Locator) {
   expect(message.y + message.height).toBeLessThanOrEqual(bounds.y)
 }
 
-test("browser setup and return work by keyboard inside onboarding", async ({ page }) => {
-  await page.setViewportSize({ width: 640, height: 480 })
-  await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" })
-  await page.goto("/tests/visual/?surface=cloud&cloud=identity&theme=dark&browserSetup")
-  const open = page.getByRole("button", { name: "Check workspace invitations" })
-  await expect(open).toBeEnabled({ timeout: 15_000 })
-  await open.focus()
-  await page.keyboard.press("Enter")
-  await expect(page.locator("body")).toHaveAttribute("data-browser-setup-opened", "true")
+test("onboarding refreshes newly eligible workspaces when continuing by keyboard", async ({
+  page,
+}) => {
+  await openCloud(page, "identity", "dark")
+  const heading = page.getByRole("heading", { name: "You’re signed in to antiburn" })
+  await expect(heading).toBeFocused()
+  await expect(page.getByRole("button", { name: /setup in browser/i })).toHaveCount(0)
   await expect(page.getByRole("textbox")).toHaveCount(0)
-  const next = page.getByRole("button", { name: "Select folders to sync", exact: true })
-  await expect(next).toBeInViewport()
+  const next = page.getByRole("button", { name: "Continue to folders", exact: true })
   const local = page.getByRole("button", { name: "Continue locally" })
-  await expect(local).toBeInViewport()
-  await capture(page, "dark-onboarding-browser-setup")
+  for (const width of [1440, 768, 375]) {
+    await page.setViewportSize({ width, height: 620 })
+    await expect(next).toBeInViewport()
+    await expect(local).toBeInViewport()
+    await capture(page, `dark-onboarding-continue-to-folders-${width}`)
+  }
+  await page.evaluate(() => {
+    document.body.dataset.joinedTeam = "true"
+  })
   await page.keyboard.press("Tab")
   await expect(page.getByRole("button", { name: "Back", exact: true })).toBeFocused()
   await page.keyboard.press("Tab")
@@ -60,6 +64,9 @@ test("browser setup and return work by keyboard inside onboarding", async ({ pag
   await page.keyboard.press("Enter")
   const destinations = page.getByRole("combobox", { name: /Sync destination for/ })
   await expect(destinations).toHaveCount(2)
+  await expect(
+    destinations.first().getByRole("option", { name: "Design Studio", exact: true }),
+  ).toBeAttached()
   await choosePersonalForAllFolders(page)
   await expect(page.getByRole("button", { name: "Start syncing", exact: true })).toBeEnabled()
 })
@@ -123,7 +130,7 @@ for (const theme of ["light", "dark"] as const) {
         ).toBeEnabled()
       if (state === "auth") {
         await page.getByRole("button", { name: "Sign in with GitHub", exact: true }).click()
-        await expect(page.getByRole("status")).toContainText("Waiting for browser")
+        await expect(page.getByRole("status")).toContainText("Complete sign-in in your browser")
         await page.getByRole("button", { name: "Cancel sign-in", exact: true }).click()
         await expect(page.getByRole("status")).toContainText("cancelled")
         await expect(page.getByRole("status")).not.toHaveClass(/text-system-red-text/)
@@ -284,6 +291,7 @@ test("Cloud Dev walkthrough signs in and syncs simulated folders", async ({ page
   await expect(
     page.getByRole("heading", { name: "You’re signed in to antiburn" }),
   ).toBeVisible()
+  await page.getByRole("button", { name: "Continue to folders", exact: true }).click()
   await expect(page.getByRole("heading", { name: "Choose sources for antiburn" })).toBeVisible()
   await choosePersonalForAllFolders(page)
   await expect(page.getByRole("combobox")).toHaveCount(2)
@@ -292,7 +300,7 @@ test("Cloud Dev walkthrough signs in and syncs simulated folders", async ({ page
   await expect(page.getByRole("heading", { name: "Syncing your sessions" })).toBeVisible()
   await expect(page.getByText("Syncing to Personal", { exact: true })).toBeVisible()
   await expect(page.getByText("Local tools ready", { exact: true })).toBeVisible()
-  await expect(page.getByText("CLI tested · Skill installed", { exact: true })).toBeVisible()
+  await expect(page.getByText("CLI installed · Skill installed", { exact: true })).toBeVisible()
   await expect(page.locator(".cloud-sync-dot.is-syncing")).toHaveCount(0)
   await expect(page.locator(".cloud-agent-tick")).toHaveCount(1)
   await page.getByRole("button", { name: "Done", exact: true }).click()
@@ -320,29 +328,20 @@ test("prototype completion indicators pulse only for active sync", async ({ page
 
 test("failed identity handoff remains retryable", async ({ page }) => {
   await openCloud(page, "identity_error")
+  const next = page.getByRole("button", { name: "Continue to folders", exact: true })
+  await next.focus()
+  await page.keyboard.press("Enter")
   const error = page.getByRole("alert")
-  await expect(error).toHaveText("Cloud could not complete that action. Try again.")
+  await expect(error).toHaveText("Could not continue to Cloud folders. Try again.")
   await expect(error).toHaveClass(/text-system-red-text/)
-  await expect(page.getByText("Cloud could not complete that action. Try again.")).toHaveCount(
-    1,
-  )
-  const back = page.getByRole("button", { name: "Back", exact: true })
-  await expect(back).toHaveCount(1)
-  await expect(
-    page.locator("footer").getByRole("button", { name: "Back", exact: true }),
-  ).toBeEnabled()
-  const retry = page.getByRole("button", { name: "Try again", exact: true })
-  await retry.focus()
-  await page.keyboard.press("Tab")
-  await expect(back).toBeFocused()
-  await retry.click()
+  await expect(next).toBeFocused()
+  await page.keyboard.press("Enter")
   await expect(page.getByRole("combobox", { name: /Sync destination for/ })).toHaveCount(2)
 })
 
 test("onboarding shows a long team name on one line", async ({ page }) => {
-  await openCloud(page, "identity&browserSetup&longTeamName", "dark")
-  await page.getByRole("button", { name: "Check workspace invitations" }).click()
-  await page.getByRole("button", { name: "Select folders to sync" }).click()
+  await openCloud(page, "identity&longTeamName", "dark")
+  await page.getByRole("button", { name: "Continue to folders", exact: true }).click()
   const studio = page.getByRole("combobox", { name: /Sync destination for Studio/ })
   const name = "Design, Documentation, and Developer Experience"
   await expect(studio.getByRole("option", { name, exact: true })).toBeAttached()
@@ -617,19 +616,18 @@ test("folder discovery retries and saved verification stay automatic in Sessions
   await expect(page.getByRole("progressbar")).toHaveCount(0)
 })
 
-test("Settings opens browser setup and refreshes a newly eligible team without selecting it", async ({
+test("Settings opens the dashboard and refreshes a newly eligible team without selecting it", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 375, height: 780 })
-  await page.goto(
-    "/tests/visual/?surface=cloud&cloud=settings-folders&joinedTeam=1&browserSetup",
-  )
+  await page.goto("/tests/visual/?surface=cloud&cloud=settings-folders&joinedTeam=1&dashboard")
   await expect(page.getByText("1 workspace", { exact: true })).toBeVisible({ timeout: 15_000 })
-  const setup = page.getByRole("button", { name: "Finish setup in browser" })
-  await setup.focus()
+  await expect(page.getByRole("button", { name: /setup in browser/i })).toHaveCount(0)
+  const dashboard = page.getByRole("button", { name: "Open Cloud dashboard" })
+  await dashboard.focus()
   await page.keyboard.press("Enter")
-  await expect(page.locator("body")).toHaveAttribute("data-browser-setup-opened", "true")
-  await capture(page, "settings-browser-setup")
+  await expect(page.locator("body")).toHaveAttribute("data-dashboard-opened", "true")
+  await capture(page, "settings-dashboard-shortcut")
   const refresh = page.getByRole("button", { name: "Refresh workspaces", exact: true })
   await refresh.focus()
   await page.evaluate(() => {
@@ -780,7 +778,7 @@ for (const width of [860, 480]) {
     )
     await expect(page.getByText("3 queued")).toHaveCount(0)
     await expect(control).toBeFocused()
-    await expect(control).toBeDisabled()
+    await expect(control).toBeEnabled()
     await expect(control).toBeChecked()
     const after = await bounds()
     for (const [index, box] of before.entries()) {
@@ -1040,6 +1038,15 @@ for (const [size, width, scale] of [
     await capture(page, `team-confirmed-${size}`)
   })
 }
+
+test("onboarding counts saved folders and can start without edits", async ({ page }) => {
+  await openCloud(page, "folders&savedOnboarding=1", "dark")
+  await expect(page.getByText("2 folders selected", { exact: true })).toBeVisible()
+  const start = page.getByRole("button", { name: "Start syncing" })
+  await expect(start).toBeEnabled()
+  await start.click()
+  await expect(page.getByRole("button", { name: "Done" })).toBeEnabled()
+})
 
 test("a saved folder stays editable when switching between Team and Personal", async ({
   page,
@@ -1322,6 +1329,7 @@ test("onboarding keeps a known folder destination visible during continuation", 
     animations: "disabled",
   })
   await destination.selectOption({ label: "Personal" })
+  await expect(destination.locator("option:checked")).toHaveText("Personal")
   await expect(page.getByRole("button", { name: "Start syncing" })).toBeEnabled()
   await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:finish-folders")))
   await expect(destination).toBeEnabled()
@@ -1364,7 +1372,7 @@ test("folder recheck keeps the destination usable with a mouse and keyboard", as
   const checkMore = page.getByRole("button", { name: "Check more folders" })
   await expect(checkMore).toBeEnabled()
   const destinations = page.getByRole("combobox", { name: /Sync destination for/ })
-  await expect(destinations.first()).toHaveAccessibleName(/Sync destination for Website/)
+  await expect(destinations.first()).toHaveAccessibleName(/Sync destination for Studio/)
   const destination = page.getByRole("combobox", { name: /Sync destination for Studio/ })
   await destination.selectOption({ label: "Personal" })
   await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:recheck-folders")))
@@ -1416,7 +1424,7 @@ for (const theme of ["light", "dark"] as const) {
       await expect(page.getByText("Local agent ready", { exact: true })).toHaveCount(0)
       if (phase === "ready")
         await expect(
-          page.getByText("CLI tested · Skill installed", { exact: true }),
+          page.getByText("CLI installed · Skill installed", { exact: true }),
         ).toBeInViewport({ ratio: 1 })
       if (phase === "failed")
         await expect(

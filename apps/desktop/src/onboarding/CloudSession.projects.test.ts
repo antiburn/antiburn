@@ -17,7 +17,7 @@ it("requests a full scan only for the current saved folder policy", async () => 
   ongoing.status.mockResolvedValue(saved)
   const current = { ...saved, policyRevision: "new-policy" }
   ongoing.backfill!.mockResolvedValue({ ...current, backfillInProgress: true })
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() =>
@@ -57,7 +57,7 @@ it("checks a saved Team even when the Personal scan request fails", async () => 
   ongoing.backfill
     .mockRejectedValueOnce("Synthetic scan failure")
     .mockResolvedValueOnce({ ...team, backfillInProgress: true })
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.workspaces).toHaveLength(2))
@@ -76,7 +76,7 @@ it("checks a saved Team even when the Personal scan request fails", async () => 
 
 it("does not use an older rendered selection to authorize folder sync", async () => {
   const { port, ongoing } = cloudProjectFixture()
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -101,9 +101,51 @@ it("does not use an older rendered selection to authorize folder sync", async ()
   }
 })
 
+it("applies a verified folder save after the workspace list refreshes", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const personal = { id: "synthetic-personal", name: "Personal", kind: "personal" } as const
+  const team = { id: "synthetic-team", name: "Team", kind: "team" } as const
+  const workspaces = vi.fn<NonNullable<typeof port.workspaces>>().mockResolvedValue([personal])
+  port.workspaces = workspaces
+  let finishSave!: (status: ReturnType<typeof ongoingStatus>) => void
+  ongoing.enable.mockReturnValueOnce(new Promise((resolve) => (finishSave = resolve)))
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
+    session.selectProject("studio", true, personal.id, true)
+    const save = session.startPendingProjects(session.getSnapshot())
+    expect(ongoing.enable).toHaveBeenCalledOnce()
+
+    workspaces.mockResolvedValue([personal, team])
+    await session.retryFolderScope()
+    expect(session.getSnapshot()).toMatchObject({
+      busy: true,
+      projects: { workspaces: [personal, team] },
+    })
+
+    const saved = ongoingStatus({
+      status: "ready",
+      consentVersion: "desktop-project-sync-v1",
+      policyRevision: "saved",
+      projects: projectGroup().projects,
+      projectChoices: { studio: true },
+    })
+    finishSave(saved)
+    expect(await save).toBe(true)
+    expect(session.getSnapshot()).toMatchObject({
+      busy: false,
+      ongoing: { policyRevision: "saved" },
+      projects: { workspaces: [personal, team] },
+    })
+  } finally {
+    stop()
+  }
+})
+
 it("attaches both listeners before reads and keeps initial group defaults in memory", async () => {
   const { port, ongoing } = cloudProjectFixture()
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -130,7 +172,7 @@ it("loads display home without changing upload authority or an existing rendered
         finish = resolve
       }),
   )
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -151,7 +193,7 @@ it("keeps raw paths available when the display-home read fails", async () => {
   port.displayHome = vi.fn(async () => {
     throw new Error("Synthetic display lookup failure")
   })
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -175,7 +217,7 @@ it.each(["worktree", "source"])(
         projectChoices: { studio: false },
       }),
     )
-    const session = new CloudSession(port, false, true)
+    const session = new CloudSession(port, { analytics: false })
     const stop = session.subscribe(vi.fn())
     try {
       await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -231,7 +273,7 @@ it.each(["account", "sign-out"])(
         projects: projectGroup().projects,
       }),
     )
-    const session = new CloudSession(port, false, true)
+    const session = new CloudSession(port, { analytics: false })
     const stop = session.subscribe(vi.fn())
     try {
       await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -261,7 +303,7 @@ it.each(["account", "sign-out"])(
 it("keeps exact saved choices ahead of defaults and local choices ahead of refreshes", async () => {
   const { port, ongoing, emit } = cloudProjectFixture()
   ongoing.status.mockResolvedValue(ongoingStatus({ projectChoices: { studio: false } }))
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -305,7 +347,7 @@ it("keeps later folder rows and their staged choices when the first page refresh
     .mockResolvedValueOnce(firstPage)
     .mockResolvedValueOnce({ ...firstPage, groups: [later], nextCursor: null })
     .mockResolvedValueOnce(firstPage)
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -343,7 +385,7 @@ it.each([true, false])(
       .mockResolvedValueOnce({ ...firstPage, groups: [narrower], nextCursor: cursor })
       .mockResolvedValueOnce({ ...firstPage, groups: [restored ? full : narrower] })
 
-    const session = new CloudSession(port, false, true, "onboarding")
+    const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
     const stop = session.subscribe(vi.fn())
     try {
       await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -392,7 +434,7 @@ it("requires a new choice when a Team suggestion gains worktrees", async () => {
   ])
   ongoing.previewGroups = vi.fn(async () => ({ ...page, groups: [] }))
   ongoing.groups.mockResolvedValue(page)
-  const session = new CloudSession(port, false, true, "onboarding")
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() =>
@@ -456,7 +498,7 @@ it("keeps disconnected rows visible without counting or approving cached members
       ...first,
       nextCursor: { ...first.nextCursor, cwd: "/Example/NewBoundary" },
     })
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -497,7 +539,7 @@ it("starts desktop ongoing sync with exact current members and matching folders 
     nextCursor: null,
     partial: false,
   })
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -535,7 +577,7 @@ it("rejects an older rendered Start after a later page adds a group member", asy
     nextCursor: cursor,
     partial: false,
   })
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -592,7 +634,7 @@ it("keeps existing folders and advances past an empty partial page", async () =>
       nextCursor: thirdCursor,
       partial: true,
     })
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -633,7 +675,7 @@ it("keeps Load more blocked until the timed-out native page releases the worker"
       () => new Promise((resolve) => (finish = () => resolve({ ...page, groups: [] }))),
     )
   vi.useFakeTimers()
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(0)
@@ -685,7 +727,7 @@ it.each(["onboarding", "settings"] as const)(
           finishPage = resolve
         }),
     )
-    const session = new CloudSession(port, false, true)
+    const session = new CloudSession(port, { analytics: false })
     const stop = session.subscribe(vi.fn())
     try {
       await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -725,7 +767,7 @@ it("does not admit a project whose desktop session folder was not returned", asy
     nextCursor: null,
     partial: false,
   })
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -751,7 +793,7 @@ it.each([
     projectChoices: { studio: true },
     [flag]: true,
   })
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -791,7 +833,7 @@ it("uses readback after a superseded onboarding receipt without clearing the dra
     emitSync(latest)
     return receipt
   })
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -813,7 +855,7 @@ it("uses readback after a superseded onboarding receipt without clearing the dra
 
 it("keeps a newer desktop status instead of a stale pause reply", async () => {
   const { port, ongoing, emitSync } = cloudProjectFixture()
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -844,7 +886,7 @@ it("keeps a newer desktop status instead of a stale pause reply", async () => {
 
 it("requires a new rendered Start when the provider changes at the same project paths", async () => {
   const { port, ongoing } = cloudProjectFixture()
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -880,25 +922,6 @@ it("requires a new rendered Start when the provider changes at the same project 
   }
 })
 
-it("does not let recurring desktop snapshots restart the verified identity delay", async () => {
-  vi.useFakeTimers()
-  vi.stubGlobal("matchMedia", () => ({ matches: false }))
-  const { port, emit } = cloudProjectFixture()
-  emit({ draft: { screen: "identity", folders: [] } })
-  const session = new CloudSession(port, false)
-  const stop = session.subscribe(vi.fn())
-  try {
-    await vi.advanceTimersByTimeAsync(2000)
-    emit({})
-    await vi.advanceTimersByTimeAsync(1100)
-    expect(session.getSnapshot().screen).toBe("folders")
-  } finally {
-    stop()
-    vi.useRealTimers()
-    vi.unstubAllGlobals()
-  }
-})
-
 it("does not let an unchanged account event replace an active folder confirmation", async () => {
   const { port, ongoing, emit } = cloudProjectFixture()
   let finish!: (value: ReturnType<typeof ongoingStatus>) => void
@@ -908,7 +931,7 @@ it("does not let an unchanged account event replace an active folder confirmatio
         finish = resolve
       }),
   )
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -936,7 +959,7 @@ it("does not let an unchanged account event replace an active folder confirmatio
 
 it("rejects an older rendered Start even when a folder is deselected and selected again", async () => {
   const { port, ongoing } = cloudProjectFixture()
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -963,7 +986,7 @@ it.each(["account", "source", "selection"] as const)(
           finish = resolve
         }),
     )
-    const session = new CloudSession(port, false, true)
+    const session = new CloudSession(port, { analytics: false })
     const stop = session.subscribe(vi.fn())
     try {
       await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { CloudSession } from "./CloudSession"
-import { CLOUD_BUSY_MESSAGE, emptyCloudSnapshot, type CloudSnapshot } from "../lib/cloud"
+import { emptyCloudSnapshot, type CloudSnapshot } from "../lib/cloud"
 import { cloudProjectFixture } from "./__tests__/cloudProjectFixtures"
 
 const analytics = vi.hoisted(() => ({ view: vi.fn(), action: vi.fn() }))
@@ -163,6 +163,31 @@ it("does not replace a newer verified event with a late browser launch response"
   stop()
 })
 
+it("starts sign-in while an account reload is pending and keeps the newer browser state", async () => {
+  const signedOut = { ...emptyCloudSnapshot, authEnabled: true, status: "signed_out" } as const
+  const { port } = fixture(signedOut)
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(vi.fn())
+  await settle()
+
+  let finishRead!: (value: CloudSnapshot) => void
+  let finishSignIn!: (value: CloudSnapshot) => void
+  vi.mocked(port.read).mockReturnValueOnce(new Promise((resolve) => (finishRead = resolve)))
+  vi.mocked(port.begin).mockReturnValueOnce(new Promise((resolve) => (finishSignIn = resolve)))
+  const reload = session.load()
+  expect(session.getSnapshot()).toMatchObject({ accountLoading: true, busy: false })
+  const signIn = session.begin()
+  expect(port.begin).toHaveBeenCalledOnce()
+
+  finishRead(signedOut)
+  await reload
+  expect(session.getSnapshot()).toMatchObject({ accountLoading: false, busy: true })
+  finishSignIn({ ...signedOut, status: "waiting" })
+  expect(await signIn).toBe(true)
+  expect(session.getSnapshot()).toMatchObject({ busy: false, cloud: { status: "waiting" } })
+  stop()
+})
+
 it("keeps a newer sign-out when an older folder navigation finishes", async () => {
   const { port, emit } = fixture(signedIn)
   let resolve!: (value: CloudSnapshot) => void
@@ -173,10 +198,10 @@ it("keeps a newer sign-out when an older folder navigation finishes", async () =
   const session = new CloudSession(port)
   const stop = session.subscribe(vi.fn())
   await settle()
-  const pending = session.go("complete")
+  const pending = session.goBackToIdentity()
   emit({ ...emptyCloudSnapshot, status: "signed_out" })
-  resolve({ ...signedIn, draft: { ...signedIn.draft, screen: "complete" } })
-  await pending
+  resolve({ ...signedIn, draft: { ...signedIn.draft, screen: "identity" } })
+  expect(await pending).toBe(true)
   expect(session.getSnapshot()).toMatchObject({
     screen: "handoff",
     cloud: { identity: null },
@@ -229,7 +254,7 @@ it("ignores marketing expiry when authentication is disabled", async () => {
 })
 
 it.each([0, 2_000])(
-  "does not poll an elapsed browser deadline after a busy status read from clock %i",
+  "does not poll an elapsed browser deadline after a failed status read from clock %i",
   async (clock) => {
     vi.useFakeTimers()
     vi.setSystemTime(clock)
@@ -240,8 +265,10 @@ it.each([0, 2_000])(
       expiresAt: 1,
     }
     const { port, emit } = fixture(waiting)
-    vi.mocked(port.read).mockResolvedValueOnce(waiting).mockRejectedValue(CLOUD_BUSY_MESSAGE)
-    const session = new CloudSession(port, false)
+    vi.mocked(port.read)
+      .mockResolvedValueOnce(waiting)
+      .mockRejectedValue(new Error("Synthetic read failure"))
+    const session = new CloudSession(port, { analytics: false })
     const stop = session.subscribe(vi.fn())
     await settle()
     await vi.advanceTimersByTimeAsync(5_000)
@@ -256,22 +283,18 @@ it.each([0, 2_000])(
   },
 )
 
-it("advances verified identity automatically and suspends the delay when hidden", async () => {
-  vi.stubGlobal(
-    "matchMedia",
-    vi.fn(() => ({ matches: false })),
-  )
+it("keeps verified identity visible until the user continues", async () => {
   vi.useFakeTimers()
-  const { port } = fixture({ ...signedIn, draft: { ...signedIn.draft, screen: "identity" } })
-  const session = new CloudSession(port, false)
+  const identity = { ...signedIn, draft: { ...signedIn.draft, screen: "identity" as const } }
+  const { port, emit } = fixture(identity)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   await settle()
-  session.setVisible(false)
-  await vi.advanceTimersByTimeAsync(4000)
+  await vi.advanceTimersByTimeAsync(2_000)
+  emit(identity)
+  await vi.advanceTimersByTimeAsync(5_000)
   expect(session.getSnapshot().screen).toBe("identity")
-  session.setVisible(true)
-  await vi.advanceTimersByTimeAsync(3000)
-  expect(session.getSnapshot().screen).toBe("folders")
+  expect(port.save).not.toHaveBeenCalled()
   stop()
 })
 
@@ -283,7 +306,7 @@ it("does not navigate an unsupported connection through a failing draft save", a
     setupError: "Desktop capture is not supported on this platform.",
   })
   const save = vi.spyOn(port, "save")
-  const session = new CloudSession(port, false)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   await settle()
   await vi.advanceTimersByTimeAsync(4000)
@@ -294,22 +317,20 @@ it("does not navigate an unsupported connection through a failing draft save", a
   stop()
 })
 
-it.each([
-  [CLOUD_BUSY_MESSAGE, CLOUD_BUSY_MESSAGE],
-  ["synthetic private provider detail", "Cloud could not complete that action. Try again."],
-])("keeps authority and folder choices when a draft save fails", async (error, message) => {
+it("keeps authority and folder choices when a draft save fails", async () => {
   const { port, ongoing, emit } = fixture(signedIn)
   port.save = vi.fn(async () => {
-    throw new Error(error)
+    throw new Error("Synthetic private provider detail")
   })
-  const session = new CloudSession(port, false, true)
+  const message = "Cloud could not complete that action. Try again."
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   await settle()
-  await session.go("folders")
+  await session.goBackToIdentity()
   expect(session.getSnapshot()).toMatchObject({ error: message, cloud: signedIn })
   expect(ongoing.enable).not.toHaveBeenCalled()
   emit(signedIn)
-  expect(session.getSnapshot().error).toBe(error === CLOUD_BUSY_MESSAGE ? null : message)
+  expect(session.getSnapshot().error).toBe(message)
   stop()
 })
 
@@ -325,8 +346,8 @@ it("invalidates a rendered Start on every surface when a status read closes auth
     for (const listener of listeners) listener(cloud)
     return cloud
   }
-  const first = new CloudSession(port, false, true)
-  const second = new CloudSession(port, false, true)
+  const first = new CloudSession(port, { analytics: false })
+  const second = new CloudSession(port, { analytics: false })
   const stopFirst = first.subscribe(vi.fn())
   const stopSecond = second.subscribe(vi.fn())
   await settle()

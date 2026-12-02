@@ -27,6 +27,11 @@ vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({ isVisible }),
 }))
 
+function setVisibility(value: DocumentVisibilityState) {
+  Object.defineProperty(document, "visibilityState", { value, configurable: true })
+  document.dispatchEvent(new Event("visibilitychange"))
+}
+
 describe("SettingsWindowSession", () => {
   beforeEach(() => {
     appInfo.mockReset()
@@ -125,16 +130,14 @@ describe("SettingsWindowSession", () => {
     unsubscribe()
   })
 
-  it("preloads Cloud folders once the settings window is visible", async () => {
+  it("preloads Cloud folders once and reuses the verified list on show", async () => {
     appInfo.mockResolvedValue({ cloudEnabled: true })
     isVisible.mockResolvedValue(false)
     takeSettingsPane.mockResolvedValue("sessions")
     const { port, ongoing } = cloudProjectFixture()
     const folders = new CloudSession(
       { ...port, watchWorkspace: async () => () => {} },
-      false,
-      true,
-      "automatic",
+      { analytics: false, projectMode: "automatic" },
     )
     const session = new SettingsWindowSession(folders)
     const unsubscribe = session.subscribe(() => {})
@@ -144,25 +147,74 @@ describe("SettingsWindowSession", () => {
       await vi.waitFor(() => expect(session.getSnapshot().pane).toBe("sessions"))
       expect(port.read).not.toHaveBeenCalled()
       session.setPane("general")
-      const setVisibility = (value: DocumentVisibilityState) => {
-        Object.defineProperty(document, "visibilityState", { value, configurable: true })
-        document.dispatchEvent(new Event("visibilitychange"))
-      }
       setVisibility("visible")
       await vi.waitFor(() => expect(folders.getSnapshot().projects?.loaded).toBe(true))
       expect(session.getSnapshot().pane).toBe("general")
-      expect(ongoing.groups).toHaveBeenCalledOnce()
+      const verifiedFolders = folders.getSnapshot().projects
       session.setPane("sessions")
 
       setVisibility("hidden")
       expect(session.getSnapshot().visible).toBe(false)
+      const onCloudChange = vi.fn()
+      const stopCloudChanges = folders.subscribeSnapshot(onCloudChange)
       setVisibility("visible")
-      await vi.waitFor(() => expect(ongoing.groups).toHaveBeenCalledTimes(2))
+      stopCloudChanges()
+
+      expect(folders.getSnapshot().projects).toBe(verifiedFolders)
+      expect(onCloudChange).not.toHaveBeenCalled()
+      expect(port.watch).toHaveBeenCalledOnce()
+      expect(port.read).toHaveBeenCalledOnce()
+      expect(ongoing.groups).toHaveBeenCalledOnce()
       expect(ongoing.enable).not.toHaveBeenCalled()
     } finally {
       stopPane()
       unsubscribe()
     }
+  })
+
+  it("clears the former account's folders when the account changes while hidden", async () => {
+    appInfo.mockResolvedValue({ cloudEnabled: true })
+    takeSettingsPane.mockResolvedValue("sessions")
+    const { port, ongoing, emit } = cloudProjectFixture()
+    const folders = new CloudSession(
+      { ...port, watchWorkspace: async () => () => {} },
+      { analytics: false, projectMode: "automatic" },
+    )
+    const session = new SettingsWindowSession(folders)
+    const unsubscribe = session.subscribe(() => {})
+
+    try {
+      await vi.waitFor(() => expect(folders.getSnapshot().projects?.loaded).toBe(true))
+      expect(folders.getSnapshot().projects?.groups).toHaveLength(1)
+      setVisibility("hidden")
+      vi.mocked(port.read).mockRejectedValue(new Error("Cloud read unavailable"))
+      emit({
+        identity: { id: "other-account", login: "Other account" },
+        destination: { id: "other-personal", name: "Other Personal", kind: "personal" },
+      })
+
+      expect(folders.getSnapshot()).toMatchObject({
+        cloud: {
+          identity: { id: "other-account" },
+          destination: { id: "other-personal" },
+        },
+        ongoing: null,
+        projects: null,
+      })
+      expect(ongoing.groups).toHaveBeenCalledOnce()
+
+      setVisibility("visible")
+
+      expect(folders.getSnapshot().cloud.identity?.id).toBe("other-account")
+      expect(folders.getSnapshot().cloud.destination?.id).toBe("other-personal")
+      expect(folders.getSnapshot().projects?.groups).toEqual([])
+      expect(port.read).toHaveBeenCalledOnce()
+    } finally {
+      unsubscribe()
+    }
+
+    const stopWatching = await vi.mocked(port.watch).mock.results[0]?.value
+    expect(stopWatching).toHaveBeenCalledOnce()
   })
 
   it("does not resume Cloud preload before checking visibility after resubscribe", async () => {
@@ -176,9 +228,7 @@ describe("SettingsWindowSession", () => {
     const { port } = cloudProjectFixture()
     const folders = new CloudSession(
       { ...port, watchWorkspace: async () => () => {} },
-      false,
-      true,
-      "automatic",
+      { analytics: false, projectMode: "automatic" },
     )
     const session = new SettingsWindowSession(folders)
     const unsubscribeFirst = session.subscribe(() => {})

@@ -15,7 +15,7 @@ use super::{
 use std::{
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -59,6 +59,189 @@ struct Access {
     session: Session,
 }
 
+/// In-flight HTTP authority. Only the engine can accept or invalidate its result.
+struct AccessRequest {
+    config: Config,
+    access: Arc<Access>,
+    generation: u64,
+}
+
+impl AccessRequest {
+    fn workspaces(
+        &self,
+        transport: &dyn Transport,
+        current: &dyn Fn() -> bool,
+    ) -> Result<Vec<EligibleWorkspace>, Failure> {
+        if !current() {
+            return Err(Failure::Cancelled);
+        }
+        let result = transport.workspaces(&self.config, &self.access.token)?;
+        if personal_anchor(&result)?.id != self.access.session.workspace.id {
+            return Err(Failure::InvalidResponse);
+        }
+        Ok(result)
+    }
+
+    fn capture(
+        &self,
+        transport: &dyn Transport,
+        identity: &antiburn_cloud_capture::CaptureIdentity,
+        membership_generation: Option<&str>,
+        route: super::upload::Route,
+        body: &impl serde::Serialize,
+        current: &dyn Fn() -> bool,
+    ) -> Result<super::upload::ApiResponse, antiburn_cloud_capture::TransportError> {
+        use antiburn_cloud_capture::TransportError;
+        if !current() {
+            return Err(TransportError::Unauthorized);
+        }
+        if let Some(generation) = membership_generation {
+            let eligible = self
+                .workspaces(transport, current)
+                .map_err(|error| match error {
+                    Failure::Offline | Failure::OfflineBeforeSend => TransportError::Offline,
+                    _ => TransportError::Unauthorized,
+                })?;
+            if !eligible.iter().any(|entry| {
+                entry.workspace.kind == WorkspaceKind::Team
+                    && entry.workspace.id == identity.destination_id
+                    && entry.membership_generation.as_deref() == Some(generation)
+            }) {
+                return Err(TransportError::Unauthorized);
+            }
+        } else if self.access.session.workspace.id != identity.destination_id {
+            return Err(TransportError::Unauthorized);
+        }
+        if !current() {
+            return Err(TransportError::Unauthorized);
+        }
+        super::upload::api_request(&self.config, &self.access.token, identity, route, body)
+    }
+}
+
+/// Authorize sync requests using either an exclusively owned engine or shared
+/// account state. Callers must pass their account and content generation checks.
+pub(super) trait RequestAuthority {
+    fn expected_generation(&self) -> u64;
+
+    fn with_engine<T>(&self, operation: impl FnOnce(&Engine) -> T) -> Result<T, Failure>;
+    fn with_engine_mut<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Engine) -> T,
+    ) -> Result<T, Failure>;
+
+    /// Fetch eligible destinations without exposing the bearer. A current 401
+    /// closes cached access without revoking the stored grant.
+    fn eligible_workspaces(
+        &mut self,
+        binding: &super::DestinationBinding,
+        current: &dyn Fn() -> bool,
+    ) -> Result<Vec<EligibleWorkspace>, Failure> {
+        let generation = self.expected_generation();
+        let (request, transport) = self.with_engine_mut(|engine| {
+            if engine.generation != generation {
+                return Err(Failure::Cancelled);
+            }
+            engine.workspace_request(binding, current)
+        })??;
+        let result = request.workspaces(transport.as_ref(), &|| {
+            current()
+                && self
+                    .with_engine(|engine| engine.request_current(&request))
+                    .unwrap_or(false)
+        });
+        self.with_engine_mut(|engine| engine.finish_workspaces(&request, current, result))?
+    }
+
+    /// Auth rotation uses the account fence. The content fence blocks dispatch
+    /// without revoking the account. A 403 does not invalidate cached access.
+    fn capture_request(
+        &mut self,
+        identity: &antiburn_cloud_capture::CaptureIdentity,
+        binding: (&str, Option<&str>),
+        route: super::upload::Route,
+        body: &impl serde::Serialize,
+        account_current: &dyn Fn() -> bool,
+        current: &dyn Fn() -> bool,
+    ) -> Result<super::upload::ApiResponse, antiburn_cloud_capture::TransportError> {
+        use antiburn_cloud_capture::TransportError;
+        let generation = self.expected_generation();
+        let (request, transport) = self
+            .with_engine_mut(|engine| {
+                if engine.generation != generation {
+                    return Err(TransportError::Unauthorized);
+                }
+                engine.capture_access(identity, binding.0, account_current, current)
+            })
+            .map_err(|_| TransportError::Unauthorized)??;
+        let response = request.capture(
+            transport.as_ref(),
+            identity,
+            binding.1,
+            route,
+            body,
+            &|| {
+                account_current()
+                    && current()
+                    && self
+                        .with_engine(|engine| engine.request_current(&request))
+                        .unwrap_or(false)
+            },
+        )?;
+        self.with_engine_mut(|engine| engine.finish_capture_request(&request, current, response))
+            .map_err(|_| TransportError::Unauthorized)?
+    }
+}
+
+/// Account authority shared between bounded workers. The mutex covers local
+/// auth operations and serialized credential rotation.
+pub(super) struct SharedEngine<'a> {
+    engine: &'a Mutex<Engine>,
+    generation: u64,
+}
+
+impl<'a> SharedEngine<'a> {
+    pub(super) fn new(engine: &'a Mutex<Engine>, generation: u64) -> Self {
+        Self { engine, generation }
+    }
+}
+
+impl RequestAuthority for SharedEngine<'_> {
+    fn expected_generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn with_engine<T>(&self, operation: impl FnOnce(&Engine) -> T) -> Result<T, Failure> {
+        let engine = self.engine.lock().map_err(|_| Failure::Unavailable)?;
+        Ok(operation(&engine))
+    }
+
+    fn with_engine_mut<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Engine) -> T,
+    ) -> Result<T, Failure> {
+        let mut engine = self.engine.lock().map_err(|_| Failure::Unavailable)?;
+        Ok(operation(&mut engine))
+    }
+}
+
+impl RequestAuthority for Engine {
+    fn expected_generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn with_engine<T>(&self, operation: impl FnOnce(&Engine) -> T) -> Result<T, Failure> {
+        Ok(operation(self))
+    }
+
+    fn with_engine_mut<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Engine) -> T,
+    ) -> Result<T, Failure> {
+        Ok(operation(self))
+    }
+}
+
 #[cfg(unix)]
 #[path = "device_broker/grant.rs"]
 mod device_grant;
@@ -80,7 +263,7 @@ pub struct Engine {
     pub state: StateStore,
     pub attempt: Option<Attempt>,
     pub(super) access_update: Option<AccessUpdateStatus>,
-    access: Option<Access>,
+    access: Option<Arc<Access>>,
     clock: Box<dyn Fn() -> i64 + Send>,
     pub status: AuthStatus,
     pub cleanup: Cleanup,
@@ -201,61 +384,77 @@ impl Engine {
         self.config.as_ref().map(|config| config.resource.as_str())
     }
 
-    /// Fetch a fresh eligible list without exposing the bearer. Missing or changed
-    /// Personal anchors fail closed. A rejected bearer closes cached access but
-    /// keeps the saved grant. Callers must match each exact Team generation.
-    pub(super) fn eligible_workspaces(
+    fn workspace_request(
         &mut self,
         binding: &super::DestinationBinding,
         current: &dyn Fn() -> bool,
-    ) -> Result<Vec<EligibleWorkspace>, Failure> {
+    ) -> Result<(AccessRequest, Arc<dyn Transport>), Failure> {
         if !current() {
             return Err(Failure::Cancelled);
         }
         self.refresh((self.clock)(), current)?;
-        let config = self.config.as_ref().ok_or(Failure::Unavailable)?;
-        let access = self.access.as_ref().ok_or(Failure::ReauthRequired)?;
-        if !current()
-            || !self
-                .session()
-                .is_some_and(|session| binding.matches(session))
-        {
+        let request = self.access_request()?;
+        if !current() || !binding.matches(&request.access.session) {
             return Err(Failure::Cancelled);
         }
-        let result = self.transport.workspaces(config, &access.token);
-        if !current() {
+        Ok((request, self.transport.clone()))
+    }
+
+    fn finish_workspaces(
+        &mut self,
+        request: &AccessRequest,
+        current: &dyn Fn() -> bool,
+        result: Result<Vec<EligibleWorkspace>, Failure>,
+    ) -> Result<Vec<EligibleWorkspace>, Failure> {
+        if !current() || !self.request_grant_current(request) {
             return Err(Failure::Cancelled);
         }
         if matches!(result, Err(Failure::ReauthRequired)) {
+            if !self.request_current(request) {
+                return Err(Failure::Cancelled);
+            }
             self.access = None;
             self.status = AuthStatus::ReauthRequired;
-            return result;
         }
-        let result = result?;
-        if self.session().is_none() {
-            return Err(Failure::Cancelled);
-        }
-        if personal_anchor(&result)?.id != access.session.workspace.id {
-            return Err(Failure::InvalidResponse);
-        }
-        Ok(result)
+        result
     }
 
-    /// Send one bounded capture API request without returning access proof.
-    /// Reject a changed service before credentials are used. Auth rotation uses
-    /// only the account fence; content pause blocks dispatch without revocation.
-    /// HTTP 401 invalidates cached access. HTTP 403 leaves account access intact.
-    pub(super) fn capture_request(
+    fn access_request(&self) -> Result<AccessRequest, Failure> {
+        let config = self.config.clone().ok_or(Failure::Unavailable)?;
+        let access = self.access.clone().ok_or(Failure::ReauthRequired)?;
+        if self.session().is_none() {
+            return Err(Failure::ReauthRequired);
+        }
+        Ok(AccessRequest {
+            config,
+            access,
+            generation: self.generation,
+        })
+    }
+
+    fn request_current(&self, request: &AccessRequest) -> bool {
+        self.request_grant_current(request)
+            && self
+                .access
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, &request.access))
+    }
+
+    fn request_grant_current(&self, request: &AccessRequest) -> bool {
+        self.generation == request.generation
+            && self
+                .session()
+                .is_some_and(|session| session.same_grant(&request.access.session))
+    }
+
+    fn capture_access(
         &mut self,
         identity: &antiburn_cloud_capture::CaptureIdentity,
-        binding: (&str, Option<&str>),
-        route: super::upload::Route,
-        body: &impl serde::Serialize,
+        resource_origin: &str,
         account_current: &dyn Fn() -> bool,
         current: &dyn Fn() -> bool,
-    ) -> Result<super::upload::ApiResponse, antiburn_cloud_capture::TransportError> {
+    ) -> Result<(AccessRequest, Arc<dyn Transport>), antiburn_cloud_capture::TransportError> {
         use antiburn_cloud_capture::TransportError;
-        let (resource_origin, membership_generation) = binding;
         if !account_current() || !current() || self.resource_origin() != Some(resource_origin) {
             return Err(TransportError::Unauthorized);
         }
@@ -267,42 +466,35 @@ impl Engine {
                     _ => TransportError::Unauthorized,
                 }
             })?;
-        let config = self.config.as_ref().ok_or(TransportError::Unauthorized)?;
-        let access = self.access.as_ref().ok_or(TransportError::Unauthorized)?;
+        let request = self
+            .access_request()
+            .map_err(|_| TransportError::Unauthorized)?;
+        let access = &request.access;
         if !current()
             || access.session.user.id != identity.account_id
             || !access.session.allows(DeviceAction::CaptureWrite)
             || access.expires_at <= (self.clock)()
-            || access.session.validate(config, (self.clock)()).is_err()
+            || access
+                .session
+                .validate(&request.config, (self.clock)())
+                .is_err()
         {
             return Err(TransportError::Unauthorized);
         }
-        if let Some(generation) = membership_generation {
-            let eligible = self
-                .transport
-                .workspaces(config, &access.token)
-                .map_err(|error| match error {
-                    Failure::Offline | Failure::OfflineBeforeSend => TransportError::Offline,
-                    _ => TransportError::Unauthorized,
-                })?;
-            if !personal_anchor(&eligible)
-                .is_ok_and(|anchor| anchor.id == access.session.workspace.id)
-                || !eligible.iter().any(|entry| {
-                    entry.workspace.kind == WorkspaceKind::Team
-                        && entry.workspace.id == identity.destination_id
-                        && entry.membership_generation.as_deref() == Some(generation)
-                })
-            {
-                return Err(TransportError::Unauthorized);
-            }
-        } else if access.session.workspace.id != identity.destination_id {
+        Ok((request, self.transport.clone()))
+    }
+
+    fn finish_capture_request(
+        &mut self,
+        request: &AccessRequest,
+        current: &dyn Fn() -> bool,
+        response: super::upload::ApiResponse,
+    ) -> Result<super::upload::ApiResponse, antiburn_cloud_capture::TransportError> {
+        use antiburn_cloud_capture::TransportError;
+        if !self.request_grant_current(request) {
             return Err(TransportError::Unauthorized);
         }
-        if !account_current() || !current() || self.session().is_none() {
-            return Err(TransportError::Unauthorized);
-        }
-        let response = super::upload::api_request(config, &access.token, identity, route, body)?;
-        if response.status == 401 {
+        if response.status == 401 && self.request_current(request) {
             self.access = None;
             self.status = AuthStatus::ReauthRequired;
         }
@@ -756,12 +948,12 @@ impl Engine {
                 self.mark_remote_logout_unconfirmed();
             }
         }
-        self.access = Some(Access {
+        self.access = Some(Arc::new(Access {
             token: tokens.access_token,
             expires_at,
             epoch: replacement.epoch,
             session,
-        });
+        }));
         self.status = AuthStatus::SignedIn;
         self.cleanup = replacement.cleanup;
         self.access_update = None;
@@ -892,12 +1084,12 @@ impl Engine {
             });
         }
         self.cleanup = record.cleanup;
-        self.access = Some(Access {
+        self.access = Some(Arc::new(Access {
             token: tokens.access_token,
             expires_at,
             epoch: record.epoch,
             session,
-        });
+        }));
         self.status = AuthStatus::SignedIn;
         Ok(())
     }

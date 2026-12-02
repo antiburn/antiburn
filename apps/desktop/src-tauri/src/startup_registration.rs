@@ -8,7 +8,7 @@
 
 use tauri::Runtime;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use tauri::Manager;
 
 use crate::store::AppSettings;
@@ -57,6 +57,20 @@ pub fn reconcile<R: Runtime>(app: &tauri::AppHandle<R>, desired: bool) {
         let _ = (app, desired);
         return;
     }
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        static REGISTRATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _registration = REGISTRATION
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // A queued launch check must apply the latest saved choice.
+            let settings = app.state::<crate::store::Store>().settings_snapshot();
+            reconcile_platform(&app, settings.launch_at_login);
+        });
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     reconcile_platform(app, desired);
 }
 

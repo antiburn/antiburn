@@ -61,7 +61,9 @@ it("reserves account, upload, and folder rows until the first account read resol
   const policy = deferred<CloudOngoingStatus | null>()
   port.read = vi.fn(() => account.promise)
   ongoing.status.mockReturnValue(policy.promise)
-  const { container } = render(<Account session={new CloudSession(port, false, true)} />)
+  const { container } = render(
+    <Account session={new CloudSession(port, { analytics: false })} />,
+  )
 
   loadingStatus()
   const body = container.querySelector<HTMLElement>('[aria-busy="true"]')!
@@ -106,7 +108,7 @@ it("keeps provisional folders hidden while the first upload-policy read is pendi
   const { port, ongoing } = cloudProjectFixture()
   const policy = deferred<CloudOngoingStatus | null>()
   ongoing.status.mockReturnValue(policy.promise)
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const { container } = render(<Account session={session} />)
 
   await waitFor(() => expect(session.getSnapshot().projects?.groups).toHaveLength(1))
@@ -136,7 +138,7 @@ it("leaves folder loading to the unified Session folders section", async () => {
   const policy = deferred<CloudOngoingStatus | null>()
   port.read = vi.fn(() => account.promise)
   ongoing.status.mockReturnValue(policy.promise)
-  render(<Account session={new CloudSession(port, false, true)} unifiedFolders />)
+  render(<Account session={new CloudSession(port, { analytics: false })} unifiedFolders />)
 
   loadingStatus()
   expect(screen.queryByRole("group", { name: "Cloud folders" })).not.toBeInTheDocument()
@@ -158,7 +160,9 @@ it("replaces account placeholders with an error and a working account retry", as
     const account = deferred<CloudSnapshot>()
     const read = vi.fn(() => account.promise)
     port.read = read
-    const { container } = render(<Account session={new CloudSession(port, false, true)} />)
+    const { container } = render(
+      <Account session={new CloudSession(port, { analytics: false })} />,
+    )
     await act(async () => {})
     expect(read).toHaveBeenCalledOnce()
     loadingStatus()
@@ -167,7 +171,7 @@ it("replaces account placeholders with an error and a working account retry", as
       account.reject(new Error("Synthetic account read failure"))
       await vi.advanceTimersByTimeAsync(550)
     })
-    expect(read).toHaveBeenCalledTimes(3)
+    expect(read).toHaveBeenCalledOnce()
     expect(screen.getByRole("alert")).toHaveTextContent("Could not check Cloud sign-in.")
     expect(screen.queryByText("Loading Cloud settings…")).not.toBeInTheDocument()
     expect(container.querySelector("[data-placeholder]")).toBeNull()
@@ -190,22 +194,22 @@ it.each([
   {
     failure: "Synthetic upload-policy read failure",
     message: "Could not check Cloud setup or workspaces.",
-    attempts: 5,
   },
   {
     failure: "Cloud workspace access denied.",
     message: "You do not have access to the selected Cloud workspace.",
-    attempts: 1,
   },
 ])(
   "replaces pending upload settings with a retry after $failure",
-  async ({ failure, message, attempts }) => {
+  async ({ failure, message }) => {
     vi.useFakeTimers()
     try {
       const { port, ongoing } = cloudProjectFixture()
       const policy = deferred<CloudOngoingStatus | null>()
       ongoing.status.mockReturnValue(policy.promise)
-      const { container } = render(<Account session={new CloudSession(port, false, true)} />)
+      const { container } = render(
+        <Account session={new CloudSession(port, { analytics: false })} />,
+      )
       await act(async () => {})
       expect(ongoing.status).toHaveBeenCalledOnce()
       loadingStatus()
@@ -214,7 +218,7 @@ it.each([
         policy.reject(new Error(failure))
         await vi.advanceTimersByTimeAsync(3550)
       })
-      expect(ongoing.status).toHaveBeenCalledTimes(attempts)
+      expect(ongoing.status).toHaveBeenCalledOnce()
       expect(screen.getByText("Signed in as Example")).toBeVisible()
       expect(screen.getByRole("alert")).toHaveTextContent(message)
       expect(screen.queryByText("Loading Cloud settings…")).not.toBeInTheDocument()
@@ -243,7 +247,7 @@ it("keeps the account, upload settings, and saved folders visible during a refre
     projects: projectGroup().projects,
   })
   ongoing.status.mockResolvedValue(saved)
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const { container } = render(<Account session={session} />)
   const folder = await screen.findByRole("switch", { name: /Sync Studio/ })
   await waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))

@@ -7,7 +7,6 @@ use super::{
     repository_checkout::{CheckoutOrigin, CheckoutOriginCache},
     repository_origin::legacy_repository_origin_for_off_choice,
     sync,
-    work::Priority,
 };
 use crate::session_folder_paths::SessionFolderPaths;
 use crate::store::{
@@ -15,7 +14,7 @@ use crate::store::{
     cloud_capture::{
         SourceKind, SourceSelection,
         projects::{Cursor, Suggestion},
-        sync::ProjectSelection,
+        sync::{MAX_SYNC_PROJECT_PATHS, ProjectSelection},
     },
 };
 use antiburn_local::platform::process::{
@@ -26,6 +25,7 @@ use serde::Serialize;
 use std::time::{Duration, Instant};
 use std::{
     borrow::Cow,
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
@@ -40,10 +40,18 @@ pub(super) use crate::store::cloud_capture::sync::repository_group_id;
 mod listing;
 use listing::{ListingLookups, ListingProgress};
 
+#[path = "project_activity.rs"]
+mod project_activity;
+use project_activity::rank_worktrees;
+
 const CACHE_BYTES: usize = 4 * 1024 * 1024;
 const REQUEST_CONTEXT_ENTRIES: usize = 512;
 const PROJECT_ORIGIN_LOOKUP_BUDGET: Duration = Duration::from_secs(2);
 const PROJECT_LISTING_BUDGET: Duration = Duration::from_secs(3);
+/// Repository consent uses observed anchors. This bound is for display checks.
+const REPOSITORY_WORKTREE_LIMIT: usize = 512;
+const PROJECT_PAGE_SIZE: usize = 32;
+const WORKTREE_PATH_BYTES: usize = 64 * 1024;
 const PROVIDER_ROOT_LIMIT: usize = 512;
 const PROJECT_DISCOVERY_INCOMPLETE: &str =
     "Project discovery is incomplete. Restore access or choose fewer sources and retry.";
@@ -94,12 +102,11 @@ struct CachedEvidence {
 pub(super) struct Cache {
     evidence: BTreeMap<String, CachedEvidence>,
     listing_progress: Option<ListingProgress>,
-    onboarding_locations: Option<OnboardingLocations>,
     bytes: usize,
     scan_bytes: u64,
 }
 
-struct OnboardingLocations {
+pub(super) struct OnboardingLocations {
     authority: ListingAuthority,
     sync_generation: u64,
     folders: BTreeMap<String, String>,
@@ -254,9 +261,12 @@ pub(crate) struct Group {
     capture_supported: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     can_open: bool,
+    /// True when grouping evidence is ready. Repository rows can omit optional paths.
     grouping_complete: bool,
     #[serde(skip)]
     checkout_roots: BTreeSet<String>,
+    #[serde(skip)]
+    activity_epoch: Option<i64>,
     projects: Vec<ProjectSelection>,
 }
 
@@ -286,6 +296,11 @@ struct Context {
     inspection_incomplete: bool,
 }
 
+enum WorktreeScope {
+    Exact,
+    Repository,
+}
+
 impl Context {
     fn plain(path: &str) -> Self {
         Self {
@@ -308,6 +323,19 @@ impl Context {
             is_repository: false,
             complete: false,
             inspection_incomplete,
+        }
+    }
+
+    /// A verified origin needs only its observed checkout to suggest approval.
+    fn repository_anchor(checkout: String, main: String, origin: String) -> Self {
+        Self {
+            main,
+            anchor: checkout.clone(),
+            folders: vec![checkout],
+            origin: Some(origin),
+            is_repository: true,
+            complete: true,
+            inspection_incomplete: false,
         }
     }
 
@@ -361,6 +389,7 @@ type WorktreeList = (Arc<str>, char);
 pub(super) struct ListingWorktrees {
     common_dirs: Mutex<(BTreeMap<PathBuf, PathBuf>, usize)>,
     worktree_lists: Mutex<(BTreeMap<PathBuf, WorktreeList>, usize)>,
+    recent_cwds: Arc<[String]>,
 }
 
 fn cache_worktree_value<T: Clone>(
@@ -381,7 +410,7 @@ fn cache_worktree_value<T: Clone>(
 }
 
 impl ListingWorktrees {
-    async fn common_dir(
+    fn common_dir(
         &self,
         environment: &antiburn_local::platform::environment::DiscoveryEnvironment,
         checkout: &Path,
@@ -396,7 +425,7 @@ impl ListingWorktrees {
         {
             return Some(saved.clone());
         }
-        let common = worktree_common_dir(environment, checkout, deadline).await?;
+        let common = worktree_common_dir(environment, checkout, deadline)?;
         cache_worktree_value(
             &self.common_dirs,
             checkout,
@@ -406,7 +435,7 @@ impl ListingWorktrees {
         Some(common)
     }
 
-    async fn list(
+    fn list(
         &self,
         environment: &antiburn_local::platform::environment::DiscoveryEnvironment,
         checkout: &Path,
@@ -422,7 +451,8 @@ impl ListingWorktrees {
         {
             return Some(saved.clone());
         }
-        let list = read_worktree_list(environment, checkout, deadline).await?;
+        let list =
+            tauri::async_runtime::block_on(read_worktree_list(environment, checkout, deadline))?;
         cache_worktree_value(&self.worktree_lists, common, list.0.len(), &list);
         Some(list)
     }
@@ -458,19 +488,18 @@ async fn read_worktree_list(
     Some((std::str::from_utf8(&output.stdout).ok()?.into(), separator))
 }
 
-/// Read the current checkout's Git directory shared by all its worktrees.
-async fn worktree_common_dir(
+/// Read the shared Git directory on the listing or approval worker.
+fn worktree_common_dir(
     environment: &antiburn_local::platform::environment::DiscoveryEnvironment,
     checkout: &Path,
     deadline: Option<tokio::time::Instant>,
 ) -> Option<PathBuf> {
-    let output = exact_git(
+    let output = tauri::async_runtime::block_on(exact_git(
         environment,
         checkout,
         &["rev-parse", "--git-common-dir"],
         deadline,
-    )
-    .await?;
+    ))?;
     if !output.status.success() {
         return None;
     }
@@ -675,6 +704,8 @@ fn worktree_context(
     repo: &Path,
     common: &Path,
     deadline: Option<tokio::time::Instant>,
+    scope: WorktreeScope,
+    recent_cwds: &[String],
 ) -> Option<Context> {
     require_worktree_time(deadline).ok()?;
     let delimiter = if separator == '\0' { "\0\0" } else { "\n\n" };
@@ -704,22 +735,57 @@ fn worktree_context(
                     && require_worktree_time(deadline).is_ok()
                     && dot_git.symlink_metadata().is_ok_and(|meta| meta.is_dir())
             });
-    let linked: Vec<_> = entries.flatten().take(100).collect();
-    let mut complete = linked.len() < 100;
+    let mut complete = true;
     let mut folders = Vec::new();
     if verified_main && !bare {
         folders.push(main.to_owned());
     }
-    for &(root, bare, prunable) in linked.iter().take(99) {
+    // Prunable entries cannot qualify. Spend the filesystem budget on live candidates.
+    let linked = entries
+        .flatten()
+        .filter_map(|(root, bare, prunable)| (!bare && !prunable).then_some(root));
+    let repository = matches!(scope, WorktreeScope::Repository);
+    let anchor = repo.to_str()?;
+    if repository && anchor != main {
+        // Keep the verified checkout even if its activity falls outside the display budget.
+        if !linked.clone().any(|path| path == anchor) {
+            return None;
+        }
+        let path = existing_project_path(anchor, deadline).ok()??;
+        registered_linked_checkout(path, common, deadline)?;
+        folders.push(anchor.to_owned());
+    }
+    let linked_limit = if repository {
+        REPOSITORY_WORKTREE_LIMIT - folders.len()
+    } else {
+        // Exact-folder removal can also send the primary path for a bare repo.
+        MAX_SYNC_PROJECT_PATHS - 1
+    };
+    let mut folder_bytes = folders.iter().map(String::len).sum::<usize>();
+    let mut linked: Vec<_> = linked
+        .filter(|&root| !repository || root != anchor)
+        .collect();
+    if repository {
+        linked.extend([anchor, main]);
+        rank_worktrees(&mut linked, recent_cwds);
+        linked.retain(|&path| path != anchor && path != main);
+    }
+    for (index, root) in linked.into_iter().enumerate() {
+        if index == linked_limit {
+            complete &= repository;
+            break;
+        }
         require_worktree_time(deadline).ok()?;
-        if !bare && !prunable {
-            match existing_project_path(root, deadline) {
-                Ok(Some(path)) if registered_linked_checkout(path, common, deadline).is_some() => {
-                    folders.push(root.to_owned());
+        match existing_project_path(root, deadline) {
+            Ok(Some(path)) if registered_linked_checkout(path, common, deadline).is_some() => {
+                if repository && folder_bytes + root.len() > WORKTREE_PATH_BYTES {
+                    continue;
                 }
-                Err(_) => complete = false,
-                _ => {}
+                folders.push(root.to_owned());
+                folder_bytes += root.len();
             }
+            Err(_) => complete = false,
+            _ => {}
         }
     }
     require_worktree_time(deadline).ok()?;
@@ -738,9 +804,12 @@ fn worktree_context(
             inspection_incomplete: true,
         });
     }
-    folders.sort();
-    folders.dedup();
-    if folders.iter().map(String::len).sum::<usize>() > 64 * 1024 {
+    if !repository {
+        folders.sort();
+    }
+    let mut seen = BTreeSet::new();
+    folders.retain(|path| seen.insert(path.clone()));
+    if folder_bytes > WORKTREE_PATH_BYTES {
         folders.clear();
         complete = false;
     }
@@ -758,7 +827,7 @@ fn worktree_context(
 /// Use current local Git context only. Foreign environment paths are never
 /// probed through the local filesystem, even when their strings match.
 fn context(environment: &str, cwd: &str) -> Context {
-    context_before(environment, cwd, None, None)
+    context_before(environment, cwd, None, None, WorktreeScope::Exact)
 }
 
 fn context_before(
@@ -766,6 +835,7 @@ fn context_before(
     cwd: &str,
     deadline: Option<tokio::time::Instant>,
     worktrees: Option<&ListingWorktrees>,
+    scope: WorktreeScope,
 ) -> Context {
     if environment != "native" {
         return Context::unavailable(cwd, false);
@@ -778,6 +848,7 @@ fn context_before(
         existing_project_path(cwd, deadline),
         deadline,
         worktrees,
+        scope,
     )
 }
 
@@ -786,6 +857,7 @@ fn context_for_path(
     path: std::io::Result<Option<&Path>>,
     deadline: Option<tokio::time::Instant>,
     worktrees: Option<&ListingWorktrees>,
+    scope: WorktreeScope,
 ) -> Context {
     let inspection_failed = || Context::unavailable(cwd, true);
     let path = match path {
@@ -794,62 +866,71 @@ fn context_for_path(
         Err(_) => return inspection_failed(),
     };
     use antiburn_local::platform::git;
-    tauri::async_runtime::block_on(async {
-        let environment = antiburn_local::platform::environment::DiscoveryEnvironment::Native;
-        let root = if deadline.is_some() {
-            let Some(output) = exact_git(
-                &environment,
-                path,
-                &["rev-parse", "--show-toplevel"],
-                deadline,
-            )
-            .await
-            else {
-                return inspection_failed();
-            };
-            // Only the legacy proof path may classify a path as plain using Git's stderr.
-            if !output.status.success() {
-                return inspection_failed();
-            }
-            let Ok(repo) = std::str::from_utf8(&output.stdout) else {
-                return inspection_failed();
-            };
-            Ok(Some(PathBuf::from(repo.trim())))
-        } else {
-            git::repo_root_if_any_at(path).await
+    let environment = antiburn_local::platform::environment::DiscoveryEnvironment::Native;
+    let root = if deadline.is_some() {
+        let Some(output) = tauri::async_runtime::block_on(exact_git(
+            &environment,
+            path,
+            &["rev-parse", "--show-toplevel"],
+            deadline,
+        )) else {
+            return inspection_failed();
         };
-        match root {
-            Ok(Some(repo)) => {
-                let common = match worktrees {
-                    Some(cache) => cache.common_dir(&environment, &repo, deadline).await,
-                    None => worktree_common_dir(&environment, &repo, deadline).await,
-                };
-                let Some(common) = common else {
-                    return inspection_failed();
-                };
-                let list = match worktrees {
-                    Some(cache) => cache.list(&environment, &repo, &common, deadline).await,
-                    None => read_worktree_list(&environment, &repo, deadline).await,
-                };
-                let Some((list, separator)) = list else {
-                    return inspection_failed();
-                };
-                let checked = worktree_context(&list, separator, &repo, &common, deadline);
-                if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
-                    return inspection_failed();
-                }
-                checked.unwrap_or_else(inspection_failed)
-            }
-            Ok(None) => {
-                // Git can report no repository when a .git marker is damaged.
-                if has_git_marker(path) {
-                    return inspection_failed();
-                }
-                Context::plain(cwd)
-            }
-            Err(_) => inspection_failed(),
+        // Only the legacy proof path may classify a path as plain using Git's stderr.
+        if !output.status.success() {
+            return inspection_failed();
         }
-    })
+        let Ok(repo) = std::str::from_utf8(&output.stdout) else {
+            return inspection_failed();
+        };
+        Ok(Some(PathBuf::from(repo.trim())))
+    } else {
+        tauri::async_runtime::block_on(git::repo_root_if_any_at(path))
+    };
+    match root {
+        Ok(Some(repo)) => {
+            let common = match worktrees {
+                Some(cache) => cache.common_dir(&environment, &repo, deadline),
+                None => worktree_common_dir(&environment, &repo, deadline),
+            };
+            let Some(common) = common else {
+                return inspection_failed();
+            };
+            let list = match worktrees {
+                Some(cache) => cache.list(&environment, &repo, &common, deadline),
+                None => tauri::async_runtime::block_on(read_worktree_list(
+                    &environment,
+                    &repo,
+                    deadline,
+                )),
+            };
+            let Some((list, separator)) = list else {
+                return inspection_failed();
+            };
+            let recent_cwds = worktrees.map_or(&[][..], |listing| listing.recent_cwds.as_ref());
+            let checked = worktree_context(
+                &list,
+                separator,
+                &repo,
+                &common,
+                deadline,
+                scope,
+                recent_cwds,
+            );
+            if require_worktree_time(deadline).is_err() {
+                return inspection_failed();
+            }
+            checked.unwrap_or_else(inspection_failed)
+        }
+        Ok(None) => {
+            // Git can report no repository when a .git marker is damaged.
+            if has_git_marker(path) {
+                return inspection_failed();
+            }
+            Context::plain(cwd)
+        }
+        Err(_) => inspection_failed(),
+    }
 }
 
 /// Derive provider roots from existing local metadata and the provider adapter.
@@ -1024,7 +1105,11 @@ pub(super) fn group_id(environment: &str, path: &str) -> String {
 
 #[derive(Clone)]
 enum ProjectOrigin {
-    Repository(String, String),
+    Repository {
+        checkout: String,
+        main: Option<String>,
+        origin: String,
+    },
     ExactGit,
     Plain,
     Unavailable,
@@ -1058,15 +1143,12 @@ impl RequestOrigins {
         if let Some(saved) = self.paths.get(path) {
             return saved.clone();
         }
-        let checked = inspect_origin(&mut self.checkouts, path, self.deadline, || {
-            tauri::async_runtime::block_on(async {
-                let probe = tokio::time::timeout_at(
-                    self.deadline,
-                    tokio::fs::canonicalize(Path::new(path)),
-                )
-                .await;
-                classify_unverified_path(path, probe.ok())
-            })
+        let checked = inspect_origin(&mut self.checkouts, path, self.deadline, false, || {
+            let probe = Path::new(path).canonicalize();
+            classify_unverified_path(
+                path,
+                (tokio::time::Instant::now() < self.deadline).then_some(probe),
+            )
         });
         if self.paths.len() < REQUEST_CONTEXT_ENTRIES {
             self.paths.insert(path.into(), checked.clone());
@@ -1075,12 +1157,14 @@ impl RequestOrigins {
     }
 }
 
-/// Resolve checkout evidence before the caller's deadline. The caller owns
-/// filesystem admission for the fallback that distinguishes missing paths.
+/// Resolve checkout evidence before the caller's deadline. Only display
+/// lookups need the primary path. The caller owns filesystem admission for
+/// the fallback that distinguishes missing paths.
 fn inspect_origin(
     checkouts: &mut CheckoutOriginCache,
     path: &str,
     deadline: tokio::time::Instant,
+    include_primary: bool,
     probe_unverified: impl FnOnce() -> ProjectOrigin,
 ) -> ProjectOrigin {
     if cfg!(not(unix)) {
@@ -1090,22 +1174,37 @@ fn inspect_origin(
         if tokio::time::Instant::now() >= deadline {
             return None;
         }
-        tokio::time::timeout_at(deadline, checkouts.lookup(Path::new(path)))
-            .await
-            .ok()
+        if include_primary {
+            Some(
+                checkouts
+                    .lookup_with_primary(Path::new(path), deadline)
+                    .await,
+            )
+        } else {
+            let origin = tokio::time::timeout_at(deadline, checkouts.lookup(Path::new(path)))
+                .await
+                .ok()?;
+            Some((origin, None))
+        }
     });
     match checked {
-        Some(CheckoutOrigin::Plain) => ProjectOrigin::Plain,
-        Some(CheckoutOrigin::Verified { origin: None, .. }) => ProjectOrigin::ExactGit,
-        Some(CheckoutOrigin::Verified {
-            checkout,
-            origin: Some(origin),
-        }) => checkout
-            .to_str()
-            .map_or(ProjectOrigin::Incomplete, |checkout| {
-                ProjectOrigin::Repository(checkout.into(), origin.as_label().into())
-            }),
-        Some(CheckoutOrigin::UnverifiedGit) if tokio::time::Instant::now() < deadline => {
+        Some((CheckoutOrigin::Plain, _)) => ProjectOrigin::Plain,
+        Some((CheckoutOrigin::Verified { origin: None, .. }, _)) => ProjectOrigin::ExactGit,
+        Some((
+            CheckoutOrigin::Verified {
+                checkout,
+                origin: Some(origin),
+            },
+            main,
+        )) => match checkout.to_str() {
+            Some(checkout) => ProjectOrigin::Repository {
+                checkout: checkout.into(),
+                main: main.and_then(|path| path.into_os_string().into_string().ok()),
+                origin: origin.as_label().into(),
+            },
+            _ => ProjectOrigin::Incomplete,
+        },
+        Some((CheckoutOrigin::UnverifiedGit, _)) if tokio::time::Instant::now() < deadline => {
             probe_unverified()
         }
         _ => ProjectOrigin::Incomplete,
@@ -1190,9 +1289,10 @@ pub(super) fn confirm_project_choices_with_origins(
         let targets = by_source.entry(root).or_default();
         targets.paths.insert(project.project_path.clone());
         let group = match origins.get(&project.project_path) {
-            ProjectOrigin::Repository(checkout, origin)
-                if checkout == project.project_path
-                    && choices.get(&repository_group_id(&origin)) == Some(&true) =>
+            ProjectOrigin::Repository {
+                checkout, origin, ..
+            } if checkout == project.project_path
+                && choices.get(&repository_group_id(&origin)) == Some(&true) =>
             {
                 targets
                     .repository_anchors
@@ -1200,7 +1300,7 @@ pub(super) fn confirm_project_choices_with_origins(
                 approved_origins.insert(checkout, origin);
                 continue;
             }
-            ProjectOrigin::Repository(..) | ProjectOrigin::ExactGit => {
+            ProjectOrigin::Repository { .. } | ProjectOrigin::ExactGit => {
                 let member = contexts.get(&project.project_path);
                 if !member.complete || !member.folders.contains(&project.project_path) {
                     return Err(
@@ -1264,7 +1364,9 @@ pub(super) fn confirm_project_choices_with_origins(
                 .filter_map(|path| path.to_str())
             {
                 let proof = origins.get(path);
-                if let ProjectOrigin::Repository(checkout, origin) = &proof
+                if let ProjectOrigin::Repository {
+                    checkout, origin, ..
+                } = &proof
                     && target.repository_anchors.get(checkout) == Some(origin)
                 {
                     target.repository_anchors.remove(checkout);
@@ -1276,7 +1378,7 @@ pub(super) fn confirm_project_choices_with_origins(
                         ProjectOrigin::Plain => {
                             target.exact_groups.remove(&group_id("native", path));
                         }
-                        ProjectOrigin::ExactGit | ProjectOrigin::Repository(..) => {
+                        ProjectOrigin::ExactGit | ProjectOrigin::Repository { .. } => {
                             let member = contexts.get(path);
                             if member.complete {
                                 target
@@ -1357,10 +1459,48 @@ pub(super) fn group_projects_to_remove(
     Ok(removed)
 }
 
+impl Group {
+    /// Keep proposed repository anchors in the bounded display list. A display
+    /// path that is not an anchor can make room for a newly observed checkout.
+    fn include_repository_anchor(&mut self, anchor: &str, bytes: &mut usize) -> bool {
+        if self.folder_paths.iter().any(|path| path == anchor) {
+            return true;
+        }
+        if self.folder_paths.len() == REPOSITORY_WORKTREE_LIMIT {
+            let Some(index) = self.folder_paths.iter().rposition(|path| {
+                self.projects
+                    .iter()
+                    .all(|project| project.project_path != *path)
+            }) else {
+                return false;
+            };
+            *bytes -= self.folder_paths.remove(index).len();
+        }
+        // Required anchors are bounded by the project binding cap. The
+        // discovery byte budget applies to optional display paths.
+        self.folder_paths.push(anchor.to_owned());
+        *bytes += anchor.len();
+        self.update_worktree_count();
+        true
+    }
+
+    fn update_worktree_count(&mut self) {
+        self.worktree_count = if self.is_repository {
+            self.folder_paths
+                .iter()
+                .filter(|path| !self.checkout_roots.contains(*path))
+                .count() as u32
+        } else {
+            0
+        };
+    }
+}
+
 fn add_suggestion(
     groups: &mut BTreeMap<(String, bool, String), Group>,
     suggestion: Suggestion,
     context: &Context,
+    recent_cwds: &[String],
 ) {
     let group = groups
         .entry(context.group_key(&suggestion.environment))
@@ -1407,6 +1547,7 @@ fn add_suggestion(
             } else {
                 BTreeSet::new()
             },
+            activity_epoch: None,
             projects: Vec::new(),
         });
     if context.main < group.path {
@@ -1421,29 +1562,44 @@ fn add_suggestion(
     if context.is_repository && group.checkout_roots.insert(context.main.clone()) {
         group.clone_count = group.checkout_roots.len() as u32;
     }
-    let mut folder_bytes = group.folder_paths.iter().map(String::len).sum::<usize>();
-    for folder in &context.folders {
-        if group.folder_paths.contains(folder) {
-            continue;
-        }
-        if folder_bytes.saturating_add(folder.len()) > 64 * 1024 {
-            group.grouping_complete = false;
-            continue;
-        }
-        group.folder_paths.push(folder.clone());
-        folder_bytes = folder_bytes.saturating_add(folder.len());
-    }
-    group.folder_paths.sort();
-    group.worktree_count = if group.is_repository {
-        group
-            .folder_paths
-            .iter()
-            .filter(|folder| !group.checkout_roots.contains(*folder))
-            .count() as u32
+    if context.origin.is_some() {
+        let mut seen: BTreeSet<_> = group.folder_paths.iter().cloned().collect();
+        group.folder_paths.extend(
+            context
+                .folders
+                .iter()
+                .filter(|path| seen.insert((*path).clone()))
+                .cloned(),
+        );
+        rank_worktrees(&mut group.folder_paths, recent_cwds);
+        let mut remaining = WORKTREE_PATH_BYTES;
+        group.folder_paths.retain(|path| {
+            if let Some(next) = remaining.checked_sub(path.len()) {
+                remaining = next;
+                true
+            } else {
+                false
+            }
+        });
+        group.folder_paths.truncate(REPOSITORY_WORKTREE_LIMIT);
     } else {
-        0
-    };
+        let mut folder_bytes = group.folder_paths.iter().map(String::len).sum::<usize>();
+        for folder in &context.folders {
+            if group.folder_paths.contains(folder) {
+                continue;
+            }
+            if folder_bytes + folder.len() > WORKTREE_PATH_BYTES {
+                group.grouping_complete = false;
+                continue;
+            }
+            group.folder_paths.push(folder.clone());
+            folder_bytes += folder.len();
+        }
+        group.folder_paths.sort();
+    }
+    group.update_worktree_count();
     group.grouping_complete &= context.complete;
+    group.activity_epoch = group.activity_epoch.max(suggestion.activity_epoch);
     group.session_count += suggestion.session_count;
     group.agents.extend(suggestion.agents);
     group.agents.sort();
@@ -1786,10 +1942,12 @@ fn discover_project_preview(
                     Suggestion {
                         environment: "native".into(),
                         cwd: path_str.into(),
+                        activity_epoch: None,
                         agents: vec![root.source_kind.upload_names().0.into()],
                         session_count: 0,
                     },
                     &context,
+                    &[],
                 );
                 let mut group = groups.into_values().next().expect("one preview group");
                 group.capture_session_count = 1;
@@ -1852,16 +2010,32 @@ fn discover_projects(
     let scanning = || current() && within_budget();
     let (saved, roots, saved_partial) = project_listing_sources(store, binding, known.0)?;
     let mut partial = known.1 || saved_partial;
-    let suggestions = store
-        .cloud_project_suggestions_page(after, 32)
+    let mut suggestions = store
+        .cloud_project_suggestions_page(after, PROJECT_PAGE_SIZE)
         .map_err(|_| "Could not read cached project metadata.")?;
-    let next_cursor = (suggestions.len() == 32).then(|| {
+    let next_cursor = (suggestions.len() == PROJECT_PAGE_SIZE).then(|| {
         let last = suggestions.last().expect("full project page");
         Cursor {
             environment: last.environment.clone(),
             cwd: last.cwd.clone(),
         }
     });
+    suggestions.sort_by_key(|suggestion| std::cmp::Reverse(suggestion.activity_epoch));
+    // Activity only sets discovery order. Each checkout still needs Git proof.
+    let page_cwds = suggestions
+        .iter()
+        .filter(|suggestion| {
+            suggestion.environment == "native" && suggestion.activity_epoch.is_some()
+        })
+        .map(|suggestion| suggestion.cwd.clone());
+    let mut seen = BTreeSet::new();
+    let recent_cwds: Arc<[String]> = store
+        .cloud_recent_worktree_cwds()
+        .unwrap_or_default()
+        .into_iter()
+        .chain(page_cwds)
+        .filter(|path| path_allowed("native", path) && seen.insert(path.clone()))
+        .collect();
     let mut groups = BTreeMap::new();
     let progress_key =
         ListingProgress::key(authority, sync_generation, after, &saved.folders, &roots);
@@ -1871,7 +2045,8 @@ fn discover_projects(
         window
             .deadline
             .min(tokio::time::Instant::now() + PROJECT_ORIGIN_LOOKUP_BUDGET),
-    );
+    )
+    .with_recent_cwds(Arc::clone(&recent_cwds));
     let mut suggested_native_paths = Vec::new();
     cache.begin_scan();
     for suggestion in suggestions {
@@ -1900,7 +2075,7 @@ fn discover_projects(
         {
             continue;
         }
-        add_suggestion(&mut groups, suggestion, &context);
+        add_suggestion(&mut groups, suggestion, &context, &recent_cwds);
     }
     let cached_opencode_ids = if scanning()
         && roots
@@ -2057,10 +2232,18 @@ fn discover_projects(
                     if after.is_some() {
                         continue;
                     }
-                    let added_bytes = context.folders.iter().map(String::len).sum::<usize>();
-                    if groups.len() >= 256 || folder_path_bytes + added_bytes > CACHE_BYTES {
+                    if groups.len() >= 256 {
                         partial = true;
                         continue;
+                    }
+                    let mut added_bytes = context.folders.iter().map(String::len).sum::<usize>();
+                    if folder_path_bytes + added_bytes > CACHE_BYTES {
+                        if context.origin.is_none() {
+                            partial = true;
+                            continue;
+                        }
+                        context.folders.retain(|folder| folder == &context.anchor);
+                        added_bytes = context.anchor.len();
                     }
                     folder_path_bytes += added_bytes;
                     add_suggestion(
@@ -2068,10 +2251,12 @@ fn discover_projects(
                         Suggestion {
                             environment: "native".into(),
                             cwd: project.to_owned(),
+                            activity_epoch: None,
                             agents: vec![root.source_kind.upload_names().0.into()],
                             session_count: 0,
                         },
                         &context,
+                        &recent_cwds,
                     );
                 }
                 if let Some(group) = groups.get_mut(&key) {
@@ -2092,7 +2277,7 @@ fn discover_projects(
                     } else {
                         (group.folder_paths.as_slice(), false)
                     };
-                    let mut added_anchor = None;
+                    let mut added_anchor = false;
                     for folder in folders {
                         if group.projects.iter().any(|project| {
                             project.source_kind == root.source_kind
@@ -2103,17 +2288,10 @@ fn discover_projects(
                         }
                         if project_choices >= 512 {
                             partial = true;
-                            group.capture_supported = false;
-                            continue;
-                        }
-                        if repository && !group.folder_paths.contains(folder) {
-                            if folder_path_bytes + folder.len() > CACHE_BYTES {
-                                partial = true;
+                            if !repository {
                                 group.capture_supported = false;
-                                continue;
                             }
-                            folder_path_bytes += folder.len();
-                            added_anchor = Some(folder.clone());
+                            continue;
                         }
                         group.projects.push(ProjectSelection {
                             source_kind: root.source_kind,
@@ -2121,10 +2299,17 @@ fn discover_projects(
                             project_path: folder.clone(),
                         });
                         project_choices += 1;
+                        added_anchor |= repository;
                     }
-                    if let Some(anchor) = added_anchor {
-                        group.folder_paths.push(anchor);
-                        group.folder_paths.sort();
+                    if added_anchor
+                        && !group.include_repository_anchor(&context.anchor, &mut folder_path_bytes)
+                    {
+                        group.projects.pop();
+                        project_choices -= 1;
+                        partial = true;
+                    }
+                    if repository {
+                        group.capture_supported = !group.projects.is_empty();
                     }
                     group.projects.sort();
                     group.projects.dedup();
@@ -2151,8 +2336,15 @@ fn discover_projects(
     }
     let (progress, retry_same_page) = lookups.finish();
     cache.listing_progress = progress;
+    let mut groups: Vec<_> = groups.into_values().collect();
+    groups.sort_by_key(|group| Reverse(group.activity_epoch));
+    for group in &mut groups {
+        if group.repository_wide == Some(true) {
+            rank_worktrees(&mut group.folder_paths, &recent_cwds);
+        }
+    }
     Ok(Discovery {
-        groups: groups.into_values().collect(),
+        groups,
         source_roots: roots
             .into_iter()
             .zip(qualified)
@@ -2181,7 +2373,7 @@ pub(crate) async fn cloud_project_groups(
     let later_page = after.is_some();
     let onboarding = window.label() == "onboarding";
     let preview = preview == Some(true) && !later_page;
-    work.run(Priority::Normal, move || {
+    work.run(move || {
         let controller = app.state::<Controller>();
         let authority = controller
             .project_listing_authority
@@ -2201,7 +2393,7 @@ pub(crate) async fn cloud_project_groups(
             return Err("Cloud account changed.".into());
         }
         if !scope_current() {
-            return Err(super::work::BUSY.into());
+            return Err("Cloud folder settings changed.".into());
         }
         if !controller.setup_ready.load(Ordering::Acquire) {
             return Err("Cloud folder settings are unavailable.".into());
@@ -2257,22 +2449,26 @@ pub(crate) async fn cloud_project_groups(
             return Err("Cloud account changed.".into());
         }
         if !scope_current() {
-            return Err(super::work::BUSY.into());
+            return Err("Cloud folder settings changed.".into());
         }
         let mut discovery = discovery?;
         if onboarding {
-            let same_scope = cache.onboarding_locations.as_ref().is_some_and(|listing| {
+            let mut locations = controller
+                .onboarding_locations
+                .lock()
+                .map_err(|_| "Project discovery is unavailable.")?;
+            let same_scope = locations.as_ref().is_some_and(|listing| {
                 listing.authority.matches(&binding, generation, now())
                     && listing.sync_generation == sync_generation
             });
             if !later_page || !same_scope {
-                cache.onboarding_locations = Some(OnboardingLocations {
+                *locations = Some(OnboardingLocations {
                     authority,
                     sync_generation,
                     folders: BTreeMap::new(),
                 });
             }
-            if let Some(listing) = &mut cache.onboarding_locations {
+            if let Some(listing) = locations.as_mut() {
                 for group in &mut discovery.groups {
                     if !group.capture_supported
                         || group.environment != "native"
@@ -2313,16 +2509,17 @@ pub(crate) async fn cloud_open_project_folder(
         return Err("This folder can only be opened from onboarding.".into());
     }
     let app = window.app_handle().clone();
-    let work = app.state::<Controller>().blocking.clone();
-    work.run(Priority::Normal, move || {
+    let controller = app.state::<Controller>();
+    let work = controller.reads.clone();
+    let generation = controller.account_generation.load(Ordering::Acquire);
+    let sync_generation = controller.sync.generation.load(Ordering::Acquire);
+    work.run(move || {
         let controller = app.state::<Controller>();
-        let generation = controller.account_generation.load(Ordering::Acquire);
-        let sync_generation = controller.sync.generation.load(Ordering::Acquire);
         let current = || {
             controller.account_generation.load(Ordering::Acquire) == generation
                 && controller.sync.generation.load(Ordering::Acquire) == sync_generation
         };
-        {
+        let check_account = || -> Result<(), String> {
             let active = controller
                 .project_listing_authority
                 .lock()
@@ -2333,12 +2530,13 @@ pub(crate) async fn cloud_open_project_folder(
             {
                 return Err("Cloud account changed.".into());
             }
-        }
+            Ok(())
+        };
+        check_account()?;
         let path = controller
-            .project_listing_cache
-            .try_lock()
-            .map_err(|_| "Couldn’t open the folder while discovery is running.")?
             .onboarding_locations
+            .lock()
+            .map_err(|_| "Project discovery is unavailable.")?
             .as_ref()
             .filter(|listing| {
                 listing.authority.matches(&binding, generation, now())
@@ -2352,6 +2550,7 @@ pub(crate) async fn cloud_open_project_folder(
         if !current() {
             return Err("Cloud folder settings changed.".into());
         }
+        check_account()?;
         let folder = folder
             .to_str()
             .ok_or("The folder path is not valid Unicode.")?;

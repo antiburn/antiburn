@@ -13,7 +13,7 @@ import {
 import { type SettingsPane } from "../../lib/settingsPanes"
 
 import { parseSettingsSearchRequest } from "../../lib/settingsSearchTargets"
-import { CloudSession } from "../../onboarding/CloudSession"
+import { CloudSession, cloudFolderSessionOptions } from "../../onboarding/CloudSession"
 
 export type SettingsWindowSnapshot = {
   info: AppInfo | null
@@ -45,12 +45,12 @@ export class SettingsWindowSession {
   private stopInvalidationListening: (() => void) | null = null
   private stopPaneListening: (() => void) | null = null
   private stopShownListening: (() => void) | null = null
-  private stopCloudPreload: (() => void) | undefined
+  private stopCloudListening: (() => void) | undefined
 
   private snapshot: SettingsWindowSnapshot = { info: null, pane: "general", visible: false }
 
   /** Keep verified Cloud folders ready before the user opens Sessions. */
-  constructor(cloudFolders = new CloudSession(undefined, false, true, "automatic")) {
+  constructor(cloudFolders = new CloudSession(undefined, cloudFolderSessionOptions)) {
     this.cloudFolders = cloudFolders
   }
 
@@ -169,6 +169,8 @@ export class SettingsWindowSession {
     this.stopShownListening = null
     this.paneResolved = false
     this.update({ visible: false })
+    this.stopCloudListening?.()
+    this.stopCloudListening = undefined
   }
 
   private refreshInfo(generation: number): void {
@@ -186,14 +188,12 @@ export class SettingsWindowSession {
 
   private update(change: Partial<SettingsWindowSnapshot>): void {
     this.snapshot = { ...this.snapshot, ...change }
-    const preloadCloud = this.snapshot.visible && this.snapshot.info?.cloudEnabled === true
-    this.cloudFolders.setVisible(preloadCloud)
-    if (preloadCloud) {
-      this.stopCloudPreload ??= this.cloudFolders.subscribe(() => {})
-    } else {
-      this.stopCloudPreload?.()
-      this.stopCloudPreload = undefined
-    }
+    const showCloud =
+      this.snapshot.visible &&
+      (this.stopCloudListening !== undefined || this.snapshot.info?.cloudEnabled === true)
+    this.cloudFolders.setVisible(showCloud)
+    // Keep account events live when hidden so a switch clears the former account's folders.
+    if (showCloud) this.stopCloudListening ??= this.cloudFolders.subscribe(() => {})
     for (const listener of this.listeners) listener()
   }
 

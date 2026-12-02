@@ -5,6 +5,7 @@ import {
   ongoingStatus,
   projectGroup,
 } from "./__tests__/cloudProjectFixtures"
+import { emptyCloudSnapshot, type CloudSnapshot } from "../lib/cloud"
 
 const personal = "synthetic-personal"
 const team = "synthetic-team"
@@ -38,7 +39,7 @@ async function savedProjectFixture(from = personal, targetExists = true) {
     { id: personal, kind: "personal", name: "Personal" },
     { id: team, kind: "team", name: "Team" },
   ])
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
   return { ...fixture, session, stop }
@@ -128,6 +129,255 @@ it("creates only the new workspace policy after removal", async () => {
   }
 })
 
+it.each([false, true])(
+  "rejects a queued edit when its displayed source changes (account changes: %s)",
+  async (accountChanges) => {
+    const { session, ongoing, emit, stop } = await savedProjectFixture()
+    try {
+      let finishRemoval!: (status: ReturnType<typeof policy>) => void
+      ongoing.setProject
+        .mockReturnValueOnce(new Promise((resolve) => (finishRemoval = resolve)))
+        .mockResolvedValueOnce(policy(team, "moved", true))
+        .mockResolvedValueOnce(policy(team, "turned-off", false))
+      const context = session.getSnapshot()
+      const moving = session.changeSettingsFolder(context, group.id, team)
+      const turningOff = session.changeSettingsFolder(context, group.id, null)
+      await vi.waitFor(() => expect(ongoing.setProject).toHaveBeenCalledOnce())
+      if (accountChanges)
+        emit({
+          identity: { id: "other-account", login: "Other account" },
+          destination: { id: "other-personal", name: "Personal", kind: "personal" },
+        })
+      finishRemoval(policy(personal, "removed", false))
+      await expect(moving).resolves.toBe(!accountChanges)
+      await expect(turningOff).resolves.toBe(false)
+      if (accountChanges) {
+        expect(ongoing.setProject).toHaveBeenCalledOnce()
+      } else {
+        expect(ongoing.setProject).toHaveBeenCalledTimes(2)
+        await expect(
+          session.changeSettingsFolder(session.getSnapshot(), group.id, null),
+        ).resolves.toBe(true)
+        expect(ongoing.setProject).toHaveBeenCalledTimes(3)
+        expect(ongoing.setProject).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            destinationId: team,
+            selected: false,
+            expectedPolicyRevision: "moved",
+          }),
+        )
+      }
+    } finally {
+      stop()
+    }
+  },
+)
+
+it("leaves another workspace's rule alone when it replaces a queued move's displayed source", async () => {
+  const { session, port, ongoing, emitSync, stop } = await savedProjectFixture()
+  const otherTeam = "other-team"
+  try {
+    port.workspaces = vi.fn(async () => [
+      { id: personal, kind: "personal" as const, name: "Personal" },
+      { id: team, kind: "team" as const, name: "Team" },
+      { id: otherTeam, kind: "team" as const, name: "Other team" },
+    ])
+    await session.retryFolderScope()
+    const unrelated = { groupId: "other-folder", path: "/Example/Other folder" }
+    const initial = { ...policy(personal, "before", true), savedFolders: [unrelated] }
+    emitSync(initial)
+    const context = session.getSnapshot()
+    let finishRemoval!: (status: typeof initial) => void
+    ongoing.setProject.mockReturnValueOnce(new Promise((resolve) => (finishRemoval = resolve)))
+    const stoppingOther = session.stopSavedProject(context, unrelated.groupId)
+    const move = session.changeSettingsFolder(context, group.id, team)
+    await vi.waitFor(() => expect(ongoing.setProject).toHaveBeenCalledOnce())
+
+    emitSync({ ...policy(personal, "moved-away", false), savedFolders: [unrelated] })
+    emitSync(policy(otherTeam, "moved-here", true))
+    finishRemoval({ ...initial, policyRevision: "late-removal", savedFolders: [] })
+
+    await expect(stoppingOther).resolves.toBe(false)
+    await expect(move).resolves.toBe(false)
+    expect(ongoing.setProject).toHaveBeenCalledOnce()
+    expect(ongoing.enable).not.toHaveBeenCalled()
+    expect(session.settingsFolderDestinations(group.id)).toEqual([otherTeam])
+    expect(session.getSnapshot().uploadActionError).toBeFalsy()
+  } finally {
+    stop()
+  }
+})
+
+it("uses a newer policy revision if the displayed folder rules did not change", async () => {
+  const { session, ongoing, emitSync, stop } = await savedProjectFixture()
+  try {
+    const displayed = session.getSnapshot()
+    emitSync(policy(personal, "unrelated-change", true))
+    ongoing.setProject
+      .mockResolvedValueOnce(policy(personal, "stopped", false))
+      .mockResolvedValueOnce(policy(team, "moved", true))
+
+    await expect(session.changeSettingsFolder(displayed, group.id, team)).resolves.toBe(true)
+    expect(ongoing.setProject).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        expectedPolicyRevision: "unrelated-change",
+        destinationId: personal,
+        selected: false,
+      }),
+    )
+  } finally {
+    stop()
+  }
+})
+
+it("queues exact saved-folder stops and uses the revision from the preceding receipt", async () => {
+  const { session, ongoing, emitSync, stop } = await savedProjectFixture()
+  try {
+    const first = { groupId: "saved-first", path: "/Example/First" }
+    const second = { groupId: "saved-second", path: "/Example/Second" }
+    const before = { ...policy(personal, "before", false), savedFolders: [first, second] }
+    emitSync(before)
+    let finishFirst!: (status: typeof before) => void
+    ongoing.setProject
+      .mockReturnValueOnce(new Promise((resolve) => (finishFirst = resolve)))
+      .mockResolvedValueOnce({ ...before, policyRevision: "second-removed", savedFolders: [] })
+    const context = session.getSnapshot()
+
+    const removeFirst = session.stopSavedProject(context, first.groupId)
+    const removeSecond = session.stopSavedProject(context, second.groupId)
+    await vi.waitFor(() => expect(ongoing.setProject).toHaveBeenCalledOnce())
+    finishFirst({ ...before, policyRevision: "first-removed", savedFolders: [second] })
+
+    await expect(removeFirst).resolves.toBe(true)
+    await expect(removeSecond).resolves.toBe(true)
+    expect(ongoing.setProject).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        groupId: second.groupId,
+        folderPaths: [second.path],
+        expectedPolicyRevision: "first-removed",
+        selected: false,
+      }),
+    )
+  } finally {
+    stop()
+  }
+})
+
+it.each(["add", "move", "remove", "stop", "legacy stop"] as const)(
+  "reports a failed %s only on the requested surface",
+  async (action) => {
+    const { session, ongoing, emitSync, stop } = await savedProjectFixture()
+    try {
+      const exact = { groupId: "unlisted-folder", path: "/Example/Unlisted folder" }
+      emitSync({ ...policy(personal, "before", action !== "add"), savedFolders: [exact] })
+      ongoing.setProject
+        .mockRejectedValueOnce(new Error("Synthetic shared failure"))
+        .mockRejectedValueOnce(new Error("Synthetic row failure"))
+      await session.setSavedProject(session.getSnapshot(), group.id, false)
+      const context = session.getSnapshot()
+      expect(context.uploadActionError).toBe("Could not update the folder. Try again.")
+
+      const published: (string | null | undefined)[] = []
+      const stopObserving = session.subscribeSnapshot(() =>
+        published.push(session.getSnapshot().uploadActionError),
+      )
+      try {
+        const legacy = action === "legacy stop"
+        const result =
+          action === "stop" || legacy
+            ? session.stopSavedProject(context, exact.groupId, undefined, {
+                reportSharedError: legacy,
+              })
+            : session.changeSettingsFolder(context, group.id, action === "remove" ? null : team)
+        await expect(result).resolves.toBe(false)
+        expect(ongoing.setProject).toHaveBeenCalledTimes(2)
+        expect(published.length).toBeGreaterThan(0)
+        const messages = legacy ? published.slice(0, -1) : published
+        expect(messages.every((message) => message === context.uploadActionError)).toBe(true)
+        expect(published.at(-1)).toBe(
+          legacy ? "Could not stop sync. Try again." : context.uploadActionError,
+        )
+        expect(session.getSnapshot().sync).toBe(context.sync)
+      } finally {
+        stopObserving()
+      }
+    } finally {
+      stop()
+    }
+  },
+)
+
+it("signs out during a confirmed folder write and ignores its late receipt", async () => {
+  const { session, port, ongoing, stop } = await savedProjectFixture()
+  try {
+    let finishRemoval!: (status: ReturnType<typeof policy>) => void
+    let finishSignOut!: (status: CloudSnapshot) => void
+    ongoing.setProject.mockReturnValueOnce(new Promise((resolve) => (finishRemoval = resolve)))
+    port.signOut = vi.fn(
+      () => new Promise<CloudSnapshot>((resolve) => (finishSignOut = resolve)),
+    )
+    const context = session.getSnapshot()
+    const moving = session.changeSettingsFolder(context, group.id, team)
+    const queued = session.changeSettingsFolder(context, group.id, null)
+    await vi.waitFor(() => expect(ongoing.setProject).toHaveBeenCalledOnce())
+    expect(session.getSnapshot()).toMatchObject({ accountBusy: false, busy: true })
+
+    const signOut = session.signOut()
+    expect(port.signOut).toHaveBeenCalledOnce()
+    expect(session.getSnapshot()).toMatchObject({ accountBusy: true, busy: true })
+    finishRemoval(policy(personal, "late-removal", false))
+    await expect(moving).resolves.toBe(false)
+    await expect(queued).resolves.toBe(false)
+    expect(ongoing.setProject).toHaveBeenCalledOnce()
+    expect(session.getSnapshot()).toMatchObject({ accountBusy: true, busy: true })
+
+    finishSignOut({ ...emptyCloudSnapshot, status: "signed_out" })
+    await expect(signOut).resolves.toBe(true)
+    expect(session.getSnapshot()).toMatchObject({
+      accountBusy: false,
+      busy: false,
+      cloud: { status: "signed_out" },
+      ongoing: null,
+    })
+  } finally {
+    stop()
+  }
+})
+
+it.each(["signed_out", "reauth_required"] as const)(
+  "starts sign-in after %s while an old folder request is settling",
+  async (status) => {
+    const { session, port, ongoing, emit, stop } = await savedProjectFixture()
+    try {
+      let finishRemoval!: (status: ReturnType<typeof policy>) => void
+      ongoing.setProject.mockReturnValueOnce(
+        new Promise((resolve) => (finishRemoval = resolve)),
+      )
+      const waiting = { ...emptyCloudSnapshot, authEnabled: true, status: "waiting" } as const
+      port.begin = vi.fn(async () => waiting)
+      const move = session.changeSettingsFolder(session.getSnapshot(), group.id, team)
+      await vi.waitFor(() => expect(ongoing.setProject).toHaveBeenCalledOnce())
+      emit({ ...emptyCloudSnapshot, authEnabled: true, status })
+
+      expect(session.getSnapshot()).toMatchObject({ busy: true, accountBusy: false })
+      await expect(status === "signed_out" ? session.begin() : session.retry()).resolves.toBe(
+        true,
+      )
+      expect(port.begin).toHaveBeenCalledOnce()
+      finishRemoval(policy(personal, "late", false))
+      await expect(move).resolves.toBe(false)
+      expect(session.getSnapshot()).toMatchObject({
+        cloud: { status: "waiting" },
+        ongoing: null,
+      })
+      expect(ongoing.setProject).toHaveBeenCalledOnce()
+    } finally {
+      stop()
+    }
+  },
+)
+
 it("moves only the repository when an exact rule shares its saved anchor", async () => {
   const { session, ongoing, emitSync, stop } = await savedProjectFixture()
   try {
@@ -141,7 +391,10 @@ it("moves only the repository when an exact rule shares its saved anchor", async
         projectGroup({
           id,
           path: checkout,
-          folderPaths: [checkout],
+          folderPaths: [
+            checkout,
+            ...Array.from({ length: 140 }, (_, index) => `/Example/worktrees/Studio-${index}`),
+          ],
           projects: [project],
           repositoryWide: true,
         }),
@@ -186,7 +439,7 @@ it("moves only the repository when an exact rule shares its saved anchor", async
       groupId: id,
       selected: false,
       projects: [],
-      folderPaths: [checkout],
+      folderPaths: [],
       expectedPolicyRevision: "repo-before",
       expectedRemovals: [anchor],
     })
@@ -196,6 +449,7 @@ it("moves only the repository when an exact rule shares its saved anchor", async
         destinationId: team,
         selected: true,
         projects: [project],
+        folderPaths: [],
         moveFrom: { destinationId: personal, policyRevision: "repo-removed" },
       }),
     )

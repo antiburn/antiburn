@@ -1,4 +1,4 @@
-import { useState, useSyncExternalStore } from "react"
+import { useMemo, useState, useSyncExternalStore } from "react"
 import { CloudOnboarding } from "./CloudOnboarding"
 import { CloudSession } from "./CloudSession"
 import appIcon from "../assets/app-icon.png"
@@ -323,7 +323,11 @@ export function OnboardingView({
   visible = true,
   cloudEnabled = false,
 }: OnboardingViewProps) {
-  const [cloudSession] = useState(() => new CloudSession(undefined, true, false, "onboarding"))
+  // Fast Refresh reruns this factory when the controller changes.
+  const cloudSession = useMemo(
+    () => new CloudSession(undefined, { analytics: true, projectMode: "onboarding" }),
+    [],
+  )
   const step =
     !cloudEnabled && (requestedStep === "cloud" || requestedStep === "cloudUnavailable")
       ? "checks"

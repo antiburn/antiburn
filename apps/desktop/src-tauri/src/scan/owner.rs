@@ -25,12 +25,14 @@ pub(super) async fn recover_fingerprints(app: &AppHandle) -> anyhow::Result<bool
     }
     let _ownership = ScanOwnership::new(app.state::<ScanController>());
     let store = app.state::<Store>();
+    let write_fence =
+        store_task(&store, |store| Ok(store.capture_destructive_write_epoch())).await?;
     let mut writer = IncrementalAdmission {
         io: AdmissionIo::App(app.clone()),
         store: &store,
         previous_records: HashMap::new(),
         evidence_agents: agents::evidence_cohort(),
-        write_fence: store.capture_destructive_write_epoch(),
+        write_fence,
         error: None,
         outcomes: HashMap::new(),
         list_changed: false,
@@ -67,7 +69,7 @@ enum PreparedTask {
         anyhow::Result<Option<DescriptionLog>>,
         Option<SessionRecord>,
     ),
-    Ready(PreparedDescription, SessionWriteGuard, SessionKey),
+    Ready(PreparedDescription, Arc<SessionWriteGuard>, SessionKey),
 }
 
 struct TaskOwner {
@@ -105,12 +107,17 @@ pub(super) async fn refresh_titles(
     agents: &BTreeSet<AgentKind>,
 ) -> anyhow::Result<scoped::ScopedSummary> {
     let store = app.state::<Store>();
+    let (write_fence, repository_policy) = store_task(&store, |store| {
+        let fence = store.capture_destructive_write_epoch();
+        Ok((fence, store.repository_policy_snapshot()?))
+    })
+    .await?;
     let mut writer = IncrementalAdmission {
         io: AdmissionIo::App(app.clone()),
         store: &store,
         previous_records: HashMap::new(),
         evidence_agents: Vec::new(),
-        write_fence: store.capture_destructive_write_epoch(),
+        write_fence,
         error: None,
         outcomes: HashMap::new(),
         list_changed: false,
@@ -124,7 +131,11 @@ pub(super) async fn refresh_titles(
         let _completion = finite_sender;
         let store = app_for_titles.state::<Store>();
         for agent in agents {
-            let guards = match store.native_session_title_refresh_guards(agent.slug()) {
+            let guards = match store_task(&store, move |store| {
+                store.native_session_title_refresh_guards(agent.slug())
+            })
+            .await
+            {
                 Ok(guards) => guards,
                 Err(error) => {
                     let _ = title_sender.send(TitleInput::Failed(error)).await;
@@ -155,7 +166,7 @@ pub(super) async fn refresh_titles(
     let (_live_sender, live) = mpsc::channel(1);
     let policy = OwnerPolicy {
         home: home_dir().unwrap_or_default(),
-        repository_policy: store.repository_policy_snapshot()?,
+        repository_policy,
         cutoff: None,
         include_non_repo_folders: store.settings_snapshot().include_non_repo_folders,
         progress: false,
@@ -292,7 +303,7 @@ pub(super) async fn refresh_logs(
     .await?;
     let policy = OwnerPolicy {
         home: home_dir().unwrap_or_default(),
-        repository_policy: store.repository_policy_snapshot()?,
+        repository_policy: store_task(&store, |store| store.repository_policy_snapshot()).await?,
         cutoff: Some(now - CURRENT_WINDOW_SECS),
         include_non_repo_folders: settings.include_non_repo_folders,
         progress: false,
@@ -452,7 +463,7 @@ async fn run_with_titles(
     let mut finalizers = JoinSet::new();
     let mut finalizing = false;
     let mut fingerprints = JoinSet::new();
-    let mut attempted_fingerprints = HashSet::new();
+    let mut attempted_fingerprints = Arc::new(HashSet::new());
     let mut deferred_fingerprints = Vec::new();
     let fingerprint_pass_started_at = writer.io.now();
     let mut fingerprint_keys: HashMap<Id, crate::store::PendingSourceFingerprint> = HashMap::new();
@@ -462,16 +473,26 @@ async fn run_with_titles(
             break;
         }
         if fingerprints.len() < 2 {
-            match writer.store.claim_source_fingerprints(
-                writer.io.now(),
-                &attempted_fingerprints,
-                2 - fingerprints.len(),
-                fingerprint_pass_started_at,
-            ) {
+            let attempted = Arc::clone(&attempted_fingerprints);
+            let limit = 2 - fingerprints.len();
+            let io = writer.io.clone();
+            match store_task(writer.store, move |store| {
+                if io.cancelled() {
+                    return Ok(Vec::new());
+                }
+                store.claim_source_fingerprints(
+                    io.now(),
+                    &attempted,
+                    limit,
+                    fingerprint_pass_started_at,
+                )
+            })
+            .await
+            {
                 Ok(work) => {
                     for pending in work {
                         let key = pending.key.clone();
-                        attempted_fingerprints.insert(key.clone());
+                        Arc::make_mut(&mut attempted_fingerprints).insert(key.clone());
                         let log = SessionLog {
                             agent_type: AgentKind::OpenCode,
                             source: SessionSource::ProviderDb {
@@ -515,7 +536,9 @@ async fn run_with_titles(
                 Err(error) => writer.fail(error),
             }
         }
-        while let Some(dispatch) = queue.dispatch() {
+        while !writer.io.cancelled()
+            && let Some(dispatch) = queue.dispatch()
+        {
             let work = dispatch.work;
             ::tracing::trace!(event = "scan_preparation_dispatched", lane = ?dispatch.lane,
                     generation = work.generation, ticket = work.ticket,
@@ -533,11 +556,15 @@ async fn run_with_titles(
                 work.payload.agent_type.slug(),
                 work.payload.source_label(),
             );
-            let previous = match writer
-                .store
-                .session_records_for_activity_keys(std::slice::from_ref(&activity_key))
+            let lookup_key = activity_key.clone();
+            let previous = match store_task(writer.store, move |store| {
+                let mut records =
+                    store.session_records_for_activity_keys(std::slice::from_ref(&lookup_key))?;
+                Ok(records.remove(&lookup_key))
+            })
+            .await
             {
-                Ok(records) => records.get(&activity_key).cloned(),
+                Ok(record) => record,
                 Err(error) => {
                     writer.fail(error);
                     queue.release(&work.key, work.generation);
@@ -594,6 +621,9 @@ async fn run_with_titles(
                 },
             );
         }
+        if writer.io.cancelled() {
+            break;
+        }
         if finite_closed && !queue.has_pass_work() && titles.is_closed() && titles.is_empty() {
             if !finalizing {
                 finalizing = true;
@@ -616,23 +646,49 @@ async fn run_with_titles(
                 match result {
                     Ok((_, (log, pending, fingerprint))) => {
                         let mut completed = false;
-                        if let Some(fingerprint) = fingerprint.filter(|_| !writer.io.cancelled())
-                            && fingerprint::admission_revision(&log).await.as_deref() == Some(pending.admission_revision.as_str()) {
-                                match writer.io.checked(writer.store.complete_source_fingerprint(&pending, &fingerprint, writer.io.now())) {
-                                    Ok(true) => { completed = true; writer.io.wake_workers(); },
-                                    Ok(false) => {},
-                                    Err(error) => writer.fail(error),
+                        if let Some(fingerprint) = fingerprint.filter(|_| !writer.io.cancelled()) {
+                            let work = pending.clone();
+                            let source = log.clone();
+                            let io = writer.io.clone();
+                            let result = store_task(writer.store, move |store| {
+                                if io.cancelled() {
+                                    return Ok(false);
                                 }
+                                let revision = fingerprint::admission_revision_blocking(&source);
+                                if revision.as_deref() != Some(work.admission_revision.as_str())
+                                    || io.cancelled()
+                                {
+                                    return Ok(false);
+                                }
+                                store.complete_source_fingerprint(&work, &fingerprint, io.now())
+                            }).await;
+                            match writer.io.checked(result) {
+                                Ok(true) => { completed = true; writer.io.wake_workers(); },
+                                Ok(false) => {},
+                                Err(error) => writer.fail(error),
+                            }
                         }
                         if !completed {
-                            if fingerprint::source_is_deleted(&log).await {
-                                if let Err(error) = writer.store.quarantine_missing_source_fingerprint(&pending) {
-                                    writer.fail(error);
+                            let work = pending.clone();
+                            let source = log.clone();
+                            let io = writer.io.clone();
+                            let recovery = store_task(writer.store, move |store| {
+                                let deleted = fingerprint::source_is_deleted(&source);
+                                let result = if deleted {
+                                    store.quarantine_missing_source_fingerprint(&work)
+                                } else {
+                                    store.retry_source_fingerprint(&work, io.now(), io.cancelled())
+                                };
+                                Ok((deleted, result))
+                            }).await;
+                            let deleted = match recovery {
+                                Ok((deleted, result)) => {
+                                    if let Err(error) = result { writer.fail(error); }
+                                    deleted
                                 }
-                            } else {
-                                if let Err(error) = writer.store.retry_source_fingerprint(&pending, writer.io.now(), writer.io.cancelled()) {
-                                    writer.fail(error);
-                                }
+                                Err(error) => { writer.fail(error); false }
+                            };
+                            if !deleted {
                                 deferred_fingerprints.push(pending);
                                 if !writer.io.cancelled() {
                                     enqueue(&mut queue, log, WorkOrigin::Recovery);
@@ -641,7 +697,13 @@ async fn run_with_titles(
                         }
                     }
                     Err(error) => {
-                        if let Err(error) = writer.store.retry_source_fingerprint(&captured, writer.io.now(), false) { writer.fail(error); }
+                         let work = captured.clone();
+                         let io = writer.io.clone();
+                         if let Err(error) = store_task(writer.store, move |store| {
+                             store.retry_source_fingerprint(&work, io.now(), false)
+                         }).await {
+                             writer.fail(error);
+                         }
                         deferred_fingerprints.push(captured);
                         writer.fail(anyhow::anyhow!("Source fingerprint task failed: {error}"));
                     },
@@ -651,7 +713,10 @@ async fn run_with_titles(
                 match title {
                     Some(TitleInput::Prepared(guard, title)) => {
                         finite_keys.insert(guard.key.clone());
-                        let records = match writer.store.session_records_for_session_keys(std::slice::from_ref(&guard.key)) {
+                        let key = guard.key.clone();
+                        let records = match store_task(writer.store, move |store| {
+                            store.session_records_for_session_keys(std::slice::from_ref(&key))
+                        }).await {
                             Ok(records) => records,
                             Err(error) => { writer.fail(error); continue; }
                         };
@@ -662,7 +727,16 @@ async fn run_with_titles(
                             writer.outcomes.insert(record.key.clone(), AttemptOutcome::Accepted(Box::new(record), false));
                             continue;
                         }
-                        match writer.io.checked(writer.store.update_session_title_if_current(&guard, record.title.as_deref(), record.title_source.as_deref())) {
+                        let indexed_title = record.title.clone();
+                        let title_source = record.title_source.clone();
+                        let io = writer.io.clone();
+                        let updated = store_task(writer.store, move |store| {
+                            if io.cancelled() {
+                                return Ok(false);
+                            }
+                            store.update_session_title_if_current(&guard, indexed_title.as_deref(), title_source.as_deref())
+                        }).await;
+                        match writer.io.checked(updated) {
                             Ok(true) => {
                                 let previous_map = HashMap::from([(SessionActivityKey::new(previous.key.environment_key.clone(), previous.key.agent.clone(), previous.source_label.clone()), previous)]);
                                 for (session, facets) in row_change_facets(std::slice::from_ref(&record), std::slice::from_ref(&record.key), &previous_map) {
@@ -754,16 +828,16 @@ async fn run_with_titles(
                 }
             }
             result = hints.join_next(), if !hints.is_empty() => {
-                match result {
-                    Some(Ok(agents)) => for agent in agents {
+                let Some(result) = result else { continue; };
+                match result.map_err(anyhow::Error::from).and_then(|result| result) {
+                    Ok(agents) => for agent in agents {
                         if probing.contains(&agent) { dirty_agents.insert(agent); }
                         else { spawn_agent_probe(&mut probes, &mut probing, &mut probe_agents, agent, project_access.clone(), probe_sender.clone()); }
                     },
-                    Some(Err(error)) => {
+                    Err(error) => {
                         ::tracing::warn!(event = "scan_live_hint_failed", error = %error);
                         overflow = true;
                     }
-                    None => {}
                 }
             }
             result = tasks.join_next_with_id(), if !tasks.is_empty() => {
@@ -773,7 +847,10 @@ async fn run_with_titles(
                 match result {
                     Ok((_, PreparedTask::Identity(Ok(Some(description)), previous))) => {
                         let source_format = crate::analysis::source_format(description.log.agent_type, &description.log.source);
-                        match writer.store.session_source_is_allowed(&description.key, source_format) {
+                        let key = description.key.clone();
+                        match store_task(writer.store, move |store| {
+                            store.session_source_is_allowed(&key, source_format)
+                        }).await {
                             Ok(true) => {},
                             Ok(false) => { queue.release(&owner.key, owner.generation); continue; },
                             Err(error) => { writer.fail(error); queue.release(&owner.key, owner.generation); continue; },
@@ -791,7 +868,14 @@ async fn run_with_titles(
                             continue;
                         }
                         selected.insert(description.key.clone(), rank);
-                        let guard = match session_write_guard(writer.store, &description.log, &description.key, writer.write_fence) {
+                        let key = description.key.clone();
+                        let label = description.log.source_label();
+                        let source = physical_source(&description.log);
+                        let fence = writer.write_fence;
+                        let guard = match store_task(writer.store, move |store| {
+                            store.begin_session_write_for_source_at(fence, &key, &label, &source)
+                                .map(Arc::new)
+                        }).await {
                             Ok(guard) => guard,
                             Err(error) => {
                                 writer.fail(error);
@@ -954,20 +1038,30 @@ async fn run_with_titles(
     tasks.abort_all();
     fingerprints.abort_all();
     while fingerprints.join_next().await.is_some() {}
-    for pending in fingerprint_keys.values() {
-        if let Err(error) = writer
-            .store
-            .retry_source_fingerprint(pending, writer.io.now(), true)
-        {
-            writer.fail(error);
-        }
-    }
-    for pending in &deferred_fingerprints {
-        if let Err(error) = writer
-            .store
-            .defer_source_fingerprint_retry(pending, writer.io.now())
-        {
-            writer.fail(error);
+    if !fingerprint_keys.is_empty() || !deferred_fingerprints.is_empty() {
+        let io = writer.io.clone();
+        let cleanup = store_task(writer.store, move |store| {
+            let mut errors = Vec::new();
+            for pending in fingerprint_keys.values() {
+                if let Err(error) = store.retry_source_fingerprint(pending, io.now(), true) {
+                    errors.push(error);
+                }
+            }
+            for pending in &deferred_fingerprints {
+                if let Err(error) = store.defer_source_fingerprint_retry(pending, io.now()) {
+                    errors.push(error);
+                }
+            }
+            Ok(errors)
+        })
+        .await;
+        match cleanup {
+            Ok(errors) => {
+                for error in errors {
+                    writer.fail(error);
+                }
+            }
+            Err(error) => writer.fail(error),
         }
     }
     for (_, owner) in owners {
@@ -989,12 +1083,20 @@ async fn run_with_titles(
         } else {
             HashSet::new()
         };
-        match writer
-            .store
-            .publish_session_project_deferrals(repository_policy.generation, project_deferrals)
+        let generation = repository_policy.generation;
+        let io = writer.io.clone();
+        match store_task(writer.store, move |store| {
+            if io.cancelled() {
+                return Ok(None);
+            }
+            store
+                .publish_session_project_deferrals(generation, project_deferrals)
+                .map(Some)
+        })
+        .await
         {
-            Ok(RepositoryPolicyPublishOutcome::Published) => {}
-            Ok(RepositoryPolicyPublishOutcome::Superseded) => {
+            Ok(None | Some(RepositoryPolicyPublishOutcome::Published)) => {}
+            Ok(Some(RepositoryPolicyPublishOutcome::Superseded)) => {
                 superseded_project_deferrals = Some(replay_keys);
             }
             Err(error) => writer.fail(error),
@@ -1032,7 +1134,7 @@ async fn run_with_titles(
 }
 
 fn spawn_live_hints(
-    hints: &mut JoinSet<BTreeSet<AgentKind>>,
+    hints: &mut JoinSet<anyhow::Result<BTreeSet<AgentKind>>>,
     app: AppHandle,
     burst: Option<watch::WatchBurst>,
     sender: mpsc::Sender<DiscoveryBatch>,
@@ -1040,16 +1142,10 @@ fn spawn_live_hints(
     hints.spawn(async move {
         let store = app.state::<Store>();
         let home = home_dir().unwrap_or_default();
-        let work = burst
-            .as_ref()
-            .map(|burst| {
-                scoped::classify_burst(&burst.paths, &home, &|labels| {
-                    store
-                        .native_file_session_activity_keys(labels)
-                        .unwrap_or_default()
-                })
-            })
-            .unwrap_or_default();
+        let Some(burst) = burst else {
+            return Ok(BTreeSet::new());
+        };
+        let work = scoped::classify_store_burst(&store, home.clone(), burst.paths.clone()).await?;
         report_touched(
             &app,
             &store,
@@ -1060,61 +1156,58 @@ fn spawn_live_hints(
             },
         )
         .await;
-        for key in &work.sessions {
-            let record = match store.session_record_by_activity_key(key) {
-                Ok(Some(record)) => record,
-                Ok(None) => continue,
-                Err(error) => {
-                    ::tracing::warn!(event = "scan_live_source_lookup_failed", error = %error);
+        let logs = store_task(&store, move |store| {
+            let mut logs = Vec::new();
+            for key in &work.sessions {
+                let record = match store.session_record_by_activity_key(key) {
+                    Ok(Some(record)) => record,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        ::tracing::warn!(event = "scan_live_source_lookup_failed", error = %error);
+                        continue;
+                    }
+                };
+                let Some(agent) = AgentKind::from_slug(&record.key.agent) else {
                     continue;
+                };
+                let path = PathBuf::from(record.source_label);
+                if watch::source_path_allowed(&path) {
+                    logs.push(SessionLog {
+                        agent_type: agent,
+                        source: SessionSource::File(path),
+                        updated_at: record.updated_at_epoch,
+                        environment: DiscoveryEnvironment::Native,
+                    });
                 }
-            };
-            let Some(agent) = AgentKind::from_slug(&record.key.agent) else {
-                continue;
-            };
-            let path = PathBuf::from(record.source_label);
-            if !watch::source_path_allowed(&path) {
-                continue;
             }
-            let log = SessionLog {
-                agent_type: agent,
-                source: SessionSource::File(path),
-                updated_at: record.updated_at_epoch,
-                environment: DiscoveryEnvironment::Native,
-            };
+            logs.extend(scoped::direct_live_logs(
+                &burst.paths,
+                &home,
+                &work.sessions,
+            ));
+            Ok(logs)
+        })
+        .await?;
+        for log in logs {
             if sender
                 .send(DiscoveryBatch {
-                    agent,
+                    agent: log.agent_type,
                     candidates: vec![log],
                     complete: false,
                 })
                 .await
                 .is_err()
             {
-                return BTreeSet::new();
+                return Ok(BTreeSet::new());
             }
         }
-        if let Some(burst) = burst {
-            for log in scoped::direct_live_logs(&burst.paths, &home, &work.sessions) {
-                if sender
-                    .send(DiscoveryBatch {
-                        agent: log.agent_type,
-                        candidates: vec![log],
-                        complete: false,
-                    })
-                    .await
-                    .is_err()
-                {
-                    return BTreeSet::new();
-                }
-            }
-        }
-        work.agents
+        Ok(work
+            .agents
             .into_iter()
             .chain(work.db_agents)
             .chain(work.quiet_agents)
             .chain(work.title_agents)
-            .collect()
+            .collect())
     });
 }
 

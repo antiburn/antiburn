@@ -1,10 +1,10 @@
 # Desktop CLI runtime
 
-Distribution builds prepare an internal per-user `antiburn-cli` automatically in a background
-worker after app state initialization. This is a separate native executable. The
-existing `antiburn` desktop/AppImage launcher remains untouched. Installation uses
-only the packaged payload: no downloads, compilation, Node installation, network
-connection, administrator prompt, or shell-profile edits occur at startup.
+Distribution and supported debug builds prepare a per-user `antiburn-cli` in a
+background worker. This is a separate native executable. Existing Desktop and
+AppImage launchers remain untouched. Installation uses
+only the packaged payload: no downloads, compilation, Node installation, or
+administrator prompt.
 
 `antiburn capabilities --json` returns the CLI package version and
 `delivery_protocols: ["delivery-v1"]`. It reads no config or database, starts no
@@ -22,22 +22,40 @@ immutable payload. Windows uses a native executable copy, with no `.cmd` shim or
 shell invocation. A missing bundle, DMG unmount, App Translocation, app relocation,
 or AppImage remount cannot invalidate an already staged runtime.
 
-The runtime is internal infrastructure. Installation and Repair do not publish a
-terminal command or change PATH or shell profiles. They do not create an
-`antiburn` alias.
+On macOS and Linux, Desktop links `~/.local/bin/antiburn` to the stable runtime.
+The debug profile uses `~/.local/bin/antiburn-dev`. Windows has no terminal link.
+An existing file, directory, or link to another destination stays in place. The
+private runtime remains available when a terminal link cannot be created.
+
+When Desktop first creates the link, and when you select **Repair**, it checks
+simple PATH assignments for Zsh, Bash, and Fish. It starts with a clean PATH and
+reads startup files in shell order without running them. It appends
+`~/.local/bin` only when it can verify the change, so existing commands keep
+their priority. Desktop leaves redirected files, Windows-style line endings,
+and startup scripts it cannot verify untouched. If a later file such as
+`.zlogin` replaces PATH, add `~/.local/bin` there. Open a new terminal after a PATH
+change.
+
+`antiburn-dev` uses the data directory that owns its installed CLI. It reads the
+debug database and, when built with Cloud, uses the debug Cloud broker. This
+works with a custom Desktop data directory and needs no OpenCode setup. The CLI
+saves its terminal state and log in that profile's `cli` directory. Pass
+`--config PATH` to select a different profile. Without an installed debug
+runtime, the command asks for CLI Repair or an explicit config. It never falls
+back to the release profile.
 
 The shared `antiburn-cli-runtime` crate owns private-runtime filesystem policy.
 The desktop adapter calls it without a Tauri or product-database dependency in
 the shared library. The standalone CLI does not provide installation controls.
 
-Reconciliation creates no new terminal-export ownership claims. It retires legacy exports only when a receipt from an earlier implementation records prior
+Reconciliation retires legacy `antiburn-cli` exports only when a receipt from an earlier implementation records prior
 ownership. On macOS/Linux the legacy path is `~/.local/bin/antiburn-cli`; on
 Windows it is `%LOCALAPPDATA%\antiburn\bin\antiburn-cli.exe`. Source/debug
 profiles use the identifier-scoped `cli/terminal` directory. A POSIX link must
 target the stable internal entry; Windows bytes must match the recorded export
-digest. Changed or unrelated entries remain untouched. Missing commands are never
-recreated, and fresh installations do not create these terminal directories.
-Failed cleanup remains retryable on the next launch or Repair.
+digest. Changed or unrelated entries remain untouched. Desktop does not re-create
+these old links or copies. Failed cleanup remains retryable on the next launch
+or Repair.
 
 An advisory OS file lock serializes startup, Repair, Test, and resolver reads
 across Antiburn processes. Startup reconciliation retries only lock contention
@@ -93,14 +111,18 @@ bounded enclosing `.app` lookup carries its bundle quarantine to the new inode.
 The app never strips quarantine. A signature remains embedded in the copied bytes.
 Actual Gatekeeper behavior still requires downloaded-build acceptance below.
 
-The desktop `dev` and `dev:bundle` commands prepare and resource-map the host CLI
-payload before launching or bundling. Their `:cli` aliases do the same work.
+The desktop `dev` command and the macOS `dev:bundle` command build and
+resource-map the host CLI payload. Their `:cli` aliases do the same work. Each
+launcher uses a separate payload directory. The CLI inherits the Desktop build's
+`cloud` feature and its debug or release build mode. Cargo profiles with custom
+names cannot bundle the CLI.
 Cross-target development requests are rejected. Debug startup stages the runtime
 automatically only when the app identifier is `ai.antiburn.desktop.debug`.
-Other source builds still require explicit Repair. The installer does not change
-the release app's runtime or terminal commands from this debug profile.
-An unbundled debug app reads the payload beside its executable, including in a
-custom Cargo target directory. A bundled app reads its packaged resources.
+Other source builds still require explicit Repair. The debug profile does not
+change the release runtime or terminal command.
+An unbundled development app reads its build's validated payload directory while
+the launcher runs. It does not use the copy in the shared Cargo target directory.
+A bundled app reads its packaged resources.
 Neither the status check nor Test needs the original payload.
 
 ### Debug CLI and skill
@@ -118,8 +140,9 @@ Only its name and command binding differ. The command names the absolute interna
 CLI and passes `--config <debug-data>/cli/tools/config.json`. This config binds
 `ai.antiburn.desktop.debug` and `antiburn-debug.sqlite3` under the debug data
 directory's parent. CLI state and logs stay in `cli/tools`; prices use the debug
-profile's `model-pricing.json`. No global CLI config, PATH entry, shell profile,
-release skill, or vendor hook changes.
+profile's `model-pricing.json`. Skill setup does not change global CLI config,
+shell startup files, the release skill, or vendor hooks. The terminal command
+`antiburn-dev` works without this skill and keeps its own state and log.
 
 Setup runs after CLI startup and explicit CLI Repair. It first tests the validated
 runtime with an empty PATH. A private write-ahead receipt in `cli/tools` owns the
@@ -211,8 +234,8 @@ The probe does not read sessions or config, write profile files, repair the
 installation, or contact vendors. Copy path uses the Settings-only clipboard
 write capability. No path, output, or diagnostic enters product analytics.
 
-Repair restores a missing owned runtime and retires receipt-owned legacy terminal
-commands. It preserves
+Repair restores a missing owned runtime, restores a missing terminal link, checks
+shell PATH, and retires receipt-owned legacy terminal commands. It preserves
 unrelated or changed destinations. Broken owned POSIX links are repairable.
 If Repair cannot find the bundled payload after you moved the running app, quit
 and reopen Desktop. Reinstall it only if the problem continues.
@@ -222,9 +245,9 @@ onboarding are separate features. Out-of-process JavaScript adapters cannot call
 the Rust resolver directly. The separate integration feature must inject the receipt-validated absolute path as
 `ANTIBURN_EXECUTABLE` through each generated hook or wrapper and prove delivery for
 Claude, Codex, Cursor, Pi and OpenCode with empty PATH. This installer does not
-provide a PATH fallback. The adapters currently search
-for `antiburn` on PATH when no override is supplied, while this runtime is named
-`antiburn-cli`; the explicit override resolves that mismatch. This runtime contract
+use a PATH fallback internally. The adapters currently search for `antiburn`
+on PATH when no override is supplied. Managed integrations bind the explicit
+runtime path so they can work with an empty PATH. This runtime contract
 does not bypass any vendor trust or policy gate.
 
 ## Packaging
@@ -237,18 +260,34 @@ pnpm --filter @antiburn/desktop exec tauri build --features distribution \
   --target aarch64-apple-darwin --config src-tauri/tauri.sidecar.conf.json
 ```
 
-The script supports macOS, Windows MSVC and Linux GNU on x64/ARM64. It passes
+The script supports macOS, Windows MSVC and Linux GNU on x64/ARM64. By default, it passes
 `cargo build --locked --release --target <triple> --bin antiburn`, validates
 Mach-O/PE/ELF architecture, and records native dependencies. macOS uses `otool`,
 Linux `readelf`, and Windows the installed Visual Studio `dumpbin`. Non-system
 unbundled dependencies fail packaging. Windows links the CRT statically so the
 runtime does not depend on an unshipped VC runtime DLL.
 
-Release CI signs the CLI first (Developer ID hardened runtime or Authenticode),
-then runs `--finalize --target <triple>` to seal the signed bytes' manifest,
-then signs/notarizes/packages the desktop app. The payload and manifest are
-resources inside installers and updater artifacts, covered by their signatures,
-release checksums and attestations. CLI dependencies participate in cargo-deny,
+For a manual macOS bundle with Cloud, run:
+
+```sh
+pnpm --filter @antiburn/desktop tauri build --with-cli --features cloud,distribution
+```
+
+Desktop builds the CLI with `cloud` for this bundle. If you prepare the CLI
+manually, pass `--cloud` to `build-cli-sidecar.mjs` and `--features cloud` to the
+Desktop build. Desktop checks the target, Cargo build mode, Cloud setting, and
+binary digest of the mapped payload. Startup and Repair use that same digest,
+so an older running development build cannot stage a newer build's CLI. Public
+release CI packages both programs without Cloud.
+
+On Windows and Linux, `tauri build --with-cli` requires `--no-bundle`. Use `dev`
+to run Desktop locally. Use the release workflow for installers and AppImages.
+Manual installers can change the CLI bytes after Desktop seals the digest.
+The release workflow signs the CLI on macOS and Windows and adjusts its runtime
+library path before Linux AppImage packaging. It then runs
+`--finalize --target <triple>` to seal the prepared CLI before it bundles Desktop.
+Installers and updater artifacts include the payload and manifest. Release
+signatures, checksums, and attestations cover both. CLI dependencies participate in cargo-deny,
 third-party notices, and a separate CycloneDX inventory. Generated payloads are
 ignored. Development builds need no generated payload to compile.
 
@@ -267,15 +306,16 @@ Do not copy private session data or captured machine paths into public docs.
    signing precedes app signing/notarization. Verify the Linux glibc floor and
    Windows native dependencies on the actual build hosts.
 3. Install offline with minimal GUI PATH in a disposable nonadmin account.
-   Confirm stable native `capabilities --json` works independently of PATH and no
-   terminal export is created. Restart twice. Check for duplicate files, changes
-   outside the documented paths, vendor hook installs, and prompts.
+   Confirm stable native `capabilities --json` works with an empty PATH. On macOS
+   and Linux, confirm the terminal command works from a new shell. Restart twice.
+   Check for duplicate files, changes outside the documented paths, vendor hook
+   installs, and prompts.
 4. Exercise collisions at each destination, missing/broken owned links, changed
    receipts/files, oversized/corrupt payloads, concurrent locks, interrupted
    publication, denied/other-owner/ACL/locked directories, and rollback artifacts.
    Seed receipt-owned legacy exports, missing exports and changed/unrelated entries.
-   Verify reconciliation retires only owned exports, never recreates missing
-   commands and preserves replacements. Existing `antiburn` launchers remain unchanged.
+   Verify reconciliation retires only owned legacy exports and preserves
+   replacements. Existing `antiburn` launchers remain unchanged.
 5. macOS: test the **actual downloaded quarantined signed build** without clearing
    quarantine: launch from DMG, install in Applications, relocate, unmount, and test
    the durable CLI. Record Gatekeeper behavior for both app and internal CLI.

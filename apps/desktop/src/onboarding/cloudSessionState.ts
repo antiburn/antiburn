@@ -1,8 +1,8 @@
 import {
-  CLOUD_BUSY_MESSAGE,
   cloudProjectSelectionKey,
   cloudSourceKey,
   type CloudDestinationBinding,
+  type CloudDraftGrantBinding,
   type CloudOngoingStatus,
   type CloudProjectChoices,
   type CloudProjectGroup,
@@ -32,6 +32,11 @@ export interface CloudViewSnapshot {
   localTools: LocalToolsStatus | null
   /** A failed status read or subscription cannot establish current tool readiness. */
   localToolsError: boolean
+  /** An account read is pending. It does not block other reads or an available action. */
+  accountLoading: boolean
+  /** An account action is pending on this surface. */
+  accountBusy: boolean
+  /** An interactive write or account action is pending on this surface. */
   busy: boolean
   /** Pause is the only Cloud change allowed while the backfill request waits. */
   canPauseBackfill?: boolean
@@ -300,8 +305,8 @@ export function teamFoldersToConfirm(value: CloudViewSnapshot, destinationId: st
 const messages = {
   idle: "",
   opening: "Opening your browser…",
-  waiting: "Waiting for browser approval. Finish in your browser, then return here.",
-  returned: "Browser step complete. Checking your sign-in…",
+  waiting: "Complete sign-in in your browser, then return here.",
+  returned: "Approval received. Checking your sign-in…",
   signed_in: "Your account is verified.",
   signed_out: "You’re signed out on this device.",
   cancelled: "Sign-in cancelled.",
@@ -330,6 +335,25 @@ export const cloudSignOutBeforeSignIn = "Sign out on this device before you sign
 /** Distinguish fresh setup from an unreadable saved-upload state. */
 export const cloudUploadStatusUnknown = (value: CloudOngoingStatus | null | undefined) =>
   !!value && !value.storageKnown && value.status !== "consent_required"
+
+/** Status reads can update counters without changing the saved rules or their authority. */
+export function sameCloudPolicyVersion(
+  current: CloudOngoingStatus | null | undefined,
+  previous: CloudOngoingStatus | null | undefined,
+) {
+  return (
+    current === previous ||
+    (!!current &&
+      !!previous &&
+      current.accountId === previous.accountId &&
+      current.destinationId === previous.destinationId &&
+      current.consentVersion === previous.consentVersion &&
+      current.policyRevision === previous.policyRevision &&
+      current.storageKnown === previous.storageKnown &&
+      !!current.folderConfirmationRequired === !!previous.folderConfirmationRequired &&
+      !!current.sourceConfirmationRequired === !!previous.sourceConfirmationRequired)
+  )
+}
 
 /** Retry only when desktop reports a bound job it can retry now. */
 export const canRetryPersonalUploads = (value: CloudViewSnapshot) =>
@@ -451,14 +475,6 @@ export const cloudOngoingStatusMessage = (value: CloudOngoingStatus) => {
   }[value.status]
 }
 
-/** Accept only the exact nonsecret admission error, not arbitrary desktop/provider text. */
-export function isCloudBusy(error: unknown) {
-  return (
-    error === CLOUD_BUSY_MESSAGE ||
-    (error instanceof Error && error.message === CLOUD_BUSY_MESSAGE)
-  )
-}
-
 const folderSaveFailures = {
   changed: {
     message: "The folders or session files changed. Review the folder choices.",
@@ -485,8 +501,6 @@ const folderSaveFailures = {
 /** Explain known Desktop save failures without exposing provider errors or paths. */
 export function folderSaveError(message: unknown) {
   switch (message) {
-    case CLOUD_BUSY_MESSAGE:
-      return CLOUD_BUSY_MESSAGE
     case "Turn off all folders under the old Team policy before approving new uploads.":
       return folderSaveFailures.team.message
     case "A session source changed. Reload projects and confirm again.":
@@ -508,8 +522,6 @@ export function folderSaveError(message: unknown) {
 /** Match an action to a known folder save error, not an unrelated upload error. */
 export function folderSaveRecovery(message: string | null | undefined) {
   switch (message) {
-    case CLOUD_BUSY_MESSAGE:
-      return "check"
     case "Could not start sync.":
     case "Could not save folders. Try again.":
       return "retry"
@@ -536,7 +548,6 @@ export function folderSaveRecovery(message: string | null | undefined) {
 /** Map upload errors to safe copy for the action that failed. */
 export function uploadActionError(error: unknown, backfill: boolean, team: boolean) {
   const message = error instanceof Error ? error.message : error
-  if (isCloudBusy(error)) return CLOUD_BUSY_MESSAGE
   if (message === "Cloud folder choices changed. Reload before retrying saved work.")
     return backfill
       ? "The saved folder choices changed."
@@ -553,6 +564,8 @@ export function cloudContextChange(previous: CloudSnapshot, next: CloudSnapshot)
     next.identity?.id !== previous.identity?.id ||
     next.destination?.id !== previous.destination?.id ||
     next.destination?.kind !== previous.destination?.kind ||
+    next.grantId !== previous.grantId ||
+    next.grantExpiresAt !== previous.grantExpiresAt ||
     !next.identity ||
     next.status !== "signed_in"
   const sourcesChanged = cloudProjectSourceKey(previous) !== cloudProjectSourceKey(next)
@@ -586,8 +599,6 @@ export function accountViewPatch(
       ? "identity"
       : value.draft.screen
     : "handoff"
-  const complete =
-    projectSyncState === "started" || (projectSyncState !== "pending" && value.syncEnabled)
   return {
     cloud: value,
     ...(resetProjects
@@ -603,16 +614,14 @@ export function accountViewPatch(
         ? { projects: { ...previous.projects, loading: false } }
         : {}),
     screen:
-      value.identity && complete
+      value.identity && projectSyncState === "started"
         ? "complete"
         : projectSyncState === "pending" && screen === "complete"
           ? previous.screen
           : screen,
     loaded: true,
     accountReadFailed: false,
-    ...(previous.accountReadFailed || previous.error === CLOUD_BUSY_MESSAGE
-      ? { error: null }
-      : {}),
+    ...(previous.accountReadFailed ? { error: null } : {}),
     ...(contextChanged ? { sync: { status: "unavailable" as const } } : {}),
   }
 }
@@ -640,6 +649,21 @@ export function projectBinding(
   return identity && personal && status === "signed_in" && (allowSetupError || !setupError)
     ? { accountId: identity.id, destinationId: personal.id }
     : null
+}
+
+/** Check the Personal account and grant that verified the folder destinations. */
+export function matchesFolderGrant(
+  cloud: CloudSnapshot,
+  binding: CloudDestinationBinding,
+  grant: CloudDraftGrantBinding,
+) {
+  const current = projectBinding(cloud, false)
+  return (
+    current?.accountId === binding.accountId &&
+    current.destinationId === binding.destinationId &&
+    cloud.grantId === grant.grantId &&
+    cloud.grantExpiresAt === grant.grantExpiresAt
+  )
 }
 
 /** Merge new workspace recovery facts without clearing a known display name. */
@@ -733,7 +757,10 @@ export function projectSelectionKey(
   workspaces: readonly CloudWorkspace[] | undefined,
 ) {
   return JSON.stringify([
-    cloudProjectSelectionKey(groups, choices),
+    cloudProjectSelectionKey(
+      groups.filter((group) => !group.repositoryWide),
+      choices,
+    ),
     repositoryGroupIds(groups.filter((group) => choices[group.id] ?? true)).sort(),
     selections,
     Object.entries(targets).sort(),
@@ -749,14 +776,14 @@ function repositoryGroupIds(groups: readonly CloudProjectGroup[]) {
 type ProjectConfirmation = [
   id: string,
   environment: string,
-  path: string,
+  path: string | null,
   groupingComplete: boolean,
   repositoryWide: boolean,
-  folderPaths: string[],
+  folderPaths: string[] | null,
   selections: string[],
 ]
 
-/** Fence one Settings confirmation even while its group is excluded from Start. */
+/** Fence exact paths and source bindings. Repository display paths do not grant access. */
 export function projectConfirmationKey(
   group: DesktopCloudProjectGroup,
   selections: CloudProjectSelection[],
@@ -764,10 +791,10 @@ export function projectConfirmationKey(
   return JSON.stringify([
     group.id,
     group.environment,
-    group.path,
+    group.repositoryWide ? null : group.path,
     group.groupingComplete,
     group.repositoryWide === true,
-    [...group.folderPaths].sort(),
+    group.repositoryWide ? null : [...group.folderPaths].sort(),
     selections.map(exactProjectKey).sort(),
   ] satisfies ProjectConfirmation)
 }
@@ -791,8 +818,12 @@ export function projectConfirmationMayBeIncomplete(currentKey: string, previousK
     environment === previousEnvironment &&
     complete === previousComplete &&
     repository === previousRepository &&
-    (path === previousPath || !folders.includes(previousPath)) &&
-    folders.every((folder) => previousFolders.includes(folder)) &&
+    (path === previousPath ||
+      (previousPath !== null && folders?.includes(previousPath) === false)) &&
+    (folders === null
+      ? previousFolders === null
+      : previousFolders !== null &&
+        folders.every((folder) => previousFolders.includes(folder))) &&
     selections.every((selection) => previousSelections.includes(selection))
   )
 }
@@ -833,6 +864,32 @@ export function hasSavedProjectPermission(
           (path.startsWith(`${project.projectPath.replace(/\/+$/, "")}/`) ||
             project.projectPath.startsWith(`${path.replace(/\/+$/, "")}/`))),
     ),
+  )
+}
+
+/** Compare this folder's saved rules without including unrelated policy revisions. */
+export function savedProjectRoutes(group: DesktopCloudProjectGroup, view: CloudViewSnapshot) {
+  const routes = new Map<string, string>()
+  for (const policy of [view.ongoing, ...Object.values(view.teamStatuses ?? {})]) {
+    if (!policy?.destinationId || !hasSavedProjectPermission(group, policy, true)) continue
+    const bindings = group.repositoryWide
+      ? savedRepositoryProjects(policy, group.id)
+      : savedExactProjects(policy).filter((project) =>
+          hasSavedProjectPermission(group, { projects: [project] }, true),
+        )
+    routes.set(policy.destinationId, JSON.stringify(bindings.map(exactProjectKey).sort()))
+  }
+  return routes
+}
+
+/** Ignore workspace ordering. Each saved source must still match the displayed rule. */
+export function sameSavedProjectRoutes(
+  current: ReadonlyMap<string, string>,
+  displayed: ReadonlyMap<string, string>,
+) {
+  return (
+    current.size === displayed.size &&
+    [...displayed].every(([destination, rule]) => current.get(destination) === rule)
   )
 }
 

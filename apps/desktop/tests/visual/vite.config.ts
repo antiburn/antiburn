@@ -10,6 +10,7 @@ import { promotionCatalogPlugin } from "../../scripts/promotionCatalog"
 const fixture = (path: string) => fileURLToPath(new URL(path, import.meta.url))
 
 export default defineConfig(async () => ({
+  cacheDir: fixture("../../node_modules/.vite-desktop-visual"),
   plugins: [
     promotionCatalogPlugin("serve", "test", {
       developmentDirectory: await createPromotionFixture(),

@@ -10,7 +10,7 @@ it("observes tools before reading without blocking folders on a pending status r
     finish = resolve
   })
   vi.mocked(port.localTools.read).mockReturnValueOnce(query)
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -41,7 +41,7 @@ it("does not block folder recovery while tool observation is pending", async () 
         finishWatch = resolve
       }),
   )
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
@@ -73,7 +73,7 @@ it.each([
       finish = resolve
     })
     vi.mocked(port.localTools.read).mockReturnValueOnce(query)
-    const session = new CloudSession(port, false, true)
+    const session = new CloudSession(port, { analytics: false })
     const stop = session.subscribe(vi.fn())
     try {
       await vi.waitFor(() => expect(port.localTools.read).toHaveBeenCalledOnce())
@@ -105,7 +105,7 @@ it.each([
       finish = resolve
     })
     vi.mocked(port.localTools.read).mockReturnValueOnce(query)
-    const session = new CloudSession(port, false, true)
+    const session = new CloudSession(port, { analytics: false })
     const stop = session.subscribe(vi.fn())
     try {
       await vi.waitFor(() => expect(port.localTools.read).toHaveBeenCalledOnce())
@@ -133,7 +133,7 @@ it("does not replace a newer tool event with an older query failure", async () =
         fail = reject
       }),
   )
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(port.localTools.read).toHaveBeenCalledOnce())
@@ -150,7 +150,7 @@ it("does not replace a newer tool event with an older query failure", async () =
 it("ignores older native events after a newer status query or event", async () => {
   const { port, emitLocalTools } = cloudProjectFixture()
   vi.mocked(port.localTools.read).mockResolvedValue(localToolsStatus("ready", 5))
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().localTools?.revision).toBe(5))
@@ -170,7 +170,7 @@ it("ignores older native events after a newer status query or event", async () =
 it("ignores a lower-revision query even when no event arrives during that query", async () => {
   const { port } = cloudProjectFixture()
   vi.mocked(port.localTools.read).mockResolvedValueOnce(localToolsStatus("ready", 5))
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().localTools?.revision).toBe(5))
@@ -186,7 +186,7 @@ it("ignores a lower-revision query even when no event arrives during that query"
 it("does not let an ignored old event cancel a newer status read", async () => {
   const { port, emitLocalTools } = cloudProjectFixture()
   vi.mocked(port.localTools.read).mockResolvedValueOnce(localToolsStatus("ready", 5))
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().localTools?.revision).toBe(5))
@@ -212,7 +212,7 @@ it("keeps tool read failures separate from folders and accepts later recovery ev
   vi.mocked(port.localTools.read).mockRejectedValueOnce(
     new Error("Synthetic status read failure"),
   )
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().localToolsError).toBe(true))
@@ -229,7 +229,7 @@ it("keeps tool read failures separate from folders and accepts later recovery ev
 it("retries a failed tool subscription on a later load without blocking account work", async () => {
   const { port } = cloudProjectFixture()
   vi.mocked(port.localTools.watch).mockRejectedValueOnce(new Error("Synthetic event failure"))
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().localToolsError).toBe(true))
@@ -255,7 +255,7 @@ it("rejects old tool reads and callbacks after observation restarts", async () =
   vi.mocked(port.localTools.read)
     .mockReturnValueOnce(query)
     .mockResolvedValueOnce(localToolsStatus("failed", 2))
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   await vi.waitFor(() => expect(port.localTools.read).toHaveBeenCalledOnce())
   const oldListener = vi.mocked(port.localTools.watch).mock.calls[0]![0]
@@ -281,7 +281,7 @@ it("releases a late tool subscription after disposal without reading its status"
     finish = resolve
   })
   vi.mocked(port.localTools.watch).mockReturnValueOnce(subscribed)
-  const session = new CloudSession(port, false, true)
+  const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
   stop()
