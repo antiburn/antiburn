@@ -1083,7 +1083,14 @@ fn clear_local_data_removes_capture_status_selection_and_fences_old_results() {
 #[test]
 fn candidates_exclude_wrong_cwd_child_fork_and_stale_rows_and_apply_order_and_limit() {
     let (_dir, store, journal, _start) = setup();
-    let now = journal.record("/synthetic").updated_at_epoch.unwrap();
+    let now: i64 = store
+        .lock()
+        .query_row(
+            "SELECT updated_at_epoch FROM session WHERE session_id = 'native-session'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
     for id in ["alpha", "beta", "wrong-cwd", "child", "fork", "stale"] {
         let mut record = journal.record(if id == "wrong-cwd" {
             "/other"

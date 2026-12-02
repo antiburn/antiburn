@@ -17,6 +17,25 @@ version and refuses the release if there is none.
 
 ## [Unreleased]
 
+## [0.15.4] - 2026-12-02
+
+### Added
+
+- `paths::scan_roots::replace_scan_roots` saves a new list in one write and drops
+  any existing roots omitted from the input. It silently skips empty paths,
+  `/`, the home directory, and duplicates after normalization. It assigns a new
+  `added_at` timestamp to every saved root, including retained paths.
+- Query a Git checkout's unique origin URL and registered worktree paths independently.
+
+### Changed
+
+- Index Claude transcript paths once per discovery scan and prefer exact filenames when resolving Desktop sessions.
+- Reuse Git repository metadata during discovery of linked worktrees.
+
+### Fixed
+
+- Retry atomic state-file replacement when Windows reports a transient sharing error.
+
 ## [0.15.3] - 2026-11-27
 
 ### Added
