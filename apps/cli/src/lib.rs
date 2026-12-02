@@ -87,10 +87,7 @@ impl Response {
                     .map_err(|error| format!("could not flush delivery response: {error}"))
             }
             #[cfg(feature = "cloud")]
-            Self::Workspaces(text) => writer
-                .write_all(text.as_bytes())
-                .await
-                .map_err(|e| e.to_string()),
+            Self::Workspaces(text) => write_output(writer, text.as_bytes()).await,
             Self::Sessions(response) => response.write(writer).await,
         }
     }
