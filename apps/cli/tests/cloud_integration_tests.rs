@@ -1149,6 +1149,58 @@ fn expect_search(
 }
 
 #[test]
+fn personal_search_keeps_the_null_author_and_reports_the_ignored_filter() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
+    let args = [
+        "search",
+        "sample",
+        "--source",
+        "cloud",
+        "--author-id",
+        THIRD,
+    ];
+    let mut row = item(SESSION, "Sample session", None);
+    row["author"] = Value::Null;
+    let page = search_page(vec![row.clone()], 10, None);
+    let result = expect_search(
+        &listener,
+        &fixture,
+        &args,
+        json!({"q":"sample","filter":{"author":{"id":THIRD}}}),
+        page.clone(),
+    );
+    assert_eq!(result["sessions"][0]["cloud"], row);
+    assert_eq!(result["author_filter_applied"], false);
+
+    let server = serve_on(listener, http("200 OK", &page.to_string()));
+    let output = fixture.run_connected(fixture.command().args(args));
+    assert_cloud_post(
+        server,
+        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
+    );
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Sample session"));
+    assert!(text.contains("results are not attributed to that author"));
+    assert!(!text.contains(THIRD));
+}
+
+#[test]
+fn team_search_keeps_the_author_id_when_the_display_name_is_null() {
+    let mut row = item(SESSION, "Team session", None);
+    row["workspace_id"] = json!(OTHER);
+    row["author"] = json!({"user_id": THIRD, "display_name": null});
+    let page = search_page(vec![row.clone()], 10, None);
+    let (origin, server) = serve(http("200 OK", &page.to_string()));
+    let fixture = Fixture::new(&origin);
+    let result = read_success(fixture.run(&["search", "team", "--workspace", OTHER]));
+    assert_cloud_post(server, &format!("{ROUTE_PREFIX}/{OTHER}/sessions/search"));
+    assert_eq!(result["sessions"][0]["cloud"], row);
+}
+
+#[test]
 fn scoped_author_activity_and_reverse_page_use_the_search_wire_contract() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
@@ -1260,6 +1312,54 @@ fn search_reports_pinned_errors_without_disclosing_local_results() {
             &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
         );
     }
+}
+
+#[test]
+fn workspace_on_a_local_get_is_rejected_before_loading_the_profile() {
+    let fixture = Fixture::new("http://127.0.0.1");
+    std::fs::write(&fixture.config, "invalid config").unwrap();
+    for source in [vec![], vec!["--source", "local"]] {
+        let output = fixture
+            .command()
+            .args(["get", SESSION, "--workspace", WORKSPACE])
+            .args(source)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert_private_error(output, "--workspace requires --source cloud");
+    }
+}
+
+#[test]
+fn a_list_hit_selects_the_document_and_revision_used_for_a_citation() {
+    // Metadata listing is a separate client. The CLI accepts the returned identifiers.
+    let list = json!({"workspace_id":WORKSPACE,"items":[{"session_id":SESSION,"title":"Display title","revision":REVISION}],"page":{"next_cursor":null}});
+    let hit = &list["items"][0];
+    let mut body = document(SESSION, "Quoted synthetic evidence.");
+    body["title"] = hit["title"].clone();
+    body["document"]["header"]["title"] = json!("Recorded title");
+    let (origin, server) = serve(http("200 OK", &body.to_string()));
+    let result = read_success(Fixture::new(&origin).run(&[
+        "get",
+        hit["session_id"].as_str().unwrap(),
+        "--source",
+        "cloud",
+        "--workspace",
+        list["workspace_id"].as_str().unwrap(),
+        "--matched-revision",
+        hit["revision"].as_str().unwrap(),
+    ]));
+    assert_cloud_request(
+        server,
+        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document"),
+    );
+    assert_eq!(result["revision"], REVISION);
+    assert_eq!(result["session_id"], SESSION);
+    assert_eq!(result["title"], "Display title");
+    assert_eq!(result["document"]["header"]["title"], "Recorded title");
+    let message = &result["document"]["messages"][0];
+    assert_eq!(message["id"], "message:1");
+    assert_eq!(message["parts"][0]["text"], "Quoted synthetic evidence.");
 }
 
 #[test]

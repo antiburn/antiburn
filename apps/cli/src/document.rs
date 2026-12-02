@@ -28,6 +28,9 @@ pub(crate) struct SessionDocument {
     #[serde(skip_serializing_if = "Option::is_none")]
     workspace_id: Option<String>,
     session_id: String,
+    /// The service's display title. The recorded title stays in the document header.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     environment_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -397,7 +400,10 @@ impl SessionDocument {
         let header = &self.document.header;
         write_escaped_text(
             output,
-            header.title.as_deref().unwrap_or("Untitled session"),
+            self.title
+                .as_deref()
+                .or(header.title.as_deref())
+                .unwrap_or("Untitled session"),
         )?;
         output.write_all(b"\nSession ")?;
         write_escaped_text(output, &self.session_id)?;
