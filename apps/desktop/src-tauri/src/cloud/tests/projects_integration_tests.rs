@@ -2187,6 +2187,57 @@ fn cloud_project_discovery_expired_budget_keeps_suggestions_without_claiming_sou
 }
 
 #[test]
+fn an_empty_first_root_consumed_at_the_deadline_continues_to_a_healthy_root() {
+    let mut fixture = Fixture::new();
+    let empty = fixture
+        .directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("a-empty");
+    fs::create_dir(&empty).unwrap();
+    let roots = vec![
+        SourceSelection {
+            source_kind: SourceKind::ClaudeJsonl,
+            path: empty.to_str().unwrap().into(),
+        },
+        fixture.source.clone(),
+    ];
+    let authority = fixture.authority();
+    let start = tokio::time::Instant::now();
+    let deadline = start + PROJECT_LISTING_BUDGET;
+    let calls = std::cell::Cell::new(0);
+    // Admit the empty root, then expire before the second root starts.
+    let now = || {
+        let n = calls.get();
+        calls.set(n + 1);
+        if n < 3 { start } else { deadline }
+    };
+    let first = discover_projects(
+        &fixture.store,
+        &mut fixture.cache,
+        (&authority, 0),
+        None,
+        (roots.clone(), false),
+        &|| true,
+        ListingWindow {
+            deadline,
+            now: &now,
+        },
+    )
+    .unwrap();
+    assert!(first.partial && first.retry_same_page && first.scan_advanced);
+    assert_eq!(fixture.cache.provider_progress.as_ref().unwrap().first, 1);
+    let next = fixture.discover(roots);
+    assert!(!next.retry_same_page);
+    assert!(
+        next.groups
+            .iter()
+            .any(|g| g.capture_supported && g.path == fixture.project)
+    );
+}
+
+#[test]
 fn provider_deadline_retains_git_progress_for_the_same_listing_page() {
     let mut fixture = Fixture::new();
     let later = Path::new(&fixture.project).join("later-recorded-folder");
@@ -2390,7 +2441,7 @@ fn cloud_project_discovery_admits_more_than_100_indexed_provider_roots() {
     while !scan.complete {
         let previous = scan.after.clone();
         let remaining = std::cell::Cell::new(7_u8);
-        scan.advance(&fixture.store, &mut BTreeMap::new(), &|| {
+        scan.advance(&fixture.store, &|| {
             let n = remaining.get();
             remaining.set(n.saturating_sub(1));
             n > 0
@@ -2448,6 +2499,19 @@ fn confirm_claude_root_accepts_the_recorded_alias_until_it_is_retargeted() {
     let group = page.groups.iter().find(|g| g.capture_supported).unwrap();
     let choices = [(group.id.clone(), true)].into();
     let projects = group.projects.iter().cloned().collect();
+    let refreshing = list_project_roots_and_groups(
+        &fixture.store,
+        &mut fixture.cache,
+        &authority,
+        0,
+        None,
+        false,
+        None,
+        Vec::new(),
+        &|| true,
+    )
+    .unwrap();
+    assert!(refreshing.retry_same_page);
     let mut confirm = || {
         confirm_project_sources(
             &fixture.store,
