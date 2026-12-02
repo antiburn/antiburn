@@ -148,7 +148,7 @@ it.each([false, true])(
     const destination = await screen.findByRole("combobox", {
       name: "Sync destination for Studio: /Example/Studio",
     })
-    expect(screen.getByText("Checking more folders…")).toBeVisible()
+    expect(screen.getByText("Checking folders…")).toBeVisible()
     fireEvent.change(destination, { target: { value: team.id } })
     expect(destination).toHaveValue(team.id)
     expect(screen.getByRole("button", { name: "Start syncing" })).toBeDisabled()
@@ -169,9 +169,7 @@ it.each([false, true])(
           : [group],
       }),
     )
-    await waitFor(() =>
-      expect(screen.queryByText("Checking more folders…")).not.toBeInTheDocument(),
-    )
+    await waitFor(() => expect(screen.queryByText("Checking folders…")).not.toBeInTheDocument())
     expect(destination).toHaveValue(changed ? "" : team.id)
     if (changed) expect(screen.getByRole("button", { name: "Start syncing" })).toBeDisabled()
     else expect(screen.getByRole("button", { name: "Start syncing" })).toBeEnabled()
@@ -521,12 +519,12 @@ it("keeps Start disabled while workspace availability is loading or missing", as
   render(
     <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
   )
-  expect(await screen.findByText("Checking more folders…")).toBeInTheDocument()
-  const start = screen.getByRole("button", { name: "Start syncing" })
-  expect(start).toBeDisabled()
   const provisional = await screen.findByRole("combobox", {
     name: /Sync destination for Studio/,
   })
+  expect(screen.getByText("Checking folders…")).toBeVisible()
+  const start = screen.getByRole("button", { name: "Start syncing" })
+  expect(start).toBeDisabled()
   expect(provisional).toBeDisabled()
   expect(provisional).toHaveValue("")
   expect(ongoing.groups).toHaveBeenCalledOnce()
@@ -558,7 +556,7 @@ it("starts sync for verified folders while a later page is retrying", async () =
     <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
   )
   fireEvent.click(await screen.findByRole("button", { name: "Load more folders" }))
-  expect(await screen.findByText("Still checking for more folders.")).toBeInTheDocument()
+  expect(await screen.findByText("Still checking folders.")).toBeInTheDocument()
   const start = screen.getByRole("button", { name: "Start syncing" })
   const destination = await choosePersonalDestination()
   expect(destination).toHaveValue(personal.id)
@@ -1168,10 +1166,10 @@ it("automatically finishes additional native discovery batches", async () => {
       <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
     )
     await act(() => vi.advanceTimersByTimeAsync(7_100))
-    expect(screen.getByText("Checking more folders…", { exact: true })).toBeVisible()
+    expect(screen.getByText("Checking folders…", { exact: true })).toBeVisible()
     expect(screen.getByText("7 sessions")).toBeVisible()
     expect(screen.getByText("1 found")).toBeVisible()
-    expect(screen.queryByRole("button", { name: "Check more folders" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Check folders" })).not.toBeInTheDocument()
     expect(screen.queryByRole("button", { name: "Retry folder check" })).not.toBeInTheDocument()
     const destination = screen.getByRole("combobox", { name: /Sync destination for Studio/ })
     expect(destination).toBeEnabled()
@@ -1183,9 +1181,9 @@ it("automatically finishes additional native discovery batches", async () => {
     expect(screen.getByText("7 sessions")).toBeVisible()
     expect(screen.getByText("1 found")).toBeVisible()
     expect(screen.getByText("1 folder selected")).toBeVisible()
-    expect(screen.queryByText("Checking more folders…")).not.toBeInTheDocument()
+    expect(screen.queryByText("Checking folders…")).not.toBeInTheDocument()
     expect(screen.queryByText("More folders may be available.")).not.toBeInTheDocument()
-    expect(screen.queryByRole("button", { name: "Check more folders" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Check folders" })).not.toBeInTheDocument()
     expect(destination).toHaveValue(personal.id)
     expect(ongoing.groups.mock.calls.map(([, cursor]) => cursor)).toEqual([
       null,
@@ -1247,14 +1245,14 @@ it.each([
       )
       await act(() => vi.advanceTimersByTimeAsync(7_100))
       expect(finishBatch).toBeTypeOf("function")
-      expect(screen.getByText("Checking more folders…")).toBeVisible()
+      expect(screen.getByText("Checking folders…")).toBeVisible()
       const destination = screen.getByRole("combobox", { name: /Sync destination for Studio/ })
       const start = screen.getByRole("button", { name: "Start syncing" })
       fireEvent.change(destination, { target: { value: workspace.id } })
       expect(start).toBeEnabled()
       if (changed) {
         await act(async () => finishBatch({ ...listing, groups: [updated, other] }))
-        expect(screen.getByText("Checking more folders…")).toBeVisible()
+        expect(screen.getByText("Checking folders…")).toBeVisible()
         expect(start).toBeDisabled()
         fireEvent.click(start)
         expect(ongoing.enable).not.toHaveBeenCalled()
@@ -1304,11 +1302,11 @@ it.each([
       <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
     )
 
-    const retry = await screen.findByRole("button", { name: "Check more folders" })
+    const retry = await screen.findByRole("button", { name: "Check folders" })
     expect(retry).toHaveClass("text-onboarding-muted", "underline")
     expect(screen.getByText("1 found")).toBeVisible()
     expect(screen.queryByText("More folders may be available.")).not.toBeInTheDocument()
-    expect(screen.queryByText("Checking more folders…")).not.toBeInTheDocument()
+    expect(screen.queryByText("Checking folders…")).not.toBeInTheDocument()
     expect(screen.getByText("7 sessions")).toBeVisible()
     expect(screen.queryByText(/Calculating count/)).not.toBeInTheDocument()
     const destination = screen.getByRole("combobox", { name: /Sync destination for Studio/ })

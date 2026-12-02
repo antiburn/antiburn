@@ -576,7 +576,7 @@ export function CloudProjectFolders({
             className="flex w-fit max-w-full items-center gap-2"
           >
             <LoaderCircle size={14} className="shrink-0 motion-safe:animate-spin" />
-            <span>Checking more folders…</span>
+            <span>Checking folders…</span>
           </div>
         </div>
       )}

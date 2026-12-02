@@ -1314,15 +1314,15 @@ test("onboarding keeps a known folder destination visible during continuation", 
   await expect(page.getByRole("button", { name: "Retry folder check" })).toHaveCount(0)
   await expect(destination).toBeEnabled()
   await expect(destination.locator("option:checked")).toHaveText("Don't sync")
-  const checkingMore = page.getByText("Checking more folders…", { exact: true })
+  const checking = page.getByText("Checking folders…", { exact: true })
   const footer = page.locator(".cloud-folder-footer")
   const count = footer.getByText("1 found", { exact: true })
-  await expect(checkingMore).toBeVisible()
-  await expect(checkingMore).toHaveCSS(
+  await expect(checking).toBeVisible()
+  await expect(checking).toHaveCSS(
     "color",
     await count.evaluate((el) => getComputedStyle(el).color),
   )
-  await expect(footer.getByRole("button", { name: "Check more folders" })).toHaveCount(0)
+  await expect(footer.getByRole("button", { name: "Check folders" })).toHaveCount(0)
   await expect(page.getByRole("button", { name: "Start syncing" })).toBeDisabled()
   await page.screenshot({
     path: testInfo.outputPath("onboarding-rechecking-destination-light.png"),
@@ -1336,8 +1336,8 @@ test("onboarding keeps a known folder destination visible during continuation", 
   await expect(count).toBeVisible()
   await expect(footer.getByText("1 folder selected")).toBeVisible()
   await expect(footer.getByText("More folders may be available.")).toHaveCount(0)
-  await expect(footer.getByRole("button", { name: "Check more folders" })).toHaveCount(0)
-  await expect(checkingMore).toHaveCount(0)
+  await expect(footer.getByRole("button", { name: "Check folders" })).toHaveCount(0)
+  await expect(checking).toHaveCount(0)
 })
 
 for (const theme of ["light", "dark"] as const) {
@@ -1346,12 +1346,12 @@ for (const theme of ["light", "dark"] as const) {
   }, testInfo) => {
     await openCloud(page, "native-preview&pausedFolderCheck=1", theme)
     const footer = page.locator(".cloud-folder-footer")
-    const checkMore = footer.getByRole("button", { name: "Check more folders" })
-    await expect(checkMore).toBeEnabled()
-    await expect(checkMore).toHaveCSS("text-decoration-line", "underline")
+    const checkFolders = footer.getByRole("button", { name: "Check folders" })
+    await expect(checkFolders).toBeEnabled()
+    await expect(checkFolders).toHaveCSS("text-decoration-line", "underline")
     const count = footer.getByText(/\d+ found/)
     await expect(count).toBeVisible()
-    await expect(checkMore).toHaveCSS(
+    await expect(checkFolders).toHaveCSS(
       "color",
       await count.evaluate((element) => getComputedStyle(element).color),
     )

@@ -355,8 +355,7 @@ export function CloudOnboarding({
     (initialCheck
       ? ""
       : checkingFolders
-        ? (retryMessage ??
-          (hideFooterLoading ? "Checking more folders" : "Checking more folders…"))
+        ? (retryMessage ?? (hideFooterLoading ? "Checking folders" : initialCheckMessage))
         : projectListComplete && !selectableFolders
           ? "No folders available to sync"
           : "")
@@ -741,12 +740,12 @@ export function CloudOnboarding({
                     void (value.cloud.setupError ? session.load() : session.retryFolderScope())
                   }}
                 >
-                  {canCheckForMoreFolders ? "Check more folders" : "Retry folder check"}
+                  {canCheckForMoreFolders ? "Check folders" : "Retry folder check"}
                 </button>
               )}
               {projects?.paging === "retrying" && (
                 <span role="status" className="sr-only">
-                  Still checking for more folders.
+                  Still checking folders.
                 </span>
               )}
             </div>
