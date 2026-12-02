@@ -6,11 +6,10 @@ type Props = {
   busy: boolean
   update: (action: CloudAccessUpdate) => Promise<boolean>
   cancel: () => Promise<boolean>
-  onboarding?: boolean
 }
 
 /** Request more access and let the user cancel a pending update even without a session. */
-export function DeviceAccessUpdate({ value, busy, update, cancel, onboarding }: Props) {
+export function DeviceAccessUpdate({ value, busy, update, cancel }: Props) {
   const actionButton = useRef<HTMLButtonElement>(null)
   const requested = useRef(false)
   const waiting = value.accessUpdate === "waiting"
@@ -20,13 +19,8 @@ export function DeviceAccessUpdate({ value, busy, update, cancel, onboarding }: 
       if (!waiting) requested.current = false
     }
   }, [busy, waiting, value.accessUpdate])
-  const row = onboarding
-    ? "flex flex-wrap items-center gap-2"
-    : "flex flex-wrap items-center gap-2 border-t border-separator px-4 py-3"
-  const button = onboarding ? "onboarding-secondary" : "ui-push-button"
-  const text = onboarding
-    ? "type-callout text-onboarding-muted"
-    : "type-footnote text-label-secondary"
+  const row = "flex flex-wrap items-center gap-2 border-t border-separator px-4 py-3"
+  const text = "type-footnote text-label-secondary"
   if (value.accessUpdate === "waiting") {
     return (
       <div className={row}>
@@ -37,7 +31,7 @@ export function DeviceAccessUpdate({ value, busy, update, cancel, onboarding }: 
         <button
           ref={actionButton}
           type="button"
-          className={button}
+          className="ui-push-button"
           disabled={busy}
           onClick={() => void cancel()}
         >
@@ -50,14 +44,7 @@ export function DeviceAccessUpdate({ value, busy, update, cancel, onboarding }: 
     <>
       {value.accessUpdate && (
         <div className={row}>
-          <p
-            className={
-              onboarding && value.accessUpdate === "failed"
-                ? "type-callout text-system-red-text"
-                : text
-            }
-            role="status"
-          >
+          <p className={text} role="status">
             {value.accessUpdate === "denied"
               ? "Device access did not change."
               : "Could not update device access. Your current connection is still active. Try again."}
@@ -73,7 +60,7 @@ export function DeviceAccessUpdate({ value, busy, update, cancel, onboarding }: 
           <button
             ref={actionButton}
             type="button"
-            className={button}
+            className="ui-push-button"
             disabled={busy}
             onClick={() => {
               requested.current = true

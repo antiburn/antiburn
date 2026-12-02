@@ -16,6 +16,18 @@ const invoke = vi.hoisted(() => vi.fn())
 const uploadLabel = "Upload sessions to Antiburn Cloud"
 const studioLabel = "Sync destination for Studio: /Example/Studio"
 const personalBinding = { accountId: "synthetic-account", destinationId: "synthetic-personal" }
+const localStudio: RepositoryItemPayload = {
+  key: "local-studio",
+  repoName: "Studio",
+  fullName: "example/Studio",
+  status: "accessible",
+  repoRoot: "/Example/Studio",
+  suspectedPath: null,
+  worktreeCount: 0,
+  sessionCount: 3,
+  wslDistro: null,
+  enabled: true,
+}
 vi.mock("@tauri-apps/api/core", () => ({ invoke, isTauri: () => true }))
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }))
 vi.mock("@tauri-apps/plugin-dialog", () => ({ confirm: vi.fn(), open: vi.fn() }))
@@ -448,27 +460,7 @@ it("pauses and resumes Team uploads without requiring Personal folders", async (
 })
 
 it("shows local scan and Cloud sync on the same folder row without changing upload consent", async () => {
-  mockCloud(
-    false,
-    false,
-    {},
-    undefined,
-    [projectGroup()],
-    [
-      {
-        key: "local-studio",
-        repoName: "Studio",
-        fullName: "example/Studio",
-        status: "accessible",
-        repoRoot: "/Example/Studio",
-        suspectedPath: null,
-        worktreeCount: 0,
-        sessionCount: 3,
-        wslDistro: null,
-        enabled: true,
-      },
-    ],
-  )
+  mockCloud(false, false, {}, undefined, [projectGroup()], [localStudio])
   render(<SessionsStepSettings />)
 
   await screen.findByRole("combobox", { name: studioLabel })
@@ -486,34 +478,114 @@ it("shows local scan and Cloud sync on the same folder row without changing uplo
   expect(invoke.mock.calls.some(([command]) => command === "cloud_enable_sync")).toBe(false)
 })
 
-it("shows Checking in place of the destination picker while discovery retries", async () => {
+it("lets a local folder retry an incomplete first check without changing local scanning", async () => {
+  mockCloud(false, false, {}, undefined, [], [localStudio])
+  const { port, ongoing } = cloudProjectFixture()
+  const listing = await ongoing.groups.getMockImplementation()!(personalBinding, null)
+  const first = deferred<typeof listing>()
+  ongoing.groups.mockReturnValueOnce(first.promise)
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(() => {})
+  const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
+  await screen.findByText("Checking…")
+  const scan = screen.getByRole("switch", { name: "Scan Studio locally" })
+  const row = within(scan.closest("li")!)
+  expect(await row.findByText("Checking…")).toBeVisible()
+  await act(async () =>
+    first.resolve({
+      ...listing,
+      partial: true,
+      groups: [projectGroup({ groupingComplete: false })],
+    }),
+  )
+  expect(await row.findByText("Could not check folder.")).toBeVisible()
+  expect(row.queryByText("Sync unavailable")).toBeNull()
+  expect(scan).toBeEnabled()
+  fireEvent.click(row.getByRole("button", { name: "Retry" }))
+  expect(await screen.findByRole("combobox", { name: studioLabel })).toBeEnabled()
+  expect(ongoing.enable).not.toHaveBeenCalled()
+  unmount()
+  stop()
+})
+
+it("keeps the selected folder and focus across a refresh with missing provider evidence", async () => {
+  mockCloud(false, false)
+  const { port, ongoing } = cloudProjectFixture()
+  ongoing.status.mockResolvedValue(ongoingStatus({ projects: projectGroup().projects }))
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(() => {})
+  const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
+  const menu = await screen.findByRole("combobox", { name: studioLabel })
+  await waitFor(() => expect(menu).toHaveValue(personalBinding.destinationId))
+  menu.focus()
+  const listing = await ongoing.groups.getMockImplementation()!(personalBinding, null)
+  const next = deferred<typeof listing>()
+  ongoing.groups.mockReturnValueOnce(next.promise)
+  let refresh!: Promise<void>
+  act(() => {
+    refresh = session.retryFolderScope()
+  })
+  await waitFor(() => expect(session.getSnapshot().projects?.retrying).toBe(true))
+  expect(menu).toHaveFocus()
+  expect(menu).toHaveValue(personalBinding.destinationId)
+  await act(async () => {
+    next.resolve({ ...listing, groups: [], sourceRoots: [], partial: true })
+    await refresh
+  })
+  expect(screen.getByRole("combobox", { name: studioLabel })).toBe(menu)
+  expect(menu).toHaveFocus()
+  expect(menu).toHaveValue(personalBinding.destinationId)
+  expect(ongoing.enable).not.toHaveBeenCalled()
+  unmount()
+  stop()
+})
+
+it("does not save a destination when incomplete Git metadata invalidates an open confirmation", async () => {
   mockCloud(false, false)
   const { port, ongoing } = cloudProjectFixture()
   const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(() => {})
   const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
   const menu = await screen.findByRole("combobox", { name: studioLabel })
-  const studio = within(menu.closest("li")!)
-  await waitFor(() => expect(menu).toBeEnabled())
-
-  let finish!: () => void
+  const approval = deferred<boolean>()
+  vi.mocked(confirm).mockReturnValueOnce(approval.promise)
+  fireEvent.change(menu, { target: { value: personalBinding.destinationId } })
+  await screen.findByText("Confirming…")
   const listing = await ongoing.groups.getMockImplementation()!(personalBinding, null)
-  ongoing.groups.mockImplementationOnce(
-    () =>
-      new Promise((resolve) => {
-        finish = () => resolve(listing)
-      }),
-  )
+  ongoing.groups.mockResolvedValueOnce({
+    ...listing,
+    groups: [projectGroup({ groupingComplete: false })],
+    partial: false,
+  })
+  await act(async () => session.retryFolderScope())
+  await act(async () => approval.resolve(true))
+  expect(await screen.findByText("Could not save. Try again.")).toBeVisible()
+  const retained = screen.getByRole("combobox", { name: studioLabel })
+  expect(within(retained).getByRole("option", { name: "Personal" })).toBeDisabled()
+  expect(ongoing.enable).not.toHaveBeenCalled()
+  expect(ongoing.setProject).not.toHaveBeenCalled()
+  unmount()
+  stop()
+})
+
+it("discards a folder reply that arrives after the grant is revoked", async () => {
+  mockCloud(false, false)
+  const { port, ongoing, emit } = cloudProjectFixture()
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(() => {})
+  const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
+  await screen.findByRole("combobox", { name: studioLabel })
+  const listing = await ongoing.groups.getMockImplementation()!(personalBinding, null)
+  const next = deferred<typeof listing>()
+  ongoing.groups.mockReturnValueOnce(next.promise)
   act(() => {
     void session.retryFolderScope()
   })
-  await waitFor(() => expect(finish).toBeDefined())
-  expect(studio.queryByRole("combobox", { name: studioLabel })).not.toBeInTheDocument()
-  expect(studio.getByRole("status")).toHaveTextContent("Checking…")
-
-  await act(async () => finish())
-  expect(await studio.findByRole("combobox", { name: studioLabel })).toBeEnabled()
-  expect(studio.queryByRole("status")).not.toBeInTheDocument()
+  await waitFor(() => expect(ongoing.groups.mock.results.at(-1)?.value).toBe(next.promise))
+  act(() => emit({ ...emptyCloudSnapshot, status: "signed_out" }))
+  await act(async () => next.resolve(listing))
+  expect(screen.queryByRole("combobox", { name: studioLabel })).toBeNull()
+  expect(session.getSnapshot().projects).toBeNull()
   expect(ongoing.enable).not.toHaveBeenCalled()
   unmount()
   stop()

@@ -298,7 +298,7 @@ it("accepts usable partial rows immediately and rechecks on focus", async () => 
   }
 })
 
-it("keeps usable cached rows without retrying an empty partial refresh", async () => {
+it("keeps cached rows for display only after an empty partial refresh", async () => {
   const { port, ongoing } = cloudProjectFixture()
   ongoing.groups
     .mockResolvedValue({ ...discovery, groups: [], sourceRoots: [], partial: true })
@@ -315,7 +315,13 @@ it("keeps usable cached rows without retrying an empty partial refresh", async (
       loaded: true,
       loading: false,
       partial: true,
-      groups: [expect.objectContaining({ id: "studio", captureSupported: true })],
+      groups: [
+        expect.objectContaining({
+          id: "studio",
+          captureSupported: false,
+          previouslyEligible: true,
+        }),
+      ],
     })
     expect(session.getSnapshot().projects?.retrying).not.toBe(true)
     expect(ongoing.enable).not.toHaveBeenCalled()

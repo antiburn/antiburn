@@ -9,7 +9,6 @@ import {
 } from "react"
 import { ArrowUp, ArrowUpRight, Check, LoaderCircle, Plus, UserRound } from "lucide-react"
 import appIcon from "../assets/app-icon.png"
-import { DeviceAccessUpdate } from "./DeviceAccessUpdate"
 import { cloudFolderLocalOnlyReason, type CloudPort } from "../lib/cloud"
 import { noteCloudAction } from "../lib/onboardingAnalytics"
 import {
@@ -567,15 +566,6 @@ export function CloudOnboarding({
               <ArrowUpRight size={16} aria-hidden />
             </button>
           ) : null}
-          {accessUpdateWaiting && (
-            <DeviceAccessUpdate
-              value={value.cloud}
-              busy={disabled}
-              update={session.begin}
-              cancel={session.cancel}
-              onboarding
-            />
-          )}
           <p
             className={`cloud-status type-footnote ${signInFailed ? "text-system-red-text" : "text-onboarding-muted"}`}
             role="status"
@@ -601,13 +591,6 @@ export function CloudOnboarding({
             <h1 className="type-onboarding-title" tabIndex={-1} ref={focusHeading}>
               You’re signed in to antiburn
             </h1>
-            <DeviceAccessUpdate
-              value={value.cloud}
-              busy={disabled}
-              update={session.begin}
-              cancel={session.cancel}
-              onboarding
-            />
             {value.cloud.status === "signed_in" &&
               !value.cloud.setupError &&
               !canContinueToFolders && (

@@ -39,7 +39,8 @@ async function expectWarningAboveFooter(warning: Locator, footer: Locator) {
 test("onboarding refreshes newly eligible workspaces when continuing by keyboard", async ({
   page,
 }) => {
-  await openCloud(page, "identity", "dark")
+  await openCloud(page, "identity&deviceGrant=missing-one", "dark")
+  await expect(page.getByRole("button", { name: "Update device access" })).toHaveCount(0)
   const heading = page.getByRole("heading", { name: "You’re signed in to antiburn" })
   await expect(heading).toBeFocused()
   await expect(page.getByRole("button", { name: /setup in browser/i })).toHaveCount(0)

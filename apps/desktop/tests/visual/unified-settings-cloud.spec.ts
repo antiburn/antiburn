@@ -33,7 +33,7 @@ for (const theme of ["light", "dark"] as const) {
     await expect(
       sessionFolders.getByRole("switch", { name: "Scan research-notes locally" }),
     ).toBeChecked()
-    const localOnly = sessionFolders.getByText("Local only", { exact: true })
+    const localOnly = sessionFolders.getByText("Sync unavailable", { exact: true })
     await expect(localOnly).toBeVisible()
     await expect(
       sessionFolders.getByRole("combobox", { name: /Sync destination for research-notes:/ }),
@@ -91,11 +91,18 @@ test("real Settings keeps its local folder list while Cloud discovery is loading
     animations: "disabled",
   })
 
+  await saved.focus()
+  await page.keyboard.press("Alt+ArrowDown")
+  await expect(saved).toBeFocused()
+  await expect(sessionFolders.locator("select:open")).toHaveCount(1)
   await page.evaluate(() => window.dispatchEvent(new Event("fixture:release-unified-projects")))
   await expect(saved).toBeEnabled()
   await expect(saved).toHaveValue("fixture-personal")
   await expect(unchecked).toHaveCount(0)
-  await expect(sessionFolders.getByText("Local only", { exact: true })).toBeVisible()
+  await expect(sessionFolders.getByText("Sync unavailable", { exact: true })).toBeVisible()
+  await expect(saved).toBeFocused()
+  await expect(sessionFolders.locator("select:open")).toHaveCount(1)
+  await page.keyboard.press("Escape")
 })
 
 test("unified Settings offers an explicit Personal choice with no other workspace", async ({

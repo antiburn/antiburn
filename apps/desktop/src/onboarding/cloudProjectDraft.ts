@@ -146,16 +146,16 @@ export class CloudProjectDraft {
       state === "paused",
     )
     const snapshot = this.observer.getSnapshot()
-    const keepPrevious =
-      !snapshot.projects?.scopeInvalid && (state !== undefined || hasMore || pages.partial)
-    if (keepPrevious) {
+    const incompleteRead = state !== undefined || hasMore || pages.partial
+    if (snapshot.projects && !snapshot.projects.scopeInvalid) {
       const current = new Map(groups.map((group) => [group.id, group]))
-      for (const previous of snapshot.projects?.groups ?? []) {
+      for (const previous of snapshot.projects.groups) {
         if (!previous.captureSupported && !previous.previouslyEligible) continue
         const next = current.get(previous.id)
-        if (next?.captureSupported) continue
-        if (next) next.previouslyEligible = true
-        else
+        if (next?.captureSupported || (next && next.path !== previous.path)) continue
+        if (next) {
+          if (incompleteRead || next.groupingComplete === false) next.previouslyEligible = true
+        } else if (incompleteRead)
           groups.push({
             ...previous,
             captureSupported: false,

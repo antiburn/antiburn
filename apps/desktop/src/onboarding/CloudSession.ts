@@ -321,16 +321,15 @@ export class CloudSession {
       else if (patch.screen === "folders")
         patch.screen = value.status === "signed_in" ? "identity" : "handoff"
     }
-    if (!resetProjects && (sourcesChanged || setupFailed) && this.snapshot.projects)
+    if (sourcesChanged) patch.projects = null
+    else if (!resetProjects && setupFailed && this.snapshot.projects)
       patch.projects = {
         ...this.snapshot.projects,
         preview: false,
-        loaded: sourcesChanged ? false : this.snapshot.projects.loaded,
         loading: false,
         retrying: false,
         retryStage: undefined,
         paging: undefined,
-        hasMore: sourcesChanged ? false : this.snapshot.projects.hasMore,
       }
     if (contextChanged) {
       this.folderMoveScope = advanceFolderMoveScope(this.folderMoveScope, previous, value)
@@ -614,6 +613,12 @@ export class CloudSession {
     this.projectReader.load(more, retryInBackground)
   /** Check folder access without blocking the rest of the account pane. */
   retryFolderScope = () => this.projectReader.retryScope()
+  /** A local folder or its access changed. Replace any read started before that change. */
+  recheckLocalFolders = () => {
+    if (!this.snapshot.cloud.captureEnabled || !this.projectBinding()) return
+    this.projectReader.suspend()
+    void this.loadProjects()
+  }
   /** Extend the visible draft only after an explicit page request. */
   loadMoreProjects = () => this.loadProjects(true)
   /** Stage a local group choice for the current account. Only Start saves consent. */

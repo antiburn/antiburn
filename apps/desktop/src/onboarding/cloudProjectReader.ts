@@ -1,4 +1,9 @@
-import type { CloudPort, CloudProjectCursor, CloudWorkspace } from "../lib/cloud"
+import type {
+  CloudDestinationBinding,
+  CloudPort,
+  CloudProjectCursor,
+  CloudWorkspace,
+} from "../lib/cloud"
 import { traceEvent } from "../lib/perfTrace"
 import {
   mergeProjectPage,
@@ -100,6 +105,16 @@ export class CloudProjectReader {
     return !!this.read && !this.read.signal.aborted
   }
 
+  private scopeKey(binding: CloudDestinationBinding) {
+    const { cloud } = this.observer.getSnapshot()
+    return JSON.stringify([
+      binding,
+      cloud.grantId,
+      cloud.grantExpiresAt,
+      cloudProjectSourceKey(cloud),
+    ])
+  }
+
   /** Only rows loaded for the current account, workspace, and sources can be approved. */
   get canUseChoices() {
     const { cloud, projects } = this.observer.getSnapshot()
@@ -110,7 +125,7 @@ export class CloudProjectReader {
       !projects.loading &&
       !projects.scopeInvalid &&
       !projects.error &&
-      this.pageScope === JSON.stringify([binding, cloudProjectSourceKey(cloud)])
+      this.pageScope === this.scopeKey(binding)
     )
   }
 
@@ -334,10 +349,7 @@ export class CloudProjectReader {
     const retryDeadline = new AbortController()
     signal.addEventListener("abort", () => retryDeadline.abort(signal.reason), { once: true })
     const retrySignal = retryDeadline.signal
-    const scopeKey = JSON.stringify([
-      binding,
-      cloudProjectSourceKey(observer.getSnapshot().cloud),
-    ])
+    const scopeKey = this.scopeKey(binding)
     const current = () => observer.isActive() && this.read === read && !signal.aborted
     observer.publishProjects(
       more && existing
@@ -370,8 +382,9 @@ export class CloudProjectReader {
     let scopeVerified = more
     let workspaces = existing?.workspaces
     const cached = projectPagesByPort.get(this.port)
-    const previous =
-      this.pageScope === scopeKey
+    const previous = existing?.scopeInvalid
+      ? undefined
+      : this.pageScope === scopeKey
         ? observer.getPages()
         : cached?.binding === scopeKey
           ? cached.pages
@@ -449,16 +462,7 @@ export class CloudProjectReader {
           (pageContinuations === 1 &&
             [...verifiedGroupIds].some((id) => !checkedGroupIds.has(id))))
       checkedGroupIds = verifiedGroupIds
-      const fallback = latest ?? (!existing?.scopeInvalid ? previous : undefined)
-      latest =
-        !more &&
-        page.partial &&
-        !page.groups.length &&
-        !page.nextCursor &&
-        !fallback?.next &&
-        fallback?.groups.length
-          ? { ...fallback, partial: true, deferred: page.retrySamePage ? null : undefined }
-          : mergeProjectPage(previous, cursor, page)
+      latest = mergeProjectPage(latest ?? previous, cursor, page)
       const continuing = continueSamePage && !retrySignal.aborted
       if (this.automaticPaging && current())
         this.automaticCursor = page.retrySamePage ? cursor : (page.nextCursor ?? undefined)

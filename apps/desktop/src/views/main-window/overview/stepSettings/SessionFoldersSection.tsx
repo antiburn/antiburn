@@ -25,6 +25,7 @@ import {
   CloudFolderSyncControl,
   SessionFolderIdentity,
 } from "../../../../onboarding/CloudOnboardingFolders"
+import { cloudCaptureUnsupported } from "../../../../onboarding/cloudProjectScope"
 import { changeFolderWithFocus } from "../../../../onboarding/cloudFolderFocus"
 import { SettingsSectionGroup, SettingsToggleRow } from "../../../settings/SettingsSearchRows"
 import type { SourcesSession, SourcesSnapshot } from "./SourcesSession"
@@ -65,7 +66,7 @@ function projectRows(local: LocalRepositoryItem[], discovered: CloudProjectGroup
     }
     const existing = byId.get(group.id)
     if (existing) existing.items.push(item)
-    else byId.set(group.id, { key: group.id, group, items: [item], discovered: true })
+    else byId.set(group.id, { key: item.key, group, items: [item], discovered: true })
   }
   for (const group of discovered) {
     if (!byId.has(group.id))
@@ -165,11 +166,16 @@ function AccountSessionFolders({
   const workspaces: readonly CloudWorkspace[] = personal
     ? (projects?.workspaces ?? [personal])
     : []
-  const projectGroups = projects?.groups ?? []
+  const projectGroups =
+    projects?.scopeInvalid || !value?.cloud.captureEnabled ? [] : (projects?.groups ?? [])
   const localOnlyPaths = new Map<string, string>()
+  const incompletePaths = new Set<string>()
   for (const group of projectGroups) {
     const reason = cloudFolderLocalOnlyReason(group)
-    if (reason) localOnlyPaths.set(group.path, reason)
+    for (const path of [group.path, ...group.memberPaths]) {
+      if (reason) localOnlyPaths.set(path, reason)
+      if (group.groupingComplete === false) incompletePaths.add(path)
+    }
   }
   const available = projectGroups.filter(
     (group) =>
@@ -246,13 +252,23 @@ function AccountSessionFolders({
     !projects.scopeInvalid &&
     !projects.partial &&
     !projects.hasMore
+  const checkFailed = !!(
+    projects?.error ||
+    projects?.refreshError ||
+    value?.cloud.setupError ||
+    (projects?.partial && !projects.hasMore)
+  )
+  const canRetryCheck =
+    personal &&
+    checkFailed &&
+    !discoveryChecking &&
+    value?.cloud.setupError !== cloudCaptureUnsupported
   const canGrant =
     value &&
     !cloudUploadStatusUnknown(value.ongoing) &&
     value.cloud.captureEnabled &&
     !value.cloud.setupError &&
     !projects?.loading &&
-    !projects?.retrying &&
     !projects?.scopeInvalid &&
     !projects?.error
 
@@ -403,20 +419,17 @@ function AccountSessionFolders({
             const canGrantGroup = canGrant && eligible
             const canEditDestination = exactSaved
               ? !!exactSaved.revision
-              : canGrantGroup || !!savedTarget
-            const checking =
-              discoveryChecking && (!eligible || projects?.loading || projects?.retrying)
-            const localOnlyReason =
-              !action &&
-              !target &&
-              !eligible &&
-              !group.previouslyEligible &&
-              !savedDestinations.length
-                ? (localOnlyPaths.get(group.path) ??
-                  (discoveryComplete
-                    ? "Antiburn found no sessions eligible for Cloud sync in this folder."
-                    : undefined))
-                : undefined
+              : eligible || group.previouslyEligible || !!savedTarget
+            const incomplete = incompletePaths.has(group.path)
+            const unavailableReason =
+              value?.cloud.setupError === cloudCaptureUnsupported
+                ? cloudCaptureUnsupported
+                : !value?.cloud.captureEnabled && !value?.cloud.setupError
+                  ? "Cloud capture is unavailable on this device."
+                  : discoveryComplete && !incomplete
+                    ? (localOnlyPaths.get(group.path) ??
+                      "Antiburn found no sessions eligible for Cloud sync in this folder.")
+                    : undefined
             return (
               <li key={key} data-cloud-folder={actionKey} className={rowClass}>
                 <div className={identityClass}>
@@ -457,16 +470,6 @@ function AccountSessionFolders({
                             "Confirming…"
                           )}
                         </span>
-                      ) : localOnlyReason && !checking ? (
-                        <Tooltip label={localOnlyReason}>
-                          <span
-                            tabIndex={0}
-                            aria-description={localOnlyReason}
-                            className="type-footnote text-label-secondary"
-                          >
-                            Local only
-                          </span>
-                        </Tooltip>
                       ) : savedDestinations.length > 1 ? (
                         <span className="type-footnote text-label-secondary">Saved sync</span>
                       ) : canEditDestination ? (
@@ -482,10 +485,12 @@ function AccountSessionFolders({
                           workspaces={workspaces.filter(
                             (workspace) =>
                               workspace.id === target ||
-                              (canGrantGroup &&
+                              (canGrant &&
+                                (eligible || group.previouslyEligible) &&
                                 !!value &&
                                 !teamFoldersToConfirm(value, workspace.id)),
                           )}
+                          disableWorkspaceOptions={!canGrantGroup}
                           forceWorkspacePicker
                           onSelect={(selected, workspace) => {
                             if (exactSaved) {
@@ -496,12 +501,26 @@ function AccountSessionFolders({
                             }
                           }}
                         />
+                      ) : unavailableReason ? (
+                        <Tooltip label={unavailableReason}>
+                          <span
+                            tabIndex={0}
+                            aria-description={unavailableReason}
+                            className="type-footnote text-label-secondary"
+                          >
+                            Sync unavailable
+                          </span>
+                        </Tooltip>
+                      ) : (checkFailed || incomplete) && !discoveryChecking ? (
+                        <div className="flex flex-wrap items-center justify-end gap-1 type-footnote text-label-secondary">
+                          <span role="status">Could not check folder.</span>
+                          <PushButton onClick={() => void cloud.retryFolderScope()}>
+                            Retry
+                          </PushButton>
+                        </div>
                       ) : (
-                        <span
-                          role={checking ? "status" : undefined}
-                          className="type-footnote text-label-secondary"
-                        >
-                          {checking ? "Checking…" : "Sync unavailable"}
+                        <span role="status" className="type-footnote text-label-secondary">
+                          Checking…
                         </span>
                       )}
                     </div>
@@ -660,11 +679,19 @@ function AccountSessionFolders({
         {rows.length === 0 && local.scanRoots.length === 0 && remaining.length === 0 && (
           <div className="flex flex-wrap items-center gap-2 px-3 py-2">
             <p role="status" className="type-footnote text-label-secondary">
-              {local.scanning || projects?.loading
+              {local.scanning || discoveryChecking
                 ? "Checking folders…"
-                : "No session folders found."}
+                : canRetryCheck
+                  ? "Could not check session folders."
+                  : "No session folders found."}
             </p>
+            {canRetryCheck && !local.scanning && (
+              <PushButton onClick={() => void cloud.retryFolderScope()}>
+                Retry folder check
+              </PushButton>
+            )}
             {value?.cloud.captureEnabled &&
+              !checkFailed &&
               !value.cloud.setupError &&
               !value.error &&
               projects?.loaded &&

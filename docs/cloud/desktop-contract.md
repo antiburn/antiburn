@@ -144,7 +144,8 @@ Desktop requires the token and session bindings to match before it saves a
 refresh credential. A changed grant, account, scope, or fixed deadline
 cannot restore the saved connection. Settings compares the signed-in grant with the four actions this release requires.
 If any are missing, Settings shows one **Update device access** button, regardless
-of workspace or role. If all are present, Settings shows no update prompt.
+of workspace or role. Onboarding does not ask for an access update. If all
+actions are present, Settings shows no update prompt.
 Desktop asks the same account to approve the union of its existing actions and
 all required actions. This preserves existing actions, including unknown ones.
 The CLI uses this same connection. It does not start browser approval.
@@ -450,7 +451,10 @@ Until confirmation, an existing saved policy stays unchanged.
 
 Settings reads more folder pages in the background. It keeps verified choices
 usable while later pages load or retry. A later page failure does not replace
-verified choices with an error. Discovery does not save or expand folder approval.
+verified choices with an error. During a partial refresh, the folder keeps its
+destination picker and saved selection. A folder without verified evidence
+shows **Checking…** or a check error with **Retry**. A previous listing cannot
+approve a new destination. Local scanning does not require Cloud eligibility.
 
 After initial consent, Settings shows the saved folder rules. Turning off a
 group removes its folder or repository rule immediately. Adding a folder does not grant

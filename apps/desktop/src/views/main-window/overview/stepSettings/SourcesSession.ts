@@ -85,6 +85,12 @@ export class SourcesSession {
     scanning: true,
   }
 
+  private readonly onFoldersRefreshed: (() => void) | undefined
+
+  constructor(onFoldersRefreshed?: () => void) {
+    this.onFoldersRefreshed = onFoldersRefreshed
+  }
+
   getSnapshot = (): SourcesSnapshot => this.snapshot
 
   subscribe = (listener: () => void): (() => void) => {
@@ -108,6 +114,7 @@ export class SourcesSession {
     await refreshRepositories().catch(() => [])
     try {
       await this.readFolders()
+      this.onFoldersRefreshed?.()
     } catch {
       this.update({ folderError: "Could not refresh scan folders. Try again." })
     } finally {

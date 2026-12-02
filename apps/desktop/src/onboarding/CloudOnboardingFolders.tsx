@@ -204,6 +204,7 @@ export function CloudFolderSyncControl({
   needsWorkspaceChoice = false,
   keepWorkspacePicker = false,
   forceWorkspacePicker = false,
+  disableWorkspaceOptions = false,
   selectedWorkspaceLabel,
   onSelect,
 }: {
@@ -223,6 +224,8 @@ export function CloudFolderSyncControl({
   /** Keep a staged change editable when a workspace disappears from the list. */
   keepWorkspacePicker?: boolean
   forceWorkspacePicker?: boolean
+  /** Keep destinations visible while their folder evidence needs a fresh check. */
+  disableWorkspaceOptions?: boolean
   selectedWorkspaceLabel?: string | undefined
   onSelect: (selected: boolean, destination?: string) => void
 }) {
@@ -257,6 +260,7 @@ export function CloudFolderSyncControl({
       ...(workspaces?.map((workspace) => ({
         id: workspace.id,
         label: cloudFolderDestinationLabel(workspace),
+        disabled: disableWorkspaceOptions,
       })) ?? []),
     ]
     const selectedLabel = options.find(({ id }) => id === value)?.label
@@ -275,12 +279,19 @@ export function CloudFolderSyncControl({
         onChange={(event) => {
           const target = event.currentTarget.value
           if (target === "") onSelect(false)
-          else if (workspaces?.some((workspace) => workspace.id === target))
+          else if (
+            !disableWorkspaceOptions &&
+            workspaces?.some((workspace) => workspace.id === target)
+          )
             onSelect(true, target)
         }}
       >
         {options.map((option) => (
-          <option key={option.id} value={option.id} disabled={"disabled" in option}>
+          <option
+            key={option.id}
+            value={option.id}
+            disabled={"disabled" in option && option.disabled}
+          >
             {option.label}
           </option>
         ))}

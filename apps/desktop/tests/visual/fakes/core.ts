@@ -745,7 +745,7 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
         const { name, path } = unifiedSettingsRepository()
         return [
           {
-            key: "fixture-repo",
+            key: "fixture-local-repo",
             repoName: name,
             fullName: `fixture/${name}`,
             status: "ready",
