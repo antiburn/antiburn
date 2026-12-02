@@ -1029,8 +1029,18 @@ fn workspace_request(args: &[&str], body: &Value, target: &str) -> Value {
 
 #[test]
 fn readable_workspaces_uses_the_broker_and_preserves_paging_metadata() {
-    let default: Value =
+    let example: Value =
         serde_json::from_str(include_str!("fixtures/readable-workspaces.json")).unwrap();
+    assert_eq!(
+        workspace_request(
+            &["workspaces", "--limit", "1"],
+            &example,
+            "/v1/me/workspaces?page%5Bsize%5D=1"
+        ),
+        example
+    );
+    let mut default = example;
+    default["page"]["size"] = json!(10);
     let path = "/v1/me/workspaces?page%5Bsize%5D=10";
     assert_eq!(workspace_request(&["workspaces"], &default, path), default);
     let mut first = default.clone();
