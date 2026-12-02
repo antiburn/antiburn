@@ -1333,33 +1333,36 @@ fn workspace_on_a_local_get_is_rejected_before_loading_the_profile() {
 #[test]
 fn a_list_hit_selects_the_document_and_revision_used_for_a_citation() {
     // Metadata listing is a separate client. The CLI accepts the returned identifiers.
-    let list = json!({"workspace_id":WORKSPACE,"items":[{"session_id":SESSION,"title":"Display title","revision":REVISION}],"page":{"next_cursor":null}});
-    let hit = &list["items"][0];
-    let mut body = document(SESSION, "Quoted synthetic evidence.");
-    body["title"] = hit["title"].clone();
-    body["document"]["header"]["title"] = json!("Recorded title");
-    let (origin, server) = serve(http("200 OK", &body.to_string()));
-    let result = read_success(Fixture::new(&origin).run(&[
-        "get",
-        hit["session_id"].as_str().unwrap(),
-        "--source",
-        "cloud",
-        "--workspace",
-        list["workspace_id"].as_str().unwrap(),
-        "--matched-revision",
-        hit["revision"].as_str().unwrap(),
-    ]));
-    assert_cloud_request(
-        server,
-        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document"),
-    );
-    assert_eq!(result["revision"], REVISION);
-    assert_eq!(result["session_id"], SESSION);
-    assert_eq!(result["title"], "Display title");
-    assert_eq!(result["document"]["header"]["title"], "Recorded title");
-    let message = &result["document"]["messages"][0];
-    assert_eq!(message["id"], "message:1");
-    assert_eq!(message["parts"][0]["text"], "Quoted synthetic evidence.");
+    let list_path = format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions");
+    for title in [Some("Display title"), None] {
+        let list = json!({"items":[{"session_id":SESSION,"title":title,"revision":REVISION}]});
+        let hit = &list["items"][0];
+        let mut body = document(SESSION, "Quoted synthetic evidence.");
+        if let Some(title) = title {
+            body["title"] = json!(title);
+        }
+        body["document"]["header"]["title"] = json!("Recorded title");
+        let (origin, server) = serve(http("200 OK", &body.to_string()));
+        let result = read_success(Fixture::new(&origin).run(&[
+            "get",
+            hit["session_id"].as_str().unwrap(),
+            "--source",
+            "cloud",
+            "--workspace",
+            WORKSPACE,
+            "--matched-revision",
+            hit["revision"].as_str().unwrap(),
+        ]));
+        assert_cloud_request(server, &format!("{list_path}/{SESSION}/document"));
+        assert_eq!(result["revision"], REVISION);
+        assert_eq!(result["session_id"], SESSION);
+        assert_eq!(result.get("title").and_then(Value::as_str), title);
+        assert_eq!(result["document"]["header"]["title"], "Recorded title");
+        let message = &result["document"]["messages"][0];
+        assert_eq!(message["id"], "message:1");
+        assert_eq!(message["parts"][0]["id"], "part:1");
+        assert_eq!(message["parts"][0]["text"], "Quoted synthetic evidence.");
+    }
 }
 
 #[test]
