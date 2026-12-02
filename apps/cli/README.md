@@ -232,24 +232,29 @@ antiburn search "example migration" --source cloud --limit 10 --json
 antiburn search "example migration" --source all --limit 10 --json
 ```
 
-Cloud search reads metadata only. It accepts queries up to 200 UTF-8 bytes and limits
-of 1 to 50. `--source all` requires both Cloud and the local database. Each match
-contains `cloud`, `local`, or both. The CLI merges a pair only when a local
-accepted capture receipt links the exact source to the Cloud result. A shared
-session ID or title does not prove a match. The CLI checks receipts for Claude
-Code and OpenCode V2. It keeps rows separate for other sources. The `sources`
-object shows which sources responded and whether their results may be
-truncated. The CLI returns an error, without partial results, if a selected
-source fails.
+Cloud search uses `POST /v1/workspaces/{workspace_id}/sessions/search`. It accepts
+up to 200 UTF-8 bytes of search text and page sizes of 1 to 100. The default
+Cloud page size is 10. Keep the same query, workspace and source when passing
+`next_cursor` to `--after`. Cloud-only searches also accept `--before`.
+Combined search returns Cloud hits in server order, then local hits in local
+index order. A search hit contains no receipt that links it to a local session.
+The CLI keeps the two identities separate.
 
-Combined results show local and merged matches first, then Cloud-only matches.
-Each group sorts by latest known time, with unknown times last.
+Use `--workspace` to select a Cloud workspace. `--active-from` includes sessions
+whose last activity is at or after that instant. `--active-before` includes
+sessions whose first activity is before that instant. Both take RFC 3339 times.
+Use one of `--author-id`, `--author-name`, or `--author-email`. If the response
+says `author_filter_applied: false`, do not attribute the results to the named
+person. If a name is ambiguous, use a verified email or an exact account ID.
 
-Use a Cloud match's `cloud.id` to read one session document:
+Open the result in its workspace and check its revision:
 
 ```sh
-antiburn get '<cloud-session-uuid>' --source cloud --json
+antiburn get '<session_id>' --source cloud --workspace '<workspace_id>' --matched-revision '<revision>' --json
 ```
+
+If the revision changed, read the current document without `--matched-revision`,
+locate the evidence again, and cite the revision in that document.
 
 Both sources return the same JSON envelope: `schema_version`, `source`,
 `session_id`, and `document`. A local read also returns `environment_key`.
