@@ -1591,14 +1591,7 @@ fn changing_readers_invalidates_the_cursor_but_does_not_change_the_upload_bindin
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let fixture = Fixture::new(&origin);
     fixture.local_database(&origin);
-    let args = [
-        "search",
-        "sample-one",
-        "--source",
-        "all",
-        "--limit",
-        "1",
-    ];
+    let args = ["search", "sample-one", "--source", "all", "--limit", "1"];
     let page = search_page(
         vec![item(SESSION, "Cloud", Some("scope/sample-one"))],
         1,
