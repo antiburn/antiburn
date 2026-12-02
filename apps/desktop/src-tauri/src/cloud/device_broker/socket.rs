@@ -24,6 +24,7 @@ use tokio::{
 const SOCKET_NAME: &str = "cloud-device.sock";
 const OWNER_FILE: &str = ".cloud-device.lock";
 const REQUEST: &[u8] = b"device-read-session-v1\n";
+const AUTHOR_REQUEST: &[u8; REQUEST.len()] = b"device-read-authors-v1\n";
 const MEMBER_REQUEST: &[u8; REQUEST.len()] = b"device-read-members-v1\n";
 const UNAVAILABLE: &[u8] = b"{\"status\":\"unavailable\"}\n";
 const MAX_RESPONSE: usize = 32 * 1024;
@@ -35,6 +36,10 @@ const SESSION_DEADLINE: Duration = Duration::from_secs(50);
 pub(super) enum BrokerReply {
     Connected(DeviceSession),
     UpdateRequired,
+    SignedOut,
+    ReauthRequired,
+    AccessDenied,
+    TemporarilyUnavailable,
 }
 
 /// Private wire fields. The access token is read-only. Never log it or send it
@@ -157,6 +162,7 @@ async fn reply<Session>(
     }
     let scope = match request.as_slice() {
         REQUEST => Some(ReadScope::Sessions),
+        bytes if bytes == AUTHOR_REQUEST => Some(ReadScope::AuthorSearch),
         bytes if bytes == MEMBER_REQUEST => Some(ReadScope::Members),
         _ => None,
     };
@@ -166,6 +172,10 @@ async fn reply<Session>(
         && let Some(bytes) = match session {
             BrokerReply::Connected(claim) => encode(&claim),
             BrokerReply::UpdateRequired => Some(b"{\"status\":\"update_required\"}\n".to_vec()),
+            BrokerReply::ReauthRequired => Some(b"{\"status\":\"reauth_required\"}\n".to_vec()),
+            BrokerReply::SignedOut => Some(b"{\"status\":\"not_connected\"}\n".to_vec()),
+            BrokerReply::AccessDenied => Some(b"{\"status\":\"access_denied\"}\n".to_vec()),
+            BrokerReply::TemporarilyUnavailable => Some(UNAVAILABLE.to_vec()),
         } {
         Some((generation, bytes))
     } else {

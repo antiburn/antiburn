@@ -204,7 +204,11 @@ pub(crate) async fn search(args: SearchArgs, config: Config) -> Result<SessionOu
         Some(SearchMode::Local) => local_search(query, args.limit, config).await?,
         #[cfg(feature = "cloud")]
         Some(mode) => {
-            let client = cloud_client(&config).await?;
+            let client = if filters.has_author() {
+                cloud::CloudClient::connect_author_search(&config).await?
+            } else {
+                cloud_client(&config).await?
+            };
             let workspace_id = args.workspace.unwrap_or_else(|| client.workspace_id());
             cloud::search(
                 mode,

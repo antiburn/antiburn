@@ -81,7 +81,17 @@ impl Fixture {
     }
 
     fn run_with_broker(command: &mut Command, data: &Path, body: Value) -> Output {
-        Self::run_with_scope(command, data, body, "device-read-session-v1\n")
+        let request = if command.get_args().any(|arg| {
+            matches!(
+                arg.to_str(),
+                Some("--author-name" | "--author-id" | "--author-email")
+            )
+        }) {
+            "device-read-authors-v1\n"
+        } else {
+            "device-read-session-v1\n"
+        };
+        Self::run_with_scope(command, data, body, request)
     }
 
     fn run_with_scope(
@@ -1897,6 +1907,26 @@ fn member_directory_rejects_conflicting_or_unsupported_options_before_connecting
                 .code(),
             Some(2)
         );
+    }
+}
+
+#[test]
+fn member_broker_reports_denial_disconnection_and_transient_failure_separately() {
+    let fixture = Fixture::new("http://127.0.0.1");
+    for (status, expected) in [
+        ("not_connected", "not_connected:"),
+        ("unavailable", "temporarily_unavailable:"),
+        ("access_denied", "access_denied:"),
+    ] {
+        let output = Fixture::run_with_scope(
+            fixture
+                .command()
+                .args(["members", "--workspace", WORKSPACE, "--json"]),
+            &fixture.root.path().join("ai.antiburn.desktop"),
+            json!({"status":status}),
+            "device-read-members-v1\n",
+        );
+        assert_private_error(output, expected);
     }
 }
 

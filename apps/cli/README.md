@@ -213,6 +213,20 @@ Without `--limit`, the page size is 10. Each item has a `workspace_id`, `display
 one direction per request. `--include-total` requests `page.total_count` as a
 decimal string. A failed request writes an error to stderr and no page to stdout.
 
+To look up active members of a Team workspace, use its ID from `workspaces`:
+
+```sh
+antiburn members --workspace '<workspace_id>' --name-prefix 'Alex' --limit 10 --json
+```
+
+Team owners and admins can browse without a filter, search by name prefix, or use
+`--email` for an exact verified email. The response contains user IDs and display
+names, not email addresses. Use `--after` or `--before` with the returned cursor.
+The command uses the same Desktop grant as session search, but requests only
+`members:read`. If the CLI reports `approval_required`, open Antiburn Desktop
+Settings, choose **Update device access**, and retry. Approval does not change
+your Team role.
+
 Cloud reads default to the account's Personal workspace. To select another
 workspace you can access, set `cloud.workspace_id` in the CLI configuration:
 

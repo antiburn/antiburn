@@ -22,10 +22,10 @@ pub(crate) use search::{CloudSession, SearchRequest, SessionFilters, search};
 
 /// Shown when no signed-in Cloud device is available or the access token is rejected.
 pub(crate) const SIGNED_OUT: &str =
-    "not signed in to Cloud; sign in to Antiburn Desktop and try again";
+    "not_connected: not signed in to Cloud; sign in to Antiburn Desktop and try again";
 
 pub(crate) const UPDATE_REQUIRED: &str =
-    "Open Antiburn Desktop Settings, choose Update device access, then retry.";
+    "approval_required: Open Antiburn Desktop Settings, choose Update device access, then retry.";
 
 pub(crate) const ACCESS_DENIED: &str = "Cloud access denied";
 
@@ -44,6 +44,12 @@ impl CloudClient {
     /// Load the app's current access proof. Absence means Cloud is not available.
     pub(crate) async fn connect(config: &Config) -> Result<Option<Self>, String> {
         Self::connect_for(config, device::ReadScope::Sessions).await
+    }
+
+    pub(crate) async fn connect_author_search(config: &Config) -> Result<Self, String> {
+        Self::connect_for(config, device::ReadScope::AuthorSearch)
+            .await?
+            .ok_or_else(|| SIGNED_OUT.into())
     }
 
     async fn connect_for(

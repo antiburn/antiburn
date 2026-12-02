@@ -40,7 +40,7 @@ struct Page {
 pub(crate) async fn list(args: WorkspacesArgs, config: &Config) -> Result<String, String> {
     let client = CloudClient::connect(config)
         .await?
-        .ok_or("connect Antiburn Desktop to Cloud to use this command")?;
+        .ok_or(super::SIGNED_OUT)?;
     let mut url = client.origin.clone();
     url.set_path("/v1/me/workspaces");
     {

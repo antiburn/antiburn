@@ -41,50 +41,52 @@ fn server_with_reply(reply: Option<(u16, &str)>) -> (Config, JoinHandle<Request>
     config.workspaces = origin.join("v1/captures/destinations").unwrap();
     config.revocation = origin.join("v1/devices/grants/current/revoke").unwrap();
     let reply = reply.map(|(status, body)| (status, body.to_owned()));
-    let worker = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        let mut bytes = Vec::new();
-        while !bytes.ends_with(b"\r\n\r\n") {
-            assert!(bytes.len() < 16_384);
-            let mut byte = [0];
-            stream.read_exact(&mut byte).unwrap();
-            bytes.push(byte[0]);
-        }
-        let text = String::from_utf8(bytes).unwrap();
-        let mut lines = text.split("\r\n");
-        let line = lines.next().unwrap().to_owned();
-        let headers = lines
-            .filter(|line| !line.is_empty())
-            .map(|line| {
-                let (key, value) = line.split_once(':').unwrap();
-                (key.to_ascii_lowercase(), value.trim().to_owned())
-            })
-            .collect::<Vec<_>>();
-        let length = headers
-            .iter()
-            .find(|(key, _)| key == "content-length")
-            .map_or(0, |(_, value)| value.parse::<usize>().unwrap());
-        assert!(length < 16_384);
-        let mut request_body = vec![0; length];
-        stream.read_exact(&mut request_body).unwrap();
-        if let Some((status, body)) = reply {
-            write!(
+    let worker = std::thread::spawn(move || serve_one(&listener, reply));
+    (config, worker)
+}
+
+pub(super) fn serve_one(listener: &TcpListener, reply: Option<(u16, String)>) -> Request {
+    let (mut stream, _) = listener.accept().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut bytes = Vec::new();
+    while !bytes.ends_with(b"\r\n\r\n") {
+        assert!(bytes.len() < 16_384);
+        let mut byte = [0];
+        stream.read_exact(&mut byte).unwrap();
+        bytes.push(byte[0]);
+    }
+    let text = String::from_utf8(bytes).unwrap();
+    let mut lines = text.split("\r\n");
+    let line = lines.next().unwrap().to_owned();
+    let headers = lines
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let (key, value) = line.split_once(':').unwrap();
+            (key.to_ascii_lowercase(), value.trim().to_owned())
+        })
+        .collect::<Vec<_>>();
+    let length = headers
+        .iter()
+        .find(|(key, _)| key == "content-length")
+        .map_or(0, |(_, value)| value.parse::<usize>().unwrap());
+    assert!(length < 16_384);
+    let mut request_body = vec![0; length];
+    stream.read_exact(&mut request_body).unwrap();
+    if let Some((status, body)) = reply {
+        write!(
                 stream,
                 "HTTP/1.1 {status} Synthetic\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             )
             .unwrap();
-        }
-        Request {
-            line,
-            headers,
-            body: request_body,
-        }
-    });
-    (config, worker)
+    }
+    Request {
+        line,
+        headers,
+        body: request_body,
+    }
 }
 
 #[test]

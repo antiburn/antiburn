@@ -7,6 +7,7 @@ use crate::config::Config;
 
 pub(super) enum ReadScope {
     Sessions,
+    AuthorSearch,
     Members,
 }
 
@@ -15,15 +16,18 @@ pub(super) enum ReadScope {
 #[serde(untagged)]
 enum DeviceReply {
     Connected(Connection),
-    Unavailable { status: Unavailable },
+    Unavailable { status: BrokerStatus },
 }
 
 #[cfg(unix)]
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Unavailable {
+enum BrokerStatus {
     Unavailable,
     UpdateRequired,
+    NotConnected,
+    ReauthRequired,
+    AccessDenied,
 }
 
 /// Read-only proof. The app alone owns the full connection and token rotation.
@@ -88,6 +92,7 @@ pub(super) async fn current(
         stream
             .write_all(match scope {
                 ReadScope::Sessions => b"device-read-session-v1\n",
+                ReadScope::AuthorSearch => b"device-read-authors-v1\n",
                 ReadScope::Members => b"device-read-members-v1\n",
             })
             .await
@@ -104,11 +109,22 @@ pub(super) async fn current(
         match serde_json::from_slice(&reply).map_err(|_| unavailable)? {
             DeviceReply::Connected(connection) => Ok(Some(connection)),
             DeviceReply::Unavailable {
-                status: Unavailable::UpdateRequired,
+                status: BrokerStatus::UpdateRequired,
             } => Err(super::UPDATE_REQUIRED.into()),
             DeviceReply::Unavailable {
-                status: Unavailable::Unavailable,
+                status: BrokerStatus::ReauthRequired,
+            } => Err(super::SIGNED_OUT.into()),
+            DeviceReply::Unavailable {
+                status: BrokerStatus::NotConnected,
             } => Ok(None),
+            DeviceReply::Unavailable {
+                status: BrokerStatus::Unavailable,
+            } => Err(
+                "temporarily_unavailable: Desktop could not verify Cloud access; try again".into(),
+            ),
+            DeviceReply::Unavailable {
+                status: BrokerStatus::AccessDenied,
+            } => Err("access_denied: Cloud access denied".into()),
         }
     })
     .await

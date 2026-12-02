@@ -13,6 +13,7 @@ use socket::{BrokerReply, DeviceSession};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ReadScope {
     Sessions,
+    AuthorSearch,
     Members,
 }
 
@@ -60,30 +61,94 @@ async fn load_session(app: tauri::AppHandle, scope: ReadScope) -> Option<(u64, B
         let mut engine = SharedEngine::new(&controller.engine, generation);
         let current = || account_generation(&app) == generation;
 
-        let result = engine.cli_device_session(scope, &current);
-        engine
-            .with_engine(|engine| {
-                emit_snapshot(&app, snapshot(&app, engine));
-                if !current() || engine.generation != generation {
-                    return None;
-                }
-                let session = engine.session()?;
-                if !scope.actions().iter().all(|&action| session.allows(action)) {
-                    return Some((generation, BrokerReply::UpdateRequired));
-                }
-                let (origin, read_token, personal_workspace_id) = result.ok()?;
-                Some((
-                    generation,
-                    BrokerReply::Connected(DeviceSession {
-                        origin,
-                        read_token,
-                        personal_workspace_id,
-                    }),
-                ))
-            })
-            .map_err(|_| "Cloud is unavailable.".to_string())
+        read_reply(&mut engine, generation, scope, &current, |engine| {
+            emit_snapshot(&app, snapshot(&app, engine));
+        })
+        .map_err(|_| "Cloud is unavailable.".to_string())
     })
     .await
     .ok()
     .flatten()
+}
+
+/// Bind both successful tokens and errors to the connection that requested them.
+fn read_reply(
+    engine: &mut SharedEngine<'_>,
+    generation: u64,
+    scope: ReadScope,
+    current: &dyn Fn() -> bool,
+    notify: impl FnOnce(&super::engine::Engine),
+) -> Result<Option<(u64, BrokerReply)>, super::auth::Failure> {
+    let result = engine.cli_device_session(scope, current);
+    engine.with_engine(|engine| {
+        notify(engine);
+        if !current() || engine.generation != generation {
+            return None;
+        }
+        use super::auth::Failure;
+        let reply = match result {
+            Ok((origin, read_token, personal_workspace_id)) => {
+                BrokerReply::Connected(DeviceSession {
+                    origin,
+                    read_token,
+                    personal_workspace_id,
+                })
+            }
+            Err(Failure::Unavailable)
+                if engine.session().is_some_and(|session| {
+                    !scope.actions().iter().all(|&action| session.allows(action))
+                }) =>
+            {
+                BrokerReply::UpdateRequired
+            }
+            Err(Failure::ReauthRequired)
+                if matches!(
+                    engine.status,
+                    super::AuthStatus::SignedOut | super::AuthStatus::Idle
+                ) =>
+            {
+                BrokerReply::SignedOut
+            }
+            Err(Failure::ReauthRequired) => BrokerReply::ReauthRequired,
+            Err(Failure::Rejected) => BrokerReply::AccessDenied,
+            Err(_) => BrokerReply::TemporarilyUnavailable,
+        };
+        Some((generation, reply))
+    })
+}
+
+#[cfg(all(test, debug_assertions))]
+pub(super) fn serve_test_engine(
+    directory: &std::path::Path,
+    engine: super::engine::Engine,
+) -> tokio::task::JoinHandle<()> {
+    let (listener, lock) = socket::bind(directory).unwrap();
+    let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+    let generation = engine.generation;
+    let engine = std::sync::Arc::new(std::sync::Mutex::new(engine));
+    tokio::spawn(async move {
+        let _lock = lock;
+        socket::serve(
+            listener,
+            move |scope| {
+                let engine = engine.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        read_reply(
+                            &mut SharedEngine::new(&engine, generation),
+                            generation,
+                            scope,
+                            &|| true,
+                            |_| (),
+                        )
+                        .unwrap()
+                    })
+                    .await
+                    .unwrap()
+                }
+            },
+            move |current| generation == current,
+        )
+        .await;
+    })
 }

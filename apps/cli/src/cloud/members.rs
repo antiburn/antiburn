@@ -52,7 +52,7 @@ struct Page {
 pub(crate) async fn list(args: MembersArgs, config: &Config) -> Result<String, String> {
     let client = CloudClient::connect_for(config, ReadScope::Members)
         .await?
-        .ok_or("Desktop member directory access is unavailable")?;
+        .ok_or(super::SIGNED_OUT)?;
     let mut url = client.origin.clone();
     url.set_path(&format!("/v1/workspaces/{}/members/search", args.workspace));
     let page = (args.limit.is_some() || args.after.is_some() || args.before.is_some()).then_some(

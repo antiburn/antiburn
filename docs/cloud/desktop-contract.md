@@ -237,7 +237,10 @@ device connection from a running Antiburn Desktop app. The app owns sign-in
 and refresh. Desktop requests a read-only token with `POST
 /v1/devices/grants/current/token`. It sends the device bearer and a JSON body
 with a nonempty `scope`. For session commands it requests `sessions:list
-sessions:read`; for member lookup it requests `members:read`. Desktop checks
+sessions:read`. Author-filtered search also requests `members:read` if the parent
+grant has it. Cloud checks directory permission when it handles the search.
+Without that permission it can return ordinary hits with `author_filter_applied: false`.
+Member lookup requests only `members:read`. Desktop checks
 that the response contains a distinct access token and exactly the requested
 actions. It sends no cookies or `Origin` header.
 The read token cannot upload or claim membership. It expires with the original
@@ -259,6 +262,7 @@ folder selections or workspace roles.
 
 | Request | Device scope | Response |
 | --- | --- | --- |
+| `POST /v1/workspaces/{workspace_id}/members/search` | `members:read` | Active user IDs, display names, and page cursors for an authorized Team owner or admin |
 | `POST /v1/workspaces/{workspace_id}/sessions/search` with JSON filters and paging | `sessions:list` and `sessions:read` | Session metadata with `items` and `page.next_cursor` |
 | `GET /v1/workspaces/{workspace_id}/sessions/{session_id}/document` | `sessions:read` | One projected document with `schema_version`, `source`, `workspace_id`, `session_id`, `revision`, and `stale` |
 

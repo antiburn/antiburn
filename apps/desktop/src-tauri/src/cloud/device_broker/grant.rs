@@ -4,7 +4,7 @@
 //! refresh, and `capture:write` on the shared grant never authorizes CLI writes.
 
 use super::{AccessRequest, Engine, RequestAuthority, SharedEngine};
-use crate::cloud::auth::{self, Config, DeviceAction, Failure, WorkspaceKind};
+use crate::cloud::auth::{self, DeviceAction, Failure, WorkspaceKind};
 use crate::cloud::{AuthStatus, device_broker::ReadScope};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,9 @@ type DeviceGrant = (String, String, String);
 impl ReadScope {
     pub(in crate::cloud) fn actions(self) -> &'static [DeviceAction] {
         match self {
-            Self::Sessions => &[DeviceAction::SessionList, DeviceAction::SessionRead],
+            Self::Sessions | Self::AuthorSearch => {
+                &[DeviceAction::SessionList, DeviceAction::SessionRead]
+            }
             Self::Members => &[DeviceAction::MembersRead],
         }
     }
@@ -81,7 +83,7 @@ impl Engine {
         current: &dyn Fn() -> bool,
     ) -> Result<DeviceGrant, Failure> {
         let request = self.cli_access(scope, current)?;
-        let result = delegated_token(&request.config, &request.access.token, scope);
+        let result = delegated_token(&request, scope);
         self.finish_cli_device_session(&request, current, result)
     }
 }
@@ -106,7 +108,7 @@ impl SharedEngine<'_> {
         if !current() {
             return Err(Failure::Cancelled);
         }
-        let result = delegated_token(&request.config, &request.access.token, scope);
+        let result = delegated_token(&request, scope);
         self.with_engine_mut(|engine| engine.finish_cli_device_session(&request, current, result))?
     }
 }
@@ -120,12 +122,20 @@ fn cli_scope_present(session: &auth::Session, required: &[DeviceAction]) -> bool
 /// CLI-only scope set, require an exact `scope` echo, and reject unusable
 /// replies. The child cannot mint or refresh; no fallback, no automatic
 /// upgrade, no read/write class split.
-fn delegated_token(config: &Config, access: &str, scope: ReadScope) -> Result<String, Failure> {
-    let requested: std::collections::BTreeSet<&str> = scope
+fn delegated_token(request: &AccessRequest, scope: ReadScope) -> Result<String, Failure> {
+    let config = &request.config;
+    let access = request.access.token.as_str();
+    let mut requested: std::collections::BTreeSet<&str> = scope
         .actions()
         .iter()
         .map(|&action| action.name())
         .collect();
+    // A parent without directory access can still search. Cloud decides whether
+    // the requested author filter applies in the selected workspace.
+    if scope == ReadScope::AuthorSearch && request.access.session.allows(DeviceAction::MembersRead)
+    {
+        requested.insert(DeviceAction::MembersRead.name());
+    }
     let scope_field = requested.iter().copied().collect::<Vec<_>>().join(" ");
     let url = config
         .session
@@ -146,7 +156,8 @@ fn delegated_token(config: &Config, access: &str, scope: ReadScope) -> Result<St
     match response.status() {
         StatusCode::OK => {}
         StatusCode::UNAUTHORIZED => return Err(Failure::ReauthRequired),
-        StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => return Err(Failure::Unavailable),
+        StatusCode::FORBIDDEN => return Err(Failure::Rejected),
+        StatusCode::NOT_FOUND => return Err(Failure::Unavailable),
         _ => return Err(Failure::Offline),
     }
     #[derive(Deserialize)]
