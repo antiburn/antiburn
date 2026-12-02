@@ -44,9 +44,15 @@ antiburn get '<session_id>' --source local --agent '<agent>' --environment '<env
 
 Cloud search requires a Cloud-enabled build and an active Antiburn device connection. Use `cloud.workspace_id`, `cloud.session_id`, and `cloud.revision` from the same result. Do not substitute local content for a failed Cloud read.
 
+List readable workspaces and choose the workspace the requester means. Follow the next cursor if needed:
+
 ```sh
+antiburn workspaces --json
+antiburn search 'invoice retry' --source cloud --workspace '<workspace_id>' --json
 antiburn get '<session_id>' --source cloud --workspace '<workspace_id>' --matched-revision '<revision>' --json
 ```
+
+Replace each placeholder with a value from the preceding output. Read `document.messages` and find the part that supports the answer. For example, if message `m2`, part `p4` records a passing retry test, cite the workspace, session, revision, `m2`, and `p4`. Use the actual message and part IDs.
 
 If the revision changed, read the current document and find the evidence again.
 For a team question, select the workspace and use Cloud search. Use local midnight

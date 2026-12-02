@@ -1169,15 +1169,22 @@ fn scoped_author_activity_and_reverse_page_use_the_search_wire_contract() {
             "--author-name",
             "Robin Vale",
             "--before",
-            "x+/=",
+            "-x+/=",
             "--limit",
             "100",
         ],
-        json!({"q":"suply","filter":{"active_from":"2026-11-20T00:00:00Z","active_before":"2026-11-21T00:00:00Z","author":{"name":"Robin Vale"}},"page":{"before":"x+/=","size":100}}),
+        json!({"q":"suply","filter":{"active_from":"2026-11-20T00:00:00Z","active_before":"2026-11-21T00:00:00Z","author":{"name":"Robin Vale"}},"page":{"before":"-x+/=","size":100}}),
         search_page(vec![row.clone()], 100, None),
     );
     assert_eq!(response["author_filter_applied"], false);
     assert_eq!(response["sessions"][0]["cloud"], row);
+    expect_search(
+        &listener,
+        &fixture,
+        &["search", "--source", "cloud", "--after", "-next"],
+        json!({"page":{"after":"-next"}}),
+        search_page(vec![], 10, None),
+    );
     for (flag, key, value) in [
         ("--author-id", "id", OTHER),
         ("--author-email", "email", "robin@example.test"),
