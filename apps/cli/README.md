@@ -247,10 +247,13 @@ database path. Other sources, copies with a different path, and missing or
 ambiguous bindings stay separate. The upload binding does not prove that the
 local contents match the current Cloud revision.
 
-A combined continuation rechecks pages that previously returned a pair. If a
-pair disappears or its revision changes, start the search again. If more than
-32 pages contain pairs, narrow the search. No match key or source path appears
-in a result or continuation.
+Combined search pairs rows only when the whole Cloud result fits on the first
+page. A later page can contain another session with the same source key.
+For a multi-page Cloud result, the CLI returns every Cloud row and then the
+local rows separately. Each continuation makes one authorized search request.
+If an earlier one-page pair loses visibility or its revision changes, start a
+new search. A local continuation references a row in the local database. It
+does not encode its session ID or source path.
 
 Use `--workspace` to select a Cloud workspace. `--active-from` includes sessions
 whose last activity is at or after that instant. `--active-before` includes

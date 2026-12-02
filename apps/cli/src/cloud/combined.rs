@@ -1,4 +1,4 @@
-//! Recheck only Cloud pages on which this traversal emitted a proved pair.
+//! Pair only a complete one-page Cloud result. A later Cloud page can repeat a source key.
 //! Cursors contain page coordinates and a checksum, never local paths or source keys.
 use std::collections::{HashMap, HashSet};
 
@@ -15,34 +15,58 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 const STALE: &str = "the combined search changed; start a new search";
-pub(super) const MAX_PAGES: usize = 32;
+/// A row reference resolves only in the local database. Detect a deleted, reused,
+/// or reordered row before using its current identity as a keyset position.
+#[derive(Deserialize, Serialize)]
+pub(super) struct LocalReference(i64, String);
 
-#[derive(Clone, Deserialize, Serialize)]
+impl LocalReference {
+    fn for_position(db: &rusqlite::Connection, position: &LocalPosition) -> Result<Self, String> {
+        let rowid = db
+            .query_row(
+                "SELECT rowid FROM session WHERE environment_key=?1 AND agent=?2 AND session_id=?3",
+                rusqlite::params![position.1, position.2, position.3],
+                |row| row.get(0),
+            )
+            .map_err(|_| STALE)?;
+        Ok(Self(rowid, position_checksum(position)?))
+    }
+
+    fn resolve(self, db: &rusqlite::Connection) -> Result<LocalPosition, String> {
+        let position = db.query_row("SELECT updated_at_epoch,environment_key,agent,session_id FROM session WHERE rowid=?1", [self.0], |row| Ok(LocalPosition(row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).map_err(|_| STALE)?;
+        if position_checksum(&position)? != self.1 {
+            return Err(STALE.into());
+        }
+        Ok(position)
+    }
+}
+
+fn position_checksum(position: &LocalPosition) -> Result<String, String> {
+    Ok(URL_SAFE_NO_PAD.encode(Sha256::digest(
+        serde_json::to_vec(position).map_err(|_| STALE)?,
+    )))
+}
+
+#[derive(Deserialize, Serialize)]
 pub(super) struct MatchedPage {
-    pub after: Option<String>,
     pub limit: u16,
     checksum: String,
 }
 
-pub(super) struct CloudRows {
-    pub after: Option<String>,
-    pub limit: u16,
-    pub items: Vec<CloudSession>,
-}
-
 pub(super) struct CombinedRows {
     pub sessions: Vec<SessionMatch>,
-    pub history: Vec<MatchedPage>,
+    pub matched: Option<MatchedPage>,
     pub local_truncated: bool,
-    pub local_after: Option<LocalPosition>,
+    pub local_after: Option<LocalReference>,
 }
 
 pub(super) struct Traversal {
-    pub history: Vec<MatchedPage>,
-    pub replay: Vec<CloudRows>,
-    pub current: CloudRows,
-    pub local_after: Option<LocalPosition>,
-    pub include_local: bool,
+    pub matched: Option<MatchedPage>,
+    pub items: Vec<CloudSession>,
+    pub local_after: Option<LocalReference>,
+    pub limit: u16,
+    pub local_phase: bool,
+    pub complete_first_page: bool,
 }
 
 /// Check local hits against accepted bindings in one read-only SQLite snapshot.
@@ -55,69 +79,54 @@ pub(super) fn combine(
     traversal: Traversal,
 ) -> Result<CombinedRows, String> {
     let Traversal {
-        mut history,
-        replay,
-        current,
+        matched,
+        items,
         local_after,
-        include_local,
+        limit,
+        local_phase,
+        complete_first_page,
     } = traversal;
-    let limit = current.limit;
-    if !include_local
-        && history.is_empty()
-        && current.items.iter().all(|row| row.source_key.is_none())
-    {
-        return Ok(CombinedRows {
-            sessions: current
-                .items
-                .into_iter()
-                .map(|cloud| SessionMatch {
-                    local: None,
-                    cloud: Some(cloud),
-                })
-                .collect(),
-            history,
-            local_truncated: true,
-            local_after: None,
-        });
-    }
     let mut conn = search::open_session_database(&config)?;
     let db = conn
         .transaction()
         .map_err(|_| "could not read the local search index")?;
-    let keys: HashSet<_> = replay
-        .iter()
-        .chain([&current])
-        .flat_map(|page| {
-            page.items
-                .iter()
-                .filter_map(|row| row.source_key.as_deref())
-        })
-        .collect();
-    let workspace = workspace.to_string();
-    let matches = local_matches(&db, &query, &workspace, &origin, &keys)
-        .map_err(|_| "could not check local upload bindings")?;
     let mut emitted = HashSet::new();
-    for (saved, page) in history.iter().zip(replay) {
-        let (_, checksum) = pair_rows(page.items, &matches, &mut emitted)?;
-        if checksum.as_deref() != Some(&saved.checksum) {
+    let (mut sessions, matched) = if complete_first_page && (!local_phase || matched.is_some()) {
+        let keys = items
+            .iter()
+            .filter_map(|row| row.source_key.as_deref())
+            .collect();
+        let matches = local_matches(&db, &query, &workspace.to_string(), &origin, &keys)
+            .map_err(|_| "could not check local upload bindings")?;
+        let (rows, checksum) = pair_rows(items, &matches, &mut emitted)?;
+        if let Some(saved) = matched {
+            if checksum.as_ref() != Some(&saved.checksum) {
+                return Err(STALE.into());
+            }
+            (Vec::new(), Some(saved))
+        } else {
+            (
+                rows,
+                checksum.map(|checksum| MatchedPage { limit, checksum }),
+            )
+        }
+    } else {
+        if matched.is_some() {
             return Err(STALE.into());
         }
-    }
-    let (mut sessions, checksum) = pair_rows(current.items, &matches, &mut emitted)?;
-    if let Some(checksum) = checksum {
-        if history.len() >= MAX_PAGES {
-            return Err("too many matched pages; narrow the combined search".into());
-        }
-        history.push(MatchedPage {
-            after: current.after,
-            limit: current.limit,
-            checksum,
-        });
-    }
-    let mut local_truncated = !include_local;
+        let rows = if local_phase {
+            Vec::new()
+        } else {
+            cloud_only(items)
+        };
+        (rows, None)
+    };
+    let mut local_truncated = false;
     let mut last = None;
-    if include_local {
-        let mut after = local_after;
+    {
+        let mut after = local_after
+            .map(|reference| reference.resolve(&db))
+            .transpose()?;
         loop {
             let batch = search::read_sessions(&db, &query, limit, after)
                 .map_err(|_| "could not search the local index")?;
@@ -140,10 +149,26 @@ pub(super) fn combine(
     }
     Ok(CombinedRows {
         sessions,
-        history,
+        matched,
         local_truncated,
-        local_after: last,
+        local_after: if local_truncated {
+            last.as_ref()
+                .map(|p| LocalReference::for_position(&db, p))
+                .transpose()?
+        } else {
+            None
+        },
     })
+}
+
+pub(super) fn cloud_only(items: Vec<CloudSession>) -> Vec<SessionMatch> {
+    items
+        .into_iter()
+        .map(|cloud| SessionMatch {
+            local: None,
+            cloud: Some(cloud),
+        })
+        .collect()
 }
 
 fn local_position(row: &SearchSession) -> LocalPosition {

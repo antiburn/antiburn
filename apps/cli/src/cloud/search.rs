@@ -9,13 +9,12 @@ use uuid::Uuid;
 use crate::{
     cli::SearchMode,
     config::Config,
-    search::LocalPosition,
-    sessions::{SearchResponse, SearchSources, SessionMatch, SourceState},
+    sessions::{SearchResponse, SearchSources, SourceState},
 };
 
 use super::{
     CloudClient, bounded_body,
-    combined::{self, CloudRows, MatchedPage},
+    combined::{self, LocalReference, MatchedPage},
     send,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -120,12 +119,11 @@ struct Page {
 #[derive(Deserialize, Serialize)]
 enum Position {
     Cloud(String),
-    Local(Option<LocalPosition>),
+    Local(Option<LocalReference>),
 }
 
-// Earlier continuations contain only a binding and a position: no pairs were emitted.
 #[derive(Deserialize, Serialize)]
-struct CombinedCursor(String, Position, #[serde(default)] Vec<MatchedPage>);
+struct CombinedCursor(String, Position, Option<MatchedPage>);
 
 fn query_body(request: &SearchRequest) -> Value {
     let mut body = Map::new();
@@ -236,10 +234,10 @@ pub(crate) async fn search(
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    let mut history = Vec::<MatchedPage>::new();
+    let mut matched = None;
     let position = match (combined, request.after.as_deref()) {
         (true, Some(cursor)) => {
-            let CombinedCursor(saved, pos, pages) = serde_json::from_slice(
+            let CombinedCursor(saved, pos, proof) = serde_json::from_slice(
                 &URL_SAFE_NO_PAD
                     .decode(cursor)
                     .map_err(|_| "invalid combined search cursor")?,
@@ -248,20 +246,20 @@ pub(crate) async fn search(
             if saved != binding {
                 return Err("combined search cursor belongs to another search or account".into());
             }
-            if pages.len() > combined::MAX_PAGES
-                || pages.iter().any(|page| !(1..=100).contains(&page.limit))
-            {
+            if proof.as_ref().is_some_and(|page| {
+                !(1..=100).contains(&page.limit) || !matches!(pos, Position::Local(_))
+            }) {
                 return Err("invalid combined search cursor".into());
             }
-            history = pages;
+            matched = proof;
             Some(pos)
         }
         (_, after) => after.map(|cursor| Position::Cloud(cursor.into())),
     };
-    let base_body = body.clone();
+    let fetch_limit = matched.as_ref().map_or(limit, |page| page.limit);
     let mut page = Map::new();
-    if request.limit.is_some() {
-        page.insert("size".into(), json!(limit));
+    if request.limit.is_some() || matched.is_some() {
+        page.insert("size".into(), json!(fetch_limit));
     }
     if let Some(Position::Cloud(cursor)) = &position {
         page.insert("after".into(), json!(cursor));
@@ -272,17 +270,16 @@ pub(crate) async fn search(
     if !page.is_empty() {
         body["page"] = Value::Object(page);
     }
-    let result = fetch_page(&client, request.workspace_id, body, limit).await?;
+    let result = fetch_page(&client, request.workspace_id, body, fetch_limit).await?;
     let previous_cursor = if combined {
         None
     } else {
-        result.page.previous_cursor
+        result.page.previous_cursor.clone()
     };
     let local_phase = matches!(position, Some(Position::Local(_)));
-    let after = match &position {
-        Some(Position::Cloud(cursor)) => Some(cursor.clone()),
-        _ => None,
-    };
+    let complete_first_page = !matches!(position, Some(Position::Cloud(_)))
+        && result.page.next_cursor.is_none()
+        && result.page.previous_cursor.is_none();
     let mut next = if local_phase {
         None
     } else {
@@ -290,41 +287,11 @@ pub(crate) async fn search(
     };
     let cloud_truncated = next.is_some();
     let mut local_truncated = combined;
-    let sessions = if combined {
-        let mut replay = Vec::new();
-        for saved in &history {
-            let items = if saved.after == after && saved.limit == limit {
-                result.items.clone()
-            } else {
-                let mut body = base_body.clone();
-                body["page"] = json!({"size":saved.limit});
-                if let Some(after) = &saved.after {
-                    body["page"]["after"] = json!(after);
-                }
-                fetch_page(&client, request.workspace_id, body, saved.limit)
-                    .await?
-                    .items
-            };
-            replay.push(CloudRows {
-                limit: saved.limit,
-                after: saved.after.clone(),
-                items,
-            });
-        }
-        let current = CloudRows {
-            after,
-            limit,
-            items: if local_phase {
-                Vec::new()
-            } else {
-                result.items
-            },
-        };
+    let sessions = if combined && !cloud_truncated {
         let local_after = match position {
             Some(Position::Local(after)) => after,
             _ => None,
         };
-        let include_local = next.is_none();
         let origin = client.origin.origin().ascii_serialization();
         let rows = tokio::task::spawn_blocking(move || {
             combined::combine(
@@ -333,36 +300,30 @@ pub(crate) async fn search(
                 origin,
                 request.workspace_id,
                 combined::Traversal {
-                    history,
-                    replay,
-                    current,
+                    matched,
+                    items: result.items,
                     local_after,
-                    include_local,
+                    limit,
+                    local_phase,
+                    complete_first_page,
                 },
             )
         })
         .await
         .map_err(|_| "local search task failed")??;
-        history = rows.history;
+        matched = rows.matched;
         local_truncated = rows.local_truncated;
-        if include_local && local_truncated {
+        if local_truncated {
             next = Some(Position::Local(rows.local_after));
         }
         rows.sessions
     } else {
-        result
-            .items
-            .into_iter()
-            .map(|row| SessionMatch {
-                local: None,
-                cloud: Some(row),
-            })
-            .collect()
+        combined::cloud_only(result.items)
     };
     let next_cursor = match next {
         Some(pos) if combined => Some(
             URL_SAFE_NO_PAD.encode(
-                serde_json::to_vec(&CombinedCursor(binding, pos, history))
+                serde_json::to_vec(&CombinedCursor(binding, pos, matched))
                     .map_err(|_| "could not encode search cursor")?,
             ),
         ),

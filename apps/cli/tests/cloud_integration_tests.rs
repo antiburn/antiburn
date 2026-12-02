@@ -1381,66 +1381,65 @@ fn combined_limit_one_skips_only_a_local_identity_on_a_previously_emitted_pair()
 }
 
 #[test]
-fn a_combined_continuation_rechecks_the_paired_page_without_emitting_it_twice() {
+fn duplicate_cloud_keys_on_different_pages_never_hide_an_eligible_row() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let fixture = Fixture::new(&origin);
-    fixture.local_database(&origin);
-    let args = ["search", "sample", "--source", "all", "--limit", "1"];
-    let bound = search_page(
-        vec![item(SESSION, "First", Some("scope/sample-one"))],
-        1,
-        Some("second"),
-    );
-    let first = expect_search(
-        &listener,
-        &fixture,
-        &args,
-        json!({"q":"sample","page":{"size":1}}),
-        bound.clone(),
-    );
-    assert!(first["sessions"][0].get("local").is_some());
-    let mut next = args.to_vec();
-    next.extend(["--after", first["next_cursor"].as_str().unwrap()]);
-    let listener_copy = listener.try_clone().unwrap();
-    let replay = bound.clone();
-    let server = thread::spawn(move || {
-        for (after, page) in [
-            (
-                Some("second"),
-                search_page(vec![item(OTHER, "Second", None)], 1, None),
+    let db = Connection::open(fixture.local_database(&origin)).unwrap();
+    db.execute("UPDATE session SET session_id='/synthetic/path/demo' WHERE agent='claude-code' AND session_id='sample-two'", []).unwrap();
+    let mut cursor = None::<String>;
+    let mut local_ids = Vec::new();
+    for index in 0..40 {
+        let mut args = vec!["search", "--source", "all", "--limit", "1"];
+        if let Some(cursor) = cursor.as_deref() {
+            args.extend(["--after", cursor]);
+        }
+        let mut body = json!({"page":{"size":1}});
+        if (1..35).contains(&index) {
+            body["page"]["after"] = json!(index.to_string());
+        }
+        let next = (index < 34).then(|| (index + 1).to_string());
+        let id = format!("81000000-0000-4000-8000-{index:012}");
+        let page = expect_search(
+            &listener,
+            &fixture,
+            &args,
+            body,
+            search_page(
+                vec![item(&id, "Cloud", Some("scope/sample-one"))],
+                1,
+                next.as_deref(),
             ),
-            (None, replay),
-        ] {
-            assert_cloud_post(
-                serve_request(listener_copy.try_clone().unwrap(), move |stream, bytes| {
-                    let body: Value = serde_json::from_slice(&bytes).unwrap();
-                    assert_eq!(body["page"]["after"].as_str(), after);
-                    stream
-                        .write_all(http("200 OK", &page.to_string()).as_bytes())
-                        .unwrap();
-                }),
-                &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
+        );
+        let row = &page["sessions"][0];
+        if index < 35 {
+            assert_eq!(row["cloud"]["session_id"], id);
+            assert!(row.get("local").is_none());
+        } else {
+            assert!(row.get("cloud").is_none());
+            local_ids.push(row["local"]["identity"].clone());
+        }
+        cursor = page["next_cursor"].as_str().map(str::to_owned);
+        if let Some(value) = &cursor {
+            use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+            assert!(
+                !String::from_utf8(URL_SAFE_NO_PAD.decode(value).unwrap())
+                    .unwrap()
+                    .contains("/synthetic/path/demo")
             );
         }
-    });
-    let second = read_success(fixture.run(&next));
-    server.join().unwrap();
-    assert_eq!(second["sessions"][0]["cloud"]["session_id"], OTHER);
-    assert!(second["sessions"][0].get("local").is_none());
-    let mut next = args.to_vec();
-    next.extend(["--after", second["next_cursor"].as_str().unwrap()]);
-    let third = expect_search(
-        &listener,
-        &fixture,
-        &next,
-        json!({"q":"sample","page":{"size":1}}),
-        bound,
+    }
+    assert!(cursor.is_none());
+    assert_eq!(local_ids.len(), 5);
+    assert!(
+        local_ids
+            .iter()
+            .any(|row| row["session_id"] == "/synthetic/path/demo")
     );
-    assert!(third["sessions"][0].get("cloud").is_none());
-    assert_eq!(
-        third["sessions"][0]["local"]["identity"]["environment_key"],
-        "wsl:synthetic"
+    assert!(
+        local_ids
+            .iter()
+            .any(|row| row["environment_key"] == "native" && row["session_id"] == "sample-one")
     );
 }
 
@@ -1565,6 +1564,55 @@ fn proof_requires_the_requested_destination_and_agreement_on_upload_account() {
     assert!(run("second-scope/sample-one"));
     db.execute("UPDATE cloud_sync_source SET record_json=json_set(record_json,'$.fingerprint.account_id','different-uploader') WHERE destination_id=?1",[OTHER]).unwrap();
     assert!(!run("second-scope/sample-one"));
+}
+
+#[test]
+fn changing_readers_invalidates_the_cursor_but_does_not_change_the_upload_binding() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let fixture = Fixture::new(&origin);
+    fixture.local_database(&origin);
+    let args = [
+        "search",
+        "sample-one",
+        "--source",
+        "all",
+        "--limit",
+        "1",
+    ];
+    let page = search_page(
+        vec![item(SESSION, "Cloud", Some("scope/sample-one"))],
+        1,
+        None,
+    );
+    let first = expect_search(
+        &listener,
+        &fixture,
+        &args,
+        json!({"q":"sample-one","page":{"size":1}}),
+        page.clone(),
+    );
+    let changed_reader = |extra: &[&str]| {
+        fixture.run_with_broker_reply(
+            fixture.command().args(args).args(extra).arg("--json"),
+            json!({"origin":origin,"read_token":KEY,"personal_workspace_id":OTHER}),
+        )
+    };
+    assert_private_error(
+        changed_reader(&["--after", first["next_cursor"].as_str().unwrap()]),
+        "another search or account",
+    );
+    let server = serve_on(listener, http("200 OK", &page.to_string()));
+    let fresh = read_success(changed_reader(&[]));
+    assert_eq!(fresh["sessions"][0]["cloud"]["session_id"], SESSION);
+    assert_eq!(
+        fresh["sessions"][0]["local"]["identity"]["session_id"],
+        "sample-one"
+    );
+    assert_cloud_post(
+        server,
+        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
+    );
 }
 
 #[test]
