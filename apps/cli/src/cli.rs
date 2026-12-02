@@ -81,31 +81,31 @@ pub struct SearchArgs {
     pub(crate) workspace: Option<uuid::Uuid>,
     /// Keep Cloud sessions active at or after this RFC 3339 time. Overlap, not session start.
     #[cfg(feature = "cloud")]
-    #[arg(long, value_name = "TIME", value_parser = parse_rfc3339)]
+    #[arg(long, hide = !cfg!(unix), value_name = "TIME", value_parser = parse_rfc3339)]
     pub(crate) active_from: Option<String>,
     /// Keep Cloud sessions whose first activity is before this RFC 3339 time. Overlap, not session start.
     #[cfg(feature = "cloud")]
-    #[arg(long, value_name = "TIME", value_parser = parse_rfc3339)]
+    #[arg(long, hide = !cfg!(unix), value_name = "TIME", value_parser = parse_rfc3339)]
     pub(crate) active_before: Option<String>,
     /// Keep sessions by this author account UUID. Exclusive with --author-name and --author-email.
     #[cfg(feature = "cloud")]
-    #[arg(long, value_name = "ACCOUNT_ID", group = "author", value_parser = parse_account_id)]
+    #[arg(long, hide = !cfg!(unix), value_name = "ACCOUNT_ID", group = "author", value_parser = parse_account_id)]
     pub(crate) author_id: Option<String>,
     /// Keep sessions by this author display name. Exclusive with --author-id and --author-email.
     #[cfg(feature = "cloud")]
-    #[arg(long, value_name = "NAME", group = "author", value_parser = parse_author_name)]
+    #[arg(long, hide = !cfg!(unix), value_name = "NAME", group = "author", value_parser = parse_author_name)]
     pub(crate) author_name: Option<String>,
     /// Keep sessions by this author email. Exclusive with --author-id and --author-name.
     #[cfg(feature = "cloud")]
-    #[arg(long, value_name = "EMAIL", group = "author", value_parser = parse_author_email)]
+    #[arg(long, hide = !cfg!(unix), value_name = "EMAIL", group = "author", value_parser = parse_author_email)]
     pub(crate) author_email: Option<String>,
-    /// Continue a Cloud search from a previous page's next_cursor.
+    /// Continue a Cloud or combined search with its next_cursor.
     #[cfg(feature = "cloud")]
-    #[arg(long, value_name = "CURSOR", allow_hyphen_values = true, value_parser = parse_after)]
+    #[arg(long, hide = !cfg!(unix), value_name = "CURSOR", allow_hyphen_values = true, value_parser = parse_after)]
     pub(crate) after: Option<String>,
     /// Read the previous Cloud page.
     #[cfg(feature = "cloud")]
-    #[arg(long, conflicts_with = "after", allow_hyphen_values = true, value_parser = parse_after)]
+    #[arg(long, hide = !cfg!(unix), conflicts_with = "after", allow_hyphen_values = true, value_parser = parse_after)]
     pub(crate) before: Option<String>,
 }
 
@@ -144,7 +144,7 @@ pub struct GetArgs {
     pub(crate) workspace: Option<uuid::Uuid>,
     /// Check the current Cloud document against the revision returned by search.
     #[cfg(feature = "cloud")]
-    #[arg(long)]
+    #[arg(long, hide = !cfg!(unix))]
     pub(crate) matched_revision: Option<uuid::Uuid>,
     /// Print structured JSON instead of a text summary.
     #[arg(long)]
