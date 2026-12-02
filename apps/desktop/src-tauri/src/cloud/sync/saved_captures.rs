@@ -27,29 +27,21 @@ use std::{
 const CODEX_STATE_WAIT: Duration = Duration::from_secs(60);
 
 impl Runner {
-    pub(super) fn retire_saved_codex(
+    pub(super) fn discard_excluded_codex(
         &mut self,
         store: &Store,
         spool: &mut Spool,
         entries: &mut Vec<QueueEntry>,
-    ) {
-        self.codex_retention_retries
+    ) -> bool {
+        self.codex_discard_retries
             .retain(|id, _| entries.iter().any(|entry| entry.identity.capture_id == *id));
         let now = Instant::now();
-        if self
-            .codex_retention_sync_retry
-            .is_none_or(|until| until <= now)
-        {
-            self.codex_retention_sync_retry = spool.sync_codex_exclusions().err().map(|error| {
-                tracing::warn!(event = "cloud_codex_retention_sync_deferred", failure = ?error);
-                now + RESERVATION_RETRY_DELAY
-            });
-        }
+        let mut failed = false;
         entries.retain(|entry| {
             let identity = &entry.identity;
             if entry.state == CaptureState::Accepted
                 || !identity.source_id.split_once('/').is_some_and(|(_, key)| key.starts_with("codex/"))
-                || self.codex_retention_retries.get(&identity.capture_id).is_some_and(|until| *until > now)
+                || self.codex_discard_retries.get(&identity.capture_id).is_some_and(|until| *until > now)
             {
                 return true;
             }
@@ -57,18 +49,20 @@ impl Runner {
             if !matches!(job, Ok(Some(job)) if job.identity == *identity && job.state == JobState::CodexExcluded) {
                 return true;
             }
-            match spool.retire_excluded_codex(identity) {
+            match spool.cancel(identity) {
                 Ok(()) => {
-                    self.codex_retention_retries.remove(&identity.capture_id);
+                    self.codex_discard_retries.remove(&identity.capture_id);
                     false
                 }
                 Err(error) => {
-                    self.codex_retention_retries.insert(identity.capture_id.clone(), now + RESERVATION_RETRY_DELAY);
-                    tracing::warn!(event = "cloud_codex_retention_deferred", failure = ?error);
+                    self.codex_discard_retries.insert(identity.capture_id.clone(), now + RESERVATION_RETRY_DELAY);
+                    failed = true;
+                    tracing::warn!(event = "cloud_codex_discard_deferred", failure = ?error);
                     true
                 }
             }
         });
+        failed
     }
 
     pub(super) fn observe_codex_exclusion(&mut self, source_id: &str) {

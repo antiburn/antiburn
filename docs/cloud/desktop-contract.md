@@ -787,15 +787,11 @@ the upload and schedules another check. Desktop also waits briefly if a
 previously observed database disappears or a thread has no record. If that
 state remains unavailable, Desktop holds the saved capture and offers Retry
 when the saved evidence permits it.
-For a root with no observed state database, Desktop requires access to the configured sessions
-directory and checks the rollout header. Desktop
-removes verified empty entries for excluded captures and keeps their saved
-payloads in a private holding directory outside the active queue. It can
-finish this local work after sign-out. The holding directory is limited to
-512 entries and 2 GiB of spool capacity. If a move fails, Desktop keeps the
-capture excluded and retries the move later. An excluded capture still in
-the active spool counts against its byte and entry limits. If the holding
-directory and the active spool are full, new captures wait for capacity.
+For a root with no observed state database, Desktop requires access to the
+configured sessions directory and checks the rollout header. After it saves
+a Codex exclusion, Desktop discards the local queued copy and frees its spool
+capacity. It can finish this local work after sign-out. The original Codex
+rollout stays in place. Older exclusion archives stay outside the active queue.
 Excluded jobs prevent duplicate admission without using active job slots.
 Deliberate exclusions do not count as recovery work. Retry can
 recheck an unverifiable saved capture. An eligible saved capture keeps its

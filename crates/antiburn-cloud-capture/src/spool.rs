@@ -18,7 +18,7 @@ use std::io::{Read, Seek};
 use std::path::Path;
 
 const MAX_DIRECTORY_FILES: usize = 132;
-const CODEX_EXCLUSIONS: &str = ".codex-excluded";
+const LEGACY_CODEX_EXCLUSIONS: &str = ".codex-excluded";
 
 /// Match the job's observation to the same descriptors used for capture.
 fn verify_file_generation(expected: Option<&str>, pins: &[Metadata]) -> Result<()> {
@@ -62,7 +62,6 @@ pub struct Spool {
     root: Directory,
     limits: Limits,
     _lock: File,
-    codex_archive_sync_pending: bool,
 }
 
 impl Spool {
@@ -94,7 +93,6 @@ impl Spool {
         };
         lock.try_lock().map_err(|_| Error::Busy)?;
         let spool = Self {
-            codex_archive_sync_pending: root.open_dir(CODEX_EXCLUSIONS).is_ok(),
             root,
             limits,
             _lock: lock,
@@ -585,77 +583,8 @@ impl Spool {
         Ok(confirmed)
     }
 
-    /// Retire a capture after the host durably excludes it from Codex sync.
-    /// Preserve saved bytes and reservations outside the active queue.
-    pub fn retire_excluded_codex(&mut self, identity: &CaptureIdentity) -> Result<()> {
-        identity.validate()?;
-        if !identity
-            .source_id
-            .split_once('/')
-            .is_some_and(|(_, key)| key.strip_prefix("codex/").is_some_and(safe_id))
-        {
-            return Err(Error::InvalidIdentity);
-        }
-        let name = &identity.capture_id;
-        let directory = self.root.open_dir(name)?;
-        let entry = self.read_directory_entry(&directory, name)?;
-        if entry.identity != *identity {
-            return Err(Error::IdentityMismatch);
-        }
-        if entry.state == CaptureState::Accepted {
-            return Err(Error::AlreadyAccepted);
-        }
-        if entry.state == CaptureState::Preparing
-            && entry.reservation_id.is_none()
-            && entry.manifest.is_none()
-            && directory.names(2)? == ["record.json"]
-        {
-            return self.cancel(identity);
-        }
-
-        let archive = match self.root.open_dir(CODEX_EXCLUSIONS) {
-            Ok(directory) => directory,
-            Err(Error::Io(std::io::ErrorKind::NotFound)) => {
-                self.root.create_dir(CODEX_EXCLUSIONS)?
-            }
-            Err(error) => return Err(error),
-        };
-        let limits = Limits::default();
-        let names = archive.names(limits.queue_entries + 1)?;
-        if names
-            .iter()
-            .any(|archived| !safe_id(archived) || archived == name)
-        {
-            return Err(Error::CorruptSpool);
-        }
-        if names.len() >= limits.queue_entries {
-            return Err(Error::SpoolCapacity);
-        }
-        let mut remaining = limits.spool_bytes;
-        for archived in names {
-            remaining = remaining
-                .checked_sub(entry_bytes(&archive.open_dir(&archived)?)?)
-                .ok_or(Error::SpoolCapacity)?;
-        }
-        if entry_bytes(&directory)? > remaining {
-            return Err(Error::SpoolCapacity);
-        }
-        self.root.rename_to(name, &archive, name)?;
-        self.codex_archive_sync_pending = true;
-        self.sync_codex_exclusions()
-    }
-
-    /// Finish directory syncs for an archive move. Retry after an I/O failure.
-    pub fn sync_codex_exclusions(&mut self) -> Result<()> {
-        if self.codex_archive_sync_pending {
-            self.root.open_dir(CODEX_EXCLUSIONS)?.sync()?;
-            self.root.sync()?;
-            self.codex_archive_sync_pending = false;
-        }
-        Ok(())
-    }
-
-    /// Use only for an explicit capture cancellation, not logout or executor stop.
+    /// Cancel an explicit capture or discard one after the host records its exclusion.
+    /// Do not call for logout or executor stop.
     ///
     /// This saves cancellation before removing local bytes and the queue entry.
     /// It does not cancel remote uploads or delete remote content. The host must
@@ -672,6 +601,7 @@ impl Spool {
         if entry.state == CaptureState::Accepted {
             return Err(Error::AlreadyAccepted);
         }
+        Self::deletable_files(&directory)?;
         entry.state = CaptureState::Cancelled;
         self.save(&directory, &entry)?;
         self.release_entry(name)
@@ -785,7 +715,8 @@ impl Spool {
     fn directories(&self) -> Result<Vec<String>> {
         let mut directories = Vec::new();
         for name in self.root.names(self.limits.queue_entries + 2)? {
-            if name == CODEX_EXCLUSIONS || name == "queue.lock" {
+            // Keep old exclusion archives outside active spool accounting.
+            if name == LEGACY_CODEX_EXCLUSIONS || name == "queue.lock" {
                 continue;
             }
             if directories.len() >= self.limits.queue_entries {
@@ -867,8 +798,7 @@ impl Spool {
         directory.sync()
     }
 
-    fn remove_entry(&self, name: &str) -> Result<()> {
-        let directory = self.root.open_dir(name)?;
+    fn deletable_files(directory: &Directory) -> Result<Vec<String>> {
         let mut files = Vec::new();
         for file_name in directory.names(MAX_DIRECTORY_FILES)? {
             if file_name != "record.json"
@@ -880,6 +810,12 @@ impl Spool {
             directory.file(&file_name, false)?;
             files.push(file_name);
         }
+        Ok(files)
+    }
+
+    fn remove_entry(&self, name: &str) -> Result<()> {
+        let directory = self.root.open_dir(name)?;
+        let mut files = Self::deletable_files(&directory)?;
         // Retain the terminal record until every byte file is removed.
         files.sort_by_key(|name| name == "record.json");
         for file in files {
@@ -1215,30 +1151,4 @@ fn step_result(entry: QueueEntry, uploaded_chunk: Option<ChunkKey>) -> Result<Re
         progress,
         uploaded_chunk,
     })
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn excluded_directory_sync_stays_pending_until_both_directories_sync() {
-        let temporary = tempfile::tempdir().unwrap();
-        let root = temporary.path().canonicalize().unwrap().join("spool");
-        let archive = root.join(CODEX_EXCLUSIONS);
-        let displaced = root.join("displaced");
-        let spool = Spool::open(&root, Limits::default()).unwrap();
-        spool.root.create_dir(CODEX_EXCLUSIONS).unwrap();
-        drop(spool);
-
-        let mut spool = Spool::open(&root, Limits::default()).unwrap();
-        assert!(spool.codex_archive_sync_pending);
-        std::fs::rename(&archive, &displaced).unwrap();
-        assert!(spool.sync_codex_exclusions().is_err());
-        assert!(spool.codex_archive_sync_pending);
-
-        std::fs::rename(&displaced, &archive).unwrap();
-        spool.sync_codex_exclusions().unwrap();
-        assert!(!spool.codex_archive_sync_pending);
-    }
 }

@@ -1302,7 +1302,15 @@ fn codex_known_database_does_not_fall_back_after_restart_or_rebuild() {
         request_count
     );
     assert!(fixture.host.spool().unwrap().entries().unwrap().is_empty());
-    assert_eq!(fixture.archived_codex(&job.identity).identity, job.identity);
+    assert_eq!(
+        fixture
+            .store
+            .cloud_sync_job(&job.identity.capture_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        JobState::CodexExcluded
+    );
 }
 
 #[test]
@@ -1357,10 +1365,7 @@ fn codex_finalize_rechecks_state_after_status() {
         0
     );
     assert!(fixture.host.spool().unwrap().entries().unwrap().is_empty());
-    let entry = fixture.archived_codex(&job.identity);
-    assert_eq!(entry.identity, job.identity);
-    assert_eq!(entry.state, CaptureState::AwaitingIntegrity);
-    assert!(!entry.completion_submitted);
+    assert!(codex_rollout(&root, CODEX_CHILD).is_file());
 }
 
 #[test]
@@ -1500,16 +1505,22 @@ fn codex_absent_home_blocks_legacy_state_only_child_until_home_returns() {
         fixture.turn();
         fixture.turn();
         assert_eq!(fixture.service.requests.load(Ordering::Acquire), requests);
+        assert!(fixture.host.spool().unwrap().entries().unwrap().is_empty());
         assert_eq!(
-            fixture.archived_codex(&child.identity).identity,
-            child.identity
+            fixture
+                .store
+                .cloud_sync_job(&child.identity.capture_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            JobState::CodexExcluded
         );
         assert_eq!(fixture.published_status().status, State::Ready);
     }
 }
 
 #[test]
-fn codex_exclusion_retires_after_restart_without_the_original_sign_in() {
+fn codex_exclusion_discards_after_restart_without_the_original_sign_in() {
     let mut fixture = Fixture::new(CODEX_AND_PI, 0);
     let root = fixture.select_codex();
     write_codex_rollout(&root, &fixture.project, CODEX_CHILD, codex_spawn_origin());
@@ -1524,28 +1535,6 @@ fn codex_exclusion_retires_after_restart_without_the_original_sign_in() {
     fixture.turn();
     assert_eq!(fixture.service.requests.load(Ordering::Acquire), requests);
     assert!(fixture.host.spool().unwrap().entries().unwrap().is_empty());
-    assert_eq!(vec![fixture.archived_codex(&child.identity)], saved);
-}
-
-#[test]
-fn codex_retention_failure_leaves_eligible_uploads_running() {
-    let mut fixture = Fixture::new(CODEX_AND_PI, 0);
-    let root = fixture.select_codex();
-    write_codex_rollout(&root, &fixture.project, CODEX_CHILD, codex_spawn_origin());
-    let child = fixture.stage_legacy_codex(&root, CODEX_CHILD);
-    let saved = fixture.host.spool().unwrap().entries().unwrap();
-    fixture.turn();
-    let holding = fixture
-        ._directory
-        .path()
-        .join("cloud-capture-v1/.codex-excluded");
-    fs::write(&holding, b"synthetic storage obstruction").unwrap();
-
-    fixture.restart_scheduler();
-    write_codex_rollout(&root, &fixture.project, CODEX_PARENT, "cli".into());
-    fixture.schedule_backfill();
-    fixture.accept_first();
-    assert_eq!(fixture.host.spool().unwrap().entries().unwrap(), saved);
     assert_eq!(
         fixture
             .store
@@ -1555,25 +1544,81 @@ fn codex_retention_failure_leaves_eligible_uploads_running() {
             .state,
         JobState::CodexExcluded
     );
+    assert!(
+        !fixture
+            ._directory
+            .path()
+            .join("cloud-capture-v1/.codex-excluded")
+            .exists()
+    );
+    assert!(codex_rollout(&root, CODEX_CHILD).is_file());
+}
+
+#[test]
+fn codex_exclusion_isolates_an_invalid_queue_entry_during_discard() {
+    let mut fixture = Fixture::new(CODEX_AND_PI, 0);
+    let root = fixture.select_codex();
+    write_codex_rollout(&root, &fixture.project, CODEX_CHILD, codex_spawn_origin());
+    let child = fixture.stage_legacy_codex(&root, CODEX_CHILD);
+    fixture.turn();
+
+    let spool = fixture._directory.path().join("cloud-capture-v1");
+    let active = spool.join(&child.identity.capture_id);
+    let deleting = spool.join(format!(".delete-{}", child.identity.capture_id));
+    use std::os::unix::fs::OpenOptionsExt as _;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(active.join("unexpected"))
+        .unwrap();
+    fixture.turn();
+    assert!(active.is_dir());
+    assert!(!deleting.exists());
+
+    write_codex_rollout(&root, &fixture.project, CODEX_PARENT, "cli".into());
+    fixture.schedule_backfill();
+    fixture.accept_first();
     let reservations = fixture.service.reserve_identities.lock().unwrap();
     assert_eq!(reservations.len(), 2);
     assert!(reservations[1].source_id.ends_with(CODEX_PARENT));
     drop(reservations);
 
-    fs::remove_file(holding).unwrap();
-    *fixture
+    fs::remove_file(active.join("unexpected")).unwrap();
+    fixture
         .runner
-        .codex_retention_retries
-        .get_mut(&child.identity.capture_id)
-        .unwrap() = Instant::now();
+        .codex_discard_retries
+        .insert(child.identity.capture_id, Instant::now());
+    let requests = fixture.service.requests.load(Ordering::Acquire);
     fixture.turn();
-    assert_eq!(vec![fixture.archived_codex(&child.identity)], saved);
-    assert_eq!(fixture.published_status().status, State::Ready);
+    assert!(!active.exists());
+    assert!(!deleting.exists());
+    assert!(fixture.host.spool().unwrap().entries().unwrap().is_empty());
+    assert_eq!(fixture.service.requests.load(Ordering::Acquire), requests);
 }
 
 #[test]
-fn codex_retained_payload_frees_the_only_active_spool_slot() {
+fn codex_exclusion_frees_the_only_active_slot_with_a_full_legacy_archive() {
     let mut fixture = Fixture::new(CODEX_AND_PI, 0);
+    let root = fixture.select_codex();
+    write_codex_rollout(&root, &fixture.project, CODEX_CHILD, codex_spawn_origin());
+    let child = fixture.stage_legacy_codex(&root, CODEX_CHILD);
+    let rollout = codex_rollout(&root, CODEX_CHILD);
+    let rollout_bytes = fs::read(&rollout).unwrap();
+    let spool = fixture._directory.path().join("cloud-capture-v1");
+    let archive = spool.join(".codex-excluded");
+    use std::os::unix::fs::DirBuilderExt as _;
+    let mut directory = fs::DirBuilder::new();
+    directory.mode(0o700).create(&archive).unwrap();
+    let archive_limit = Limits::default().queue_entries;
+    for index in 0..archive_limit {
+        directory
+            .create(archive.join(format!("legacy-{index}")))
+            .unwrap();
+    }
+    let legacy_payload = archive.join("legacy-0/chunk-synthetic.gz");
+    fs::write(&legacy_payload, b"synthetic legacy payload").unwrap();
+    fixture.restart_scheduler();
     fixture
         .host
         .configure_limits(Limits {
@@ -1583,40 +1628,17 @@ fn codex_retained_payload_frees_the_only_active_spool_slot() {
             ..Limits::default()
         })
         .unwrap();
-    let root = fixture.select_codex();
-    write_codex_rollout(&root, &fixture.project, CODEX_CHILD, codex_spawn_origin());
-    let child = fixture.stage_legacy_codex(&root, CODEX_CHILD);
-    let path = fixture
-        ._directory
-        .path()
-        .join("cloud-capture-v1")
-        .join(&child.identity.capture_id);
-    let saved_files = |directory: &Path| {
-        fs::read_dir(directory)
-            .unwrap()
-            .map(|file| {
-                let file = file.unwrap();
-                (file.file_name(), fs::read(file.path()).unwrap())
-            })
-            .collect::<BTreeMap<_, _>>()
-    };
-    let before = saved_files(&path);
+
     write_codex_rollout(&root, &fixture.project, CODEX_PARENT, "cli".into());
     fixture.schedule_backfill();
     fixture.accept_first();
-    fixture.restart_scheduler();
-    fixture.turn();
+    assert!(!spool.join(&child.identity.capture_id).exists());
+    assert_eq!(fs::read(rollout).unwrap(), rollout_bytes);
+    assert_eq!(fs::read_dir(&archive).unwrap().count(), archive_limit);
     assert_eq!(
-        before,
-        saved_files(
-            &path
-                .parent()
-                .unwrap()
-                .join(".codex-excluded")
-                .join(&child.identity.capture_id)
-        )
+        fs::read(legacy_payload).unwrap(),
+        b"synthetic legacy payload"
     );
-    assert_eq!(fixture.published_status().status, State::Ready);
     let reservations = fixture.service.reserve_identities.lock().unwrap();
     assert_eq!(reservations.len(), 2);
     assert!(reservations[1].source_id.ends_with(CODEX_PARENT));
@@ -1747,7 +1769,6 @@ fn codex_saved_transfer_stops_legacy_children_and_resumes_eligible_frozen_bytes(
             assert_eq!(saved.state, CaptureState::AwaitingIntegrity);
         }
         write_codex_rollout(&root, &fixture.project, CODEX_CHILD, "cli".into());
-        let before = fixture.host.spool().unwrap().entries().unwrap();
         let requests = fixture.service.requests.load(Ordering::Acquire);
 
         fixture.restart_scheduler();
@@ -1769,7 +1790,7 @@ fn codex_saved_transfer_stops_legacy_children_and_resumes_eligible_frozen_bytes(
         }
         assert_eq!(fixture.service.requests.load(Ordering::Acquire), requests);
         assert!(fixture.host.spool().unwrap().entries().unwrap().is_empty());
-        assert_eq!(vec![fixture.archived_codex(&child.identity)], before);
+        assert!(codex_rollout(&root, CODEX_CHILD).is_file());
         assert_eq!(
             fixture
                 .store
@@ -2115,16 +2136,6 @@ impl Fixture {
             )
             .unwrap();
         root
-    }
-
-    fn archived_codex(&self, identity: &CaptureIdentity) -> QueueEntry {
-        let record = self
-            ._directory
-            .path()
-            .join("cloud-capture-v1/.codex-excluded")
-            .join(&identity.capture_id)
-            .join("record.json");
-        serde_json::from_slice(&fs::read(record).unwrap()).unwrap()
     }
 
     fn stage_legacy_codex(&mut self, root: &Path, id: &str) -> Job {

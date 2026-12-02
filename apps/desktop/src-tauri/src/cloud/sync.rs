@@ -271,8 +271,7 @@ struct Runner {
     /// Bound retries of saved requests without delaying unrelated captures.
     retry_deadlines: BTreeMap<String, (Instant, upload::Failure)>,
     codex_state_waits: BTreeMap<String, Instant>,
-    codex_retention_retries: BTreeMap<String, Instant>,
-    codex_retention_sync_retry: Option<Instant>,
+    codex_discard_retries: BTreeMap<String, Instant>,
     /// A successful capability lookup did not advertise this saved job's format.
     unsupported_saved_uploads: BTreeSet<String>,
     /// Rejections of both the saved request and its recovery. Stop probing a
@@ -1198,7 +1197,9 @@ impl Runner {
             }
         }
         // A saved exclusion belongs to the spool, even after an account switch.
-        self.retire_saved_codex(store, host.spool()?, &mut entries);
+        if self.discard_excluded_codex(store, host.spool()?, &mut entries) {
+            host.close_spool();
+        }
         let account_is_current = account_current();
         if !account_is_current || !current() {
             self.state = if account_is_current {
