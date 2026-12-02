@@ -97,11 +97,11 @@ pub struct SearchArgs {
     pub(crate) author_email: Option<String>,
     /// Continue a Cloud search from a previous page's next_cursor.
     #[cfg(feature = "cloud")]
-    #[arg(long, value_name = "CURSOR", value_parser = parse_after)]
+    #[arg(long, value_name = "CURSOR", allow_hyphen_values = true, value_parser = parse_after)]
     pub(crate) after: Option<String>,
     /// Read the previous Cloud page.
     #[cfg(feature = "cloud")]
-    #[arg(long, conflicts_with = "after", value_parser = parse_after)]
+    #[arg(long, conflicts_with = "after", allow_hyphen_values = true, value_parser = parse_after)]
     pub(crate) before: Option<String>,
 }
 
