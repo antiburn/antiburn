@@ -57,17 +57,13 @@ claude plugin install antiburn@antiburn --scope user
 
 Open a new Claude Code session. In an existing session, run `/reload-plugins`; restart Claude Code if the mod does not appear. Installation needs no antiburn configuration flags. In Desktop, use the **Code** tab. The mod appears once the session initializes; the blank new-session landing page has no active mod UI.
 
-The repository candidate is **0.2.8**. It hides the 5-hour meter for accounts
-whose limit list has no 5-hour limit and gives the Weekly meter the full strip.
-It retains the 0.2.7 Desktop usage fade, compact mod spacing, responsive meters
-and anchored reset/pace hover details. The candidate catalog still selects the 0.2.7 artifact
-`8b2e7fd22c40e69021088fe079d2bf50c472c312`. The catalog on `main`
-determines the version installed by these commands; preparing a candidate does
-not promote it. The submitted 0.2.4 artifact remains unchanged. Installation
-does not depend on the feature branch. See the
-[distribution guide](../docs/plugins/distribution.md) for promotion requirements
-and the [validation scope](../docs/plugins/validation.md) for remaining native
-Desktop and hosted-delivery acceptance.
+The repository marketplace catalog pins **0.2.8** at
+`0c8495b031b3cbff1ce2baf46f872cc29fe1c365`. This version gives the Weekly meter
+the full strip when the account limit list confirms there is no 5-hour limit.
+It retains the Desktop usage fade, compact mod spacing, responsive meters, and
+anchored reset and pace details. See the
+[distribution guide](../docs/plugins/distribution.md) for how the catalog selects
+the installed version.
 
 ## Use the Claude mod
 
