@@ -519,6 +519,51 @@ it("shows Checking in place of the destination picker while discovery retries", 
   stop()
 })
 
+it("saves the verified Pi folder while its next listing turn is held", async () => {
+  mockCloud(false, false)
+  const { port, ongoing } = cloudProjectFixture()
+  const source = { sourceKind: "pi_jsonl" as const, path: "/Example/Pi/sessions" }
+  const project = {
+    sourceKind: source.sourceKind,
+    sourcePath: source.path,
+    projectPath: "/Example/Studio",
+  }
+  const studio = projectGroup({ folderPaths: [project.projectPath], projects: [project] })
+  const page = {
+    groups: [studio],
+    sourceRoots: [source],
+    nextCursor: null,
+    partial: true,
+    retrySamePage: true,
+  }
+  const held = deferred<typeof page>()
+  port.ongoing!.previewGroups = vi.fn(async () => page)
+  ongoing.groups.mockResolvedValueOnce(page).mockImplementation(() => held.promise)
+  vi.mocked(confirm).mockResolvedValue(true)
+  vi.useFakeTimers()
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(() => {})
+  const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
+  try {
+    await act(() => vi.advanceTimersByTimeAsync(7_100))
+    expect(ongoing.groups.mock.calls.length).toBeGreaterThan(1)
+    const picker = screen.getByRole("combobox", { name: studioLabel })
+    expect(picker).toBeEnabled()
+    await act(async () =>
+      fireEvent.change(picker, { target: { value: personalBinding.destinationId } }),
+    )
+    expect(ongoing.enable.mock.calls[0]?.[0]).toMatchObject({
+      projects: [project],
+      projectChoices: { studio: true },
+    })
+  } finally {
+    unmount()
+    stop()
+    held.resolve(page)
+    vi.useRealTimers()
+  }
+})
+
 it("shows each confirmed folder choice while saving and only rolls back the failed folder", async () => {
   mockCloud(false, false)
   const { port, ongoing, emitSync } = cloudProjectFixture()

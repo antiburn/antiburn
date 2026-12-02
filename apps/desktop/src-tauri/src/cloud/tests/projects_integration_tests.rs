@@ -1490,6 +1490,206 @@ impl Fixture {
     }
 }
 
+/// Use the Settings listing and confirmation before the scheduler fixture saves its policy.
+pub(in crate::cloud) fn confirm_late_folder(
+    store: &Store,
+    roots: &[SourceSelection],
+    path: &Path,
+) -> (Vec<ProjectSelection>, BTreeMap<String, bool>) {
+    let authority = ListingAuthority {
+        binding: DestinationBinding {
+            account_id: "account".into(),
+            destination_id: "personal".into(),
+        },
+        generation: 1,
+        expires_at: 100,
+    };
+    let mut cache = Cache::default();
+    for turn in 0..12 {
+        let page = discover_projects(
+            store,
+            &mut cache,
+            (&authority, 0),
+            None,
+            (roots.to_vec(), false),
+            &|| true,
+            ListingWindow::new(tokio::time::Instant::now() + Duration::from_secs(60)),
+        )
+        .unwrap();
+        if let Some(group) = page.groups.iter().find(|g| {
+            Path::new(&g.path) == path && g.capture_supported && g.projects.len() == roots.len()
+        }) {
+            assert!(turn > 0, "expected the Pi binding on a later turn");
+            let choices = BTreeMap::from([(group.id.clone(), true)]);
+            confirm_project_choices_in_roots(
+                store,
+                &mut cache,
+                &authority.binding,
+                &choices,
+                &group.projects.iter().cloned().collect(),
+                &|| true,
+                roots.to_vec(),
+            )
+            .unwrap();
+            return (group.projects.clone(), choices);
+        }
+        assert!(page.retry_same_page);
+    }
+    panic!("Settings did not qualify the late folder");
+}
+
+#[test]
+fn pi_folder_can_be_confirmed_and_saved_before_the_next_listing_turn() {
+    let mut fixture = Fixture::new();
+    let base = fixture.directory.path().canonicalize().unwrap();
+    let root = base.join("pi-sessions");
+    fs::create_dir(&root).unwrap();
+    // Overwrite two existing files in enumeration order. Creation order and
+    // filename order do not determine which header the filesystem returns first.
+    for n in 0..16_385 {
+        fs::write(root.join(format!("day_{n}.jsonl")), b"").unwrap();
+    }
+    let names: Vec<_> = fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    let late = base.join("late-project");
+    fs::create_dir(&late).unwrap();
+    for (file, cwd) in [
+        (names.first().unwrap(), Path::new(&fixture.project)),
+        (names.last().unwrap(), late.as_path()),
+    ] {
+        let id = file
+            .file_stem()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .strip_prefix("day_")
+            .unwrap();
+        fs::write(
+            file,
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"session","id":id,"cwd":cwd})
+            ),
+        )
+        .unwrap();
+    }
+    fixture.source = SourceSelection {
+        source_kind: SourceKind::PiJsonl,
+        path: root.to_str().unwrap().into(),
+    };
+    let binding = fixture.binding();
+    fixture.save_source(&binding.account_id, &binding.destination_id, true);
+    use file_sources::tree_scan::{ENTRY_READS, HEADER_READS};
+    ENTRY_READS.set(0);
+    HEADER_READS.set(0);
+    let first = fixture.discover(Vec::new());
+    let (entries, headers) = (ENTRY_READS.get(), HEADER_READS.get());
+    assert!(entries > 0 && headers > 0);
+    assert!(entries + headers <= PROJECT_SCAN_CANDIDATES);
+    assert!(first.retry_same_page);
+    let group = first
+        .groups
+        .iter()
+        .find(|g| g.path == fixture.project)
+        .unwrap();
+    assert!(group.capture_supported);
+    assert!(!first.groups.iter().any(|g| Path::new(&g.path) == late));
+    let choices = BTreeMap::from([(group.id.clone(), true)]);
+    confirm_project_choices_in_roots(
+        &fixture.store,
+        &mut fixture.cache,
+        &binding,
+        &choices,
+        &group.projects.iter().cloned().collect(),
+        &|| true,
+        vec![fixture.source.clone()],
+    )
+    .unwrap();
+    fixture
+        .store
+        .save_cloud_sync_policy(
+            &binding.account_id,
+            &binding.destination_id,
+            ORIGIN,
+            std::slice::from_ref(&fixture.source),
+            &group.projects,
+            &choices,
+        )
+        .unwrap();
+    let reopened = Store::open(&base).unwrap();
+    assert_eq!(
+        reopened
+            .cloud_sync_policy(&binding.account_id, &binding.destination_id, ORIGIN)
+            .unwrap()
+            .unwrap()
+            .projects,
+        group.projects
+    );
+    assert_eq!((ENTRY_READS.get(), HEADER_READS.get()), (entries, headers));
+    fixture.store = reopened;
+    fixture.cache = Cache::default();
+    assert!(fixture.discover(Vec::new()).retry_same_page);
+    for _ in 0..12 {
+        let page = fixture.discover(Vec::new());
+        if !page.retry_same_page {
+            let late_group = page
+                .groups
+                .iter()
+                .find(|g| g.capture_supported && Path::new(&g.path) == late)
+                .unwrap();
+            let choices = BTreeMap::from([(late_group.id.clone(), true)]);
+            let projects = late_group.projects.iter().cloned().collect();
+            confirm_project_choices_in_roots(
+                &fixture.store,
+                &mut fixture.cache,
+                &binding,
+                &choices,
+                &projects,
+                &|| true,
+                vec![fixture.source.clone()],
+            )
+            .unwrap();
+            fixture
+                .store
+                .save_cloud_sync_policy(
+                    &binding.account_id,
+                    &binding.destination_id,
+                    ORIGIN,
+                    std::slice::from_ref(&fixture.source),
+                    &late_group.projects,
+                    &choices,
+                )
+                .unwrap();
+            assert_eq!(
+                Store::open(&base)
+                    .unwrap()
+                    .cloud_sync_policy(&binding.account_id, &binding.destination_id, ORIGIN)
+                    .unwrap()
+                    .unwrap()
+                    .projects,
+                late_group.projects
+            );
+            fs::remove_file(names.last().unwrap()).unwrap();
+            assert!(
+                confirm_project_choices_in_roots(
+                    &fixture.store,
+                    &mut fixture.cache,
+                    &binding,
+                    &choices,
+                    &projects,
+                    &|| true,
+                    vec![fixture.source.clone()]
+                )
+                .is_err()
+            );
+            return;
+        }
+    }
+    panic!("Pi listing did not reach the last folder");
+}
+
 #[test]
 fn onboarding_preview_matches_full_bindings_without_saving_choices() {
     let mut fixture = Fixture::new();
@@ -2326,7 +2526,7 @@ fn cloud_project_discovery_does_not_report_ordinary_opencode_pages_as_inspection
 }
 
 #[test]
-fn project_scans_reach_a_later_opencode_page_and_stop_at_4096_candidates() {
+fn project_scans_resume_after_4096_candidates_to_find_a_late_folder() {
     let mut fixture = Fixture::new();
     let root = fixture.directory.path().canonicalize().unwrap();
     let unrelated = root.join("unrelated");
@@ -2400,6 +2600,15 @@ fn project_scans_reach_a_later_opencode_page_and_stop_at_4096_candidates() {
     assert!(discovery.partial);
     assert!(
         !discovery
+            .groups
+            .iter()
+            .any(|group| group.path == fixture.project && group.capture_supported)
+    );
+    assert!(discovery.retry_same_page);
+    let continued = fixture.discover(Vec::new());
+    assert!(!continued.retry_same_page);
+    assert!(
+        continued
             .groups
             .iter()
             .any(|group| group.path == fixture.project && group.capture_supported)

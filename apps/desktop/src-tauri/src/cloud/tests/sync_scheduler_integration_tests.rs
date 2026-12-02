@@ -57,6 +57,7 @@ const RESERVE_DENIED: usize = 31;
 const STATUS_REPLAY_DENIED: usize = 32;
 const CAPS_SMALL: usize = 33;
 const CURSOR_IDE: usize = 34;
+const PI_CAPACITY: usize = 35;
 
 #[path = "sync_background_integration_tests.rs"]
 mod background_tests;
@@ -176,7 +177,7 @@ impl Service {
                         (404, serde_json::json!({}))
                     } else {
                         let mut formats = vec!["ClaudeJsonl", "OpenCodeSqliteV2"];
-                        if mode == CODEX_AND_PI {
+                        if matches!(mode, CODEX_AND_PI | PI_CAPACITY) {
                             formats.extend(["CodexJsonl", "PiJsonl"]);
                         }
                         if mode == CURSOR_IDE {
@@ -249,7 +250,7 @@ impl Service {
                                 "message":"Synthetic limit.", "request_id": "synthetic-request",
                             }),
                         )
-                    } else if mode == RESERVE_CAPACITY
+                    } else if matches!(mode, RESERVE_CAPACITY | PI_CAPACITY)
                         || (matches!(mode, CAPACITY_ONE | VERIFY_PENDING) && active)
                     {
                         worker_capacity_rejections.fetch_add(1, Ordering::AcqRel);
@@ -880,6 +881,121 @@ fn one_session_that_matches_two_workspace_folders_has_two_bound_captures() {
     assert_eq!(reservations[1].destination_id, "team");
     assert_ne!(reservations[0].capture_id, reservations[1].capture_id);
     assert_ne!(reservations[0].source_id, reservations[1].source_id);
+}
+
+#[test]
+fn scheduler_restarts_large_pi_inventory_and_withholds_duplicate_ids() {
+    let mut fixture = Fixture::new(PI_CAPACITY, 0);
+    // Settings excludes hidden folders, including the scheduler fixture's .tmp parent.
+    let project = tempfile::Builder::new()
+        .prefix("sync-project-")
+        .tempdir()
+        .unwrap();
+    fixture.project = project.path().canonicalize().unwrap();
+    let pi = fixture.root.join("pi-sessions");
+    fs::create_dir(&pi).unwrap();
+    for index in 0..128 {
+        let dir = pi.join(format!("bucket-{index}"));
+        fs::create_dir(&dir).unwrap();
+        for n in 0..129 {
+            fs::write(dir.join(format!("other-{n}")), b"").unwrap();
+        }
+    }
+    // Fill the last directory without changing the root's enumeration order.
+    let last = fs::read_dir(&pi).unwrap().last().unwrap().unwrap().path();
+    for (prefix, id) in [("a", "ambiguous"), ("b", "ambiguous"), ("c", "unique")] {
+        fs::write(
+            last.join(format!("{prefix}_{id}.jsonl")),
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"session","version":3,"id":id,"cwd":fixture.project})
+            ),
+        )
+        .unwrap();
+    }
+    let root = SourceSelection {
+        source_kind: SourceKind::PiJsonl,
+        path: pi.to_str().unwrap().into(),
+    };
+    let missing = SourceSelection {
+        source_kind: SourceKind::CodexJsonl,
+        path: fixture
+            .root
+            .join("removed-rollouts")
+            .to_str()
+            .unwrap()
+            .into(),
+    };
+    let codex_dir = Path::new(&missing.path);
+    fs::create_dir(codex_dir).unwrap();
+    let id = "12345678-1234-1234-1234-123456789abc";
+    let rollout = codex_dir.join(format!("rollout-2026-11-19T12-00-00-{id}.jsonl"));
+    fs::write(
+        &rollout,
+        format!(
+            "{}\n",
+            serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":fixture.project}})
+        ),
+    )
+    .unwrap();
+    let roots = vec![missing.clone(), root];
+    let (projects, choices) = crate::cloud::projects::tests::confirm_late_folder(
+        &fixture.store,
+        &roots,
+        &fixture.project,
+    );
+    fixture.policy = fixture
+        .store
+        .save_cloud_sync_policy(
+            "account",
+            "personal",
+            &fixture.service.origin,
+            &roots,
+            &projects,
+            &choices,
+        )
+        .unwrap();
+    fs::remove_file(rollout).unwrap();
+    fs::remove_dir(codex_dir).unwrap();
+    fixture.restart_scheduler();
+    fixture.schedule_backfill();
+    fixture.turn();
+    assert!(fixture.runner.discovery_continuation_due());
+    assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 0);
+    fixture.restart_scheduler();
+    fixture.schedule_backfill();
+    for _ in 0..50 {
+        fixture.turn();
+        if fixture.service.reserves.load(Ordering::Acquire) != 0 {
+            break;
+        }
+    }
+    assert_eq!(
+        fixture.service.capacity_rejections.load(Ordering::Acquire),
+        1
+    );
+    fixture.restart_scheduler();
+    fixture.service.mode.store(CODEX_AND_PI, Ordering::Release);
+    fixture.allow_capacity_retry();
+    fixture.turn();
+    assert!(fixture.runner.discovery_continuation_due());
+    assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 1);
+    for _ in 0..50 {
+        fixture.turn();
+        if fixture.service.reserves.load(Ordering::Acquire) == 2 {
+            break;
+        }
+    }
+    fixture.accept_count(1);
+    fixture.restart_scheduler();
+    fixture.schedule_backfill();
+    for _ in 0..45 {
+        fixture.turn();
+    }
+    let reservations = fixture.service.reserve_identities.lock().unwrap();
+    assert_eq!(reservations.len(), 2);
+    assert_eq!(reservations[0], reservations[1]);
+    assert!(reservations[0].source_id.ends_with("/pi/unique"));
 }
 
 #[test]
