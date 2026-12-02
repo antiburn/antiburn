@@ -397,28 +397,40 @@ impl SessionDocument {
     }
 
     /// Escape captured text so it cannot control the terminal.
-    pub(crate) fn to_text(&self) -> Result<Vec<u8>, String> {
+    pub(crate) fn to_text(&self, terminal: crate::terminal::Terminal) -> Result<Vec<u8>, String> {
         let mut output = DocumentBytes(Vec::new());
-        self.write_text(&mut output)
+        self.write_text(&mut output, terminal)
             .map_err(|_| DOCUMENT_LIMIT_ERROR)?;
         Ok(output.0)
     }
 
-    fn write_text(&self, output: &mut impl Write) -> io::Result<()> {
+    fn write_text(
+        &self,
+        output: &mut impl Write,
+        terminal: crate::terminal::Terminal,
+    ) -> io::Result<()> {
         let header = &self.document.header;
-        write_escaped_text(
+        let title = self
+            .title
+            .as_ref()
+            .map_or(header.title.as_deref(), Option::as_deref)
+            .unwrap_or("Untitled session");
+        writeln!(
             output,
-            self.title
-                .as_ref()
-                .map_or(header.title.as_deref(), Option::as_deref)
-                .unwrap_or("Untitled session"),
+            "{}",
+            terminal.title(crate::sessions::safe_text(title))
         )?;
-        output.write_all(b"\nSession ")?;
+        write!(output, "{} ", terminal.label("Session"))?;
         write_escaped_text(output, &self.session_id)?;
         writeln!(output, " ({})", self.source.label())?;
         output.write_all(b"Agent: ")?;
         write_escaped_text(output, &header.agent.name)?;
         output.write_all(b"\n")?;
+        if let Some(workspace) = &self.workspace_id {
+            write!(output, "Workspace: ")?;
+            write_escaped_text(output, workspace)?;
+            writeln!(output)?;
+        }
         if let Some(environment) = &self.environment_key {
             output.write_all(b"Environment: ")?;
             write_escaped_text(output, environment)?;
@@ -439,6 +451,7 @@ impl SessionDocument {
             output.write_all(b"Document projection is partial.\n")?;
         }
         writeln!(output, "Messages: {}", self.document.messages.len())?;
+        let mut omitted_parts = false;
         for message in &self.document.messages {
             let role = match message.role {
                 Role::User => "User",
@@ -453,11 +466,20 @@ impl SessionDocument {
                 if matches!(part.kind.as_str(), "text" | "refusal")
                     && let Some(text) = &part.text
                 {
+                    write_escaped_text(output, &message.id)?;
+                    output.write_all(b" / ")?;
+                    write_escaped_text(output, &part.id)?;
+                    writeln!(output)?;
                     write!(output, "{role}: \"")?;
                     write_escaped_text(output, text)?;
                     output.write_all(b"\"\n")?;
+                } else {
+                    omitted_parts = true;
                 }
             }
+        }
+        if omitted_parts {
+            writeln!(output, "Use --json to read the other message parts.")?;
         }
         Ok(())
     }

@@ -88,6 +88,9 @@ pub(crate) async fn list(args: WorkspacesArgs, config: &Config) -> Result<String
             .map_err(|e| e.to_string());
     }
     let mut text = String::new();
+    if list.items.is_empty() {
+        text.push_str("No readable workspaces.\n");
+    }
     for workspace in list.items {
         let kind = match workspace.kind {
             Kind::Personal => "personal",
@@ -95,7 +98,7 @@ pub(crate) async fn list(args: WorkspacesArgs, config: &Config) -> Result<String
         };
         let _ = writeln!(
             text,
-            "{} · {} · {}",
+            "Workspace: {}\n  Kind: {}\n  Workspace ID: {}",
             safe_text(&workspace.display_label),
             kind,
             workspace.workspace_id

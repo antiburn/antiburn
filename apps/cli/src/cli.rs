@@ -25,6 +25,10 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Search for sessions. Use --json for structured results.
+    Search(SearchArgs),
+    /// Read one session document. Use --json for the versioned response.
+    Get(GetArgs),
     /// Report the CLI version and check-delivery protocols without opening a profile.
     Capabilities {
         #[arg(long, required = true)]
@@ -33,26 +37,26 @@ pub enum Command {
     /// Return new or changed findings for an exact local session ID as JSON.
     Checks {
         session_id: String,
+        /// Use acknowledged delivery for a named consumer.
         #[arg(long)]
         delivery_v1: bool,
+        /// Consumer name for acknowledged delivery.
         #[arg(long, requires = "delivery_v1")]
         consumer: Option<String>,
+        /// Acknowledge a previous delivery for this consumer.
         #[arg(long, requires = "consumer")]
         ack: Option<String>,
     },
-    /// Search session IDs and titles. Use --json for structured results.
-    Search(SearchArgs),
-    /// Read one session document. Use --json for the versioned response.
-    Get(GetArgs),
     /// List Cloud workspaces you can read. Requires a connected, signed-in device.
     #[cfg(feature = "cloud")]
+    #[command(hide = !cfg!(unix))]
     Workspaces(WorkspacesArgs),
 }
 
 /// Search terms, optional filters, paging, and result limit supplied on the command line.
 #[derive(Debug, Args)]
 pub struct SearchArgs {
-    /// Optional literal substring to match, ignoring ASCII case. Empty matches any session.
+    /// Omit the query to browse. Local search matches literal text in IDs and titles.
     #[arg(value_parser = parse_search_query)]
     pub(crate) query: Option<String>,
     /// Maximum results (1 to 100).
@@ -73,7 +77,7 @@ pub struct SearchArgs {
     pub(crate) json: bool,
     /// Cloud workspace UUID to search. Defaults to cloud.workspace_id or your Personal workspace.
     #[cfg(feature = "cloud")]
-    #[arg(long, value_name = "UUID", value_parser = parse_workspace)]
+    #[arg(long, hide = !cfg!(unix), value_name = "UUID", value_parser = parse_workspace)]
     pub(crate) workspace: Option<uuid::Uuid>,
     /// Keep Cloud sessions active at or after this RFC 3339 time. Overlap, not session start.
     #[cfg(feature = "cloud")]
@@ -136,7 +140,7 @@ pub struct GetArgs {
     pub(crate) environment: Option<String>,
     /// Cloud workspace UUID containing the session. Defaults to cloud.workspace_id or your Personal workspace.
     #[cfg(feature = "cloud")]
-    #[arg(long, value_name = "UUID", value_parser = parse_workspace)]
+    #[arg(long, hide = !cfg!(unix), value_name = "UUID", value_parser = parse_workspace)]
     pub(crate) workspace: Option<uuid::Uuid>,
     /// Check the current Cloud document against the revision returned by search.
     #[cfg(feature = "cloud")]

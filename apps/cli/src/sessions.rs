@@ -32,20 +32,21 @@ impl SessionMatch {
         }
     }
 
-    fn write_summary(&self, text: &mut String) {
+    fn write_summary(&self, text: &mut String, terminal: crate::terminal::Terminal) {
         let local_title = self.local.as_ref().and_then(|row| row.title.as_deref());
         #[cfg(feature = "cloud")]
         let local_title = local_title.or_else(|| self.cloud.as_ref()?.title.as_deref());
         let _ = writeln!(
             text,
             "{}",
-            safe_text(local_title.unwrap_or("Untitled session"))
+            terminal.title(safe_text(local_title.unwrap_or("Untitled session")))
         );
         if let Some(local) = &self.local {
             let id = &local.identity;
             let _ = writeln!(
                 text,
-                "  Local: {} · {} · {}",
+                "  {} {} · {} · {}",
+                terminal.label("Local:"),
                 safe_text(&id.session_id),
                 safe_text(&id.agent),
                 safe_text(&id.environment_key),
@@ -55,8 +56,11 @@ impl SessionMatch {
         if let Some(cloud) = &self.cloud {
             let _ = writeln!(
                 text,
-                "  Cloud: {} · workspace {} · revision {}",
-                cloud.session_id, cloud.workspace_id, cloud.revision
+                "  {} {} · workspace {} · revision {}",
+                terminal.label("Cloud:"),
+                cloud.session_id,
+                cloud.workspace_id,
+                cloud.revision
             );
         }
     }
@@ -114,6 +118,7 @@ impl SessionOutput {
     pub(crate) async fn write(
         self,
         writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+        terminal: crate::terminal::Terminal,
     ) -> Result<(), String> {
         if self.json {
             return match self.result {
@@ -134,17 +139,16 @@ impl SessionOutput {
                     response.source,
                 );
                 for session in &response.sessions {
-                    session.write_summary(&mut text);
+                    session.write_summary(&mut text, terminal);
                 }
                 if response.truncated {
                     text.push_str("More matches may exist. Narrow the query or raise --limit.\n");
                 }
                 if let Some(cursor) = &response.next_cursor {
-                    let _ = writeln!(
-                        text,
-                        "More Cloud results. Continue with --after {}.",
-                        safe_text(cursor)
-                    );
+                    let _ = writeln!(text, "Continue with --after {}", safe_text(cursor));
+                }
+                if let Some(cursor) = &response.previous_cursor {
+                    let _ = writeln!(text, "Previous page: --before {}", safe_text(cursor));
                 }
                 if response.author_filter_applied == Some(false) {
                     text.push_str(
@@ -153,7 +157,7 @@ impl SessionOutput {
                 }
             }
             SessionResult::Get(response) => {
-                return super::write_output(writer, &response.to_text()?).await;
+                return super::write_output(writer, &response.to_text(terminal)?).await;
             }
         }
         super::write_output(writer, text.as_bytes()).await
@@ -329,14 +333,12 @@ async fn cloud_client(config: &Config) -> Result<cloud::CloudClient, String> {
 
 /// Render untrusted metadata on one terminal line without control codes.
 pub(super) fn safe_text(value: &str) -> String {
-    value
-        .chars()
-        .map(|character| {
-            if character.is_control() {
-                ' '
-            } else {
-                character
-            }
-        })
-        .collect()
+    let mut text = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '\'' | '"' | '\\' => text.push(character),
+            _ => text.extend(character.escape_debug()),
+        }
+    }
+    text
 }
