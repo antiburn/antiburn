@@ -239,8 +239,18 @@ up to 200 UTF-8 bytes of search text and page sizes of 1 to 100. The default
 Cloud page size is 10. Keep the same query, workspace and source when passing
 `next_cursor` to `--after`. Cloud-only searches also accept `--before`.
 Combined search returns Cloud hits in server order, then local hits in local
-index order. A search hit contains no receipt that links it to a local session.
-The CLI keeps the two identities separate.
+index order. A row contains both `local` and `cloud` only when a returned Cloud
+hit and a local search result have one matching accepted upload binding.
+The CLI checks the service origin, destination, upload account, and source path.
+It supports main Claude transcripts and OpenCode V2 sessions with an indexed
+database path. Other sources, copies with a different path, and missing or
+ambiguous bindings stay separate. The upload binding does not prove that the
+local contents match the current Cloud revision.
+
+A combined continuation rechecks pages that previously returned a pair. If a
+pair disappears or its revision changes, start the search again. If more than
+32 pages contain pairs, narrow the search. No match key or source path appears
+in a result or continuation.
 
 Use `--workspace` to select a Cloud workspace. `--active-from` includes sessions
 whose last activity is at or after that instant. `--active-before` includes

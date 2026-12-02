@@ -11,7 +11,9 @@ use crate::{
     document::{MAX_DOCUMENT_BYTES, SessionDocument},
 };
 
+mod combined;
 mod device;
+mod receipt;
 mod search;
 pub(crate) mod workspaces;
 
