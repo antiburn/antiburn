@@ -1163,10 +1163,12 @@ impl Runner {
     ) -> Result<(), String> {
         let (account_current, team_proof) = authority;
         self.continue_discovery = false;
-        let waiting_inventory = self.waiting_inventory.take();
         let device_enabled = store
             .cloud_device_upload_enabled()
             .map_err(|_| "Could not read Cloud upload controls.")?;
+        if !device_enabled {
+            self.waiting_inventory = None;
+        }
         let entries = host
             .spool()?
             .entries()
@@ -1253,6 +1255,7 @@ impl Runner {
         cache.begin_scan();
         let Some(session) = session else {
             self.state = State::ReauthRequired;
+            self.waiting_inventory = None;
             self.candidates.clear();
             self.discovery_cursor = None;
             self.next_reconcile = None;
@@ -1274,6 +1277,7 @@ impl Runner {
             .map_err(|_| "Could not read Cloud sync consent.")?
         else {
             self.state = State::ConsentRequired;
+            self.waiting_inventory = None;
             self.candidates.clear();
             self.discovery_cursor = None;
             self.next_reconcile = None;
@@ -1285,6 +1289,7 @@ impl Runner {
             || policy.team_grant_id.is_some()
         {
             self.state = State::Fenced;
+            self.waiting_inventory = None;
             self.candidates.clear();
             return Ok(());
         }
@@ -1299,6 +1304,7 @@ impl Runner {
             self.candidates.clear();
             self.discovery_cursor = None;
             if policy.paused {
+                self.waiting_inventory = None;
                 self.backfill_revision = None;
                 self.backfill_page = false;
             }
@@ -1351,8 +1357,9 @@ impl Runner {
                 .reservation_retry_at
                 .is_some_and(|deadline| deadline <= now())
         };
-        // Keep directory handles only while the same job can resume in this policy.
-        self.waiting_inventory = waiting_inventory.filter(|(owner, _)| {
+        // A skipped turn leaves the scan in place. Once the policy and jobs are
+        // known, release the scan if its job is no longer allowed or due.
+        self.waiting_inventory = self.waiting_inventory.take().filter(|(owner, _)| {
             jobs.iter().any(|job| {
                 job.identity.capture_id == *owner && waiting_is_due(job) && job.allowed(&policy)
             })
@@ -2531,7 +2538,7 @@ impl Runner {
         } else {
             State::Ready
         };
-        self.continue_discovery = matches!(discovery, DiscoveryRefresh::YieldedDiscoverySlice);
+        self.continue_discovery |= matches!(discovery, DiscoveryRefresh::YieldedDiscoverySlice);
         Ok(())
     }
 }
