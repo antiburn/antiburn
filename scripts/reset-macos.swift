@@ -5,17 +5,41 @@ func report(_ message: String) {
   FileHandle.standardOutput.write(Data("\(message)\n".utf8))
 }
 
+// Send only fixed messages, selected service names, and numeric status codes.
+func stop(_ message: String) -> Never {
+  report("error \(message)")
+  exit(1)
+}
+
 // Keep the same default user keychain through unlock and deletion.
 var defaultKeychain: SecKeychain?
-guard SecKeychainCopyDomainDefault(.user, &defaultKeychain) == errSecSuccess,
-  let keychain = defaultKeychain
-else { exit(1) }
-var state: SecKeychainStatus = 0
-guard SecKeychainGetStatus(keychain, &state) == errSecSuccess else { exit(1) }
-if state & SecKeychainStatus(kSecUnlockStateStatus) == 0 {
-  guard SecKeychainUnlock(keychain, 0, nil, false) == errSecSuccess else { exit(1) }
+let defaultStatus = SecKeychainCopyDomainDefault(.user, &defaultKeychain)
+guard defaultStatus == errSecSuccess, let keychain = defaultKeychain else {
+  stop(
+    "Could not open the default user keychain (OSStatus \(defaultStatus)). "
+      + "Check the default keychain in Keychain Access and use the same macOS login as Desktop.")
 }
-guard SecKeychainSetUserInteractionAllowed(false) == errSecSuccess else { exit(1) }
+var state: SecKeychainStatus = 0
+let stateStatus = SecKeychainGetStatus(keychain, &state)
+guard stateStatus == errSecSuccess else {
+  stop(
+    "Could not read the default user keychain status (OSStatus \(stateStatus)). "
+      + "Check your login's keychain in Keychain Access.")
+}
+if state & SecKeychainStatus(kSecUnlockStateStatus) == 0 {
+  let unlockStatus = SecKeychainUnlock(keychain, 0, nil, false)
+  guard unlockStatus == errSecSuccess else {
+    stop(
+      "Could not unlock the default user keychain (OSStatus \(unlockStatus)). "
+        + "Unlock it in Keychain Access and retry.")
+  }
+}
+let interactionStatus = SecKeychainSetUserInteractionAllowed(false)
+guard interactionStatus == errSecSuccess else {
+  stop(
+    "Could not prevent Keychain prompts during deletion (OSStatus \(interactionStatus)). "
+      + "Run the reset from your macOS login session.")
+}
 report("ready")
 
 // The reset script closes the pipe if its safety check fails.
@@ -28,11 +52,20 @@ for service in CommandLine.arguments.dropFirst() {
   ]
   var status: OSStatus
   repeat { status = SecItemDelete(query as CFDictionary) } while status == errSecSuccess
-  guard status == errSecItemNotFound else { exit(1) }
+  guard status == errSecItemNotFound else {
+    stop(
+      "Could not clear credentials for \(service) (OSStatus \(status)). "
+        + "Check that your default user keychain is unlocked and allows deletion in Keychain Access."
+    )
+  }
 }
 report("credentials cleared")
 
 guard readLine() == "clear preferences" else { exit(0) }
-UserDefaults.standard.removePersistentDomain(forName: CommandLine.arguments[1])
-guard UserDefaults.standard.synchronize() else { exit(1) }
+let appID = CommandLine.arguments[1]
+let defaults = UserDefaults.standard
+defaults.removePersistentDomain(forName: appID)
+guard defaults.synchronize(), defaults.persistentDomain(forName: appID)?.isEmpty != false else {
+  stop("Could not clear preferences for \(appID). Check access to ~/Library/Preferences and retry.")
+}
 report("preferences cleared")

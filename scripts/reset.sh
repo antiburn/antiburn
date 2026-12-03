@@ -112,6 +112,7 @@ elif os_name == "Linux":
 else:
     fail("Desktop reset requires macOS or Linux.")
 
+database = dirs[0] / (log_name + ".sqlite3")
 targets = dict.fromkeys(dirs + files)
 dir_flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
 # Ancestors need search access only. macOS can deny read access to Library/Cookies.
@@ -223,6 +224,8 @@ def check_target(path, remove):
     action = "remove" if remove else "inspect"
     try:
         return walk_target(path, remove)
+    except SystemExit as error:
+        fail(f"Could not {action} {target_label(path)}. {error.code}")
     except OSError as error:
         fail(f"Could not {action} {target_label(path)} ({error_name(error)}). Check the path and its permissions.")
     except RecursionError:
@@ -261,14 +264,25 @@ def check_closed(args, label, target=None):
     result = run_tool(args, capture_output=True)
     # macOS lsof +D can print a matching PID and exit 1 when other files are closed.
     if result.returncode == 0 or result.stdout:
+        pids = re.findall(rb"^p?([0-9]+)$", result.stdout, re.MULTILINE)
+        processes = f" PIDs: {b', '.join(dict.fromkeys(pids)).decode('ascii')}." if pids else ""
         if target is None:
-            fail("Quit both Antiburn Desktop profiles and stop any running antiburn CLI commands before resetting.")
-        fail("Close Antiburn and other Desktop storage readers before resetting.")
+            fail("Quit both Antiburn Desktop profiles and stop any running antiburn CLI commands before resetting."
+                 + processes)
+        fail(f"Close Antiburn and other Desktop storage readers before resetting. Storage: {label}." + processes)
     stderr = result.stderr
     if target is not None and os_name == "Linux" and only_unrelated_fuse_warnings(stderr, target):
         stderr = b""
     if result.returncode != 1 or stderr:
-        fail(f"Could not check {label} with {args[0]} (exit {result.returncode}). Check process and file access.")
+        details = f" {stderr.decode(errors='replace').strip()!r}." if stderr else ""
+        fail(f"Could not check {label} with {args[0]} (exit {result.returncode})."
+             f"{details} Check process and file access.")
+
+
+def check_app_closed():
+    # A running Desktop can reopen storage even when lsof finds no open files.
+    # Both profiles and the CLI use this process name.
+    check_closed(["pgrep", "-x", "antiburn"], "the antiburn process")
 
 
 def check_readers(path):
@@ -325,29 +339,34 @@ def preflight():
     if resolve_home() != home:
         fail("HOME changed during the reset. Check its path and retry.")
     check_storage_boundaries()
-    existing = []
-    cookie_blocked = False
-    for path in targets:
-        present = check_target(path, remove=False)
-        if present is None:
-            cookie_blocked = True
-        elif present:
-            existing.append(path)
+    existing = [path for path in targets if check_target(path, remove=False)]
     for suffix in ("", "-wal", "-shm", "-journal"):
-        db = dirs[0] / (log_name + ".sqlite3" + suffix)
+        db = database.with_name(database.name + suffix)
         try:
             if not stat.S_ISREG(db.lstat().st_mode):
-                fail("Unexpected Desktop database file type.")
+                fail(f"Unexpected Desktop database file type: {db}. Check for symbolic links.")
         except FileNotFoundError:
             pass
         except OSError as error:
-            fail(f"Could not inspect {db.name} ({error_name(error)}). Check database permissions.")
-    # A running Desktop can reopen storage even when lsof finds no open files.
-    # Both profiles and the CLI use this process name.
-    check_closed(["pgrep", "-x", "antiburn"], "the antiburn process")
+            fail(f"Could not inspect {db} ({error_name(error)}). Check database permissions.")
+    check_app_closed()
     for path in existing:
         check_readers(path)
-    return existing, cookie_blocked
+    return existing
+
+
+def verify_removed():
+    cookie_blocked = False
+    # The data directory contains the onboarding state in the SQLite database.
+    # Its absence also rules out any remaining database sidecars.
+    for path in targets:
+        present = check_target(path, remove=False)
+        if present:
+            fail(f"Desktop storage still exists after removal: {target_label(path)}. "
+                 "Keep Desktop closed and stop any process that can recreate this storage.")
+        if present is None:
+            cookie_blocked = True
+    return cookie_blocked
 
 
 def dbus_call(destination, path, method, *args):
@@ -414,22 +433,38 @@ def macos_reset():
     except OSError as error:
         fail(f"Could not start swift ({error_name(error)}). Check that Swift is installed and on PATH.")
     with process:
-        if process.stdout.readline() != b"ready\n":
-            fail("Could not prepare the Desktop keychain. Check Swift and Keychain access and retry.")
+        macos_reply(process, b"ready", "prepare the Desktop keychain")
         yield process
 
 
-def macos_step(process, command, reply, error_message):
+def macos_reply(process, expected, action):
+    try:
+        reply = process.stdout.readline()
+    except OSError as error:
+        fail(f"Could not {action}. Could not read the Swift helper reply ({error_name(error)}).")
+    if reply == expected + b"\n":
+        return
+    if reply.startswith(b"error "):
+        fail(reply[6:].decode(errors="replace").strip())
+    if not reply:
+        process.stdin.close()
+        fail(f"Could not {action}. Swift helper exited with status {process.wait()}. "
+             "Run swiftc -typecheck scripts/reset-macos.swift to check Swift and the helper.")
+    fail(f"Could not {action}. The Swift helper gave an unexpected reply. Check scripts/reset-macos.swift.")
+
+
+def macos_step(process, command, reply, action):
     try:
         process.stdin.write(command + b"\n")
-        if process.stdout.readline() == reply + b"\n":
-            return
-    except OSError:
+    except BrokenPipeError:
+        # The helper can exit before reading the command. Read its last reply.
         pass
-    fail(error_message)
+    except OSError as error:
+        fail(f"Could not {action}. Could not send the command to the Swift helper ({error_name(error)}).")
+    macos_reply(process, reply, action)
 
 
-def remove_profile(existing, cookie_blocked, macos, owner):
+def remove_profile(existing, macos, owner):
     deleted = []
     removing = None
     credentials_cleared = False
@@ -437,25 +472,24 @@ def remove_profile(existing, cookie_blocked, macos, owner):
     try:
         if macos is not None:
             macos_step(macos, b"clear credentials", b"credentials cleared",
-                       "Could not clear Desktop credentials. Check Keychain access and retry.")
+                       "clear Desktop credentials")
         else:
             clear_linux_credentials(owner)
         credentials_cleared = True
+        check_app_closed()
         for path in existing:
             # This check narrows the window for new readers. It does not lock
             # the target or prevent a reader from opening it during deletion.
             check_readers(path)
             removing = target_label(path)
-            removed = check_target(path, remove=True)
-            if removed:
+            if check_target(path, remove=True):
                 deleted.append(removing)
-            elif removed is None:
-                cookie_blocked = True
             removing = None
         if macos is not None:
             preferences_started = True
             macos_step(macos, b"clear preferences", b"preferences cleared",
-                       "Could not clear Desktop preferences. Check Swift access and retry.")
+                       "clear Desktop preferences")
+        return verify_removed()
     except (SystemExit, KeyboardInterrupt) as error:
         print(error.code if isinstance(error, SystemExit) else "Reset interrupted.", file=sys.stderr)
         credential_status = ("Selected Desktop credentials were cleared." if credentials_cleared
@@ -470,20 +504,23 @@ def remove_profile(existing, cookie_blocked, macos, owner):
         if macos is not None and not preferences_started:
             print("The macOS preferences cleanup did not run.", file=sys.stderr)
         fail(f"Fix the reported problem, then rerun scripts/reset.sh {profile}.")
-    return cookie_blocked
 
 
 with ExitStack() as stack:
-    preflight()
-    macos, owner = None, None
-    if os_name == "Darwin":
-        macos = stack.enter_context(macos_reset())
-    else:
-        owner = prepare_linux_credentials()
-    # Unlock can wait for the user. Check all paths again, including new targets
-    # and mounts, before allowing either credential or file deletion.
-    existing, cookie_blocked = preflight()
-    cookie_blocked = remove_profile(existing, cookie_blocked, macos, owner)
+    try:
+        preflight()
+        macos, owner = None, None
+        if os_name == "Darwin":
+            macos = stack.enter_context(macos_reset())
+        else:
+            owner = prepare_linux_credentials()
+        # Unlock can wait for the user. Check all paths again, including new targets
+        # and mounts, before allowing either credential or file deletion.
+        existing = preflight()
+    except (SystemExit, KeyboardInterrupt) as error:
+        print(error.code if isinstance(error, SystemExit) else "Reset interrupted.", file=sys.stderr)
+        fail(f"Reset stopped before deletion. Fix the reported problem, then rerun scripts/reset.sh {profile}.")
+    cookie_blocked = remove_profile(existing, macos, owner)
 
 if cookie_blocked:
     print(f"macOS denied access to {target_label(legacy_cookie)}. This legacy cookie may remain. "
@@ -491,5 +528,6 @@ if cookie_blocked:
     print(f"Deleted the other {profile} Desktop data and credentials.")
 else:
     print(f"Deleted the {profile} Desktop data and credentials.")
+print(f"Verified that {database} and its SQLite sidecars are absent.")
 print(f"Start the {profile} app to run onboarding again.")
 PY

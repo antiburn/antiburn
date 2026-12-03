@@ -63,6 +63,20 @@ function seed(path) {
   return path;
 }
 
+function seedCompletedOnboarding(database) {
+  mkdirSync(dirname(database), { recursive: true });
+  writeFileSync(database, "");
+  execFileSync("python3", [
+    "-c",
+    `import sqlite3, sys
+from contextlib import closing
+with closing(sqlite3.connect(sys.argv[1])) as store, store:
+    store.execute("CREATE TABLE setting (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    store.execute("INSERT INTO setting VALUES (?, ?)", ("internal:desktopOnboardingState", '"completed"'))`,
+    database,
+  ]);
+}
+
 function profileFiles(home, os, profile, config) {
   const id = identifiers[profile];
   const app = logNames[profile];
@@ -99,15 +113,19 @@ function setup(t, os) {
   const credentials = join(root, "credentials.log");
   writeFileSync(credentials, "");
   // Only these real programs can run. Host credential and database tools stay off PATH.
-  for (const name of ["python3", "ln"]) {
+  for (const name of ["python3", "ln", "mv"]) {
     const path = execFileSync("/bin/sh", ["-c", `command -v ${name}`], {
       encoding: "utf8",
     }).trim();
     symlinkSync(path, join(bin, name));
   }
   const commands = {
-    pgrep:
-      'if [ -n "$TEST_ANTIBURN_RUNNING" ]; then echo 123; exit 0; fi\nexit 1',
+    pgrep: `if [ -n "$TEST_ANTIBURN_RUNNING" ] ||
+  { [ -n "$TEST_ANTIBURN_AFTER_CREDENTIALS" ] && [ -s "$TEST_CREDENTIALS" ]; }; then
+  echo 123
+  exit 0
+fi
+exit 1`,
     lsof: `for arg do
   if [ "$arg" = "$TEST_READER_DIR" ]; then echo p123; fi
   if [ "$arg" = "$TEST_LATE_READER_DIR" ] && [ -f "$TMPDIR/keyring-prepared" ]; then echo p123; fi
@@ -116,15 +134,19 @@ function setup(t, os) {
 if [ -n "$TEST_LSOF_WARNING" ]; then printf '%s\\n' "$TEST_LSOF_WARNING" >&2; fi
 exit 1`,
     swift: `shift
+if [ -n "$TEST_SWIFT_STARTUP_EXIT" ]; then exit "$TEST_SWIFT_STARTUP_EXIT"; fi
+if [ -n "$TEST_KEYCHAIN_ERROR" ]; then printf 'error %s\\n' "$TEST_KEYCHAIN_ERROR"; exit 1; fi
 if [ -n "$TEST_PREPARE_LINK" ]; then ln -s "$TEST_LINK_TARGET" "$TEST_PREPARE_LINK" || exit 2; fi
 : > "$TMPDIR/keyring-prepared"
 printf 'ready\\n'
 IFS= read -r step || exit 0
 [ "$step" = 'clear credentials' ] || exit 2
+if [ -n "$TEST_KEYCHAIN_DELETE_ERROR" ]; then printf 'error %s\\n' "$TEST_KEYCHAIN_DELETE_ERROR"; exit 1; fi
 printf '%s\\n' "$@" >> "$TEST_CREDENTIALS"
 printf 'credentials cleared\\n'
 IFS= read -r step || exit 0
 [ "$step" = 'clear preferences' ] || exit 2
+if [ -n "$TEST_RESTORE_DATA" ]; then mv "$TEST_RESTORE_DATA" "$TEST_DATA_DIRECTORY" || exit 2; fi
 : > "$TMPDIR/preferences-cleared"
 printf 'preferences cleared\\n'`,
     gdbus: `exec python3 - "$@" <<'PY'
@@ -358,6 +380,41 @@ test("debug reset leaves a bare cargo run database under the release identity", 
   preserved([...files.release, database]);
 });
 
+test("macOS debug reset verifies the onboarding database and sidecars are gone", (t) => {
+  const { files, preserved, run } = setup(t, "Darwin");
+  const database = files.dev[0];
+  seedCompletedOnboarding(database);
+  const sidecars = ["-wal", "-shm", "-journal"].map((suffix) =>
+    seed(database + suffix),
+  );
+  const result = run(["dev"]);
+  assert.equal(result.status, 0, result.output);
+  assert.ok(result.output.includes(`Verified that ${database}`), result.output);
+  assert.match(result.output, /Start the dev app to run onboarding again/);
+  assert.equal([database, ...sidecars].some(existsSync), false);
+  preserved(files.release);
+});
+
+test("macOS debug reset fails if the onboarding database returns during cleanup", (t) => {
+  const { files, home, preserved, run } = setup(t, "Darwin");
+  const database = files.dev[0];
+  const replacement = join(dirname(home), "replacement debug data");
+  seedCompletedOnboarding(join(replacement, basename(database)));
+  const result = run(["dev"], "reset dev", {
+    TEST_RESTORE_DATA: replacement,
+    TEST_DATA_DIRECTORY: dirname(database),
+  });
+  assert.equal(result.status, 1, result.output);
+  assert.match(
+    result.output,
+    /still exists.*Application Support\/ai\.antiburn\.desktop\.debug/,
+  );
+  assert.match(result.output, /Reset incomplete/);
+  assert.doesNotMatch(result.output, /Start the dev app/);
+  assert.equal(existsSync(database), true);
+  preserved(files.release);
+});
+
 test("macOS protects a release data directory that links into debug storage", (t) => {
   const { credentials, files, home, preserved, run } = setup(t, "Darwin");
   const release = dirname(files.release[0]);
@@ -420,6 +477,10 @@ test("an lsof access error still stops the reset alongside mount warnings", (t) 
   });
   assert.equal(result.status, 1, result.output);
   assert.match(result.output, /Could not check .* with lsof/);
+  assert.ok(
+    result.output.includes(`lsof: can't open ${dirname(files.dev[0])}`),
+    result.output,
+  );
   preserved([...files.dev, ...files.release]);
   assert.equal(readFileSync(credentials, "utf8"), "");
 });
@@ -429,8 +490,67 @@ test("a running antiburn process stops reset even without an open file", (t) => 
   const result = run(["dev"], "reset dev", { TEST_ANTIBURN_RUNNING: "1" });
   assert.equal(result.status, 1, result.output);
   assert.match(result.output, /Quit both Antiburn Desktop profiles.*CLI/);
+  assert.match(result.output, /PIDs: 123/);
   preserved([...files.dev, ...files.release]);
   assert.equal(readFileSync(credentials, "utf8"), "");
+});
+
+for (const [reason, env, expected] of [
+  [
+    "Swift startup fails",
+    { TEST_SWIFT_STARTUP_EXIT: "78" },
+    /Swift helper exited with status 78/,
+  ],
+  [
+    "Keychain unlock fails",
+    {
+      TEST_KEYCHAIN_ERROR:
+        "Could not unlock the default user keychain (OSStatus -128). Unlock it in Keychain Access and retry.",
+    },
+    /Could not unlock the default user keychain \(OSStatus -128\).*Keychain Access/,
+  ],
+]) {
+  test(`macOS reports why reset stopped when ${reason}`, (t) => {
+    const { credentials, files, preserved, run } = setup(t, "Darwin");
+    const result = run(["dev"], "reset dev", env);
+    assert.equal(result.status, 1, result.output);
+    assert.match(result.output, expected);
+    assert.match(result.output, /Reset stopped before deletion/);
+    assert.doesNotMatch(result.output, /Start the dev app/);
+    preserved([...files.dev, ...files.release]);
+    assert.equal(readFileSync(credentials, "utf8"), "");
+  });
+}
+
+test("macOS reports the service and status if Keychain deletion fails", (t) => {
+  const { files, preferences, preserved, run } = setup(t, "Darwin");
+  const result = run(["dev"], "reset dev", {
+    TEST_KEYCHAIN_DELETE_ERROR:
+      "Could not clear credentials for ai.antiburn.desktop.debug.typesafe (OSStatus -25308). Check Keychain access.",
+  });
+  assert.equal(result.status, 1, result.output);
+  assert.match(
+    result.output,
+    /Could not clear credentials for ai\.antiburn\.desktop\.debug\.typesafe \(OSStatus -25308\)/,
+  );
+  assert.match(result.output, /Reset incomplete/);
+  assert.match(result.output, /No Desktop files were removed/);
+  assert.doesNotMatch(result.output, /Start the dev app/);
+  assert.equal(existsSync(preferences), false);
+  preserved([...files.dev, ...files.release]);
+});
+
+test("an antiburn process that starts during credential deletion stops file removal", (t) => {
+  const { files, preferences, preserved, run } = setup(t, "Darwin");
+  const result = run(["dev"], "reset dev", {
+    TEST_ANTIBURN_AFTER_CREDENTIALS: "1",
+  });
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, /Quit both Antiburn Desktop profiles.*PIDs: 123/);
+  assert.match(result.output, /Selected Desktop credentials were cleared/);
+  assert.match(result.output, /No Desktop files were removed/);
+  assert.equal(existsSync(preferences), false);
+  preserved([...files.dev, ...files.release]);
 });
 
 for (const os of ["Darwin", "Linux"]) {
@@ -507,7 +627,7 @@ test("a reader that opens a later target stops removal and reports progress", (t
   assert.equal(result.status, 1, result.output);
   assert.match(
     result.output,
-    /Close Antiburn and other Desktop storage readers before resetting\./,
+    /Close Antiburn and other Desktop storage readers.*Storage: ~\/Library\/Caches\/.*PIDs: 123/,
   );
   assert.match(
     result.output,

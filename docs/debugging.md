@@ -25,7 +25,7 @@ The debug configuration uses the bundle identifier
 database, and platform privacy grants.
 
 Open **Settings → About → Data folder** to see the exact directory for the
-running build. For a fresh-profile test:
+running build. To test with an empty data folder and keep a copy:
 
 1. Open the active data folder from Settings.
 2. Quit antiburn.
@@ -231,27 +231,23 @@ An app that starts from Finder gets only `/usr/bin:/bin:/usr/sbin:/sbin`;
 Finder launch from a terminal, run
 `osascript -e 'tell application "Finder" to open (POSIX file "/path/to/antiburn.app" as alias)'`.
 
-## Reset first run
+## Replay onboarding
 
-Select **Reset First Run** in the debug-build tray menu. This action clears
-locally indexed session data, resets the main window's saved placement, and
-sets `onboardingCompleted` and `liveUsageStarted` back to `false`. The next
-launch — or the current main window, once it reconciles the new settings —
-shows the first-run Overview again, as a fresh install would.
+Select **Reset onboarding** in the debug build's tray menu. Welcome opens
+again. This clears onboarding progress and the promotion timer. It keeps indexed
+sessions, the main window's saved placement, other settings, and credentials.
 
-This is destructive: unlike the retired packaged-build restart, it does not
-keep indexed sessions. Use the fresh-profile procedure above instead when you
-need a true first-install test without touching an existing debug profile's
-other data.
+## Wipe a local Desktop profile
 
 To erase a local Desktop profile on macOS or Linux, quit both Desktop profiles
 and stop any running `antiburn` CLI commands. Both apps and the CLI share a
-process name. Run one of these commands from the checkout:
+process name. Keep them closed until the script finishes. Run one of these
+commands from the checkout:
 
-| Command | Profile to erase |
-| --- | --- |
-| `scripts/reset.sh` or `scripts/reset.sh dev` | Debug |
-| `scripts/reset.sh release` | Release |
+| Command                                      | Profile to erase |
+| -------------------------------------------- | ---------------- |
+| `scripts/reset.sh` or `scripts/reset.sh dev` | Debug            |
+| `scripts/reset.sh release`                   | Release          |
 
 Type `reset dev` or `reset release` when prompted. This deletes the selected
 profile's database, settings, logs, and caches without a backup. It removes its
@@ -267,16 +263,20 @@ Use a real directory for `HOME`. Its parent can use a symbolic link, such as
 from that directory to the selected storage targets.
 
 On macOS, unlock the default user keychain if prompted. The script names the
-legacy cookie file if privacy settings prevent it from checking that file. On
-Linux, unlock a locked keyring in your password manager, then rerun the reset.
-The script checks storage again before it deletes any credentials or files.
-If deletion stops partway through, fix the reported problem and rerun the same
-command. The script reports which targets it finished deleting.
+legacy cookie file if macOS privacy settings block access to it. On Linux,
+unlock a locked keyring in your password manager, then rerun the reset.
 
-The debug reset uses the identifier from `pnpm --filter @antiburn/desktop dev`.
-A bare `cargo run` can put `antiburn-debug.sqlite3` in the release data folder.
-The debug reset leaves that database in place. A release reset deletes the
-whole release data folder, including that database if it is present.
+The script reports whether it stopped before deletion or after starting it. If
+it stops, fix the reported problem and rerun the same command. On success, the
+script prints the database path and confirms that the database and its SQLite
+sidecars are absent. Start the same build again to run onboarding.
+
+On macOS, `pnpm --filter @antiburn/desktop dev` uses the database at
+`~/Library/Application Support/ai.antiburn.desktop.debug/antiburn-debug.sqlite3`.
+On Linux, it uses `ai.antiburn.desktop.debug/antiburn-debug.sqlite3` under
+`${XDG_DATA_HOME:-~/.local/share}`. A bare `cargo run` can put
+`antiburn-debug.sqlite3` in the release data folder. Only the release reset
+deletes that folder.
 
 ## Show sample notifications
 
