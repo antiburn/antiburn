@@ -3891,6 +3891,78 @@ fn cloud_scheduler_capability_failures_stay_visible_until_a_successful_retry() {
 }
 
 #[test]
+fn terminal_history_does_not_fill_the_active_upload_queue() {
+    let mut fixture = Fixture::new(SUPPRESSED, 0);
+    fs::remove_file(fixture.root.join("session.jsonl")).unwrap();
+    write_source(&fixture.root, &fixture.project, "first", "already uploaded");
+    fixture.accept_first();
+    let first = fixture.service.reserve_identities.lock().unwrap()[0].clone();
+    {
+        let db = fixture.store.lock();
+        db.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<16382)
+             INSERT INTO cloud_sync_source
+             SELECT account_id, destination_id, source_id || '-' || i, record_json
+             FROM n CROSS JOIN cloud_sync_source WHERE source_id=?1",
+            [&first.source_id],
+        )
+        .unwrap();
+        db.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<32766)
+             INSERT INTO cloud_sync_job
+             SELECT 'prior-' || i, account_id, destination_id, source_id,
+                    json_set(record_json, '$.identity.capture_id', 'prior-' || i)
+             FROM n CROSS JOIN cloud_sync_job WHERE capture_id=?1",
+            [&first.capture_id],
+        )
+        .unwrap();
+    }
+    write_source(
+        &fixture.root,
+        &fixture.project,
+        "second",
+        "at the old limit",
+    );
+    fixture.runner.next_reconcile = None;
+    fixture.accept_count(16_384);
+    fixture.restart_scheduler();
+    write_source(&fixture.root, &fixture.project, "late", "after restart");
+    write_source(
+        &fixture.root,
+        &fixture.project,
+        "session",
+        "deleted from Cloud",
+    );
+    fixture.accept_count(16_385);
+    for _ in 0..5 {
+        fixture.turn();
+    }
+    assert_eq!(
+        fixture
+            .store
+            .cloud_sync_outcome_counts("account", "personal", &fixture.service.origin)
+            .unwrap(),
+        (16_385, 1)
+    );
+    fixture.restart_scheduler();
+    fixture.schedule_backfill();
+    for _ in 0..8 {
+        fixture.turn();
+    }
+    let reservations = fixture.service.reserve_identities.lock().unwrap();
+    assert_eq!(reservations.len(), 4);
+    for id in ["first", "second", "late", "session"] {
+        assert_eq!(
+            reservations
+                .iter()
+                .filter(|r| r.source_id.ends_with(&format!("/{id}")))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
 fn cloud_scheduler_verified_suppression_is_terminal_and_other_sources_continue() {
     let mut fixture = Fixture::new(SUPPRESSED, 0);
     fixture.turn();
