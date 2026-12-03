@@ -586,6 +586,24 @@ describe("CLI Settings", () => {
     expect(screen.queryByText(/Couldn’t check the OpenCode skill/)).not.toBeInTheDocument()
   })
 
+  it("keeps a skill event received during registration if the read fails", async () => {
+    vi.mocked(desktopLocalTools.watch).mockImplementationOnce(async (receive) => {
+      receive(tools)
+      return () => undefined
+    })
+    vi.mocked(desktopLocalTools.read).mockRejectedValueOnce(
+      new Error("Skill status read failed"),
+    )
+
+    await act(async () => {
+      render(<CliSection />)
+    })
+
+    expect(desktopLocalTools.read).toHaveBeenCalledOnce()
+    expect(screen.getByText("OpenCode skill installed")).toBeVisible()
+    expect(screen.queryByText(/Couldn’t check the OpenCode skill/)).not.toBeInTheDocument()
+  })
+
   it("starts a fresh skill subscription and ignores callbacks from the closed one", async () => {
     const stop = vi.fn()
     let finish!: (status: LocalToolsStatus) => void

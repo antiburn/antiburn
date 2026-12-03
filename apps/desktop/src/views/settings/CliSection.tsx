@@ -54,13 +54,12 @@ const skillStore = createExternalStore<{ status: LocalToolsStatus | null; error:
     const subscription = desktopLocalTools.watch(receive).catch(() => undefined)
     void subscription.then(async () => {
       if (stopped) return
-      const beforeRead = skillStore.getSnapshot()
       try {
         // Use the Desktop revision for both sources. The store's load gives any event priority.
         receive(await desktopLocalTools.read())
       } catch {
-        // A skill event accepted during the read takes priority over the error.
-        if (skillStore.getSnapshot() === beforeRead) set({ ...beforeRead, error: true })
+        // A skill event can arrive before registration or the read finishes.
+        if (!skillStore.getSnapshot().status) set({ status: null, error: true })
       }
     })
     return () => {
