@@ -1460,6 +1460,54 @@ it("suggests Teams for all verified pages when a later page pauses", async () =>
   expect(ongoing.enable).not.toHaveBeenCalled()
 })
 
+it("keeps the folder proof when Settings re-adds a Team suggestion", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const githubOrganization = "example-org"
+  const group = projectGroup({ githubOrganization })
+  const { sourceKind, sourcePath } = group.projects[0]!
+  const listing = {
+    groups: [group],
+    sourceRoots: [{ sourceKind, path: sourcePath }],
+    nextCursor: null,
+    partial: false,
+  }
+  port.workspaces = vi.fn(async () => [personal, { ...team, githubOrganization }])
+  port.ongoing!.previewGroups = vi.fn(async () => listing)
+  ongoing.groups.mockResolvedValue(listing)
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+  render(
+    <CloudOnboarding
+      session={session}
+      analytics={false}
+      onBack={vi.fn()}
+      onComplete={vi.fn()}
+    />,
+  )
+
+  const destination = await screen.findByRole("combobox", {
+    name: /Sync destination for Studio/,
+  })
+  await waitFor(() => expect(destination).toHaveValue(team.id))
+  act(() => session.selectProject(group.id, true, team.id, true))
+  expect(session.onboardingSelectionNeedsReview).toBe(false)
+  expect(session.getSnapshot().projects?.suggestedProjectIds?.has(group.id)).toBe(false)
+
+  const addedPath = "/Example/Another Worktree"
+  ongoing.groups.mockResolvedValue({
+    ...listing,
+    groups: [
+      {
+        ...group,
+        folderPaths: [...group.folderPaths, addedPath],
+        projects: [...group.projects, { ...group.projects[0]!, projectPath: addedPath }],
+      },
+    ],
+  })
+  await act(async () => session.loadProjects())
+  expect(destination).toHaveValue("")
+  expect(ongoing.enable).not.toHaveBeenCalled()
+})
+
 it("keeps a cached folder unselected until a paused scan verifies it", async () => {
   const { port, ongoing } = cloudProjectFixture()
   const workspace = { ...team, githubOrganization: "example-org" }

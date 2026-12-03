@@ -338,12 +338,15 @@ export class CloudProjectDraft {
 
   /** Stage an allowed choice. The session checks account and destination access first. */
   select(projects: Projects, id: string, selected: boolean, target?: string, settings = false) {
-    if (!settings && selected && target) {
-      const key = projects.groups.find((group) => group.id === id)?.confirmationKey
-      if (key) this.discoveryChoices.set(id, { kind: "manual", binding: key })
-      else this.discoveryChoices.delete(id)
-    } else if (!settings || this.discoveryChoices.get(id)?.kind !== "manual")
-      this.discoveryChoices.delete(id)
+    let binding: string | undefined
+    if (settings) {
+      const staged = this.discoveryChoices.get(id)
+      if (staged?.kind !== "suspended") binding = staged?.binding
+    } else if (selected && target) {
+      binding = projects.groups.find((group) => group.id === id)?.confirmationKey
+    }
+    if (binding) this.discoveryChoices.set(id, { kind: "manual", binding })
+    else this.discoveryChoices.delete(id)
     this.targets = { ...this.targets }
     delete this.targets[id]
     if (selected && target) this.targets[id] = target
