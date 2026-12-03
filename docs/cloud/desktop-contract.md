@@ -500,8 +500,10 @@ background refresh does not block already verified choices in the same scope.
 
 Listings can return partial results. Desktop checks the standard Pi and Codex
 locations before paging the Claude index and Cursor directories. A provider
-scan gets its own 3-second budget. The interface stops waiting after 30 seconds
-without progress or two minutes in total. A user can retry an unfinished listing.
+scan gets its own 3-second budget. The interface stops waiting for a page after
+30 seconds without progress or two minutes even if the scan is advancing.
+Requests that continue the same page share its deadline. The next cursor page
+gets a new deadline. A user can retry an unfinished listing.
 For Codex and Pi, Settings can show a folder as soon as a native header proves
 its path. The same listing page can continue while the user confirms the folder.
 Confirmation reopens the source and checks the folder evidence. The header does
