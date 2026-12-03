@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use serde::Serialize;
 use tauri::{Emitter, Manager};
 
-use crate::cli_install;
+use crate::cli_install::{self, TerminalStatus};
 
 pub(crate) const DEBUG_IDENTIFIER: &str = "ai.antiburn.desktop.debug";
 
@@ -42,7 +42,7 @@ pub enum Reason {
 }
 
 /// A passed CLI test and installed skill do not prove host discovery or callbacks.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
     /// Monotonic within this app process. Ignore responses below the latest revision.
@@ -55,6 +55,8 @@ pub struct Status {
     pub cli_tested: bool,
     /// The generated skill and bound config match their ownership receipts.
     pub skill_installed: bool,
+    /// Independent status for the terminal command. Does not affect `phase`.
+    pub terminal: Option<TerminalStatus>,
     /// A closed setup failure class, not a raw error or filesystem path.
     pub reason: Option<Reason>,
 }
@@ -71,6 +73,7 @@ impl Status {
             cli_installed: false,
             cli_tested: false,
             skill_installed: false,
+            terminal: None,
             reason,
         }
     }
@@ -82,8 +85,32 @@ impl Status {
             cli_installed,
             cli_tested,
             skill_installed: false,
+            terminal: None,
             reason: Some(reason),
         }
+    }
+
+    fn checked(result: Result<(), Reason>, terminal: Option<TerminalStatus>) -> Self {
+        let mut status = match result {
+            Ok(()) => Self {
+                revision: 0,
+                phase: Phase::Ready,
+                cli_installed: true,
+                cli_tested: true,
+                skill_installed: true,
+                terminal: None,
+                reason: None,
+            },
+            Err(reason) => Self::failed(
+                reason,
+                reason != Reason::CliUnavailable,
+                !matches!(reason, Reason::CliUnavailable | Reason::CliTestFailed),
+            ),
+        };
+        if status.cli_tested {
+            status.terminal = terminal;
+        }
+        status
     }
 }
 
@@ -207,29 +234,22 @@ async fn setup(app: &tauri::AppHandle) -> Snapshot {
     }
     let digest = runtime.sha256.clone();
     let worker = app.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        installation::Installation::for_app(&worker)?.reconcile(&runtime)
+    let (result, terminal) = tauri::async_runtime::spawn_blocking(move || {
+        let terminal = cli_install::inspect_terminal(&worker);
+        let result =
+            installation::Installation::for_app(&worker).and_then(|i| i.reconcile(&runtime));
+        (result, terminal)
     })
     .await
-    .unwrap_or(Err(Reason::SetupUnavailable));
+    .unwrap_or((Err(Reason::SetupUnavailable), None));
     Snapshot {
-        status: match result {
-            Ok(()) => Status {
-                revision: 0,
-                phase: Phase::Ready,
-                cli_installed: true,
-                cli_tested: true,
-                skill_installed: true,
-                reason: None,
-            },
-            Err(reason) => Status::failed(reason, true, true),
-        },
+        status: Status::checked(result, terminal),
         tested_sha256: Some(digest),
     }
 }
 
-/// Return busy errors without turning temporary contention into stored failure.
-fn inspect_ready(
+/// Recheck the tested runtime. Temporary lock contention does not change status.
+fn inspect_tested(
     snapshot: &Snapshot,
     inspected: anyhow::Result<cli_install::CliRuntime>,
     inspect_files: impl FnOnce(&cli_install::CliRuntime) -> Result<(), Reason>,
@@ -253,8 +273,9 @@ fn inspect_ready(
     })())
 }
 
-/// Inspect setup without installing files or changing vendor configuration.
-/// A ready snapshot remains valid only for its tested CLI digest and owned files.
+/// Check the tested runtime and terminal without installing files. Recheck
+/// owned files for ready setups. A failed skill setup keeps its diagnostic
+/// until the next setup attempt.
 #[tauri::command]
 pub async fn get_local_tools_status(app: tauri::AppHandle) -> Result<Status, String> {
     let snapshot = app
@@ -263,19 +284,24 @@ pub async fn get_local_tools_status(app: tauri::AppHandle) -> Result<Status, Str
         .lock()
         .map_err(|_| "Local tool status is unavailable.")?
         .snapshot();
-    if snapshot.status.phase != Phase::Ready {
+    if snapshot.status.phase == Phase::Pending || !snapshot.status.cli_tested {
         return Ok(snapshot.status);
     }
     tauri::async_runtime::spawn_blocking(move || {
-        let checked = inspect_ready(&snapshot, cli_install::inspect_cli(&app), |runtime| {
-            installation::Installation::for_app(&app)?.inspect(runtime)
+        let mut terminal = None;
+        let checked = inspect_tested(&snapshot, cli_install::inspect_cli(&app), |runtime| {
+            terminal = cli_install::inspect_terminal(&app);
+            match snapshot.status.reason {
+                Some(reason) => Err(reason),
+                None => installation::Installation::for_app(&app)?.inspect(runtime),
+            }
         })?;
         let (status, changed) = app
             .state::<Controller>()
             .state
             .lock()
             .map_err(|_| "Local tool status is unavailable.".to_owned())?
-            .apply_inspection(snapshot.status.revision, checked);
+            .apply_inspection(snapshot.status.revision, checked, terminal);
         if changed {
             let _ = app.emit("local-tools:changed", &status);
         }
@@ -288,26 +314,28 @@ pub async fn get_local_tools_status(app: tauri::AppHandle) -> Result<Status, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli_install::TerminalAvailability;
 
     #[test]
     fn status_wire_contract_contains_only_closed_setup_metadata() {
-        let status = Status {
-            revision: 0,
-            phase: Phase::Ready,
-            cli_installed: true,
-            cli_tested: true,
-            skill_installed: true,
-            reason: None,
-        };
+        let status = Status::checked(
+            Err(Reason::OwnershipConflict),
+            Some(TerminalStatus {
+                command: "antiburn-dev",
+                availability: TerminalAvailability::PathUnverified,
+            }),
+        );
         assert_eq!(
             serde_json::to_value(status).unwrap(),
             serde_json::json!({
-                "revision": 0, "phase": "ready", "cliInstalled": true, "cliTested": true,
-                "skillInstalled": true, "reason": null,
+                "revision": 0, "phase": "failed", "cliInstalled": true, "cliTested": true,
+                "skillInstalled": false, "reason": "ownership_conflict",
+                "terminal": { "command": "antiburn-dev", "availability": "path_unverified" },
             }),
         );
         let disabled = Status::initial(Some(Reason::DevelopmentToolsDisabled));
         assert_eq!(disabled.phase, Phase::Unavailable);
         assert!(!disabled.cli_installed && !disabled.cli_tested && !disabled.skill_installed);
+        assert!(disabled.terminal.is_none());
     }
 }

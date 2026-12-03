@@ -9,7 +9,7 @@ import {
   type CloudProjectGroup,
   type DesktopCloudProjectGroup,
 } from "./cloud"
-import type { AppInfo } from "./ipcPayloads"
+import type { AppInfo, LocalToolsStatus } from "./ipcPayloads"
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -55,14 +55,15 @@ it("reads the display home from the shared desktop AppInfo contract", async () =
 })
 
 it("reads and observes local tools without using vendor integration status", async () => {
-  const status = {
+  const status: LocalToolsStatus = {
     revision: 3,
-    phase: "ready",
+    phase: "failed",
     cliInstalled: true,
     cliTested: true,
-    skillInstalled: true,
-    reason: null,
-  } as const
+    skillInstalled: false,
+    terminal: { command: "antiburn-dev", availability: "path_unverified" },
+    reason: "ownership_conflict",
+  }
   mocks.appInfo.mockResolvedValue({ cloudEnabled: false })
   mocks.invoke.mockResolvedValue(status)
   expect(await desktopCloudPort.localTools.read()).toEqual(status)
@@ -82,6 +83,7 @@ it("does not read or observe desktop tools in a browser preview", async () => {
     cliInstalled: false,
     cliTested: false,
     skillInstalled: false,
+    terminal: null,
   })
   const stop = await desktopCloudPort.localTools.watch(vi.fn())
   stop()
@@ -117,9 +119,9 @@ it("sends the exact grant only for the folder continuation draft", async () => {
 it("passes an access update only when starting a scoped reapproval", async () => {
   await desktopCloudPort.begin()
   expect(mocks.invoke).toHaveBeenLastCalledWith("cloud_begin")
-  await desktopCloudPort.begin("session_reads")
+  await desktopCloudPort.begin("required")
   expect(mocks.invoke).toHaveBeenLastCalledWith("cloud_begin", {
-    accessUpdate: "session_reads",
+    accessUpdate: "required",
   })
 })
 

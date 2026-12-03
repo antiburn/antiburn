@@ -358,7 +358,7 @@ it("keeps later folder rows and their staged choices when the first page refresh
     expect(session.getSnapshot().projects).toMatchObject({
       groups: [{ id: "studio", sessionCount: 12 }, { id: "later" }],
       choices: { studio: true, later: false },
-      hasMore: false,
+      hasMore: true,
     })
     expect(ongoing.enable).not.toHaveBeenCalled()
   } finally {
@@ -466,7 +466,7 @@ it("requires a new choice when a Team suggestion gains worktrees", async () => {
   }
 })
 
-it("keeps disconnected rows visible without counting or approving cached members", async () => {
+it("keeps disconnected rows and counts without approving cached members", async () => {
   const { port, ongoing } = cloudProjectFixture()
   const studio = projectGroup()
   const staleWorktree = "/Example/worktrees/older"
@@ -498,6 +498,7 @@ it("keeps disconnected rows visible without counting or approving cached members
       ...first,
       nextCursor: { ...first.nextCursor, cwd: "/Example/NewBoundary" },
     })
+    .mockResolvedValueOnce({ ...first, groups: [], nextCursor: null })
   const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
@@ -508,10 +509,24 @@ it("keeps disconnected rows visible without counting or approving cached members
     expect(session.getSnapshot().projects).toMatchObject({
       hasMore: true,
       groups: [
-        { id: "studio", sessionCount: 12, memberPaths: studio.folderPaths },
-        { id: "later", sessionCount: null, discoveryStale: true, captureSupported: false },
+        {
+          id: "studio",
+          sessionCount: 27,
+          memberPaths: [...oldStudio.folderPaths].sort(),
+          discoveryStale: true,
+        },
+        {
+          id: "later",
+          sessionCount: later.sessionCount,
+          discoveryStale: true,
+          captureSupported: false,
+        },
       ],
     })
+    await session.startSync()
+    expect(ongoing.enable).not.toHaveBeenCalled()
+    await session.loadMoreProjects()
+    expect(session.getSnapshot().projects?.groups.map(({ id }) => id)).toEqual(["studio"])
     await session.startSync()
     expect(ongoing.enable).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ projects: studio.projects }),

@@ -10,6 +10,7 @@ import {
   confirmsSavedWrite,
   expectedFolderRoute,
   matchesUploadPolicy,
+  projectProofMatches,
   sameCloudPolicyVersion,
   sameSavedProjectRoutes,
   savedProjectRoutes,
@@ -159,7 +160,10 @@ export function createFolderDestinationChange({
     const current = () =>
       scope.current() &&
       !!getSnapshot().projects?.groups.some(
-        (row) => row.id === id && row.confirmationKey === confirmation && !row.discoveryStale,
+        (row) =>
+          row.id === id &&
+          row.confirmationKey === confirmation &&
+          (!destination || (row.captureSupported && !row.discoveryStale)),
       )
     const routesMatch = () => sameSavedProjectRoutes(readRoutes(), routes)
     return queue(current, async () => {
@@ -275,12 +279,7 @@ export function createSavedProjectUpdate({
       return
     let projects: CloudProjectSelection[] = []
     if (selected) {
-      if (
-        !group ||
-        context.projects?.groups.find((item) => item.id === id)?.confirmationKey !==
-          confirmationKey(group)
-      )
-        return
+      if (!group || !projectProofMatches(context.projects, id, confirmationKey(group))) return
       projects = reviewSavedSource
         ? reviewableSelections(group, policy)
         : supportedSelections(group)

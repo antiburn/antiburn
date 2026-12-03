@@ -10,6 +10,7 @@ import {
   expectedFolderRoute,
   projectBinding,
   projectConfirmationKey,
+  projectProofMatches,
   savedFolderRoute,
   supportedProjectSelections,
   teamFoldersToConfirm,
@@ -75,8 +76,7 @@ export function createTeamFolderConfirmation(session: TeamFolderSession) {
       const projects = supportedProjectSelections(group, pages?.sources ?? [])
       if (
         !projects.length ||
-        context.projects?.groups.find((item) => item.id === id)?.confirmationKey !==
-          projectConfirmationKey(group, projects)
+        !projectProofMatches(context.projects, id, projectConfirmationKey(group, projects))
       )
         return
       additions[id] = projects

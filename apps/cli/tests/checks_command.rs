@@ -18,7 +18,7 @@ fn public_command_help_and_version_use_antiburn_name() {
     assert!(help.status.success());
     let help = String::from_utf8(help.stdout).unwrap();
     assert!(help.contains("check updates"));
-    assert!(help.contains("Search session IDs and titles"));
+    assert!(help.contains("Search for sessions"));
     assert!(help.contains("Usage: antiburn "));
     assert!(!help.contains("antiburn-cli"));
 
@@ -43,6 +43,14 @@ fn debug_command_uses_its_installed_profile_and_allows_an_override() {
         configure_data_directory(&mut command, temp.path(), &data_root);
         command.args(args).output().unwrap()
     };
+
+    let help = call(&["--help"]);
+    assert!(help.status.success());
+    assert!(
+        String::from_utf8(help.stdout)
+            .unwrap()
+            .contains("Usage: antiburn-dev ")
+    );
 
     let release = data_root.join("ai.antiburn.desktop");
     std::fs::create_dir_all(&release).unwrap();

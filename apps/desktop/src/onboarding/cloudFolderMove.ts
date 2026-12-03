@@ -15,6 +15,7 @@ import {
   matchesUploadPolicy,
   projectBinding,
   projectConfirmationKey,
+  projectProofMatches,
   savedExactProjects,
   savedRepositoryProjects,
   selectedProjects,
@@ -407,13 +408,7 @@ function groupCurrent(view: CloudViewSnapshot, groupId: string, confirmationKey:
     !view.projects.loading &&
     !view.projects.scopeInvalid &&
     !view.projects.error &&
-    view.projects.groups.some(
-      (item) =>
-        item.id === groupId &&
-        item.captureSupported &&
-        !item.discoveryStale &&
-        item.confirmationKey === confirmationKey,
-    )
+    projectProofMatches(view.projects, groupId, confirmationKey)
   )
 }
 

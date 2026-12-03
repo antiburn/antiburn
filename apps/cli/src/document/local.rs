@@ -153,6 +153,7 @@ fn local_document(
         source: Source::Local,
         workspace_id: None,
         session_id: input.session_id,
+        title: None,
         environment_key: Some(environment_key),
         revision: None,
         stale: None,

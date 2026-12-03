@@ -15,6 +15,7 @@ import {
   type DesktopCloudProjectGroup,
 } from "../../src/lib/cloud"
 import type { LocalToolsStatus } from "../../src/lib/ipcPayloads"
+import { holdFolderPage } from "./fakes/folderDiscovery"
 
 /** Build preview-only account/request state; simulated success cannot establish product support. */
 export function cloudFixture(name: string, refreshFolders?: () => void): CloudPort {
@@ -25,10 +26,13 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
   const deferFolders = params.has("deferFolders")
   const pausedFolderCheck = name === "native-preview" && params.has("pausedFolderCheck")
   const recheckFolderDetails = pausedFolderCheck && params.has("recheckFolderDetails")
+  const folderStability = params.has("folderStability")
   const rollingProgress = params.has("rollingProgress")
   const backgroundProgress = params.has("backgroundProgress")
   const partialSettingsFolders = params.has("partialSettingsFolders")
   const pagedSettingsFolders = params.has("pagedSettingsFolders")
+  const grantCase = params.get("deviceGrant")
+  let updateAttempts = 0
   const joinedTeam = name === "settings-folders" && params.has("joinedTeam")
   const dashboardAvailable = params.has("dashboard")
   const hideGroupedFolderOnRefresh = params.has("reverseFolderFocus")
@@ -75,6 +79,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
   let value: CloudSnapshot = {
     ...emptyCloudSnapshot,
     dashboardAvailable,
+    accessUpdateAvailable: !!grantCase && grantCase !== "complete",
     authEnabled: !["marketing", "marketing_failed"].includes(name),
     syncEnabled:
       name === "settings-progress" ||
@@ -342,6 +347,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
     cliInstalled: phase === "ready" || phase === "failed",
     cliTested: phase === "ready",
     skillInstalled: phase === "ready",
+    terminal: phase === "ready" ? { command: "antiburn-dev", availability: "ready" } : null,
     reason: phase === "failed" ? "cli_test_failed" : null,
   })
   let localTools = toolsStatus(
@@ -385,7 +391,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
       ? {
           workspaces: async () => [
             { id: "synthetic-personal", name: "Personal", kind: "personal" as const },
-            ...(pausedFolderCheck
+            ...(pausedFolderCheck || (folderStability && !document.body.dataset.folderTeamLost)
               ? [{ id: "synthetic-team", name: teamName, kind: "team" as const }]
               : []),
           ],
@@ -525,6 +531,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
         }
       },
       groups: async (_binding, after) => {
+        if (folderStability) return holdFolderPage(after)
         folderReadCount++
         if (deferFolders || partialSettingsFolders || pagedSettingsFolders)
           document.body.dataset.folderReadCalls = String(folderReadCount)
@@ -653,6 +660,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
         return saved
       },
       enable: async (consent) => {
+        if (folderStability) document.body.dataset.folderPolicyWrites = consent.destinationId
         if (firstPersonalSaveFailure) {
           personalSaveCalls += 1
           document.body.dataset.personalSaveCalls = String(personalSaveCalls)
@@ -748,6 +756,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
         ongoing = {
           ...ongoing,
           backfillInProgress: true,
+          fullSyncInProgress: true,
           uploadProgress: {
             uploaded: 2,
             found: 436,
@@ -767,7 +776,17 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
         )
       return value
     },
-    watch: async () => {
+    watch: async (publish) => {
+      const approve = () => {
+        value = {
+          ...value,
+          accessUpdateAvailable: false,
+          accessUpdate: null,
+          grantId: "synthetic-replacement",
+        }
+        publish(value)
+      }
+      window.addEventListener("fixture:approve-device", approve)
       const releaseFolders = () => {
         // Keep an early release for the next read. A remount can replace this watcher.
         if (folderWatcher !== releaseFolders) return
@@ -787,6 +806,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
         window.addEventListener("cloud-fixture:finish-folders", releaseFolders)
       }
       return () => {
+        window.removeEventListener("fixture:approve-device", approve)
         window.removeEventListener("cloud-fixture:recheck-folders", recheckFolders)
         window.removeEventListener("cloud-fixture:finish-folders", releaseFolders)
         if (folderWatcher !== releaseFolders) return
@@ -795,11 +815,21 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
         folderReleasePending = false
       }
     },
-    begin: async () => {
+    begin: async (update) => {
+      if (update === "required") {
+        updateAttempts++
+        document.body.dataset.updateAttempts = String(updateAttempts)
+        value = { ...value, accessUpdate: updateAttempts === 2 ? "failed" : "waiting" }
+        return value
+      }
       value = { ...value, status: value.authEnabled ? "waiting" : "idle" }
       return value
     },
     cancel: async () => {
+      if (value.accessUpdate === "waiting") {
+        value = { ...value, accessUpdate: null }
+        return value
+      }
       value = { ...value, status: "cancelled" }
       return value
     },
@@ -813,10 +843,6 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
     },
     signOut: async () => {
       value = { ...emptyCloudSnapshot, authEnabled: value.authEnabled, status: "signed_out" }
-      return value
-    },
-    resetLocal: async () => {
-      value = { ...emptyCloudSnapshot, status: "signed_out", remoteRevocationUnconfirmed: true }
       return value
     },
     localTools: {

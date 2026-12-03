@@ -13,17 +13,14 @@ use crate::{
     document::{IndexedDatabase, LocalSource, SessionDocument, read_local},
 };
 
-const SESSION_METADATA: &str = "WITH session_metadata AS (
-    SELECT environment_key, agent, session_id, updated_at_epoch,
-           CASE WHEN title_source IN ('userRename', 'aiGenerated', 'explicit')
-                THEN title END AS display_title
-      FROM session
-)
-SELECT environment_key, agent, session_id, display_title, updated_at_epoch
-  FROM session_metadata";
+/// Column order for `read_metadata`, including only titles meant for display.
+pub(super) const SESSION_METADATA_COLUMNS: &str = "environment_key, agent, session_id,
+     CASE WHEN title_source IN ('userRename', 'aiGenerated', 'explicit')
+          THEN title END AS display_title,
+     updated_at_epoch";
 
 /// Local session metadata. The full identity distinguishes sessions that share an ID.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SearchSession {
     pub identity: SessionIdentity,
     /// The stored title, excluding titles marked as excerpts and unknown sources.
@@ -48,16 +45,21 @@ pub struct SearchResponse {
     pub truncated: bool,
 }
 
-/// Open the product database and run one query off the async runtime thread.
-pub(crate) async fn lookup(
+/// Last emitted local row, in database sort order.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct LocalPosition(pub Option<i64>, pub String, pub String, pub String);
+
+/// Read one local page off the runtime thread. A zero limit checks for more
+/// matches when Cloud results fill the page.
+pub(crate) async fn lookup_page(
     query: String,
-    limit: Option<u16>,
+    limit: u16,
     config: Config,
+    after: Option<LocalPosition>,
 ) -> Result<SearchResponse, String> {
     tokio::task::spawn_blocking(move || {
         let connection = open_session_database(&config)?;
-        let limit = limit.unwrap_or(config.search_limit);
-        read_sessions(&connection, &query, limit)
+        read_sessions(&connection, &query, limit, after)
             .map_err(|error| format!("could not search Antiburn sessions: {error}"))
     })
     .await
@@ -116,39 +118,8 @@ fn local_index_error(error: &rusqlite::Error) -> &'static str {
     }
 }
 
-/// Read matches and optional accepted source keys from the same SQLite snapshot.
-#[cfg(feature = "cloud")]
-pub(crate) async fn lookup_with_receipts(
-    query: String,
-    limit: u16,
-    config: Config,
-    workspace_id: String,
-    origin: String,
-) -> Result<(SearchResponse, Vec<Option<String>>), String> {
-    tokio::task::spawn_blocking(move || {
-        let mut connection = open_session_database(&config)?;
-        let read = || "could not search local Antiburn sessions and source receipts";
-        let snapshot = connection.transaction().map_err(|_| read())?;
-        let result = read_sessions(&snapshot, &query, limit).map_err(|_| read())?;
-        let lookup = crate::cloud_identity::ReceiptLookup::new(&snapshot, &workspace_id, &origin)
-            .map_err(|_| read())?;
-        let keys = result
-            .sessions
-            .iter()
-            .map(|row| match &lookup {
-                Some(lookup) => lookup.source_key(&row.identity),
-                None => Ok(None),
-            })
-            .collect::<rusqlite::Result<_>>()
-            .map_err(|_| read())?;
-        Ok((result, keys))
-    })
-    .await
-    .map_err(|_| "local Antiburn session search task failed")?
-}
-
 /// Open the product store with the shared local metadata read limits.
-fn open_session_database(config: &Config) -> Result<Connection, String> {
+pub(super) fn open_session_database(config: &Config) -> Result<Connection, String> {
     let path = find_database_path(config)?;
     let connection = open_read_only(&path, config.busy_timeout)?;
     let deadline = Instant::now() + config.local_search_timeout;
@@ -226,19 +197,32 @@ fn read_indexed_database(
 }
 
 /// Read only the session table, which has one row per full session identity.
-fn read_sessions(
+pub(super) fn read_sessions(
     connection: &Connection,
     query: &str,
     limit: u16,
+    after: Option<LocalPosition>,
 ) -> rusqlite::Result<SearchResponse> {
     let mut statement = connection.prepare(&format!(
-        "{SESSION_METADATA}
-         WHERE instr(lower(session_id), lower(?1)) > 0
-            OR instr(lower(display_title), lower(?1)) > 0
+        "SELECT * FROM (SELECT {SESSION_METADATA_COLUMNS} FROM session)
+         WHERE (instr(lower(session_id), lower(?1)) > 0
+            OR instr(lower(display_title), lower(?1)) > 0)
+           AND (?3 IS NULL OR updated_at_epoch < ?4 OR (updated_at_epoch IS NULL AND ?4 IS NOT NULL)
+             OR (updated_at_epoch IS ?4 AND (environment_key,agent,session_id) > (?3,?5,?6)))
          ORDER BY updated_at_epoch DESC, environment_key, agent, session_id
          LIMIT ?2"
     ))?;
-    let rows = statement.query_map(params![query, i64::from(limit) + 1], read_metadata)?;
+    let rows = statement.query_map(
+        params![
+            query,
+            i64::from(limit) + 1,
+            after.as_ref().map(|p| &p.1),
+            after.as_ref().and_then(|p| p.0),
+            after.as_ref().map(|p| &p.2),
+            after.as_ref().map(|p| &p.3)
+        ],
+        read_metadata,
+    )?;
     let mut sessions = rows.collect::<rusqlite::Result<Vec<_>>>()?;
     let limit = usize::from(limit);
     let truncated = sessions.len() > limit;
@@ -250,7 +234,7 @@ fn read_sessions(
     })
 }
 
-fn read_metadata(row: &Row<'_>) -> rusqlite::Result<SearchSession> {
+pub(super) fn read_metadata(row: &Row<'_>) -> rusqlite::Result<SearchSession> {
     Ok(SearchSession {
         identity: read_identity(row)?,
         title: row.get(3)?,

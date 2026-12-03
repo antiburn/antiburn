@@ -18,6 +18,7 @@ import {
   confirmsSavedWrite,
   expectedFolderRoute,
   projectBinding,
+  projectProofMatches,
   sameCloudPolicyVersion,
   selectedProjects,
   teamFoldersToConfirm,
@@ -75,9 +76,7 @@ function isCurrentProjectFolderRoute(
       (group) =>
         destinationFor(group.id) === id &&
         !hasSavedProject(group.id) &&
-        projects.groups.some(
-          (item) => item.id === group.id && item.confirmationKey === group.confirmationKey,
-        ),
+        projectProofMatches(projects, group.id, group.confirmationKey),
     )
   )
 }
@@ -152,6 +151,7 @@ export function createFolderRouteWriter(session: FolderRouteSession) {
       const policy = session.policy(binding.destinationId)
       if (
         !member ||
+        !projectProofMatches(session.getSnapshot().projects, group.id, group.confirmationKey) ||
         group.confirmationKey !== session.confirmationKey(member) ||
         (targets[group.id] ?? (settings ? undefined : personal)) !== binding.destinationId ||
         session.hasSavedProject(group.id, settings) ||
@@ -239,6 +239,7 @@ export function createFolderRouteWriter(session: FolderRouteSession) {
       )
     }
     const requested: RequestedFolderRoute[] = []
+    const pages = session.getPages()
     const check = (previous = savedRoutes) =>
       checkOnboardingFolderRoutes(requested, previous, session.policy)
     let needsReadback = false
@@ -256,7 +257,6 @@ export function createFolderRouteWriter(session: FolderRouteSession) {
         const target = { ...binding, destinationId: id }
         const ids = groups.map((group) => group.id)
         const choices = Object.fromEntries(ids.map((id) => [id, true]))
-        const pages = session.getPages()
         const selected = selectedProjects(
           pages?.groups.filter((group) => ids.includes(group.id)) ?? [],
           pages?.sources ?? [],

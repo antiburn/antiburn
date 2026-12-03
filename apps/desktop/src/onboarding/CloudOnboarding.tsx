@@ -9,7 +9,6 @@ import {
 } from "react"
 import { ArrowUp, ArrowUpRight, Check, LoaderCircle, Plus, UserRound } from "lucide-react"
 import appIcon from "../assets/app-icon.png"
-import { DeviceAccessUpdate } from "./DeviceAccessUpdate"
 import { cloudFolderLocalOnlyReason, type CloudPort } from "../lib/cloud"
 import { noteCloudAction } from "../lib/onboardingAnalytics"
 import {
@@ -20,14 +19,11 @@ import {
   cloudUploadStatusUnknown,
   type CloudViewSnapshot,
 } from "./CloudSession"
-import { CloudProjectFolders, orderOnboardingProjectGroups } from "./CloudOnboardingFolders"
+import { CloudProjectFolders } from "./CloudOnboardingFolders"
+import { CloudOnboardingLocalTools } from "./CloudOnboardingLocalTools"
 import { changeFolderWithFocus } from "./cloudFolderFocus"
 import { cloudCaptureUnsupported, cloudDiscoveryRetryMessage } from "./cloudProjectScope"
-import {
-  cloudAccountCleanupPending,
-  cloudSignOutBeforeSignIn,
-  teamFoldersToConfirm,
-} from "./cloudSessionState"
+import { teamFoldersToConfirm } from "./cloudSessionState"
 import "./onboarding.css"
 import "../styles/session-rows.css"
 import "./cloud.css"
@@ -149,7 +145,6 @@ export function CloudOnboarding({
     value.cloud.authEnabled &&
     ["waiting", "opening"].includes(value.cloud.status)
   const checkingSignIn = value.cloud.authEnabled && value.cloud.status === "returned"
-  const cleanupPending = cloudAccountCleanupPending(value.cloud)
   const signInFailed =
     value.loaded &&
     [
@@ -159,7 +154,6 @@ export function CloudOnboarding({
       "rejected",
       "invalid_response",
       "credential_failed",
-      "revocation_unconfirmed",
     ].includes(value.cloud.status)
   const footerError = error ?? (value.screen !== "complete" ? value.error : null)
   const ongoing = value.lastTeamSync ?? value.ongoing
@@ -210,7 +204,11 @@ export function CloudOnboarding({
           : {
               ...first,
               editable,
-              ...(!workspaces.some(({ id }) => id === first.id) && { allowedWorkspaceIds: [] }),
+              ...(!workspaces.some(({ id }) => id === first.id) && {
+                allowedWorkspaceIds: [],
+                ...(projects?.workspaces &&
+                  first.label && { label: `${first.label} (unavailable)` }),
+              }),
             },
       )
     }
@@ -280,6 +278,10 @@ export function CloudOnboarding({
     teamFoldersToConfirm(value, id),
   )
   const uploadStatusUnknown = cloudUploadStatusUnknown(value.ongoing)
+  const editsNeedProof = [...editedDestinations].some(
+    ([id, target]) =>
+      !!target && !selectableGroups.some((group) => group.id === id && !group.discoveryStale),
+  )
   const showWorkspaceNote = projects?.loaded && !projects.error
   const folderDiscoveryFailed =
     !!projects?.error ||
@@ -337,10 +339,12 @@ export function CloudOnboarding({
     (!projects ||
       projects.loading ||
       projects.retrying ||
-      (projects.hasMore && !!projects.paging))
+      (projects.hasMore && !!projects.paging && !projects.refreshError))
   const canRetryFolderCheck =
     !checkingFolders &&
     (projects?.error ||
+      projects?.refreshError ||
+      folderUploadCheckFailed ||
       folderInventoryPaused ||
       emptyPartialListing ||
       (projects?.loaded &&
@@ -359,7 +363,7 @@ export function CloudOnboarding({
             ? checkingFolders
               ? "Checking selected folders. Choose Don’t sync to skip them."
               : "Selected folders need another check. Retry the folder check or choose Don’t sync."
-            : !hasFolderEdits && selectionNeedsReview
+            : editsNeedProof || (!hasFolderEdits && selectionNeedsReview)
               ? "Review the destination for any folder whose check changed."
               : !hasFolderEdits && needsWorkspaceChoice
                 ? "Choose a workspace or Don’t sync for each marked folder before starting."
@@ -367,7 +371,7 @@ export function CloudOnboarding({
   const workspaceNote =
     syncBlocker ??
     (hasWorkspaceChoice ? "Each folder uploads only to its selected workspace." : null)
-  const selectableFolders = selectableGroups.length
+  const selectableFolders = visibleGroups.length
   const folderStatus = useRef<HTMLSpanElement>(null)
   const [inlineStatusVisible, setInlineStatusVisible] = useState(true)
   const initialCheck = checkingFolders && !visibleGroups.length
@@ -401,28 +405,6 @@ export function CloudOnboarding({
         (value.cloud.captureEnabled &&
           !projects?.needsChoiceReview &&
           folderUploadCheckFailed)))
-  const toolsPhase = value.localTools?.phase ?? "pending"
-  const toolsReady = !value.localToolsError && toolsPhase === "ready"
-  const toolsFailed = !!value.localToolsError || toolsPhase === "failed"
-  const toolsTitle = value.localToolsError
-    ? "Local tools status unavailable"
-    : {
-        ready: "Local tools ready",
-        pending: "Setting up local tools",
-        unavailable: "Local tools unavailable",
-        failed: "Local tools setup failed",
-      }[toolsPhase]
-  const toolsDetail = value.localToolsError
-    ? "Check Settings → CLI."
-    : toolsPhase === "ready"
-      ? "CLI installed · Skill installed"
-      : toolsPhase === "failed"
-        ? value.localTools?.reason === "cli_unavailable"
-          ? "CLI unavailable. Try Repair in Settings → CLI."
-          : "Try Repair in Settings → CLI."
-        : toolsPhase === "unavailable"
-          ? "Unavailable for this setup."
-          : "CLI and skill"
   const finish = async () => {
     if (busy || savingFolderEdits || (value.screen !== "complete" && value.busy)) return
     if (analytics)
@@ -568,16 +550,6 @@ export function CloudOnboarding({
             >
               Cancel sign-in
             </button>
-          ) : cleanupPending ? (
-            !value.cloud.localResetAvailable && (
-              <button
-                className="onboarding-secondary"
-                disabled={disabled || !value.loaded}
-                onClick={() => void session.signOut()}
-              >
-                {value.cloud.localCleanupPending ? "Finish signing out" : "Sign out"}
-              </button>
-            )
           ) : !accessUpdateWaiting && !checkingSignIn ? (
             <button
               className={
@@ -598,24 +570,13 @@ export function CloudOnboarding({
               <ArrowUpRight size={16} aria-hidden />
             </button>
           ) : null}
-          {accessUpdateWaiting && (
-            <DeviceAccessUpdate
-              value={value.cloud}
-              busy={disabled}
-              update={session.begin}
-              cancel={session.cancel}
-              onboarding
-            />
-          )}
           <p
             className={`cloud-status type-footnote ${signInFailed ? "text-system-red-text" : "text-onboarding-muted"}`}
             role="status"
           >
             {value.loaded
-              ? cleanupPending
-                ? value.cloud.localResetAvailable
-                  ? "Open Cloud in Settings to reset sign-in on this device."
-                  : cloudSignOutBeforeSignIn
+              ? accessUpdateWaiting
+                ? "Continue locally, then open Settings to cancel the pending device access update before signing in."
                 : value.cloud.authEnabled || value.cloud.status === "browser_failed"
                   ? cloudStatusMessage(value.cloud.status)
                   : ""
@@ -632,13 +593,6 @@ export function CloudOnboarding({
             <h1 className="type-onboarding-title" tabIndex={-1} ref={focusHeading}>
               You’re signed in to antiburn
             </h1>
-            <DeviceAccessUpdate
-              value={value.cloud}
-              busy={disabled}
-              update={session.begin}
-              cancel={session.cancel}
-              onboarding
-            />
             {value.cloud.status === "signed_in" &&
               !value.cloud.setupError &&
               !canContinueToFolders && (
@@ -691,17 +645,14 @@ export function CloudOnboarding({
           {projects && (visibleGroups.length > 0 || projectListComplete) ? (
             <CloudProjectFolders
               id={foldersId}
-              groups={orderOnboardingProjectGroups(visibleGroups)}
+              groups={visibleGroups}
               suggestedProjectIds={projects.suggestedProjectIds}
               checkingMore={checkingFolders && !retryMessage}
               onCheckingMoreVisibility={setInlineStatusVisible}
               choices={projects.choices}
               disabled={
                 busy ||
-                (projects.loading && !projects.preview) ||
-                (!projects.loaded && !projects.preview) ||
                 !!projects.scopeInvalid ||
-                !!projects.error ||
                 !!value.cloud.setupError ||
                 !personalDestination
               }
@@ -904,21 +855,10 @@ export function CloudOnboarding({
                   Manage uploads in Settings
                 </span>
               </div>
-              <div>
-                {toolsReady ? (
-                  <Check className="cloud-agent-tick" size={12} aria-hidden />
-                ) : (
-                  <span aria-hidden />
-                )}
-                <strong
-                  className={
-                    toolsFailed ? "type-headline text-system-red-text" : "type-headline"
-                  }
-                >
-                  {toolsTitle}
-                </strong>
-                <span className="type-callout text-onboarding-muted">{toolsDetail}</span>
-              </div>
+              <CloudOnboardingLocalTools
+                status={value.localTools}
+                error={value.localToolsError}
+              />
             </div>
           ) : (
             <button
@@ -1006,7 +946,7 @@ export function CloudOnboarding({
                         projects.scopeInvalid ||
                         !!projects.error ||
                         (hasFolderEdits
-                          ? editUnavailable
+                          ? editUnavailable || editsNeedProof
                           : needsWorkspaceChoice ||
                             workspaceUnavailable ||
                             workspaceNeedsReview ||

@@ -5,6 +5,7 @@ import { invoke } from "@tauri-apps/api/core"
 import { appInfo, hasShell } from "./ipc"
 import { listen } from "./tauriEvents"
 import type { LocalToolsStatus } from "./ipcPayloads"
+import { desktopLocalTools } from "./localToolsIpc"
 
 /** Closed desktop auth states. A signed-in account still needs content consent. */
 export type CloudStatus =
@@ -23,7 +24,6 @@ export type CloudStatus =
   | "credential_failed"
   | "unavailable"
   | "reauth_required"
-  | "revocation_unconfirmed"
 /** Verified destination display data. Only a granted personal workspace is usable. */
 export interface CloudWorkspace {
   id: string
@@ -200,12 +200,16 @@ export interface CloudProjectCursor {
 }
 /** One desktop metadata page, never authority to upload source content. */
 interface CloudProjectDiscovery {
+  /** Native pages share one folder policy. Null means discard every page and restart at the first. */
+  policyGeneration?: string | null
   groups: DesktopCloudProjectGroup[]
   sourceRoots: CloudSourceSelection[]
   nextCursor: CloudProjectCursor | null
   partial: boolean
   /** Desktop finished some folder lookups and deferred the rest on this page. */
   retrySamePage?: boolean
+  /** The native scan saved a later position for the next call. */
+  scanAdvanced?: boolean
 }
 
 // Match the desktop limit for repository display paths.
@@ -351,7 +355,7 @@ export interface CloudOngoingStatus {
   destinationId: string | null
   consentVersion: string | null
   policyRevision?: string | null
-  /** Saved Team policies and legacy cleanup state, even if uploads are unavailable. */
+  /** Saved Team policies, even if uploads are unavailable. */
   teamStatuses?: CloudOngoingStatus[]
   workspaceName?: string | undefined
   /** Native group IDs for turning off saved folders outside discovery. */
@@ -392,9 +396,6 @@ export interface CloudOngoingStatus {
   }
   /** Confirmed compressed bytes for one queued upload, not the total for all folders. */
   uploadTransfer?: { sentBytes: number; totalBytes: number }
-  /** Local recovery and remote warning are independent of saved upload consent. */
-  localResetAvailable?: boolean
-  remoteRevocationUnconfirmed?: boolean
   paused: boolean
   selectedSources: CloudSourceSelection[]
   projects: CloudProjectSelection[]
@@ -460,9 +461,8 @@ export interface CloudSnapshot {
   authEnabled: boolean
   /** A configured system-browser dashboard can open without device approval. */
   dashboardAvailable?: boolean
-  sessionReadsAllowed?: boolean
-  sessionReadUpdateAvailable?: boolean
-  captureUpdateAvailable?: boolean
+  /** The current grant lacks at least one action required by this Desktop release. */
+  accessUpdateAvailable?: boolean
   accessUpdate?: "waiting" | "denied" | "failed" | null
   grantId?: string | null
   syncEnabled: boolean
@@ -472,23 +472,11 @@ export interface CloudSnapshot {
   expiresAt?: number | null
   grantExpiresAt?: number | null
   destination?: CloudWorkspace | null
-  revocationPending?: boolean
-  localCleanupPending?: boolean
-  localResetAvailable?: boolean
-  remoteRevocationUnconfirmed?: boolean
   setupError?: string | null
   draft: CloudDraft
 }
 /** Additional actions a signed-in device can request in the browser. */
-export type CloudAccessUpdate = "session_reads" | "capture"
-/** Cleanup state for a legacy Team connection. Upload failure alone does not allow reset. */
-export interface CloudWorkspaceRecovery {
-  accountId: string
-  workspaceId: string
-  workspaceName?: string | undefined
-  localResetAvailable?: boolean | undefined
-  remoteRevocationUnconfirmed?: boolean | undefined
-}
+export type CloudAccessUpdate = "required"
 /** State of one folder confirmation. Transfer status comes from CloudOngoingStatus. */
 export type SyncResult = { status: "unavailable" | "idle" | "starting" | "ambiguous" }
 
@@ -505,10 +493,6 @@ export interface CloudPort {
   openDashboard?(): Promise<void>
   /** List verified destinations for this account. Listing does not grant folder consent. */
   workspaces?(binding: CloudDestinationBinding): Promise<CloudWorkspace[] | null>
-  /** Clear an old Team connection locally. This does not close its remote grant. */
-  resetWorkspace?(binding: CloudDestinationBinding, workspaceId: string): Promise<CloudStatus>
-  /** Observe cleanup for old Team connections only. */
-  watchWorkspace?(listener: (result: CloudWorkspaceRecovery) => void): Promise<() => void>
   /** Read project folders and manage ongoing upload consent. */
   ongoing: CloudOngoingPort
   /** Refresh desktop authority. A state event can precede this reply. */
@@ -526,10 +510,8 @@ export interface CloudPort {
     foldersEdited?: boolean,
     expectedGrant?: CloudDraftGrantBinding,
   ): Promise<CloudSnapshot>
-  /** Close local access first, then revoke this grant and finish secure cleanup. */
+  /** Close local access and attempt revocation without waiting for Cloud. */
   signOut(): Promise<CloudSnapshot>
-  /** Permit reconnect only without saved proof; retain the remote-revocation warning. */
-  resetLocal(): Promise<CloudSnapshot>
   /** Observe CLI and skill setup independently of Cloud and vendor integrations.
    * Attach the listener before reading; neither operation installs or repairs tools.
    */
@@ -588,16 +570,6 @@ export const desktopCloudPort: CloudPort = {
     (await cloudBuildEnabled())
       ? invoke<CloudWorkspace[] | null>("cloud_workspaces", { binding })
       : null,
-  resetWorkspace: async (binding, workspaceId) => {
-    if (!(await cloudBuildEnabled())) return "unavailable"
-    return invoke<CloudStatus>("cloud_reset_workspace", { binding, workspaceId })
-  },
-  watchWorkspace: async (listener) =>
-    (await cloudBuildEnabled())
-      ? listen<CloudWorkspaceRecovery>("cloud:workspace-changed", (event) =>
-          listener(event.payload),
-        )
-      : () => {},
   ongoing: {
     groups: async (binding, after) => {
       if (!(await cloudBuildEnabled()))
@@ -648,22 +620,5 @@ export const desktopCloudPort: CloudPort = {
       ...(expectedGrant && { expectedGrant }),
     }),
   signOut: () => cloudCommand("cloud_sign_out"),
-  resetLocal: () => cloudCommand("cloud_reset_local"),
-  localTools: {
-    read: async () =>
-      hasShell()
-        ? invoke<LocalToolsStatus>("get_local_tools_status")
-        : {
-            revision: 0,
-            phase: "unavailable",
-            cliInstalled: false,
-            cliTested: false,
-            skillInstalled: false,
-            reason: null,
-          },
-    watch: async (listener) =>
-      hasShell()
-        ? listen<LocalToolsStatus>("local-tools:changed", (event) => listener(event.payload))
-        : () => {},
-  },
+  localTools: desktopLocalTools,
 }

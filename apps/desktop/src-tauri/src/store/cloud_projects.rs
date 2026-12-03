@@ -95,26 +95,6 @@ impl Store {
         Ok(ids)
     }
 
-    /// Read up to two native Codex identities per displayed folder.
-    pub(crate) fn cloud_codex_session_ids(&self, cwds: &[String]) -> Result<Vec<String>> {
-        ensure!(cwds.len() <= 32, "Choose a bounded project page");
-        let connection = self.lock();
-        let mut statement = connection.prepare(
-            "SELECT session_id FROM session
-             WHERE environment_key='native' AND wsl_distro IS NULL
-               AND agent='codex' AND source_kind='file'
-               AND cwd=?1 AND cwd <> '' AND length(CAST(cwd AS BLOB)) <= 4096
-               AND length(CAST(session_id AS BLOB))=36
-             ORDER BY session_id DESC LIMIT 2",
-        )?;
-        let mut ids = Vec::with_capacity(cwds.len() * 2);
-        for cwd in cwds {
-            let rows = statement.query_map([cwd], |row| row.get(0))?;
-            ids.extend(rows.collect::<rusqlite::Result<Vec<String>>>()?);
-        }
-        Ok(ids)
-    }
-
     /// Page over every retained CWD. The cursor stays valid as activity changes.
     /// Run in admitted blocking work. At most 256 metadata rows are returned.
     pub(crate) fn cloud_project_suggestions_page(
@@ -166,8 +146,33 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
     }
 
-    /// Reuse cached native Claude source paths without enumerating provider
-    /// directories. The capture library must still qualify each source root.
+    /// Confirm an indexed main transcript or a child under `session/subagents`.
+    /// A child does not make its `subagents` directory a selectable root.
+    pub(crate) fn cloud_has_claude_source_root(&self, root: &str) -> Result<bool> {
+        // In binary order, the range [root/, root0) contains exactly this prefix.
+        let prefix = format!("{root}/");
+        self.lock()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM (
+            SELECT substr(source_label, length(?1)+1) AS relative FROM session
+            WHERE environment_key='native' AND wsl_distro IS NULL AND agent='claude-code'
+              AND source_kind='file' AND source_label >= ?1 AND source_label < ?3
+              AND length(CAST(source_label AS BLOB)) <= 4096
+        ) WHERE relative<>'' AND ((?2 AND instr(relative,'/')=0) OR (
+            instr(relative,'/')>1 AND substr(relative,instr(relative,'/')+1,10)='subagents/'
+            AND length(relative)>instr(relative,'/')+10
+            AND instr(substr(relative,instr(relative,'/')+11),'/')=0)))",
+                params![
+                    prefix,
+                    !std::path::Path::new(root).ends_with("subagents"),
+                    format!("{root}0")
+                ],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+    }
+
+    /// Page indexed paths in binary order. The caller advances past examined paths only.
     pub(crate) fn cloud_claude_source_paths_page(
         &self,
         after: &str,

@@ -2,14 +2,13 @@ pub mod checks;
 pub mod cli;
 #[cfg(feature = "cloud")]
 mod cloud;
-#[cfg(feature = "cloud")]
-mod cloud_identity;
 mod config;
 mod delivery;
 mod document;
 mod logging;
 pub mod search;
 mod sessions;
+mod terminal;
 
 use crate::cli::Command;
 
@@ -58,6 +57,8 @@ pub enum Response {
     Checks(checks::PendingChecks),
     Delivery(delivery::DeliveryResponse),
     Sessions(sessions::SessionOutput),
+    #[cfg(feature = "cloud")]
+    Workspaces(String),
 }
 
 impl Response {
@@ -65,6 +66,20 @@ impl Response {
     pub async fn write<W: tokio::io::AsyncWrite + Unpin>(
         self,
         writer: &mut W,
+    ) -> Result<(), String> {
+        self.write_summary(writer, terminal::Terminal::default())
+            .await
+    }
+
+    pub async fn write_stdout(self) -> Result<(), String> {
+        self.write_summary(&mut tokio::io::stdout(), terminal::Terminal::stdout())
+            .await
+    }
+
+    async fn write_summary<W: tokio::io::AsyncWrite + Unpin>(
+        self,
+        writer: &mut W,
+        terminal: terminal::Terminal,
     ) -> Result<(), String> {
         use tokio::io::AsyncWriteExt;
 
@@ -84,7 +99,9 @@ impl Response {
                     .await
                     .map_err(|error| format!("could not flush delivery response: {error}"))
             }
-            Self::Sessions(response) => response.write(writer).await,
+            #[cfg(feature = "cloud")]
+            Self::Workspaces(text) => write_output(writer, text.as_bytes()).await,
+            Self::Sessions(response) => response.write(writer, terminal).await,
         }
     }
 }
@@ -138,14 +155,52 @@ async fn run_command(
             }));
         }
         Command::Search(args) => {
-            return sessions::search(args, load_config(config, debug_terminal).await?)
+            let profile = load_config(config.as_deref(), debug_terminal).await?;
+            let limit = args.limit.unwrap_or(profile.search_limit);
+            let response = sessions::search(&args, limit, profile)
                 .await
-                .map(Response::Sessions)
+                .map_err(CliError::runtime)?;
+            return Ok(Response::Sessions(sessions::SessionOutput::from_search(
+                args,
+                response,
+                #[cfg(feature = "cloud")]
+                limit,
+                #[cfg(feature = "cloud")]
+                config,
+                #[cfg(feature = "cloud")]
+                debug_terminal,
+            )));
+        }
+        #[cfg(feature = "cloud")]
+        Command::Workspaces(args) => {
+            let config = load_config(config.as_deref(), debug_terminal).await?;
+            return cloud::workspaces::list(args, &config)
+                .await
+                .map(Response::Workspaces)
+                .map_err(CliError::runtime);
+        }
+        #[cfg(feature = "cloud")]
+        Command::Members(args) => {
+            let config = load_config(config.as_deref(), debug_terminal).await?;
+            return cloud::members::list(args, &config)
+                .await
+                .map(Response::Workspaces)
                 .map_err(CliError::runtime);
         }
         Command::Get(args) => {
+            #[cfg(feature = "cloud")]
+            if matches!(args.source, cli::GetSource::Local) {
+                if args.workspace.is_some() {
+                    return Err(CliError::usage("--workspace requires --source cloud"));
+                }
+                if args.matched_revision.is_some() {
+                    return Err(CliError::usage(
+                        "--matched-revision requires --source cloud",
+                    ));
+                }
+            }
             validate_id(&args.session_id).map_err(CliError::usage)?;
-            return sessions::get(args, load_config(config, debug_terminal).await?)
+            return sessions::get(args, load_config(config.as_deref(), debug_terminal).await?)
                 .await
                 .map(Response::Sessions)
                 .map_err(CliError::runtime);
@@ -158,7 +213,7 @@ async fn run_command(
         } => (session_id, delivery_v1, consumer, ack),
     };
     validate_id(&session_id).map_err(CliError::usage)?;
-    let config = load_config(config, debug_terminal).await?;
+    let config = load_config(config.as_deref(), debug_terminal).await?;
 
     if tracing {
         let tracing = config
@@ -192,7 +247,7 @@ async fn run_command(
 }
 
 async fn load_config(
-    path: Option<std::path::PathBuf>,
+    path: Option<&std::path::Path>,
     debug_terminal: bool,
 ) -> Result<config::Config, CliError> {
     if debug_terminal && path.is_none() {

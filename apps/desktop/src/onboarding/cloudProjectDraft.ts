@@ -6,8 +6,8 @@ import {
   type CloudWorkspace,
   type DesktopCloudProjectGroup,
 } from "../lib/cloud"
-import { matchingCloudTeam } from "./CloudOnboardingFolders"
-import type { ProjectPages } from "./cloudProjectPages"
+import { matchingCloudTeam, sortOnboardingProjectGroups } from "./CloudOnboardingFolders"
+import { startProjectScan, type ProjectPages } from "./cloudProjectPages"
 import {
   cloudUploadStatusUnknown,
   projectConfirmationKey,
@@ -31,7 +31,7 @@ interface ProjectDraftObserver {
   ) => { groups: CloudProjectGroup[]; hasMore: boolean }
   replaceProjects: (projects: Projects, invalidateConfirmation: boolean) => void
   requireDestination: boolean
-  onboardingProjectPicker: boolean
+  sortNewGroups: boolean
   suggestTeams: () => boolean
 }
 
@@ -107,7 +107,11 @@ export class CloudProjectDraft {
 
   /** Return exact folder selections for the requested choices. */
   selected(choices: CloudProjectChoices) {
-    return selectedProjects(this.pages?.groups ?? [], this.pages?.sources ?? [], choices)
+    return selectedProjects(
+      this.pages?.groups.filter(({ id }) => Object.hasOwn(choices, id)) ?? [],
+      this.pages?.sources ?? [],
+      choices,
+    )
   }
 
   /** Bind a view to its exact folder choices and available workspaces. */
@@ -138,100 +142,91 @@ export class CloudProjectDraft {
   ) {
     const provisional = state === "provisional"
     const preview = state === "preview"
-    if (!preview && !provisional) this.pages = pages
-    const { groups, hasMore } = this.observer.viewProjects(
+    if (preview) this.pages = startProjectScan(pages)
+    else if (!provisional) this.pages = pages
+    const { groups: discovered, hasMore } = this.observer.viewProjects(
       pages,
       provisional,
       state === "paused",
     )
     const snapshot = this.observer.getSnapshot()
+    const incompleteRead = state !== undefined || hasMore || pages.partial
     const prior = snapshot.projects
-    const keepPrevious =
-      !prior?.scopeInvalid && (state !== undefined || hasMore || pages.partial)
-    const keepOnboardingPicker =
-      this.observer.onboardingProjectPicker &&
-      !provisional &&
-      !prior?.scopeInvalid &&
-      (prior?.loaded || prior?.preview)
-    if (prior && (keepPrevious || keepOnboardingPicker)) {
-      const indexes = new Map(groups.map(({ id }, index) => [id, index]))
-      for (const previous of prior.groups) {
-        if (!previous.captureSupported && !previous.previouslyEligible) continue
-        const index = indexes.get(previous.id)
-        const next = index === undefined ? undefined : groups[index]
-        if (next?.captureSupported) {
-          if (keepOnboardingPicker && previous.destinationNeedsReview)
-            next.destinationNeedsReview = true
-          continue
-        }
-        if (!keepOnboardingPicker) {
-          if (next) next.previouslyEligible = true
-          else {
-            const retained = {
-              ...previous,
-              captureSupported: false,
-              discoveryStale: true,
-              previouslyEligible: true,
-            }
-            delete retained.pendingConfirmationKey
-            groups.push(retained)
-          }
-          continue
-        }
-        const key =
-          previous.pendingConfirmationKey ??
-          (previous.captureSupported ? previous.confirmationKey : undefined)
-        const row: CloudProjectGroup = {
-          ...(next ?? previous),
+    const current = new Map(discovered.map((group) => [group.id, group]))
+    const retained = (prior?.groups ?? []).flatMap((previous) => {
+      if (!previous.captureSupported && !previous.previouslyEligible) return []
+      const next = current.get(previous.id)
+      const missingMembers = previous.memberPaths.some(
+        (path) => !next?.memberPaths.includes(path),
+      )
+      const key = previous.pendingConfirmationKey ?? previous.confirmationKey
+      const pending = this.observer.sortNewGroups && !provisional && !prior?.scopeInvalid && key
+      const proofIncomplete =
+        incompleteRead &&
+        pending &&
+        next?.confirmationKey &&
+        next.confirmationKey !== key &&
+        projectConfirmationMayBeIncomplete(next.confirmationKey, key)
+      // Retained paths and keys describe the row the user saw. They cannot grant sync.
+      if (
+        (incompleteRead && (!next?.captureSupported || missingMembers || proofIncomplete)) ||
+        next?.groupingComplete === false
+      ) {
+        current.delete(previous.id)
+        return [
+          {
+            ...previous,
+            captureSupported: false,
+            discoveryStale: true,
+            previouslyEligible: true,
+            ...(pending && { pendingConfirmationKey: key }),
+          },
+        ]
+      }
+      if (!next) {
+        if (!this.observer.sortNewGroups || prior?.scopeInvalid) return []
+        const missing: CloudProjectGroup = {
+          ...previous,
           captureSupported: false,
+          discoveryStale: false,
+          discoveryMissing: true,
           previouslyEligible: true,
         }
-        delete row.pendingConfirmationKey
-        if (keepPrevious && key) {
-          row.name = previous.name
-          row.path = previous.path
-          row.sessionCount = null
-          row.discoveryStale = true
-          row.pendingConfirmationKey = key
-          delete row.confirmationKey
-        } else if (!keepPrevious) {
-          row.discoveryStale = false
-          row.discoveryMissing = !next
-        }
-        if (index === undefined) groups.push(row)
-        else groups[index] = row
+        delete missing.pendingConfirmationKey
+        delete missing.confirmationKey
+        return [missing]
       }
-    }
+      if (previous.destinationNeedsReview) next.destinationNeedsReview = true
+      current.delete(previous.id)
+      return [
+        incompleteRead
+          ? {
+              ...next,
+              sessionCount: previous.sessionCount ?? next.sessionCount,
+              worktreeCount: Math.max(previous.worktreeCount, next.worktreeCount),
+              ...((previous.cloneCount !== undefined || next.cloneCount !== undefined) && {
+                cloneCount: Math.max(previous.cloneCount ?? 0, next.cloneCount ?? 0),
+              }),
+            }
+          : next,
+      ]
+    })
+    const retainedPaths = new Set(
+      retained.flatMap((group) => (group.discoveryStale ? group.memberPaths : [])),
+    )
+    const newGroups = [...current.values()].filter(
+      (group) => !group.memberPaths.some((path) => retainedPaths.has(path)),
+    )
+    const groups = [
+      ...retained,
+      ...(this.observer.sortNewGroups ? sortOnboardingProjectGroups(newGroups) : newGroups),
+    ]
     if (!provisional && !preview) {
-      const inventorySettled = !hasMore && state === undefined
-      const inventoryIncomplete = hasMore || pages.partial
       const groupsById = new Map(groups.map((group) => [group.id, group]))
-      const priorGroupsById = new Map(prior?.groups.map((group) => [group.id, group]))
       for (const [id, binding] of this.discoveryChoices) {
         const group = groupsById.get(id)
-        if (group?.captureSupported) {
-          if (group.confirmationKey === binding) continue
-          if (
-            inventoryIncomplete &&
-            group.confirmationKey &&
-            projectConfirmationMayBeIncomplete(group.confirmationKey, binding)
-          ) {
-            const previous = priorGroupsById.get(id)
-            if (previous) {
-              group.path = previous.path
-              group.name = previous.name
-            }
-            group.captureSupported = false
-            group.previouslyEligible = true
-            group.discoveryStale = true
-            group.sessionCount = null
-            group.pendingConfirmationKey = binding
-            delete group.confirmationKey
-            continue
-          }
-        } else if (!inventorySettled || group?.pendingConfirmationKey) {
-          continue
-        }
+        if (group?.discoveryStale || (!group && incompleteRead)) continue
+        if (group?.captureSupported && group.confirmationKey === binding) continue
         this.discoveryChoices.delete(id)
         delete this.targets[id]
         if (this.suggestedProjectIds.has(id)) {
@@ -243,11 +238,11 @@ export class CloudProjectDraft {
           if (group.captureSupported) group.destinationNeedsReview = true
         } else delete this.choices[id]
       }
-      if (inventorySettled && this.observer.suggestTeams() && !pages.partial)
+      if (!incompleteRead && this.observer.suggestTeams())
         this.suggestTeamChoices(groups, workspaces, snapshot)
     }
     const choices = provisional
-      ? Object.fromEntries(groups.map(({ id }) => [id, false]))
+      ? Object.fromEntries(groups.map(({ id }) => [id, this.choices[id] ?? false]))
       : this.viewChoices(groups, workspaces)
     const selectionKey = provisional ? "" : this.selectionKey(groups, choices, workspaces ?? [])
     this.observer.replaceProjects(
@@ -255,7 +250,7 @@ export class CloudProjectDraft {
         groups,
         choices,
         workspaces,
-        targets: provisional ? undefined : this.targets,
+        targets: this.targets,
         loaded: !provisional && !preview,
         loading: provisional || preview,
         preview,

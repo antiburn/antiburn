@@ -24,6 +24,7 @@ export function localToolsStatus(
     cliInstalled: phase === "ready",
     cliTested: phase === "ready",
     skillInstalled: phase === "ready",
+    terminal: phase === "ready" ? { command: "antiburn-dev", availability: "ready" } : null,
     reason: phase === "failed" ? "setup_unavailable" : null,
   }
 }
