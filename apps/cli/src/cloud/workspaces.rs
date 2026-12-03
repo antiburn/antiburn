@@ -1,7 +1,7 @@
 //! List workspaces with the read credential from the Desktop broker.
 
 use super::{CloudClient, bounded_body, send};
-use crate::{cli::WorkspacesArgs, config::Config, sessions::safe_text};
+use crate::{cli::WorkspacesArgs, config::Config, terminal::safe_text};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 use uuid::Uuid;
@@ -89,7 +89,20 @@ pub(crate) async fn list(args: WorkspacesArgs, config: &Config) -> Result<String
     }
     let mut text = String::new();
     if list.items.is_empty() {
-        text.push_str("No readable workspaces.\n");
+        let no_workspaces = args.after.is_none()
+            && args.before.is_none()
+            && list.page.next_cursor.is_none()
+            && list.page.previous_cursor.is_none()
+            && list
+                .page
+                .total_count
+                .as_ref()
+                .is_none_or(|count| count.bytes().all(|digit| digit == b'0'));
+        text.push_str(if no_workspaces {
+            "No readable workspaces.\n"
+        } else {
+            "No workspaces on this page.\n"
+        });
     }
     for workspace in list.items {
         let kind = match workspace.kind {
