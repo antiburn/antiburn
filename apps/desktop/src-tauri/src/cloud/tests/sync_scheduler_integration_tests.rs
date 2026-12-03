@@ -65,6 +65,8 @@ mod six_route_scheduler_tests;
 
 #[path = "sync_background_integration_tests.rs"]
 mod background_tests;
+#[path = "sync_preparation_recovery_integration_tests.rs"]
+mod preparation_recovery_tests;
 #[path = "sync_runtime_activity_integration_tests.rs"]
 mod runtime_activity_tests;
 #[path = "sync_transfer_integration_tests.rs"]
@@ -90,8 +92,17 @@ struct Service {
     capacity_rejections: Arc<AtomicUsize>,
     reserve_identities: Arc<Mutex<Vec<CaptureIdentity>>>,
     reserve_database: Arc<Mutex<Option<std::path::PathBuf>>>,
+    change_source_on_reserve: Arc<Mutex<Option<std::path::PathBuf>>>,
+    cancellations: Arc<Mutex<Cancellations>>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct Cancellations {
+    ids: Vec<String>,
+    status: Option<u16>,
+    fence_on_reply: Option<Arc<AtomicU64>>,
 }
 
 impl Service {
@@ -109,6 +120,8 @@ impl Service {
         let capacity_rejections = Arc::new(AtomicUsize::new(0));
         let reserve_identities = Arc::new(Mutex::new(Vec::new()));
         let reserve_database = Arc::new(Mutex::new(None::<std::path::PathBuf>));
+        let change_source_on_reserve = Arc::new(Mutex::new(None::<std::path::PathBuf>));
+        let cancellations = Arc::new(Mutex::new(Cancellations::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let (worker_mode, worker_requests, worker_reserves, worker_stop) = (
             mode.clone(),
@@ -120,6 +133,8 @@ impl Service {
         let worker_capacity_rejections = capacity_rejections.clone();
         let worker_reserve_identities = reserve_identities.clone();
         let worker_reserve_database = reserve_database.clone();
+        let worker_change_source = change_source_on_reserve.clone();
+        let worker_cancellations = cancellations.clone();
         let worker_renewals = renewals.clone();
         let worker_conflicts = conflicts.clone();
         let worker_finalizations = finalizations.clone();
@@ -294,8 +309,46 @@ impl Service {
                         finalized_request = None;
                         renewed = false;
                         active = true;
+                        if let Some(path) = worker_change_source.lock().unwrap().take() {
+                            let line = fs::read(&path).unwrap();
+                            fs::OpenOptions::new()
+                                .append(true)
+                                .open(path)
+                                .unwrap()
+                                .write_all(&line)
+                                .unwrap();
+                        }
                         (200, serde_json::json!({"reservation_id": "reservation"}))
                     }
+                } else if let Some(capture_id) = line
+                    .strip_prefix("POST /v1/captures/")
+                    .and_then(|path| path.strip_suffix("/cancel HTTP/1.1"))
+                {
+                    assert!(
+                        worker_reserve_identities
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .any(|identity| identity.capture_id == capture_id)
+                    );
+                    assert_eq!(
+                        input,
+                        serde_json::json!({
+                            "reservation_id": "reservation",
+                            "manifest_sha256": null,
+                            "plan_id": null,
+                        })
+                    );
+                    let mut cancellations = worker_cancellations.lock().unwrap();
+                    cancellations.ids.push(capture_id.to_owned());
+                    let status = cancellations.status.unwrap_or(204);
+                    if status == 204 {
+                        active = false;
+                    }
+                    if let Some(generation) = cancellations.fence_on_reply.take() {
+                        generation.fetch_add(1, Ordering::AcqRel);
+                    }
+                    (status, serde_json::json!({}))
                 } else if line.contains("/manifest ") && mode == IDLE_MANIFEST && !renewed {
                     conflicted_request = Some((line.clone(), body.clone()));
                     (
@@ -492,7 +545,9 @@ impl Service {
                 } else {
                     output.to_string()
                 };
-                let retry_after = if status == 429 || status == 503 {
+                let retry_after = if matches!(status, 429 | 503)
+                    || (status == 403 && line.ends_with("/cancel HTTP/1.1"))
+                {
                     "Retry-After: 90\r\n"
                 } else if status == 403 && mode == PART_DENIED {
                     "Retry-After: 3600\r\n"
@@ -514,6 +569,8 @@ impl Service {
             capacity_rejections,
             reserve_identities,
             reserve_database,
+            change_source_on_reserve,
+            cancellations,
             stop,
             worker: Some(worker),
         }
