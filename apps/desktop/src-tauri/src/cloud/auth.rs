@@ -583,15 +583,6 @@ impl KeyringVault {
             account: format!("cloud-grant-{}", URL_SAFE_NO_PAD.encode(hash.finalize())),
         }
     }
-
-    pub(super) fn legacy(service: String, directory: &std::path::Path) -> Self {
-        let namespace =
-            URL_SAFE_NO_PAD.encode(Sha256::digest(directory.as_os_str().as_encoded_bytes()));
-        Self {
-            service,
-            account: format!("cloud-grant-v2-{namespace}"),
-        }
-    }
 }
 
 impl Vault for KeyringVault {

@@ -307,12 +307,6 @@ Desktop tries to revoke available proofs at their original service. Offline
 sign-out cannot confirm revocation. Check active devices in Cloud Settings to
 revoke a grant. No remote response or local reset is required to reconnect.
 
-Desktop holds both the current and prelaunch profile locks. Under those locks it
-retires known private temporary files and prelaunch credentials in batches. It
-removes old workspace slot metadata after deleting its credential. A locked
-keyring leaves cleanup eligible for retry without blocking sign-in. Each batch
-continues past failed slots. Cleanup retries them after it reaches the last slot.
-
 Callback URLs, codes, tokens, PKCE material, and raw provider errors do not enter
 renderer events, logs, or analytics. Identity and folder paths do not enter
 analytics. Logout, auth failure, and cancellation do not delete, rebuild, or

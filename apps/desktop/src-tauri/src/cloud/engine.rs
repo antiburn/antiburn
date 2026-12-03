@@ -36,12 +36,10 @@ impl RemoteLogout {
     }
 
     /// Try every captured proof once. This operation never touches local state.
-    pub(super) fn send(self, transport: &dyn Transport) -> bool {
-        let mut confirmed = true;
+    pub(super) fn send(self, transport: &dyn Transport) {
         for proof in self.proofs {
-            confirmed &= transport.revoke(&self.config, &proof).is_ok();
+            let _ = transport.revoke(&self.config, &proof);
         }
-        confirmed
     }
 }
 

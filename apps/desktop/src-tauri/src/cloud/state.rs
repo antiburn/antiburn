@@ -3,11 +3,9 @@
 //! Synchronous file operations require admitted blocking work.
 
 use super::auth::{Failure, random};
-use sha2::{Digest, Sha256};
-mod retirement;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use retirement::Retirement;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -76,67 +74,37 @@ impl Record {
     }
 }
 
-/// The old lock name must keep pointing to the locked inode while older builds exist.
-struct Locks {
-    _stable: File,
-    _legacy: File,
-}
-
-struct Owner {
-    locks: Arc<Locks>,
-    retirement: Retirement,
-}
-
 /// One owner serializes all local grants for this application profile.
 pub struct StateStore {
     profile: PathBuf,
-    legacy: Option<retirement::LegacyVault>,
-    owner: Mutex<Option<Owner>>,
+    owner: Mutex<Option<Arc<File>>>,
 }
 
 impl StateStore {
     pub fn new(profile: &Path) -> Self {
         Self {
             profile: profile.to_owned(),
-            legacy: None,
             owner: Mutex::default(),
         }
-    }
-
-    /// The installed app supplies its own database and exact legacy vault namespace.
-    pub(super) fn with_retirement(
-        mut self,
-        store: crate::store::Store,
-        erase: impl Fn(&Path) -> Result<(), Failure> + Send + Sync + 'static,
-    ) -> Self {
-        self.legacy = Some(retirement::LegacyVault::new(store, erase));
-        self
     }
 
     pub fn lock(&self) -> Result<Guard, Failure> {
         let mut owner = self.owner.lock().map_err(|_| Failure::Unavailable)?;
         let cloud = self.profile.join("cloud");
         let directory = cloud.join("auth");
-        if owner.is_none() {
-            private_directory(&cloud)?;
-            private_directory(&directory)?;
-            let stable = lock_file(&directory.join("owner.lock"))?;
-            let legacy = lock_file(&self.profile.join("cloud-auth-owner-v2.lock"))?;
-            *owner = Some(Owner {
-                locks: Arc::new(Locks {
-                    _stable: stable,
-                    _legacy: legacy,
-                }),
-                retirement: Retirement::default(),
-            });
-        }
-        let owner = owner.as_mut().ok_or(Failure::Unavailable)?;
-        owner
-            .retirement
-            .advance(&self.profile, &directory, self.legacy.as_ref());
+        let lock = match &*owner {
+            Some(lock) => Arc::clone(lock),
+            None => {
+                private_directory(&cloud)?;
+                private_directory(&directory)?;
+                let lock = Arc::new(lock_file(&directory.join("owner.lock"))?);
+                *owner = Some(Arc::clone(&lock));
+                lock
+            }
+        };
         Ok(Guard {
             directory,
-            _owner: owner.locks.clone(),
+            _owner: lock,
         })
     }
 }
@@ -184,7 +152,7 @@ fn private_directory(path: &Path) -> Result<(), Failure> {
 /// Hold the profile lock while reading or replacing the committed generation.
 pub struct Guard {
     directory: PathBuf,
-    _owner: Arc<Locks>,
+    _owner: Arc<File>,
 }
 
 /// Apply private creation permissions and reject Unix symlink traversal.
@@ -281,9 +249,13 @@ impl Guard {
     /// must leave the engine closed; it cannot establish successful credential cleanup.
     pub fn write(&mut self, value: &Record) -> Result<(), Failure> {
         let bytes = serde_json::to_vec(value).map_err(|_| Failure::CredentialFailed)?;
-        let temporary = self
-            .directory
-            .join(format!(".cloud-auth-state-{}.tmp", random()?));
+        let temporary = self.directory.join("state.tmp");
+        // The owner lock excludes other writers. Discard any uncommitted write.
+        match fs::remove_file(&temporary) {
+            Ok(()) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return Err(Failure::CredentialFailed),
+        }
         let result = (|| {
             let mut file = private_options()
                 .write(true)

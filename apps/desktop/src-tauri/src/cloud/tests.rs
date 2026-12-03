@@ -1903,56 +1903,6 @@ fn cloud_logout_keyring_delete_failure_cannot_restore_an_account() {
     assert!(fixture.engine.status == AuthStatus::SignedOut);
 }
 
-#[cfg(unix)]
-#[test]
-fn old_profile_owner_blocks_retirement_and_unrelated_files_survive() {
-    use std::os::unix::fs::OpenOptionsExt;
-    let profile = tempfile::tempdir().unwrap();
-    let open_private = |name: &str| {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(profile.path().join(name))
-            .unwrap()
-    };
-    let owner = open_private("cloud-auth-owner-v2.lock");
-    owner.try_lock().unwrap();
-    open_private("cloud-remote-logout-unconfirmed");
-    open_private("cloud-auth-state-v2-unrelated");
-    let state = state::StateStore::new(profile.path()).with_retirement(
-        crate::store::Store::open_in_memory(profile.path()).unwrap(),
-        |_| Ok(()),
-    );
-    assert!(matches!(state.lock(), Err(Failure::Unavailable)));
-    assert!(
-        profile
-            .path()
-            .join("cloud-remote-logout-unconfirmed")
-            .exists()
-    );
-    drop(owner);
-    assert!(state.lock().unwrap().read().unwrap().phase == state::Phase::SignedOut);
-    assert!(
-        profile
-            .path()
-            .join("cloud-auth-state-v2-unrelated")
-            .exists()
-    );
-    assert!(
-        std::fs::File::open(profile.path().join("cloud-auth-owner-v2.lock"))
-            .unwrap()
-            .try_lock()
-            .is_err()
-    );
-    assert!(
-        !profile
-            .path()
-            .join("cloud-remote-logout-unconfirmed")
-            .exists()
-    );
-}
-
 #[test]
 fn future_state_is_never_replaced_even_by_explicit_sign_out() {
     let mut fixture = Fixture::new();
@@ -2034,6 +1984,25 @@ fn failed_sign_out_commit_requires_durable_credential_removal() {
             fixture.sign_in();
         }
     }
+}
+
+#[test]
+fn interrupted_state_write_leaves_the_committed_generation_in_control() {
+    let profile = tempfile::tempdir().unwrap();
+    let store = state::StateStore::new(profile.path());
+    let mut guard = store.lock().unwrap();
+    let committed = guard.replace(state::Phase::Pending).unwrap();
+    let temporary = profile.path().join("cloud/auth/state.tmp");
+    std::fs::write(&temporary, b"partial replacement").unwrap();
+    drop(guard);
+    drop(store);
+
+    let store = state::StateStore::new(profile.path());
+    let mut guard = store.lock().unwrap();
+    assert_eq!(guard.read().unwrap().epoch, committed.epoch);
+    let next = guard.replace(state::Phase::SignedOut).unwrap();
+    assert_eq!(guard.read().unwrap().epoch, next.epoch);
+    assert!(!temporary.exists());
 }
 
 #[test]
@@ -2530,71 +2499,6 @@ fn interrupted_sign_out_reclaims_only_the_closed_keyring_entry() {
     }
 }
 
-#[cfg(unix)]
-#[test]
-fn retirement_retries_orphan_slots_and_only_removes_known_private_temp_files() {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    use sha2::{Digest, Sha256};
-    use std::os::unix::fs::{OpenOptionsExt, symlink};
-    let profile = tempfile::tempdir().unwrap();
-    let store = crate::store::Store::open_in_memory(profile.path()).unwrap();
-    store.lock().execute_batch("CREATE TABLE cloud_workspace_slot (issuer TEXT, resource TEXT, account_id TEXT, workspace_id TEXT, anchor_grant_id TEXT); INSERT INTO cloud_workspace_slot VALUES ('i','r','a','w',NULL);").unwrap();
-    let suffix = URL_SAFE_NO_PAD.encode(Sha256::digest(br#"["i","r","a","w"]"#));
-    let orphan = profile.path().join(format!("cloud-auth-state-v2-{suffix}"));
-    let locked = Arc::new(AtomicBool::new(true));
-    let erased = Arc::new(Mutex::new(Vec::new()));
-    let state = state::StateStore::new(profile.path()).with_retirement(store.clone(), {
-        let locked = locked.clone();
-        let erased = erased.clone();
-        move |path| {
-            if locked.load(Ordering::Acquire) {
-                return Err(Failure::CredentialFailed);
-            }
-            erased.lock().unwrap().push(path.to_owned());
-            Ok(())
-        }
-    });
-    let temporary = profile
-        .path()
-        .join(format!(".cloud-auth-state-{suffix}.tmp"));
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)
-        .unwrap();
-    let link = profile
-        .path()
-        .join(format!(".cloud-auth-state-{}.tmp", auth::random().unwrap()));
-    symlink(&temporary, &link).unwrap();
-    assert!(!profile.path().join("cloud-auth-owner-v2.lock").exists());
-    state.lock().unwrap();
-    assert!(!temporary.exists());
-    assert!(link.is_symlink());
-    assert_eq!(
-        store
-            .lock()
-            .query_row("SELECT count(*) FROM cloud_workspace_slot", [], |r| r
-                .get::<_, i64>(0))
-            .unwrap(),
-        1
-    );
-    locked.store(false, Ordering::Release);
-    state.lock().unwrap();
-    assert!(erased.lock().unwrap().contains(&orphan));
-    assert_eq!(
-        store
-            .lock()
-            .query_row(
-                "SELECT count(*) FROM sqlite_schema WHERE name='cloud_workspace_slot'",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
-        0
-    );
-}
-
 #[test]
 fn cancelled_exchange_releases_engine_before_the_network_returns() {
     use std::sync::mpsc::channel;
@@ -2752,46 +2656,4 @@ fn interrupted_first_sign_in_reclaims_the_pending_proof_after_restart() {
             assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 1);
         }
     }
-}
-
-#[test]
-fn retirement_passes_failed_slots_and_wraps_to_retry_them() {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    use sha2::{Digest, Sha256};
-    let profile = tempfile::tempdir().unwrap();
-    let store = crate::store::Store::open_in_memory(profile.path()).unwrap();
-    store.lock().execute_batch("CREATE TABLE cloud_workspace_slot (issuer TEXT, resource TEXT, account_id TEXT, workspace_id TEXT);
-        WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<17)
-        INSERT INTO cloud_workspace_slot SELECT 'i','r','a',CAST(n AS TEXT) FROM ids;").unwrap();
-    let suffix = URL_SAFE_NO_PAD.encode(Sha256::digest(br#"["i","r","a","17"]"#));
-    let last = profile.path().join(format!("cloud-auth-state-v2-{suffix}"));
-    let calls = Arc::new(AtomicU64::default());
-    let state = state::StateStore::new(profile.path()).with_retirement(store.clone(), {
-        let calls = calls.clone();
-        let personal = profile.path().to_owned();
-        move |slot| {
-            if slot == personal {
-                return Ok(());
-            }
-            calls.fetch_add(1, Ordering::AcqRel);
-            if slot == last {
-                Ok(())
-            } else {
-                Err(Failure::CredentialFailed)
-            }
-        }
-    });
-    for expected_calls in [16, 17, 33] {
-        state.lock().unwrap();
-        assert_eq!(calls.load(Ordering::Acquire), expected_calls);
-    }
-    let (remaining, last_row): (usize, i64) = store
-        .lock()
-        .query_row(
-            "SELECT count(*),max(rowid) FROM cloud_workspace_slot",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!((remaining, last_row), (16, 16));
 }
