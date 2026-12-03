@@ -6,6 +6,7 @@ import {
   type CloudWorkspace,
   type DesktopCloudProjectGroup,
   cloudGroupDecided,
+  cloudLegacyOptOut,
   cloudGroupSelected,
 } from "../lib/cloud"
 import { matchingCloudTeam, sortOnboardingProjectGroups } from "./CloudOnboardingFolders"
@@ -191,7 +192,9 @@ export class CloudProjectDraft {
         if (group?.discoveryStale || group?.confirmationKey === binding) continue
         this.discoveryChoices.delete(id)
         delete this.targets[id]
-        if (group) this.choices[id] = false
+        // A saved choice needs a new review, so turn it off. Otherwise the user did not
+        // decide this folder, so leave it undecided and Start saves no opt-out.
+        if (group && Object.hasOwn(this.confirmedChoices, id)) this.choices[id] = false
         else delete this.choices[id]
       }
       if (this.observer.suggestTeams()) this.suggestTeamFolders(groups, workspaces, snapshot)
@@ -249,7 +252,7 @@ export class CloudProjectDraft {
         cloudUploadStatusUnknown(snapshot.ongoing) ||
         this.observer.hasSavedProject(group.id) ||
         cloudGroupDecided(group.id, this.choices, ...savedChoices) ||
-        (!!group.legacyOptOutId && cloudGroupDecided(group.legacyOptOutId, ...savedChoices)) ||
+        cloudLegacyOptOut(group, ...savedChoices) ||
         !!teamFoldersToConfirm(snapshot, team.id)
       )
         continue

@@ -169,9 +169,11 @@ it("does not turn an undecided group into a saved opt-out when sync starts", () 
   const { choicesForStart } = projectSyncChoices(
     snapshot,
     {},
-    false,
-    () => false,
-    (id) => id === "declined",
+    {
+      pendingOnly: false,
+      hasSavedProject: () => false,
+      decided: (id) => id === "declined",
+    },
   )
   expect(choicesForStart).toEqual({ chosen: true, declined: false, stale: false })
 })

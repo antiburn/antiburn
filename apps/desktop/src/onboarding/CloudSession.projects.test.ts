@@ -981,3 +981,47 @@ it("saves an opt-out under an older group ID as an exclusion", async () => {
     stop()
   }
 })
+
+it("leaves a pick undecided when its folder evidence changes before Start", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const docs = projectGroup({
+    id: "docs",
+    label: "Docs",
+    path: "/Example/Docs",
+    folderPaths: ["/Example/Docs"],
+    projects: [{ ...projectGroup().projects[0]!, projectPath: "/Example/Docs" }],
+  })
+  const page = (studio: ReturnType<typeof projectGroup>) => ({
+    groups: [studio, docs],
+    sourceRoots: [
+      { sourceKind: "claude_jsonl" as const, path: "/Example/claude/projects/studio" },
+    ],
+    nextCursor: null,
+    partial: false,
+  })
+  const studio = projectGroup()
+  const grown = projectGroup({
+    folderPaths: [...studio.folderPaths, "/Example/worktrees/studio-new"],
+    projects: [
+      ...studio.projects,
+      { ...studio.projects[0]!, projectPath: "/Example/worktrees/studio-new" },
+    ],
+  })
+  ongoing.groups.mockResolvedValueOnce(page(studio)).mockResolvedValue(page(grown))
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
+    session.selectProject("studio", true, "synthetic-personal")
+    expect(session.getSnapshot().projects?.targets).toEqual({ studio: "synthetic-personal" })
+    await session.loadProjects()
+    await vi.waitFor(() => expect(session.getSnapshot().projects?.targets).toEqual({}))
+    session.selectProject("docs", true, "synthetic-personal")
+    await session.startSync()
+    expect(ongoing.enable).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ projectChoices: { docs: true } }),
+    )
+  } finally {
+    stop()
+  }
+})

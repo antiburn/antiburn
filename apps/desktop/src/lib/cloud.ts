@@ -122,15 +122,18 @@ export type CloudProjectChoices = Readonly<Record<string, boolean>>
 export function cloudGroupSelected(choices: CloudProjectChoices, groupId: string): boolean {
   return Object.hasOwn(choices, groupId) && choices[groupId] === true
 }
-/** True when the saved choices keep an opt-out under the group's older ID. */
+/**
+ * True when any saved choice set keeps an opt-out under the group's older ID.
+ * An old opt-in does not carry over, so the group then stays undecided.
+ */
 export function cloudLegacyOptOut(
-  group: CloudProjectGroup,
-  saved: CloudProjectChoices,
+  group: CloudProjectGroup | undefined,
+  ...saved: readonly CloudProjectChoices[]
 ): boolean {
+  const legacyId = group?.legacyOptOutId
   return (
-    !!group.legacyOptOutId &&
-    Object.hasOwn(saved, group.legacyOptOutId) &&
-    saved[group.legacyOptOutId] === false
+    !!legacyId &&
+    saved.some((choices) => Object.hasOwn(choices, legacyId) && choices[legacyId] === false)
   )
 }
 /** True when any of the choice sets records a decision, on or off, for the group. */

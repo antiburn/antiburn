@@ -895,10 +895,18 @@ export function projectViewGroups(
 export function projectSyncChoices(
   snapshot: CloudViewSnapshot,
   targets: Record<string, string>,
-  pendingOnly: boolean,
-  hasSavedProject: (id: string) => boolean,
-  decided: (id: string) => boolean,
-  requireExplicitTargets = false,
+  {
+    pendingOnly,
+    hasSavedProject,
+    decided,
+    requireExplicitTargets = false,
+  }: {
+    pendingOnly: boolean
+    hasSavedProject: (id: string) => boolean
+    /** True when the user selected or declined the group. Undecided groups are left out. */
+    decided: (id: string) => boolean
+    requireExplicitTargets?: boolean
+  },
 ) {
   const explicitOnly =
     requireExplicitTargets ||

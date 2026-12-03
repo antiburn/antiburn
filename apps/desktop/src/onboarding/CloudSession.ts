@@ -1243,20 +1243,19 @@ export class CloudSession {
     const draft = this.projectDraft.choices
     const targets = this.projectDraft.targets
     const confirmed = this.projectDraft.confirmedChoices
-    // An opt-out saved under an older group ID is a decision. Keep it as an exclusion.
-    const legacyOptOuts = new Set(
-      (projects?.groups ?? [])
-        .filter((group) => cloudLegacyOptOut(group, confirmed))
-        .map((group) => group.id),
-    )
-    const { choicesForStart, explicitOnly } = projectSyncChoices(
-      this.snapshot,
-      targets,
+    const { choicesForStart, explicitOnly } = projectSyncChoices(this.snapshot, targets, {
       pendingOnly,
-      (id) => this.hasSavedProject(id, settings),
-      (id) => cloudGroupDecided(id, confirmed, draft) || legacyOptOuts.has(id),
-      !settings && (this.requireOnboardingDestination || this.waitingForFolderInventory),
-    )
+      hasSavedProject: (id) => this.hasSavedProject(id, settings),
+      // An opt-out saved under an older group ID is a decision. Keep it as an exclusion.
+      decided: (id) =>
+        cloudGroupDecided(id, confirmed, draft) ||
+        cloudLegacyOptOut(
+          projects?.groups.find((group) => group.id === id),
+          confirmed,
+        ),
+      requireExplicitTargets:
+        !settings && (this.requireOnboardingDestination || this.waitingForFolderInventory),
+    })
     if (onlyId)
       for (const id of Object.keys(choicesForStart))
         if (id !== onlyId) choicesForStart[id] = false

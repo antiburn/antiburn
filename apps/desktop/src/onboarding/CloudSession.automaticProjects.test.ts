@@ -156,6 +156,7 @@ it("keeps Settings choices unselected when the port supports onboarding previews
 it.each([
   ["suggests a matching team folder", undefined, true],
   ["does not suggest a folder with an old group opt-out", "old-id", false],
+  ["suggests a folder with an old group opt-in", "old-in", true],
 ])("%s", async (_, legacyOptOutId, suggested) => {
   const { port, ongoing } = cloudProjectFixture()
   const group = projectGroup({
@@ -174,7 +175,9 @@ it.each([
     },
   ])
   ongoing.groups.mockResolvedValue(page)
-  ongoing.status.mockResolvedValue(ongoingStatus({ projectChoices: { "old-id": false } }))
+  ongoing.status.mockResolvedValue(
+    ongoingStatus({ projectChoices: { "old-id": false, "old-in": true } }),
+  )
   const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
   const stop = session.subscribe(vi.fn())
   try {

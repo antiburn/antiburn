@@ -413,8 +413,8 @@ Only qualified Claude, OpenCode V2, Codex, Pi,
 and [Cursor](cursor.md) sources can produce upload jobs.
 A suggested project or checked row does not add support for another provider.
 
-With one eligible workspace, new onboarding choices start selected. With
-multiple workspaces, new choices start off. Loading the page or changing an
+New folder choices start off, with one workspace or many. A team suggestion
+marks a folder but does not select it. Loading the page or changing an
 onboarding row does not save consent or turn on uploads. Existing choices and
 saved opt-outs take precedence.
 **Start syncing** approves only the selected groups. **Load more folders**
