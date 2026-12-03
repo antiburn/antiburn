@@ -328,7 +328,7 @@ describe("Team tab", () => {
           staged: new Map([["api", "ws-beta"]]),
         }),
       ).chosen[0],
-    ).toMatchObject({ name: "api", staged: true })
+    ).toMatchObject({ name: "api", staged: true, otherDestinations: [] })
   })
 
   it("shows a saved rule that discovery did not find as missing", () => {
