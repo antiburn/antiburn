@@ -1168,7 +1168,8 @@ arbitrary payload properties.
   reads produce no event. There is no additional client-side deduplication.
 - **Closed dimensions:** Existing `label` is `startup`, `test`, or `repair`;
   existing `detail` is `succeeded` or `failed`. Reconciliation/Repair succeeds
-  only with an available runtime and no installation diagnostic. Test succeeds
+  only with an available runtime and no runtime installation diagnostic.
+  Skill and terminal status do not change the runtime result. Test succeeds
   only after capabilities validation. No arbitrary failure reasons or new wire
   properties enter the payload.
 - **Privacy and rollout:** Existing consent, disabled-build, endpoint, identity,

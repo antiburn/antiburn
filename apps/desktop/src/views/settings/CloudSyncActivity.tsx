@@ -136,7 +136,13 @@ export function savedUploadProgressMessage(policies: readonly CloudOngoingStatus
 }
 
 /** Keep the live region mounted so it can announce a change once. */
-export function CloudSyncActivity({ message, active }: { message: string; active: boolean }) {
+export function CloudSyncActivity({
+  message,
+  active,
+}: {
+  message: string | null
+  active: boolean
+}) {
   return (
     <p role="status" className="flex min-h-8 min-w-0 items-start gap-1 py-1.5">
       {active && (
@@ -144,9 +150,11 @@ export function CloudSyncActivity({ message, active }: { message: string; active
           <LoaderCircle size={13} className="motion-safe:animate-spin" />
         </span>
       )}
-      <span className="min-w-0 tabular-nums wrap-anywhere" title={message}>
-        {message}
-      </span>
+      {message && (
+        <span className="min-w-0 tabular-nums wrap-anywhere" title={message}>
+          {message}
+        </span>
+      )}
     </p>
   )
 }

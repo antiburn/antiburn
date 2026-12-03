@@ -40,8 +40,8 @@ export function matchingCloudTeam(
 
 const folderNames = new Intl.Collator(undefined, { sensitivity: "base" })
 
-/** Keep existing rows in order when discovery adds a page or refreshes workspace access. */
-export function orderOnboardingProjectGroups(groups: readonly CloudProjectGroup[]) {
+/** Alphabetize new folders without moving rows that are already visible. */
+export function sortOnboardingProjectGroups(groups: readonly CloudProjectGroup[]) {
   return [...groups].sort(
     (a, b) =>
       folderNames.compare(a.name, b.name) ||
@@ -78,19 +78,17 @@ export function CloudProjectFolderSummary({
   showCountTooltips?: boolean
   onOpenFolder?: (() => Promise<void>) | undefined
 }) {
-  const sessionLabel = group.discoveryStale
-    ? "Folder details need refresh"
-    : syncFound !== undefined
+  const sessionLabel =
+    syncFound !== undefined
       ? folderSessionsFoundLabel(syncFound)
       : group.sessionCount == null
-        ? "Calculating count.."
+        ? "Checking sessions…"
         : `${group.sessionCount} ${group.sessionCount === 1 ? "session" : "sessions"}`
   const worktreeLabel =
-    !group.discoveryStale && group.groupingComplete !== false && group.worktreeCount > 0
+    group.groupingComplete !== false && group.worktreeCount > 0
       ? `${group.worktreeCount} ${group.worktreeCount === 1 ? "worktree" : "worktrees"}`
       : null
-  const multipleClones =
-    !group.discoveryStale && group.groupingComplete !== false && (group.cloneCount ?? 0) > 1
+  const multipleClones = group.groupingComplete !== false && (group.cloneCount ?? 0) > 1
   const cloneLabel = multipleClones ? `${group.cloneCount} clones` : null
   const linkedFolders = [cloneLabel, worktreeLabel].filter(Boolean).join(" · ")
   const linkedPaths = showCountTooltips
@@ -197,6 +195,7 @@ export function CloudFolderSyncControl({
   selected,
   disabled = false,
   busy = false,
+  choicePending = false,
   workspaces,
   destinationId,
   selectedWorkspace,
@@ -204,6 +203,8 @@ export function CloudFolderSyncControl({
   needsWorkspaceChoice = false,
   keepWorkspacePicker = false,
   forceWorkspacePicker = false,
+  disableWorkspaceOptions = false,
+  disableOffOption = false,
   selectedWorkspaceLabel,
   onSelect,
 }: {
@@ -213,6 +214,8 @@ export function CloudFolderSyncControl({
   disabled?: boolean
   /** Disable changes during sync. A switch can keep its current focus. */
   busy?: boolean
+  /** Keep the picker focused and show the current choice while it saves. */
+  choicePending?: boolean
   workspaces?: readonly CloudWorkspace[] | undefined
   destinationId?: string | undefined
   selectedWorkspace?: string | undefined
@@ -223,6 +226,10 @@ export function CloudFolderSyncControl({
   /** Keep a staged change editable when a workspace disappears from the list. */
   keepWorkspacePicker?: boolean
   forceWorkspacePicker?: boolean
+  /** Keep destinations visible while their folder evidence needs a fresh check. */
+  disableWorkspaceOptions?: boolean
+  /** A staged removal also needs a verified folder before it can be saved. */
+  disableOffOption?: boolean
   selectedWorkspaceLabel?: string | undefined
   onSelect: (selected: boolean, destination?: string) => void
 }) {
@@ -241,7 +248,11 @@ export function CloudFolderSyncControl({
         ? (selectedWorkspace ?? destinationId)
         : ""
     const options = [
-      { id: "", label: "Don't sync" },
+      {
+        id: "",
+        label: "Don't sync",
+        disabled: disableOffOption || (choicePending && value !== ""),
+      },
       ...(needsWorkspaceChoice
         ? [{ id: chooseWorkspace, label: "Choose a workspace", disabled: true }]
         : []),
@@ -257,6 +268,7 @@ export function CloudFolderSyncControl({
       ...(workspaces?.map((workspace) => ({
         id: workspace.id,
         label: cloudFolderDestinationLabel(workspace),
+        disabled: disableWorkspaceOptions || (choicePending && workspace.id !== value),
       })) ?? []),
     ]
     const selectedLabel = options.find(({ id }) => id === value)?.label
@@ -273,14 +285,23 @@ export function CloudFolderSyncControl({
         value={value}
         disabled={disabled || busy}
         onChange={(event) => {
+          if (choicePending) return
           const target = event.currentTarget.value
-          if (target === "") onSelect(false)
-          else if (workspaces?.some((workspace) => workspace.id === target))
+          if (target === "") {
+            if (!disableOffOption) onSelect(false)
+          } else if (
+            !disableWorkspaceOptions &&
+            workspaces?.some((workspace) => workspace.id === target)
+          )
             onSelect(true, target)
         }}
       >
         {options.map((option) => (
-          <option key={option.id} value={option.id} disabled={"disabled" in option}>
+          <option
+            key={option.id}
+            value={option.id}
+            disabled={"disabled" in option && option.disabled}
+          >
             {option.label}
           </option>
         ))}
@@ -497,17 +518,18 @@ export function CloudProjectFolders({
                   savedDestination.allowedWorkspaceIds?.includes(id),
                 )
               : workspaces
-            const unavailable =
-              !!target && !rowWorkspaces?.some((workspace) => workspace.id === target)
             const pickerDestinationId = destinationId ?? savedDestination?.id
             const showPicker = !!pickerDestinationId
             const selected =
               edit === undefined
                 ? !!savedDestination || (choices[group.id] ?? !showPicker)
                 : edit !== null
-            const unverified = group.discoveryStale || group.groupingComplete === false
             return (
-              <div key={group.id} className="cloud-folder-row cloud-folder-project-row">
+              <div
+                key={group.id}
+                data-cloud-folder={group.id}
+                className="cloud-folder-row cloud-folder-project-row"
+              >
                 <SessionFolderIdentity
                   group={group}
                   descriptionId={descriptionId}
@@ -522,10 +544,7 @@ export function CloudProjectFolders({
                 <div className="cloud-folder-destination cloud-folder-picker relative">
                   <span
                     className="cloud-folder-selection-check pointer-events-none absolute inset-y-0 left-0 grid w-3.5 place-items-center text-brand"
-                    data-selected={
-                      (edit === undefined && !!savedDestination) ||
-                      (selected && !unverified && !unavailable && group.captureSupported)
-                    }
+                    data-selected={selected}
                     aria-hidden
                   >
                     <Check size={14} />
@@ -533,18 +552,10 @@ export function CloudProjectFolders({
                   <CloudFolderSyncControl
                     label={`${showPicker ? "Sync destination for" : "Sync"} ${group.name}: ${group.path}`}
                     descriptionId={descriptionId}
-                    selected={
-                      (edit === undefined && !!savedDestination) ||
-                      (!unverified &&
-                        selected &&
-                        (!showPicker || group.captureSupported === true))
-                    }
-                    disabled={
-                      (savedDestination && !savedDestination.editable) ||
-                      disabled ||
-                      unverified ||
-                      (showPicker && !group.captureSupported)
-                    }
+                    selected={selected}
+                    disabled={disabled}
+                    disableWorkspaceOptions={savedDestination?.editable === false}
+                    disableOffOption={savedDestination?.editable === false}
                     workspaces={rowWorkspaces}
                     destinationId={pickerDestinationId}
                     selectedWorkspace={target}
@@ -553,9 +564,7 @@ export function CloudProjectFolders({
                     }
                     showSelectedWorkspaceLabel
                     forceWorkspacePicker
-                    needsWorkspaceChoice={
-                      showPicker && selected && group.captureSupported === true && !target
-                    }
+                    needsWorkspaceChoice={showPicker && selected && !target}
                     onSelect={(enabled, workspace) => onSelect(group.id, enabled, workspace)}
                   />
                 </div>

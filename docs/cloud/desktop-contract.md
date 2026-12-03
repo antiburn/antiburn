@@ -113,12 +113,8 @@ attempt, and a process restart invalidate the old attempt. A restarted process
 does not restore an ephemeral listener or reuse its verifier.
 An OS missing-launcher error before browser handoff clears only that attempt and
 permits retry. Other opener errors do not prove that handoff failed.
-Browser approval can create a connection before the callback arrives. Canceling,
-replacing, or losing that callback therefore preserves unconfirmed revocation.
-Without a refresh credential, Settings offers a local reset for that exact
-workspace. Reset permits a new connection without waiting for remote
-revocation. An unresolved team approval does not block Personal sign-in. An
-explicit browser denial does not need a reset.
+After an abandoned approval, start a new sign-in. A missing callback cannot
+prove that Cloud revoked a grant. Use Cloud Settings to check active devices.
 
 The user signs in through the browser. The browser may require work email
 verification and show matching workspace invitations before approval. It must
@@ -134,6 +130,7 @@ Desktop checks each action in the space-delimited `scope` field:
 - `capture:write` permits session uploads to workspaces that allow uploads.
 - `sessions:list` permits session search and metadata lists.
 - `sessions:read` permits reading complete session documents.
+- `members:read` permits member lookup where the account has directory access.
 
 The service still checks current workspace access. Unknown action names do
 not enable or disable any known action. Desktop checks that the action set,
@@ -141,30 +138,30 @@ including any unknown actions, stays the same across refresh.
 
 Desktop requires the token and session bindings to match before it saves a
 refresh credential. A changed grant, account, scope, or fixed deadline
-cannot restore the saved connection. To add missing actions, choose
-**Update device access**. Desktop asks the same account to approve its current
-actions and the missing actions in the browser. An access update cannot overlap
+cannot restore the saved connection. Settings checks the actions supported
+on this platform. If any are missing, Settings shows one **Update device access** button, regardless
+of workspace or role. Onboarding does not ask for an access update. If all
+actions are present, Settings shows no update prompt.
+Desktop asks the same account to approve the union of its existing actions and
+all required actions. This preserves existing actions, including unknown ones.
+If that scope exceeds the service limit, Desktop stops before opening approval.
+The CLI uses this same connection. It does not start browser approval.
+An access update cannot overlap
 another browser approval. Once the approval expires, a new attempt can start.
 You can still cancel an access update if Desktop loses the current session.
 Desktop keeps the current grant until it verifies and securely saves the
-replacement. It records unconfirmed
-revocation with the replacement epoch, then tries to revoke the old grant
-before returning from the callback. That request can take up to 15 seconds.
-It leaves the detached logout slot free for sign-out. Both proofs share one
-keyring entry until Desktop replaces or deletes the entry, for example during
-credential rotation or sign-out. Desktop does not queue a revocation retry.
-After a confirmed revoke, Desktop restores the previous cleanup state for the
-same epoch without clearing earlier warnings. If that write fails, Desktop
-keeps revocation uncertainty.
-If Desktop cannot confirm rollback to the old epoch, it leaves both proofs
-in place. A later refresh selects the proof that matches the active epoch.
-
-Denial or cancellation does not revoke the old grant. If Desktop abandons
-an update after the browser may have opened, it records revocation uncertainty
-without blocking the current grant. This also applies if a verified callback
-fails before Desktop has proof it can use to revoke the replacement. Explicit
-denial and confirmed launch failure do not add uncertainty. The update does not
-change folder settings.
+replacement. Both refresh proofs share one keyring entry during this change.
+Desktop commits the replacement generation before trying to revoke the previous
+grant. After a restart it uses only the proof for the committed generation. If
+both proofs remain, Desktop attempts to revoke the other grant in the background.
+A later access update replaces that proof only after Cloud confirms revocation.
+After a rejected refresh or sign-out, Desktop keeps a staged proof in the
+keyring until the logout worker tries it. The saved proof cannot sign in.
+Desktop can start a fresh sign-in while that work runs.
+Denial and failed verification keep the previous grant. Cancellation keeps it
+when rollback succeeds. If Desktop cannot confirm rollback, a restart uses
+only the grant selected by the committed generation.
+An access update does not change folder settings.
 
 Device authentication requests use the configured API origin:
 
@@ -230,8 +227,14 @@ the workspace list, not the browser return, to determine eligible destinations.
 On macOS and Linux, a Cloud-enabled CLI can reuse an active, read-capable
 device connection from a running Antiburn Desktop app. The app owns sign-in
 and refresh. Desktop requests a read-only token with `POST
-/v1/devices/grants/current/read-token`. It sends the current device bearer and
-no body, cookies, or `Origin` header. The response is `{access_token}`.
+/v1/devices/grants/current/token`. It sends the device bearer and a JSON body
+with a nonempty `scope`. For session commands it requests `sessions:list
+sessions:read`. Author-filtered search also requests `members:read` if the parent
+grant has it. Cloud checks directory permission when it handles the search.
+Without that permission it can return ordinary hits with `author_filter_applied: false`.
+Member lookup requests only `members:read`. Desktop checks
+that the response contains a distinct access token and exactly the requested
+actions. It sends no cookies or `Origin` header.
 The read token cannot upload or claim membership. It expires with the original
 access token, within 15 minutes, and has no refresh token.
 
@@ -244,13 +247,15 @@ same OS user.
 The CLI starts with the Personal workspace. It can request another workspace
 by ID. The service checks current workspace and session permissions on every
 search and document read. It uses the workspace session API, not a device-only
-or CLI-only endpoint. A connection approved only for upload cannot serve
-CLI reads. In Antiburn Desktop, choose **Update device access** to approve
-session reads without signing out.
+or CLI-only endpoint. If the device grant lacks an action needed by the command, the CLI gives this
+instruction: Open Antiburn Desktop Settings, choose **Update device access**,
+then retry. Cancel or retry without signing out. A grant update does not change
+folder selections or workspace roles.
 
 | Request | Device scope | Response |
 | --- | --- | --- |
-| `GET /v1/workspaces/{workspace_id}/sessions` with `q` and `page[size]` | `sessions:list` | Session metadata with `items` and `page.next_cursor` |
+| `POST /v1/workspaces/{workspace_id}/members/search` | `members:read` | Active user IDs, display names, and page cursors for an authorized Team owner or admin |
+| `POST /v1/workspaces/{workspace_id}/sessions/search` with JSON filters and paging | `sessions:list` and `sessions:read` | Session metadata with `items` and `page.next_cursor` |
 | `GET /v1/workspaces/{workspace_id}/sessions/{session_id}/document` | `sessions:read` | One projected document with `schema_version`, `source`, `workspace_id`, `session_id`, `revision`, and `stale` |
 
 Send the access token as `Authorization: Bearer <token>`. A document read
@@ -271,63 +276,44 @@ Workspace and folder reads can run while a save or scan is in progress.
 Credential changes and folder policy writes keep their required order.
 Sign-out and browser cancellation invalidate the earlier account or browser
 generation before waiting for cleanup. A request that has lost its account or
-browser attempt cannot replace newer state. A local reset invalidates late work
-after it succeeds. Cloud tables initialize before the first operation that
-needs them. A failed initialization can be retried and does not hide credential
-cleanup.
+browser attempt cannot replace newer state. Cloud tables initialize before the first operation that needs them.
+A database failure does not prevent local sign-out.
 
 Loopback accept, read, write, cancellation polling, and expiry use Tokio async I/O
 outside the controller mutex and blocking-work permit. The existing HTTP transport
-remains synchronous with a 15-second timeout per request. Normal requests use
-admitted blocking work, including access update revocation. Best-effort logout
-for sign-out and older Team slots uses a separate blocking worker.
+remains synchronous with a 15-second timeout per request. Auth requests run on bounded blocking workers. Cancellation releases the caller
+without waiting for HTTP. A worker that receives a late exchange reply can revoke
+the obsolete proof, but cannot change local state. Access updates and sign-out
+also send revocations outside the engine lock.
 
-A process-wide mutex serializes credential operations. One lifetime OS lock owns
-the vault namespace. A second process cannot write credentials until that owner
-exits. The vault namespace includes the application identifier and state
-directory. Atomic state-file replacement uses a separate stable lock file. State
-contains only a random generation, a closed state, and a revocation flag, never a
-credential, callback, or verifier.
+Desktop stores `cloud/auth/state.json` under its platform app-data directory.
+On macOS the directory is `~/Library/Application Support/ai.antiburn.desktop`.
+The profile lock `cloud/auth/owner.lock` has a stable name across versions.
+The state file contains `version`, `generation` and `state`. Missing state means
+signed out. Desktop rejects an unknown version and keeps its contents intact.
+Desktop binds the versioned OS keyring entry to the profile, issuer and resource.
+Only the credential for the committed active generation can restore access.
+If Desktop stops after saving the first credential but before committing active
+state, restart closes that pending generation and cleans up its proof.
 
-Before sending a refresh, the client flushes a reauth-required marker. An
-uncertain response, process exit, invalid response, keyring failure, or failed
-session verification must not retry the predecessor. A non-timeout connection
-setup failure proves that no HTTP proof was sent; only that result can restore
-retry eligibility for the current account generation. Successful rotation needs
-the same grant ID, account, resource, scope, issuer, and fixed deadline.
-Generation checks before and after storage prevent late results from restoring a
-cancelled account.
-Rejected refresh responses save the original and returned proofs for logout
-before updating local state. These cleanup credentials cannot restore a
-session. Best-effort logout can try both proofs without waiting on the main
-Cloud worker. A failed secure-storage write leaves remote revocation unconfirmed.
-Decoded responses retain bounded logout proof even when token bounds or authority
-are invalid. An unreadable authentication state keeps remote uncertainty; cleanup
-of a newer connection cannot prove that an older connection was revoked.
+Before sending a refresh, Desktop saves a reauthentication state. A lost reply
+cannot cause a second exchange with the same proof. A connection failure before
+dispatch permits retry. A locked keyring before dispatch does not consume the
+credential. Successful rotation requires the same grant ID, account, resource,
+scope, issuer and fixed deadline.
 
-Settings keeps the connection action available after onboarding. Desktop sign-out
-first flushes a new signed-out generation. Browser cancellation changes only the
-pending browser-attempt generation; it does not cancel an established connection
-or its refresh. Desktop closes local access and tries to remove the keyring
-credential before returning from sign-out. It does not wait for Cloud to revoke
-the old grant. A deletion failure leaves the closed marker in place and allows
-Desktop to retry local deletion. Reconnect can proceed once local cleanup
-finishes.
-
-At most one detached logout runs at a time for the account and old Team slots.
-An occupied slot skips the new attempt. Desktop does not queue it for later.
-The worker sends old proofs only to their original service and cannot change
-credentials or account state. If Desktop cannot confirm remote revocation,
-the old grant can expire at its existing deadline. Settings does not show a
-warning about earlier attempts that no longer block this device.
-Status reads can rotate credentials or close access. Desktop state updates reach
-every account surface, including before the requesting renderer receives its
-reply. Renderers attach their listener before reading and clear content consent
-when authority changes.
-
-Settings still offers local reset for older cleanup records with no refresh
-credential. A reset does not revoke the old connection, remove retry bytes, or
-accept late browser callbacks.
+Sign-out stops local access, approval callbacks, new uploads and CLI token
+requests. Desktop commits a new signed-out generation before removing local
+proof. If both the state write and credential removal fail, Desktop reports a
+storage failure. An old credential left in a locked keyring cannot restore
+access after a successful commit. On startup or repeated sign-out, Desktop uses
+the closed generation to identify and remove that exact credential after the
+keyring unlocks. A newer credential stays intact. If state is missing or damaged,
+explicit sign-out uses the credential for this profile, issuer, and resource to
+identify the generation to close. An unknown state version still blocks cleanup.
+Desktop tries to revoke available proofs at their original service. Offline
+sign-out cannot confirm revocation. Check active devices in Cloud Settings to
+revoke a grant. No remote response or local reset is required to reconnect.
 
 Callback URLs, codes, tokens, PKCE material, and raw provider errors do not enter
 renderer events, logs, or analytics. Identity and folder paths do not enter
@@ -435,9 +421,19 @@ saved opt-outs take precedence.
 does not approve unseen groups.
 Until confirmation, an existing saved policy stays unchanged.
 
-Settings reads more folder pages in the background. It keeps verified choices
-usable while later pages load or retry. A later page failure does not replace
-verified choices with an error. Discovery does not save or expand folder approval.
+Settings reads more folder pages in the background. In onboarding and
+Settings, a partial scan keeps existing folders, their destination choices,
+and their last known session counts and worktree details. New confirmed rows
+appear at the end. A folder without a count shows **Checking sessions…**.
+If a check fails, **Retry** is available without replacing the picker.
+
+You can choose a destination during discovery. Before saving an upload
+choice, Desktop checks the current folder identity, source evidence, and
+workspace access. A matching cursor or a cached row cannot grant upload
+permission. A workspace that no longer accepts uploads is unavailable in the
+picker. You can still use other available destinations and local scanning.
+If folder access changes between pages, Desktop starts again at the first
+page under the new policy.
 
 After initial consent, Settings shows the saved folder rules. Turning off a
 group removes its folder or repository rule immediately. Adding a folder does not grant
@@ -498,21 +494,27 @@ It uses the current signed-in account without refreshing the Cloud session.
 Settings can show local suggestions while it checks workspace access. A
 background refresh does not block already verified choices in the same scope.
 
-Listings can return partial results. Listing stops starting new provider
-reads after its 3-second work budget. An in-progress read can take longer.
-If Desktop checked some folder paths before deferring the rest, Settings
-can check the same page once in the background. These results do not replace
-the fresh checks required for approval.
-Folder approval checks current evidence and can inspect up to 4,096
-candidates across up to 100 source roots. Each provider page holds at most
-512 candidates. Desktop gives each root a first
-turn, then uses the remaining budget on later pages. Cursor IDE uses its full
-assigned share because it does not report how many IDs it inspected. Codex
-and Pi count each inspected ID, even when opening the file fails. These pages
-use native ID order, not session dates. Before opening any session file, each
-Codex or Pi page indexes at most 4,096 directory entries. It descends at most
-three levels for Codex and one for Pi. Later folder pages add cached project
-suggestions. They do not scan all provider history.
+Listings can return partial results. Desktop checks the standard Pi and Codex
+locations before paging the Claude index and Cursor directories. A provider
+scan gets its own 3-second budget. The interface stops waiting after 30 seconds
+without progress on a page or two minutes for the entire listing, even when
+pages keep making progress. You can retry an unfinished listing.
+For Codex and Pi, Settings can show a folder as soon as a native header proves
+its path. The same listing page can continue while the user confirms the folder.
+Confirmation reopens the source and checks the folder evidence. The header does
+not establish that the session ID is unique for upload.
+
+Desktop shares a budget of 4,096 visits across source roots per listing call.
+Each root gets a first turn before later pages use the remaining
+budget. A Codex or Pi directory open, entry read, header check, or directory
+validation uses one visit. Desktop descends at most three levels for Codex and
+one for Pi. The visit budget applies per call, without a total entry limit.
+Memory grows with the number of session IDs and directories in the root.
+After restart, Desktop uses saved
+folder choices and starts a fresh scan. Before uploading, the scheduler finishes
+the inventory and withholds conflicting IDs. Accepted receipts prevent a new
+upload of an unchanged source. Cursor IDE uses its assigned share because it
+does not report how many IDs it inspected.
 Claude folder checks share a 64 MiB budget for uncached metadata reads. The
 first uncached transcript can use up to 128 MiB on its own. Evidence that does
 not fit the remaining budget makes the result partial.
@@ -521,7 +523,7 @@ A saved policy permits at most 100 source roots and 100 distinct project
 directories. It can store up to 512 exact pairs of source and project directory.
 Missing access, unsupported schemas, and exceeded bounds do not become a
 complete empty listing or permission to upload an excluded source.
-Setup failures do not hide account cleanup controls.
+You can still sign out when folder setup fails.
 
 Before enabling sync or making a capture, Desktop reads
 `GET /v1/captures/capabilities`. It sends only formats in the response: `ClaudeJsonl`,
@@ -603,7 +605,8 @@ The scan cannot recover history the coding tool removed, use files outside
 approved source roots, or read sources that exceed the provider limits.
 Settings shows when the scan is active. The scan can finish before Cloud
 accepts every upload.
-If Desktop restarts before the scan finishes, select **Sync now** again.
+After Desktop restarts, background sync scans the saved folders again.
+Select **Sync now** to start a new explicit scan with its own progress counts.
 Each destination can report `uploadProgress` for its last explicit scan in
 the current Desktop run and sign-in. `uploaded` counts Cloud acceptance for
 source versions found in that scan. `total` counts sources that match the saved
@@ -685,14 +688,14 @@ has found so far. It is not a final total. If Desktop can identify one current
 upload, `uploadTransfer` reports confirmed compressed bytes and the bytes the
 service requires for that upload. It does not count reused bytes or prove that
 Cloud accepted the session.
-`recoveryRequiredCount` identifies missing or incomplete local captures that
-cannot resume from their saved state. These count as interrupted, not queued.
+`recoveryRequiredCount` identifies missing or incomplete local captures with
+no saved retry path. These count as interrupted, not queued.
 They do not block healthy sources. When only these failures remain, Settings
 shows a local-recovery message without a Retry button that cannot fix them.
 `automaticRecoveryCount` is a subset of `queuedCount`. It counts saved work
 the current scheduler can advance without **Retry saved uploads**. This
 includes eligible integrity polls, bounded retries of the same upload,
-proved capacity waits, and saved decisions to clear an empty local entry.
+proved capacity waits, and saved decisions to recover an empty preparation.
 Ordinary queued uploads, exhausted conflict probes, incomplete captures,
 and missing entries without saved recovery proof do not count. Desktop
 omits the count when it cannot verify current scheduling authority or storage,
@@ -779,14 +782,19 @@ Saved bytes from older builds can still upload. Their old file observation
 does not prove a match with the current file generation.
 Jobs bind the approved tree used for admission, not unrelated folders in the
 same provider store. Removing an unrelated folder does not fence the job.
-Retry can replace only a present, verified empty capture that has no reservation.
-The desktop saves that recovery decision before removing the empty entry.
-The scheduler can finish the saved decision after a crash without reading source.
-Missing entries cannot start recovery or authorize recapture. They can only
-finish a previously saved empty-recovery decision. Partial captures and
-post-reservation interruptions keep their IDs and bytes; they are not replaced
-with newer source. Missing or unreadable saved state is not permission to discard
-retry files.
+Retry can replace a verified empty preparation. It must have only its queue
+record and no manifest, plan, status, or completion. Desktop saves intent before
+acting. If the preparation has a reservation, Desktop checks current account,
+workspace, service, and folder consent before asking Cloud to cancel that
+reservation. Only HTTP 204 lets Desktop save cancellation confirmation and
+release the empty record. HTTP 403 defers cancellation under the destination's
+retry delay. Other failures leave the record available for Retry. A restart can
+finish a saved decision without reading source.
+Missing entries cannot start recovery or prove remote cancellation. They can
+only finish a saved local release after Desktop has the required proof.
+Partial and frozen captures keep their IDs and bytes. Once Desktop retires a
+verified empty preparation, normal discovery checks consent and source eligibility
+again before assigning a new capture ID.
 
 Older jobs with no saved issuer cannot resume. They keep their IDs and spool
 files but do not use active job slots. Approve the folder again with the current
@@ -805,7 +813,7 @@ Saved bytes and operator recovery remain governed by the [capture contract](capt
 ### Local tools status
 
 Completion reads `get_local_tools_status` and observes `local-tools:changed`.
-Both carry `{revision, phase, cliInstalled, cliTested, skillInstalled, reason}`. The phases
+Both carry `{revision, phase, cliInstalled, cliTested, skillInstalled, terminal, reason}`. The phases
 are `pending`, `ready`, `unavailable`, and `failed`. Tool status is separate from
 Cloud authentication, folder discovery, and upload consent. Pending or failed tool
 setup does not block these paths or **Done**.
@@ -819,9 +827,10 @@ and removes its listener. Tool setup can settle from events without a refresh
 control or polling.
 
 **Local tools ready** means the CLI passed its capability test and the generated
-skill and bound config match their ownership receipts. It does not prove host
-skill discovery, vendor callbacks, or native integration delivery. Failed setup
-points to **Repair** in Settings → CLI. That existing action retries debug tool
+skill and bound config match their ownership receipts. The CLI and skill
+results can differ. Terminal availability is separate from both. These results
+do not prove host skill discovery, vendor callbacks, or integration delivery.
+Settings → CLI shows the next step for each issue. **Repair** retries debug
 setup while preserving ownership checks. Read-only status calls do not install
 or repair tools. See the [CLI contract](../cli-installation.md#debug-cli-and-skill)
 for profile and platform limits.

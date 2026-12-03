@@ -145,6 +145,15 @@ pub struct Installation {
     pub target: String,
 }
 
+/// State of a Unix terminal entry for an installed runtime.
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+pub enum TerminalLink {
+    Missing,
+    Managed,
+    Conflict,
+}
+
 pub fn file_name() -> &'static str {
     if cfg!(windows) {
         "antiburn-cli.exe"
@@ -707,7 +716,7 @@ impl Installation {
     /// Return true only when this call creates the link.
     #[cfg(unix)]
     pub fn link_terminal(&self, path: &Path) -> Result<bool> {
-        use std::os::unix::fs::{MetadataExt, symlink};
+        use std::os::unix::fs::symlink;
 
         let directory = parent(path)?;
         safe_dir(directory, true)?;
@@ -718,17 +727,38 @@ impl Installation {
                 Ok(true)
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                let metadata = fs::symlink_metadata(path)?;
                 ensure!(
-                    metadata.is_symlink()
-                        && metadata.uid() == unsafe { libc::geteuid() }
-                        && fs::read_link(path)? == stable,
+                    self.terminal_link(path)? == TerminalLink::Managed,
                     "Terminal command at {} already exists; move it before using CLI Repair",
                     path.display()
                 );
                 Ok(false)
             }
             Err(error) => Err(error).context("Cannot create the terminal CLI link"),
+        }
+    }
+
+    /// Read the terminal link without creating or following a competing entry.
+    /// The caller separately validates the runtime at the stable target.
+    #[cfg(unix)]
+    pub fn terminal_link(&self, path: &Path) -> Result<TerminalLink> {
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(TerminalLink::Missing);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        safe_dir(parent(path)?, false)?;
+        if metadata.is_symlink()
+            && metadata.uid() == unsafe { libc::geteuid() }
+            && fs::read_link(path)? == self.stable()
+        {
+            Ok(TerminalLink::Managed)
+        } else {
+            Ok(TerminalLink::Conflict)
         }
     }
 
@@ -1162,7 +1192,9 @@ mod tests {
         let f = Fixture::new();
         let path = f.i.terminal.with_file_name("antiburn-dev");
         let (lock, runtime) = f.i.reconcile_for_binding(true, None).unwrap();
+        assert_eq!(f.i.terminal_link(&path).unwrap(), TerminalLink::Missing);
         assert!(f.i.link_terminal(&path).unwrap());
+        assert_eq!(f.i.terminal_link(&path).unwrap(), TerminalLink::Managed);
         assert!(!f.i.link_terminal(&path).unwrap());
         assert_eq!(fs::read_link(&path).unwrap(), runtime.executable);
         assert_eq!(fs::read(&path).unwrap(), b"synthetic native CLI one");
@@ -1176,6 +1208,7 @@ mod tests {
         fs::remove_file(&path).unwrap();
         let unrelated = path.with_file_name("unrelated");
         std::os::unix::fs::symlink(&unrelated, &path).unwrap();
+        assert_eq!(f.i.terminal_link(&path).unwrap(), TerminalLink::Conflict);
         assert!(f.i.link_terminal(&path).is_err());
         assert_eq!(fs::read_link(&path).unwrap(), unrelated);
     }

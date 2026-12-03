@@ -152,6 +152,10 @@ test("routes capture inputs to capture and shell checks", () => {
     "fixtures/cloud/cursor/ide-chunked.sql",
     "fixtures/cloud/cursor/ide-global.sql",
     "fixtures/cloud/cursor/ide-workspace.sql",
+    "fixtures/cloud/six-routes/pi/2026-01-01T00-00-00-000Z_synthetic-pi-session.jsonl",
+    "fixtures/cloud/six-routes/cursor-ide/workspace.sql",
+    "fixtures/cloud/six-routes/claude/projects/synthetic-project/synthetic-main-session/subagents/agent-synthetic-worker.meta.json",
+    "fixtures/cloud/six-routes/materialize.rs",
     "fixtures/cloud/opencode/manifest.json",
     "fixtures/cloud/opencode/current.sql",
     "fixtures/cloud/opencode/earlier.sql",
@@ -210,15 +214,23 @@ test("routes dependency manifests to their workspace instead of a full run", () 
   assert.equal(manifest.run_installers, "false");
 });
 
-test("includes deleted paths in routing instead of silently skipping them", () => {
+test("routes both the old and new paths when a file changes owners", () => {
   let receivedArguments;
   const files = listChangedFiles("base", "head", (...arguments_) => {
     receivedArguments = arguments_;
-    return "apps/desktop/src/removed.tsx\n";
+    return "apps/desktop/src/removed.tsx\nfixtures/cloud/six-routes/materialize.rs\n";
   });
 
-  assert.deepEqual(receivedArguments, ["diff", "--name-only", "base", "head"]);
-  assert.equal(plan("ready", files).run_frontend, "true");
+  assert.deepEqual(receivedArguments, [
+    "diff",
+    "--name-only",
+    "--no-renames",
+    "base",
+    "head",
+  ]);
+  const outputs = plan("ready", files);
+  assert.equal(outputs.run_frontend, "true");
+  assert.equal(outputs.run_engine, "true");
 });
 
 /** The ready-stage outputs for `files`, with release detection. */

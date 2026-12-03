@@ -6,8 +6,8 @@ import {
   type CloudWorkspace,
   type DesktopCloudProjectGroup,
 } from "../lib/cloud"
-import { matchingCloudTeam } from "./CloudOnboardingFolders"
-import type { ProjectPages } from "./cloudProjectPages"
+import { matchingCloudTeam, sortOnboardingProjectGroups } from "./CloudOnboardingFolders"
+import { startProjectScan, type ProjectPages } from "./cloudProjectPages"
 import {
   cloudUploadStatusUnknown,
   projectConfirmationKey,
@@ -30,6 +30,7 @@ interface ProjectDraftObserver {
   ) => { groups: CloudProjectGroup[]; hasMore: boolean }
   replaceProjects: (projects: Projects, invalidateConfirmation: boolean) => void
   requireDestination: boolean
+  sortNewGroups: boolean
   suggestTeams: () => boolean
 }
 
@@ -41,7 +42,6 @@ export class CloudProjectDraft {
   targets: Record<string, string> = {}
   confirmedChoices: CloudProjectChoices = {}
   needsChoiceReview = false
-  private previewPages: ProjectPages | undefined
   private discoveryChoices = new Map<string, string>()
   private suggestedProjectIds = new Set<string>()
   private readonly observer: ProjectDraftObserver
@@ -52,7 +52,6 @@ export class CloudProjectDraft {
 
   /** Drop discovery-bound choices when the source scope or setup changes. */
   clearDiscovery() {
-    this.previewPages = undefined
     for (const id of this.discoveryChoices.keys()) {
       delete this.choices[id]
       delete this.targets[id]
@@ -107,7 +106,11 @@ export class CloudProjectDraft {
 
   /** Return exact folder selections for the requested choices. */
   selected(choices: CloudProjectChoices) {
-    return selectedProjects(this.pages?.groups ?? [], this.pages?.sources ?? [], choices)
+    return selectedProjects(
+      this.pages?.groups.filter(({ id }) => Object.hasOwn(choices, id)) ?? [],
+      this.pages?.sources ?? [],
+      choices,
+    )
   }
 
   /** Bind a view to its exact folder choices and available workspaces. */
@@ -138,47 +141,75 @@ export class CloudProjectDraft {
   ) {
     const provisional = state === "provisional"
     const preview = state === "preview"
-    if (preview) this.previewPages = pages
+    if (preview) this.pages = startProjectScan(pages)
     else if (!provisional) this.pages = pages
-    const { groups, hasMore } = this.observer.viewProjects(
+    const { groups: discovered, hasMore } = this.observer.viewProjects(
       pages,
       provisional,
       state === "paused",
     )
     const snapshot = this.observer.getSnapshot()
-    const keepPrevious =
-      !snapshot.projects?.scopeInvalid && (state !== undefined || hasMore || pages.partial)
-    if (keepPrevious) {
-      const current = new Map(groups.map((group) => [group.id, group]))
-      for (const previous of snapshot.projects?.groups ?? []) {
-        if (!previous.captureSupported && !previous.previouslyEligible) continue
-        const next = current.get(previous.id)
-        if (next?.captureSupported) continue
-        if (next) next.previouslyEligible = true
-        else
-          groups.push({
+    const incompleteRead = state !== undefined || hasMore || pages.partial
+    const current = new Map(discovered.map((group) => [group.id, group]))
+    const retained = (snapshot.projects?.groups ?? []).flatMap((previous) => {
+      if (!previous.captureSupported && !previous.previouslyEligible) return []
+      const next = current.get(previous.id)
+      const missingMembers = previous.memberPaths.some(
+        (path) => !next?.memberPaths.includes(path),
+      )
+      // Retained paths and keys describe the row the user saw. They cannot grant sync.
+      if (
+        (incompleteRead && (!next?.captureSupported || missingMembers)) ||
+        next?.groupingComplete === false
+      ) {
+        current.delete(previous.id)
+        return [
+          {
             ...previous,
             captureSupported: false,
             discoveryStale: true,
             previouslyEligible: true,
-          })
+          },
+        ]
       }
-    }
-    if (!provisional && !preview && !hasMore && state === undefined) {
+      if (!next) return []
+      current.delete(previous.id)
+      return [
+        incompleteRead
+          ? {
+              ...next,
+              sessionCount: previous.sessionCount ?? next.sessionCount,
+              worktreeCount: Math.max(previous.worktreeCount, next.worktreeCount),
+              ...((previous.cloneCount !== undefined || next.cloneCount !== undefined) && {
+                cloneCount: Math.max(previous.cloneCount ?? 0, next.cloneCount ?? 0),
+              }),
+            }
+          : next,
+      ]
+    })
+    const retainedPaths = new Set(
+      retained.flatMap((group) => (group.discoveryStale ? group.memberPaths : [])),
+    )
+    const newGroups = [...current.values()].filter(
+      (group) => !group.memberPaths.some((path) => retainedPaths.has(path)),
+    )
+    const groups = [
+      ...retained,
+      ...(this.observer.sortNewGroups ? sortOnboardingProjectGroups(newGroups) : newGroups),
+    ]
+    if (!incompleteRead) {
       for (const [id, binding] of this.discoveryChoices) {
-        const group = pages.groups.find((item) => item.id === id)
-        if (group?.captureSupported && this.confirmationKey(group) === binding) continue
+        const group = groups.find((item) => item.id === id)
+        if (group?.discoveryStale || group?.confirmationKey === binding) continue
         this.discoveryChoices.delete(id)
         delete this.targets[id]
         if (group) this.choices[id] = false
         else delete this.choices[id]
       }
-      this.previewPages = undefined
-      if (this.observer.suggestTeams() && !pages.partial)
-        this.suggestTeamChoices(groups, workspaces, snapshot)
+      if (this.observer.suggestTeams()) this.suggestTeamChoices(groups, workspaces, snapshot)
     }
     const choices = provisional
-      ? Object.fromEntries(groups.map(({ id }) => [id, false]))
+      ? Object.fromEntries(groups.map(({ id }) => [id, this.choices[id] ?? false]))
       : this.viewChoices(groups, workspaces)
     const selectionKey = provisional ? "" : this.selectionKey(groups, choices, workspaces ?? [])
     this.observer.replaceProjects(
@@ -186,7 +217,7 @@ export class CloudProjectDraft {
         groups,
         choices,
         workspaces,
-        targets: provisional ? undefined : this.targets,
+        targets: this.targets,
         loaded: !provisional && !preview,
         loading: provisional || preview,
         preview,
@@ -276,13 +307,8 @@ export class CloudProjectDraft {
   select(projects: Projects, id: string, selected: boolean, target?: string, settings = false) {
     if (!settings) this.discoveryChoices.delete(id)
     if (!settings && selected && target) {
-      const pages = projects.preview ? this.previewPages : this.pages
-      const row = pages?.groups.find((item) => item.id === id)
-      if (row && pages)
-        this.discoveryChoices.set(
-          id,
-          projectConfirmationKey(row, supportedProjectSelections(row, pages.sources)),
-        )
+      const key = projects.groups.find((group) => group.id === id)?.confirmationKey
+      if (key) this.discoveryChoices.set(id, key)
     }
     if (this.suggestedProjectIds.has(id)) {
       this.suggestedProjectIds = new Set(this.suggestedProjectIds)

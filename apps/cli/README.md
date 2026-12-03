@@ -106,7 +106,12 @@ antiburn get example-session-id --agent pi --environment native --json
 ```
 
 `search` and `get` show a text summary by default. Pass `--json` for scripts
-and agents. Errors go to stderr with a non-zero exit code and no result on stdout.
+and agents. Text titles escape double quotes, backslashes, and invisible
+control characters. For example, a literal `\n` prints as `\\n` to distinguish
+it from a newline. On interactive terminals, the CLI wraps titles at spaces
+and colors source labels. Set `NO_COLOR` to a nonempty value to disable color.
+IDs and cursors do not wrap. Redirected output and JSON have no color codes.
+Errors go to stderr with a non-zero exit code and no result on stdout.
 
 Local search matches a literal substring in stored IDs and titles, ignoring
 ASCII case. `get` takes an exact ID. If more than one session has that ID,
@@ -176,17 +181,55 @@ human authorship.
 
 Standard builds use only local sessions. A Cloud-enabled CLI on macOS or Linux
 can reuse the Cloud connection in a running Antiburn Desktop app. Sign in
-there and approve session reads. If your existing connection allows only
-uploads, choose **Update device access** in Desktop and approve reads. The CLI
+there. If a command reports missing device access, open Antiburn Desktop Settings,
+choose **Update device access**, then retry. Settings shows one update for all
+actions missing from this release. Canceling leaves your current connection in place. The CLI
 does not ask for a separate key or store a credential. Use a matching Desktop build that
 provides a read-only token. If Cloud is disabled, the app is closed,
-or the device is not connected, search uses only the local index. Pass
+or the device is not connected, search uses only the local index. If Desktop is
+connected but cannot issue a token, search reports the error. Pass
 `--source local` to keep any search query on the device.
 `get` reads a local document unless you pass `--source cloud`.
 
 The local connection trusts the current OS user. It is not an isolation
 boundary against other processes that run as that user. The app owns the
 refresh credential and sends only short-lived access proof to the CLI.
+
+List the workspaces you can read with `antiburn workspaces --limit 1 --json`. The CLI uses
+`GET /v1/me/workspaces?page%5Bsize%5D=1` with no body. It obtains its bearer
+token from Desktop. The token needs both `sessions:list` and `sessions:read`.
+The command does not accept an API key.
+
+Example response:
+
+```json
+{
+  "items": [{"workspace_id":"82000000-0000-4000-8000-000000000001","display_label":"Synthetic team","kind":"team"}],
+  "page": {"size":1,"next_cursor":null,"previous_cursor":null,"total_count":null}
+}
+```
+
+Without `--limit`, the page size is 10. Each item has a `workspace_id`, `display_label`, and `kind` (`personal` or
+`team`). Results use ascending workspace ID order by default. Use
+`--sort=-workspace_id` for descending order and `--limit 1` through
+`--limit 100` to set the page size. Pass `page.next_cursor` to `--after` or
+`page.previous_cursor` to `--before`. Copy the cursor unchanged and use only
+one direction per request. `--include-total` requests `page.total_count` as a
+decimal string. A failed request writes an error to stderr and no page to stdout.
+
+To look up active members of a Team workspace, use its ID from `workspaces`:
+
+```sh
+antiburn members --workspace '<workspace_id>' --name-prefix 'Alex' --limit 10 --json
+```
+
+Team owners and admins can browse without a filter, search by name prefix, or use
+`--email` for an exact verified email. The response contains user IDs and display
+names, not email addresses. Use `--after` or `--before` with the returned cursor.
+The command uses the same Desktop grant as session search, but requests only
+`members:read`. If the CLI reports `approval_required`, open Antiburn Desktop
+Settings, choose **Update device access**, and retry. Approval does not change
+your Team role.
 
 Cloud reads default to the account's Personal workspace. To select another
 workspace you can access, set `cloud.workspace_id` in the CLI configuration:
@@ -210,24 +253,49 @@ antiburn search "example migration" --source cloud --limit 10 --json
 antiburn search "example migration" --source all --limit 10 --json
 ```
 
-Cloud search reads metadata only. It accepts queries up to 200 UTF-8 bytes and limits
-of 1 to 50. `--source all` requires both Cloud and the local database. Each match
-contains `cloud`, `local`, or both. The CLI merges a pair only when a local
-accepted capture receipt links the exact source to the Cloud result. A shared
-session ID or title does not prove a match. The CLI checks receipts for Claude
-Code and OpenCode V2. It keeps rows separate for other sources. The `sources`
-object shows which sources responded and whether their results may be
-truncated. The CLI returns an error, without partial results, if a selected
-source fails.
+Cloud search uses `POST /v1/workspaces/{workspace_id}/sessions/search`. It accepts
+up to 200 UTF-8 bytes of search text and page sizes of 1 to 100. Without
+`--limit`, the CLI uses `search_limit` from the config, which defaults to 20.
+Text output shows a shell command for the next page when one is available.
+Run it from the same directory to keep any relative `--config` path. If the
+CLI cannot print a safe command, add `--json` to the original search. Keep the
+same config, query, workspace, limit, filters, and source when passing
+`next_cursor` to `--after`. For Cloud-only searches, pass `previous_cursor` to
+`--before` to go back.
+Combined search returns Cloud hits in server order, then local hits in local
+index order. A row contains both `local` and `cloud` only when a returned Cloud
+hit and a local search result have one matching accepted upload binding.
+The CLI checks the service origin, destination, upload account, and source path.
+It supports main Claude transcripts and OpenCode V2 sessions with an indexed
+database path. Other sources, copies with a different path, and missing or
+ambiguous bindings stay separate. The upload binding does not prove that the
+local contents match the current Cloud revision.
 
-Combined results show local and merged matches first, then Cloud-only matches.
-Each group sorts by latest known time, with unknown times last.
+Combined search pairs rows only when the whole Cloud result fits on the first
+page. A later page can contain another session with the same source key.
+For a multi-page Cloud result, the CLI returns every Cloud row and then the
+local rows separately. A continuation that passes local cursor validation makes
+one authorized Cloud search request. Cursors that fail those checks make no
+Cloud search request.
+If an earlier one-page pair loses visibility or its revision changes, start a
+new search. A local continuation references a row in the local database. It
+does not encode its session ID or source path.
 
-Use a Cloud match's `cloud.id` to read one session document:
+Use `--workspace` to select a Cloud workspace. `--active-from` includes sessions
+whose last activity is at or after that instant. `--active-before` includes
+sessions whose first activity is before that instant. Both take RFC 3339 times.
+Use one of `--author-id`, `--author-name`, or `--author-email`. If the response
+says `author_filter_applied: false`, do not attribute the results to the named
+person. If a name is ambiguous, use a verified email or an exact account ID.
+
+Open the result in its workspace and check its revision:
 
 ```sh
-antiburn get '<cloud-session-uuid>' --source cloud --json
+antiburn get '<session_id>' --source cloud --workspace '<workspace_id>' --matched-revision '<revision>' --json
 ```
+
+If the revision changed, read the current document without `--matched-revision`,
+locate the evidence again, and cite the revision in that document.
 
 Both sources return the same JSON envelope: `schema_version`, `source`,
 `session_id`, and `document`. A local read also returns `environment_key`.

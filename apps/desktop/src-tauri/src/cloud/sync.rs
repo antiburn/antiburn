@@ -44,6 +44,7 @@ mod discovery;
 mod folder_move;
 #[path = "git_checkout.rs"]
 mod git_checkout;
+mod preparation_recovery;
 mod project_directories;
 mod repository_capture;
 mod repository_policy;
@@ -58,14 +59,15 @@ use repository_policy::{
 use backfill_progress::{BackfillProgress, SourceProblem, UploadProgress};
 #[cfg(all(test, unix, debug_assertions))]
 use discovery::legacy_file_observation;
-use discovery::{
-    DiscoveryCursor, Selection, check_retry_observation, discover_policy_page,
-    reopen_waiting_source,
-};
+use discovery::{DiscoveryCursor, Selection, check_retry_observation, reopen_waiting_source};
 #[cfg(all(test, unix))]
-use discovery::{discover_policy, discover_root};
+use discovery::{discover_policy, discover_policy_page, discover_root};
 pub(super) use discovery::{discover_root_page, metadata_limits, source_observation};
 use folder_move::{verify_project_move, verify_project_move_to_new_policy};
+use preparation_recovery::{
+    SavedRetry, empty_preparation, entry_for_job, finish_empty_recovery, retry_saved_jobs,
+    saved_retry,
+};
 use project_directories::{exact_project_directories, validate_project_directories};
 pub(super) use scheduler_tick::start;
 use transfer_progress::{Progress, UploadTransfer, saved_transfer_progress};
@@ -174,8 +176,6 @@ pub(crate) struct Status {
     exact_projects: Option<Vec<ProjectSelection>>,
     /// Current Team eligibility is verified, but saved folder consent is stale.
     folder_confirmation_required: bool,
-    #[serde(flatten, skip_serializing_if = "Option::is_none")]
-    recovery: Option<super::workspace_grants::Recovery>,
     device_upload_enabled: bool,
     paused: bool,
     source_confirmation_required: bool,
@@ -275,6 +275,8 @@ struct Runner {
     retry_grant: Option<RetryGrant>,
     binding: Option<(String, String, Option<String>, String)>,
     discovery_cursor: Option<DiscoveryCursor>,
+    tree_inventory: Option<(usize, super::file_sources::TreeScan)>,
+    waiting_inventory: Option<(String, super::file_sources::TreeScan)>,
     continue_discovery: bool,
     backfill_revision: Option<String>,
     backfill_progress: Option<BackfillProgress>,
@@ -303,7 +305,7 @@ struct Runner {
 enum DiscoveryRefresh {
     Unchanged,
     ReadPage,
-    YieldedOpenCodeSlice,
+    YieldedDiscoverySlice,
 }
 
 struct RetryGrant {
@@ -701,7 +703,6 @@ fn saved_team_statuses(
     store: &Store,
     anchor: Option<&auth::Session>,
     live_status: impl Fn(&Policy) -> Option<Status>,
-    installation: (&Engine, &str),
     eligible: Option<&Result<Vec<auth::EligibleWorkspace>, auth::Failure>>,
 ) -> Result<Vec<Status>, String> {
     let Some(anchor) =
@@ -717,51 +718,20 @@ fn saved_team_statuses(
             &anchor.iss,
         )
         .map_err(|_| "Could not read saved team consent.")?;
-    let registered = store
-        .cloud_workspace_slots(&anchor.iss, &anchor.resource)
-        .map_err(|_| "Could not read saved workspace connections.")?;
-    let mut statuses: Vec<_> = policies
+    Ok(policies
         .iter()
         .map(|policy| {
-            let key = (policy.account_id.clone(), policy.destination_id.clone());
             let live = live_status(policy);
-            let mut status = match eligible {
+            match eligible {
                 Some(Ok(entries)) => {
                     let live = live.filter(|_| team_has_proof(policy, entries));
                     team_policy_status(policy, live, Some(entries))
                 }
                 Some(Err(error)) => team_lookup_failed(policy, live, *error),
                 None => team_policy_status(policy, live, None),
-            };
-            status.recovery = Some(if registered.contains(&key) {
-                super::workspace_grants::recovery(installation.0, installation.1, &key)
-            } else {
-                Default::default()
-            });
-            status
+            }
         })
-        .collect();
-    // The browser can lose its callback before the user saves any folder consent.
-    // Report recovery for that slot without creating or implying a policy.
-    for key in registered {
-        if key.0 != anchor.user.id
-            || key.1 == anchor.workspace.id
-            || policies.iter().any(|policy| policy.destination_id == key.1)
-        {
-            continue;
-        }
-        let recovery = super::workspace_grants::recovery(installation.0, installation.1, &key);
-        if recovery.local_reset_available || recovery.remote_revocation_unconfirmed {
-            statuses.push(Status {
-                status: State::ReauthRequired,
-                account_id: Some(key.0),
-                destination_id: Some(key.1),
-                recovery: Some(recovery),
-                ..Status::default()
-            });
-        }
-    }
-    Ok(statuses)
+        .collect())
 }
 
 fn saved_team_runner_status(
@@ -813,8 +783,8 @@ impl Runner {
     /// clear the cursor between the turn that requested this and the short tick.
     fn discovery_continuation_due(&self) -> bool {
         self.continue_discovery
-            && self.discovery_cursor.is_some()
-            && self.candidates.is_empty()
+            && (self.waiting_inventory.is_some()
+                || (self.discovery_cursor.is_some() && self.candidates.is_empty()))
             && self.state != State::StorageUnavailable
     }
 
@@ -934,17 +904,21 @@ impl Runner {
         &self,
         job: &Job,
         entry: Option<&QueueEntry>,
+        is_empty_preparation: bool,
         state: State,
     ) -> bool {
-        if job.state == JobState::Recovering {
-            return saved_retry(job, entry) == Some(SavedRetry::RecoverEmpty);
+        if job.state.recovering_preparation() {
+            return (job.state != JobState::CancellingPreparation || state != State::RouteDenied)
+                && saved_retry(job, entry, is_empty_preparation).is_some();
         }
         if matches!(state, State::RouteDenied | State::UploadUnavailable) {
             return false;
         }
         let waiting_for_capacity = match job.state {
             JobState::WaitingForCapacity => entry.is_some_and(|entry| {
-                entry.state == CaptureState::Preparing && empty_preparation(entry)
+                entry.state == CaptureState::Preparing
+                    && entry.reservation_id.is_none()
+                    && is_empty_preparation
             }),
             JobState::WaitingForLocalCapacity => entry.is_none(),
             _ => false,
@@ -1033,6 +1007,7 @@ impl Runner {
             self.next_reconcile = None;
             self.next_reservation = None;
             self.discovery_unavailable = false;
+            self.waiting_inventory = None;
             self.binding = Some(binding);
             if self
                 .backfill_progress
@@ -1069,7 +1044,17 @@ impl Runner {
             self.start_background_scan(policy);
         }
         let cursor = self.discovery_cursor.clone().unwrap_or_default();
-        match discover_policy_page(policy, current, cache, &cursor) {
+        if self.discovery_cursor.is_none() {
+            self.tree_inventory = None;
+        }
+        match discovery::scan_policy_page(
+            policy,
+            current,
+            cache,
+            &cursor,
+            Instant::now,
+            &mut self.tree_inventory,
+        ) {
             Ok((candidates, next_cursor, coverage)) => {
                 self.discovery_unavailable = false;
                 let slice_advanced = coverage.opencode_slice_yielded
@@ -1108,8 +1093,8 @@ impl Runner {
                     .discovery_cursor
                     .is_none()
                     .then(|| Instant::now() + Duration::from_secs(60));
-                if slice_advanced {
-                    DiscoveryRefresh::YieldedOpenCodeSlice
+                if slice_advanced || coverage.tree_slice_yielded {
+                    DiscoveryRefresh::YieldedDiscoverySlice
                 } else {
                     DiscoveryRefresh::ReadPage
                 }
@@ -1140,6 +1125,18 @@ impl Runner {
         }
     }
 
+    fn release_waiting_inventory(&mut self) {
+        self.waiting_inventory = None;
+    }
+
+    /// End a turn when the account or policy can no longer admit uploads.
+    /// A skipped turn leaves the scan in place so the same job can resume.
+    fn stop_turn(&mut self, state: State) -> Result<(), String> {
+        self.state = state;
+        self.release_waiting_inventory();
+        Ok(())
+    }
+
     /// Reconcile receipts locally even after logout. Network and source work
     /// still require the current account and an exact destination policy.
     fn turn(
@@ -1156,6 +1153,10 @@ impl Runner {
         let device_enabled = store
             .cloud_device_upload_enabled()
             .map_err(|_| "Could not read Cloud upload controls.")?;
+        if !device_enabled {
+            // The saved switch stops the scan before receipt or auth work runs.
+            self.release_waiting_inventory();
+        }
         let entries = host
             .spool()?
             .entries()
@@ -1241,11 +1242,10 @@ impl Runner {
         }
         cache.begin_scan();
         let Some(session) = session else {
-            self.state = State::ReauthRequired;
             self.candidates.clear();
             self.discovery_cursor = None;
             self.next_reconcile = None;
-            return Ok(());
+            return self.stop_turn(State::ReauthRequired);
         };
         let (destination, generation) = self
             .team
@@ -1262,20 +1262,18 @@ impl Runner {
             )
             .map_err(|_| "Could not read Cloud sync consent.")?
         else {
-            self.state = State::ConsentRequired;
             self.candidates.clear();
             self.discovery_cursor = None;
             self.next_reconcile = None;
             self.next_reservation = None;
-            return Ok(());
+            return self.stop_turn(State::ConsentRequired);
         };
         if generation != policy.membership_generation.as_deref()
             || policy.is_team() != generation.is_some()
             || policy.team_grant_id.is_some()
         {
-            self.state = State::Fenced;
             self.candidates.clear();
-            return Ok(());
+            return self.stop_turn(State::Fenced);
         }
         let policy = repository_policy::try_migration(
             store,
@@ -1284,15 +1282,16 @@ impl Runner {
             current,
         );
         if policy.paused || !current() {
-            self.state = State::Paused;
             self.candidates.clear();
             self.discovery_cursor = None;
+            self.next_reconcile = None;
+            self.next_reservation = None;
             if policy.paused {
                 self.backfill_revision = None;
                 self.backfill_page = false;
+                return self.stop_turn(State::Paused);
             }
-            self.next_reconcile = None;
-            self.next_reservation = None;
+            self.state = State::Paused;
             return Ok(());
         }
         let path_policy = store
@@ -1332,31 +1331,29 @@ impl Runner {
                 && job.team_grant_id.is_none()
         });
         restore_jobs(store, &mut jobs, &entries)?;
-        // Finish one saved recovery decision per turn. Do not treat other
-        // missing entries as empty captures.
-        if let Some(job) = jobs.iter().find(|job| {
-            job.state == JobState::Recovering
-                && job.allowed(&policy)
-                && saved_retry(
-                    job,
-                    entries.iter().find(|entry| entry.identity == job.identity),
-                ) == Some(SavedRetry::RecoverEmpty)
-        }) && current()
-        {
-            let entry = entries.iter().find(|entry| entry.identity == job.identity);
-            finish_empty_recovery(store, host.spool()?, job, entry)?;
-            return Ok(());
-        }
+        let waiting_is_due = |job: &Job| {
+            matches!(
+                job.state,
+                JobState::WaitingForCapacity | JobState::WaitingForLocalCapacity
+            ) && job
+                .reservation_retry_at
+                .is_some_and(|deadline| deadline <= now())
+        };
+        // Release the scan if its saved job is no longer allowed or due.
+        self.waiting_inventory = self.waiting_inventory.take().filter(|(owner, _)| {
+            jobs.iter().any(|job| {
+                job.identity.capture_id == *owner && waiting_is_due(job) && job.allowed(&policy)
+            })
+        });
         for job in &mut jobs {
             if !current() {
                 return Ok(());
             }
             let entry = entries.iter().find(|entry| entry.identity == job.identity);
             let next = if entry.is_none()
-                && !matches!(
-                    job.state,
-                    JobState::Recovering | JobState::WaitingForLocalCapacity
-                ) {
+                && !job.state.recovering_preparation()
+                && job.state != JobState::WaitingForLocalCapacity
+            {
                 JobState::Interrupted
             } else if new_sign_in
                 && job.state == JobState::Interrupted
@@ -1407,14 +1404,29 @@ impl Runner {
         self.conflict_finalization_replays
             .retain(|id, _| jobs.iter().any(|job| &job.identity.capture_id == id));
         let now_instant = Instant::now();
-        if self
+        let route_denied = self
             .route_denied_until
-            .is_some_and(|deadline| deadline > now_instant)
-        {
+            .is_some_and(|deadline| deadline > now_instant);
+        if route_denied {
             self.state = State::RouteDenied;
+        } else {
+            self.route_denied_until = None;
+        }
+        if session.allows(auth::DeviceAction::CaptureWrite)
+            && self.recover_preparation(
+                store,
+                host.spool()?,
+                &policy,
+                (&jobs, &entries),
+                engine,
+                (account_current, current),
+            )?
+        {
             return Ok(());
         }
-        self.route_denied_until = None;
+        if route_denied {
+            return Ok(());
+        }
         let backfill_active = self.backfill_revision.as_deref() == Some(&policy.revision);
         let can_poll_integrity = !(backfill_active && self.backfill_discovery_due)
             && self
@@ -1431,7 +1443,8 @@ impl Runner {
                     )
                     && (entry.state != CaptureState::AwaitingIntegrity || can_poll_integrity)
                     && jobs.iter().any(|job| {
-                        !matches!(job.state, JobState::Recovering | JobState::Interrupted)
+                        !job.state.recovering_preparation()
+                            && job.state != JobState::Interrupted
                             && self.can_probe_saved_upload(&job.identity.capture_id, now_instant)
                             && job.identity == entry.identity
                             && job.allowed(&policy)
@@ -1813,7 +1826,10 @@ impl Runner {
         }
         self.next_reservation = None;
         for job in &mut jobs {
-            if !job.allowed(&policy) && job.state != JobState::Fenced {
+            if !job.allowed(&policy)
+                && job.state != JobState::Fenced
+                && !job.state.recovering_preparation()
+            {
                 store
                     .set_cloud_sync_job_state(job, JobState::Fenced)
                     .map_err(|_| "Could not save fenced capture state.")?;
@@ -1823,23 +1839,23 @@ impl Runner {
         }
         // Reopen one due job directly. A filtered or incomplete discovery page
         // cannot prove that its saved source has moved or disappeared.
-        if let Some(job) = jobs.iter().find(|job| {
-            matches!(
-                job.state,
-                JobState::WaitingForCapacity | JobState::WaitingForLocalCapacity
-            ) && job
-                .reservation_retry_at
-                .is_some_and(|deadline| deadline <= now())
-        }) {
+        if let Some(job) = jobs.iter().find(|job| waiting_is_due(job)) {
             if !current() {
                 return Ok(());
             }
-            let candidate = reopen_waiting_source(&policy, job);
+            let candidate = reopen_waiting_source(&policy, job, &mut self.waiting_inventory);
             if !current() {
                 return Ok(());
             }
             match candidate {
-                Ok(candidate) => {
+                Ok(None) => {
+                    self.candidates.retain(|selection| {
+                        selection.candidate.source_id() != job.identity.source_id
+                    });
+                    self.continue_discovery = true;
+                }
+                Ok(Some(candidate)) => {
+                    self.waiting_inventory = None;
                     self.candidates.retain(|selection| {
                         selection.candidate.source_id() != candidate.source_id()
                     });
@@ -1853,6 +1869,7 @@ impl Runner {
                     });
                 }
                 Err(_) => {
+                    self.waiting_inventory = None;
                     store
                         .set_cloud_sync_job_state(job, JobState::Interrupted)
                         .map_err(|_| "Could not save the changed capture source state.")?;
@@ -1884,13 +1901,12 @@ impl Runner {
                     ))
             {
                 let allowed = job.allowed(&policy);
-                let blocked = matches!(
-                    job.state,
-                    JobState::Interrupted | JobState::Fenced | JobState::Recovering
-                ) || self
-                    .retry_deadlines
-                    .get(&job.identity.capture_id)
-                    .is_some_and(|(_, failure)| *failure == upload::Failure::Unavailable);
+                let blocked = job.state.recovering_preparation()
+                    || matches!(job.state, JobState::Interrupted | JobState::Fenced)
+                    || self
+                        .retry_deadlines
+                        .get(&job.identity.capture_id)
+                        .is_some_and(|(_, failure)| *failure == upload::Failure::Unavailable);
                 let problem = if !allowed {
                     Some(SourceProblem::Blocked)
                 } else if self
@@ -2466,7 +2482,7 @@ impl Runner {
         }
         self.state = if jobs.iter().any(|job| {
             job.allowed(&policy)
-                && matches!(job.state, JobState::Interrupted | JobState::Recovering)
+                && (job.state.recovering_preparation() || job.state == JobState::Interrupted)
         }) {
             State::Interrupted
         } else if self.unsupported_format
@@ -2505,7 +2521,7 @@ impl Runner {
         } else {
             State::Ready
         };
-        self.continue_discovery = matches!(discovery, DiscoveryRefresh::YieldedOpenCodeSlice);
+        self.continue_discovery |= matches!(discovery, DiscoveryRefresh::YieldedDiscoverySlice);
         Ok(())
     }
 }
@@ -2514,7 +2530,7 @@ impl Runner {
 /// entry remains interrupted; repeating `capture` cannot resume its native reads.
 fn restore_jobs(store: &Store, jobs: &mut [Job], entries: &[QueueEntry]) -> Result<(), String> {
     for job in jobs {
-        if matches!(job.state, JobState::Fenced | JobState::Recovering) {
+        if job.state == JobState::Fenced || job.state.recovering_preparation() {
             continue;
         }
         if let Some(entry) = entries.iter().find(|entry| entry.identity == job.identity) {
@@ -2543,121 +2559,6 @@ fn restore_jobs(store: &Store, jobs: &mut [Job], entries: &[QueueEntry]) -> Resu
         }
     }
     Ok(())
-}
-
-/// Apply an explicit Retry without changing saved upload bytes. A record without
-/// a reservation is before payload capture. Keep every later interrupted record.
-/// Recovery intent survives a crash between spool cancellation and the terminal
-/// host write; the old capture ID can never be reused.
-fn retry_saved_jobs(
-    store: &Store,
-    spool: &mut antiburn_cloud_capture::Spool,
-    policy: &Policy,
-    current: &dyn Fn() -> bool,
-) -> Result<BTreeSet<String>, String> {
-    if policy.paused {
-        return Err("Confirm the changed Cloud folders before retrying saved work.".into());
-    }
-    let origin = policy
-        .resource_origin
-        .as_deref()
-        .ok_or("Confirm Cloud sync for this service.")?;
-    let entries = spool
-        .entries()
-        .map_err(|_| "Could not read saved captures.")?;
-    let mut retried = BTreeSet::new();
-    for mut job in store
-        .cloud_sync_jobs(&policy.account_id, &policy.destination_id, origin)
-        .map_err(|_| "Could not read saved capture jobs.")?
-    {
-        if !current() {
-            return Err("Cloud upload controls changed. Saved captures are kept.".into());
-        }
-        if !job.allowed(policy) {
-            continue;
-        }
-        let entry = entries.iter().find(|entry| entry.identity == job.identity);
-        let action = saved_retry(&job, entry);
-        if action == Some(SavedRetry::RecoverEmpty) {
-            if job.state != JobState::Recovering {
-                store
-                    .set_cloud_sync_job_state(&job, JobState::Recovering)
-                    .map_err(|_| "Could not save capture recovery intent.")?;
-                job.state = JobState::Recovering;
-            }
-            finish_empty_recovery(store, spool, &job, entry)?;
-            retried.insert(job.identity.capture_id);
-        } else if action == Some(SavedRetry::Requeue) {
-            store
-                .set_cloud_sync_job_state(&job, JobState::Queued)
-                .map_err(|_| "Could not retry saved capture state.")?;
-            retried.insert(job.identity.capture_id);
-        } else if action == Some(SavedRetry::ClearDelay) {
-            retried.insert(job.identity.capture_id);
-        }
-    }
-    Ok(retried)
-}
-
-/// Finish an already persisted decision using only the spool record, never source.
-fn finish_empty_recovery(
-    store: &Store,
-    spool: &mut antiburn_cloud_capture::Spool,
-    job: &Job,
-    entry: Option<&QueueEntry>,
-) -> Result<(), String> {
-    if entry.is_some() {
-        spool
-            .cancel(&job.identity)
-            .map_err(|_| "Could not finish empty capture recovery. Saved captures are kept.")?;
-    }
-    store
-        .abandon_cloud_sync_preparing(job)
-        .map_err(|_| "Could not finish capture recovery. Retry again.".into())
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SavedRetry {
-    RecoverEmpty,
-    Requeue,
-    ClearDelay,
-}
-
-/// Use the same saved evidence to offer Retry and to apply it.
-fn saved_retry(job: &Job, entry: Option<&QueueEntry>) -> Option<SavedRetry> {
-    match (job.state, entry) {
-        (JobState::Recovering, None) => Some(SavedRetry::RecoverEmpty),
-        (
-            JobState::Interrupted | JobState::Pending | JobState::Recovering | JobState::Fenced,
-            Some(entry),
-        ) if empty_preparation(entry) => Some(SavedRetry::RecoverEmpty),
-        (JobState::Fenced | JobState::Interrupted | JobState::Queued, Some(entry))
-            if matches!(
-                entry.state,
-                CaptureState::Queued | CaptureState::AwaitingIntegrity
-            ) =>
-        {
-            Some(if job.state == JobState::Queued {
-                SavedRetry::ClearDelay
-            } else {
-                SavedRetry::Requeue
-            })
-        }
-        _ => None,
-    }
-}
-
-/// Only this saved shape permits explicit retry to replace an empty preparation.
-/// It never authorizes automatic rereading of source.
-fn empty_preparation(entry: &QueueEntry) -> bool {
-    matches!(
-        entry.state,
-        CaptureState::Preparing | CaptureState::Cancelled
-    ) && entry.reservation_id.is_none()
-        && entry.manifest.is_none()
-        && entry.upload_plan.is_none()
-        && entry.server_status.is_none()
-        && !entry.completion_submitted
 }
 
 /// Retry a waiting capture with the same project directory binding.
@@ -2759,29 +2660,34 @@ fn status_for_destination(
     let jobs = store
         .cloud_sync_jobs(&session.user.id, destination, &session.resource)
         .map_err(|_| "Could not read capture progress.")?;
-    let entries = host
-        .spool()?
+    let spool = host.spool()?;
+    let entries = spool
         .entries()
         .map_err(|_| "Could not read saved capture progress.")?;
     let can_offer_retry = !policy.paused
         && policy.team_grant_id.is_none()
+        && session.allows(auth::DeviceAction::CaptureWrite)
         && !matches!(state, State::ReauthRequired | State::StorageUnavailable);
     let recovery_runner = runner
         .as_deref()
         .filter(|_| can_offer_retry && state != State::Paused);
     status.automatic_recovery_count = recovery_runner.map(|_| 0);
-    let mut retryable = Vec::new();
     let mut pending_upload = false;
     for job in &jobs {
         if !job.allowed(&policy) {
             continue;
         }
-        let entry = entries.iter().find(|entry| entry.identity == job.identity);
-        pending_upload |= runner
-            .as_deref()
-            .is_some_and(|runner| runner.has_scheduled_upload(job, entry, state));
+        let entry = entry_for_job(&entries, job);
+        if entry.is_some_and(|entry| entry.identity != job.identity) {
+            status.interrupted_count += 1;
+            status.recovery_required_count += 1;
+            continue;
+        }
+        let is_empty = empty_preparation(spool, entry)?;
+        pending_upload |= recovery_runner
+            .is_some_and(|runner| runner.has_scheduled_upload(job, entry, is_empty, state));
         if recovery_runner
-            .is_some_and(|runner| runner.will_recover_automatically(job, entry, state))
+            .is_some_and(|runner| runner.will_recover_automatically(job, entry, is_empty, state))
         {
             if let Some(count) = &mut status.automatic_recovery_count {
                 *count += 1;
@@ -2789,8 +2695,9 @@ fn status_for_destination(
             status.queued_count += 1;
             continue;
         }
-        if can_offer_retry
-            && saved_retry(job, entry).is_some_and(|retry| {
+        let retry = saved_retry(job, entry, is_empty);
+        status.retry_available |= can_offer_retry
+            && retry.is_some_and(|retry| {
                 retry != SavedRetry::ClearDelay
                     || matches!(
                         state,
@@ -2800,20 +2707,13 @@ fn status_for_destination(
                             | State::Fenced
                             | State::Interrupted
                     )
-            })
-        {
-            retryable.push(job);
-        }
-        if (entry.is_none()
-            && !matches!(
-                job.state,
-                JobState::Recovering | JobState::WaitingForLocalCapacity
-            ))
+            });
+        if (entry.is_none() && retry.is_none() && job.state != JobState::WaitingForLocalCapacity)
             || entry.is_some_and(|entry| {
                 matches!(
                     entry.state,
                     CaptureState::Preparing | CaptureState::Cancelled
-                ) && !empty_preparation(entry)
+                ) && !is_empty
             })
         {
             status.interrupted_count += 1;
@@ -2825,12 +2725,14 @@ fn status_for_destination(
             | JobState::WaitingForCapacity
             | JobState::WaitingForLocalCapacity
             | JobState::Queued => status.queued_count += 1,
-            JobState::Interrupted | JobState::Recovering => status.interrupted_count += 1,
+            JobState::Interrupted
+            | JobState::Recovering
+            | JobState::CancellingPreparation
+            | JobState::CancellationConfirmed => status.interrupted_count += 1,
             JobState::Fenced => status.fenced_count += 1,
             JobState::Accepted | JobState::Suppressed | JobState::Abandoned => {}
         }
     }
-    status.retry_available = !retryable.is_empty();
     if team.is_none() {
         (status.accepted_count, status.suppressed_count) = store
             .cloud_sync_outcome_counts(&session.user.id, destination, &session.resource)
@@ -2932,18 +2834,17 @@ fn selected_sources(folders: &[Folder]) -> Result<Vec<SourceSelection>, String> 
     {
         return Err("Choose valid session sources before confirming Cloud sync.".into());
     }
-    let provider_roots = if roots.iter().any(|root| root.source_kind.is_project_only()) {
-        file_sources::roots().0
-    } else {
-        Vec::new()
-    };
+    let home = antiburn_local::discovery::home_dir();
     for root in &roots {
         let path = Path::new(&root.path);
         if !path.is_absolute()
             || root.path.len() > 4096
             || root.path.chars().any(char::is_control)
             || path.canonicalize().ok().as_deref() != Some(path)
-            || (root.source_kind.is_project_only() && !provider_roots.contains(root))
+            || (root.source_kind.is_project_only()
+                && !home
+                    .as_deref()
+                    .is_some_and(|home| file_sources::is_default_root(home, root)))
             || if root.source_kind.is_directory() {
                 !path.is_dir()
             } else {
@@ -3082,7 +2983,7 @@ pub(crate) async fn cloud_enable_sync(
             let (_, repository_anchors) = super::projects::confirm_project_choices_with_origins(
                 &store,
                 &mut *controller
-                    .project_cache
+                    .project_listing_cache
                     .lock()
                     .map_err(|_| "Project discovery is unavailable.")?,
                 &anchor,
@@ -3294,7 +3195,7 @@ pub(crate) async fn cloud_reapprove_team_sync(
                 (_, repository_anchors) = super::projects::confirm_project_choices_with_origins(
                     &store,
                     &mut *controller
-                        .project_cache
+                        .project_listing_cache
                         .lock()
                         .map_err(|_| "Project discovery is unavailable.")?,
                     &anchor,
@@ -3385,7 +3286,7 @@ pub(crate) async fn cloud_set_sync_project(
     app: tauri::AppHandle,
     mut change: ProjectChange,
 ) -> Result<Status, String> {
-    use super::projects::confirm_project_choices_with_origins;
+    use super::projects::confirm_project_sources;
     use crate::store::cloud_capture::sync::valid_project_path;
 
     if change.projects.len() > MAX_SYNC_PROJECT_BINDINGS
@@ -3527,16 +3428,18 @@ pub(crate) async fn cloud_set_sync_project(
              let (projects, clear_source_hold) = if change.selected {
                 let projects: BTreeSet<_> = std::mem::take(&mut change.projects).into_iter().collect();
                 validate_project_directories(projects.iter())?;
-                 let (allowed_roots, verified_anchors) = confirm_project_choices_with_origins(
+                 let (allowed_roots, verified_anchors) = confirm_project_sources(
                     &store,
                     &mut *controller
-                        .project_cache
+                        .project_listing_cache
                         .lock()
                         .map_err(|_| "Project discovery is unavailable.")?,
                     &anchor,
                     &[(change.group_id.clone(), true)].into(),
                     &projects,
                     &account_current,
+                    antiburn_local::discovery::home_dir().as_deref(),
+                    if policy.paused { &policy.roots } else { &[] },
                  )?;
                  repository_anchors = verified_anchors;
                 let clear_source_hold = policy.paused
@@ -3788,8 +3691,9 @@ pub(crate) async fn cloud_set_sync_enabled(
     result
 }
 
-/// Retry saved work for one exact destination. Keep saved chunks, plans, consent,
-/// and the device upload switch. A proved empty failure can get a fresh ID.
+/// Retry saved work in one destination. Keep saved chunks, plans, consent, and
+/// the device upload switch. A verified empty preparation can get a new ID after
+/// Cloud confirms cancellation of its saved reservation, if it has one.
 #[tauri::command]
 pub(crate) async fn cloud_retry_sync(
     app: tauri::AppHandle,
@@ -3873,6 +3777,9 @@ async fn change_saved_upload_work(
                 .filter(|session| session.user.id == binding.account_id)
                 .cloned()
                 .ok_or("Cloud account changed. Saved work is kept.")?;
+            if action == SyncWork::Retry && !session.allows(auth::DeviceAction::CaptureWrite) {
+                return Err("Update device access before retrying saved uploads.".into());
+            }
             drop(engine);
             let mut authority = SharedEngine::new(&controller.engine, generation);
             let store = app.state::<Store>();

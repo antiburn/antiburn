@@ -11,7 +11,6 @@ import {
   type CloudSnapshot,
   type CloudSourceSelection,
   type CloudWorkspace,
-  type CloudWorkspaceRecovery,
   type DesktopCloudProjectGroup,
   type SyncResult,
 } from "../lib/cloud"
@@ -40,6 +39,8 @@ export interface CloudViewSnapshot {
   busy: boolean
   /** Pause is the only Cloud change allowed while the backfill request waits. */
   canPauseBackfill?: boolean
+  /** Workspace and account for the pending manual upload retry. */
+  retryingUpload?: CloudDestinationBinding | null
   error: string | null
   /** The current error came from an account read or watch, not a user action. */
   accountReadFailed?: boolean
@@ -77,7 +78,6 @@ export interface CloudViewSnapshot {
   deviceUploadEnabled?: boolean
   lastTeamSync?: CloudOngoingStatus | null
   teamStatuses?: Readonly<Record<string, CloudOngoingStatus>> | undefined
-  workspaceConnections?: Readonly<Record<string, CloudWorkspaceRecovery>>
 }
 
 /** Compare consent-relevant roots without treating display-count changes as edits. */
@@ -316,21 +316,13 @@ const messages = {
   rejected: "Cloud could not verify this connection. Sign in again to continue.",
   invalid_response: "Cloud returned an unexpected response. Try again later.",
   credential_failed:
-    "Antiburn could not open your saved sign-in. Unlock your device's password storage, or sign out and sign in again.",
+    "Antiburn could not read or save sign-in on this device. Unlock your device's password storage and try again.",
   unavailable: "Cloud is not available in this build. You can continue locally.",
   reauth_required: "Sign in again to use Antiburn Cloud.",
-  revocation_unconfirmed:
-    "Signed out on this device. Cloud has not confirmed that the connection is closed. Open Cloud settings to finish.",
 } as const
 
 /** Map closed desktop states to safe copy without exposing provider errors. */
 export const cloudStatusMessage = (status: CloudSnapshot["status"]) => messages[status]
-
-/** A closed account grant can retain proof that must be cleaned up before reconnecting. */
-export const cloudAccountCleanupPending = (value: CloudSnapshot) =>
-  !!(value.revocationPending || value.localCleanupPending)
-
-export const cloudSignOutBeforeSignIn = "Sign out on this device before you sign in again."
 
 /** Distinguish fresh setup from an unreadable saved-upload state. */
 export const cloudUploadStatusUnknown = (value: CloudOngoingStatus | null | undefined) =>
@@ -607,7 +599,6 @@ export function accountViewPatch(
           ongoing: null,
           lastTeamSync: null,
           teamStatuses: {},
-          workspaceConnections: {},
           uploadActionError: null,
         }
       : value.setupError && !previous.cloud.setupError && previous.projects
@@ -666,29 +657,6 @@ export function matchesFolderGrant(
   )
 }
 
-/** Merge new workspace recovery facts without clearing a known display name. */
-export function workspaceRecoveryPatch(
-  snapshot: CloudViewSnapshot,
-  recovery: CloudWorkspaceRecovery,
-): Partial<CloudViewSnapshot> | null {
-  if (
-    recovery.localResetAvailable === undefined &&
-    recovery.remoteRevocationUnconfirmed === undefined
-  )
-    return null
-  const id = recovery.workspaceId
-  return {
-    workspaceConnections: {
-      ...snapshot.workspaceConnections,
-      [id]: {
-        ...recovery,
-        workspaceName:
-          recovery.workspaceName ?? snapshot.workspaceConnections?.[id]?.workspaceName,
-      },
-    },
-  }
-}
-
 /** Keep saved Team labels and known folders when an older event omits display metadata. */
 export function teamStatusPatch(
   snapshot: CloudViewSnapshot,
@@ -717,7 +685,7 @@ export function supportedProjectSelections(
   group: DesktopCloudProjectGroup,
   sources: CloudSourceSelection[],
 ): CloudProjectSelection[] {
-  return group.captureSupported && group.groupingComplete
+  return !group.discoveryStale && group.captureSupported && group.groupingComplete
     ? group.projects.filter(
         (project) =>
           group.folderPaths.includes(project.projectPath) &&
@@ -787,6 +755,24 @@ export function projectConfirmationKey(
     group.repositoryWide ? null : [...group.folderPaths].sort(),
     selections.map(exactProjectKey).sort(),
   ])
+}
+
+/** A cached display key does not prove the folder is ready for a write. */
+export function projectProofMatches(
+  projects: CloudViewSnapshot["projects"],
+  id: string,
+  key: string | undefined,
+) {
+  return (
+    !!key &&
+    !!projects?.groups.some(
+      (group) =>
+        group.id === id &&
+        group.captureSupported &&
+        !group.discoveryStale &&
+        group.confirmationKey === key,
+    )
+  )
 }
 
 /** Keep only saved Personal bindings eligible for source recovery. */
@@ -890,7 +876,7 @@ export function projectViewGroups(
       ...(group.repositoryWide && { repositoryWide: true }),
       ...(group.legacyOptOutId && { legacyOptOutId: group.legacyOptOutId }),
       discoveryStale: group.discoveryStale ?? false,
-      sessionCount: group.discoveryStale ? null : group.sessionCount,
+      sessionCount: group.sessionCount,
       captureSupported: selections.length > 0,
       indexedAgents: group.agents,
       confirmationKey: projectConfirmationKey(group, selections),
@@ -913,7 +899,7 @@ export function projectSyncChoices(
     Object.keys(snapshot.teamStatuses ?? {}).length > 0
   const choicesForStart = { ...snapshot.projects?.choices }
   for (const group of snapshot.projects?.groups ?? []) {
-    if (group.discoveryStale) delete choicesForStart[group.id]
+    if (group.discoveryStale) choicesForStart[group.id] = false
     else if (hasSavedProject(group.id) || (explicitOnly && !targets[group.id]))
       choicesForStart[group.id] = false
   }
