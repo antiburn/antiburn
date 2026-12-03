@@ -792,8 +792,9 @@ record and no manifest, plan, status, or completion. Desktop saves intent before
 acting. If the preparation has a reservation, Desktop checks current account,
 workspace, service, and folder consent before asking Cloud to cancel that
 reservation. Only HTTP 204 lets Desktop save cancellation confirmation and
-release the empty record. If cancellation fails, the record remains available
-for Retry. A restart can finish a saved decision without reading source.
+release the empty record. HTTP 403 defers cancellation under the destination's
+retry delay. Other failures leave the record available for Retry. A restart can
+finish a saved decision without reading source.
 Missing entries cannot start recovery or prove remote cancellation. They can
 only finish a saved local release after Desktop has the required proof.
 Partial and frozen captures keep their IDs and bytes. Once Desktop retires a
