@@ -531,19 +531,17 @@ pub(super) struct ReplacementCredential {
 }
 
 impl Credential {
-    /// Resolve authority using only the committed nonsecret state epoch.
+    /// Select only the committed proof. Keep the other proof for revocation after a crash.
     pub(super) fn for_epoch(mut self, epoch: &str) -> Option<Self> {
-        if self.epoch == epoch {
-            self.replacement = None;
-            return Some(self);
+        if self.epoch != epoch {
+            let other = self
+                .replacement
+                .as_mut()
+                .filter(|other| other.epoch == epoch)?;
+            std::mem::swap(&mut self.epoch, &mut other.epoch);
+            std::mem::swap(&mut self.refresh_token, &mut other.refresh_token);
+            std::mem::swap(&mut self.session, &mut other.session);
         }
-        let replacement = self
-            .replacement
-            .take()
-            .filter(|replacement| replacement.epoch == epoch)?;
-        self.epoch = replacement.epoch;
-        self.refresh_token = replacement.refresh_token;
-        self.session = replacement.session;
         Some(self)
     }
 }

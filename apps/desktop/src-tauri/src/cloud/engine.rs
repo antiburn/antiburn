@@ -251,6 +251,8 @@ pub struct Engine {
     pub vault: Box<dyn Vault>,
     pub transport: Arc<dyn Transport>,
     remote_logout: Arc<Semaphore>,
+    auth_requests: Arc<Semaphore>,
+    obsolete_revocation: Option<(String, tauri::async_runtime::JoinHandle<()>)>,
     pub state: StateStore,
     pub attempt: Option<Attempt>,
     pub(super) access_update: Option<AccessUpdateStatus>,
@@ -259,6 +261,7 @@ pub struct Engine {
     pub status: AuthStatus,
     pub generation: u64,
     sign_out_marker_failed: bool,
+    reclaimed_epoch: Option<String>,
 }
 
 impl Engine {
@@ -273,6 +276,8 @@ impl Engine {
             config,
             vault,
             transport: transport.into(),
+            obsolete_revocation: None,
+            auth_requests: Arc::new(Semaphore::new(4)),
             remote_logout: Arc::new(Semaphore::new(1)),
             state,
             attempt: None,
@@ -282,6 +287,7 @@ impl Engine {
             status: AuthStatus::Idle,
             generation: 0,
             sign_out_marker_failed: false,
+            reclaimed_epoch: None,
         }
     }
 
@@ -684,13 +690,7 @@ impl Engine {
             return Ok(());
         };
         let config = self.config.as_ref().ok_or(Failure::Unavailable)?;
-        let tokens = self.transport.exchange(
-            config,
-            &TokenRequest::AuthorizationCode {
-                code: &code,
-                code_verifier: &attempt.verifier,
-            },
-        )?;
+        let tokens = self.exchange_code(config, code, attempt.verifier.clone(), None, &current)?;
         self.accept(&mut guard, record, tokens, None, started_at, current)
     }
 
@@ -749,12 +749,12 @@ impl Engine {
             if !current() {
                 return Err(Failure::Cancelled);
             }
-            let tokens = self.transport.exchange(
+            let tokens = self.exchange_code(
                 &config,
-                &TokenRequest::AuthorizationCode {
-                    code: &code,
-                    code_verifier: &attempt.verifier,
-                },
+                code,
+                attempt.verifier.clone(),
+                Some((&upgrade.grant_id, &saved.refresh_token)),
+                &current,
             )?;
             // A bad response must not make the old grant a cleanup target.
             if tokens.grant_id == upgrade.grant_id || tokens.refresh_token == saved.refresh_token {
@@ -828,11 +828,7 @@ impl Engine {
             committed?;
             return Err(Failure::Cancelled);
         }
-        self.revoke_access_update_grant(&config, &saved.refresh_token);
-        if let Some(committed) = saved.for_epoch(&replacement.epoch) {
-            // The staged entry also restores this grant if compaction fails.
-            let _ = self.vault.write(Some(&committed));
-        }
+        self.track_obsolete_grant(&config, &saved.epoch, &saved.refresh_token);
         self.access = Some(Arc::new(Access {
             token: tokens.access_token,
             expires_at,
@@ -844,10 +840,111 @@ impl Engine {
         Ok(())
     }
 
-    /// Do not use the detached slot here. Explicit sign-out may need that slot
-    /// for the active grant as soon as the access update returns.
-    fn revoke_access_update_grant(&self, config: &Config, proof: &str) {
-        let _ = self.transport.revoke(config, proof);
+    fn revoke_access_update_grant(
+        &self,
+        config: &Config,
+        proof: &str,
+    ) -> tauri::async_runtime::JoinHandle<()> {
+        self.revoke_in_background(RemoteLogout {
+            config: config.clone(),
+            proofs: vec![proof.into()],
+        })
+    }
+
+    /// Keep a staged proof through rotation until its worker has attempted revocation.
+    /// After a crash, the next process starts another attempt from the vault.
+    fn track_obsolete_grant(&mut self, config: &Config, epoch: &str, proof: &str) -> bool {
+        if let Some((previous, work)) = &self.obsolete_revocation
+            && previous == epoch
+        {
+            return work.inner().is_finished();
+        }
+        let work = self.revoke_access_update_grant(config, proof);
+        self.obsolete_revocation = Some((epoch.to_owned(), work));
+        false
+    }
+
+    /// Wait for the reply only while the caller still owns its generation. A late
+    /// exchange transfers its proof directly to the request worker for revocation.
+    fn auth_request<T: Send + 'static>(
+        &self,
+        current: &impl Fn() -> bool,
+        request: impl FnOnce(&dyn Transport) -> Result<T, Failure> + Send + 'static,
+        abandoned: impl FnOnce(&dyn Transport, T) + Send + 'static,
+    ) -> Result<T, Failure> {
+        use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+        let permit = self
+            .auth_requests
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Failure::OfflineBeforeSend)?;
+        let transport = self.transport.clone();
+        if !current() {
+            return Err(Failure::Cancelled);
+        }
+        let (sender, receiver) = sync_channel(0);
+        tauri::async_runtime::spawn_blocking(move || {
+            let _permit = permit;
+            let result = request(transport.as_ref());
+            if let Err(std::sync::mpsc::SendError(Ok(value))) = sender.send(result) {
+                abandoned(transport.as_ref(), value);
+            }
+        });
+        loop {
+            match receiver.recv_timeout(std::time::Duration::from_millis(25)) {
+                Ok(result) => return result,
+                Err(RecvTimeoutError::Timeout) if current() => (),
+                Err(RecvTimeoutError::Timeout) => return Err(Failure::Cancelled),
+                Err(RecvTimeoutError::Disconnected) => return Err(Failure::Unavailable),
+            }
+        }
+    }
+
+    fn exchange_code(
+        &self,
+        config: &Config,
+        code: String,
+        verifier: String,
+        prior: Option<(&str, &str)>,
+        current: &impl Fn() -> bool,
+    ) -> Result<auth::Tokens, Failure> {
+        self.exchange(
+            config,
+            move |transport, origin| {
+                transport.exchange(
+                    origin,
+                    &TokenRequest::AuthorizationCode {
+                        code: &code,
+                        code_verifier: &verifier,
+                    },
+                )
+            },
+            prior,
+            current,
+        )
+    }
+
+    fn exchange(
+        &self,
+        config: &Config,
+        request: impl FnOnce(&dyn Transport, &Config) -> Result<auth::Tokens, Failure> + Send + 'static,
+        prior: Option<(&str, &str)>,
+        current: &impl Fn() -> bool,
+    ) -> Result<auth::Tokens, Failure> {
+        let origin = config.clone();
+        let cleanup = config.clone();
+        let prior = prior.map(|(id, proof)| (id.to_owned(), proof.to_owned()));
+        self.auth_request(
+            current,
+            move |transport| request(transport, &origin),
+            move |transport, tokens| {
+                if !prior.is_some_and(|(id, proof)| {
+                    id == tokens.grant_id || proof == tokens.refresh_token
+                }) {
+                    let _ = transport.revoke(&cleanup, &tokens.refresh_token);
+                }
+            },
+        )
     }
 
     /// Verify token authority with independent grant and Personal destination reads.
@@ -864,7 +961,16 @@ impl Engine {
                 if started_at.saturating_add(tokens.expires_in as i64) <= (self.clock)() {
                     return Err(Failure::InvalidResponse);
                 }
-                self.transport.session(config, &tokens.access_token)
+                if !current() {
+                    return Err(Failure::Cancelled);
+                }
+                let config = config.clone();
+                let access = tokens.access_token.clone();
+                self.auth_request(
+                    current,
+                    move |transport| transport.session(&config, &access),
+                    |_, _| {},
+                )
             })
             .and_then(|account| {
                 if !tokens.matches_session(&account) {
@@ -873,7 +979,13 @@ impl Engine {
                 if !current() {
                     return Err(Failure::Cancelled);
                 }
-                let eligible = self.transport.workspaces(config, &tokens.access_token)?;
+                let origin = config.clone();
+                let access = tokens.access_token.clone();
+                let eligible = self.auth_request(
+                    current,
+                    move |transport| transport.workspaces(&origin, &access),
+                    |_, _| {},
+                )?;
                 let session = account.with_personal(personal_anchor(&eligible)?.clone())?;
                 let checked_at = started_at.max((self.clock)());
                 session.validate(config, checked_at)?;
@@ -928,7 +1040,7 @@ impl Engine {
             resource: config.resource.clone(),
             refresh_token: tokens.refresh_token.clone(),
             session: session.clone(),
-            replacement: None,
+            replacement: previous.and_then(|old| old.replacement.clone()),
         };
         if self.vault.write(Some(&credential)).is_err() {
             self.discard_tokens(guard, &config, &tokens, previous)?;
@@ -975,7 +1087,10 @@ impl Engine {
             proofs.push(old.refresh_token.clone());
         }
         proofs.push(tokens.refresh_token.clone());
-        let closed = guard.replace(Phase::SignedOut);
+        let closed = guard
+            .read_for_sign_out()
+            .and_then(|record| record.closed())
+            .and_then(|closed| guard.write(&closed));
         let removed = self.vault.write(None);
         self.revoke_in_background(RemoteLogout {
             config: config.clone(),
@@ -1038,7 +1153,23 @@ impl Engine {
         if record.phase != Phase::Active {
             self.access = None;
             self.status = match record.phase {
-                Phase::SignedOut => AuthStatus::SignedOut,
+                Phase::SignedOut => {
+                    if record.epoch.starts_with("closed-")
+                        && self.reclaimed_epoch.as_ref() != Some(&record.epoch)
+                    {
+                        let mut logout = None;
+                        if self
+                            .remove_matching_credential(&record, &mut logout)
+                            .is_ok()
+                        {
+                            self.reclaimed_epoch = Some(record.epoch);
+                            if let Some(proof) = logout {
+                                self.revoke_in_background(proof);
+                            }
+                        }
+                    }
+                    AuthStatus::SignedOut
+                }
                 Phase::ReauthRequired => AuthStatus::ReauthRequired,
                 Phase::Pending
                     if self.attempt.as_ref().is_some_and(|attempt| {
@@ -1071,27 +1202,40 @@ impl Engine {
             self.status = AuthStatus::SignedOut;
             return Ok(());
         };
-        let credential = saved
+        if !self.owns_credential(&saved) {
+            return Err(Failure::ReauthRequired);
+        }
+        let mut credential = saved
             .for_epoch(&record.epoch)
             .ok_or(Failure::ReauthRequired)?;
-        if credential.epoch != record.epoch
-            || credential.issuer != config.issuer
-            || credential.resource != config.resource
-            || credential
-                .session
-                .validate_grant(&config, started_at.max((self.clock)()))
-                .is_err()
+        credential.replacement = credential.replacement.take().filter(|other| {
+            other.session.grant_id != credential.session.grant_id
+                && other.refresh_token != credential.refresh_token
+                && !self.track_obsolete_grant(&config, &other.epoch, &other.refresh_token)
+        });
+        if credential
+            .session
+            .validate_grant(&config, started_at.max((self.clock)()))
+            .is_err()
         {
             return Err(Failure::ReauthRequired);
         }
         // After dispatch, a lost response can mean the refresh proof was consumed.
         record.phase = Phase::ReauthRequired;
         guard.write(&record)?;
-        let tokens = match self.transport.exchange(
+        let refresh = credential.refresh_token.clone();
+        let tokens = match self.exchange(
             &config,
-            &TokenRequest::RefreshToken {
-                refresh_token: &credential.refresh_token,
+            move |transport, origin| {
+                transport.exchange(
+                    origin,
+                    &TokenRequest::RefreshToken {
+                        refresh_token: &refresh,
+                    },
+                )
             },
+            None,
+            &current,
         ) {
             Ok(tokens) => tokens,
             Err(Failure::OfflineBeforeSend) if current() => {
@@ -1118,6 +1262,28 @@ impl Engine {
         )
     }
 
+    fn remove_matching_credential(
+        &self,
+        record: &Record,
+        logout: &mut Option<RemoteLogout>,
+    ) -> Result<(), Failure> {
+        if let Some(credential) = self.vault.read()?
+            && self.owns_credential(&credential)
+            && (record.closes(&credential.epoch)
+                || credential
+                    .replacement
+                    .as_ref()
+                    .is_some_and(|r| record.closes(&r.epoch)))
+        {
+            *logout = self
+                .config
+                .clone()
+                .map(|config| RemoteLogout::new(config, credential));
+            self.vault.write(None)?;
+        }
+        Ok(())
+    }
+
     /// Close local authority before returning any old proof for optional revocation.
     /// A durable closed marker permits retrying a failed keyring deletion.
     pub(super) fn sign_out(&mut self) -> Result<Option<RemoteLogout>, Failure> {
@@ -1128,34 +1294,13 @@ impl Engine {
         self.status = AuthStatus::CredentialFailed;
         let mut guard = self.state.lock()?;
         let previous = guard.read_for_sign_out()?;
-        let closed = guard.replace(Phase::SignedOut);
+        let closure = previous.closed()?;
+        let closed = guard.write(&closure);
         let mut logout = None;
-        let removed = self.vault.read().and_then(|saved| {
-            let Some(credential) = saved else {
-                return Ok(());
-            };
-            if !self.owns_credential(&credential) {
-                return Err(Failure::CredentialFailed);
-            }
-            // No other connection can write the slot while this engine holds the lock.
-            if credential.epoch == previous.epoch
-                || credential
-                    .replacement
-                    .as_ref()
-                    .is_some_and(|candidate| candidate.epoch == previous.epoch)
-            {
-                logout = self
-                    .config
-                    .clone()
-                    .map(|config| RemoteLogout::new(config, credential));
-                self.vault.write(None)
-            } else if previous.phase == Phase::SignedOut {
-                // A repeated sign-out must never delete an unrelated generation.
-                Ok(())
-            } else {
-                Err(Failure::CredentialFailed)
-            }
-        });
+        let removed = self.remove_matching_credential(&closure, &mut logout);
+        if removed.is_ok() {
+            self.reclaimed_epoch = Some(closure.epoch);
+        }
         self.sign_out_marker_failed = closed.is_err();
         if let Err(error) = closed.map(|_| ()).or(removed) {
             if let Some(proof) = logout {

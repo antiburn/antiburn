@@ -151,7 +151,9 @@ You can still cancel an access update if Desktop loses the current session.
 Desktop keeps the current grant until it verifies and securely saves the
 replacement. Both refresh proofs share one keyring entry during this change.
 Desktop commits the replacement generation before trying to revoke the previous
-grant. After a restart it uses only the proof for the committed generation.
+grant. After a restart it uses only the proof for the committed generation. If
+both proofs remain, Desktop attempts to revoke the other grant without waiting for
+a reply.
 Denial, cancellation and failed verification leave the previous grant in place.
 An access update does not change folder settings.
 
@@ -273,9 +275,10 @@ A database failure does not prevent local sign-out.
 
 Loopback accept, read, write, cancellation polling, and expiry use Tokio async I/O
 outside the controller mutex and blocking-work permit. The existing HTTP transport
-remains synchronous with a 15-second timeout per request. Normal requests use
-admitted blocking work, including access update revocation. Best-effort logout
-for sign-out uses a separate blocking worker.
+remains synchronous with a 15-second timeout per request. Auth requests run on bounded blocking workers. Cancellation releases the caller
+without waiting for HTTP. A worker that receives a late exchange reply can revoke
+the obsolete proof, but cannot change local state. Access updates and sign-out
+also send revocations outside the engine lock.
 
 Desktop stores `cloud/auth/state.json` under its platform app-data directory.
 On macOS the directory is `~/Library/Application Support/ai.antiburn.desktop`.
@@ -295,10 +298,17 @@ Sign-out stops local access, approval callbacks, new uploads and CLI token
 requests. Desktop commits a new signed-out generation before removing local
 proof. If both the state write and credential removal fail, Desktop reports a
 storage failure. An old credential left in a locked keyring cannot restore
-access after a successful commit. Unlock the keyring to sign in again.
+access after a successful commit. On startup or repeated sign-out, Desktop uses
+the closed generation to identify and remove that exact credential after the
+keyring unlocks. A newer credential stays intact.
 Desktop tries to revoke available proofs at their original service. Offline
 sign-out cannot confirm revocation. Check active devices in Cloud Settings to
 revoke a grant. No remote response or local reset is required to reconnect.
+
+Desktop holds both the current and prelaunch profile locks. Under those locks it
+retires known private temporary files and prelaunch credentials in batches. It
+removes old workspace slot metadata after deleting its credential. A locked
+keyring leaves cleanup eligible for retry without blocking sign-in.
 
 Callback URLs, codes, tokens, PKCE material, and raw provider errors do not enter
 renderer events, logs, or analytics. Identity and folder paths do not enter

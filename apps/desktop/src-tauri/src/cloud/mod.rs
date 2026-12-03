@@ -411,6 +411,11 @@ pub fn initialize(
     app.add_capability(include_str!("../../cloud-capabilities/dev.json"))?;
     let config = Config::from_build();
     let vault = KeyringVault::new(app.config().identifier.clone(), directory, config.as_ref());
+    let service = app.config().identifier.clone();
+    let state_store = state::StateStore::new(directory).with_retirement(
+        app.state::<crate::store::Store>().inner().clone(),
+        move |slot| auth::Vault::write(&KeyringVault::legacy(service.clone(), slot), None),
+    );
     app.manage(Controller {
         auth_changes: BlockingWork::default(),
         sync_work: BlockingWork::default(),
@@ -427,7 +432,7 @@ pub fn initialize(
             config,
             Box::new(vault),
             Box::new(HttpTransport),
-            state::StateStore::new(directory).with_legacy_service(app.config().identifier.clone()),
+            state_store,
         )),
         attempt_generation: AtomicU64::new(0),
         account_generation: AtomicU64::new(0),

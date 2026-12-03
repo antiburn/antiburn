@@ -2,8 +2,11 @@
 //! the lifetime owner lock excludes other processes from the same vault namespace.
 //! Synchronous file operations require admitted blocking work.
 
-use super::auth::{Failure, KeyringVault, Vault, random};
+use super::auth::{Failure, random};
+use sha2::{Digest, Sha256};
+mod retirement;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use retirement::Retirement;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
@@ -44,30 +47,72 @@ impl Default for Record {
     }
 }
 
+impl Record {
+    /// Bind a new closed generation to the exact epoch it superseded. A restart
+    /// can identify its leftover keyring entry without storing account or grant data here.
+    pub(super) fn closed(&self) -> Result<Self, Failure> {
+        let epoch = if self.epoch.is_empty() {
+            random()?
+        } else if self.phase == Phase::SignedOut {
+            self.epoch.clone()
+        } else {
+            Self::closed_epoch(&self.epoch)
+        };
+        Ok(Self {
+            epoch,
+            ..Self::default()
+        })
+    }
+
+    fn closed_epoch(epoch: &str) -> String {
+        format!(
+            "closed-{}",
+            URL_SAFE_NO_PAD.encode(Sha256::digest(epoch.as_bytes()))
+        )
+    }
+
+    pub(super) fn closes(&self, epoch: &str) -> bool {
+        self.phase == Phase::SignedOut && self.epoch == Self::closed_epoch(epoch)
+    }
+}
+
+/// The old lock name must keep pointing to the locked inode while older builds exist.
+struct Locks {
+    _stable: File,
+    _legacy: File,
+}
+
+struct Owner {
+    locks: Arc<Locks>,
+    retirement: Retirement,
+}
+
 /// One owner serializes all local grants for this application profile.
 pub struct StateStore {
     profile: PathBuf,
-    legacy_service: Option<String>,
-    owner: Mutex<Option<Arc<File>>>,
+    legacy: Option<retirement::LegacyVault>,
+    owner: Mutex<Option<Owner>>,
 }
 
 impl StateStore {
-    /// Defer filesystem access until a blocking worker needs the profile.
     pub fn new(profile: &Path) -> Self {
         Self {
             profile: profile.to_owned(),
-            legacy_service: None,
+            legacy: None,
             owner: Mutex::default(),
         }
     }
 
-    /// Only the installed app can retire entries under its keyring service name.
-    pub fn with_legacy_service(mut self, service: String) -> Self {
-        self.legacy_service = Some(service);
+    /// The installed app supplies its own database and exact legacy vault namespace.
+    pub(super) fn with_retirement(
+        mut self,
+        store: crate::store::Store,
+        erase: impl Fn(&Path) -> Result<(), Failure> + Send + Sync + 'static,
+    ) -> Self {
+        self.legacy = Some(retirement::LegacyVault::new(store, erase));
         self
     }
 
-    /// Keep the stable owner lock for the lifetime of the controller.
     pub fn lock(&self) -> Result<Guard, Failure> {
         let mut owner = self.owner.lock().map_err(|_| Failure::Unavailable)?;
         let cloud = self.profile.join("cloud");
@@ -75,89 +120,38 @@ impl StateStore {
         if owner.is_none() {
             private_directory(&cloud)?;
             private_directory(&directory)?;
-            let file = private_options()
-                .read(true)
-                .write(true)
-                .create(true)
-                .open(directory.join("owner.lock"))
-                .map_err(|_| Failure::CredentialFailed)?;
-            verify_file(&file)?;
-            file.try_lock().map_err(|_| Failure::Unavailable)?;
-            sync_directory(&directory)?;
-            if let Some(service) = &self.legacy_service {
-                retire_legacy(&self.profile, service)?;
-            }
-            *owner = Some(Arc::new(file));
+            let stable = lock_file(&directory.join("owner.lock"))?;
+            let legacy = lock_file(&self.profile.join("cloud-auth-owner-v2.lock"))?;
+            *owner = Some(Owner {
+                locks: Arc::new(Locks {
+                    _stable: stable,
+                    _legacy: legacy,
+                }),
+                retirement: Retirement::default(),
+            });
         }
+        let owner = owner.as_mut().ok_or(Failure::Unavailable)?;
+        owner
+            .retirement
+            .advance(&self.profile, &directory, self.legacy.as_ref());
         Ok(Guard {
             directory,
-            _owner: owner.as_ref().ok_or(Failure::Unavailable)?.clone(),
+            _owner: owner.locks.clone(),
         })
     }
 }
 
-/// Exclude a running prelaunch build before touching its known files and keyring slots.
-/// Keep an empty, closed marker for retry if the keyring is locked.
-fn retire_legacy(profile: &Path, service: &str) -> Result<(), Failure> {
-    let lock_path = profile.join("cloud-auth-owner-v2.lock");
-    let lock = match private_options().read(true).write(true).open(&lock_path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err(Failure::CredentialFailed),
-    };
-    verify_file(&lock)?;
-    lock.try_lock().map_err(|_| Failure::Unavailable)?;
-    let mut complete = true;
-    for entry in fs::read_dir(profile).map_err(|_| Failure::CredentialFailed)? {
-        let path = entry.map_err(|_| Failure::CredentialFailed)?.path();
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        let slot = if name == "cloud-auth-state-v2" {
-            profile
-        } else if name
-            .strip_prefix("cloud-auth-state-v2-")
-            .is_some_and(|suffix| {
-                suffix.len() == 43
-                    && URL_SAFE_NO_PAD
-                        .decode(suffix)
-                        .is_ok_and(|bytes| bytes.len() == 32)
-            })
-        {
-            &path
-        } else if name == "cloud-remote-logout-unconfirmed" {
-            let file = private_options()
-                .read(true)
-                .open(&path)
-                .map_err(|_| Failure::CredentialFailed)?;
-            verify_file(&file)?;
-            fs::remove_file(path).map_err(|_| Failure::CredentialFailed)?;
-            continue;
-        } else {
-            continue;
-        };
-        let marker = private_options()
-            .write(true)
-            .open(&path)
-            .map_err(|_| Failure::CredentialFailed)?;
-        verify_file(&marker)?;
-        marker
-            .set_len(0)
-            .and_then(|()| marker.sync_all())
-            .map_err(|_| Failure::CredentialFailed)?;
-        if KeyringVault::legacy(service.into(), slot)
-            .write(None)
-            .is_ok()
-        {
-            fs::remove_file(path).map_err(|_| Failure::CredentialFailed)?;
-        } else {
-            complete = false;
-        }
-    }
-    if complete {
-        fs::remove_file(lock_path).map_err(|_| Failure::CredentialFailed)?;
-    }
-    sync_directory(profile)
+fn lock_file(path: &Path) -> Result<File, Failure> {
+    let file = private_options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(path)
+        .map_err(|_| Failure::CredentialFailed)?;
+    verify_file(&file)?;
+    file.try_lock().map_err(|_| Failure::Unavailable)?;
+    sync_directory(path.parent().ok_or(Failure::CredentialFailed)?)?;
+    Ok(file)
 }
 
 /// Do not follow links or share auth directories with another user.
@@ -190,7 +184,7 @@ fn private_directory(path: &Path) -> Result<(), Failure> {
 /// Hold the profile lock while reading or replacing the committed generation.
 pub struct Guard {
     directory: PathBuf,
-    _owner: Arc<File>,
+    _owner: Arc<Locks>,
 }
 
 /// Apply private creation permissions and reject Unix symlink traversal.
