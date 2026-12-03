@@ -181,9 +181,8 @@ function groupEntry(
   }
 }
 
-/** True when the group is on this Mac, not in WSL or over SSH. */
-const nativeGroup = (group: CloudProjectGroup) =>
-  (group.environment ?? NATIVE_ENVIRONMENT_KEY) === NATIVE_ENVIRONMENT_KEY
+/** True when the group is on this Mac, not in WSL or over SSH. An unknown environment is not native. */
+const nativeGroup = (group: CloudProjectGroup) => group.environment === NATIVE_ENVIRONMENT_KEY
 
 /**
  * True when a non-native environment or an unfinished check blocks the group, whatever
@@ -346,11 +345,21 @@ function cloudTab(tab: SessionsTab, sources: SessionFolderSources): SessionsTabF
   const suggested: SessionFolderEntry[] = []
   const cantSync: CantSyncEntry[] = []
   const coveredPaths = new Set<string>()
+  const rulePathsHere = new Set(
+    sources.savedFolders
+      .filter((rule) => rule.destination === destination)
+      .map((rule) => rule.path),
+  )
   const distroLabel = distroLabels(sources.local)
   for (const group of sources.groups) {
     const saved = sources.destinations(group.id)
     const stagedTo = sources.staged.get(group.id)
-    const savedHere = saved.includes(destination)
+    // A saved rule for this destination at one of the group's paths also counts as saved,
+    // so the folder never asks for consent again.
+    const savedHere =
+      saved.includes(destination) ||
+      (nativeGroup(group) &&
+        [group.path, ...group.memberPaths].some((path) => rulePathsHere.has(path)))
     // Discovery found these paths, so a saved rule for them is not missing. Saved rules
     // apply only to native folders, so a WSL or SSH group does not cover a rule.
     if (nativeGroup(group))

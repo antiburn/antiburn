@@ -31,6 +31,7 @@ function group(id: string, overrides: Partial<CloudProjectGroup> = {}): CloudPro
     groupingComplete: true,
     captureSupported: true,
     indexedAgents: ["claude-code"],
+    environment: "native",
     ...overrides,
   }
 }
@@ -247,6 +248,17 @@ describe("Local tab", () => {
     expect(result.chosen[0]).not.toHaveProperty("wslDistro")
   })
 
+  it("does not match a row to a group with an unknown environment", () => {
+    const result = sessionsTabFolders(
+      local,
+      sources({
+        local: [repo("app")],
+        groups: [(({ environment: _, ...rest }) => rest)(group("app"))],
+      }),
+    )
+    expect(result.chosen[0]?.groupId).toBeUndefined()
+  })
+
   it("shows a repository with no clone on this Mac as missing", () => {
     const result = sessionsTabFolders(
       local,
@@ -381,16 +393,18 @@ describe("Team tab", () => {
     ).toEqual([])
   })
 
-  it("does not show a saved rule as missing when discovery found it for another destination", () => {
+  it("shows a found folder as saved when a rule here covers its path", () => {
     const result = sessionsTabFolders(
       team,
       sources({
-        groups: [group("api")],
-        destinations: () => ["ws-personal"],
+        groups: [group("api", { githubOrganization: "AcmeCo" })],
+        destinations: () => [],
         savedFolders: [{ path: "/code/api", destination: "ws-acme" }],
       }),
     )
-    expect(result.chosen).toEqual([])
+    expect(result.chosen).toHaveLength(1)
+    expect(result.chosen[0]).toMatchObject({ name: "api", missing: false, staged: false })
+    expect(result.suggested).toEqual([])
   })
 
   it("shows a saved rule as missing when only an SSH group has its path", () => {

@@ -14,6 +14,7 @@ import {
   type CloudProjectGroup,
   type CloudWorkspace,
 } from "../../../../lib/cloud"
+import { environmentKey } from "../../../../lib/presentation/localIdentity"
 import type { LocalRepositoryItem } from "../../../../lib/types/repository"
 import {
   cloudUploadStatusUnknown,
@@ -39,6 +40,7 @@ function localGroup(item: LocalRepositoryItem): CloudProjectGroup {
     sessionCount: item.sessionCount ?? null,
     worktreeCount: item.worktreeCount ?? 0,
     isRepository: item.isRepository !== false,
+    environment: environmentKey(item.wslDistro),
   }
 }
 
