@@ -118,6 +118,28 @@ describe("Local tab", () => {
     expect(result.chosen[0]).toMatchObject({ sessionCount: 5, partlyScanned: true })
   })
 
+  it("merges clones at different roots and keeps each clone path", () => {
+    const result = sessionsTabFolders(
+      local,
+      sources({
+        local: [
+          repo("app", { key: "a", repoRoot: "/other/app", enabled: false }),
+          repo("app", { key: "b", repoRoot: "/code/app" }),
+          repo("app", { key: "c", repoRoot: "/code/app", wslDistro: "Ubuntu" }),
+        ],
+        groups: [group("app", { memberPaths: ["/code/app", "/wt/app-fix"] })],
+      }),
+    )
+    expect(result.suggested).toEqual([])
+    expect(result.chosen).toHaveLength(2)
+    expect(result.chosen.find((entry) => !entry.wslDistro)).toMatchObject({
+      path: "/code/app",
+      groupId: "app",
+      worktreePaths: ["/other/app", "/wt/app-fix"],
+      partlyScanned: true,
+    })
+  })
+
   it("shows a repository with no clone on this Mac as missing", () => {
     const result = sessionsTabFolders(
       local,

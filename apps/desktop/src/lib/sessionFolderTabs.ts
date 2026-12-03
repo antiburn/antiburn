@@ -202,14 +202,24 @@ export function cantSyncReason(
   return { kind: "no_eligible_sessions" }
 }
 
-/** Merge local clones by repository root, so one repository is one row. */
+/**
+ * Give clones of one repository in one environment the same row key. Clones at
+ * different roots share the key. Folders with no repository identity keep their root.
+ */
+function localRowKey(item: LocalRepositoryItem) {
+  const environment = environmentKey(item.wslDistro)
+  if (item.isRepository !== false && item.fullName)
+    return `repo:${environment}:${item.fullName.toLowerCase()}`
+  return item.repoRoot ? `folder:${environment}:${item.repoRoot}` : `local:${item.key}`
+}
+
+/** Merge local clones by repository identity, so one repository is one row. */
 function localTab(sources: SessionFolderSources): SessionsTabFolders {
   const groupByPath = new Map(sources.groups.map((group) => [group.path, group]))
   const rows = new Map<string, LocalRepositoryItem[]>()
   for (const item of sources.local) {
     if (!sources.includeNonRepoFolders && item.isRepository === false) continue
-    const key =
-      item.repoRoot && !item.wslDistro ? `folder:${item.repoRoot}` : `local:${item.key}`
+    const key = localRowKey(item)
     const row = rows.get(key)
     if (row) row.push(item)
     else rows.set(key, [item])
@@ -220,9 +230,17 @@ function localTab(sources: SessionFolderSources): SessionsTabFolders {
     const first = items[0]!
     const present = items.filter((item) => item.status !== "not_cloned")
     const scanning = present.filter((item) => item.enabled)
-    const path = first.repoRoot ?? first.suspectedPath ?? ""
-    const group =
-      first.repoRoot && !first.wslDistro ? groupByPath.get(first.repoRoot) : undefined
+    // Show a scanned clone first, then any present clone.
+    const main = scanning[0] ?? present[0] ?? first
+    const path = main.repoRoot ?? main.suspectedPath ?? ""
+    const roots = [...new Set(present.flatMap((item) => item.repoRoot ?? []))]
+    const group = first.wslDistro
+      ? undefined
+      : roots.map((root) => groupByPath.get(root)).find((match) => match !== undefined)
+    const otherPaths = [
+      ...roots,
+      ...(group ? group.memberPaths.filter((member) => member !== group.path) : []),
+    ]
     const entry: SessionFolderEntry = {
       key,
       name: first.repoName || first.fullName || folderName(path),
@@ -230,7 +248,7 @@ function localTab(sources: SessionFolderSources): SessionsTabFolders {
       ...(group && { groupId: group.id }),
       sessionCount: items.reduce((sum, item) => sum + (item.sessionCount ?? 0), 0),
       worktreeCount: Math.max(...items.map((item) => item.worktreeCount ?? 0)),
-      worktreePaths: group ? group.memberPaths.filter((member) => member !== group.path) : [],
+      worktreePaths: [...new Set(otherPaths)].filter((other) => other !== path),
       isRepository: first.isRepository !== false,
       ...(first.wslDistro && { wslDistro: first.wslDistro }),
       missing: present.length === 0,
