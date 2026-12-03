@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use reqwest::{Client, RequestBuilder, StatusCode, Url, header::HeaderValue, redirect::Policy};
-use serde::{Deserialize, de::DeserializeOwned};
+
 use uuid::Uuid;
 
 use crate::{
@@ -14,13 +14,26 @@ use crate::{
 mod device;
 mod search;
 pub(crate) mod workspaces;
-pub(crate) use search::{CloudSession, search};
+
+/// Maximum body size for Cloud search and workspace list pages.
+const MAX_PAGE_BYTES: usize = 512 * 1024;
+
+pub(crate) use search::{CloudSession, SearchRequest, SessionFilters, search};
+
+/// Shown when no signed-in Cloud device is available or the access token is rejected.
+pub(crate) const SIGNED_OUT: &str =
+    "not signed in to Cloud; open Antiburn Desktop, sign in, approve session reads, and try again";
+
+pub(crate) const ACCESS_DENIED: &str = "Cloud access denied";
+
+const NOT_FOUND_SESSION: &str = "Cloud session or document not found";
 
 /// Restrict Cloud requests to the service and workspace from the device connection.
 pub(crate) struct CloudClient {
     http: Client,
     origin: Url,
     workspace_id: Uuid,
+    personal_workspace_id: Uuid,
     authorization: HeaderValue,
 }
 
@@ -66,42 +79,54 @@ impl CloudClient {
             http,
             origin,
             workspace_id,
+            personal_workspace_id: connection.personal_workspace_id,
             authorization,
         }))
     }
 
-    fn sessions(&self, session_id: Option<Uuid>) -> RequestBuilder {
-        let mut url = self.origin.clone();
-        url.set_path(&format!("/v1/workspaces/{}/sessions", self.workspace_id));
-        if let Some(session_id) = session_id {
-            url.set_path(&format!("{}/{session_id}/document", url.path()));
-        }
-        self.get(url)
+    /// Default workspace for this connection. Commands can select another workspace.
+    pub(crate) fn workspace_id(&self) -> Uuid {
+        self.workspace_id
     }
 
-    fn get(&self, url: Url) -> RequestBuilder {
-        self.http
-            .get(url)
+    fn authed(&self, request: RequestBuilder) -> RequestBuilder {
+        request
             .header(reqwest::header::AUTHORIZATION, self.authorization.clone())
             .header(reqwest::header::ACCEPT, "application/json")
     }
-}
 
-#[derive(Deserialize)]
-struct Page {
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    next_cursor: Option<String>,
+    /// `GET /v1/workspaces/{workspace_id}/sessions/{session_id}/document`.
+    fn sessions_document(&self, workspace_id: Uuid, session_id: Uuid) -> RequestBuilder {
+        let mut url = self.origin.clone();
+        url.set_path(&format!(
+            "/v1/workspaces/{workspace_id}/sessions/{session_id}/document"
+        ));
+        self.authed(self.http.get(url))
+    }
+
+    fn get(&self, url: Url) -> RequestBuilder {
+        self.authed(self.http.get(url))
+    }
 }
 
 /// Read one complete Cloud response for the selected UUID, with no local fallback.
-pub(crate) async fn get(session_id: &str, client: CloudClient) -> Result<SessionDocument, String> {
+pub(crate) async fn get(
+    session_id: &str,
+    workspace_id: Uuid,
+    client: CloudClient,
+) -> Result<SessionDocument, String> {
     let session_id = Uuid::parse_str(session_id).map_err(|_| "select a Cloud session UUID")?;
     if session_id.is_nil() {
         return Err("select a non-nil Cloud session UUID".into());
     }
-    let body = read_body(client.sessions(Some(session_id)), MAX_DOCUMENT_BYTES).await?;
+    let body = read_body(
+        client.sessions_document(workspace_id, session_id),
+        MAX_DOCUMENT_BYTES,
+        Endpoint::Document,
+    )
+    .await?;
     let document = SessionDocument::decode_cloud(&body)?;
-    document.validate_cloud(client.workspace_id, session_id)?;
+    document.validate_cloud(workspace_id, session_id)?;
     Ok(document)
 }
 
@@ -124,29 +149,59 @@ fn validate_origin(value: &str) -> Result<Url, String> {
     Ok(origin)
 }
 
-async fn read_json<T: DeserializeOwned>(
-    request: RequestBuilder,
-    max_bytes: usize,
-) -> Result<T, String> {
-    let bytes = read_body(request, max_bytes).await?;
-    serde_json::from_slice(&bytes).map_err(|_| "Cloud returned an invalid response".into())
+enum Endpoint {
+    Document,
+    Search,
+    Workspaces,
 }
 
-/// Read only the expected success body. Never put transport or response details in diagnostics.
-async fn read_body(request: RequestBuilder, max_bytes: usize) -> Result<Vec<u8>, String> {
+/// Read only the expected success body. Never put response details in diagnostics.
+async fn read_body(
+    request: RequestBuilder,
+    max_bytes: usize,
+    endpoint: Endpoint,
+) -> Result<Vec<u8>, String> {
     let response = send(request).await?;
-    match response.status() {
-        StatusCode::OK => {}
-        StatusCode::BAD_REQUEST => return Err("Cloud rejected the request".into()),
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-            return Err("Cloud access denied".into());
-        }
-        StatusCode::NOT_FOUND => return Err("Cloud session or document not found".into()),
-        StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNPROCESSABLE_ENTITY => {
-            return Err("Cloud cannot read this document format or size".into());
-        }
-        StatusCode::SERVICE_UNAVAILABLE => return Err("Cloud is unavailable; try again".into()),
-        _ => return Err("Cloud request failed".into()),
+    let status = response.status();
+    if status != StatusCode::OK {
+        let (code, message) = match status {
+            StatusCode::BAD_REQUEST => (
+                "invalid_query",
+                match endpoint {
+                    Endpoint::Workspaces => "Cloud rejected the workspace query",
+                    _ => "Cloud rejected the request",
+                },
+            ),
+            StatusCode::UNAUTHORIZED => ("unauthenticated", SIGNED_OUT),
+            StatusCode::FORBIDDEN => ("forbidden", ACCESS_DENIED),
+            StatusCode::NOT_FOUND => (
+                "not_found",
+                match endpoint {
+                    Endpoint::Document => NOT_FOUND_SESSION,
+                    Endpoint::Search => {
+                        "Cloud workspace not found or session read access unavailable"
+                    }
+                    Endpoint::Workspaces => "workspace list not found",
+                },
+            ),
+            StatusCode::CONFLICT if matches!(endpoint, Endpoint::Search) => (
+                "author_ambiguous",
+                "select an exact account ID or verified email",
+            ),
+            StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNPROCESSABLE_ENTITY
+                if matches!(endpoint, Endpoint::Document) =>
+            {
+                return Err("Cloud cannot read this document format or size".into());
+            }
+            StatusCode::SERVICE_UNAVAILABLE => {
+                ("service_unavailable", "Cloud is unavailable; try again")
+            }
+            _ => return Err("Cloud request failed".into()),
+        };
+        return Err(match endpoint {
+            Endpoint::Document => message.into(),
+            _ => format!("{code}: {message}"),
+        });
     }
     bounded_body(response, max_bytes).await
 }

@@ -370,6 +370,11 @@ impl SessionDocument {
         Ok(())
     }
 
+    #[cfg(feature = "cloud")]
+    pub(crate) fn cloud_revision(&self) -> Option<uuid::Uuid> {
+        self.revision.as_deref()?.parse().ok()
+    }
+
     /// Serialize the typed document, escaping terminal control and format characters.
     pub(crate) fn to_json(&self) -> Result<Vec<u8>, String> {
         let mut output = DocumentBytes(Vec::new());
