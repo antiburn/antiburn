@@ -296,10 +296,6 @@ pub(crate) async fn get(args: GetArgs, config: Config) -> Result<SessionOutput, 
     } = args;
     let response = match source {
         GetSource::Local => {
-            #[cfg(feature = "cloud")]
-            if matched_revision.is_some() {
-                return Err("--matched-revision requires --source cloud".into());
-            }
             search::get_local_document(session_id, agent, environment, config).await?
         }
         #[cfg(feature = "cloud")]

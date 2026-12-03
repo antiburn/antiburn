@@ -1163,6 +1163,7 @@ impl Runner {
     ) -> Result<(), String> {
         let (account_current, team_proof) = authority;
         self.continue_discovery = false;
+        let waiting_inventory = self.waiting_inventory.take();
         let device_enabled = store
             .cloud_device_upload_enabled()
             .map_err(|_| "Could not read Cloud upload controls.")?;
@@ -1342,6 +1343,20 @@ impl Runner {
                 && job.team_grant_id.is_none()
         });
         restore_jobs(store, &mut jobs, &entries)?;
+        let waiting_is_due = |job: &Job| {
+            matches!(
+                job.state,
+                JobState::WaitingForCapacity | JobState::WaitingForLocalCapacity
+            ) && job
+                .reservation_retry_at
+                .is_some_and(|deadline| deadline <= now())
+        };
+        // Keep directory handles only while the same job can resume in this policy.
+        self.waiting_inventory = waiting_inventory.filter(|(owner, _)| {
+            jobs.iter().any(|job| {
+                job.identity.capture_id == *owner && waiting_is_due(job) && job.allowed(&policy)
+            })
+        });
         // Finish one saved recovery decision per turn. Do not treat other
         // missing entries as empty captures.
         if let Some(job) = jobs.iter().find(|job| {
@@ -1833,14 +1848,7 @@ impl Runner {
         }
         // Reopen one due job directly. A filtered or incomplete discovery page
         // cannot prove that its saved source has moved or disappeared.
-        if let Some(job) = jobs.iter().find(|job| {
-            matches!(
-                job.state,
-                JobState::WaitingForCapacity | JobState::WaitingForLocalCapacity
-            ) && job
-                .reservation_retry_at
-                .is_some_and(|deadline| deadline <= now())
-        }) {
+        if let Some(job) = jobs.iter().find(|job| waiting_is_due(job)) {
             if !current() {
                 return Ok(());
             }
@@ -1850,8 +1858,10 @@ impl Runner {
             }
             match candidate {
                 Ok(None) => {
+                    self.candidates.retain(|selection| {
+                        selection.candidate.source_id() != job.identity.source_id
+                    });
                     self.continue_discovery = true;
-                    return Ok(());
                 }
                 Ok(Some(candidate)) => {
                     self.waiting_inventory = None;
