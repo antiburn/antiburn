@@ -1272,10 +1272,19 @@ impl Engine {
                 }
                 Phase::ReauthRequired => {
                     if let Ok(Some(saved)) = self.vault.read()
-                        && saved.logout_only
                         && self.owns_credential(&saved)
                     {
-                        return self.finish_logout_only(&mut guard, &record, &saved, &config);
+                        if saved.logout_only {
+                            return self.finish_logout_only(&mut guard, &record, &saved, &config);
+                        }
+                        // A crash can interrupt refresh before the queued
+                        // cleanup starts. The committed proof stays fenced.
+                        if let Some(saved) = saved.for_epoch(&record.epoch)
+                            && let Some(other) = &saved.replacement
+                            && is_obsolete(&saved, other)
+                        {
+                            self.track_obsolete_grant(&config, &other.epoch, &other.refresh_token);
+                        }
                     }
                     AuthStatus::ReauthRequired
                 }
@@ -1388,9 +1397,7 @@ impl Engine {
     }
 
     fn reclaim_closed(&mut self, closed: Record) {
-        if !closed.epoch.starts_with("closed-")
-            || self.reclaimed_epoch.as_ref() == Some(&closed.epoch)
-        {
+        if self.reclaimed_epoch.as_ref() == Some(&closed.epoch) {
             return;
         }
         let Ok(saved) = self.vault.read() else {
