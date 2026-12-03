@@ -171,14 +171,21 @@ function groupEntry(
   }
 }
 
-/** True when discovery verified that Cloud can capture this group now. Cloud never captures WSL. */
-function cloudGroupEligible(group: CloudProjectGroup) {
+/**
+ * True when a WSL environment or an unfinished check blocks the group, whatever its
+ * agents. Cloud never captures WSL. A blocked group always gets a can't-sync reason.
+ */
+function blockedGroup(group: CloudProjectGroup) {
   return (
-    !!group.captureSupported &&
-    !group.discoveryStale &&
-    group.groupingComplete !== false &&
-    !wslDistroKey(group.environment)
+    !!wslDistroKey(group.environment) ||
+    !!group.discoveryStale ||
+    group.groupingComplete === false
   )
+}
+
+/** True when discovery verified that Cloud can capture this group now. */
+function cloudGroupEligible(group: CloudProjectGroup) {
+  return !!group.captureSupported && !blockedGroup(group)
 }
 
 /** Give the most specific reason why an ineligible group cannot sync. */
@@ -291,12 +298,9 @@ function cloudTab(tab: SessionsTab, sources: SessionFolderSources): SessionsTabF
       continue
     }
     if (saved.length || stagedTo !== undefined) continue
-    // Keep WSL and unchecked groups. Their Git check can fail, and they need a can't-sync reason.
-    const needsReason =
-      !!wslDistroKey(group.environment) ||
-      !!group.discoveryStale ||
-      group.groupingComplete === false
-    if (!sources.includeNonRepoFolders && group.isRepository === false && !needsReason) continue
+    // Keep blocked groups. Their Git check can fail, and they need a can't-sync reason.
+    if (!sources.includeNonRepoFolders && group.isRepository === false && !blockedGroup(group))
+      continue
     if (cloudGroupEligible(group)) {
       if (suggests(tab, group, sources.login))
         suggested.push(groupEntry(group, [], false, distroLabel))
