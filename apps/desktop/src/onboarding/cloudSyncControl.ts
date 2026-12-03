@@ -1,4 +1,4 @@
-import type { CloudOngoingStatus, CloudPort } from "../lib/cloud"
+import type { CloudDestinationBinding, CloudOngoingStatus, CloudPort } from "../lib/cloud"
 import { projectBinding, uploadActionError, type CloudViewSnapshot } from "./cloudSessionState"
 
 type SyncControlResult = "requested" | "stopped" | { error: string }
@@ -30,10 +30,12 @@ export function createSyncControl({
       team,
       backfillCurrent,
       pause,
+      retryDestination,
     }: {
       team?: CloudOngoingStatus | undefined
       backfillCurrent?: () => boolean
       pause?: boolean
+      retryDestination?: CloudDestinationBinding
     } = {},
   ): Promise<SyncControlResult> => {
     const port = getPort()
@@ -96,7 +98,11 @@ export function createSyncControl({
       started === generation() &&
       (!backfillCurrent || (!operation.pauseRequested && backfillCurrent())) &&
       (!team || team.accountId === projectBinding(getSnapshot().cloud, true)?.accountId)
-    publish({ canPauseBackfill: !!backfillCurrent, uploadActionError: null })
+    publish({
+      canPauseBackfill: !!backfillCurrent,
+      retryingUpload: retryDestination ?? null,
+      uploadActionError: null,
+    })
     try {
       const status = await action(port)
       if (
@@ -119,7 +125,7 @@ export function createSyncControl({
     } finally {
       if (pending === operation) {
         pending = undefined
-        if (started === generation()) publish({ canPauseBackfill: false })
+        if (started === generation()) publish({ canPauseBackfill: false, retryingUpload: null })
       }
     }
   }

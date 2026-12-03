@@ -43,45 +43,60 @@ function localGroup(item: LocalRepositoryItem): CloudProjectGroup {
 }
 
 const folderRowKey = (path: string) => `folder:${path}`
+const cloudGroupRowKey = (id: string) => `cloud:${id}`
 
-function projectRows(local: LocalRepositoryItem[], discovered: CloudProjectGroup[]) {
-  const byPath = new Map<string, CloudProjectGroup>()
+type FolderRow = {
+  key: string
+  group: CloudProjectGroup
+  items: LocalRepositoryItem[]
+  discovered: boolean
+}
+
+function projectRows(
+  local: LocalRepositoryItem[],
+  discovered: CloudProjectGroup[],
+  displayedGroupKeys: ReadonlyMap<string, string>,
+  displayedLocalKeys: ReadonlySet<string>,
+) {
+  const byPath = new Map<string, FolderRow>()
+  const groups: FolderRow[] = []
+  const usedKeys = new Set(
+    discovered.flatMap(({ id }) => {
+      const key = displayedGroupKeys.get(id)
+      return key ? [key] : []
+    }),
+  )
   for (const group of discovered) {
-    for (const path of [group.path, ...group.memberPaths]) {
-      if (!byPath.has(path)) byPath.set(path, group)
+    const paths = [group.path, ...group.memberPaths]
+    // Keep a local row on its first match, then keep that key by Cloud group ID.
+    const localKey = paths
+      .map(folderRowKey)
+      .find((key) => displayedLocalKeys.has(key) && !usedKeys.has(key))
+    const key = displayedGroupKeys.get(group.id) ?? localKey ?? cloudGroupRowKey(group.id)
+    const row: FolderRow = { key, group, items: [], discovered: true }
+    groups.push(row)
+    usedKeys.add(key)
+    for (const path of paths) {
+      if (!byPath.has(path)) byPath.set(path, row)
     }
   }
-  const byId = new Map<
-    string,
-    { key: string; group: CloudProjectGroup; items: LocalRepositoryItem[]; discovered: boolean }
-  >()
+  const rows = new Map<string, FolderRow>()
   for (const item of local) {
     const path = !item.wslDistro ? item.repoRoot : undefined
-    const group = path ? byPath.get(path) : undefined
-    if (!group) {
-      byId.set(item.key, {
-        key: path ? folderRowKey(path) : item.key,
-        group: localGroup(item),
-        items: [item],
-        discovered: false,
-      })
-      continue
+    const groupRow = path ? byPath.get(path) : undefined
+    if (groupRow) {
+      groupRow.items.push(item)
+      rows.set(groupRow.key, groupRow)
+    } else {
+      const localId = `local:${item.key}`
+      const pathKey = path && folderRowKey(path)
+      const key = pathKey && !usedKeys.has(pathKey) ? pathKey : localId
+      usedKeys.add(key)
+      rows.set(key, { key, group: localGroup(item), items: [item], discovered: false })
     }
-    const existing = byId.get(group.id)
-    if (existing) existing.items.push(item)
-    else
-      byId.set(group.id, {
-        key: folderRowKey(group.path),
-        group,
-        items: [item],
-        discovered: true,
-      })
   }
-  for (const group of discovered) {
-    if (!byId.has(group.id))
-      byId.set(group.id, { key: folderRowKey(group.path), group, items: [], discovered: true })
-  }
-  return [...byId.values()]
+  for (const row of groups) rows.set(row.key, row)
+  return [...rows.values()]
 }
 
 const rowClass = "flex flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2"
@@ -170,7 +185,7 @@ function AccountSessionFolders({
   const pendingActions = useRef(new Set<string>())
   const folderList = useRef<HTMLUListElement>(null)
   const [actions, setActions] = useState(new Map<string, FolderAction>())
-  const [rowOrder, setRowOrder] = useState<string[]>([])
+  const [rowOrder, setRowOrder] = useState<{ key: string; groupId: string | null }[]>([])
   const connection = value?.cloud.destination
   const personal =
     value?.cloud.status === "signed_in" && connection?.kind === "personal"
@@ -190,23 +205,42 @@ function AccountSessionFolders({
       if (group.groupingComplete === false) incompletePaths.add(path)
     }
   }
-  const available = projectGroups.filter(
-    (group) =>
+  const displayedGroupKeys = new Map<string, string>()
+  const displayedLocalKeys = new Set<string>()
+  for (const { key, groupId } of rowOrder) {
+    if (groupId === null) displayedLocalKeys.add(key)
+    else displayedGroupKeys.set(groupId, key)
+  }
+  const available = projectGroups.filter((group) => {
+    const key = displayedGroupKeys.get(group.id)
+    return (
       (group.captureSupported && !group.discoveryStale && group.groupingComplete !== false) ||
       group.previouslyEligible ||
-      actions.has(folderRowKey(group.path)) ||
-      cloud.settingsFolderDestinations(group.id).length > 0,
-  )
-  // A verified folder can arrive before its local scan setting. Its row keeps the same key.
-  const order = new Map(rowOrder.map((key, index) => [key, index]))
+      (key !== undefined && actions.has(key)) ||
+      cloud.settingsFolderDestinations(group.id).length > 0
+    )
+  })
+  const order = new Map(rowOrder.map(({ key }, index) => [key, index]))
   const rows = projectRows(
     local.repositories.filter((item) => includeNonRepoFolders || item.isRepository !== false),
     available,
+    displayedGroupKeys,
+    displayedLocalKeys,
   ).sort(
     (left, right) => (order.get(left.key) ?? order.size) - (order.get(right.key) ?? order.size),
   )
-  if (rows.length !== rowOrder.length || rows.some(({ key }, index) => rowOrder[index] !== key))
-    setRowOrder(rows.map(({ key }) => key))
+  const nextOrder = rows.map(({ key, group, discovered }) => ({
+    key,
+    groupId: discovered ? group.id : null,
+  }))
+  if (
+    nextOrder.length !== rowOrder.length ||
+    nextOrder.some(
+      ({ key, groupId }, index) =>
+        rowOrder[index]?.key !== key || rowOrder[index]?.groupId !== groupId,
+    )
+  )
+    setRowOrder(nextOrder)
   const policies =
     personal && value
       ? [[personal.id, value.ongoing] as const, ...Object.entries(value.teamStatuses ?? {})]
@@ -411,7 +445,7 @@ function AccountSessionFolders({
       <Card divided={false}>
         <ul ref={folderList} aria-label="Session folders" className="divide-y divide-separator">
           {rows.map(({ key, group, items, discovered }) => {
-            const descriptionId = `${id}-${encodeURIComponent(group.id)}`
+            const descriptionId = `${id}-${encodeURIComponent(key)}`
             const statusId = `${descriptionId}-sync-status`
             const availableLocal = items.filter((item) => item.status !== "not_cloned")
             const scanningAny = availableLocal.some((item) => item.enabled)

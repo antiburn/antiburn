@@ -228,7 +228,12 @@ export class CloudSession {
         document.removeEventListener("visibilitychange", this.visibility)
         window.removeEventListener("focus", this.refreshIncompleteProjects)
         this.viewed = null
-        this.publish({ busy: false, accountLoading: false, canPauseBackfill: false })
+        this.publish({
+          busy: false,
+          accountLoading: false,
+          canPauseBackfill: false,
+          retryingUpload: null,
+        })
       }
     }
   }
@@ -744,7 +749,9 @@ export class CloudSession {
   retrySync = async (context: CloudViewSnapshot) => {
     const target = retryTarget(context, this.snapshot, this.projectBinding(true))
     if (target)
-      await this.changeSyncControl((port) => port.retry(target.binding, target.revision))
+      await this.changeSyncControl((port) => port.retry(target.binding, target.revision), {
+        retryDestination: target.binding,
+      })
   }
 
   /** Retry the exact Team chosen in Settings. Never fall back to Personal. */
@@ -754,6 +761,7 @@ export class CloudSession {
     if (target && policy && !this.syncInFlight)
       await this.changeSyncControl((port) => port.retry(target.binding, target.revision), {
         team: policy,
+        retryDestination: target.binding,
       })
   }
 
