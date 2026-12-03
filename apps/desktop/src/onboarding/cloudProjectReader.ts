@@ -26,6 +26,7 @@ import {
 
 const folderForegroundTimeout = 7_000
 const folderReadTimeout = 30_000
+const folderListingTimeout = 120_000
 const nativeContinuationLimit = 4
 const folderReadError = "Could not check session folders."
 const scopeReadError = "Could not check Cloud setup or workspaces."
@@ -329,7 +330,13 @@ export class CloudProjectReader {
     const read = (this.read = new AbortController())
     const { signal } = read
     const timeoutError = new Error(folderReadError)
-    const expire = () => read.abort(timeoutError)
+    const listingDeadline = performance.now() + folderListingTimeout
+    let idleDeadline = performance.now() + folderReadTimeout
+    const expire = () => {
+      const remaining = Math.min(idleDeadline, listingDeadline) - performance.now()
+      if (remaining > 0) timeout = setTimeout(expire, Math.ceil(remaining))
+      else read.abort(timeoutError)
+    }
     let timeout = setTimeout(expire, folderReadTimeout)
     const retryDeadline = new AbortController()
     signal.addEventListener("abort", () => retryDeadline.abort(signal.reason), { once: true })
@@ -436,10 +443,7 @@ export class CloudProjectReader {
       signal.throwIfAborted()
       retrySamePage = !!page.retrySamePage
       scanAdvanced = retrySamePage && !!page.scanAdvanced
-      if (scanAdvanced) {
-        clearTimeout(timeout)
-        timeout = setTimeout(expire, folderReadTimeout)
-      }
+      if (scanAdvanced) idleDeadline = performance.now() + folderReadTimeout
       const verifiedGroupIds = new Set(
         page.groups.filter((group) => group.captureSupported).map((group) => group.id),
       )
