@@ -11,6 +11,7 @@ import {
   type CloudDestinationBinding,
   type CloudProjectGroup,
   cloudGroupDecided,
+  cloudLegacyOptOut,
 } from "../lib/cloud"
 import { noteCloudAction, noteCloudScreenViewed } from "../lib/onboardingAnalytics"
 import { advanceFolderMoveScope, createFolderMove } from "./cloudFolderMove"
@@ -1241,12 +1242,19 @@ export class CloudSession {
     const projects = this.snapshot.projects
     const draft = this.projectDraft.choices
     const targets = this.projectDraft.targets
+    const confirmed = this.projectDraft.confirmedChoices
+    // An opt-out saved under an older group ID is a decision. Keep it as an exclusion.
+    const legacyOptOuts = new Set(
+      (projects?.groups ?? [])
+        .filter((group) => cloudLegacyOptOut(group, confirmed))
+        .map((group) => group.id),
+    )
     const { choicesForStart, explicitOnly } = projectSyncChoices(
       this.snapshot,
       targets,
       pendingOnly,
       (id) => this.hasSavedProject(id, settings),
-      (id) => cloudGroupDecided(id, this.projectDraft.confirmedChoices, draft),
+      (id) => cloudGroupDecided(id, confirmed, draft) || legacyOptOuts.has(id),
       !settings && (this.requireOnboardingDestination || this.waitingForFolderInventory),
     )
     if (onlyId)

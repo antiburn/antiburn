@@ -122,6 +122,17 @@ export type CloudProjectChoices = Readonly<Record<string, boolean>>
 export function cloudGroupSelected(choices: CloudProjectChoices, groupId: string): boolean {
   return Object.hasOwn(choices, groupId) && choices[groupId] === true
 }
+/** True when the saved choices keep an opt-out under the group's older ID. */
+export function cloudLegacyOptOut(
+  group: CloudProjectGroup,
+  saved: CloudProjectChoices,
+): boolean {
+  return (
+    !!group.legacyOptOutId &&
+    Object.hasOwn(saved, group.legacyOptOutId) &&
+    saved[group.legacyOptOutId] === false
+  )
+}
 /** True when any of the choice sets records a decision, on or off, for the group. */
 export function cloudGroupDecided(
   groupId: string,

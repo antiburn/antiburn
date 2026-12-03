@@ -941,3 +941,43 @@ it.each(["account", "source", "selection"] as const)(
     }
   },
 )
+
+it("saves an opt-out under an older group ID as an exclusion", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  ongoing.status.mockResolvedValue(ongoingStatus({ projectChoices: { "old-id": false } }))
+  ongoing.groups.mockResolvedValue({
+    groups: [
+      projectGroup(),
+      projectGroup({
+        id: "legacy",
+        label: "Legacy",
+        path: "/Example/Legacy",
+        folderPaths: ["/Example/Legacy"],
+        legacyOptOutId: "old-id",
+        projects: [],
+      }),
+      projectGroup({
+        id: "undecided",
+        label: "Undecided",
+        path: "/Example/Undecided",
+        folderPaths: ["/Example/Undecided"],
+        projects: [],
+      }),
+    ],
+    sourceRoots: [{ sourceKind: "claude_jsonl", path: "/Example/claude/projects/studio" }],
+    nextCursor: null,
+    partial: false,
+  })
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
+    session.selectProject("studio", true)
+    await session.startSync()
+    expect(ongoing.enable).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ projectChoices: { studio: true, legacy: false } }),
+    )
+  } finally {
+    stop()
+  }
+})
