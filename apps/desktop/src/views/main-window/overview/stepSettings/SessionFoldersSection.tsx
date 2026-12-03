@@ -441,6 +441,7 @@ function AccountSessionFolders({
               ? cloud.settingsFolderDestinations(group.id)
               : (exact?.map(({ destination }) => destination) ?? [])
             const eligible =
+              !!projects?.loaded &&
               !!group.captureSupported &&
               !group.discoveryStale &&
               group.groupingComplete !== false
@@ -454,15 +455,18 @@ function AccountSessionFolders({
                     ? (localOnlyPaths.get(group.path) ??
                       "Antiburn found no sessions eligible for Cloud sync in this folder.")
                     : undefined
-            const checkingLocalFolder =
+            const canCheckFolder =
               !unavailableReason &&
               !!value?.cloud.captureEnabled &&
-              availableLocal.some((item) => item.repoRoot && !item.wslDistro)
+              (discovered || availableLocal.some((item) => item.repoRoot && !item.wslDistro))
             const canEditDestination =
-              !!savedTarget || eligible || group.previouslyEligible || checkingLocalFolder
+              !!savedTarget ||
+              choicePending ||
+              eligible ||
+              (projects?.loaded && group.previouslyEligible)
             const retryFolder =
+              canCheckFolder &&
               !eligible &&
-              !unavailableReason &&
               (checkFailed || (incomplete && !projects?.hasMore)) &&
               !discoveryChecking
             const unavailableTarget = !!target && !workspaces.some(({ id }) => id === target)
@@ -534,6 +538,13 @@ function AccountSessionFolders({
                             Sync unavailable
                           </span>
                         </Tooltip>
+                      ) : canCheckFolder && !retryFolder ? (
+                        <span
+                          role="status"
+                          className="px-2 py-1 type-footnote text-label-secondary"
+                        >
+                          Checking…
+                        </span>
                       ) : null}
                       {(saving || confirming) && (
                         <span
@@ -544,7 +555,7 @@ function AccountSessionFolders({
                           {saving ? "Saving…" : "Confirming…"}
                         </span>
                       )}
-                      {retryFolder && !saving && !confirming ? (
+                      {retryFolder && !choicePending && (
                         <div className="flex flex-wrap items-center justify-end gap-1 type-footnote text-label-secondary">
                           <span id={hasError ? undefined : statusId} role="status">
                             Could not check folder.
@@ -565,16 +576,7 @@ function AccountSessionFolders({
                             Retry
                           </button>
                         </div>
-                      ) : !eligible &&
-                        !unavailableReason &&
-                        !group.previouslyEligible &&
-                        !saving &&
-                        !confirming &&
-                        !savedTarget ? (
-                        <span role="status" className="type-footnote text-label-secondary">
-                          Checking…
-                        </span>
-                      ) : null}
+                      )}
                     </div>
                   )}
                   {availableLocal.length ? (

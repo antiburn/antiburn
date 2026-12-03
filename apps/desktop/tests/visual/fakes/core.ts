@@ -518,6 +518,10 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
     }
     case "cloud_sync_status": {
       if (!hasUnifiedSettingsFixture()) return null
+      const interrupted = new URLSearchParams(window.location.search).has(
+        "unifiedInterruptedUploads",
+      )
+      const needsRetry = interrupted && !document.body.dataset.retriedUploads
       const policy = {
         storageKnown: true,
         status: folderStability && document.body.dataset.folderSyncing ? "syncing" : "ready",
@@ -552,6 +556,13 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
             fullSyncInProgress: true,
             uploadProgress: { uploaded: 1, total: 2 },
           }),
+        ...(interrupted && {
+          status: needsRetry ? "interrupted" : "syncing",
+          interruptedCount: needsRetry ? 7 : 0,
+          retryAvailable: needsRetry,
+          backgroundSyncInProgress: true,
+          backgroundProgress: { uploaded: 1, total: 3 },
+        }),
         progress: {
           negotiated: false,
           totalCompressedBytes: 0,
@@ -571,6 +582,9 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
         ],
       }
     }
+    case "cloud_retry_sync":
+      document.body.dataset.retriedUploads = "true"
+      return dataFor("cloud_sync_status", undefined)
     case "cloud_begin":
       return emptyCloudSnapshot
     case "cloud_enable_sync":
@@ -980,7 +994,17 @@ export async function invoke<T>(command: string, args?: Record<string, unknown>)
     window.__ANTIBURN_VISUAL_PROVIDER_REQUESTS__ ??= []
     window.__ANTIBURN_VISUAL_PROVIDER_REQUESTS__.push({ command, args })
   }
-  if (["open_settings_window", "set_settings", "set_interface_scale"].includes(command)) {
+  if (
+    [
+      "open_settings_window",
+      "set_settings",
+      "set_interface_scale",
+      "cloud_retry_sync",
+      "cloud_backfill_sync",
+      "cloud_enable_sync",
+      "cloud_set_sync_enabled",
+    ].includes(command)
+  ) {
     window.__ANTIBURN_VISUAL_SETTINGS_CALLS__ ??= []
     window.__ANTIBURN_VISUAL_SETTINGS_CALLS__.push({ command, args })
   }

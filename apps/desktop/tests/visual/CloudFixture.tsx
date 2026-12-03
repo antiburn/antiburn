@@ -749,6 +749,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
         ongoing = {
           ...ongoing,
           backfillInProgress: true,
+          fullSyncInProgress: true,
           uploadProgress: {
             uploaded: 2,
             found: 436,

@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { useSyncExternalStore } from "react"
 import { beforeEach, expect, it, vi } from "vitest"
+import { writeClipboardText } from "../../lib/clipboard"
 import { CloudSession } from "../../onboarding/CloudSession"
 import {
   cloudProjectFixture,
@@ -9,6 +10,8 @@ import {
 } from "../../onboarding/__tests__/cloudProjectFixtures"
 import { CloudAccount } from "./CloudAccount"
 import { SettingsTargetFocus } from "./SettingsTargetFocus"
+
+vi.mock("../../lib/clipboard", () => ({ writeClipboardText: vi.fn() }))
 
 beforeEach(() => {
   Object.defineProperty(HTMLDialogElement.prototype, "showModal", {
@@ -333,7 +336,7 @@ it.each([
   },
 )
 
-it("counts workspace deliveries and replaces progress only for an upload error", async () => {
+it("keeps verified progress when another workspace's upload status is unavailable", async () => {
   const { port, ongoing, emitSync } = cloudProjectFixture()
   port.workspaces = vi.fn(async () => [
     { id: "synthetic-personal", name: "Personal", kind: "personal" as const },
@@ -362,8 +365,7 @@ it("counts workspace deliveries and replaces progress only for an upload error",
   const activity = within(message.closest("footer")!).getByRole("status")
   expect(screen.queryByText(/queued|sessions accepted/)).not.toBeInTheDocument()
   act(() => emitSync({ ...team, storageKnown: false, status: "storage_unavailable" }))
-  expect(activity).toHaveTextContent("Status unavailable")
-  expect(activity).not.toHaveTextContent("8 session uploads complete")
+  expect(activity).toHaveTextContent(/^Syncing 6 of 96 sessions$/)
 })
 
 it.each(["paused", "consent_required"] as const)(
@@ -413,7 +415,7 @@ it.each(["paused", "consent_required"] as const)(
 )
 
 it.each(["fencedCount", "interruptedCount", "recoveryRequiredCount"] as const)(
-  "replaces active progress when a Team reports %s",
+  "keeps active progress separate when a Team reports %s",
   async (failureCount) => {
     const { port, ongoing, emitSync } = cloudProjectFixture()
     port.workspaces = vi.fn(async () => [
@@ -435,7 +437,8 @@ it.each(["fencedCount", "interruptedCount", "recoveryRequiredCount"] as const)(
     await screen.findByText("2 workspaces")
     expect(footerStatus()).toHaveTextContent(/^Syncing 2 of 10 session uploads$/)
     act(() => emitSync({ ...team, [failureCount]: 1 }))
-    expect(footerStatus()).toHaveTextContent(/^Folder sync needs attention$/)
+    expect(screen.getByRole("alert")).toHaveTextContent("Example Team:")
+    expect(footerStatus()).toHaveTextContent(/^Syncing 2 of 10 session uploads$/)
   },
 )
 
@@ -478,7 +481,7 @@ it("offers manual upload retry only after Desktop stops automatic verification",
     }),
   )
   expect(footerStatus()).not.toHaveTextContent("Syncing sessions")
-  expect(footerStatus()).toHaveTextContent(/^Folder sync needs attention$/)
+  expect(footerStatus()).toBeEmptyDOMElement()
   expect(screen.getByRole("button", { name: "Retry saved uploads" })).toBeEnabled()
   expect(ongoing.retry).not.toHaveBeenCalled()
   expect(ongoing.enable).not.toHaveBeenCalled()
@@ -562,7 +565,7 @@ it.each(["Personal", "Team"])(
     expect(
       screen.queryByRole("button", { name: /Retry saved uploads/ }),
     ).not.toBeInTheDocument()
-    const sync = screen.getByRole("button", { name: "Syncing" })
+    const sync = screen.getByRole("button", { name: "Sync now" })
     expect(sync).toBeDisabled()
     fireEvent.click(sync)
     expect(ongoing.backfill).not.toHaveBeenCalled()
@@ -633,7 +636,8 @@ it("keeps offline uploads without promising to retry interrupted work", async ()
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "Cloud is offline. Saved uploads are kept.",
   )
-  expect(footerStatus()).toHaveTextContent("Folder sync needs attention")
+  expect(footerStatus()).toHaveTextContent(/^Cloud offline$/)
+  expect(screen.getByRole("button", { name: "Check Cloud" })).toBeEnabled()
   expect(ongoing.retry).not.toHaveBeenCalled()
 })
 
@@ -2840,7 +2844,7 @@ it("does not turn an initial folder read failure into an empty list", async () =
     screen.queryByRole("button", { name: "Choose Claude session folders…" }),
   ).not.toBeInTheDocument()
   expect(screen.queryByRole("button", { name: "Retry folder list" })).not.toBeInTheDocument()
-  expect(screen.getByText(/Some sessions need local recovery/)).toBeVisible()
+  expect(screen.getByText(/saved files are missing or incomplete/)).toBeVisible()
   expect(screen.queryByRole("button", { name: "Retry saved uploads" })).not.toBeInTheDocument()
   expect(ongoing.enable).not.toHaveBeenCalled()
 })
@@ -2923,7 +2927,7 @@ it.each([
   {
     status: "paused" as const,
     interruptedCount: 1,
-    message: "Some sessions could not be prepared.",
+    message: "1 upload was interrupted.",
   },
 ])(
   "keeps an actual saved-work failure visible while $status",
@@ -2941,12 +2945,16 @@ it.each([
     )
     const session = new CloudSession(port, { analytics: false })
     render(<Account session={session} />)
-    expect(await screen.findByText(message)).toBeVisible()
-    expect(screen.getAllByText(message)).toHaveLength(1)
+    expect(await screen.findByText(message, { exact: false })).toBeVisible()
+    expect(screen.getAllByText(message, { exact: false })).toHaveLength(1)
     if (patch.status === "paused")
       expect(screen.queryByRole("button", { name: "Retry saved uploads" })).toBeNull()
     else expect(screen.getByRole("button", { name: "Retry saved uploads" })).toBeEnabled()
-    expect(footerStatus()).toHaveTextContent(/^Folder sync needs attention$/)
+    if (patch.status === "paused") {
+      expect(footerStatus()).toHaveTextContent(/^Folder sync paused$/)
+    } else {
+      expect(footerStatus()).toBeEmptyDOMElement()
+    }
   },
 )
 
@@ -2963,20 +2971,44 @@ it.each([
       projects: projectGroup().projects,
       interruptedCount: 2,
       recoveryRequiredCount: 2,
+      deviceUploadEnabled: !patch.paused,
       ...patch,
     }),
   )
   const session = new CloudSession(port, { analytics: false })
   render(<Account session={session} />)
-  const message = await screen.findByText(
-    "Some sessions need local recovery. Saved data is kept.",
-  )
+  const message = await screen.findByText(/saved files are missing or incomplete/)
   expect(message.closest('[role="alert"]')).toHaveClass("text-system-red-text")
   expect(screen.queryByText("Some sessions could not be prepared.")).not.toBeInTheDocument()
   expect(screen.queryByRole("button", { name: "Retry saved uploads" })).not.toBeInTheDocument()
+  expect(screen.queryByRole("button", { name: "Syncing" })).not.toBeInTheDocument()
   expect(screen.getByRole("switch", { name: /Sync Studio/ })).toBeEnabled()
   expect(ongoing.retry).not.toHaveBeenCalled()
   expect(ongoing.enable).not.toHaveBeenCalled()
+})
+
+it("copies a safe failure summary when Desktop cannot retry interrupted uploads", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  ongoing.status.mockResolvedValue(
+    ongoingStatus({
+      status: "interrupted",
+      consentVersion: "desktop-project-sync-v1",
+      projects: projectGroup().projects,
+      interruptedCount: 2,
+      recoveryRequiredCount: 2,
+      deviceUploadEnabled: true,
+    }),
+  )
+  vi.mocked(writeClipboardText).mockResolvedValueOnce()
+  render(<Account session={new CloudSession(port, { analytics: false })} />)
+  const copy = await screen.findByRole("button", { name: "Copy upload details" })
+  fireEvent.click(copy)
+  expect(await screen.findByRole("button", { name: "Upload details copied" })).toBe(copy)
+  expect(writeClipboardText).toHaveBeenCalledWith(
+    "Antiburn Cloud\n2 uploads were interrupted. Desktop can’t retry 2 uploads because the saved files are missing or incomplete.",
+  )
+  expect(screen.queryByRole("button", { name: "Retry saved uploads" })).toBeNull()
+  expect(ongoing.retry).not.toHaveBeenCalled()
 })
 
 it.each([
@@ -3010,7 +3042,7 @@ it.each([
     )
   } else if (patch.status === "interrupted") {
     expect(screen.getByRole("alert")).toHaveTextContent(
-      "Some sessions need local recovery. Saved data is kept.",
+      "Desktop can’t retry 1 upload because the saved files are missing or incomplete.",
     )
   }
   fireEvent.click(retry)
@@ -3033,8 +3065,8 @@ it("keeps interrupted upload retry compatible with an older status without a rec
   ongoing.status.mockResolvedValue(saved)
   const session = new CloudSession(port, { analytics: false })
   render(<Account session={session} />)
-  expect(await screen.findByText("Some sessions could not be prepared.")).toBeVisible()
-  expect(screen.queryByText(/Some sessions need local recovery/)).not.toBeInTheDocument()
+  expect(await screen.findByText("1 upload was interrupted.")).toBeVisible()
+  expect(screen.queryByText(/saved files are missing or incomplete/)).not.toBeInTheDocument()
   const retry = screen.getByRole("button", { name: "Retry saved uploads" })
   expect(retry).toBeEnabled()
   fireEvent.click(retry)

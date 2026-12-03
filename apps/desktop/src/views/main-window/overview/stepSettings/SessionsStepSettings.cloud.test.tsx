@@ -565,8 +565,8 @@ it("lets a local folder retry an incomplete first check without changing local s
   const scan = screen.getByRole("switch", { name: "Scan Studio locally" })
   const row = within(scan.closest("li")!)
   expect(await row.findByText("Checking…")).toBeVisible()
-  const picker = row.getByRole("combobox", { name: studioLabel })
-  expect(picker).toBeEnabled()
+  expect(row.getByText("3 sessions")).toBeVisible()
+  expect(row.queryByRole("combobox", { name: studioLabel })).toBeNull()
   await act(async () =>
     first.resolve({
       ...listing,
@@ -575,6 +575,8 @@ it("lets a local folder retry an incomplete first check without changing local s
     }),
   )
   expect(await row.findByText("Could not check folder.")).toBeVisible()
+  expect(row.queryByRole("combobox", { name: studioLabel })).toBeNull()
+  expect(row.queryByText("Checking…")).toBeNull()
   expect(row.queryByText("Sync unavailable")).toBeNull()
   expect(scan).toBeEnabled()
   const retry = row.getByRole("button", { name: "Retry" })
@@ -583,49 +585,94 @@ it("lets a local folder retry an incomplete first check without changing local s
   retry.focus()
   fireEvent.click(retry)
   expect(scan.closest("li")).toHaveFocus()
+  expect(row.getByText("Checking…")).toBeVisible()
+  expect(row.queryByRole("combobox", { name: studioLabel })).toBeNull()
   await act(async () => recheck.resolve(listing))
+  const picker = row.getByRole("combobox", { name: studioLabel })
   await waitFor(() => expect(picker).toHaveFocus())
-  expect(row.getByRole("combobox", { name: studioLabel })).toBe(picker)
   expect(picker).toBeEnabled()
+  expect(picker).toHaveValue("")
+  expect(row.queryByText("Checking…")).toBeNull()
+  expect(row.getByRole("switch", { name: "Scan Studio locally" })).toBe(scan)
+  expect(scan).toBeChecked()
   expect(ongoing.enable).not.toHaveBeenCalled()
   unmount()
   stop()
 })
 
-it("keeps the selected folder and focus across a refresh with missing provider evidence", async () => {
-  mockCloud(false, false)
+it.each([false, true])(
+  "keeps a verified folder picker across a partial refresh (saved: %s)",
+  async (saved) => {
+    mockCloud(false, false, {}, undefined, [], [localStudio])
+    const { port, ongoing } = cloudProjectFixture()
+    if (saved)
+      ongoing.status.mockResolvedValue(ongoingStatus({ projects: projectGroup().projects }))
+    const session = new CloudSession(port, { analytics: false })
+    const stop = session.subscribe(() => {})
+    const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
+    const menu = await screen.findByRole("combobox", { name: studioLabel })
+    const selected = saved ? personalBinding.destinationId : ""
+    await waitFor(() => expect(menu).toHaveValue(selected))
+    const row = within(menu.closest("li")!)
+    const scan = row.getByRole("switch", { name: "Scan Studio locally" })
+    menu.focus()
+    const listing = await ongoing.groups.getMockImplementation()!(personalBinding, null)
+    const next = deferred<typeof listing>()
+    ongoing.groups.mockReturnValueOnce(next.promise)
+    let refresh!: Promise<void>
+    act(() => {
+      refresh = session.retryFolderScope()
+    })
+    await waitFor(() => expect(session.getSnapshot().projects?.retrying).toBe(true))
+    expect(menu).toHaveFocus()
+    expect(menu).toHaveValue(selected)
+    expect(row.queryByText("Checking…")).toBeNull()
+    await act(async () => {
+      next.resolve({ ...listing, groups: [], sourceRoots: [], partial: true })
+      await refresh
+    })
+    expect(screen.getByRole("combobox", { name: studioLabel })).toBe(menu)
+    expect(menu).toHaveFocus()
+    expect(menu).toHaveValue(selected)
+    expect(row.queryByText("Checking…")).toBeNull()
+    expect(row.getByText("Could not check folder.")).toBeVisible()
+    expect(row.getByRole("button", { name: "Retry" })).toBeEnabled()
+    expect(row.getByText("12 sessions")).toBeVisible()
+    expect(scan).toBeChecked()
+    expect(within(menu).getByRole("option", { name: "Personal" })).toBeEnabled()
+    expect(ongoing.enable).not.toHaveBeenCalled()
+    unmount()
+    stop()
+  },
+)
+
+it("keeps a provisional folder read in Checking until Cloud verifies the workspace", async () => {
+  mockCloud(false, false, {}, undefined, [], [localStudio])
   const { port, ongoing } = cloudProjectFixture()
-  ongoing.status.mockResolvedValue(ongoingStatus({ projects: projectGroup().projects }))
-  const session = new CloudSession(port, { analytics: false })
+  const personal = (await port.read()).destination!
+  const workspaces = deferred<[typeof personal]>()
+  port.workspaces = vi.fn(() => workspaces.promise)
+  const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
   const stop = session.subscribe(() => {})
   const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
-  const menu = await screen.findByRole("combobox", { name: studioLabel })
-  await waitFor(() => expect(menu).toHaveValue(personalBinding.destinationId))
-  menu.focus()
-  const listing = await ongoing.groups.getMockImplementation()!(personalBinding, null)
-  const next = deferred<typeof listing>()
-  ongoing.groups.mockReturnValueOnce(next.promise)
-  let refresh!: Promise<void>
-  act(() => {
-    refresh = session.retryFolderScope()
-  })
-  await waitFor(() => expect(session.getSnapshot().projects?.retrying).toBe(true))
-  expect(menu).toHaveFocus()
-  expect(menu).toHaveValue(personalBinding.destinationId)
-  await act(async () => {
-    next.resolve({ ...listing, groups: [], sourceRoots: [], partial: true })
-    await refresh
-  })
-  expect(screen.getByRole("combobox", { name: studioLabel })).toBe(menu)
-  expect(menu).toHaveFocus()
-  expect(menu).toHaveValue(personalBinding.destinationId)
-  const row = within(menu.closest("li")!)
-  expect(row.getByText("Could not check folder.")).toBeVisible()
-  expect(row.getByRole("button", { name: "Retry" })).toBeEnabled()
-  expect(within(menu).getByRole("option", { name: "Personal" })).toBeEnabled()
-  expect(ongoing.enable).not.toHaveBeenCalled()
-  unmount()
-  stop()
+  try {
+    await waitFor(() =>
+      expect(session.getSnapshot().projects?.groups[0]?.captureSupported).toBe(true),
+    )
+    const scan = screen.getByRole("switch", { name: "Scan Studio locally" })
+    const row = within(scan.closest("li")!)
+    expect(row.getByText("Checking…")).toBeVisible()
+    expect(row.queryByRole("combobox")).toBeNull()
+    scan.focus()
+    await act(async () => workspaces.resolve([personal]))
+    expect(await row.findByRole("combobox", { name: studioLabel })).toHaveValue("")
+    expect(row.queryByText("Checking…")).toBeNull()
+    expect(scan).toHaveFocus()
+    expect(ongoing.enable).not.toHaveBeenCalled()
+  } finally {
+    unmount()
+    stop()
+  }
 })
 
 it("does not save a destination when incomplete Git metadata invalidates an open confirmation", async () => {

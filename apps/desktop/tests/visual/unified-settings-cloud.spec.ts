@@ -82,8 +82,7 @@ test("real Settings keeps its local folder list while Cloud discovery is loading
   })
   await expect(saved).toBeEnabled()
   await expect(saved).toHaveValue("fixture-personal")
-  await expect(unchecked).toBeEnabled()
-  await expect(unchecked).toHaveValue("")
+  await expect(unchecked).toHaveCount(0)
   await expect(sessionFolders.getByText("Checking…", { exact: true })).toBeVisible()
   await expect(sessionFolders.getByRole("option", { name: "Checking…" })).toHaveCount(0)
   await expect(page.getByRole("group", { name: "Cloud folders" })).toHaveCount(0)
@@ -104,6 +103,50 @@ test("real Settings keeps its local folder list while Cloud discovery is loading
   await expect(saved).toBeFocused()
   await expect(sessionFolders.locator("select:open")).toHaveCount(1)
   await page.keyboard.press("Escape")
+})
+
+test("real Settings retries seven interrupted uploads while other uploads continue", async ({
+  page,
+}, testInfo) => {
+  await page.setViewportSize({ width: 720, height: 680 })
+  await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" })
+  await page.goto(
+    "/tests/visual/?surface=settings&theme=dark&unifiedSettings=1&unifiedInterruptedUploads=1",
+  )
+  await page.getByRole("tab", { name: "Sessions", exact: true }).click()
+  const alert = page.getByRole("alert").filter({ hasText: "7 uploads were interrupted." })
+  const retry = page.getByRole("button", { name: "Retry saved uploads" })
+  const progress = page.locator("footer").getByRole("status")
+  await expect(alert).toBeVisible()
+  await expect(progress).toHaveText("Syncing 1 of 3 sessions")
+  await expect(retry).toBeEnabled()
+  await retry.focus()
+  await page.screenshot({
+    path: testInfo.outputPath("settings-interrupted-uploads.png"),
+    animations: "disabled",
+  })
+  await page.keyboard.press("Enter")
+  await expect(alert).toHaveCount(0)
+  await expect(progress).toHaveText("Syncing 1 of 3 sessions")
+  const writes = await page.evaluate(() =>
+    window.__ANTIBURN_VISUAL_SETTINGS_CALLS__?.filter(({ command }) =>
+      [
+        "cloud_retry_sync",
+        "cloud_backfill_sync",
+        "cloud_enable_sync",
+        "cloud_set_sync_enabled",
+      ].includes(command),
+    ),
+  )
+  expect(writes).toEqual([
+    {
+      command: "cloud_retry_sync",
+      args: {
+        binding: { accountId: "fixture-account", destinationId: "fixture-personal" },
+        expectedPolicyRevision: "fixture-settings-policy",
+      },
+    },
+  ])
 })
 
 test("retry keeps keyboard focus in the folder while checking and after recovery", async ({

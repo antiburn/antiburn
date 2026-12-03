@@ -21,6 +21,7 @@ import {
 import { CloudFolderList } from "./CloudFolderList"
 import {
   currentFolderFound,
+  failedUploadsReported,
   folderSyncFoundCount,
   idleSyncMessage,
   onlyAutomaticRecovery,
@@ -47,6 +48,7 @@ import {
 import { Skeleton } from "../../components/ui/Skeleton"
 import { ToggleSwitch } from "../../components/ui/ToggleSwitch"
 import { SettingsRow } from "./SettingsSearchRows"
+import { writeClipboardText } from "../../lib/clipboard"
 import { personalCloudDestination } from "../../lib/cloudDestination"
 import {
   cloudDisplayPath,
@@ -63,17 +65,46 @@ const uploadErrors: Partial<Record<CloudOngoingStatus["status"], string>> = {
   interrupted: "Some sessions could not be prepared.",
   storage_unavailable: "Could not read saved uploads.",
 }
-const localRecoveryError = "Some sessions need local recovery. Saved data is kept."
+const uploadCount = new Intl.NumberFormat()
 
-/** Leave automatic offline recovery in the footer status. */
+/** Describe current failures, including any uploads that cannot resume from saved files. */
 function savedUploadError(policy: CloudOngoingStatus) {
   if (policy.status === "offline" && onlyAutomaticRecovery(policy)) return undefined
-  return uploadErrors[savedUploadDisplayState(policy)]
+  const status = savedUploadDisplayState(policy)
+  const error = uploadErrors[status]
+  const incomplete = policy.recoveryRequiredCount ?? 0
+  const interrupted = policy.interruptedCount
+  const interruptedMessage =
+    interrupted === 1
+      ? "1 upload was interrupted."
+      : interrupted > 1
+        ? `${uploadCount.format(interrupted)} uploads were interrupted.`
+        : undefined
+  const recoveryMessage =
+    incomplete > 0
+      ? `Desktop can’t retry ${uploadCount.format(incomplete)} ${incomplete === 1 ? "upload" : "uploads"} because the saved files are missing or incomplete.`
+      : undefined
+  return (
+    [
+      status === "interrupted" && (interruptedMessage || recoveryMessage) ? undefined : error,
+      interruptedMessage,
+      recoveryMessage,
+    ]
+      .filter(Boolean)
+      .join(" ") || (policy.fencedCount > 0 ? uploadErrors.fenced : undefined)
+  )
 }
 
 /** Manual retry must not interrupt scheduled recovery or substitute for a connection. */
 function showSavedUploadRetry(policy: CloudOngoingStatus) {
-  return policy.status !== "offline" && !onlyAutomaticRecovery(policy)
+  return (
+    policy.storageKnown &&
+    policy.status !== "offline" &&
+    policy.status !== "reauth_required" &&
+    !policy.folderConfirmationRequired &&
+    !policy.sourceConfirmationRequired &&
+    !onlyAutomaticRecovery(policy)
+  )
 }
 
 /** A manual sync only scans saved folders in eligible workspaces. */
@@ -251,18 +282,57 @@ function RetryUploadButton({
   foldersId: string
   retry: () => Promise<void>
 }) {
+  const [retrying, setRetrying] = useState(false)
   return (
     <button
       type="button"
       className="ui-push-button min-h-8 aria-disabled:opacity-50"
       aria-label={label}
-      aria-disabled={busy || undefined}
+      aria-disabled={busy || retrying || undefined}
+      aria-busy={retrying || undefined}
       onClick={(event) => {
-        if (!busy) void changeFolderWithFocus(event.currentTarget, foldersId, undefined, retry)
+        if (busy || retrying) return
+        void changeFolderWithFocus(event.currentTarget, foldersId, undefined, async () => {
+          setRetrying(true)
+          try {
+            await retry()
+          } finally {
+            setRetrying(false)
+          }
+        })
       }}
     >
-      Retry uploads
+      {retrying ? "Retrying uploads…" : "Retry saved uploads"}
     </button>
+  )
+}
+
+/** Copy the visible, safe failure summary without including session or account data. */
+function CopyUploadDetailsButton({ message }: { message: string }) {
+  const [state, setState] = useState<"copying" | "copied" | "failed">()
+  return (
+    <>
+      <button
+        type="button"
+        className="ui-push-button min-h-8 aria-disabled:opacity-50"
+        aria-disabled={state === "copying" || undefined}
+        onClick={() => {
+          if (state === "copying") return
+          setState("copying")
+          void writeClipboardText(`Antiburn Cloud\n${message}`).then(
+            () => setState("copied"),
+            () => setState("failed"),
+          )
+        }}
+      >
+        {state === "copied" ? "Upload details copied" : "Copy upload details"}
+      </button>
+      {state === "failed" && (
+        <p role="alert" className="basis-full text-system-red-text">
+          Could not copy upload details. Try again.
+        </p>
+      )}
+    </>
   )
 }
 
@@ -580,10 +650,6 @@ function CloudProjectsAccount({
       </>
     )
   }
-  const recoveryRequiredCount = policy?.recoveryRequiredCount ?? 0
-  const interruptedError =
-    recoveryRequiredCount > 0 ? localRecoveryError : uploadErrors.interrupted
-  const uploadState = policy && savedUploadDisplayState(policy)
   const checkingUploadStatus =
     projects?.loading ||
     (projects?.retrying && (!projects.retryStage || projects.retryStage === "setup"))
@@ -592,32 +658,8 @@ function CloudProjectsAccount({
       ? null
       : "Could not read saved uploads. Saved files are kept."
     : policy
-      ? ((uploadState === "interrupted" ? interruptedError : savedUploadError(policy)) ??
-        (policy.fencedCount > 0
-          ? uploadErrors.fenced
-          : policy.interruptedCount > 0
-            ? interruptedError
-            : null))
+      ? savedUploadError(policy)
       : null
-  const canRetryPersonal =
-    hasConsent &&
-    !!policy.policyRevision &&
-    canRetryPersonalUploads(value) &&
-    showSavedUploadRetry(policy)
-  const needDeviceSwitch =
-    !!uploadSwitchRowId &&
-    !syncActionBusy &&
-    !storageUnknown &&
-    value.deviceUploadEnabled === false &&
-    ((uploadError &&
-      policy &&
-      !policy.sourceConfirmationRequired &&
-      (policy.fencedCount > 0 || policy.interruptedCount > recoveryRequiredCount)) ||
-      Object.values(value.teamStatuses ?? {}).some(
-        (team) =>
-          !team.sourceConfirmationRequired &&
-          (team.fencedCount > 0 || team.interruptedCount > (team.recoveryRequiredCount ?? 0)),
-      ))
   const visibleGroups = projects?.groups.filter((group) => group.memberPaths.length > 0)
   const empty =
     projects?.loaded &&
@@ -830,7 +872,10 @@ function CloudProjectsAccount({
       !destinationPolicy.paused,
   )
   const activePolicies = progressPolicies.filter(
-    (policy) => value.deviceUploadEnabled === true && syncActivityReported(policy),
+    (policy) =>
+      value.deviceUploadEnabled === true &&
+      policy.status !== "offline" &&
+      syncActivityReported(policy),
   )
   const foundForSavedRule = (destinationId: string | undefined, groupId: string) => {
     if (!destinationId || projects?.scopeInvalid) return undefined
@@ -846,6 +891,7 @@ function CloudProjectsAccount({
       ([, policy]) =>
         policy.storageKnown &&
         !policy.paused &&
+        policy.status !== "offline" &&
         (policy.fullSyncInProgress ||
           policy.backgroundSyncInProgress ||
           policy.backfillInProgress),
@@ -917,42 +963,112 @@ function CloudProjectsAccount({
     savedTeamPolicies.some(
       ([id]) => !projects.workspaces?.some((workspace) => workspace.id === id),
     )
-  const uploadNeedsAttention = syncPolicies.some(
-    (policy) =>
-      policy.fencedCount > 0 ||
-      policy.interruptedCount > 0 ||
-      (policy.recoveryRequiredCount ?? 0) > 0,
-  )
-  const showIdleSyncStatus =
-    !!hasError ||
-    uploadNeedsAttention ||
-    workspaceUnavailable ||
-    syncPolicies.some(
-      (policy) =>
-        !policy.folderConfirmationRequired && !!uploadErrors[savedUploadDisplayState(policy)],
-    )
   const idleStatus = idleSyncMessage({
     policies: syncPolicies,
     deviceEnabled: value.deviceUploadEnabled,
     workspaceUnavailable,
-    hasError:
-      !!value.uploadActionError ||
-      !!folderError ||
-      (!storageUnknown && !!uploadError) ||
-      uploadNeedsAttention,
   })
-  const footerStatus = showIdleSyncStatus
-    ? idleStatus
-    : (syncProgressMessage ?? (confirmableTeams.length ? "Review saved folders" : idleStatus))
+  const footerStatus =
+    syncProgressMessage ?? (confirmableTeams.length ? "Review saved folders" : idleStatus)
   const paging = projects?.paging
   const canCheckFolders = !!folderError && value.cloud.setupError !== cloudCaptureUnsupported
-  const focusUploadSwitch = () => {
-    if (!uploadSwitchRowId) return
-    document
-      .getElementById(uploadSwitchRowId)
-      ?.querySelector<HTMLElement>('[role="switch"]')
-      ?.focus()
+
+  function uploadWarning(
+    policy: CloudOngoingStatus,
+    error: string | null | undefined,
+    teamId?: string,
+  ) {
+    const canRetry =
+      value.cloud.captureEnabled &&
+      !value.cloud.setupError &&
+      policy.consentVersion === "desktop-project-sync-v1" &&
+      showSavedUploadRetry(policy) &&
+      (teamId
+        ? canRetryTeamUploads(value, teamId)
+        : !!policy.policyRevision && canRetryPersonalUploads(value))
+    if (!error && !canRetry) return null
+    const workspace = teamId ? teamName(teamId, policy) : hasTeamFolders ? "Personal" : null
+    let message = error ?? "Saved uploads are ready to retry."
+    let action: ReactNode
+    const incomplete = policy.recoveryRequiredCount ?? 0
+    const failed =
+      failedUploadsReported(policy) || (policy.storageKnown && policy.status === "interrupted")
+    const mayRetry =
+      failed &&
+      (incomplete === 0 || policy.fencedCount > 0 || policy.interruptedCount > incomplete)
+    const needsFolderReview =
+      policy.sourceConfirmationRequired ||
+      policy.folderConfirmationRequired ||
+      (policy.paused && value.deviceUploadEnabled === true)
+    const needsWorkspaceCheck =
+      !!teamId && !projects?.workspaces?.some(({ id }) => id === teamId)
+    if (canRetry) {
+      action = (
+        <RetryUploadButton
+          label={workspace ? `Retry saved uploads to ${workspace}` : "Retry saved uploads"}
+          busy={syncActionBusy}
+          foldersId={foldersId}
+          retry={() =>
+            teamId ? session.retryTeamSync(value, teamId) : session.retrySync(value)
+          }
+        />
+      )
+    } else if (mayRetry && needsFolderReview) {
+      message += " Review the saved folders before retrying."
+      action = (
+        <button
+          type="button"
+          className="ui-push-button min-h-8"
+          onClick={() => document.getElementById(foldersId)?.focus()}
+        >
+          Review folders
+        </button>
+      )
+    } else if (mayRetry && value.deviceUploadEnabled === false && uploadSwitchRowId) {
+      message += " Uploads are paused on this device."
+      action = (
+        <button
+          type="button"
+          className="ui-push-button min-h-8"
+          onClick={() =>
+            document
+              .getElementById(uploadSwitchRowId)
+              ?.querySelector<HTMLElement>('[role="switch"]')
+              ?.focus()
+          }
+        >
+          Go to upload switch
+        </button>
+      )
+    } else if (
+      mayRetry &&
+      (policy.status === "offline" ||
+        policy.status === "reauth_required" ||
+        !policy.policyRevision ||
+        needsWorkspaceCheck)
+    ) {
+      if (needsWorkspaceCheck) message += " Check access to this workspace before retrying."
+      else if (!policy.policyRevision) message += " Check the saved folders before retrying."
+      action = (
+        <button
+          type="button"
+          className="ui-push-button min-h-8"
+          onClick={() => void session.retryFolderScope()}
+        >
+          Check Cloud
+        </button>
+      )
+    } else if (failed) {
+      if (incomplete === 0) message += " Desktop can’t retry these uploads."
+      action = <CopyUploadDetailsButton key={message} message={message} />
+    }
+    return (
+      <CloudFolderWarning key={teamId} action={action}>
+        {workspace ? `${workspace}: ${message}` : message}
+      </CloudFolderWarning>
+    )
   }
+
   const runSavedSync = async () => {
     setSyncPhase("starting")
     try {
@@ -1476,72 +1592,23 @@ function CloudProjectsAccount({
             {folderError}
           </CloudFolderWarning>
         )}
-        {uploadError && (
-          <CloudFolderWarning
-            action={
-              !storageUnknown && canRetryPersonal ? (
-                <RetryUploadButton
-                  label={
-                    hasTeamFolders ? "Retry saved uploads to Personal" : "Retry saved uploads"
-                  }
-                  busy={syncActionBusy}
-                  foldersId={foldersId}
-                  retry={() => session.retrySync(value)}
-                />
-              ) : null
-            }
-          >
-            {hasTeamFolders ? `Personal: ${uploadError}` : uploadError}
-          </CloudFolderWarning>
-        )}
+        {policy && uploadWarning(policy, uploadError)}
         {teamPolicies.map(([id, team]) => {
           if (!team.projects.length) return null
           if (checkingUploadStatus && team.status === "storage_unavailable") return null
           const unavailable =
             projects?.workspaces &&
             !projects.workspaces.some(({ id: workspaceId }) => workspaceId === id)
-          const failure =
-            team.status === "reauth_required"
+          const error =
+            team.status === "reauth_required" && !team.interruptedCount && !team.fencedCount
               ? unavailable
                 ? "Uploads are unavailable."
                 : null
-              : (team.recoveryRequiredCount ?? 0) > 0
-                ? localRecoveryError
-                : (savedUploadError(team) ??
-                  (team.fencedCount > 0
-                    ? uploadErrors.fenced
-                    : team.interruptedCount > 0
-                      ? uploadErrors.interrupted
-                      : null))
-          const retry = canRetryTeamUploads(value, id) && showSavedUploadRetry(team)
-          if (!failure && !retry) return null
-          return (
-            <CloudFolderWarning
-              key={id}
-              action={
-                retry ? (
-                  <RetryUploadButton
-                    label={`Retry saved uploads to ${teamName(id, team)}`}
-                    busy={syncActionBusy}
-                    foldersId={foldersId}
-                    retry={() => session.retryTeamSync(value, id)}
-                  />
-                ) : undefined
-              }
-            >
-              {teamName(id, team)}: {failure ?? "Some saved uploads need attention."}
-            </CloudFolderWarning>
-          )
+              : cloudUploadStatusUnknown(team)
+                ? uploadErrors.storage_unavailable
+                : savedUploadError(team)
+          return uploadWarning(team, error, id)
         })}
-        {needDeviceSwitch && (
-          <button
-            type="button"
-            className="self-start underline underline-offset-4"
-            onClick={focusUploadSwitch}
-          >
-            Go to upload switch
-          </button>
-        )}
         {!move && !draftFolders.length && showTeamChoice && confirmableTeams.length > 0 && (
           <label className="flex flex-wrap items-center gap-1">
             Save folders for
@@ -1613,7 +1680,7 @@ function CloudProjectsAccount({
           )}
       </div>
       <footer className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-4 border-t border-separator px-4 py-2 type-footnote text-label-secondary">
-        <CloudSyncActivity message={footerStatus} active={syncWorking && !showIdleSyncStatus} />
+        <CloudSyncActivity message={footerStatus} active={syncWorking} />
         {(!unifiedFolders || hasSavedPolicy || checkFoldersInPrimary || saveRecovery) && (
           <button
             type="button"
