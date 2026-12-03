@@ -335,9 +335,10 @@ async fn cloud_client(config: &Config) -> Result<cloud::CloudClient, String> {
 pub(super) fn safe_text(value: &str) -> String {
     let mut text = String::with_capacity(value.len());
     for character in value.chars() {
-        match character {
-            '\'' | '"' | '\\' => text.push(character),
-            _ => text.extend(character.escape_debug()),
+        if super::document::terminal_control(character) {
+            text.extend(character.escape_debug());
+        } else {
+            text.push(character);
         }
     }
     text

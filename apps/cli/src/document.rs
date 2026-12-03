@@ -514,6 +514,14 @@ impl Write for DocumentBytes {
 
 struct SafeJson;
 
+pub(super) fn terminal_control(character: char) -> bool {
+    character.is_control()
+        || matches!(
+            character,
+            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
 impl serde_json::ser::Formatter for SafeJson {
     fn write_string_fragment<W: Write + ?Sized>(
         &mut self,
@@ -522,12 +530,7 @@ impl serde_json::ser::Formatter for SafeJson {
     ) -> io::Result<()> {
         let mut start = 0;
         for (index, character) in fragment.char_indices() {
-            if character.is_control()
-                || matches!(
-                    character,
-                    '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-                )
-            {
+            if terminal_control(character) {
                 writer.write_all(&fragment.as_bytes()[start..index])?;
                 write!(writer, "\\u{:04x}", character as u32)?;
                 start = index + character.len_utf8();

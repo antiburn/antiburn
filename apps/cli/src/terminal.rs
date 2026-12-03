@@ -15,7 +15,7 @@ impl Terminal {
         Self {
             width: terminal_size::terminal_size_of(std::io::stdout())
                 .map(|(width, _)| usize::from(width.0).max(1)),
-            color: std::env::var_os("NO_COLOR").is_none()
+            color: std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
                 && std::env::var_os("TERM").as_deref() != Some(std::ffi::OsStr::new("dumb")),
         }
     }
