@@ -62,7 +62,8 @@ impl SessionMatch {
     }
 }
 
-/// Completeness of each requested source before merging and applying the result limit.
+/// Records whether this source reported more matches on this page.
+/// Local truncation stays false until combined search reaches the local index.
 #[derive(Serialize)]
 pub(crate) struct SourceState {
     pub truncated: bool,
@@ -142,7 +143,8 @@ impl SessionOutput {
                 if let Some(cursor) = &response.next_cursor {
                     let _ = writeln!(
                         text,
-                        "More Cloud results. Continue with --after {}.",
+                        "Continue with --source {} --after {}",
+                        response.source,
                         safe_text(cursor)
                     );
                 }

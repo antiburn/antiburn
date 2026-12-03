@@ -339,7 +339,7 @@ fn list(workspace: &str, mut items: Vec<Value>) -> String {
     for item in &mut items {
         item["workspace_id"] = json!(workspace);
     }
-    http("200 OK", &search_page(items, 10, None).to_string())
+    http("200 OK", &search_page(items, 20, None).to_string())
 }
 
 #[test]
@@ -466,7 +466,7 @@ fn searches_cloud_without_opening_the_local_database() {
         "200 OK",
         &search_page(
             vec![item(SESSION, "Cloud match", None)],
-            10,
+            20,
             Some("another-page"),
         )
         .to_string(),
@@ -488,7 +488,7 @@ fn searches_cloud_without_opening_the_local_database() {
 fn debug_command_uses_its_installed_cloud_broker_without_a_config() {
     let (origin, server) = serve(http(
         "200 OK",
-        &search_page(vec![item(SESSION, "Debug Cloud match", None)], 10, None).to_string(),
+        &search_page(vec![item(SESSION, "Debug Cloud match", None)], 20, None).to_string(),
     ));
     let fixture = Fixture::new(&origin);
     let data = fixture.root.path().join("custom-debug");
@@ -651,7 +651,10 @@ fn a_matching_opencode_path_does_not_prove_the_connected_account() {
 #[test]
 fn explicit_combined_search_cannot_hide_cloud_access_denial() {
     for (status, expected) in [
-        ("401 Unauthorized", "not signed in to Cloud"),
+        (
+            "401 Unauthorized",
+            "unauthenticated: not signed in to Cloud; open Antiburn Desktop, sign in, approve session reads, and try again",
+        ),
         ("403 Forbidden", "Cloud access denied"),
     ] {
         let (origin, server) = serve(http(status, "private-synthetic-body"));
@@ -1185,12 +1188,12 @@ fn personal_search_keeps_the_null_author_and_reports_the_ignored_filter() {
     ];
     let mut row = item(SESSION, "Sample session", None);
     row["author"] = Value::Null;
-    let page = search_page(vec![row.clone()], 10, None);
+    let page = search_page(vec![row.clone()], 20, None);
     let result = expect_search(
         &listener,
         &fixture,
         &args,
-        json!({"q":"sample","filter":{"author":{"id":THIRD}}}),
+        json!({"q":"sample","filter":{"author":{"id":THIRD}},"page":{"size":20}}),
         page.clone(),
     );
     assert_eq!(result["sessions"][0]["cloud"], row);
@@ -1215,12 +1218,86 @@ fn team_search_keeps_the_author_id_when_the_display_name_is_null() {
     let mut row = item(SESSION, "Team session", None);
     row["workspace_id"] = json!(OTHER);
     row["author"] = json!({"user_id": THIRD, "display_name": null});
-    let page = search_page(vec![row.clone()], 10, None);
+    let page = search_page(vec![row.clone()], 20, None);
     let (origin, server) = serve(http("200 OK", &page.to_string()));
     let fixture = Fixture::new(&origin);
     let result = read_success(fixture.run(&["search", "team", "--workspace", OTHER]));
     assert_cloud_post(server, &format!("{ROUTE_PREFIX}/{OTHER}/sessions/search"));
     assert_eq!(result["sessions"][0]["cloud"], row);
+}
+
+#[test]
+fn cloud_text_hint_continues_the_same_search_with_the_configured_page_size() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
+    std::fs::write(
+        &fixture.config,
+        json!({"data_root": fixture.root.path(), "search_limit": 7}).to_string(),
+    )
+    .unwrap();
+    let mut reply = search_page(vec![], 7, Some("-next"));
+    reply["page"]["total_count"] = json!(12);
+    let server = serve_request(listener.try_clone().unwrap(), move |stream, bytes| {
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"q":"sample", "page":{"size":7}})
+        );
+        stream
+            .write_all(http("200 OK", &reply.to_string()).as_bytes())
+            .unwrap();
+    });
+    let output = fixture.run_connected(
+        fixture
+            .command()
+            .args(["search", "sample", "--source", "cloud"]),
+    );
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    let hint = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Continue with "))
+        .unwrap();
+    let mut args = vec!["search", "sample"];
+    args.extend(hint.split_whitespace());
+    expect_search(
+        &listener,
+        &fixture,
+        &args,
+        json!({"q":"sample", "page":{"size":7,"after":"-next"}}),
+        search_page(vec![], 7, None),
+    );
+}
+
+#[test]
+fn local_continuation_rechecks_access_with_one_cloud_row() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let fixture = Fixture::new(&origin);
+    fixture.local_database(&origin);
+    let mut args = vec!["search", "sample", "--source", "all", "--limit", "3"];
+    let first = expect_search(
+        &listener,
+        &fixture,
+        &args,
+        json!({"q":"sample","page":{"size":3}}),
+        search_page(vec![item(SESSION, "Cloud match", None)], 3, None),
+    );
+    args.extend(["--after", first["next_cursor"].as_str().unwrap()]);
+    let page = expect_search(
+        &listener,
+        &fixture,
+        &args,
+        json!({"q":"sample","page":{"size":1}}),
+        search_page(vec![item(SESSION, "Cloud match", None)], 1, None),
+    );
+    let rows = page["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.get("local").is_some()));
 }
 
 #[test]
@@ -1257,20 +1334,20 @@ fn scoped_author_activity_and_reverse_page_use_the_search_wire_contract() {
         &listener,
         &fixture,
         &["search", "--source", "cloud", "--after", "-next"],
-        json!({"page":{"after":"-next"}}),
-        search_page(vec![], 10, None),
+        json!({"page":{"after":"-next","size":20}}),
+        search_page(vec![], 20, None),
     );
     for (flag, key, value) in [
         ("--author-id", "id", OTHER),
         ("--author-email", "email", "robin@example.test"),
     ] {
-        let mut reply = search_page(vec![], 10, None);
+        let mut reply = search_page(vec![], 20, None);
         reply["author_filter_applied"] = json!(true);
         let result = expect_search(
             &listener,
             &fixture,
             &["search", flag, value],
-            json!({"filter":{"author":{key:value}}}),
+            json!({"filter":{"author":{key:value}},"page":{"size":20}}),
             reply,
         );
         assert_eq!(result["author_filter_applied"], true);
@@ -1303,6 +1380,9 @@ fn combined_one_row_pages_exhaust_cloud_before_each_distinct_local_identity() {
             (index != 1).then_some("server-cursor"),
         );
         let page = expect_search(&listener, &fixture, &cmd, query, reply);
+        if index == 0 {
+            assert_eq!(page["sources"]["local"]["truncated"], false);
+        }
         if index < 2 {
             assert_eq!(page["sessions"][0]["cloud"]["session_id"], id);
         } else {

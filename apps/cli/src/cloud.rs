@@ -81,7 +81,7 @@ impl CloudClient {
         }))
     }
 
-    /// Workspace selected for this request: explicit choice or the connected default.
+    /// Default workspace for this connection. Commands can select another workspace.
     pub(crate) fn workspace_id(&self) -> Uuid {
         self.workspace_id
     }
@@ -119,7 +119,7 @@ pub(crate) async fn get(
     let body = read_body(
         client.sessions_document(workspace_id, session_id),
         MAX_DOCUMENT_BYTES,
-        NOT_FOUND_SESSION,
+        Endpoint::Document,
     )
     .await?;
     let document = SessionDocument::decode_cloud(&body)?;
@@ -146,24 +146,59 @@ fn validate_origin(value: &str) -> Result<Url, String> {
     Ok(origin)
 }
 
-/// Read only the expected success body. Never put transport or response details in diagnostics.
+enum Endpoint {
+    Document,
+    Search,
+    Workspaces,
+}
+
+/// Read only the expected success body. Never put response details in diagnostics.
 async fn read_body(
     request: RequestBuilder,
     max_bytes: usize,
-    not_found: &'static str,
+    endpoint: Endpoint,
 ) -> Result<Vec<u8>, String> {
     let response = send(request).await?;
-    match response.status() {
-        StatusCode::OK => {}
-        StatusCode::BAD_REQUEST => return Err("Cloud rejected the request".into()),
-        StatusCode::UNAUTHORIZED => return Err(SIGNED_OUT.into()),
-        StatusCode::FORBIDDEN => return Err(ACCESS_DENIED.into()),
-        StatusCode::NOT_FOUND => return Err(not_found.into()),
-        StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNPROCESSABLE_ENTITY => {
-            return Err("Cloud cannot read this document format or size".into());
-        }
-        StatusCode::SERVICE_UNAVAILABLE => return Err("Cloud is unavailable; try again".into()),
-        _ => return Err("Cloud request failed".into()),
+    let status = response.status();
+    if status != StatusCode::OK {
+        let (code, message) = match status {
+            StatusCode::BAD_REQUEST => (
+                "invalid_query",
+                match endpoint {
+                    Endpoint::Workspaces => "Cloud rejected the workspace query",
+                    _ => "Cloud rejected the request",
+                },
+            ),
+            StatusCode::UNAUTHORIZED => ("unauthenticated", SIGNED_OUT),
+            StatusCode::FORBIDDEN => ("forbidden", ACCESS_DENIED),
+            StatusCode::NOT_FOUND => (
+                "not_found",
+                match endpoint {
+                    Endpoint::Document => NOT_FOUND_SESSION,
+                    Endpoint::Search => {
+                        "Cloud workspace not found or session read access unavailable"
+                    }
+                    Endpoint::Workspaces => "workspace list not found",
+                },
+            ),
+            StatusCode::CONFLICT if matches!(endpoint, Endpoint::Search) => (
+                "author_ambiguous",
+                "select an exact account ID or verified email",
+            ),
+            StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNPROCESSABLE_ENTITY
+                if matches!(endpoint, Endpoint::Document) =>
+            {
+                return Err("Cloud cannot read this document format or size".into());
+            }
+            StatusCode::SERVICE_UNAVAILABLE => {
+                ("service_unavailable", "Cloud is unavailable; try again")
+            }
+            _ => return Err("Cloud request failed".into()),
+        };
+        return Err(match endpoint {
+            Endpoint::Document => message.into(),
+            _ => format!("{code}: {message}"),
+        });
     }
     bounded_body(response, max_bytes).await
 }

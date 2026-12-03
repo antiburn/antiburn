@@ -1,6 +1,6 @@
 //! List workspaces with the read credential from the Desktop broker.
 
-use super::{CloudClient, bounded_body, send};
+use super::{CloudClient, Endpoint, read_body};
 use crate::{cli::WorkspacesArgs, config::Config, sessions::safe_text};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
@@ -59,18 +59,8 @@ pub(crate) async fn list(args: WorkspacesArgs, config: &Config) -> Result<String
             query.append_pair("include_total", "true");
         }
     }
-    let response = send(client.get(url)).await?;
-    match response.status().as_u16() {
-        200 => {}
-        400 => return Err("invalid_query: Cloud rejected the workspace query".into()),
-        401 => return Err("unauthenticated: not signed in to Cloud".into()),
-        403 => return Err("forbidden: Cloud access denied".into()),
-        404 => return Err("not_found: workspace list not found".into()),
-        503 => return Err("service_unavailable: Cloud is unavailable; try again".into()),
-        _ => return Err("Cloud request failed".into()),
-    }
+    let bytes = read_body(client.get(url), 512 * 1024, Endpoint::Workspaces).await?;
     let invalid = "Cloud returned an invalid workspace page";
-    let bytes = bounded_body(response, 512 * 1024).await?;
     let list: WorkspaceList = serde_json::from_slice(&bytes).map_err(|_| invalid)?;
     if list.page.size != args.limit
         || list.items.len() > usize::from(args.limit)
