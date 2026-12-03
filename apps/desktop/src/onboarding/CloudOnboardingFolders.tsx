@@ -522,7 +522,7 @@ export function CloudProjectFolders({
             const showPicker = !!pickerDestinationId
             const selected =
               edit === undefined
-                ? !!savedDestination || (choices[group.id] ?? !showPicker)
+                ? !!savedDestination || (choices[group.id] ?? false)
                 : edit !== null
             return (
               <div

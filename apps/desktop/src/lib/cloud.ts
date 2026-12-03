@@ -124,7 +124,9 @@ export function selectedCloudProjectPaths(
 ): string[] {
   return [
     ...new Set(
-      groups.filter((group) => choices[group.id] ?? true).flatMap((group) => group.memberPaths),
+      groups
+        .filter((group) => choices[group.id] ?? false)
+        .flatMap((group) => group.memberPaths),
     ),
   ].sort()
 }
@@ -294,10 +296,8 @@ export function cloudProjectChoices(
   return Object.fromEntries(
     groups.map((group) => {
       if (Object.hasOwn(current, group.id)) return [group.id, current[group.id]!]
-      if (Object.hasOwn(saved, group.id)) return [group.id, saved[group.id]!]
-      if (group.legacyOptOutId && saved[group.legacyOptOutId] === false)
-        return [group.id, false]
-      return [group.id, false]
+      // An old group ID's opt-in does not carry over. Undecided groups stay off.
+      return [group.id, Object.hasOwn(saved, group.id) ? saved[group.id]! : false]
     }),
   )
 }

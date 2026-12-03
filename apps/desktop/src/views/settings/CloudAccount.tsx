@@ -802,7 +802,7 @@ function CloudProjectsAccount({
   const selected = (id: string) =>
     savedTeams(id).length > 0 ||
     session.projectHasSavedPermission(id, undefined, true) ||
-    (hasSavedPolicy ? !!projects?.targets?.[id] : (projects?.choices[id] ?? true))
+    (hasSavedPolicy ? !!projects?.targets?.[id] : (projects?.choices[id] ?? false))
   const draftFolders = unifiedFolders
     ? []
     : (projects?.groups.filter(

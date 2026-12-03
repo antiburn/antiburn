@@ -705,7 +705,7 @@ export function selectedProjects(
   choices: CloudProjectChoices,
 ): CloudProjectSelection[] {
   const selections = groups
-    .filter((group) => choices[group.id] ?? true)
+    .filter((group) => choices[group.id] ?? false)
     .flatMap((group) => supportedProjectSelections(group, sources))
   return [
     ...new Map(selections.map((project) => [JSON.stringify(project), project])).values(),
@@ -730,7 +730,7 @@ export function projectSelectionKey(
       groups.filter((group) => !group.repositoryWide),
       choices,
     ),
-    repositoryGroupIds(groups.filter((group) => choices[group.id] ?? true)).sort(),
+    repositoryGroupIds(groups.filter((group) => choices[group.id] ?? false)).sort(),
     selections,
     Object.entries(targets).sort(),
     (workspaces ?? []).map((workspace) => [workspace.id, workspace.kind]).sort(),

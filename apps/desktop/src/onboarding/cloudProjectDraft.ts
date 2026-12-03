@@ -76,18 +76,13 @@ export class CloudProjectDraft {
       Object.keys(this.confirmedChoices).length === 0
     const projects = this.observer.getSnapshot().projects
     if (!projects?.loaded || projects.loading) return
-    const choices = this.viewChoices(projects.groups)
+    const choices = cloudProjectChoices(projects.groups, this.confirmedChoices, this.choices)
     return {
       ...projects,
       choices,
       selectionKey: this.selectionKey(projects.groups, choices),
       needsChoiceReview: this.needsChoiceReview,
     }
-  }
-
-  /** Folders that nobody chose stay off. A suggestion does not select a folder. */
-  private viewChoices(groups: CloudProjectGroup[]) {
-    return cloudProjectChoices(groups, this.confirmedChoices, this.choices)
   }
 
   /** Resolve a group against the current source evidence. */
@@ -201,7 +196,7 @@ export class CloudProjectDraft {
     }
     const choices = provisional
       ? Object.fromEntries(groups.map(({ id }) => [id, this.choices[id] ?? false]))
-      : this.viewChoices(groups)
+      : cloudProjectChoices(groups, this.confirmedChoices, this.choices)
     const selectionKey = provisional ? "" : this.selectionKey(groups, choices, workspaces ?? [])
     this.observer.replaceProjects(
       {
@@ -335,7 +330,7 @@ export class CloudProjectDraft {
     if (!changed) return
     this.choices = choicesDraft
     this.targets = targets
-    const choices = this.viewChoices(projects.groups)
+    const choices = cloudProjectChoices(projects.groups, this.confirmedChoices, this.choices)
     this.observer.replaceProjects(
       {
         ...projects,
