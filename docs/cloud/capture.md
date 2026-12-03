@@ -597,12 +597,18 @@ Desktop uses these routes on the configured resource origin:
 | `POST /v1/captures/{capture_id}/part-urls` | Get the signed upload request for one part. |
 | `POST /v1/captures/{capture_id}/finalize` | Request verification of the stored capture. |
 | `POST /v1/captures/{capture_id}/renew-lease` | Renew the same capture lease. |
+| `POST /v1/captures/{capture_id}/cancel` | Cancel an unaccepted capture under its exact saved reservation. |
 
 Finalization returns HTTP 202 with `operation_id` and `status_url`. Desktop
 requires `status_url` to match
 `/v1/captures/{capture_id}?plan_id={plan_id}&manifest_sha256={manifest_sha256}`
 for the saved capture and plan. Desktop builds the polling request from its
 saved values on the configured origin. It does not follow a URL from the response.
+
+To recover an empty reserved preparation, Desktop sends its saved `reservation_id`
+with `manifest_sha256` and `plan_id` set to `null`. Only HTTP 204 confirms
+cancellation. The same request can repeat after a lost reply. A mismatch or an
+already accepted capture does not authorize Desktop to release the local entry.
 
 ### Caller and transport ownership
 
@@ -641,6 +647,12 @@ Inspect saved entries after a capture failure. Errors before queue publication
 may leave no entry. A published `preparing` entry normally requires explicit
 cancellation, then a new ID to capture a later source generation. Do not replace a
 queued capture when the source or metadata changes.
+
+For Desktop retry, `Spool::is_empty_preparation` requires only `record.json` and
+no saved manifest, plan, status, or completion. Staged chunks and temporary
+records prevent this recovery. Desktop saves its recovery decision before it
+acts. For a reserved entry it must save service confirmation before
+`Spool::cancel_empty_preparation` can release the local entry.
 
 The narrow exception is a proved capacity refusal that created no reservation.
 The host can save that proof and a retry deadline, then retry reservation under
