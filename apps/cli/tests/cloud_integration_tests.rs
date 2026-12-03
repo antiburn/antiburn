@@ -697,6 +697,7 @@ fn document(session: &str, text: &str) -> Value {
     json!({
         "schema_version": 1,
         "source": "cloud",
+        "title": null,
         "workspace_id": WORKSPACE,
         "session_id": session,
         "revision": REVISION,
@@ -826,7 +827,8 @@ fn reads_a_document_at_the_wire_size_limit() {
 fn displays_document_status_and_escapes_text() {
     let mut body = document(SESSION, "Synthetic reply.\x1b[2J");
     body["environment_key"] = json!("synthetic-cloud-environment");
-    body["document"]["header"]["title"] = json!("Synthetic title\nsecond line");
+    body["title"] = json!("Synthetic title\nsecond line");
+    body["document"]["header"]["title"] = json!("Recorded title");
     body["document"]["coverage"]["source"] = json!("partial");
     let (origin, server) = serve(http("200 OK", &body.to_string()));
     let fixture = Fixture::new(&origin);
@@ -847,6 +849,27 @@ fn displays_document_status_and_escapes_text() {
     assert!(text.contains("Document projection is partial."));
     assert!(text.contains("Assistant: \"Synthetic reply.\\u{1b}[2J\""));
     assert!(!text.contains('\x1b'));
+    assert_cloud_request(
+        server,
+        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document"),
+    );
+}
+
+#[test]
+fn an_unknown_cloud_display_title_does_not_fall_back_to_the_recorded_header() {
+    let mut body = document(SESSION, "Synthetic reply.");
+    body["document"]["header"]["title"] = json!("Recorded title");
+    let (origin, server) = serve(http("200 OK", &body.to_string()));
+    let fixture = Fixture::new(&origin);
+    let output = fixture.run_connected(
+        fixture
+            .command()
+            .args(["get", SESSION, "--source", "cloud"]),
+    );
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.starts_with("Untitled session\n"));
+    assert!(!text.contains("Recorded title"));
     assert_cloud_request(
         server,
         &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document"),
@@ -1147,6 +1170,58 @@ fn expect_search(
 }
 
 #[test]
+fn personal_search_keeps_the_null_author_and_reports_the_ignored_filter() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
+    let args = [
+        "search",
+        "sample",
+        "--source",
+        "cloud",
+        "--author-id",
+        THIRD,
+    ];
+    let mut row = item(SESSION, "Sample session", None);
+    row["author"] = Value::Null;
+    let page = search_page(vec![row.clone()], 20, None);
+    let result = expect_search(
+        &listener,
+        &fixture,
+        &args,
+        json!({"q":"sample","filter":{"author":{"id":THIRD}},"page":{"size":20}}),
+        page.clone(),
+    );
+    assert_eq!(result["sessions"][0]["cloud"], row);
+    assert_eq!(result["author_filter_applied"], false);
+
+    let server = serve_on(listener, http("200 OK", &page.to_string()));
+    let output = fixture.run_connected(fixture.command().args(args));
+    assert_cloud_post(
+        server,
+        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
+    );
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Sample session"));
+    assert!(text.contains("results are not attributed to that author"));
+    assert!(!text.contains(THIRD));
+}
+
+#[test]
+fn team_search_keeps_the_author_id_when_the_display_name_is_null() {
+    let mut row = item(SESSION, "Team session", None);
+    row["workspace_id"] = json!(OTHER);
+    row["author"] = json!({"user_id": THIRD, "display_name": null});
+    let page = search_page(vec![row.clone()], 20, None);
+    let (origin, server) = serve(http("200 OK", &page.to_string()));
+    let fixture = Fixture::new(&origin);
+    let result = read_success(fixture.run(&["search", "team", "--workspace", OTHER]));
+    assert_cloud_post(server, &format!("{ROUTE_PREFIX}/{OTHER}/sessions/search"));
+    assert_eq!(result["sessions"][0]["cloud"], row);
+}
+
+#[test]
 fn cloud_text_hint_keeps_the_page_size_after_the_config_changes() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
@@ -1421,6 +1496,80 @@ fn search_reports_pinned_errors_without_disclosing_local_results() {
             &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
         );
     }
+}
+
+#[test]
+fn cloud_get_options_are_rejected_before_loading_the_local_profile() {
+    let fixture = Fixture::new("http://127.0.0.1");
+    std::fs::write(&fixture.config, "invalid config").unwrap();
+    for source in [vec![], vec!["--source", "local"]] {
+        for (option, value) in [("--workspace", WORKSPACE), ("--matched-revision", REVISION)] {
+            let output = fixture
+                .command()
+                .args(["get", SESSION, option, value])
+                .args(&source)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(2));
+            assert_private_error(output, &format!("{option} requires --source cloud"));
+        }
+    }
+}
+
+#[test]
+fn a_list_hit_selects_the_document_and_revision_used_for_a_citation() {
+    // Metadata listing is a separate client. The CLI accepts the returned identifiers.
+    let list_path = format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions");
+    for title in [Some("Display title"), None] {
+        let list = json!({"items":[{"session_id":SESSION,"title":title,"revision":REVISION}]});
+        let hit = &list["items"][0];
+        let mut body = document(SESSION, "Quoted synthetic evidence.");
+        body["title"] = json!(title);
+        body["document"]["header"]["title"] = json!("Recorded title");
+        let (origin, server) = serve(http("200 OK", &body.to_string()));
+        let result = read_success(Fixture::new(&origin).run(&[
+            "get",
+            hit["session_id"].as_str().unwrap(),
+            "--source",
+            "cloud",
+            "--workspace",
+            WORKSPACE,
+            "--matched-revision",
+            hit["revision"].as_str().unwrap(),
+        ]));
+        assert_cloud_request(server, &format!("{list_path}/{SESSION}/document"));
+        assert_eq!(result["revision"], REVISION);
+        assert_eq!(result["session_id"], SESSION);
+        assert_eq!(result.get("title"), Some(&json!(title)));
+        assert_eq!(result["document"]["header"]["title"], "Recorded title");
+        let message = &result["document"]["messages"][0];
+        assert_eq!(message["id"], "message:1");
+        assert_eq!(message["parts"][0]["id"], "part:1");
+        assert_eq!(message["parts"][0]["text"], "Quoted synthetic evidence.");
+    }
+}
+
+#[test]
+fn a_document_with_only_the_legacy_display_title_cannot_supply_a_citation() {
+    let mut body = document(SESSION, "Unusable evidence.");
+    body.as_object_mut().unwrap().remove("title");
+    body["display_title"] = json!("Legacy title");
+    let (origin, server) = serve(http("200 OK", &body.to_string()));
+    assert_private_error(
+        Fixture::new(&origin).run(&[
+            "get",
+            SESSION,
+            "--source",
+            "cloud",
+            "--matched-revision",
+            REVISION,
+        ]),
+        "invalid response",
+    );
+    assert_cloud_request(
+        server,
+        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document"),
+    );
 }
 
 #[test]

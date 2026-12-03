@@ -78,7 +78,8 @@ pub(crate) struct CloudSession {
     pub revision: Uuid,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub title: Option<String>,
-    author: Author,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    author: Option<Author>,
     agent: Agent,
     activity_started_at: Option<String>,
     activity_ended_at: Option<String>,
