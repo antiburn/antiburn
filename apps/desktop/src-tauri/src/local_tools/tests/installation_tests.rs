@@ -656,6 +656,32 @@ fn claude_conflict_leaves_the_shared_skill_and_config_ready_for_retry() {
 }
 
 #[test]
+fn shared_skill_conflict_allows_claude_install_when_the_config_is_ready() {
+    let fixture = Fixture::new();
+    let installation = &fixture.installation;
+    let skill = installation.skill(&fixture.runtime).unwrap();
+    installation
+        .reconcile_shared(
+            &installation.tools().join("config.json"),
+            &installation.config().unwrap(),
+            &skill,
+        )
+        .unwrap();
+    let shared = installation.skill_directory().join("SKILL.md");
+    fs::write(&shared, b"user edit").unwrap();
+    assert_eq!(
+        installation.reconcile(&fixture.runtime),
+        Err(Reason::OwnedFileChanged)
+    );
+    let claude = installation
+        .claude_profile()
+        .unwrap()
+        .join("skills/antiburn-debug/SKILL.md");
+    assert_eq!(fs::read(claude).unwrap(), skill);
+    assert_eq!(fs::read(shared).unwrap(), b"user edit");
+}
+
+#[test]
 fn keeps_cli_config_when_installing_in_the_shared_directory() {
     let fixture = Fixture::new();
     let installation = &fixture.installation;

@@ -189,14 +189,34 @@ impl Installation {
         let tools = self.tools();
         let _lock = transaction::Lock::acquire(&tools).map_err(|_| Reason::SetupUnavailable)?;
         let config_path = tools.join("config.json");
+        let config = self.config()?;
+        let skill = self.skill(runtime)?;
+        let shared = self.reconcile_shared(&config_path, &config, &skill);
+        // A shared skill conflict need not block Claude if the config is ready.
+        let claude = if shared.is_ok()
+            || (read_optional(&config_path)
+                .is_ok_and(|current| current.as_deref() == Some(config.as_slice()))
+                && self.receipt().is_ok_and(|saved| {
+                    saved.is_some_and(|(receipt, _)| {
+                        receipt.config.active.as_deref() == Some(config.as_slice())
+                    })
+                })) {
+            self.reconcile_claude(&skill)
+        } else {
+            Ok(())
+        };
+        shared.and(claude)?;
+        self.inspect(runtime)
+    }
+
+    /// Reconcile the shared skill and its config under the setup lock.
+    fn reconcile_shared(&self, config_path: &Path, config: &[u8], skill: &[u8]) -> Result<()> {
         let skill_path = self.skill_directory().join("SKILL.md");
         let skills = self.profile.join("skills");
         if present(&skills)? {
             checked_directory(&skills)?;
         }
-        let config = self.config()?;
-        let skill = self.skill(runtime)?;
-        let current_config = read_optional(&config_path)?;
+        let current_config = read_optional(config_path)?;
         let current_skill = read_optional(&skill_path)?;
         if present(&skills.join("antiburn-debug.md"))? {
             return Err(Reason::OwnershipConflict);
@@ -220,10 +240,10 @@ impl Installation {
             }
             (receipt, Some(bytes))
         } else {
-            if current_skill.as_deref() == Some(skill.as_slice()) {
+            if current_skill.as_deref() == Some(skill) {
                 if current_config
                     .as_ref()
-                    .is_some_and(|current| current != &config)
+                    .is_some_and(|current| current != config)
                     || fs::read_dir(self.skill_directory())
                         .map_err(|_| Reason::ProfileUnavailable)?
                         .any(|entry| !entry.is_ok_and(|entry| entry.file_name() == "SKILL.md"))
@@ -252,25 +272,25 @@ impl Installation {
         };
         check_owned(current_config.as_deref(), &receipt.config)?;
         check_owned(current_skill.as_deref(), &receipt.skill)?;
-        let receipt_path = tools.join("receipt.json");
-        if receipt.config.active.as_deref() != Some(config.as_slice())
-            || receipt.skill.active.as_deref() != Some(skill.as_slice())
+        let receipt_path = self.tools().join("receipt.json");
+        if receipt.config.active.as_deref() != Some(config)
+            || receipt.skill.active.as_deref() != Some(skill)
             || receipt.config.pending.is_some()
             || receipt.skill.pending.is_some()
         {
             receipt
                 .config
-                .prepare_replacement(current_config.as_deref(), config.clone());
+                .prepare_replacement(current_config.as_deref(), config.to_vec());
             receipt
                 .skill
-                .prepare_replacement(current_skill.as_deref(), skill.clone());
+                .prepare_replacement(current_skill.as_deref(), skill.to_vec());
             save(&receipt_path, &receipt, &mut receipt_bytes)?;
             ensure_directory(&self.profile)?;
             ensure_directory(&skills)?;
             ensure_directory(&self.skill_directory())?;
             for (path, current, proposed) in [
-                (&config_path, current_config.as_deref(), config.as_slice()),
-                (&skill_path, current_skill.as_deref(), skill.as_slice()),
+                (config_path, current_config.as_deref(), config),
+                (&skill_path, current_skill.as_deref(), skill),
             ] {
                 if current != Some(proposed) {
                     publish(path, current, proposed)?;
@@ -283,12 +303,10 @@ impl Installation {
             receipt.skill.active = receipt.skill.pending.take();
             save(&receipt_path, &receipt, &mut receipt_bytes)?;
         }
-        self.reconcile_claude(&skill)?;
-        self.inspect(runtime)
+        Ok(())
     }
 
-    /// Install the Claude copy after the shared skill and CLI config are ready.
-    /// A Claude conflict leaves the working shared copy in place.
+    /// Install the Claude copy after the CLI config is ready.
     fn reconcile_claude(&self, skill: &[u8]) -> Result<()> {
         let claude_profile = self.claude_profile()?;
         let claude_skills = claude_profile.join("skills");
