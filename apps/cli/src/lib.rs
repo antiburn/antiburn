@@ -155,10 +155,19 @@ async fn run_command(
             }));
         }
         Command::Search(args) => {
-            return sessions::search(args, load_config(config, debug_terminal).await?)
-                .await
-                .map(Response::Sessions)
-                .map_err(CliError::runtime);
+            #[cfg(feature = "cloud")]
+            let config_path = config.clone();
+            return sessions::search(
+                args,
+                load_config(config, debug_terminal).await?,
+                #[cfg(feature = "cloud")]
+                config_path.as_deref(),
+                #[cfg(feature = "cloud")]
+                debug_terminal,
+            )
+            .await
+            .map(Response::Sessions)
+            .map_err(CliError::runtime);
         }
         #[cfg(feature = "cloud")]
         Command::Workspaces(args) => {

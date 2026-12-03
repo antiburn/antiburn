@@ -1,10 +1,12 @@
 //! List workspaces with the read credential from the Desktop broker.
 
-use super::{CloudClient, Endpoint, read_body};
+use super::{CloudClient, Endpoint, MAX_PAGE_BYTES, read_body};
 use crate::{cli::WorkspacesArgs, config::Config, terminal::safe_text};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 use uuid::Uuid;
+
+const INVALID_PAGE: &str = "Cloud returned an invalid workspace page";
 
 #[derive(Deserialize, Serialize)]
 struct WorkspaceList {
@@ -59,18 +61,16 @@ pub(crate) async fn list(args: WorkspacesArgs, config: &Config) -> Result<String
             query.append_pair("include_total", "true");
         }
     }
-    let bytes = read_body(client.get(url), 512 * 1024, Endpoint::Workspaces).await?;
-    let invalid = "Cloud returned an invalid workspace page";
-    let list: WorkspaceList = serde_json::from_slice(&bytes).map_err(|_| invalid)?;
-    if list.page.size != args.limit
-        || list.items.len() > usize::from(args.limit)
-        || list
-            .page
-            .total_count
-            .as_ref()
-            .is_some_and(|n| n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return Err(invalid.into());
+    let bytes = read_body(client.get(url), MAX_PAGE_BYTES, Endpoint::Workspaces).await?;
+    let list: WorkspaceList = serde_json::from_slice(&bytes).map_err(|_| INVALID_PAGE)?;
+    let has_workspaces = list
+        .page
+        .total_count
+        .as_deref()
+        .map(nonzero_total)
+        .transpose()?;
+    if list.page.size != args.limit || list.items.len() > usize::from(args.limit) {
+        return Err(INVALID_PAGE.into());
     }
     if args.json {
         return serde_json::to_string(&list)
@@ -79,15 +79,11 @@ pub(crate) async fn list(args: WorkspacesArgs, config: &Config) -> Result<String
     }
     let mut text = String::new();
     if list.items.is_empty() {
-        let no_workspaces = args.after.is_none()
+        let no_workspaces = !has_workspaces.unwrap_or(false)
+            && args.after.is_none()
             && args.before.is_none()
             && list.page.next_cursor.is_none()
-            && list.page.previous_cursor.is_none()
-            && list
-                .page
-                .total_count
-                .as_ref()
-                .is_none_or(|count| count.bytes().all(|digit| digit == b'0'));
+            && list.page.previous_cursor.is_none();
         text.push_str(if no_workspaces {
             "No readable workspaces.\n"
         } else {
@@ -119,4 +115,16 @@ pub(crate) async fn list(args: WorkspacesArgs, config: &Config) -> Result<String
         }
     }
     Ok(text)
+}
+
+/// Validate the decimal string and distinguish zero from a positive total without an integer limit.
+fn nonzero_total(count: &str) -> Result<bool, &'static str> {
+    if count.is_empty() {
+        return Err(INVALID_PAGE);
+    }
+    count.bytes().try_fold(false, |nonzero, digit| match digit {
+        b'0' => Ok(nonzero),
+        b'1'..=b'9' => Ok(true),
+        _ => Err(INVALID_PAGE),
+    })
 }

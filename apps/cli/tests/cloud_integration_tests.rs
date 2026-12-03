@@ -756,15 +756,18 @@ fn large_document_body(size: usize) -> (String, String) {
 
 #[test]
 fn reads_one_document_and_drops_unknown_fields() {
-    let mut body = document(SESSION, "Synthetic reply.");
+    let message = "Synthetic\u{2060} reply\u{e0061}.";
+    let mut body = document(SESSION, message);
     body["environment_key"] = json!("synthetic-cloud-environment");
     body["future_envelope_field"] = json!("synthetic");
     body["document"]["messages"][0]["future_message_field"] = json!({"sample": 1});
     body["document"]["messages"][0]["parts"][0]["future_part_field"] = json!("synthetic");
     let (origin, server) = serve(http("200 OK", &body.to_string()));
     let fixture = Fixture::new(&origin);
-    let result = read_success(fixture.run(&["get", SESSION, "--source", "cloud"]));
-    assert_eq!(result, document(SESSION, "Synthetic reply."));
+    let output = fixture.run(&["get", SESSION, "--source", "cloud"]);
+    let text = std::str::from_utf8(&output.stdout).unwrap();
+    assert!(text.contains(r"Synthetic\u2060 reply\udb40\udc61."));
+    assert_eq!(read_success(output), document(SESSION, message));
     assert_cloud_request(
         server,
         &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document"),
@@ -857,8 +860,8 @@ fn reads_a_document_at_the_wire_size_limit() {
 
 #[test]
 fn displays_document_status_and_escapes_text() {
-    let title = "Cafe\u{301} ❤️ 👩‍💻 'reply' \"quoted\" \\n\nnext";
-    let escaped = r#"Café ❤️ 👩‍💻 'reply' \"quoted\" \\n\nnext"#;
+    let title = "Cafe\u{301} ❤️ 👩‍💻 'reply' \"quoted\" \\n\nnext\u{00ad}\u{2064}\u{e0061}";
+    let escaped = r#"Café ❤️ 👩‍💻 'reply' \"quoted\" \\n\nnext\u{ad}\u{2064}\u{e0061}"#;
     let mut body = document(SESSION, &format!("{title}\x1b[2J"));
     body["environment_key"] = json!("synthetic-cloud-environment");
     body["title"] = json!(title);
@@ -1147,9 +1150,19 @@ fn readable_workspaces_uses_the_broker_and_preserves_paging_metadata() {
 #[test]
 fn empty_workspace_summary_distinguishes_an_empty_page_from_an_empty_list() {
     for (previous, total, after, expected) in [
-        (None, "0", false, "No readable workspaces."),
+        (
+            None,
+            "0000000000000000000000000000000000",
+            false,
+            "No readable workspaces.",
+        ),
         (Some("prev"), "7", true, "No workspaces on this page."),
-        (None, "7", false, "No workspaces on this page."),
+        (
+            None,
+            "7000000000000000000000000000000000",
+            false,
+            "No workspaces on this page.",
+        ),
         (None, "0", true, "No workspaces on this page."),
     ] {
         let page = json!({"items": [], "page": {"size":10,"next_cursor":null,"previous_cursor":previous,"total_count":total}});
@@ -1222,12 +1235,7 @@ fn expect_search(
     body: Value,
     reply: Value,
 ) -> Value {
-    let server = serve_request(listener.try_clone().unwrap(), move |stream, bytes| {
-        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), body);
-        stream
-            .write_all(http("200 OK", &reply.to_string()).as_bytes())
-            .unwrap();
-    });
+    let server = serve_search_page(listener, body, reply);
     let output = fixture.run(args);
     let lines = server.join().unwrap();
     assert_eq!(
@@ -1319,25 +1327,106 @@ fn cloud_text_hint_continues_the_same_search_with_the_configured_page_size() {
             .args(["search", "sample", "--source", "cloud"]),
     );
     server.join().unwrap();
+    let server = serve_search_page(
+        &listener,
+        json!({"q":"sample", "page":{"size":7,"after":"-next"}}),
+        search_page(vec![], 7, None),
+    );
+    let next = follow_search_hint(&fixture, &output, "Continue with ");
+    assert!(next.status.success(), "{:?}", next.stderr);
+    assert_cloud_post(
+        server,
+        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
+    );
+}
+
+fn follow_search_hint(fixture: &Fixture, output: &Output, label: &str) -> Output {
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let text = String::from_utf8(output.stdout).unwrap();
+    let text = std::str::from_utf8(&output.stdout).unwrap();
     let hint = text
         .lines()
-        .find_map(|line| line.strip_prefix("Continue with "))
+        .find_map(|line| line.strip_prefix(label))
+        .expect(text);
+    let bin = tempfile::tempdir_in(fixture.root.path()).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_antiburn"), bin.path().join("antiburn"))
         .unwrap();
-    let mut args = vec!["search", "sample"];
-    args.extend(hint.split_whitespace());
-    expect_search(
-        &listener,
-        &fixture,
-        &args,
-        json!({"q":"sample", "page":{"size":7,"after":"-next"}}),
-        search_page(vec![], 7, None),
-    );
+    fixture.run_connected(
+        Command::new("/bin/sh")
+            .args(["-c", hint])
+            .env("PATH", bin.path()),
+    )
+}
+
+fn serve_search_page(
+    listener: &TcpListener,
+    query: Value,
+    reply: Value,
+) -> JoinHandle<Vec<String>> {
+    serve_request(listener.try_clone().unwrap(), move |stream, bytes| {
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), query);
+        stream
+            .write_all(http("200 OK", &reply.to_string()).as_bytes())
+            .unwrap();
+    })
+}
+
+#[test]
+fn scoped_search_hints_keep_the_query_and_filters_as_literal_shell_arguments() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
+    fixture.config = fixture.root.path().join("cli's $config.json");
+    std::fs::write(
+        &fixture.config,
+        json!({"data_root": fixture.root.path()}).to_string(),
+    )
+    .unwrap();
+    let query = r#"--notes "literal" ' \ $(printf expanded) `printf expanded` ; & * !"#;
+    let author = "Robin's $name";
+    let after = "-next ' $(printf expanded)";
+    let before = "--";
+    let mut request = json!({
+        "q":query,
+        "filter":{
+            "author":{"name":author},
+            "active_from":"2026-11-20T00:00:00Z",
+            "active_before":"2026-11-21T00:00:00Z"
+        },
+        "page":{"size":3}
+    });
+    let mut reply = search_page(vec![], 3, Some(after));
+    reply["page"]["previous_cursor"] = json!(before);
+    let server = serve_search_page(&listener, request.clone(), reply);
+    let first = fixture.run_connected(fixture.command().args([
+        "search",
+        "--workspace",
+        OTHER,
+        "--limit",
+        "3",
+        "--active-from",
+        "2026-11-20T00:00:00Z",
+        "--active-before",
+        "2026-11-21T00:00:00Z",
+        "--author-name",
+        author,
+        "--",
+        query,
+    ]));
+    let target = format!("{ROUTE_PREFIX}/{OTHER}/sessions/search");
+    assert_cloud_post(server, &target);
+    for (label, direction, cursor) in [
+        ("Continue with ", "after", after),
+        ("Previous page: ", "before", before),
+    ] {
+        request["page"] = json!({"size":3, direction:cursor});
+        let server = serve_search_page(&listener, request.clone(), search_page(vec![], 3, None));
+        let output = follow_search_hint(&fixture, &first, label);
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert_cloud_post(server, &target);
+    }
 }
 
 #[test]

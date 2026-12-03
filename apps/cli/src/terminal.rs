@@ -1,6 +1,8 @@
 //! Formatting for human summaries. IDs and continuation cursors are never wrapped.
 use std::io::IsTerminal;
 
+use unicode_general_category::{GeneralCategory, get_general_category};
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Terminal {
     width: Option<usize>,
@@ -29,19 +31,27 @@ impl Terminal {
     }
 
     pub(crate) fn title(self, title: &str) -> String {
-        let escaped = safe_text(title).to_string();
-        match self.width {
-            Some(width) => textwrap::fill(&escaped, width),
-            None => escaped,
+        let mut escaped = safe_text(title).to_string();
+        if let Some(width) = self.width {
+            // Break only at spaces to preserve other whitespace, graphemes, and escapes.
+            textwrap::fill_inplace(&mut escaped, width);
         }
+        escaped
     }
 }
 
 pub(super) fn terminal_control(character: char) -> bool {
-    character.is_control()
-        || matches!(
-            character,
-            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    if character.is_ascii() {
+        return character.is_ascii_control();
+    }
+    // Joiners and non-joiners are part of written words and emoji.
+    !matches!(character, '\u{200c}' | '\u{200d}')
+        && matches!(
+            get_general_category(character),
+            GeneralCategory::Control
+                | GeneralCategory::Format
+                | GeneralCategory::LineSeparator
+                | GeneralCategory::ParagraphSeparator
         )
 }
 
@@ -52,10 +62,34 @@ pub(crate) fn safe_text(value: &str) -> impl std::fmt::Display + '_ {
         for (index, character) in value.char_indices() {
             if terminal_control(character) || matches!(character, '\\' | '"') {
                 output.write_str(&value[start..index])?;
-                write!(output, "{}", character.escape_debug())?;
+                if matches!(character, '\0' | '\t' | '\n' | '\r' | '\\' | '"') {
+                    write!(output, "{}", character.escape_debug())?;
+                } else {
+                    write!(output, "\\u{{{:x}}}", u32::from(character))?;
+                }
                 start = index + character.len_utf8();
             }
         }
         output.write_str(&value[start..])
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wraps_titles_without_losing_spaces_or_splitting_words() {
+        let terminal = Terminal {
+            width: Some(8),
+            color: false,
+        };
+        let title = " Cafe\u{301}  ❤️👩‍💻 \"C:\\tmp\" \t ";
+        let wrapped = terminal.title(title);
+        assert!(wrapped.contains('\n'));
+        assert!(wrapped.contains("❤️👩‍💻"));
+        assert!(wrapped.contains(r#"\"C:\\tmp\""#));
+        assert_eq!(wrapped.replace('\n', " "), safe_text(title).to_string());
+        assert_eq!(terminal.title(" padded "), " padded ");
+    }
 }

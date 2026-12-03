@@ -106,9 +106,12 @@ antiburn get example-session-id --agent pi --environment native --json
 ```
 
 `search` and `get` show a text summary by default. Pass `--json` for scripts
-and agents. On interactive terminals the CLI wraps titles and colors source labels.
-Set `NO_COLOR` to a nonempty value to disable color. IDs and cursors stay intact. Redirected output
-and JSON have no color codes. Errors go to stderr with a non-zero exit code and no result on stdout.
+and agents. Text titles escape double quotes, backslashes, and invisible
+control characters. For example, a literal `\n` prints as `\\n` to distinguish
+it from a newline. On interactive terminals, the CLI wraps titles at spaces
+and colors source labels. Set `NO_COLOR` to a nonempty value to disable color.
+IDs and cursors do not wrap. Redirected output and JSON have no color codes.
+Errors go to stderr with a non-zero exit code and no result on stdout.
 
 Local search matches a literal substring in stored IDs and titles, ignoring
 ASCII case. `get` takes an exact ID. If more than one session has that ID,
@@ -253,8 +256,10 @@ antiburn search "example migration" --source all --limit 10 --json
 Cloud search uses `POST /v1/workspaces/{workspace_id}/sessions/search`. It accepts
 up to 200 UTF-8 bytes of search text and page sizes of 1 to 100. Without
 `--limit`, the CLI uses `search_limit` from the config, which defaults to 20.
-Keep the same query, workspace, filters and source when passing
-`next_cursor` to `--after`. Cloud-only searches also accept `--before`.
+Text output shows a shell command for the next page when one is available.
+Run it from the same directory to keep any relative `--config` path. With
+`--json`, repeat the same query, workspace, limit, filters, and source when
+passing `next_cursor` to `--after`. Cloud-only searches also accept `--before`.
 Combined search returns Cloud hits in server order, then local hits in local
 index order. A row contains both `local` and `cloud` only when a returned Cloud
 hit and a local search result have one matching accepted upload binding.

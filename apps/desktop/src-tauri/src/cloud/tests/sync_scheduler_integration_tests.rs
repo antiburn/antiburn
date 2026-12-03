@@ -60,7 +60,7 @@ const CURSOR_IDE: usize = 34;
 const PI_CAPACITY: usize = 35;
 const ALL_FORMATS: usize = 36;
 
-#[path = "six_route_scheduler_tests.rs"]
+#[path = "six_route_scheduler_integration_tests.rs"]
 mod six_route_scheduler_tests;
 
 #[path = "sync_background_integration_tests.rs"]
@@ -990,6 +990,21 @@ fn scheduler_restarts_large_pi_inventory_and_withholds_duplicate_ids() {
     assert!(fixture.runner.discovery_continuation_due());
     // The Codex upload can start while the saved Pi job is still scanning.
     assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 2);
+    assert!(fixture.runner.waiting_inventory.is_some());
+    fixture
+        .runner
+        .turn(
+            &fixture.store,
+            &mut fixture.host,
+            &mut fixture.engine,
+            &|| false,
+            (&|| true, None),
+            &mut fixture.cache,
+        )
+        .unwrap();
+    assert!(fixture.runner.waiting_inventory.is_some());
+    assert!(!fixture.runner.discovery_continuation_due());
+    assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 2);
     for _ in 0..50 {
         fixture.turn();
         fixture.runner.next_integrity_poll = None;
@@ -998,6 +1013,7 @@ fn scheduler_restarts_large_pi_inventory_and_withholds_duplicate_ids() {
         }
     }
     fixture.accept_count(2);
+    assert!(fixture.runner.waiting_inventory.is_none());
     fixture.restart_scheduler();
     for _ in 0..45 {
         fixture.turn();

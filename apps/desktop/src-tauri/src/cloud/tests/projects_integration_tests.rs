@@ -2518,6 +2518,19 @@ fn confirm_claude_root_accepts_the_recorded_alias_until_it_is_retargeted() {
     );
     let mut authority = fixture.authority();
     authority.expires_at = i64::MAX;
+    let first = list_project_roots_and_groups(
+        &fixture.store,
+        &mut fixture.cache,
+        &authority,
+        0,
+        None,
+        false,
+        None,
+        Vec::new(),
+        &|| true,
+    )
+    .unwrap();
+    assert!(first.retry_same_page);
     let preview = list_project_roots_and_groups(
         &fixture.store,
         &mut fixture.cache,
@@ -2531,6 +2544,10 @@ fn confirm_claude_root_accepts_the_recorded_alias_until_it_is_retargeted() {
     )
     .unwrap();
     assert!(preview.groups.iter().any(|group| group.capture_supported));
+    let (_, _, inventory) = fixture.cache.root_scan.as_ref().unwrap();
+    assert!(inventory.started);
+    assert!(inventory.claude.after.is_empty());
+    assert!(!inventory.claude.complete);
     let page = loop {
         let page = list_project_roots_and_groups(
             &fixture.store,

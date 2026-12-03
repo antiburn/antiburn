@@ -27,14 +27,16 @@ rusqlite = { version = "0.32.1", features = ["bundled", "hooks", "limits"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 sha2 = "0.11"
+shlex = { version = "2", optional = true }
 time = { version = "0.3", features = ["parsing"], optional = true }
 tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "rt"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "fmt", "json"] }
+unicode-general-category = "1.1"
 uuid = { version = "1", features = ["serde"], optional = true }
 
 [features]
-cloud = ["dep:base64", "dep:reqwest", "dep:time", "dep:uuid", "tokio/net", "tokio/time"]
+cloud = ["dep:base64", "dep:reqwest", "dep:shlex", "dep:time", "dep:uuid", "tokio/net", "tokio/time"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

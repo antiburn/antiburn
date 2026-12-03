@@ -141,7 +141,8 @@ export function isPureEngineReleaseChange(files, readAtRef) {
  * Files outside every Cargo workspace that a workspace reads: at build time
  * with `include_str!` or `include_bytes!`, or at test time from a path
  * relative to CARGO_MANIFEST_DIR. A change to one of them must run the tests
- * of each listed workspace. Files inside another workspace need no entry:
+ * of each listed workspace. A key that ends in `/` matches the whole directory.
+ * Files inside another workspace need no entry:
  * they select that workspace, and its dependents follow. A test scans the
  * Rust sources and compares the result with this map.
  */
@@ -178,7 +179,7 @@ export const CROSS_WORKSPACE_INPUTS = {
   "fixtures/cloud/cursor/ide-workspace.sql": ["cloud-capture"],
   "fixtures/cloud/opencode/current.sql": ["cloud-capture", "shell"],
   "fixtures/cloud/opencode/earlier.sql": ["cloud-capture"],
-  "fixtures/cloud/six-routes": ["cloud-capture"],
+  "fixtures/cloud/six-routes/": ["cloud-capture", "shell"],
   "plugins/antiburn-live/hooks/catalog.ts": ["engine"],
 };
 
@@ -196,9 +197,11 @@ export const BUNDLED_ROOT_FILES = {
 };
 
 function crossWorkspaceReaders(file) {
-  return Object.hasOwn(CROSS_WORKSPACE_INPUTS, file)
-    ? CROSS_WORKSPACE_INPUTS[file]
-    : [];
+  return Object.entries(CROSS_WORKSPACE_INPUTS).flatMap(([input, readers]) =>
+    file === input || (input.endsWith("/") && file.startsWith(input))
+      ? readers
+      : [],
+  );
 }
 
 function isDocumentationPath(file) {
@@ -332,7 +335,8 @@ export function routeChanges(files) {
   const direct = new Set();
 
   for (const file of files) {
-    for (const id of crossWorkspaceReaders(file)) direct.add(id);
+    const readers = crossWorkspaceReaders(file);
+    for (const id of readers) direct.add(id);
     if (
       file.startsWith("docs/burn-check/") ||
       /^\.antiburn\/checks\/[^/]+\.ya?ml$/.test(file)
@@ -371,7 +375,6 @@ export function routeChanges(files) {
       direct.add("engine");
       route.ci_scripts = true;
     } else if (
-      file.startsWith("fixtures/cloud/six-routes/") ||
       file.startsWith("fixtures/cloud/capture-v1/") ||
       file.startsWith("fixtures/cloud/opencode/")
     ) {
@@ -388,7 +391,7 @@ export function routeChanges(files) {
         if (file === "apps/desktop/package.json") route.licenses = true;
         continue;
       }
-      if (workspace === null && crossWorkspaceReaders(file).length > 0) {
+      if (workspace === null && readers.length > 0) {
         continue;
       }
       if (workspace === null || isUnregisteredCrate(file, workspace)) {

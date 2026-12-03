@@ -514,7 +514,9 @@ impl serde_json::ser::Formatter for SafeJson {
         for (index, character) in fragment.char_indices() {
             if terminal_control(character) {
                 writer.write_all(&fragment.as_bytes()[start..index])?;
-                write!(writer, "\\u{:04x}", character as u32)?;
+                for code_unit in character.encode_utf16(&mut [0; 2]) {
+                    write!(writer, "\\u{code_unit:04x}")?;
+                }
                 start = index + character.len_utf8();
             }
         }

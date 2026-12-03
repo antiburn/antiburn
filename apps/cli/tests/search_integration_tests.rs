@@ -679,15 +679,17 @@ fn default_search_output_is_a_text_summary_without_terminal_controls() {
         .unwrap()
         .execute(
             "UPDATE session SET title=?1 WHERE session_id='plain-id'",
-            ["Cafe\u{301} 👩‍💻 Example\x1b[2J\nnext\u{202e}"],
+            ["  Cafe\u{301} ❤️ 👩‍💻 \"C:\\tmp\"\x1b[2J\nnext\u{200b}\u{feff}\u{202e}  "],
         )
         .unwrap();
     let output = fixture.command().arg("plain-id").output().unwrap();
     assert!(output.status.success(), "{:?}", output.stderr);
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.starts_with("1 session (local)\n"));
-    assert!(text.contains("Cafe\u{301} 👩‍💻 Example\\u{1b}[2J\\nnext\\u{202e}"));
-    assert!(!text.contains('\x1b'));
+    assert_eq!(
+        text.lines().nth(1),
+        Some(r#"  Café ❤️ 👩‍💻 \"C:\\tmp\"\u{1b}[2J\nnext\u{200b}\u{feff}\u{202e}  "#)
+    );
 }
 
 #[test]
