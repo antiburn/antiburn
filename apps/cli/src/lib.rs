@@ -181,7 +181,7 @@ async fn run_command(
         }
         #[cfg(feature = "cloud")]
         Command::Members(args) => {
-            let config = load_config(config, debug_terminal).await?;
+            let config = load_config(config.as_deref(), debug_terminal).await?;
             return cloud::members::list(args, &config)
                 .await
                 .map(Response::Workspaces)
