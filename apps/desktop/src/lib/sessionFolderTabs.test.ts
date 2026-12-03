@@ -293,6 +293,15 @@ describe("Team tab", () => {
       sources({ savedFolders: [{ path: "/code/old-api", destination: "ws-acme" }] }),
     )
     expect(result.chosen[0]).toMatchObject({ name: "old-api", missing: true })
+    expect(
+      sessionsTabFolders(
+        team,
+        sources({
+          savedFolders: [{ path: "/code/old-api", destination: "ws-acme" }],
+          discoveryComplete: false,
+        }),
+      ).chosen,
+    ).toEqual([])
   })
 
   it("does not repeat a saved rule that a group already covers", () => {
