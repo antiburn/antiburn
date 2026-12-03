@@ -6,6 +6,7 @@ import { cloudUncapturedAgents, type CloudProjectGroup, type CloudWorkspace } fr
 import {
   environmentKey,
   NATIVE_ENVIRONMENT_KEY,
+  sshHostKey,
   wslDistroKey,
 } from "./presentation/localIdentity"
 import type { LocalRepositoryItem } from "./types/repository"
@@ -180,10 +181,6 @@ function groupEntry(
   }
 }
 
-/** The SSH host of a group, when the group comes from an SSH environment. */
-const sshHost = (environment?: string) =>
-  environment?.startsWith("ssh:") ? environment.slice("ssh:".length) : undefined
-
 /** True when the group is on this Mac, not in WSL or over SSH. */
 const nativeGroup = (group: CloudProjectGroup) =>
   (group.environment ?? NATIVE_ENVIRONMENT_KEY) === NATIVE_ENVIRONMENT_KEY
@@ -210,7 +207,7 @@ export function cantSyncReason(
   const distro = wslDistroKey(group.environment)
   if (distro) return { kind: "wsl", distro: distroLabel(distro) }
   // Discovery never finishes the check for an SSH folder, so a retry cannot help.
-  const host = sshHost(group.environment)
+  const host = sshHostKey(group.environment)
   if (host) return { kind: "ssh", host }
   if (group.discoveryStale || group.groupingComplete === false) return { kind: "check_failed" }
   const agents = cloudUncapturedAgents(group)
@@ -227,6 +224,22 @@ function localRowKey(item: LocalRepositoryItem) {
   if (item.isRepository !== false && item.fullName)
     return `repo:${environment}:${item.fullName.toLowerCase()}`
   return item.repoRoot ? `folder:${environment}:${item.repoRoot}` : `local:${item.key}`
+}
+
+/**
+ * Count each clone root once, with its largest count, then add the counts of
+ * separate clones. Items at one root describe the same clone.
+ */
+function sumPerRoot(
+  items: readonly LocalRepositoryItem[],
+  count: (item: LocalRepositoryItem) => number | null | undefined,
+) {
+  const byRoot = new Map<string, number>()
+  for (const item of items) {
+    const root = item.repoRoot ?? item.key
+    byRoot.set(root, Math.max(byRoot.get(root) ?? 0, count(item) ?? 0))
+  }
+  return [...byRoot.values()].reduce((sum, value) => sum + value, 0)
 }
 
 /** Merge local clones by repository identity, so one repository is one row. */
@@ -255,6 +268,8 @@ function localTab(sources: SessionFolderSources): SessionsTabFolders {
     const scanning = present.filter((item) => item.enabled)
     // Show a scanned clone first, then any present clone.
     const main = scanning[0] ?? present[0] ?? first
+    // A missing repository can have no known path. Its path is then empty on purpose:
+    // the row key identifies the row, and the row offers no path action.
     const path = main.repoRoot ?? main.suspectedPath ?? ""
     const roots = [
       ...new Set([path, ...present.flatMap((item) => item.repoRoot ?? [])].filter(Boolean)),
@@ -262,23 +277,14 @@ function localTab(sources: SessionFolderSources): SessionsTabFolders {
     const groups = first.wslDistro ? [] : roots.flatMap((root) => groupByPath.get(root) ?? [])
     // The row acts on the shown clone, so it takes only that clone's Cloud group.
     const group = first.wslDistro ? undefined : groupByPath.get(path)
-    // Count each clone root once, then add the counts of separate clones.
-    const worktreesByRoot = new Map<string, number>()
-    for (const item of items) {
-      const root = item.repoRoot ?? item.key
-      worktreesByRoot.set(
-        root,
-        Math.max(worktreesByRoot.get(root) ?? 0, item.worktreeCount ?? 0),
-      )
-    }
     const otherPaths = [...roots, ...groups.flatMap((match) => match.memberPaths)]
     const entry: SessionFolderEntry = {
       key,
       name: first.repoName || first.fullName || folderName(path),
       path,
       ...(group && { groupId: group.id }),
-      sessionCount: items.reduce((sum, item) => sum + (item.sessionCount ?? 0), 0),
-      worktreeCount: [...worktreesByRoot.values()].reduce((sum, count) => sum + count, 0),
+      sessionCount: sumPerRoot(items, (item) => item.sessionCount),
+      worktreeCount: sumPerRoot(items, (item) => item.worktreeCount),
       worktreePaths: [...new Set(otherPaths)].filter((other) => other !== path),
       isRepository: first.isRepository !== false,
       ...(first.wslDistro && { wslDistro: first.wslDistro }),
