@@ -47,7 +47,7 @@ export function mergeProjectPage(
   if (next || partial) {
     for (const group of previous?.groups ?? [])
       if (!groupIds.has(group.id))
-        groups.push({ ...group, captureSupported: false, discoveryStale: true })
+        groups.push({ ...group, projects: [], captureSupported: false, discoveryStale: true })
   }
   const order = new Map(previous?.groups.map(({ id }, index) => [id, index]))
   groups.sort((a, b) => (order.get(a.id) ?? order.size) - (order.get(b.id) ?? order.size))
@@ -58,7 +58,7 @@ export function mergeProjectPage(
   return { pages: connected, groups, sources, next, deferred, partial }
 }
 
-/** Keep saved row identities for display. Only replies to the new scan can supply bindings. */
+/** Keep row identity and metadata. Only replies to the new scan can supply bindings. */
 export function startProjectScan(previous?: ProjectPages): ProjectPages {
   return {
     pages: new Map(),

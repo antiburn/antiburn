@@ -38,7 +38,9 @@ export function shouldRecheckCloudFolders({ cloud, projects, ongoing }: CloudVie
       !!(
         projects?.loaded &&
         !projects.hasMore &&
-        (!projects.groups.length || projects.partial)
+        (!projects.groups.length ||
+          projects.partial ||
+          projects.groups.some((group) => group.discoveryStale))
       ))
   )
 }

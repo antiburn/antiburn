@@ -237,7 +237,7 @@ it.each(["same", "changed"] as const)(
       })
       expect(
         session.getSnapshot().projects?.groups[0]?.memberPaths?.includes(oldWorktree),
-      ).toBe(false)
+      ).toBe(true)
       expect(session.getSnapshot().contextRevision).toBeGreaterThan(previousRevision)
       expect(
         await session.changeSettingsFolder(
@@ -289,6 +289,34 @@ it("continues through an empty partial Settings page to its next cursor", async 
       hasMore: false,
       partial: true,
       groups: [{ id: "studio" }, { id: "later" }],
+    })
+  } finally {
+    stop()
+    vi.useRealTimers()
+  }
+})
+
+it("bounds a listing across different cursors and keeps the unfinished page available", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const group = projectGroup()
+  let turns = 0
+  ongoing.groups.mockImplementation(async () => {
+    const cursor = { ...firstCursor, cwd: `/Example/Page-${++turns}` }
+    await new Promise((resolve) => setTimeout(resolve, 5_000))
+    return projectPage([group], cursor)
+  })
+  vi.useFakeTimers()
+  const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.advanceTimersByTimeAsync(119_999)
+    expect(turns).toBe(24)
+    expect(session.getSnapshot().projects?.refreshError).toBeUndefined()
+    await vi.advanceTimersByTimeAsync(30_001)
+    expect(turns).toBe(24)
+    expect(session.getSnapshot().projects).toMatchObject({
+      hasMore: true,
+      refreshError: "Could not check session folders.",
     })
   } finally {
     stop()

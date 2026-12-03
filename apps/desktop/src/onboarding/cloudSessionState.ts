@@ -683,7 +683,7 @@ export function supportedProjectSelections(
   group: DesktopCloudProjectGroup,
   sources: CloudSourceSelection[],
 ): CloudProjectSelection[] {
-  return group.captureSupported && group.groupingComplete
+  return !group.discoveryStale && group.captureSupported && group.groupingComplete
     ? group.projects.filter(
         (project) =>
           group.folderPaths.includes(project.projectPath) &&
@@ -753,6 +753,24 @@ export function projectConfirmationKey(
     group.repositoryWide ? null : [...group.folderPaths].sort(),
     selections.map(exactProjectKey).sort(),
   ])
+}
+
+/** A cached display key does not prove the folder is ready for a write. */
+export function projectProofMatches(
+  projects: CloudViewSnapshot["projects"],
+  id: string,
+  key: string | undefined,
+) {
+  return (
+    !!key &&
+    !!projects?.groups.some(
+      (group) =>
+        group.id === id &&
+        group.captureSupported &&
+        !group.discoveryStale &&
+        group.confirmationKey === key,
+    )
+  )
 }
 
 /** Keep only saved Personal bindings eligible for source recovery. */
@@ -856,7 +874,7 @@ export function projectViewGroups(
       ...(group.repositoryWide && { repositoryWide: true }),
       ...(group.legacyOptOutId && { legacyOptOutId: group.legacyOptOutId }),
       discoveryStale: group.discoveryStale ?? false,
-      sessionCount: group.discoveryStale ? null : group.sessionCount,
+      sessionCount: group.sessionCount,
       captureSupported: selections.length > 0,
       indexedAgents: group.agents,
       confirmationKey: projectConfirmationKey(group, selections),
@@ -879,7 +897,7 @@ export function projectSyncChoices(
     Object.keys(snapshot.teamStatuses ?? {}).length > 0
   const choicesForStart = { ...snapshot.projects?.choices }
   for (const group of snapshot.projects?.groups ?? []) {
-    if (group.discoveryStale) delete choicesForStart[group.id]
+    if (group.discoveryStale) choicesForStart[group.id] = false
     else if (hasSavedProject(group.id) || (explicitOnly && !targets[group.id]))
       choicesForStart[group.id] = false
   }

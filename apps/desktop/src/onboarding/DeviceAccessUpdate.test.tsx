@@ -66,3 +66,26 @@ test("keeps the current connection visible while access is pending or denied", (
   expect(screen.getByRole("status")).toHaveTextContent("Device access did not change.")
   expect(screen.getByRole("button", { name: "Update device access" })).toBeEnabled()
 })
+
+test.each([false, true])("keeps focus with its owner during access approval (%s)", (leave) => {
+  const view = (value: CloudSnapshot, busy: boolean) => (
+    <>
+      <DeviceAccessUpdate value={value} busy={busy} update={vi.fn()} cancel={vi.fn()} />
+      <button type="button">Another setting</button>
+    </>
+  )
+  const { rerender } = render(view(connection, false))
+  const update = screen.getByRole("button", { name: "Update device access" })
+  const other = screen.getByRole("button", { name: "Another setting" })
+  update.focus()
+  fireEvent.click(update)
+  rerender(view(connection, true))
+  expect(update).toHaveFocus()
+  if (leave) {
+    other.focus()
+    window.dispatchEvent(new Event("blur"))
+  }
+  rerender(view({ ...connection, accessUpdate: "waiting" }, false))
+  expect(screen.getByRole("button", { name: "Cancel access update" })).toBe(update)
+  expect(leave ? other : update).toHaveFocus()
+})

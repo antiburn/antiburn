@@ -19,7 +19,7 @@ import {
   cloudUploadStatusUnknown,
   type CloudViewSnapshot,
 } from "./CloudSession"
-import { CloudProjectFolders, orderOnboardingProjectGroups } from "./CloudOnboardingFolders"
+import { CloudProjectFolders } from "./CloudOnboardingFolders"
 import { changeFolderWithFocus } from "./cloudFolderFocus"
 import { cloudCaptureUnsupported, cloudDiscoveryRetryMessage } from "./cloudProjectScope"
 import "./onboarding.css"
@@ -202,7 +202,11 @@ export function CloudOnboarding({
           : {
               ...first,
               editable,
-              ...(!workspaces.some(({ id }) => id === first.id) && { allowedWorkspaceIds: [] }),
+              ...(!workspaces.some(({ id }) => id === first.id) && {
+                allowedWorkspaceIds: [],
+                ...(projects?.workspaces &&
+                  first.label && { label: `${first.label} (unavailable)` }),
+              }),
             },
       )
     }
@@ -237,7 +241,7 @@ export function CloudOnboarding({
       (group) =>
         group.captureSupported || group.previouslyEligible || savedDestinations.has(group.id),
     ) ?? []
-  const selectedProjects = selectableGroups.filter(
+  const selectedProjects = visibleGroups.filter(
     (group) =>
       !savedDestinations.has(group.id) &&
       !editedDestinations.has(group.id) &&
@@ -263,6 +267,10 @@ export function CloudOnboarding({
   ]
   const workspaceUnavailable = selectedWorkspaceIds.some(
     (id) => !workspaces.some((workspace) => workspace.id === id),
+  )
+  const editsNeedProof = [...editedDestinations].some(
+    ([id, target]) =>
+      !!target && !selectableGroups.some((group) => group.id === id && !group.discoveryStale),
   )
   const workspaceNote =
     workspaceUnavailable || editUnavailable
@@ -328,11 +336,16 @@ export function CloudOnboarding({
     (!projects ||
       projects.loading ||
       projects.retrying ||
-      (projects.hasMore && !!projects.paging))
+      (projects.hasMore && !!projects.paging && !projects.refreshError))
   const canRetryFolderCheck =
     !checkingFolders &&
-    (projects?.error || folderInventoryPaused || emptyPartialListing || value.cloud.setupError)
-  const selectableFolders = selectableGroups.length
+    (projects?.error ||
+      projects?.refreshError ||
+      folderInventoryPaused ||
+      emptyPartialListing ||
+      folderUploadCheckFailed ||
+      value.cloud.setupError)
+  const selectableFolders = visibleGroups.length
   const folderStatus = useRef<HTMLSpanElement>(null)
   const [inlineStatusVisible, setInlineStatusVisible] = useState(true)
   const initialCheck = checkingFolders && !visibleGroups.length
@@ -624,17 +637,14 @@ export function CloudOnboarding({
           {projects && (visibleGroups.length > 0 || projectListComplete) ? (
             <CloudProjectFolders
               id={foldersId}
-              groups={orderOnboardingProjectGroups(visibleGroups)}
+              groups={visibleGroups}
               suggestedProjectIds={projects.suggestedProjectIds}
               checkingMore={checkingFolders && !retryMessage}
               onCheckingMoreVisibility={setInlineStatusVisible}
               choices={projects.choices}
               disabled={
                 busy ||
-                (projects.loading && !projects.preview) ||
-                (!projects.loaded && !projects.preview) ||
                 !!projects.scopeInvalid ||
-                !!projects.error ||
                 !!value.cloud.setupError ||
                 !personalDestination
               }
@@ -939,7 +949,7 @@ export function CloudOnboarding({
                         projects.scopeInvalid ||
                         !!projects.error ||
                         (hasFolderEdits
-                          ? editUnavailable
+                          ? editUnavailable || editsNeedProof
                           : needsWorkspaceChoice ||
                             workspaceUnavailable ||
                             selectionNeedsReview ||

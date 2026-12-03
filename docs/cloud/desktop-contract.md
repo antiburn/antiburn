@@ -421,15 +421,19 @@ saved opt-outs take precedence.
 does not approve unseen groups.
 Until confirmation, an existing saved policy stays unchanged.
 
-Settings reads more folder pages in the background. It keeps verified choices
-usable while later pages load or retry. A later page failure does not replace
-verified choices with an error. During a partial refresh, the folder keeps its
-destination picker and saved selection. A folder without verified evidence
-shows **Checking…** or a check error with **Retry**. Before a user can choose
-a new destination, the current scan must verify the folder. A matching page
-cursor from the last scan does not verify it. If folder access changes while
-Desktop reads the pages, Desktop starts again at the first page and checks
-each folder under the new policy. Local scanning does not require Cloud eligibility.
+Settings reads more folder pages in the background. In onboarding and
+Settings, a partial scan keeps existing folders, their destination choices,
+and their last known session counts and worktree details. New confirmed rows
+appear at the end. A folder without a count shows **Checking sessions…**.
+If a check fails, **Retry** is available without replacing the picker.
+
+You can choose a destination during discovery. Before saving an upload
+choice, Desktop checks the current folder identity, source evidence, and
+workspace access. A matching cursor or a cached row cannot grant upload
+permission. A workspace that no longer accepts uploads is unavailable in the
+picker. You can still use other available destinations and local scanning.
+If folder access changes between pages, Desktop starts again at the first
+page under the new policy.
 
 After initial consent, Settings shows the saved folder rules. Turning off a
 group removes its folder or repository rule immediately. Adding a folder does not grant
@@ -493,7 +497,8 @@ background refresh does not block already verified choices in the same scope.
 Listings can return partial results. Desktop checks the standard Pi and Codex
 locations before paging the Claude index and Cursor directories. A provider
 scan gets its own 3-second budget. The interface stops waiting after 30 seconds
-without progress or two minutes in total. A user can retry an unfinished listing.
+without progress on a page or two minutes for the entire listing, even when
+pages keep making progress. You can retry an unfinished listing.
 For Codex and Pi, Settings can show a folder as soon as a native header proves
 its path. The same listing page can continue while the user confirms the folder.
 Confirmation reopens the source and checks the folder evidence. The header does

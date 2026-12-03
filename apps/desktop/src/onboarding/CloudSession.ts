@@ -9,6 +9,7 @@ import {
   type DesktopCloudProjectGroup,
   type CloudOngoingStatus,
   type CloudDestinationBinding,
+  type CloudProjectGroup,
 } from "../lib/cloud"
 import { noteCloudAction, noteCloudScreenViewed } from "../lib/onboardingAnalytics"
 import { advanceFolderMoveScope, createFolderMove } from "./cloudFolderMove"
@@ -25,6 +26,7 @@ import {
   accountViewPatch,
   backfillTarget,
   cloudContextChange,
+  cloudProjectSourceKey,
   cloudUploadStatusUnknown,
   confirmationContextKey,
   confirmsSavedWrite,
@@ -67,6 +69,8 @@ export {
 /** Use the same browser sign-in label in onboarding and Settings. */
 export const cloudGithubSignInLabel = "Sign in with GitHub"
 
+const accountReadTimeout = 30_000
+
 /** Use the same discovery and analytics settings in Sessions and its preloader. */
 export const cloudFolderSessionOptions = { analytics: false, projectMode: "automatic" } as const
 
@@ -99,6 +103,7 @@ export class CloudSession {
   private localToolsEventGeneration = 0
   private localToolsStatusRevision = -1
   private accountRead: AbortController | undefined
+  private signOutRecoveryRead: AbortController | undefined
   private closingGrant: { accountId: string; grantId: CloudSnapshot["grantId"] } | undefined
   private accountActionPending = false
   private otherActionPending = false
@@ -143,6 +148,7 @@ export class CloudSession {
         this.publish({ projects })
       },
       requireDestination: this.requireOnboardingDestination,
+      sortNewGroups: projectMode === "onboarding",
       suggestTeams: () => !!port.ongoing?.previewGroups && onboardingProjectPicker,
     })
     this.projectReader = new CloudProjectReader(port, {
@@ -216,6 +222,7 @@ export class CloudSession {
         this.closingGrant = undefined
         this.projectReader.abort()
         this.accountRead?.abort()
+        this.signOutRecoveryRead?.abort()
         this.workspaceRead?.abort()
         clearTimeout(this.timer)
         document.removeEventListener("visibilitychange", this.visibility)
@@ -293,6 +300,7 @@ export class CloudSession {
       this.closingGrant.grantId === value.grantId
     )
       return
+    this.signOutRecoveryRead?.abort()
     this.revision++
     const previous = this.snapshot.cloud
     const { resetProjects, contextChanged, sourcesChanged } = cloudContextChange(
@@ -427,7 +435,7 @@ export class CloudSession {
     const currentLoad = () =>
       this.active && generation === this.generation && this.accountRead === read
     const accountTimeout = new Error("Cloud account read timed out.")
-    const timeout = setTimeout(() => read.abort(accountTimeout), 30_000)
+    const timeout = setTimeout(() => read.abort(accountTimeout), accountReadTimeout)
     this.publish({
       accountLoading: true,
       ...(this.snapshot.accountReadFailed ? { error: null, accountReadFailed: false } : {}),
@@ -447,8 +455,7 @@ export class CloudSession {
             const previous = this.snapshot.cloud
             // A recovery event cancels backoff even while an account read is pending.
             if (previous.setupError && !value.setupError) this.projectReader.abort()
-            this.receive(value)
-            if (cloudFolderReadChanged(previous, this.snapshot)) void this.loadProjects()
+            this.receiveAccountAndRecheckFolders(previous, value)
           }
         })
         if (!currentLoad()) {
@@ -514,6 +521,12 @@ export class CloudSession {
       (!this.snapshot.projects || projectsAtDispatch === this.snapshot.projects)
     )
       await this.loadProjects()
+  }
+
+  /** Restart discovery when an account event or recovery changes its inputs. */
+  private receiveAccountAndRecheckFolders(previous: CloudSnapshot, value: CloudSnapshot) {
+    this.receive(value)
+    if (cloudFolderReadChanged(previous, this.snapshot)) void this.loadProjects()
   }
   /** Accept only the observed account's policy. No status event grants new consent. */
   private receiveOngoing(status: CloudOngoingStatus, includeTeams = false) {
@@ -609,13 +622,15 @@ export class CloudSession {
     if (
       !binding ||
       !projects ||
-      (!projects.preview && !this.projectReader.canUseChoices) ||
-      !!projects.error ||
+      !this.snapshot.cloud.captureEnabled ||
+      projects.scopeInvalid ||
+      (settings && !this.projectReader.canUseChoices && !group?.previouslyEligible) ||
+      (selected && !target && projects.loading && !projects.preview) ||
       this.accountActionPending ||
       !group ||
       this.hasSavedProject(id, settings) ||
       (selected &&
-        (!group.captureSupported ||
+        ((!group.captureSupported && !group.previouslyEligible) ||
           (target &&
             target !== binding.destinationId &&
             !projects.workspaces?.some(({ id, kind }) => id === target && kind === "team"))))
@@ -825,11 +840,23 @@ export class CloudSession {
     } catch (error) {
       if (this.active && generation === this.generation) {
         if (action === "sign_out" && this.revision === revision) {
-          const account = await this.port.read().catch(() => null)
+          const read = (this.signOutRecoveryRead = new AbortController())
+          const timeout = setTimeout(() => read.abort(), accountReadTimeout)
+          const account = await this.projectReader
+            .request(this.port.read, read.signal)
+            .catch(() => null)
+            .finally(() => {
+              clearTimeout(timeout)
+              if (this.signOutRecoveryRead === read) this.signOutRecoveryRead = undefined
+            })
           if (!this.active || generation !== this.generation) return false
           if (this.revision === revision) {
             this.closingGrant = undefined
-            this.receive(account ?? { ...this.snapshot.cloud, status: "credential_failed" })
+            const previous = this.snapshot.cloud
+            this.receiveAccountAndRecheckFolders(
+              previous,
+              account ?? { ...previous, status: "credential_failed" },
+            )
           }
         }
         this.publish({ error: failureMessage(error) })
@@ -1023,6 +1050,73 @@ export class CloudSession {
       hasSavedProjectPermission(group, policy, true) ? [destination] : [],
     )
   }
+
+  /** Wait for this folder and workspace to be checked. Keep other pages independent. */
+  checkSettingsFolder = async (
+    context: CloudViewSnapshot,
+    displayed: CloudProjectGroup,
+    destination: string,
+  ) => {
+    const scope = this.folderWriteScope(context, false)
+    if (!scope) return
+    const sourceKey = cloudProjectSourceKey(context.cloud)
+    const current = () =>
+      scope.current() && sourceKey === cloudProjectSourceKey(this.snapshot.cloud)
+    const checked = () => {
+      const view = this.snapshot
+      if (
+        !current() ||
+        !this.projectReader.canUseChoices ||
+        cloudUploadStatusUnknown(view.ongoing) ||
+        (destination !== scope.binding.destinationId &&
+          (!view.projects?.workspaces?.some(
+            ({ id, kind }) => id === destination && kind === "team",
+          ) ||
+            teamFoldersToConfirm(view, destination)))
+      )
+        return
+      const groups = view.projects?.groups.filter(
+        (group) =>
+          group.captureSupported &&
+          !group.discoveryStale &&
+          (displayed.confirmationKey
+            ? group.id === displayed.id && group.confirmationKey === displayed.confirmationKey
+            : group.path === displayed.path || group.memberPaths.includes(displayed.path)),
+      )
+      if (groups?.length === 1 && groups[0]) return { context: view, group: groups[0] }
+    }
+    const result = checked()
+    const listing = this.projectReader.currentListing
+    if (result || !listing || !current()) return result
+
+    return new Promise<ReturnType<typeof checked>>((resolve) => {
+      let waiting = true
+      const finish = (result: ReturnType<typeof checked>) => {
+        waiting = false
+        stop()
+        resolve(result)
+      }
+      const stop = this.subscribeSnapshot(() => {
+        const result = checked()
+        if (result || !current()) finish(result)
+      })
+      const waitForListing = (listing: Promise<void>) => {
+        void listing.then(
+          () => {
+            if (!waiting) return
+            const result = checked()
+            const replacement = this.projectReader.currentListing
+            if (!result && replacement && replacement !== listing && current())
+              waitForListing(replacement)
+            else finish(result)
+          },
+          () => finish(undefined),
+        )
+      }
+      waitForListing(listing)
+    })
+  }
+
   /** Check that a folder draft still applies to the saved source routes it displayed. */
   folderEditRoutesMatch = (context: CloudViewSnapshot, id: string) => {
     const group = this.projectDraft.pages?.groups.find((group) => group.id === id)
@@ -1163,9 +1257,11 @@ export class CloudSession {
       !selected.length
     )
       return
-    const groups = projects.groups.filter(
-      (group) => group.captureSupported && choicesForStart[group.id],
-    )
+    const available = new Map(projects.groups.map((group) => [group.id, group]))
+    const groups = (this.projectDraft.pages?.groups ?? []).flatMap(({ id }) => {
+      const group = available.get(id)
+      return group?.captureSupported && choicesForStart[id] ? [group] : []
+    })
     const destinations = [
       ...new Set(groups.map(({ id }) => targets[id] ?? binding.destinationId)),
     ]

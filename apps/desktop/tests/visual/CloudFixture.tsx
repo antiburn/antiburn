@@ -15,6 +15,7 @@ import {
   type DesktopCloudProjectGroup,
 } from "../../src/lib/cloud"
 import type { LocalToolsStatus } from "../../src/lib/ipcPayloads"
+import { holdFolderPage } from "./fakes/folderDiscovery"
 
 /** Build preview-only account/request state; simulated success cannot establish product support. */
 export function cloudFixture(name: string, refreshFolders?: () => void): CloudPort {
@@ -24,6 +25,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
     : "Design Studio"
   const deferFolders = params.has("deferFolders")
   const pausedFolderCheck = name === "native-preview" && params.has("pausedFolderCheck")
+  const folderStability = params.has("folderStability")
   const rollingProgress = params.has("rollingProgress")
   const backgroundProgress = params.has("backgroundProgress")
   const partialSettingsFolders = params.has("partialSettingsFolders")
@@ -386,7 +388,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
       ? {
           workspaces: async () => [
             { id: "synthetic-personal", name: "Personal", kind: "personal" as const },
-            ...(pausedFolderCheck
+            ...(pausedFolderCheck || (folderStability && !document.body.dataset.folderTeamLost)
               ? [{ id: "synthetic-team", name: teamName, kind: "team" as const }]
               : []),
           ],
@@ -526,6 +528,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
         }
       },
       groups: async (_binding, after) => {
+        if (folderStability) return holdFolderPage(after)
         folderReadCount++
         if (deferFolders || partialSettingsFolders || pagedSettingsFolders)
           document.body.dataset.folderReadCalls = String(folderReadCount)
@@ -649,6 +652,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
         return saved
       },
       enable: async (consent) => {
+        if (folderStability) document.body.dataset.folderPolicyWrites = consent.destinationId
         if (firstPersonalSaveFailure) {
           personalSaveCalls += 1
           document.body.dataset.personalSaveCalls = String(personalSaveCalls)

@@ -489,22 +489,30 @@ it("rechecks folder access after a local scan toggle supersedes a pending page",
   const older = deferred<typeof listing>()
   const newer = deferred<typeof listing>()
   ongoing.groups.mockReturnValueOnce(older.promise).mockReturnValueOnce(newer.promise)
+  vi.mocked(confirm).mockResolvedValueOnce(true)
   act(() => {
     void session.retryFolderScope()
   })
   await waitFor(() => expect(ongoing.groups.mock.results.at(-1)?.value).toBe(older.promise))
-  expect(within(picker).getByRole("option", { name: "Personal" })).toBeDisabled()
+  expect(within(picker).getByRole("option", { name: "Personal" })).toBeEnabled()
+  picker.focus()
   fireEvent.change(picker, { target: { value: personalBinding.destinationId } })
-  expect(confirm).not.toHaveBeenCalled()
+  expect(confirm).toHaveBeenCalledOnce()
+  expect(picker).toHaveValue(personalBinding.destinationId)
+  expect(picker).toHaveFocus()
+  expect(ongoing.enable).not.toHaveBeenCalled()
   const scan = screen.getByRole("switch", { name: "Scan Studio locally" })
   fireEvent.click(scan)
   await waitFor(() => expect(scan).not.toBeChecked())
   await act(async () => older.resolve(listing))
   await waitFor(() => expect(ongoing.groups.mock.results.at(-1)?.value).toBe(newer.promise))
-  expect(within(picker).getByRole("option", { name: "Personal" })).toBeDisabled()
+  expect(within(picker).getByRole("option", { name: "Personal" })).toBeEnabled()
+  expect(picker).toHaveValue(personalBinding.destinationId)
+  expect(ongoing.enable).not.toHaveBeenCalled()
   await act(async () => newer.resolve({ ...listing, groups: [], sourceRoots: [] }))
   await screen.findByText("Sync unavailable")
   expect(screen.queryByRole("combobox", { name: studioLabel })).toBeNull()
+  expect(ongoing.enable).not.toHaveBeenCalled()
   expect(ongoing.setProject).not.toHaveBeenCalled()
   unmount()
   stop()
@@ -557,6 +565,8 @@ it("lets a local folder retry an incomplete first check without changing local s
   const scan = screen.getByRole("switch", { name: "Scan Studio locally" })
   const row = within(scan.closest("li")!)
   expect(await row.findByText("Checking…")).toBeVisible()
+  const picker = row.getByRole("combobox", { name: studioLabel })
+  expect(picker).toBeEnabled()
   await act(async () =>
     first.resolve({
       ...listing,
@@ -574,8 +584,8 @@ it("lets a local folder retry an incomplete first check without changing local s
   fireEvent.click(retry)
   expect(scan.closest("li")).toHaveFocus()
   await act(async () => recheck.resolve(listing))
-  const picker = await screen.findByRole("combobox", { name: studioLabel })
   await waitFor(() => expect(picker).toHaveFocus())
+  expect(row.getByRole("combobox", { name: studioLabel })).toBe(picker)
   expect(picker).toBeEnabled()
   expect(ongoing.enable).not.toHaveBeenCalled()
   unmount()
@@ -609,6 +619,10 @@ it("keeps the selected folder and focus across a refresh with missing provider e
   expect(screen.getByRole("combobox", { name: studioLabel })).toBe(menu)
   expect(menu).toHaveFocus()
   expect(menu).toHaveValue(personalBinding.destinationId)
+  const row = within(menu.closest("li")!)
+  expect(row.getByText("Could not check folder.")).toBeVisible()
+  expect(row.getByRole("button", { name: "Retry" })).toBeEnabled()
+  expect(within(menu).getByRole("option", { name: "Personal" })).toBeEnabled()
   expect(ongoing.enable).not.toHaveBeenCalled()
   unmount()
   stop()
@@ -635,7 +649,7 @@ it("does not save a destination when incomplete Git metadata invalidates an open
   await act(async () => approval.resolve(true))
   expect(await screen.findByText("Could not save. Try again.")).toBeVisible()
   const retained = screen.getByRole("combobox", { name: studioLabel })
-  expect(within(retained).getByRole("option", { name: "Personal" })).toBeDisabled()
+  expect(within(retained).getByRole("option", { name: "Personal" })).toBeEnabled()
   expect(ongoing.enable).not.toHaveBeenCalled()
   expect(ongoing.setProject).not.toHaveBeenCalled()
   unmount()
@@ -665,7 +679,7 @@ it("discards a folder reply that arrives after the grant is revoked", async () =
   stop()
 })
 
-it.each([false, true])("pages Pi folders (endless: %s)", async (endless) => {
+it("finds and saves a Pi folder after more than 30 seconds of active discovery", async () => {
   mockCloud(false, false)
   const { port, ongoing } = cloudProjectFixture()
   const source = { sourceKind: "pi_jsonl" as const, path: "/Example/Pi/sessions" }
@@ -694,7 +708,7 @@ it.each([false, true])("pages Pi folders (endless: %s)", async (endless) => {
   port.ongoing!.previewGroups = vi.fn(async () => page)
   let turns = 0
   ongoing.groups.mockImplementation(async () => {
-    if (++turns > 8 && !endless)
+    if (++turns > 8)
       return {
         ...page,
         groups: [studio, late],
@@ -713,15 +727,6 @@ it.each([false, true])("pages Pi folders (endless: %s)", async (endless) => {
   try {
     await act(() => vi.advanceTimersByTimeAsync(7_000))
     expect(screen.getByRole("combobox", { name: studioLabel })).toBeEnabled()
-    if (endless) {
-      await act(() => vi.advanceTimersByTimeAsync(120_000))
-      const stoppedAt = turns
-      expect(stoppedAt).toBeGreaterThan(8)
-      await act(() => vi.advanceTimersByTimeAsync(30_000))
-      expect(turns).toBe(stoppedAt)
-      expect(screen.getByRole("combobox", { name: studioLabel })).toBeEnabled()
-      return
-    }
     await act(() => vi.advanceTimersByTimeAsync(35_000))
     expect(turns).toBe(9)
     expect(session.getSnapshot().projects?.hasMore).toBe(false)
@@ -734,6 +739,51 @@ it.each([false, true])("pages Pi folders (endless: %s)", async (endless) => {
       projects: late.projects,
       projectChoices: { late: true },
     })
+  } finally {
+    unmount()
+    stop()
+    vi.useRealTimers()
+  }
+})
+
+it("stops an advancing folder listing at two minutes and offers retry", async () => {
+  mockCloud(false, false)
+  const { port, ongoing } = cloudProjectFixture()
+  const complete = await ongoing.groups.getMockImplementation()!(personalBinding, null)
+  const page = { ...complete, partial: true, retrySamePage: true, scanAdvanced: true }
+  port.ongoing!.previewGroups = vi.fn(async () => page)
+  let turns = 0
+  ongoing.groups.mockImplementation(async () => {
+    turns++
+    await new Promise((resolve) => setTimeout(resolve, 5_000))
+    return page
+  })
+  vi.useFakeTimers()
+  const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
+  const stop = session.subscribe(() => {})
+  const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
+  try {
+    await act(() => vi.advanceTimersByTimeAsync(119_999))
+    expect(session.getSnapshot().projects?.refreshError).toBeUndefined()
+    expect(turns).toBeGreaterThanOrEqual(23)
+    expect(turns).toBeLessThanOrEqual(25)
+    const picker = screen.getByRole("combobox", { name: studioLabel })
+    picker.focus()
+    await act(() => vi.advanceTimersByTimeAsync(1))
+    const retry = screen.getByRole("button", { name: "Retry folder check" })
+    expect(retry).toBeEnabled()
+    expect(session.getSnapshot().projects?.hasMore).toBe(true)
+    expect(picker).toHaveFocus()
+    expect(picker).toBeEnabled()
+    const stoppedAt = turns
+    await act(() => vi.advanceTimersByTimeAsync(30_000))
+    expect(turns).toBe(stoppedAt)
+
+    ongoing.groups.mockResolvedValue(complete)
+    await act(async () => fireEvent.click(retry))
+    expect(session.getSnapshot().projects?.hasMore).toBe(false)
+    expect(screen.queryByRole("button", { name: "Retry folder check" })).toBeNull()
+    expect(screen.getByRole("combobox", { name: studioLabel })).toBe(picker)
   } finally {
     unmount()
     stop()
@@ -795,13 +845,14 @@ it("shows each confirmed folder choice while saving and only rolls back the fail
       fireEvent.change(picker, { target: { value: personalBinding.destinationId } })
     selectPersonal(studioPicker)
     expect(studioRow.getByRole("status")).toHaveTextContent("Confirming…")
-    expect(studioRow.queryByRole("combobox")).not.toBeInTheDocument()
+    expect(studioRow.getByRole("combobox")).toBe(studioPicker)
+    expect(studioPicker).toHaveValue(personalBinding.destinationId)
     expect(save).not.toHaveBeenCalled()
     expect(otherPicker).toBeEnabled()
 
     await act(async () => studioApproval.resolve(true))
-    expect(studioRow.getByRole("status")).toHaveTextContent("Personal · Saving…")
-    expect(studioRow.queryByRole("combobox")).not.toBeInTheDocument()
+    expect(studioRow.getByRole("status")).toHaveTextContent("Saving…")
+    expect(studioRow.getByRole("combobox")).toBe(studioPicker)
     const more = screen.getByRole("button", { name: "Load more folders" })
     expect(more).toBeEnabled()
     fireEvent.click(more)
@@ -809,18 +860,16 @@ it("shows each confirmed folder choice while saving and only rolls back the fail
       expect(ongoing.groups).toHaveBeenCalledWith(personalBinding, nextCursor),
     )
     selectPersonal(otherPicker)
-    await waitFor(() =>
-      expect(otherRow.getByRole("status")).toHaveTextContent("Personal · Saving…"),
-    )
-    expect(otherRow.queryByRole("combobox")).not.toBeInTheDocument()
+    await waitFor(() => expect(otherRow.getByRole("status")).toHaveTextContent("Saving…"))
+    expect(otherRow.getByRole("combobox")).toBe(otherPicker)
     expect(save).toHaveBeenCalledTimes(2)
 
     await act(async () => otherWrite.resolve())
     expect(otherRow.getByRole("combobox")).toBeEnabled()
     expect(otherRow.getByRole("combobox")).toHaveValue(personalBinding.destinationId)
-    expect(studioRow.queryByRole("combobox")).not.toBeInTheDocument()
+    expect(studioRow.getByRole("combobox")).toBe(studioPicker)
     await act(async () => nextPage.resolve({ ...initialListing, groups: [] }))
-    expect(studioRow.getByRole("status")).toHaveTextContent("Personal · Saving…")
+    expect(studioRow.getByRole("status")).toHaveTextContent("Saving…")
 
     await act(async () => studioWrite.resolve())
     expect(studioRow.getByRole("combobox")).toHaveValue("")
@@ -889,10 +938,9 @@ it("shows the folder is off when a move stops the old rule but cannot save the n
     const row = within(picker.closest("li")!)
     await waitFor(() => expect(picker).toHaveValue(personalBinding.destinationId))
     fireEvent.change(picker, { target: { value: team.id } })
-    await waitFor(() =>
-      expect(row.getByRole("status")).toHaveTextContent(/^Team: Example Team · Saving…$/),
-    )
-    expect(row.queryByRole("combobox")).not.toBeInTheDocument()
+    await waitFor(() => expect(row.getByRole("status")).toHaveTextContent("Saving…"))
+    expect(row.getByRole("combobox")).toBe(picker)
+    expect(picker).toHaveValue(team.id)
     expect(confirm).toHaveBeenCalledWith(
       expect.stringMatching(
         /Sync to Personal will stop\. Existing uploads stay there\.[\s\S]*Upload full sessions[\s\S]*Team owners and admins can read them\./,
@@ -984,9 +1032,7 @@ it("can pause and revoke during a setup error but cannot resume or approve new f
   expect(pause).toBeChecked()
   const savedDestination = screen.getByRole("combobox", { name: studioLabel })
   expect(savedDestination).toHaveValue(personalBinding.destinationId)
-  expect(
-    within(savedDestination).queryByRole("option", { name: "Example Team" }),
-  ).not.toBeInTheDocument()
+  expect(within(savedDestination).getByRole("option", { name: "Example Team" })).toBeDisabled()
   fireEvent.click(pause)
   expect(pause).not.toBeChecked()
   expect(pause).toBeDisabled()
@@ -1115,7 +1161,7 @@ it.each([
       } else {
         await waitFor(() => expect(confirmation).toBeDisabled())
         await waitFor(() =>
-          expect(screen.getByRole("group", { name: "Session folders" })).toHaveFocus(),
+          expect(screen.getByRole("combobox", { name: studioLabel })).toHaveFocus(),
         )
       }
     }
@@ -1157,9 +1203,7 @@ it("retries only the chosen verified Team and only on explicit activation", asyn
   retry.focus()
   fireEvent.click(retry)
   await waitFor(() => expect(retry).not.toBeInTheDocument())
-  await waitFor(() =>
-    expect(screen.getByRole("group", { name: "Session folders" })).toHaveFocus(),
-  )
+  await waitFor(() => expect(screen.getByRole("combobox", { name: studioLabel })).toHaveFocus())
   expect(
     screen.getByRole("button", { name: "Retry saved uploads to Other Team" }),
   ).toBeEnabled()

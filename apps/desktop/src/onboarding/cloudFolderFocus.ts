@@ -9,10 +9,9 @@ export async function changeFolderWithFocus(
   if (!trigger || document.activeElement !== trigger) return change()
 
   const originalRow = trigger.closest<HTMLElement>("[data-cloud-folder]")
-  const folders = document.getElementById(foldersId)
   // Keep focus on the row or section while its retry button is absent.
   const waitingTarget = trigger.hasAttribute("data-folder-retry")
-    ? (originalRow ?? folders)
+    ? (originalRow ?? document.getElementById(foldersId))
     : null
   waitingTarget?.focus({ preventScroll: true })
   let focusMoved = false
@@ -42,18 +41,25 @@ export async function changeFolderWithFocus(
       trigger.focus()
       return
     }
+    const folders = document.getElementById(foldersId)
     const row = originalRow?.isConnected
       ? originalRow
       : Array.from(folders?.querySelectorAll<HTMLElement>("[data-cloud-folder]") ?? []).find(
           (row) => row.dataset.cloudFolder === folderId,
         )
+    const destination = 'select:not(:disabled, [aria-disabled="true"])'
+    const retry = 'button[data-folder-retry]:not(:disabled, [aria-disabled="true"])'
     const control = row?.querySelector<HTMLElement>(
-      'select:not(:disabled), button[data-folder-retry], button[role="switch"]:not(:disabled)',
+      `${destination}, ${retry}, button[role="switch"]:not(:disabled)`,
     )
+    const sectionControl = fallbackControl
+      ? folders?.querySelector<HTMLElement>(fallbackControl)
+      : !row && !folderId
+        ? (folders?.querySelector<HTMLElement>(`[data-cloud-folder] ${destination}`) ??
+          folders?.querySelector<HTMLElement>(retry))
+        : null
     const target =
-      control ??
-      (fallbackControl ? folders?.querySelector<HTMLElement>(fallbackControl) : null) ??
-      (waitingTarget?.isConnected ? waitingTarget : folders)
+      control ?? sectionControl ?? (waitingTarget?.isConnected ? waitingTarget : folders)
     target?.focus()
   } finally {
     document.removeEventListener("focusin", onFocus)

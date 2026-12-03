@@ -107,6 +107,11 @@ export class CloudProjectReader {
     return !!this.read && !this.read.signal.aborted
   }
 
+  /** Wait for the current listing to end without starting another one. */
+  get currentListing() {
+    return this.pagesRead
+  }
+
   private scopeKey(binding: CloudDestinationBinding) {
     const { cloud } = this.observer.getSnapshot()
     return JSON.stringify([
@@ -167,9 +172,9 @@ export class CloudProjectReader {
           .projects?.groups.map((group) => [group.id, group.sessionCount]),
       )
       groups = groups.map((group) => {
-        if (group.discoveryStale && !awaitingFirstPage) return group
-        const available = !this.observer.automaticPaging && group.sessionCount
-        return { ...group, sessionCount: counts.get(group.id) ?? (available || null) }
+        const count =
+          group.discoveryStale || !this.observer.automaticPaging ? group.sessionCount : null
+        return { ...group, sessionCount: counts.get(group.id) ?? count }
       })
     }
     const hasMore =
@@ -285,13 +290,14 @@ export class CloudProjectReader {
     return read
   }
 
-  /** Follow Settings cursors in order. Each page keeps its own timeout and retry limit. */
+  /** Bound the whole listing to two minutes. Each page has its own idle timeout. */
   private async readProjectPages(
     more: boolean,
     retryInBackground: boolean,
     generation: number,
   ) {
-    let loaded = await this.readProjects(more, retryInBackground)
+    const listingDeadline = performance.now() + folderListingTimeout
+    let loaded = await this.readProjects(more, retryInBackground, listingDeadline)
     while (
       loaded &&
       generation === this.generation &&
@@ -305,7 +311,7 @@ export class CloudProjectReader {
         this.observer.publishProjects({ ...projects, refreshError: folderReadError })
         return
       }
-      loaded = await this.readProjects(true, retryInBackground)
+      loaded = await this.readProjects(true, retryInBackground, listingDeadline)
     }
   }
 
@@ -330,7 +336,11 @@ export class CloudProjectReader {
   }
 
   /** Verify the first page's scope. Later pages keep that scope until an event cancels it. */
-  private async readProjects(more: boolean, retryInBackground: boolean) {
+  private async readProjects(
+    more: boolean,
+    retryInBackground: boolean,
+    listingDeadline: number,
+  ) {
     const { observer } = this
     const port = this.port.ongoing
     const binding = projectBinding(observer.getSnapshot().cloud, !more)
@@ -343,18 +353,22 @@ export class CloudProjectReader {
     )
       return
     if (!port || !binding) return
+    const remaining = listingDeadline - performance.now()
+    if (remaining <= 0) {
+      if (existing) observer.publishProjects({ ...existing, refreshError: folderReadError })
+      return
+    }
     const usableChoices = this.canUseChoices
     const read = (this.read = new AbortController())
     const { signal } = read
     const timeoutError = new Error(folderReadError)
-    const listingDeadline = performance.now() + folderListingTimeout
     let idleDeadline = performance.now() + folderReadTimeout
     const expire = () => {
       const remaining = Math.min(idleDeadline, listingDeadline) - performance.now()
       if (remaining > 0) timeout = setTimeout(expire, Math.ceil(remaining))
       else read.abort(timeoutError)
     }
-    let timeout = setTimeout(expire, folderReadTimeout)
+    let timeout = setTimeout(expire, Math.min(folderReadTimeout, Math.ceil(remaining)))
     const retryDeadline = new AbortController()
     signal.addEventListener("abort", () => retryDeadline.abort(signal.reason), { once: true })
     const retrySignal = retryDeadline.signal
@@ -446,7 +460,11 @@ export class CloudProjectReader {
         observer.publishGroups(pages, workspaces, state)
       } else if (!usableChoices && !foregroundExpired) {
         this.pageScope = undefined
-        observer.publishGroups(pages, undefined, "provisional")
+        observer.publishGroups(
+          pages,
+          observer.getSnapshot().projects?.workspaces,
+          "provisional",
+        )
       }
     }
     const readPolicyPage = async (admissionSignal: AbortSignal) => {
@@ -566,12 +584,11 @@ export class CloudProjectReader {
         if (preview) {
           const early = await preview
           if (!current()) return
-          if (!retrySignal.aborted && early?.groups.length)
-            observer.publishGroups(
-              mergeProjectPage(undefined, null, early),
-              workspaces,
-              "preview",
-            )
+          if (!retrySignal.aborted && early?.groups.length) {
+            const previewPage = mergeProjectPage(undefined, null, early)
+            observer.publishGroups(previewPage, workspaces, "preview")
+            latest = startProjectScan(previewPage)
+          }
         }
       }
       page ??= readPage()

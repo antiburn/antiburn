@@ -1425,7 +1425,9 @@ for (const theme of ["light", "dark"] as const) {
         await expect(page.getByRole("combobox", { name: /Sync destination for/ })).toHaveCount(
           2,
         )
-        await expect(page.getByRole("group", { name: "Cloud project folders" })).toBeFocused()
+        await expect(
+          page.getByRole("combobox", { name: /Sync destination for/ }).first(),
+        ).toBeFocused()
         await expect(page.getByRole("button", { name: "Start syncing" })).toBeDisabled()
         await choosePersonalForAllFolders(page)
         await expect(page.getByRole("button", { name: "Start syncing" })).toBeEnabled()
