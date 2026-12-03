@@ -182,6 +182,28 @@ describe("Local tab", () => {
     })
   })
 
+  it("leaves the group off when only another clone has one, and adds worktree counts", () => {
+    const result = sessionsTabFolders(
+      local,
+      sources({
+        local: [
+          repo("app", { key: "a", repoRoot: "/other/app", enabled: false, worktreeCount: 1 }),
+          repo("app", { key: "b", repoRoot: "/code/app", worktreeCount: 1 }),
+          repo("app", { key: "c", repoRoot: "/code/app", worktreeCount: 1 }),
+        ],
+        groups: [
+          group("other-app", { path: "/other/app", memberPaths: ["/other/app", "/wt/other"] }),
+        ],
+      }),
+    )
+    expect(result.chosen[0]?.groupId).toBeUndefined()
+    expect(result.chosen[0]).toMatchObject({
+      path: "/code/app",
+      worktreeCount: 2,
+      worktreePaths: ["/other/app", "/wt/other"],
+    })
+  })
+
   it("shows a repository with no clone on this Mac as missing", () => {
     const result = sessionsTabFolders(
       local,
