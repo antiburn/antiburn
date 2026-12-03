@@ -1116,6 +1116,18 @@ impl Runner {
         }
     }
 
+    fn release_waiting_inventory(&mut self) {
+        self.waiting_inventory = None;
+    }
+
+    /// End a turn when the account or policy can no longer admit uploads.
+    /// A skipped turn leaves the scan in place so the same job can resume.
+    fn stop_turn(&mut self, state: State) -> Result<(), String> {
+        self.state = state;
+        self.release_waiting_inventory();
+        Ok(())
+    }
+
     /// Reconcile receipts locally even after logout. Network and source work
     /// still require the current account and an exact destination policy.
     fn turn(
@@ -1133,7 +1145,8 @@ impl Runner {
             .cloud_device_upload_enabled()
             .map_err(|_| "Could not read Cloud upload controls.")?;
         if !device_enabled {
-            self.waiting_inventory = None;
+            // The saved switch stops the scan before receipt or auth work runs.
+            self.release_waiting_inventory();
         }
         let entries = host
             .spool()?
@@ -1220,12 +1233,10 @@ impl Runner {
         }
         cache.begin_scan();
         let Some(session) = session else {
-            self.state = State::ReauthRequired;
-            self.waiting_inventory = None;
             self.candidates.clear();
             self.discovery_cursor = None;
             self.next_reconcile = None;
-            return Ok(());
+            return self.stop_turn(State::ReauthRequired);
         };
         let (destination, generation) = self
             .team
@@ -1242,22 +1253,18 @@ impl Runner {
             )
             .map_err(|_| "Could not read Cloud sync consent.")?
         else {
-            self.state = State::ConsentRequired;
-            self.waiting_inventory = None;
             self.candidates.clear();
             self.discovery_cursor = None;
             self.next_reconcile = None;
             self.next_reservation = None;
-            return Ok(());
+            return self.stop_turn(State::ConsentRequired);
         };
         if generation != policy.membership_generation.as_deref()
             || policy.is_team() != generation.is_some()
             || policy.team_grant_id.is_some()
         {
-            self.state = State::Fenced;
-            self.waiting_inventory = None;
             self.candidates.clear();
-            return Ok(());
+            return self.stop_turn(State::Fenced);
         }
         let policy = repository_policy::try_migration(
             store,
@@ -1266,16 +1273,16 @@ impl Runner {
             current,
         );
         if policy.paused || !current() {
-            self.state = State::Paused;
             self.candidates.clear();
             self.discovery_cursor = None;
-            if policy.paused {
-                self.waiting_inventory = None;
-                self.backfill_revision = None;
-                self.backfill_page = false;
-            }
             self.next_reconcile = None;
             self.next_reservation = None;
+            if policy.paused {
+                self.backfill_revision = None;
+                self.backfill_page = false;
+                return self.stop_turn(State::Paused);
+            }
+            self.state = State::Paused;
             return Ok(());
         }
         let path_policy = store
@@ -1323,8 +1330,7 @@ impl Runner {
                 .reservation_retry_at
                 .is_some_and(|deadline| deadline <= now())
         };
-        // A skipped turn leaves the scan in place. Once the policy and jobs are
-        // known, release the scan if its job is no longer allowed or due.
+        // Release the scan if its saved job is no longer allowed or due.
         self.waiting_inventory = self.waiting_inventory.take().filter(|(owner, _)| {
             jobs.iter().any(|job| {
                 job.identity.capture_id == *owner && waiting_is_due(job) && job.allowed(&policy)
