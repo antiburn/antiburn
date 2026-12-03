@@ -126,6 +126,16 @@ describe("Local tab", () => {
     expect(result.chosen[0]).toMatchObject({ name: "gone", missing: true, canOpen: false })
   })
 
+  it("drops a missing repository that the user turned off", () => {
+    const result = sessionsTabFolders(
+      local,
+      sources({
+        local: [repo("old", { status: "not_cloned", repoRoot: null, enabled: false })],
+      }),
+    )
+    expect(result).toEqual({ chosen: [], suggested: [], cantSync: [] })
+  })
+
   it("hides non-repository folders until the user includes them", () => {
     const notes = repo("notes", { isRepository: false })
     expect(sessionsTabFolders(local, sources({ local: [notes] })).chosen).toEqual([])
@@ -260,6 +270,21 @@ describe("Team tab", () => {
     ])
   })
 
+  it("never suggests a WSL folder and keeps the local distribution name", () => {
+    const groups = [group("wsl", { githubOrganization: "AcmeCo", environment: "wsl:ubuntu" })]
+    const result = sessionsTabFolders(
+      team,
+      sources({ groups, local: [repo("wsl", { wslDistro: "Ubuntu" })] }),
+    )
+    expect(result.suggested).toEqual([])
+    expect(result.cantSync).toEqual([
+      expect.objectContaining({
+        entry: expect.objectContaining({ wslDistro: "Ubuntu" }),
+        reason: { kind: "wsl", distro: "Ubuntu" },
+      }),
+    ])
+  })
+
   it("leaves folders with no sessions out of the can't-sync list", () => {
     const groups = [group("empty", { captureSupported: false, sessionCount: 0 })]
     expect(sessionsTabFolders(team, sources({ groups })).cantSync).toEqual([])
@@ -297,6 +322,15 @@ describe("cantSyncReason", () => {
     expect(
       cantSyncReason(group("w", { captureSupported: false, environment: "wsl:ubuntu" })),
     ).toEqual({ kind: "wsl", distro: "ubuntu" })
+  })
+
+  it("treats native and SSH environments as not WSL", () => {
+    expect(
+      cantSyncReason(group("n", { captureSupported: false, environment: "native" })),
+    ).toEqual({ kind: "no_eligible_sessions" })
+    expect(
+      cantSyncReason(group("s", { captureSupported: false, environment: "ssh:box" })),
+    ).toEqual({ kind: "no_eligible_sessions" })
   })
 
   it("asks for a retry when the check did not finish", () => {

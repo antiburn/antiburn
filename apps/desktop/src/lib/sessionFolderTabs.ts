@@ -2,7 +2,8 @@
  * Pure view model for the Sessions tabs (Local, Personal, each Team).
  * A suggestion is not a choice. Callers get consent (Sync now) before they save.
  */
-import type { CloudProjectGroup, CloudWorkspace } from "./cloud"
+import { cloudCaptureAgents, type CloudProjectGroup, type CloudWorkspace } from "./cloud"
+import { environmentKey, wslDistroKey } from "./presentation/localIdentity"
 import type { LocalRepositoryItem } from "./types/repository"
 
 /** The tab kinds. Local reads sessions on this Mac. The other kinds upload. */
@@ -19,15 +20,6 @@ export interface SessionsTab {
   label: string
   workspace?: CloudWorkspace
 }
-
-/** Agent slugs whose sessions Cloud can capture. Keep in step with `CloudSourceKind`. */
-const cloudAgents: ReadonlySet<string> = new Set([
-  "claude-code",
-  "codex",
-  "cursor",
-  "opencode",
-  "pi",
-])
 
 /**
  * Build the tabs in display order: Local, Personal, then teams by name.
@@ -137,8 +129,18 @@ const byCountThenName = (a: SessionFolderEntry, b: SessionFolderEntry) =>
 
 const folderName = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path
 
-/** Desktop names WSL environments `wsl:<distro>`. */
-const distroName = (environment: string) => environment.replace(/^wsl:/, "")
+/** Turn a lowercase WSL distribution key into a display name. */
+type DistroLabel = (key: string) => string
+
+/** Use the original capitalization from local clones. Fall back to the key. */
+function distroLabels(local: readonly LocalRepositoryItem[]): DistroLabel {
+  const names = new Map<string, string>()
+  for (const { wslDistro } of local) {
+    const key = wslDistro && wslDistroKey(environmentKey(wslDistro))
+    if (key && wslDistro) names.set(key, wslDistro)
+  }
+  return (key) => names.get(key) ?? key
+}
 
 const sameOwner = (a: string | undefined, b: string | undefined) =>
   !!a && !!b && a.toLowerCase() === b.toLowerCase()
@@ -147,7 +149,9 @@ function groupEntry(
   group: CloudProjectGroup,
   otherDestinations: readonly string[],
   staged: boolean,
+  distroLabel: DistroLabel,
 ): SessionFolderEntry {
+  const distro = wslDistroKey(group.environment)
   return {
     key: `cloud:${group.id}`,
     name: group.name,
@@ -158,7 +162,7 @@ function groupEntry(
     worktreePaths: group.memberPaths.filter((path) => path !== group.path),
     ...(group.githubOrganization && { githubOrganization: group.githubOrganization }),
     isRepository: group.isRepository !== false,
-    ...(group.environment && { wslDistro: distroName(group.environment) }),
+    ...(distro && { wslDistro: distroLabel(distro) }),
     missing: false,
     partlyScanned: false,
     otherDestinations,
@@ -167,17 +171,26 @@ function groupEntry(
   }
 }
 
-/** True when discovery verified that Cloud can capture this group now. */
+/** True when discovery verified that Cloud can capture this group now. Cloud never captures WSL. */
 function cloudGroupEligible(group: CloudProjectGroup) {
-  return !!group.captureSupported && !group.discoveryStale && group.groupingComplete !== false
+  return (
+    !!group.captureSupported &&
+    !group.discoveryStale &&
+    group.groupingComplete !== false &&
+    !wslDistroKey(group.environment)
+  )
 }
 
 /** Give the most specific reason why an ineligible group cannot sync. */
-export function cantSyncReason(group: CloudProjectGroup): CantSyncReason {
-  if (group.environment) return { kind: "wsl", distro: distroName(group.environment) }
+export function cantSyncReason(
+  group: CloudProjectGroup,
+  distroLabel: DistroLabel = (key) => key,
+): CantSyncReason {
+  const distro = wslDistroKey(group.environment)
+  if (distro) return { kind: "wsl", distro: distroLabel(distro) }
   if (group.discoveryStale || group.groupingComplete === false) return { kind: "check_failed" }
   const agents = group.indexedAgents ?? []
-  if (agents.length && agents.every((agent) => !cloudAgents.has(agent)))
+  if (agents.length && agents.every((agent) => !cloudCaptureAgents.has(agent)))
     return { kind: "agents", agents }
   return { kind: "no_eligible_sessions" }
 }
@@ -219,6 +232,8 @@ function localTab(sources: SessionFolderSources): SessionsTabFolders {
       staged: false,
       canOpen: present.length > 0 && !first.wslDistro,
     }
+    // A missing repository that the user turned off is neither watched nor suggested.
+    if (entry.missing && !items.some((item) => item.enabled)) continue
     if (entry.missing || scanning.length > 0) chosen.push(entry)
     else suggested.push(entry)
   }
@@ -260,6 +275,7 @@ function cloudTab(tab: SessionsTab, sources: SessionFolderSources): SessionsTabF
   const suggested: SessionFolderEntry[] = []
   const cantSync: CantSyncEntry[] = []
   const coveredPaths = new Set<string>()
+  const distroLabel = distroLabels(sources.local)
   for (const group of sources.groups) {
     const saved = sources.destinations(group.id)
     const stagedTo = sources.staged.get(group.id)
@@ -269,18 +285,26 @@ function cloudTab(tab: SessionsTab, sources: SessionFolderSources): SessionsTabF
     const movingAway = stagedTo !== undefined && stagedTo !== destination
     if ((savedHere && !movingAway) || stagedTo === destination) {
       const others = saved.filter((id) => id !== destination)
-      chosen.push(groupEntry(group, others, stagedTo === destination && !savedHere))
+      chosen.push(
+        groupEntry(group, others, stagedTo === destination && !savedHere, distroLabel),
+      )
       continue
     }
     if (saved.length || stagedTo !== undefined) continue
     // Keep WSL and unchecked groups. Their Git check can fail, and they need a can't-sync reason.
     const needsReason =
-      !!group.environment || !!group.discoveryStale || group.groupingComplete === false
+      !!wslDistroKey(group.environment) ||
+      !!group.discoveryStale ||
+      group.groupingComplete === false
     if (!sources.includeNonRepoFolders && group.isRepository === false && !needsReason) continue
     if (cloudGroupEligible(group)) {
-      if (suggests(tab, group, sources.login)) suggested.push(groupEntry(group, [], false))
+      if (suggests(tab, group, sources.login))
+        suggested.push(groupEntry(group, [], false, distroLabel))
     } else if (sources.discoveryComplete && (group.sessionCount ?? 0) > 0) {
-      cantSync.push({ entry: groupEntry(group, [], false), reason: cantSyncReason(group) })
+      cantSync.push({
+        entry: groupEntry(group, [], false, distroLabel),
+        reason: cantSyncReason(group, distroLabel),
+      })
     }
   }
   for (const rule of sources.savedFolders) {
