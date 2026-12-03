@@ -51,7 +51,18 @@ const cloudSourceAgents: Record<CloudSourceKind, string> = {
   cursor_ide_composer: "cursor",
 }
 /** Agent slugs whose sessions Cloud can capture. */
-export const cloudCaptureAgents: ReadonlySet<string> = new Set(Object.values(cloudSourceAgents))
+const cloudCaptureAgents: ReadonlySet<string> = new Set(Object.values(cloudSourceAgents))
+
+/**
+ * Give the group's indexed agents when Cloud can capture none of them. Give undefined
+ * when there are no indexed agents or when Cloud can capture one of them.
+ */
+export function cloudUncapturedAgents(group: CloudProjectGroup): readonly string[] | undefined {
+  const agents = group.indexedAgents ?? []
+  return agents.length && agents.every((agent) => !cloudCaptureAgents.has(agent))
+    ? agents
+    : undefined
+}
 /** Renderer display data from desktop project/CWD evidence, not a provider source.
  * Desktop code owns grouping, path identity, distinct-session counts, and worktree
  * membership. Include all current path members, including external worktrees and
@@ -95,8 +106,7 @@ export function cloudFolderLocalOnlyReason(group: CloudProjectGroup) {
     !group.captureSupported &&
     !group.discoveryStale &&
     group.groupingComplete &&
-    group.indexedAgents?.length &&
-    group.indexedAgents.every((agent) => agent === "antigravity")
+    cloudUncapturedAgents(group)?.every((agent) => agent === "antigravity")
   ) {
     return "Antiburn can scan Antigravity sessions locally. Cloud sync for Antigravity is unavailable."
   }

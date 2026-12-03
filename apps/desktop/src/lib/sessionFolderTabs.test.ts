@@ -182,6 +182,27 @@ describe("Local tab", () => {
     })
   })
 
+  it("matches a row to a repository-wide group through its member paths", () => {
+    const result = sessionsTabFolders(
+      local,
+      sources({
+        local: [repo("app")],
+        groups: [
+          group("app-wide", {
+            path: "/other/app",
+            repositoryWide: true,
+            memberPaths: ["/other/app", "/code/app", "/wt/app"],
+          }),
+        ],
+      }),
+    )
+    expect(result.chosen[0]).toMatchObject({
+      path: "/code/app",
+      groupId: "app-wide",
+      worktreePaths: ["/other/app", "/wt/app"],
+    })
+  })
+
   it("leaves the group off when only another clone has one, and adds worktree counts", () => {
     const result = sessionsTabFolders(
       local,
@@ -336,6 +357,17 @@ describe("Team tab", () => {
       }),
     )
     expect(result.chosen).toEqual([])
+  })
+
+  it("shows a saved rule as missing when only an SSH group has its path", () => {
+    const result = sessionsTabFolders(
+      team,
+      sources({
+        groups: [group("api", { environment: "ssh:box", groupingComplete: false })],
+        savedFolders: [{ path: "/code/api", destination: "ws-acme" }],
+      }),
+    )
+    expect(result.chosen[0]).toMatchObject({ path: "/code/api", missing: true })
   })
 
   it("does not repeat a saved rule that a group already covers", () => {
