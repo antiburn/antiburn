@@ -12,6 +12,10 @@ import {
 const personal = { id: "synthetic-personal", name: "Personal", kind: "personal" } as const
 const team = { id: "synthetic-team", name: "Example Team", kind: "team" } as const
 
+function projectFoldersRegion() {
+  return within(screen.getByRole("region", { name: "Project folders" }))
+}
+
 async function choosePersonalDestination() {
   const destination = await screen.findByRole<HTMLSelectElement>("combobox", {
     name: /Sync destination for Studio/,
@@ -148,7 +152,7 @@ it.each([false, true])(
     const destination = await screen.findByRole("combobox", {
       name: "Sync destination for Studio: /Example/Studio",
     })
-    const folders = within(screen.getByRole("region", { name: "Project folders" }))
+    const folders = projectFoldersRegion()
     expect(folders.getByText("Checking folders…")).toBeVisible()
     fireEvent.change(destination, { target: { value: team.id } })
     expect(destination).toHaveValue(team.id)
@@ -597,7 +601,7 @@ it("keeps Start disabled while workspace availability is loading or missing", as
   const provisional = await screen.findByRole("combobox", {
     name: /Sync destination for Studio/,
   })
-  const folders = within(screen.getByRole("region", { name: "Project folders" }))
+  const folders = projectFoldersRegion()
   expect(await folders.findByText("Checking folders…")).toBeVisible()
   const start = screen.getByRole("button", { name: "Start syncing" })
   expect(start).toBeDisabled()
@@ -1280,7 +1284,7 @@ it("automatically finishes additional native discovery batches", async () => {
       <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
     )
     await act(() => vi.advanceTimersByTimeAsync(7_100))
-    const folders = within(screen.getByRole("region", { name: "Project folders" }))
+    const folders = projectFoldersRegion()
     expect(folders.getByText("Checking folders…")).toBeVisible()
     expect(screen.getByText("7 sessions")).toBeVisible()
     expect(screen.getByText("1 found")).toBeVisible()
@@ -1360,7 +1364,7 @@ it.each([
       )
       await act(() => vi.advanceTimersByTimeAsync(7_100))
       expect(finishBatch).toBeTypeOf("function")
-      const folders = within(screen.getByRole("region", { name: "Project folders" }))
+      const folders = projectFoldersRegion()
       expect(folders.getByText("Checking folders…")).toBeVisible()
       const destination = screen.getByRole("combobox", { name: /Sync destination for Studio/ })
       const start = screen.getByRole("button", { name: "Start syncing" })
