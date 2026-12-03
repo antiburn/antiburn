@@ -1,6 +1,10 @@
 //! Find project-only session sources in the provider roots used by local discovery.
 //! The capture library validates native ownership before reading payload.
 
+pub(super) mod tree_scan;
+
+pub(super) use tree_scan::TreeScan;
+
 use crate::store::cloud_capture::{SourceKind, SourceSelection};
 use antiburn_cloud_capture::{Candidate, Error, Limits, reopen_codex, reopen_pi};
 #[cfg(unix)]
@@ -12,7 +16,6 @@ use antiburn_local::discovery::agents::cursor::DISK_CURSOR;
 use antiburn_local::discovery::{
     AgentExplorer,
     agents::{codex::CodexExplorer, omp::OmpExplorer, pi::PiExplorer},
-    home_dir,
 };
 use std::{
     collections::BTreeMap,
@@ -21,18 +24,15 @@ use std::{
 
 /// Reuse local provider root selection, including supported environment overrides.
 /// An OMP root cannot be selected as Pi even if both adapters name it.
-pub(super) fn roots() -> (Vec<SourceSelection>, bool) {
-    let Some(home) = home_dir() else {
-        return (Vec::new(), false);
-    };
+pub(super) fn standard_roots(home: &Path) -> Vec<SourceSelection> {
     let omp = OmpExplorer
-        .watch_roots(&home)
+        .watch_roots(home)
         .into_iter()
         .filter_map(|root| root.path.canonicalize().ok())
         .collect::<Vec<_>>();
-    let roots: Vec<_> = [
-        (SourceKind::CodexJsonl, CodexExplorer.watch_roots(&home)),
-        (SourceKind::PiJsonl, PiExplorer.watch_roots(&home)),
+    [
+        (SourceKind::CodexJsonl, CodexExplorer.watch_roots(home)),
+        (SourceKind::PiJsonl, PiExplorer.watch_roots(home)),
     ]
     .into_iter()
     .flat_map(|(source_kind, roots)| {
@@ -56,80 +56,117 @@ pub(super) fn roots() -> (Vec<SourceSelection>, bool) {
             }
         })
     })
-    .collect();
-    #[cfg(unix)]
-    {
-        let (cursor, partial) = cursor_roots(&home);
-        (roots.into_iter().chain(cursor).collect(), partial)
-    }
-    #[cfg(not(unix))]
-    (roots, false)
+    .collect()
 }
 
-/// List exact Cursor storage roots without probing session bodies or decoding project paths.
-#[cfg(unix)]
-fn cursor_roots(home: &Path) -> (Vec<SourceSelection>, bool) {
-    let paths = DISK_CURSOR.surface_paths(home);
-    let limit = Limits::default().discovery_entries;
-    let mut roots = Vec::new();
-    let mut partial = false;
-    for (source_kind, roots_for_kind) in [
-        (SourceKind::CursorIdeComposer, paths.ide_desktop),
-        (SourceKind::CursorCliAgentJsonl, paths.cli),
-    ] {
-        for parent in roots_for_kind {
-            if source_kind == SourceKind::CursorCliAgentJsonl
-                && parent.file_name().is_none_or(|name| name != "projects")
-            {
-                continue;
+fn cursor_parents(home: &Path) -> Vec<(SourceKind, PathBuf)> {
+    #[cfg(unix)]
+    {
+        let paths = DISK_CURSOR.surface_paths(home);
+        paths
+            .ide_desktop
+            .into_iter()
+            .map(|p| (SourceKind::CursorIdeComposer, p))
+            .chain(
+                paths
+                    .cli
+                    .into_iter()
+                    .filter(|p| p.ends_with("projects"))
+                    .map(|p| (SourceKind::CursorCliAgentJsonl, p)),
+            )
+            .collect()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = home;
+        Vec::new()
+    }
+}
+
+fn cursor_root(kind: SourceKind, directory: &Path) -> Option<SourceSelection> {
+    let path = if kind == SourceKind::CursorCliAgentJsonl {
+        directory.join("agent-transcripts")
+    } else {
+        if !directory.join("workspace.json").is_file() || !directory.join("state.vscdb").is_file() {
+            return None;
+        }
+        directory.to_owned()
+    };
+    (path.is_dir() && path.canonicalize().ok().as_deref() == Some(&path)).then_some(
+        SourceSelection {
+            source_kind: kind,
+            path: path.to_str()?.into(),
+        },
+    )
+}
+
+/// Check one requested root without listing unrelated Cursor workspaces.
+pub(super) fn is_default_root(home: &Path, root: &SourceSelection) -> bool {
+    if root.source_kind.is_codex_or_pi() {
+        return standard_roots(home).contains(root);
+    }
+    let path = Path::new(&root.path);
+    let directory = if root.source_kind == SourceKind::CursorCliAgentJsonl {
+        path.parent()
+    } else {
+        Some(path)
+    };
+    directory.is_some_and(|dir| {
+        cursor_parents(home).into_iter().any(|(kind, parent)| {
+            kind == root.source_kind
+                && dir.parent() == Some(&parent)
+                && cursor_root(kind, dir).as_ref() == Some(root)
+        })
+    })
+}
+
+#[derive(Default)]
+pub(super) struct CursorRoots {
+    parents: std::collections::VecDeque<(SourceKind, PathBuf)>,
+    entries: Option<(SourceKind, std::fs::ReadDir)>,
+    pub(super) roots: Vec<SourceSelection>,
+    pub(super) partial: bool,
+}
+
+impl CursorRoots {
+    pub(super) fn new(home: Option<&Path>) -> Self {
+        Self {
+            parents: home.map(cursor_parents).unwrap_or_default().into(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn complete(&self) -> bool {
+        self.entries.is_none() && self.parents.is_empty()
+    }
+
+    /// Keep the next unread entry between listing turns; a directory error leaves coverage partial.
+    pub(super) fn advance(&mut self, scanning: &dyn Fn() -> bool) -> bool {
+        let mut advanced = false;
+        for _ in 0..128 {
+            if self.complete() || !scanning() {
+                break;
             }
-            let children = match std::fs::read_dir(&parent) {
-                Ok(children) => children,
-                Err(error) => {
-                    partial |= error.kind() != std::io::ErrorKind::NotFound;
-                    continue;
+            advanced = true;
+            if let Some((kind, entries)) = &mut self.entries {
+                match entries.next() {
+                    Some(Ok(entry)) => match entry.file_type() {
+                        Ok(t) if t.is_dir() => self.roots.extend(cursor_root(*kind, &entry.path())),
+                        Ok(_) => (),
+                        Err(_) => self.partial = true,
+                    },
+                    Some(Err(_)) => self.partial = true,
+                    None => self.entries = None,
                 }
-            };
-            for (index, entry) in children.take(limit + 1).enumerate() {
-                if index == limit {
-                    partial = true;
-                    break;
-                }
-                let Ok(entry) = entry else {
-                    partial = true;
-                    continue;
-                };
-                match entry.file_type() {
-                    Ok(kind) if kind.is_dir() => {}
-                    Ok(_) => continue,
-                    Err(_) => {
-                        partial = true;
-                        continue;
-                    }
-                }
-                let path = if source_kind == SourceKind::CursorCliAgentJsonl {
-                    entry.path().join("agent-transcripts")
-                } else {
-                    let path = entry.path();
-                    if !path.join("workspace.json").is_file() || !path.join("state.vscdb").is_file()
-                    {
-                        continue;
-                    }
-                    path
-                };
-                if path.is_dir()
-                    && path.canonicalize().ok().as_deref() == Some(&path)
-                    && let Some(path) = path.to_str()
-                {
-                    roots.push(SourceSelection {
-                        source_kind,
-                        path: path.into(),
-                    });
+            } else if let Some((kind, path)) = self.parents.pop_front() {
+                match std::fs::read_dir(path) {
+                    Ok(entries) => self.entries = Some((kind, entries)),
+                    Err(e) => self.partial |= e.kind() != std::io::ErrorKind::NotFound,
                 }
             }
         }
+        advanced
     }
-    (roots, partial)
 }
 
 pub(super) fn root_limits(kind: SourceKind, mut limits: Limits) -> Limits {
@@ -182,7 +219,12 @@ fn paths(
     Ok(files)
 }
 
-fn open(kind: SourceKind, path: &Path, id: &str, limits: &Limits) -> Result<Candidate, Error> {
+pub(super) fn open(
+    kind: SourceKind,
+    path: &Path,
+    id: &str,
+    limits: &Limits,
+) -> Result<Candidate, Error> {
     match kind {
         SourceKind::CodexJsonl => reopen_codex(path, id, limits),
         SourceKind::PiJsonl => reopen_pi(path, id, limits),
@@ -199,29 +241,6 @@ pub(super) struct Page {
     pub(super) visited: usize,
 }
 
-/// Check cached IDs against the full set of native rollout names.
-pub(super) fn discover_codex_hints(
-    root: &Path,
-    ids: &[String],
-    limits: Limits,
-) -> Result<Page, Error> {
-    let kind = SourceKind::CodexJsonl;
-    let limits = root_limits(kind, limits);
-    let mut files = paths(kind, root, &limits)?;
-    let candidates = ids
-        .iter()
-        .filter_map(|id| open(kind, &files.remove(id)??, id, &limits).ok())
-        .collect();
-    Ok(Page {
-        candidates,
-        next_cursor: None,
-        partial: false,
-        visited: ids.len(),
-    })
-}
-
-/// Keep healthy candidates when another file cannot be opened or has a bad header.
-/// Report the gap because the unreadable session may belong to a saved folder.
 pub(super) fn discover_page(
     kind: SourceKind,
     root: &Path,

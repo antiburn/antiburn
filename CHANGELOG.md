@@ -20,6 +20,19 @@ CI changes, and documentation that no user acts on stay out — see
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-02
+
+### Added
+
+- Manage where Antiburn looks for sessions in **Session folders**. Add folders and
+  turn scanning on or off for individual folders, including linked Git worktrees.
+
+### Fixed
+
+- Reduce background CPU use when scanning Claude transcripts and recovering
+  missing Claude Desktop sessions.
+- Keep the app responsive during background scans and while installing updates.
+
 ## [0.12.1] - 2026-11-27
 
 ### Added

@@ -1,6 +1,7 @@
 //! Bound local socket I/O. The transport does not read files that contain Cloud
 //! credentials and does not own account state.
 
+use super::ReadScope;
 use serde::Serialize;
 use std::{
     fs::{self, File, OpenOptions, Permissions},
@@ -23,12 +24,23 @@ use tokio::{
 const SOCKET_NAME: &str = "cloud-device.sock";
 const OWNER_FILE: &str = ".cloud-device.lock";
 const REQUEST: &[u8] = b"device-read-session-v1\n";
+const AUTHOR_REQUEST: &[u8; REQUEST.len()] = b"device-read-authors-v1\n";
+const MEMBER_REQUEST: &[u8; REQUEST.len()] = b"device-read-members-v1\n";
 const UNAVAILABLE: &[u8] = b"{\"status\":\"unavailable\"}\n";
 const MAX_RESPONSE: usize = 32 * 1024;
 const MAX_CONNECTIONS: usize = 8;
 const IO_DEADLINE: Duration = Duration::from_secs(2);
 // Restore can exchange proof and verify the session before getting a read token.
 const SESSION_DEADLINE: Duration = Duration::from_secs(50);
+
+pub(super) enum BrokerReply {
+    Connected(DeviceSession),
+    UpdateRequired,
+    SignedOut,
+    ReauthRequired,
+    AccessDenied,
+    TemporarilyUnavailable,
+}
 
 /// Private wire fields. The access token is read-only. Never log it or send it
 /// to a renderer.
@@ -111,8 +123,8 @@ pub(super) async fn serve<Load, Session, Current>(
     load_session: Load,
     current: Current,
 ) where
-    Load: FnOnce() -> Session + Clone + Send + 'static,
-    Session: Future<Output = Option<(u64, DeviceSession)>> + Send + 'static,
+    Load: FnOnce(ReadScope) -> Session + Clone + Send + 'static,
+    Session: Future<Output = Option<(u64, BrokerReply)>> + Send + 'static,
     Current: Fn(u64) -> bool + Clone + Send + 'static,
 {
     let uid = effective_uid();
@@ -136,10 +148,10 @@ pub(super) async fn serve<Load, Session, Current>(
 /// ID and never start Cloud work for an invalid or partial request.
 async fn reply<Session>(
     mut stream: UnixStream,
-    load_session: impl FnOnce() -> Session,
+    load_session: impl FnOnce(ReadScope) -> Session,
     current: impl Fn(u64) -> bool,
 ) where
-    Session: Future<Output = Option<(u64, DeviceSession)>>,
+    Session: Future<Output = Option<(u64, BrokerReply)>>,
 {
     let mut request = [0; REQUEST.len()];
     if !matches!(
@@ -148,10 +160,23 @@ async fn reply<Session>(
     ) {
         return;
     }
-    let response = if request == REQUEST
-        && let Ok(Some((generation, session))) = timeout(SESSION_DEADLINE, load_session()).await
-        && let Some(bytes) = encode(&session)
-    {
+    let scope = match request.as_slice() {
+        REQUEST => Some(ReadScope::Sessions),
+        bytes if bytes == AUTHOR_REQUEST => Some(ReadScope::AuthorSearch),
+        bytes if bytes == MEMBER_REQUEST => Some(ReadScope::Members),
+        _ => None,
+    };
+    let response = if let Some(scope) = scope
+        && let Ok(Some((generation, session))) =
+            timeout(SESSION_DEADLINE, load_session(scope)).await
+        && let Some(bytes) = match session {
+            BrokerReply::Connected(claim) => encode(&claim),
+            BrokerReply::UpdateRequired => Some(b"{\"status\":\"update_required\"}\n".to_vec()),
+            BrokerReply::ReauthRequired => Some(b"{\"status\":\"reauth_required\"}\n".to_vec()),
+            BrokerReply::SignedOut => Some(b"{\"status\":\"not_connected\"}\n".to_vec()),
+            BrokerReply::AccessDenied => Some(b"{\"status\":\"access_denied\"}\n".to_vec()),
+            BrokerReply::TemporarilyUnavailable => Some(UNAVAILABLE.to_vec()),
+        } {
         Some((generation, bytes))
     } else {
         None

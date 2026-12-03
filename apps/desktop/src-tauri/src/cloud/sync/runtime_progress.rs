@@ -324,6 +324,7 @@ impl Runner {
         &self,
         job: &Job,
         entry: Option<&QueueEntry>,
+        is_empty_preparation: bool,
         state: State,
     ) -> bool {
         // One unsupported format does not stop other saved uploads.
@@ -332,7 +333,7 @@ impl Runner {
         } else {
             state
         };
-        self.will_recover_automatically(job, entry, recovery_state)
+        self.will_recover_automatically(job, entry, is_empty_preparation, recovery_state)
             || (!matches!(
                 recovery_state,
                 State::RouteDenied | State::UploadUnavailable

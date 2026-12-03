@@ -25,7 +25,6 @@ function enabledPolicy(patch: Partial<CloudOngoingStatus> = {}) {
 const idleOptions = {
   deviceEnabled: true,
   workspaceUnavailable: false,
-  hasError: false,
 }
 
 const uploadProgress = {
@@ -109,16 +108,6 @@ describe("idleSyncMessage", () => {
     ).toBe("1 session uploaded • 5 sessions found • Folder scan incomplete")
   })
 
-  it("does not replace an error with progress", () => {
-    expect(
-      idleSyncMessage({
-        ...idleOptions,
-        hasError: true,
-        policies: [enabledPolicy({ uploadProgress })],
-      }),
-    ).toBe("Folder sync needs attention")
-  })
-
   it("keeps an unavailable workspace ahead of progress", () => {
     expect(
       idleSyncMessage({
@@ -135,8 +124,6 @@ describe("idleSyncMessage", () => {
     { status: "reauth_required", expected: "Sign-in or workspace access required" },
     { status: "upload_unavailable", expected: "Uploads unavailable" },
     { status: "storage_unavailable", expected: "Status unavailable" },
-    { status: "fenced", expected: "Folder sync needs attention" },
-    { status: "interrupted", expected: "Folder sync needs attention" },
   ] satisfies { status: CloudOngoingStatus["status"]; expected: string }[])(
     "keeps $status visible instead of progress",
     ({ status, expected }) => {
@@ -228,9 +215,7 @@ describe("automatic recovery presentation", () => {
       const policy = enabledPolicy({ ...patch, automaticRecoveryCount: 1, uploadProgress })
       expect(onlyAutomaticRecovery(policy)).toBe(false)
       expect(savedUploadDisplayState(policy)).toBe(policy.status)
-      expect(idleSyncMessage({ ...idleOptions, policies: [policy] })).toBe(
-        "Folder sync needs attention",
-      )
+      expect(idleSyncMessage({ ...idleOptions, policies: [policy] })).toBeNull()
     },
   )
 

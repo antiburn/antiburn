@@ -1,9 +1,9 @@
 use super::auth::{Config, Failure, HttpTransport, TokenRequest, Transport};
 use std::{
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     net::TcpListener,
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub(super) struct Request {
@@ -31,6 +31,13 @@ pub(super) fn server(status: u16, body: &str) -> (Config, JoinHandle<Request>) {
 }
 
 fn server_with_reply(reply: Option<(u16, &str)>) -> (Config, JoinHandle<Request>) {
+    let (config, listener) = server_listener();
+    let reply = reply.map(|(status, body)| (status, body.to_owned()));
+    let worker = std::thread::spawn(move || serve_one(&listener, reply));
+    (config, worker)
+}
+
+fn server_listener() -> (Config, TcpListener) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}/", listener.local_addr().unwrap());
     let origin = url::Url::parse(&origin).unwrap();
@@ -40,51 +47,62 @@ fn server_with_reply(reply: Option<(u16, &str)>) -> (Config, JoinHandle<Request>
     config.session = origin.join("v1/devices/grants/current").unwrap();
     config.workspaces = origin.join("v1/captures/destinations").unwrap();
     config.revocation = origin.join("v1/devices/grants/current/revoke").unwrap();
-    let reply = reply.map(|(status, body)| (status, body.to_owned()));
-    let worker = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        let mut bytes = Vec::new();
-        while !bytes.ends_with(b"\r\n\r\n") {
-            assert!(bytes.len() < 16_384);
-            let mut byte = [0];
-            stream.read_exact(&mut byte).unwrap();
-            bytes.push(byte[0]);
+    (config, listener)
+}
+
+pub(super) fn serve_one(listener: &TcpListener, reply: Option<(u16, String)>) -> Request {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("No synthetic HTTP request before deadline: {error}"),
         }
-        let text = String::from_utf8(bytes).unwrap();
-        let mut lines = text.split("\r\n");
-        let line = lines.next().unwrap().to_owned();
-        let headers = lines
-            .filter(|line| !line.is_empty())
-            .map(|line| {
-                let (key, value) = line.split_once(':').unwrap();
-                (key.to_ascii_lowercase(), value.trim().to_owned())
-            })
-            .collect::<Vec<_>>();
-        let length = headers
-            .iter()
-            .find(|(key, _)| key == "content-length")
-            .map_or(0, |(_, value)| value.parse::<usize>().unwrap());
-        assert!(length < 16_384);
-        let mut request_body = vec![0; length];
-        stream.read_exact(&mut request_body).unwrap();
-        if let Some((status, body)) = reply {
-            write!(
+    };
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut bytes = Vec::new();
+    while !bytes.ends_with(b"\r\n\r\n") {
+        assert!(bytes.len() < 16_384);
+        let mut byte = [0];
+        stream.read_exact(&mut byte).unwrap();
+        bytes.push(byte[0]);
+    }
+    let text = String::from_utf8(bytes).unwrap();
+    let mut lines = text.split("\r\n");
+    let line = lines.next().unwrap().to_owned();
+    let headers = lines
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let (key, value) = line.split_once(':').unwrap();
+            (key.to_ascii_lowercase(), value.trim().to_owned())
+        })
+        .collect::<Vec<_>>();
+    let length = headers
+        .iter()
+        .find(|(key, _)| key == "content-length")
+        .map_or(0, |(_, value)| value.parse::<usize>().unwrap());
+    assert!(length < 16_384);
+    let mut request_body = vec![0; length];
+    stream.read_exact(&mut request_body).unwrap();
+    if let Some((status, body)) = reply {
+        write!(
                 stream,
                 "HTTP/1.1 {status} Synthetic\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             )
             .unwrap();
-        }
-        Request {
-            line,
-            headers,
-            body: request_body,
-        }
-    });
-    (config, worker)
+    }
+    Request {
+        line,
+        headers,
+        body: request_body,
+    }
 }
 
 #[test]
@@ -379,7 +397,13 @@ fn cloud_http_returns_decoded_logout_proof_before_authority_validation() {
     for expires in [0, 901] {
         let mut body = token_json();
         body["expires_in"] = expires.into();
-        let (config, worker) = server(200, &body.to_string());
+        let proof = body["refresh_token"].clone();
+        let (config, listener) = server_listener();
+        let worker = std::thread::spawn(move || {
+            let exchange = serve_one(&listener, Some((200, body.to_string())));
+            let revoke = serve_one(&listener, Some((204, String::new())));
+            (exchange, revoke)
+        });
         let directory = tempfile::tempdir().unwrap();
         let vault = Arc::new(MemoryVault::default());
         let mut engine = Engine::new(
@@ -393,11 +417,19 @@ fn cloud_http_returns_decoded_logout_proof_before_authority_validation() {
             engine.callback(&attempt, Callback::Code("synthetic".into()), 101, || true),
             Err(Failure::ReauthRequired)
         );
-        worker.join().unwrap();
+        let (exchange, revoke) = worker.join().unwrap();
+        exchange.native_only();
+        revoke.native_only();
+        assert_eq!(
+            revoke.line,
+            "POST /v1/devices/grants/current/revoke HTTP/1.1"
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&revoke.body).unwrap(),
+            serde_json::json!({ "refresh_token": proof })
+        );
         assert!(engine.session().is_none());
-        let cleanup = vault.read().unwrap().unwrap();
-        assert!(cleanup.session.is_none());
-        assert_eq!(cleanup.refresh_token, "synthetic-desktop-refresh");
+        assert!(vault.read().unwrap().is_none());
     }
 }
 

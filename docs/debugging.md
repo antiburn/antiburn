@@ -25,7 +25,7 @@ The debug configuration uses the bundle identifier
 database, and platform privacy grants.
 
 Open **Settings → About → Data folder** to see the exact directory for the
-running build. For a fresh-profile test:
+running build. To test with an empty data folder and keep a copy:
 
 1. Open the active data folder from Settings.
 2. Quit antiburn.
@@ -231,18 +231,57 @@ An app that starts from Finder gets only `/usr/bin:/bin:/usr/sbin:/sbin`;
 Finder launch from a terminal, run
 `osascript -e 'tell application "Finder" to open (POSIX file "/path/to/antiburn.app" as alias)'`.
 
-## Reset first run
+## Replay onboarding
 
-Select **Reset First Run** in the debug-build tray menu. This action clears
-locally indexed session data, resets the main window's saved placement, and
-sets `onboardingCompleted` and `liveUsageStarted` back to `false`. The next
-launch — or the current main window, once it reconciles the new settings —
-shows the first-run Overview again, as a fresh install would.
+Select **Reset onboarding** in the debug build's tray menu. Welcome opens
+again. This clears onboarding progress and the promotion timer. It keeps indexed
+sessions, the main window's saved placement, other settings, and credentials.
 
-This is destructive: unlike the retired packaged-build restart, it does not
-keep indexed sessions. Use the fresh-profile procedure above instead when you
-need a true first-install test without touching an existing debug profile's
-other data.
+## Wipe a local Desktop profile
+
+To erase a local Desktop profile on macOS or Linux, note its path in
+**Settings → About → Data folder** if Desktop is open. Quit both Desktop
+profiles and stop any running `antiburn` CLI commands. Both apps and the CLI
+share a process name. Keep them closed until the script finishes. Run one of
+these commands from the checkout:
+
+| Command                                      | Profile to erase |
+| -------------------------------------------- | ---------------- |
+| `scripts/reset.sh` or `scripts/reset.sh dev` | Debug            |
+| `scripts/reset.sh release`                   | Release          |
+
+Check that the displayed database is in the expected data folder. Type
+`reset dev` or `reset release` when prompted. If the database is already absent,
+the command can still clear the remaining profile data.
+
+The reset deletes the selected profile's database, settings, logs, and caches
+without a backup. It removes its credentials from the macOS Keychain or Linux
+Secret Service, including old workspace grants. Run without `sudo` from the
+same OS login as Desktop. Changing `HOME` does not select a different keychain.
+The reset leaves the other profile, original provider transcripts, and Cloud
+data alone. The separate login registration stays in place, including
+`autostart/antiburn.desktop` on Linux. To remove it, turn off **Start at login**
+in the installed app before quitting.
+
+Use a real directory for `HOME`. Its parent can use a symbolic link, such as
+`/home` on some Linux systems. The script rejects symbolic links in the paths
+from that directory to the selected storage targets.
+
+On macOS, unlock the default user keychain if prompted. The script names the
+legacy cookie file if macOS privacy settings block access to it. On Linux,
+unlock a locked keyring in your password manager, then rerun the reset.
+
+The script reports whether it stopped before deletion or after starting it. If
+it stops, fix the reported problem and rerun the same command. Before reporting
+success, the script checks that Desktop is closed and that the database and its
+SQLite sidecars are absent. Start the same build again to run onboarding.
+
+On macOS, `pnpm --filter @antiburn/desktop dev` uses the database at
+`~/Library/Application Support/ai.antiburn.desktop.debug/antiburn-debug.sqlite3`.
+On Linux, it uses `ai.antiburn.desktop.debug/antiburn-debug.sqlite3` under
+`${XDG_DATA_HOME:-~/.local/share}`. A bare `cargo run` can put
+`antiburn-debug.sqlite3` in the release data folder. Only the release reset
+deletes that folder.
 
 ## Show sample notifications
 

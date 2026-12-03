@@ -1,8 +1,7 @@
-use super::super::{Phase, Snapshot, Status, inspect_ready, state};
+use super::super::{Phase, Snapshot, Status, inspect_tested, state};
 use super::*;
 use sha2::{Digest, Sha256};
-use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 
 struct Fixture {
     _root: tempfile::TempDir,
@@ -20,7 +19,7 @@ impl Fixture {
             .join("owner's ``` $HOME");
         fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
         let data = base.join(DEBUG_IDENTIFIER);
-        let profile = base.join("selected opencode");
+        let profile = base.join(".agents");
         for path in [&data, &data.join("cli"), &profile] {
             fs::DirBuilder::new().mode(0o700).create(path).unwrap();
         }
@@ -91,6 +90,7 @@ fn lock_contention_does_not_store_failure_or_block_later_file_inspection() {
                 cli_installed: true,
                 cli_tested: true,
                 skill_installed: true,
+                terminal: None,
                 reason: None,
             },
             tested_sha256: Some(fixture.runtime.sha256.clone()),
@@ -107,7 +107,7 @@ fn lock_contention_does_not_store_failure_or_block_later_file_inspection() {
             .downcast_ref::<fs::TryLockError>(),
         Some(fs::TryLockError::WouldBlock)
     ));
-    let busy = inspect_ready(&snapshot, inspected, |_| {
+    let busy = inspect_tested(&snapshot, inspected, |_| {
         panic!("Busy inspection must not inspect generated files")
     });
     assert!(busy.unwrap_err().contains("Retry"));
@@ -115,21 +115,21 @@ fn lock_contention_does_not_store_failure_or_block_later_file_inspection() {
     assert_eq!(state.snapshot().status.phase, Phase::Ready);
     drop(lock);
 
-    let checked = inspect_ready(&snapshot, cli.resolve_cached(&mut cache), |runtime| {
+    let checked = inspect_tested(&snapshot, cli.resolve_cached(&mut cache), |runtime| {
         i.inspect(runtime)
     })
     .unwrap();
     assert_eq!(checked, Ok(()));
-    let (status, changed) = state.apply_inspection(snapshot.status.revision, checked);
+    let (status, changed) = state.apply_inspection(snapshot.status.revision, checked, None);
     assert!(!changed);
     assert_eq!(status.phase, Phase::Ready);
 
     fs::write(i.skill_directory().join("SKILL.md"), b"User edit").unwrap();
-    let checked = inspect_ready(&snapshot, cli.resolve_cached(&mut cache), |runtime| {
+    let checked = inspect_tested(&snapshot, cli.resolve_cached(&mut cache), |runtime| {
         i.inspect(runtime)
     })
     .unwrap();
-    let (status, changed) = state.apply_inspection(snapshot.status.revision, checked);
+    let (status, changed) = state.apply_inspection(snapshot.status.revision, checked, None);
     assert!(changed);
     assert_eq!(status.phase, Phase::Failed);
     assert_eq!(status.reason, Some(Reason::OwnedFileChanged));
@@ -366,26 +366,105 @@ fn rejects_unbound_shell_examples_and_multiline_paths() {
 }
 
 #[test]
-fn preserves_unknown_skills_and_does_not_claim_identical_unowned_files() {
-    for identical in [false, true] {
+fn recovers_exact_generated_skill_without_replacing_the_file() {
+    for config_survives in [false, true] {
         let fixture = Fixture::new();
         let i = &fixture.installation;
-        fs::create_dir(i.profile.join("skills")).unwrap();
-        fs::create_dir(i.skill_directory()).unwrap();
-        let path = i.skill_directory().join("SKILL.md");
-        let bytes = if identical {
+        i.reconcile(&fixture.runtime).unwrap();
+        let skill = i.skill_directory().join("SKILL.md");
+        let metadata = fs::metadata(&skill).unwrap();
+        fs::remove_file(i.tools().join("receipt.json")).unwrap();
+        if !config_survives {
+            fs::remove_file(i.tools().join("config.json")).unwrap();
+        }
+        assert_eq!(i.inspect(&fixture.runtime), Err(Reason::OwnershipConflict));
+
+        let lock = transaction::Lock::acquire(&i.tools()).unwrap();
+        assert_eq!(i.reconcile(&fixture.runtime), Err(Reason::SetupUnavailable));
+        assert!(!i.tools().join("receipt.json").exists());
+        drop(lock);
+
+        i.reconcile(&fixture.runtime).unwrap();
+        i.inspect(&fixture.runtime).unwrap();
+        let recovered = fs::metadata(&skill).unwrap();
+        assert_eq!(recovered.ino(), metadata.ino());
+        assert_eq!(recovered.modified().unwrap(), metadata.modified().unwrap());
+        assert_eq!(
+            fs::read(&skill).unwrap(),
             i.skill(&fixture.runtime).unwrap()
-        } else {
-            b"User skill".to_vec()
+        );
+    }
+}
+
+#[test]
+fn reset_preserves_an_edited_skill_with_the_original_debug_command() {
+    let fixture = Fixture::new();
+    let installation = &fixture.installation;
+    installation.reconcile(&fixture.runtime).unwrap();
+    fs::remove_file(installation.tools().join("receipt.json")).unwrap();
+    fs::remove_file(installation.tools().join("config.json")).unwrap();
+    let path = installation.skill_directory().join("SKILL.md");
+    let mut edited = fs::read(&path).unwrap();
+    edited.extend_from_slice(b"\nUser notes.\n");
+    fs::write(&path, &edited).unwrap();
+    assert_eq!(
+        installation.reconcile(&fixture.runtime),
+        Err(Reason::OwnershipConflict)
+    );
+    assert_eq!(fs::read(path).unwrap(), edited);
+}
+
+#[test]
+fn refuses_to_adopt_a_custom_skill_directory_or_conflicting_config() {
+    for conflict in ["edited skill", "config", "extra file"] {
+        let fixture = Fixture::new();
+        let i = &fixture.installation;
+        i.reconcile(&fixture.runtime).unwrap();
+        fs::remove_file(i.tools().join("receipt.json")).unwrap();
+        let config = i.tools().join("config.json");
+        let skill = i.skill_directory().join("SKILL.md");
+        let path = match conflict {
+            "config" => config.clone(),
+            "extra file" => i.skill_directory().join("notes.md"),
+            _ => skill,
         };
-        fs::write(&path, &bytes).unwrap();
+        if path != config {
+            fs::remove_file(&config).unwrap();
+        }
+        fs::write(&path, b"User file").unwrap();
         assert_eq!(
             i.reconcile(&fixture.runtime),
             Err(Reason::OwnershipConflict)
         );
-        assert_eq!(fs::read(path).unwrap(), bytes);
+        assert_eq!(fs::read(path).unwrap(), b"User file");
         assert!(!i.tools().join("receipt.json").exists());
-        assert!(!i.tools().join("config.json").exists());
+        assert_eq!(config.exists(), conflict == "config");
+    }
+}
+
+#[test]
+fn refuses_redirected_files_even_when_the_target_bytes_match() {
+    for target in ["config", "skill", "receipt"] {
+        let fixture = Fixture::new();
+        let i = &fixture.installation;
+        i.reconcile(&fixture.runtime).unwrap();
+        let receipt = i.tools().join("receipt.json");
+        let path = match target {
+            "config" => i.tools().join("config.json"),
+            "skill" => i.skill_directory().join("SKILL.md"),
+            _ => receipt.clone(),
+        };
+        if target != "receipt" {
+            fs::remove_file(&receipt).unwrap();
+        }
+        let redirected = i.profile.join("copy");
+        fs::rename(&path, &redirected).unwrap();
+        let bytes = fs::read(&redirected).unwrap();
+        symlink(&redirected, &path).unwrap();
+        assert_eq!(i.reconcile(&fixture.runtime), Err(Reason::OwnedFileChanged));
+        assert_eq!(fs::read_link(&path).unwrap(), redirected);
+        assert_eq!(fs::read(&redirected).unwrap(), bytes);
+        assert_eq!(receipt.exists(), target == "receipt");
     }
 }
 
@@ -512,43 +591,114 @@ fn refuses_redirected_skill_directories_without_touching_the_target() {
 }
 
 #[test]
-fn profile_selection_honors_explicit_and_xdg_roots_without_creating_profiles() {
+fn installs_the_same_debug_skill_in_both_locations() {
     let fixture = Fixture::new();
-    let home = fixture.installation.profile.parent().unwrap();
-    let selected = fixture.installation.profile.clone();
-    let env = BTreeMap::from([
-        (
-            "OPENCODE_CONFIG_DIR".into(),
-            selected.to_str().unwrap().into(),
-        ),
-        (
-            "XDG_CONFIG_HOME".into(),
-            home.join("other").to_str().unwrap().into(),
-        ),
-    ]);
-    let profile = discovery::profile(Vendor::OpenCode, home, &env, None).unwrap();
-    assert_eq!(profile.root, selected);
-    assert!(!home.join("other").exists());
-    let env = BTreeMap::from([(
-        "XDG_CONFIG_HOME".into(),
-        home.join("other").to_str().unwrap().into(),
-    )]);
-    assert_eq!(
-        discovery::profile(Vendor::OpenCode, home, &env, None)
-            .unwrap()
-            .root,
-        home.join("other/opencode")
+    let installation = &fixture.installation;
+    fs::remove_dir(&installation.profile).unwrap();
+    installation.reconcile(&fixture.runtime).unwrap();
+    installation.inspect(&fixture.runtime).unwrap();
+    assert!(
+        installation
+            .profile
+            .join("skills/antiburn-debug/SKILL.md")
+            .is_file()
     );
+    assert!(!installation.profile.with_file_name(".config").exists());
+    let claude = installation
+        .profile
+        .with_file_name(".claude")
+        .join("skills/antiburn-debug/SKILL.md");
+    assert_eq!(
+        fs::read(&claude).unwrap(),
+        installation.skill(&fixture.runtime).unwrap()
+    );
+    fs::write(&claude, b"user edit").unwrap();
+    assert_eq!(
+        installation.inspect(&fixture.runtime),
+        Err(Reason::OwnedFileChanged)
+    );
+    assert_eq!(
+        installation.reconcile(&fixture.runtime),
+        Err(Reason::OwnedFileChanged)
+    );
+    assert_eq!(fs::read(claude).unwrap(), b"user edit");
 }
 
 #[test]
-fn invalid_explicit_profile_environment_does_not_fall_back_to_global_setup() {
+fn claude_conflict_leaves_the_shared_skill_and_config_ready_for_retry() {
+    let fixture = Fixture::new();
+    let installation = &fixture.installation;
+    let claude = installation
+        .profile
+        .with_file_name(".claude")
+        .join("skills/antiburn-debug/SKILL.md");
+    let directory = claude.parent().unwrap();
+    fs::create_dir_all(directory).unwrap();
+    fs::write(&claude, b"user skill").unwrap();
     assert_eq!(
-        profile_environment(
-            |key| (key == "OPENCODE_CONFIG_DIR").then(|| OsString::from_vec(vec![0xff]))
-        ),
-        Err(Reason::ProfileUnavailable),
+        installation.reconcile(&fixture.runtime),
+        Err(Reason::OwnershipConflict)
     );
+    assert_eq!(fs::read(&claude).unwrap(), b"user skill");
+    let shared = installation.skill_directory().join("SKILL.md");
+    let original_inode = fs::metadata(&shared).unwrap().ino();
+    assert_eq!(
+        fs::read(&shared).unwrap(),
+        installation.skill(&fixture.runtime).unwrap()
+    );
+    assert!(installation.tools().join("config.json").is_file());
+    assert!(!installation.claude_receipt().exists());
+    fs::remove_file(&claude).unwrap();
+    fs::remove_dir(directory).unwrap();
+    installation.reconcile(&fixture.runtime).unwrap();
+    assert_eq!(fs::read(claude).unwrap(), fs::read(&shared).unwrap());
+    assert_eq!(fs::metadata(shared).unwrap().ino(), original_inode);
+}
+
+#[test]
+fn shared_skill_conflict_allows_claude_install_when_the_config_is_ready() {
+    let fixture = Fixture::new();
+    let installation = &fixture.installation;
+    let skill = installation.skill(&fixture.runtime).unwrap();
+    let tools = installation.tools();
+    {
+        let _lock = transaction::Lock::acquire(&tools).unwrap();
+        installation
+            .reconcile_shared(
+                &tools.join("config.json"),
+                &installation.config().unwrap(),
+                &skill,
+            )
+            .unwrap();
+    }
+    let shared = installation.skill_directory().join("SKILL.md");
+    fs::write(&shared, b"user edit").unwrap();
+    assert_eq!(
+        installation.reconcile(&fixture.runtime),
+        Err(Reason::OwnedFileChanged)
+    );
+    let claude = installation
+        .claude_profile()
+        .unwrap()
+        .join("skills/antiburn-debug/SKILL.md");
+    assert_eq!(fs::read(claude).unwrap(), skill);
+    assert_eq!(fs::read(shared).unwrap(), b"user edit");
+}
+
+#[test]
+fn keeps_cli_config_when_installing_in_the_shared_directory() {
+    let fixture = Fixture::new();
+    let installation = &fixture.installation;
+    let previous = Installation {
+        data: installation.data.clone(),
+        profile: installation.profile.with_file_name("old-agent-profile"),
+    };
+    previous.reconcile(&fixture.runtime).unwrap();
+    let config = installation.tools().join("config.json");
+    let before = fs::metadata(&config).unwrap().ino();
+    installation.reconcile(&fixture.runtime).unwrap();
+    installation.inspect(&fixture.runtime).unwrap();
+    assert_eq!(fs::metadata(config).unwrap().ino(), before);
 }
 
 #[test]
@@ -677,5 +827,10 @@ fn inherited_read_only_file_acl_blocks_success_until_the_owner_corrects_it() {
     i.reconcile(&fixture.runtime).unwrap();
     i.inspect(&fixture.runtime).unwrap();
     assert_eq!(fs::read(skill).unwrap(), skill_bytes);
-    assert_eq!(fs::read(receipt_path).unwrap(), receipt_bytes);
+    let pending: Receipt = serde_json::from_slice(&receipt_bytes).unwrap();
+    let (finished, _) = i.receipt().unwrap().unwrap();
+    assert_eq!(finished.config.active, pending.config.pending);
+    assert_eq!(finished.skill.active, pending.skill.pending);
+    assert!(finished.config.pending.is_none());
+    assert!(finished.skill.pending.is_none());
 }

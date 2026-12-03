@@ -8,7 +8,15 @@ use super::{
     engine::{RequestAuthority, SharedEngine},
     snapshot,
 };
-use socket::DeviceSession;
+use socket::{BrokerReply, DeviceSession};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReadScope {
+    Sessions,
+    AuthorSearch,
+    Members,
+}
+
 use std::{path::PathBuf, sync::atomic::Ordering};
 use tauri::Manager;
 
@@ -29,7 +37,7 @@ pub(super) fn start(app: tauri::AppHandle, directory: PathBuf) {
             listener,
             {
                 let app = app.clone();
-                move || load_session(app.clone())
+                move |scope| load_session(app.clone(), scope)
             },
             move |generation| account_generation(&app) == generation,
         )
@@ -45,7 +53,7 @@ fn account_generation(app: &tauri::AppHandle) -> u64 {
 
 /// Fetch the read token without delaying other Cloud work. Carry the account
 /// generation out so the socket can reject a late response.
-async fn load_session(app: tauri::AppHandle) -> Option<(u64, DeviceSession)> {
+async fn load_session(app: tauri::AppHandle, scope: ReadScope) -> Option<(u64, BrokerReply)> {
     let generation = account_generation(&app);
     let work = app.state::<Controller>().reads.clone();
     work.run(move || {
@@ -53,30 +61,64 @@ async fn load_session(app: tauri::AppHandle) -> Option<(u64, DeviceSession)> {
         let mut engine = SharedEngine::new(&controller.engine, generation);
         let current = || account_generation(&app) == generation;
 
-        let result = engine.cli_device_session(&current);
-        let signed_in = engine
-            .with_engine(|engine| {
-                emit_snapshot(&app, snapshot(&app, engine));
-                engine.generation == generation && engine.session().is_some()
-            })
-            .map_err(|_| "Cloud is unavailable.")?;
-        if !current() || !signed_in {
-            return Ok(None);
-        }
-        Ok(result
-            .ok()
-            .map(|(origin, read_token, personal_workspace_id)| {
-                (
-                    generation,
-                    DeviceSession {
-                        origin,
-                        read_token,
-                        personal_workspace_id,
-                    },
-                )
-            }))
+        read_reply(&mut engine, generation, scope, &current, |engine| {
+            emit_snapshot(&app, snapshot(&app, engine));
+        })
+        .map_err(|_| "Cloud is unavailable.".to_string())
     })
     .await
     .ok()
     .flatten()
 }
+
+/// Bind both successful tokens and errors to the connection that requested them.
+fn read_reply(
+    engine: &mut SharedEngine<'_>,
+    generation: u64,
+    scope: ReadScope,
+    current: &dyn Fn() -> bool,
+    notify: impl FnOnce(&super::engine::Engine),
+) -> Result<Option<(u64, BrokerReply)>, super::auth::Failure> {
+    let result = engine.cli_device_session(scope, current);
+    engine.with_engine(|engine| {
+        notify(engine);
+        if !current() || engine.generation != generation {
+            return None;
+        }
+        use super::auth::Failure;
+        let reply = match result {
+            Ok((origin, read_token, personal_workspace_id)) => {
+                BrokerReply::Connected(DeviceSession {
+                    origin,
+                    read_token,
+                    personal_workspace_id,
+                })
+            }
+            Err(Failure::Unavailable)
+                if engine.session().is_some_and(|session| {
+                    !scope.actions().iter().all(|&action| session.allows(action))
+                }) =>
+            {
+                BrokerReply::UpdateRequired
+            }
+            Err(Failure::ReauthRequired)
+                if matches!(
+                    engine.status,
+                    super::AuthStatus::SignedOut | super::AuthStatus::Idle
+                ) =>
+            {
+                BrokerReply::SignedOut
+            }
+            Err(Failure::ReauthRequired) => BrokerReply::ReauthRequired,
+            Err(Failure::Rejected) => BrokerReply::AccessDenied,
+            Err(_) => BrokerReply::TemporarilyUnavailable,
+        };
+        Some((generation, reply))
+    })
+}
+
+#[cfg(all(test, debug_assertions))]
+#[path = "tests/device_broker_fixture.rs"]
+mod fixture;
+#[cfg(all(test, debug_assertions))]
+pub(super) use fixture::serve_test_engine;

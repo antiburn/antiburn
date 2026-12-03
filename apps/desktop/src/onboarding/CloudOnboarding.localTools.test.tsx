@@ -5,8 +5,8 @@ import { CloudOnboarding } from "./CloudOnboarding"
 import { cloudProjectFixture, localToolsStatus } from "./__tests__/cloudProjectFixtures"
 
 it.each([
-  { phase: "pending", title: "Setting up local tools", detail: "CLI and skill" },
-  { phase: "ready", title: "Local tools ready", detail: "CLI installed · Skill installed" },
+  { phase: "pending", title: "Setting up local tools", detail: "Checking CLI and skill…" },
+  { phase: "ready", title: "Local tools ready", detail: "CLI installed" },
   {
     phase: "unavailable",
     title: "Local tools unavailable",
@@ -15,7 +15,7 @@ it.each([
   {
     phase: "failed",
     title: "Local tools setup failed",
-    detail: "Try Repair in Settings → CLI.",
+    detail: "CLI unavailable. Try Repair in Settings → CLI.",
   },
 ] as const)(
   "shows the actual local-tools $phase state without claiming hooks are active",
@@ -54,7 +54,7 @@ it("settles pending tool setup from events without account or folder refreshes",
   act(() => emitLocalTools(localToolsStatus("failed", 3)))
   act(() => emitLocalTools(localToolsStatus("ready", 1)))
   expect(screen.getByText("Local tools setup failed")).toBeVisible()
-  expect(screen.getByText("Try Repair in Settings → CLI.")).toBeVisible()
+  expect(screen.getByText("CLI unavailable. Try Repair in Settings → CLI.")).toBeVisible()
   expect(port.read).toHaveBeenCalledOnce()
   expect(port.localTools.read).toHaveBeenCalledOnce()
   expect(ongoing.groups).toHaveBeenCalledOnce()
@@ -76,6 +76,51 @@ it("points a missing CLI to Repair and allows onboarding to finish", async () =>
   ).toBeVisible()
   await act(async () => screen.getByRole("button", { name: "Done" }).click())
   expect(complete).toHaveBeenCalledOnce()
+})
+
+it("keeps a verified CLI installed when the skill and terminal need attention", async () => {
+  const { port, emit } = cloudProjectFixture()
+  emit({ syncEnabled: true, draft: { screen: "complete", folders: [] } })
+  vi.mocked(port.localTools.read).mockResolvedValue({
+    ...localToolsStatus("failed"),
+    cliInstalled: true,
+    cliTested: true,
+    reason: "ownership_conflict",
+    terminal: { command: "antiburn-dev", availability: "path_missing" },
+  })
+  render(
+    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+  )
+  expect(await screen.findByText("CLI installed")).toBeVisible()
+  expect(screen.getByText("Skill not installed. Check Settings → CLI.")).toBeVisible()
+  expect(screen.getByText("Terminal PATH needs setup.")).toBeVisible()
+  expect(screen.getAllByText(/Settings → CLI/)).toHaveLength(1)
+  expect(screen.getByRole("button", { name: "Done" })).toBeEnabled()
+})
+
+it("reports terminal readiness independently of installed tools", async () => {
+  const { port, emit, emitLocalTools } = cloudProjectFixture()
+  emit({ syncEnabled: true, draft: { screen: "complete", folders: [] } })
+  const ready = localToolsStatus("ready")
+  vi.mocked(port.localTools.read).mockResolvedValue({
+    ...ready,
+    terminal: { command: "antiburn-dev", availability: "link_conflict" },
+  })
+  render(
+    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+  )
+  expect(await screen.findByText("Local tools need attention")).toBeVisible()
+  expect(screen.getByText("CLI installed")).toBeVisible()
+  expect(screen.getByText("Skill installed")).toBeVisible()
+  act(() =>
+    emitLocalTools({
+      ...ready,
+      revision: 1,
+      terminal: { command: "antiburn-dev", availability: "ready" },
+    }),
+  )
+  expect(screen.getByText("Local tools ready")).toBeVisible()
+  expect(screen.getByText("Terminal command ready: antiburn-dev")).toBeVisible()
 })
 
 it("does not restore ready from a lower-revision query after a failed tool event", async () => {
