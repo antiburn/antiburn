@@ -119,6 +119,41 @@ it.each([null, "2"])(
   },
 )
 
+it("records the policy of an empty first reply while displaying cached folders", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const cached = projectGroup()
+  const replacement = projectGroup({ id: "replacement" })
+  ongoing.groups.mockResolvedValue({ ...projectPage([cached]), policyGeneration: "1" })
+  const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() =>
+      expect(session.getSnapshot().projects?.groups).toMatchObject([
+        { id: cached.id, captureSupported: true },
+      ]),
+    )
+    ongoing.groups.mockClear()
+    ongoing.groups
+      .mockResolvedValueOnce({
+        ...projectPage([]),
+        partial: true,
+        retrySamePage: true,
+        policyGeneration: "2",
+      })
+      .mockResolvedValueOnce({ ...projectPage([cached]), policyGeneration: "3" })
+      .mockResolvedValue({ ...projectPage([replacement]), policyGeneration: "3" })
+
+    await session.loadProjects()
+    expect(ongoing.groups.mock.calls.map(([, cursor]) => cursor)).toEqual([null, null, null])
+    expect(session.getSnapshot().projects?.groups).toMatchObject([
+      { id: replacement.id, captureSupported: true },
+    ])
+    expect(ongoing.enable).not.toHaveBeenCalled()
+  } finally {
+    stop()
+  }
+})
+
 it("keeps Settings choices unselected when the port supports onboarding previews", async () => {
   const { port, ongoing } = cloudProjectFixture()
   const group = projectGroup({ githubOrganization: "example-org" })

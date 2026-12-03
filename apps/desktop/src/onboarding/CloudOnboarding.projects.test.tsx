@@ -1508,10 +1508,10 @@ it("keeps the folder proof when Settings re-adds a Team suggestion", async () =>
   expect(ongoing.enable).not.toHaveBeenCalled()
 })
 
-it("keeps a cached folder unselected until a paused scan verifies it", async () => {
+it("suggests a Team when a folder returns after a completed scan drops it", async () => {
   const { port, ongoing } = cloudProjectFixture()
-  const workspace = { ...team, githubOrganization: "example-org" }
-  const group = projectGroup({ githubOrganization: "example-org" })
+  const githubOrganization = "example-org"
+  const group = projectGroup({ githubOrganization })
   const { sourceKind, sourcePath } = group.projects[0]!
   const listing = {
     groups: [group],
@@ -1519,9 +1519,7 @@ it("keeps a cached folder unselected until a paused scan verifies it", async () 
     nextCursor: null,
     partial: false,
   }
-  const paused = { ...listing, partial: true, retrySamePage: true }
-  let workspaces: CloudWorkspace[] = [personal, team]
-  port.workspaces = vi.fn(async () => workspaces)
+  port.workspaces = vi.fn(async () => [personal, { ...team, githubOrganization }])
   port.ongoing!.previewGroups = vi.fn(async () => listing)
   ongoing.groups.mockResolvedValue(listing)
   const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
@@ -1534,26 +1532,76 @@ it("keeps a cached folder unselected until a paused scan verifies it", async () 
     />,
   )
 
-  const destination = await screen.findByRole("combobox", {
-    name: /Sync destination for Studio/,
-  })
-  await waitFor(() => expect(destination).toBeEnabled())
-  expect(destination).toHaveValue("")
+  const destination = { name: /Sync destination for Studio/ }
+  await waitFor(() => expect(screen.getByRole("combobox", destination)).toHaveValue(team.id))
 
-  workspaces = [personal, workspace]
-  ongoing.groups.mockResolvedValue({ ...paused, groups: [] })
+  ongoing.groups.mockResolvedValue({ ...listing, groups: [], sourceRoots: [] })
   await act(async () => session.loadProjects())
-  const retry = await screen.findByRole("button", { name: "Check more folders" })
-  expect(destination).toBeVisible()
-  expect(destination).toHaveValue("")
-  expect(screen.getByRole("button", { name: "Start syncing" })).toBeDisabled()
+  expect(screen.queryByRole("combobox", destination)).not.toBeInTheDocument()
 
-  // An empty continuation must preserve verification from this check only.
-  ongoing.groups.mockResolvedValueOnce(paused).mockResolvedValue({ ...paused, groups: [] })
-  fireEvent.click(retry)
-  await waitFor(() => expect(destination).toHaveValue(team.id))
+  ongoing.groups.mockResolvedValue(listing)
+  await act(async () => session.loadProjects())
+  expect(screen.getByRole("combobox", destination)).toHaveValue(team.id)
   expect(ongoing.enable).not.toHaveBeenCalled()
 })
+
+it.each([true, false])(
+  "keeps folder verification from an empty continuation only when it can resume (%s)",
+  async (retrySamePage) => {
+    const { port, ongoing } = cloudProjectFixture()
+    const workspace = { ...team, githubOrganization: "example-org" }
+    const group = projectGroup({ githubOrganization: "example-org" })
+    const { sourceKind, sourcePath } = group.projects[0]!
+    const listing = {
+      groups: [group],
+      sourceRoots: [{ sourceKind, path: sourcePath }],
+      nextCursor: null,
+      partial: false,
+    }
+    const paused = { ...listing, partial: true, retrySamePage: true }
+    let workspaces: CloudWorkspace[] = [personal, team]
+    port.workspaces = vi.fn(async () => workspaces)
+    port.ongoing!.previewGroups = vi.fn(async () => listing)
+    ongoing.groups.mockResolvedValue(listing)
+    const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+    render(
+      <CloudOnboarding
+        session={session}
+        analytics={false}
+        onBack={vi.fn()}
+        onComplete={vi.fn()}
+      />,
+    )
+
+    const destination = await screen.findByRole("combobox", {
+      name: /Sync destination for Studio/,
+    })
+    await waitFor(() => expect(destination).toBeEnabled())
+    expect(destination).toHaveValue("")
+
+    workspaces = [personal, workspace]
+    ongoing.groups.mockResolvedValue({ ...paused, groups: [] })
+    await act(async () => session.loadProjects())
+    await screen.findByRole("button", { name: "Check more folders" })
+    expect(destination).toBeVisible()
+    expect(destination).toHaveValue("")
+    expect(screen.getByRole("button", { name: "Start syncing" })).toBeDisabled()
+
+    ongoing.groups.mockResolvedValueOnce(paused).mockResolvedValue({
+      ...paused,
+      groups: [],
+      retrySamePage,
+    })
+    await act(async () => session.loadProjects())
+    expect(destination).toHaveValue(retrySamePage ? team.id : "")
+    expect(session.getSnapshot().projects?.groups).toMatchObject([
+      { id: group.id, captureSupported: retrySamePage },
+    ])
+    if (!retrySamePage)
+      expect(screen.getByRole("button", { name: "Start syncing" })).toBeDisabled()
+    expect(ongoing.enable).not.toHaveBeenCalled()
+  },
+)
 
 it.each(["unchanged", "changed", "opted out"] as const)(
   "checks the %s Team choice across a pause before the folder is verified",

@@ -510,13 +510,16 @@ export class CloudProjectReader {
       const fallback = latest ?? previous
       if (
         !more &&
+        page.retrySamePage &&
         page.partial &&
         !page.groups.length &&
         !page.nextCursor &&
-        !fallback?.next &&
-        fallback?.groups.length
+        fallback &&
+        !fallback.next &&
+        fallback.pages.get(JSON.stringify(cursor))?.groups.length
       ) {
-        latest = { ...fallback, partial: true, deferred: page.retrySamePage ? null : undefined }
+        // Keep evidence only from a checked page in this scan while the cursor can resume.
+        latest = { ...fallback, partial: true, deferred: cursor }
       } else {
         latest = mergeProjectPage(fallback, cursor, page)
       }

@@ -311,10 +311,7 @@ export class CloudProjectDraft {
       this.targets[group.id] = team.id
       this.discoveryChoices.set(group.id, { kind: "suggested", binding })
     }
-    for (const [id, previous] of previousSuggestions) {
-      this.clearSuggestion(id, previous, paused)
-      if (!paused) this.choices[id] = false
-    }
+    for (const [id, previous] of previousSuggestions) this.clearSuggestion(id, previous, paused)
   }
 
   /** Require review when a staged folder no longer matches the displayed evidence. */
