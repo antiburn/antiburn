@@ -226,6 +226,27 @@ describe("Local tab", () => {
     })
   })
 
+  it("offers Open for a blocked clone only when its path is known", () => {
+    const blocked = (suspectedPath: string | null) =>
+      sessionsTabFolders(
+        local,
+        sources({
+          local: [repo("app", { status: "permission_denied", repoRoot: null, suspectedPath })],
+        }),
+      ).chosen[0]
+    expect(blocked(null)).toMatchObject({ path: "", canOpen: false })
+    expect(blocked("/code/app")).toMatchObject({ path: "/code/app", canOpen: true })
+  })
+
+  it("treats a blank WSL name as native", () => {
+    const result = sessionsTabFolders(
+      local,
+      sources({ local: [repo("app", { wslDistro: " " })], groups: [group("app")] }),
+    )
+    expect(result.chosen[0]).toMatchObject({ groupId: "app", canOpen: true })
+    expect(result.chosen[0]).not.toHaveProperty("wslDistro")
+  })
+
   it("shows a repository with no clone on this Mac as missing", () => {
     const result = sessionsTabFolders(
       local,
@@ -329,6 +350,18 @@ describe("Team tab", () => {
         }),
       ).chosen[0],
     ).toMatchObject({ name: "api", staged: true, otherDestinations: [] })
+  })
+
+  it("marks a staged folder as pending when Sync now drops its other destinations", () => {
+    const result = sessionsTabFolders(
+      team,
+      sources({
+        groups: [group("api")],
+        destinations: () => ["ws-acme", "ws-personal"],
+        staged: new Map([["api", "ws-acme"]]),
+      }),
+    )
+    expect(result.chosen[0]).toMatchObject({ staged: true, otherDestinations: [] })
   })
 
   it("shows a saved rule that discovery did not find as missing", () => {
