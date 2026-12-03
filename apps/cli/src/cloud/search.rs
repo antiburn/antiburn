@@ -13,12 +13,10 @@ use crate::{
     sessions::{SearchResponse, SearchSources, SessionMatch, SourceState},
 };
 
-use super::{CloudClient, Endpoint, read_body};
+use super::{CloudClient, Endpoint, MAX_PAGE_BYTES, read_body};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-
-const MAX_SEARCH_BYTES: usize = 512 * 1024;
 
 const MAX_QUERY_BYTES: usize = 200;
 
@@ -157,7 +155,7 @@ async fn fetch_page(
             .authed(client.http.post(url))
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body.to_string()),
-        MAX_SEARCH_BYTES,
+        MAX_PAGE_BYTES,
         Endpoint::Search,
     )
     .await?;

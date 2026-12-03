@@ -20,14 +20,16 @@ historical producer release; see `docs/cloud/capture.md`, `docs/cloud/cursor.md`
 
 ## `__SYNTHETIC_PROJECT__`
 
-The literal `__SYNTHETIC_PROJECT__` stands in for a project working directory.
-Consumers copy these files into a private temporary directory and replace every
-`__SYNTHETIC_PROJECT__` occurrence with the canonical absolute path of an
-existing approved project folder. Folder selection uses
+The [shared test helper](materialize.rs) copies the sources into a private
+temporary directory and replaces `__SYNTHETIC_PROJECT__` with the canonical
+absolute path of an existing approved project folder. It also seeds the SQLite
+databases and computes the Cursor CLI project and workspace keys. Both test
+suites use the same helper.
+
+Folder selection uses
 `ProjectSelection::new(vec![project])` with canonical paths without symlinks,
 then `ProjectSelection::admit`. Source storage roots are authorized separately
-and grant no project permission. Cursor CLI `<project-key>` and `<md5(cwd)>` are
-computed after substitution.
+and grant no project permission.
 
 ## Native titles and ownership
 

@@ -15,6 +15,9 @@ mod device;
 mod search;
 pub(crate) mod workspaces;
 
+/// Maximum body size for Cloud search and workspace list pages.
+const MAX_PAGE_BYTES: usize = 512 * 1024;
+
 pub(crate) use search::{CloudSession, SearchRequest, SessionFilters, search};
 
 /// Shown when no signed-in Cloud device is available or the access token is rejected.
