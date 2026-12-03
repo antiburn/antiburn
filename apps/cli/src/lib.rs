@@ -179,6 +179,14 @@ async fn run_command(
                 .map(Response::Workspaces)
                 .map_err(CliError::runtime);
         }
+        #[cfg(feature = "cloud")]
+        Command::Members(args) => {
+            let config = load_config(config.as_deref(), debug_terminal).await?;
+            return cloud::members::list(args, &config)
+                .await
+                .map(Response::Workspaces)
+                .map_err(CliError::runtime);
+        }
         Command::Get(args) => {
             #[cfg(feature = "cloud")]
             if matches!(args.source, cli::GetSource::Local) {

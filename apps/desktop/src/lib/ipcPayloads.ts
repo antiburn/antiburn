@@ -162,6 +162,18 @@ export interface AppSettings {
   workingWeek: "five" | "six" | "seven"
 }
 
+/** Terminal link and supported PATH checks. No startup scripts run. */
+export interface TerminalStatus {
+  command: "antiburn" | "antiburn-dev"
+  availability:
+    | "ready"
+    | "link_unavailable"
+    | "link_conflict"
+    | "path_missing"
+    | "path_unverified"
+    | "command_shadowed"
+}
+
 /** Read-only CLI and skill setup. Ready does not prove host discovery or callbacks. */
 export interface LocalToolsStatus {
   /** Ordering within the current desktop process. Keep this value in memory only. */
@@ -173,6 +185,8 @@ export interface LocalToolsStatus {
   cliTested: boolean
   /** The generated skill and bound config match their ownership receipts. */
   skillInstalled: boolean
+  /** Separate from the phase of the CLI and skill. */
+  terminal: TerminalStatus | null
   /** A setup failure class, not a raw error or filesystem path. */
   reason: string | null
 }

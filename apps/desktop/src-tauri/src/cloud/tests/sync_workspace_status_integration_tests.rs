@@ -475,12 +475,10 @@ fn cloud_status_lists_disconnected_team_consent_only_for_the_verified_personal_s
             ..Runner::default()
         },
     );
-    let anchor = anchor(directory.path());
     let statuses = saved_team_statuses(
         &store,
         Some(&personal()),
         |policy| saved_team_runner_status(&runners, &personal(), policy),
-        (&anchor, "synthetic"),
         None,
     )
     .unwrap();
@@ -517,14 +515,13 @@ fn cloud_status_lists_disconnected_team_consent_only_for_the_verified_personal_s
             &store,
             Some(&team_principal),
             |policy| saved_team_runner_status(&runners, &team_principal, policy),
-            (&anchor, "synthetic"),
             None,
         )
         .unwrap()
         .is_empty()
     );
     assert!(
-        saved_team_statuses(&store, None, |_| None, (&anchor, "synthetic"), None)
+        saved_team_statuses(&store, None, |_| None, None)
             .unwrap()
             .is_empty()
     );
@@ -741,99 +738,6 @@ fn cloud_retry_keeps_discovery_and_unrelated_saved_retry_timers() {
         runner.finalization_submissions,
         BTreeSet::from(["keep-this".into()])
     );
-}
-
-#[test]
-fn cloud_legacy_team_cleanup_warning_does_not_create_a_policy() {
-    use super::super::state::{Cleanup, Phase};
-    const LOST: &str = "synthetic-lost-team";
-    let directory = tempfile::tempdir().unwrap();
-    let store = Store::open(directory.path()).unwrap();
-    store.initialize_cloud_setup().unwrap();
-    let anchor = anchor(directory.path());
-    for workspace in [TEAM, LOST] {
-        if workspace == TEAM {
-            policy(&store, ACCOUNT, workspace, RESOURCE, ISSUER);
-        }
-        store
-            .register_cloud_workspace_slot(ISSUER, RESOURCE, ACCOUNT, workspace)
-            .unwrap();
-        let engine = anchor
-            .workspace_engine(
-                "synthetic".into(),
-                ACCOUNT.into(),
-                auth::Workspace {
-                    id: workspace.into(),
-                    name: "Example Team".into(),
-                    kind: auth::WorkspaceKind::Team,
-                },
-            )
-            .unwrap();
-        // This warning-only phase does not read the keyring.
-        engine
-            .state
-            .lock()
-            .unwrap()
-            .replace(Phase::SignedOut, Cleanup::RemoteUnconfirmed)
-            .unwrap();
-    }
-    let assert_flags = |value: &serde_json::Value| {
-        assert_eq!(value["localResetAvailable"], false);
-        assert_eq!(value["remoteRevocationUnconfirmed"], true);
-    };
-    let read_as = |principal: &auth::Session| {
-        serde_json::to_value(Status {
-            team_statuses: saved_team_statuses(
-                &store,
-                Some(principal),
-                |_| None,
-                (&anchor, "synthetic"),
-                None,
-            )
-            .unwrap(),
-            ..Status::default()
-        })
-        .unwrap()
-    };
-    for principal in [
-        auth::Session {
-            iss: "https://other-issuer.example".into(),
-            ..personal()
-        },
-        auth::Session {
-            resource: "https://other-api.example".into(),
-            ..personal()
-        },
-        auth::Session {
-            user: auth::User {
-                id: "other-account".into(),
-                ..personal().user
-            },
-            ..personal()
-        },
-    ] {
-        assert!(read_as(&principal).get("teamStatuses").is_none());
-    }
-    let before = read_as(&personal());
-    let index = |id| {
-        before["teamStatuses"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .position(|row| row["destinationId"] == id)
-            .unwrap()
-    };
-    let team = index(TEAM);
-    let lost = index(LOST);
-    assert_flags(&before["teamStatuses"][team]);
-    assert_flags(&before["teamStatuses"][lost]);
-    let lost_only = &before["teamStatuses"][lost];
-    assert_eq!(lost_only["accountId"], ACCOUNT);
-    assert_eq!(lost_only["status"], "reauth_required");
-    assert!(lost_only["consentVersion"].is_null());
-    assert!(lost_only["policyRevision"].is_null());
-    assert_eq!(lost_only["projects"], serde_json::json!([]));
-    assert!(lost_only.get("savedFolders").is_none());
 }
 
 #[test]

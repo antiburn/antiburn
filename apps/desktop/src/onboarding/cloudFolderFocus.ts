@@ -8,6 +8,12 @@ export async function changeFolderWithFocus(
 ) {
   if (!trigger || document.activeElement !== trigger) return change()
 
+  const originalRow = trigger.closest<HTMLElement>("[data-cloud-folder]")
+  // Keep focus on the row or section while its retry button is absent.
+  const waitingTarget = trigger.hasAttribute("data-folder-retry")
+    ? (originalRow ?? document.getElementById(foldersId))
+    : null
+  waitingTarget?.focus({ preventScroll: true })
   let focusMoved = false
   const onFocus = (event: FocusEvent) => {
     if (event.target !== trigger && event.target !== document.body) focusMoved = true
@@ -23,6 +29,7 @@ export async function changeFolderWithFocus(
     if (
       focusMoved ||
       (document.activeElement !== document.body &&
+        document.activeElement !== waitingTarget &&
         !(document.activeElement === trigger && trigger.matches(":disabled")))
     )
       return
@@ -35,16 +42,24 @@ export async function changeFolderWithFocus(
       return
     }
     const folders = document.getElementById(foldersId)
-    const row = Array.from(
-      folders?.querySelectorAll<HTMLElement>("[data-cloud-folder]") ?? [],
-    ).find((row) => row.dataset.cloudFolder === folderId)
+    const row = originalRow?.isConnected
+      ? originalRow
+      : Array.from(folders?.querySelectorAll<HTMLElement>("[data-cloud-folder]") ?? []).find(
+          (row) => row.dataset.cloudFolder === folderId,
+        )
+    const destination = 'select:not(:disabled, [aria-disabled="true"])'
+    const retry = 'button[data-folder-retry]:not(:disabled, [aria-disabled="true"])'
     const control = row?.querySelector<HTMLElement>(
-      'select:not(:disabled), button[role="switch"]:not(:disabled)',
+      `${destination}, ${retry}, button[role="switch"]:not(:disabled)`,
     )
+    const sectionControl = fallbackControl
+      ? folders?.querySelector<HTMLElement>(fallbackControl)
+      : !row && !folderId
+        ? (folders?.querySelector<HTMLElement>(`[data-cloud-folder] ${destination}`) ??
+          folders?.querySelector<HTMLElement>(retry))
+        : null
     const target =
-      control ??
-      (fallbackControl ? folders?.querySelector<HTMLElement>(fallbackControl) : null) ??
-      folders
+      control ?? sectionControl ?? (waitingTarget?.isConnected ? waitingTarget : folders)
     target?.focus()
   } finally {
     document.removeEventListener("focusin", onFocus)

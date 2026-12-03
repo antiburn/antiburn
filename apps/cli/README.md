@@ -181,11 +181,13 @@ human authorship.
 
 Standard builds use only local sessions. A Cloud-enabled CLI on macOS or Linux
 can reuse the Cloud connection in a running Antiburn Desktop app. Sign in
-there and approve session reads. If your existing connection allows only
-uploads, choose **Update device access** in Desktop and approve reads. The CLI
+there. If a command reports missing device access, open Antiburn Desktop Settings,
+choose **Update device access**, then retry. Settings shows one update for all
+actions missing from this release. Canceling leaves your current connection in place. The CLI
 does not ask for a separate key or store a credential. Use a matching Desktop build that
 provides a read-only token. If Cloud is disabled, the app is closed,
-or the device is not connected, search uses only the local index. Pass
+or the device is not connected, search uses only the local index. If Desktop is
+connected but cannot issue a token, search reports the error. Pass
 `--source local` to keep any search query on the device.
 `get` reads a local document unless you pass `--source cloud`.
 
@@ -214,6 +216,20 @@ Without `--limit`, the page size is 10. Each item has a `workspace_id`, `display
 `page.previous_cursor` to `--before`. Copy the cursor unchanged and use only
 one direction per request. `--include-total` requests `page.total_count` as a
 decimal string. A failed request writes an error to stderr and no page to stdout.
+
+To look up active members of a Team workspace, use its ID from `workspaces`:
+
+```sh
+antiburn members --workspace '<workspace_id>' --name-prefix 'Alex' --limit 10 --json
+```
+
+Team owners and admins can browse without a filter, search by name prefix, or use
+`--email` for an exact verified email. The response contains user IDs and display
+names, not email addresses. Use `--after` or `--before` with the returned cursor.
+The command uses the same Desktop grant as session search, but requests only
+`members:read`. If the CLI reports `approval_required`, open Antiburn Desktop
+Settings, choose **Update device access**, and retry. Approval does not change
+your Team role.
 
 Cloud reads default to the account's Personal workspace. To select another
 workspace you can access, set `cloud.workspace_id` in the CLI configuration:
@@ -247,8 +263,23 @@ same config, query, workspace, limit, filters, and source when passing
 `next_cursor` to `--after`. For Cloud-only searches, pass `previous_cursor` to
 `--before` to go back.
 Combined search returns Cloud hits in server order, then local hits in local
-index order. A search hit contains no receipt that links it to a local session.
-The CLI keeps the two identities separate.
+index order. A row contains both `local` and `cloud` only when a returned Cloud
+hit and a local search result have one matching accepted upload binding.
+The CLI checks the service origin, destination, upload account, and source path.
+It supports main Claude transcripts and OpenCode V2 sessions with an indexed
+database path. Other sources, copies with a different path, and missing or
+ambiguous bindings stay separate. The upload binding does not prove that the
+local contents match the current Cloud revision.
+
+Combined search pairs rows only when the whole Cloud result fits on the first
+page. A later page can contain another session with the same source key.
+For a multi-page Cloud result, the CLI returns every Cloud row and then the
+local rows separately. A continuation that passes local cursor validation makes
+one authorized Cloud search request. Cursors that fail those checks make no
+Cloud search request.
+If an earlier one-page pair loses visibility or its revision changes, start a
+new search. A local continuation references a row in the local database. It
+does not encode its session ID or source path.
 
 Use `--workspace` to select a Cloud workspace. `--active-from` includes sessions
 whose last activity is at or after that instant. `--active-before` includes

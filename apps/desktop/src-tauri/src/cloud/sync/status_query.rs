@@ -108,7 +108,6 @@ fn read_published(
         &store,
         Some(session),
         |policy| published(&policy.destination_id, &policy.revision),
-        (&engine, &app.config().identifier),
         eligibility
             .filter(|(checked, _)| session.same_grant(checked))
             .map(|(_, result)| result),
@@ -217,17 +216,12 @@ pub(super) fn read_exact(
                     .is_some_and(|active| active.same_grant(checked))
             })
             .map(|(_, result)| result);
-        result.team_statuses = authority
-            .with_engine(|engine| {
-                saved_team_statuses(
-                    &store,
-                    principal.as_ref(),
-                    |policy| saved_team_runner_status(&runners, principal.as_ref()?, policy),
-                    (engine, &app.config().identifier),
-                    eligible,
-                )
-            })
-            .map_err(|_| "Cloud is unavailable.")??;
+        result.team_statuses = saved_team_statuses(
+            &store,
+            principal.as_ref(),
+            |policy| saved_team_runner_status(&runners, principal.as_ref()?, policy),
+            eligible,
+        )?;
     }
     let device_enabled = !setup_failed && controller.sync.device_upload_enabled(&store)?;
     if !authority

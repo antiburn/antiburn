@@ -1,6 +1,6 @@
 //! Serialize setup work and fence observations from older setup revisions.
 
-use super::{Phase, Reason, Snapshot, Status};
+use super::{Phase, Reason, Snapshot, Status, TerminalStatus};
 
 pub(super) struct State {
     snapshot: Snapshot,
@@ -84,19 +84,17 @@ impl State {
         &mut self,
         revision: u64,
         result: Result<(), Reason>,
+        terminal: Option<TerminalStatus>,
     ) -> (Status, bool) {
         if self.snapshot.status.revision != revision {
             return (self.snapshot.status.clone(), false);
         }
-        let Err(reason) = result else {
-            return (self.snapshot.status.clone(), false);
-        };
         let mut snapshot = self.snapshot.clone();
-        snapshot.status = Status::failed(
-            reason,
-            reason != Reason::CliUnavailable,
-            !matches!(reason, Reason::CliUnavailable | Reason::CliTestFailed),
-        );
+        snapshot.status = Status::checked(result, terminal);
+        snapshot.status.revision = revision;
+        if snapshot.status == self.snapshot.status {
+            return (self.snapshot.status.clone(), false);
+        }
         (self.publish(snapshot), true)
     }
 }

@@ -11,7 +11,10 @@ use crate::{
     document::{MAX_DOCUMENT_BYTES, SessionDocument},
 };
 
+mod combined;
 mod device;
+pub(crate) mod members;
+mod receipt;
 mod search;
 pub(crate) mod workspaces;
 
@@ -20,9 +23,15 @@ const MAX_PAGE_BYTES: usize = 512 * 1024;
 
 pub(crate) use search::{CloudSession, SearchRequest, SessionFilters, search};
 
-/// Shown when no signed-in Cloud device is available or the access token is rejected.
+/// Shown when no signed-in Cloud device is available.
 pub(crate) const SIGNED_OUT: &str =
-    "not signed in to Cloud; open Antiburn Desktop, sign in, approve session reads, and try again";
+    "not_connected: not signed in to Cloud; sign in to Antiburn Desktop and try again";
+
+const SIGN_IN_GUIDANCE: &str = "sign in to Antiburn Desktop and try again";
+
+#[cfg(unix)]
+pub(crate) const UPDATE_REQUIRED: &str =
+    "approval_required: Open Antiburn Desktop Settings, choose Update device access, then retry.";
 
 pub(crate) const ACCESS_DENIED: &str = "Cloud access denied";
 
@@ -40,7 +49,20 @@ pub(crate) struct CloudClient {
 impl CloudClient {
     /// Load the app's current access proof. Absence means Cloud is not available.
     pub(crate) async fn connect(config: &Config) -> Result<Option<Self>, String> {
-        let Some(connection) = device::current(config).await? else {
+        Self::connect_for(config, device::ReadScope::Sessions).await
+    }
+
+    pub(crate) async fn connect_author_search(config: &Config) -> Result<Self, String> {
+        Self::connect_for(config, device::ReadScope::AuthorSearch)
+            .await?
+            .ok_or_else(|| SIGNED_OUT.into())
+    }
+
+    async fn connect_for(
+        config: &Config,
+        scope: device::ReadScope,
+    ) -> Result<Option<Self>, String> {
+        let Some(connection) = device::current(config, scope).await? else {
             return Ok(None);
         };
         let origin = validate_origin(&connection.origin)?;
@@ -172,7 +194,7 @@ async fn read_body(
                     _ => "Cloud rejected the request",
                 },
             ),
-            StatusCode::UNAUTHORIZED => ("unauthenticated", SIGNED_OUT),
+            StatusCode::UNAUTHORIZED => ("unauthenticated", SIGN_IN_GUIDANCE),
             StatusCode::FORBIDDEN => ("forbidden", ACCESS_DENIED),
             StatusCode::NOT_FOUND => (
                 "not_found",

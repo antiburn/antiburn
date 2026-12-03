@@ -132,10 +132,10 @@ it.each(["before", "after"])(
     act(() => emit({ destination: personal }))
     await waitFor(() => expect(workspaces).toHaveBeenCalledOnce())
     workspaces.mockImplementationOnce(async () => {
-      emit({ captureUpdateAvailable: true })
+      emit({ accessUpdateAvailable: true })
       return [personal]
     })
-    const saved: CloudSnapshot = { ...(await port.read()), captureUpdateAvailable: false }
+    const saved: CloudSnapshot = { ...(await port.read()), accessUpdateAvailable: false }
     vi.mocked(port.save).mockImplementationOnce(async (draft) => {
       if (eventOrder === "before") emit({ ...saved, draft })
       return { ...saved, draft }
@@ -158,83 +158,33 @@ it.each(["before", "after"])(
   },
 )
 
-it("disables device access updates while the parent is busy or destinations are refreshing", async () => {
-  const { port } = fixture({
-    captureUpdateAvailable: true,
-    draft: { screen: "identity", folders: [] },
-  })
-  const personal: CloudWorkspace = {
-    id: "synthetic-personal",
-    name: "Personal",
-    kind: "personal",
-  }
-  const workspaces = vi.fn<NonNullable<typeof port.workspaces>>().mockResolvedValue([personal])
-  port.workspaces = workspaces
-  const props = { port, analytics: false, onBack: vi.fn(), onComplete: vi.fn() }
-  const { rerender } = render(<CloudOnboarding {...props} busy />)
-  const update = await screen.findByRole("button", {
-    name: "Update device access to upload sessions",
-  })
-  expect(update).toBeDisabled()
-
-  rerender(<CloudOnboarding {...props} />)
-  expect(update).toBeEnabled()
-  await waitFor(() => expect(workspaces).toHaveBeenCalledOnce())
-  let finishRefresh!: (workspaces: CloudWorkspace[]) => void
-  workspaces.mockReturnValueOnce(new Promise((resolve) => (finishRefresh = resolve)))
-  const next = screen.getByRole("button", { name: "Continue to folders" })
-  fireEvent.click(next)
-  expect(update).toBeDisabled()
-  expect(next).toHaveAttribute("aria-busy", "true")
-
-  await act(async () => finishRefresh([]))
-  expect(update).toBeEnabled()
-})
-
-it("keeps an upload access update cancellable in onboarding after sign-in is lost", async () => {
-  const { port, emit, ongoing } = fixture({
-    captureUpdateAvailable: true,
-    draft: { screen: "identity", folders: [] },
-  })
-  const disconnected: CloudSnapshot = {
-    ...emptyCloudSnapshot,
-    authEnabled: true,
-    status: "offline",
-  }
-  const current = await port.read()
-  const begin = vi
-    .spyOn(port, "begin")
-    .mockResolvedValueOnce({ ...current, accessUpdate: "waiting" })
-    .mockResolvedValueOnce(current)
-  const cancel = vi.spyOn(port, "cancel").mockResolvedValue(disconnected)
-  const signOut = vi.spyOn(port, "signOut")
+it("leaves access upgrades to Settings for an incomplete grant", async () => {
+  const { port, emit } = cloudProjectFixture()
+  const begin = vi.spyOn(port, "begin").mockResolvedValue(await port.read())
+  emit({ accessUpdateAvailable: true, draft: { screen: "identity", folders: [] } })
   render(
     <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
   )
-  fireEvent.click(
-    await screen.findByRole("button", { name: "Update device access to upload sessions" }),
+  await screen.findByRole("heading", { name: "You’re signed in to antiburn" })
+  expect(screen.queryByRole("button", { name: "Update device access" })).toBeNull()
+  expect(screen.getByRole("button", { name: "Continue to folders" })).toBeEnabled()
+
+  act(() =>
+    emit({
+      ...emptyCloudSnapshot,
+      authEnabled: true,
+      identity: null,
+      status: "signed_out",
+      accessUpdate: "waiting",
+    }),
   )
-  expect(await screen.findByText(/your current connection stays active/i)).toBeVisible()
-  expect(begin).toHaveBeenCalledExactlyOnceWith("capture")
-
-  act(() => emit({ ...disconnected, destination: null, accessUpdate: "waiting" }))
   expect(screen.getByRole("heading", { name: "Sign in to Antiburn" })).toBeVisible()
-  expect(screen.queryByText(/your current connection stays active/i)).toBeNull()
-  expect(screen.queryByRole("button", { name: "Sign in with GitHub" })).toBeNull()
-  fireEvent.click(screen.getByRole("button", { name: "Cancel access update" }))
-
-  const signIn = await screen.findByRole("button", { name: "Sign in with GitHub" })
   expect(screen.queryByRole("button", { name: "Cancel access update" })).toBeNull()
-  fireEvent.click(signIn)
-  expect(
-    await screen.findByRole("heading", { name: "You’re signed in to antiburn" }),
-  ).toBeVisible()
-  expect(screen.queryByRole("button", { name: "Cancel sign-in" })).toBeNull()
-  expect(begin).toHaveBeenLastCalledWith()
-  expect(cancel).toHaveBeenCalledOnce()
-  expect(signOut).not.toHaveBeenCalled()
-  expect(port.save).not.toHaveBeenCalled()
-  expect(ongoing.enable).not.toHaveBeenCalled()
+  expect(screen.getByRole("status")).toHaveTextContent("open Settings to cancel")
+  expect(screen.getByRole("button", { name: "Continue locally" })).toBeEnabled()
+  act(() => emit({ accessUpdate: null }))
+  fireEvent.click(screen.getByRole("button", { name: "Sign in with GitHub" }))
+  await waitFor(() => expect(begin).toHaveBeenCalledExactlyOnceWith(undefined))
 })
 
 it("waits for a fresh workspace list before showing folder choices", async () => {
@@ -412,8 +362,7 @@ it("cancels only the pending browser attempt before local completion", async () 
   port.cancel = vi.fn(async () => ({
     ...emptyCloudSnapshot,
     authEnabled: true,
-    status: "revocation_unconfirmed" as const,
-    revocationPending: true,
+    status: "cancelled" as const,
   }))
   const done = vi.fn()
   render(<CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={done} />)

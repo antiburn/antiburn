@@ -54,6 +54,51 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+it("restores the current account and its folders when sign-out fails", async () => {
+  const { port, ongoing } = fixture(signedIn)
+  port.signOut = vi.fn().mockRejectedValue(new Error("command failed"))
+  const session = new CloudSession(port)
+  const stop = session.subscribe(vi.fn())
+  await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
+  await session.signOut()
+  expect(session.getSnapshot().cloud).toMatchObject({
+    identity: signedIn.identity,
+    status: "signed_in",
+  })
+  await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
+  expect(ongoing.groups).toHaveBeenCalledTimes(2)
+  stop()
+})
+
+it("releases account actions when the failed sign-out recovery read stalls", async () => {
+  const { port, ongoing } = fixture(signedIn)
+  port.signOut = vi.fn().mockRejectedValue(new Error("Synthetic sign-out failure"))
+  vi.useFakeTimers()
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.advanceTimersByTimeAsync(0)
+    let finish!: (account: CloudSnapshot) => void
+    vi.mocked(port.read).mockReturnValueOnce(new Promise((resolve) => (finish = resolve)))
+    const signedOut = session.signOut()
+    await vi.advanceTimersByTimeAsync(29_999)
+    expect(session.getSnapshot().accountBusy).toBe(true)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(await signedOut).toBe(false)
+    expect(session.getSnapshot()).toMatchObject({
+      accountBusy: false,
+      cloud: { identity: null, status: "credential_failed" },
+      projects: null,
+    })
+    finish(signedIn)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(session.getSnapshot().cloud.identity).toBeNull()
+    expect(ongoing.groups).toHaveBeenCalledOnce()
+  } finally {
+    stop()
+  }
+})
+
 it("shows marketing by default and never polls the browser or infers authentication", async () => {
   vi.useFakeTimers()
   const { port, ongoing } = fixture()
@@ -88,7 +133,7 @@ it("deduplicates visible entries and resumes the actual draft without phantom id
   expect(stopWatch).toHaveBeenCalledOnce()
 })
 
-it.each(["account", "ongoing", "workspace"] as const)(
+it.each(["account", "ongoing"] as const)(
   "stops a %s watch returned to a superseded load",
   async (kind) => {
     const { port, ongoing } = cloudProjectFixture()
@@ -101,8 +146,7 @@ it.each(["account", "ongoing", "workspace"] as const)(
     const watch = vi.fn<() => Promise<() => void>>()
     watch.mockReturnValueOnce(first).mockResolvedValueOnce(stopCurrent)
     if (kind === "account") port.watch = watch
-    else if (kind === "ongoing") ongoing.watch = watch
-    else port.watchWorkspace = watch
+    else ongoing.watch = watch
 
     const session = new CloudSession(port)
     const stop = session.subscribe(vi.fn())

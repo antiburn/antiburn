@@ -1,4 +1,4 @@
-//! Install the canonical Claude Code skill without running an agent or the CLI.
+//! Install the release skill without running an agent or the CLI.
 
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
@@ -115,7 +115,7 @@ fn automatic_installation(distribution: bool, debug: bool, identifier: &str) -> 
     distribution && !debug && identifier == RELEASE_IDENTIFIER
 }
 
-/// Only the macOS release distribution owns the default Claude Code skill.
+/// Only the macOS release distribution installs the release skill.
 pub(crate) fn enabled(app: &tauri::AppHandle) -> bool {
     automatic_installation(
         cfg!(feature = "distribution"),
@@ -150,8 +150,7 @@ fn reconcile_bound(data: &Path, home: &Path, runtime: &CliRuntime) -> Result<(),
     reconcile(data, home, &proposed)
 }
 
-/// Replace only the exact bytes in the receipt. A pending write can resume on
-/// the next launch. A removed or changed managed file stays untouched.
+/// Try both destinations under one lock. Each receipt owns only its own copy.
 fn reconcile(data: &Path, home: &Path, proposed: &[u8]) -> Result<(), Reason> {
     if data.file_name().and_then(|name| name.to_str()) != Some(RELEASE_IDENTIFIER) {
         return Err(Reason::SetupUnavailable);
@@ -162,7 +161,18 @@ fn reconcile(data: &Path, home: &Path, proposed: &[u8]) -> Result<(), Reason> {
     let _lock = transaction::Lock::acquire(&state).map_err(|_| Reason::SetupUnavailable)?;
 
     checked_directory(home)?;
-    let profile = home.join(".claude");
+    let claude = reconcile_profile(home.join(".claude"), &state.join("receipt.json"), proposed);
+    let shared = reconcile_profile(
+        home.join(".agents"),
+        &state.join("shared-receipt.json"),
+        proposed,
+    );
+    claude.and(shared)
+}
+
+/// Replace only receipt-owned bytes. A pending write can resume on the next
+/// launch. A removed or changed managed file stays untouched.
+fn reconcile_profile(profile: PathBuf, receipt_path: &Path, proposed: &[u8]) -> Result<(), Reason> {
     let skills = profile.join("skills");
     let directory = skills.join("antiburn");
     for path in [&profile, &skills, &directory] {
@@ -171,8 +181,7 @@ fn reconcile(data: &Path, home: &Path, proposed: &[u8]) -> Result<(), Reason> {
         }
     }
     let skill_path = directory.join("SKILL.md");
-    let receipt_path = state.join("receipt.json");
-    let mut receipt_bytes = read_optional(&receipt_path)?;
+    let mut receipt_bytes = read_optional(receipt_path)?;
     let mut receipt = if let Some(bytes) = &receipt_bytes {
         let receipt: Receipt =
             serde_json::from_slice(bytes).map_err(|_| Reason::OwnershipConflict)?;
@@ -220,7 +229,7 @@ fn reconcile(data: &Path, home: &Path, proposed: &[u8]) -> Result<(), Reason> {
         if let Some(installed) = current.as_deref() {
             finish_first_publication(&skill_path, installed, &mut receipt)?;
             if installed == proposed {
-                return save(&receipt_path, &receipt, &mut receipt_bytes);
+                return save(receipt_path, &receipt, &mut receipt_bytes);
             }
         }
     }
@@ -232,14 +241,14 @@ fn reconcile(data: &Path, home: &Path, proposed: &[u8]) -> Result<(), Reason> {
         .skill
         .prepare_replacement(current.as_deref(), proposed.to_vec());
     receipt.first_publication = None;
-    save(&receipt_path, &receipt, &mut receipt_bytes)?;
+    save(receipt_path, &receipt, &mut receipt_bytes)?;
     for path in [&receipt.profile, &skills, &directory] {
         ensure_directory(path)?;
     }
     if current.is_none() {
         let (stage, proof) = stage_first(&skill_path, proposed)?;
         receipt.first_publication = Some(proof);
-        save(&receipt_path, &receipt, &mut receipt_bytes)?;
+        save(receipt_path, &receipt, &mut receipt_bytes)?;
         let installed = publish_first(
             &stage,
             &skill_path,
@@ -256,7 +265,7 @@ fn reconcile(data: &Path, home: &Path, proposed: &[u8]) -> Result<(), Reason> {
         }
         receipt.skill.active = receipt.skill.pending.take();
     }
-    save(&receipt_path, &receipt, &mut receipt_bytes)
+    save(receipt_path, &receipt, &mut receipt_bytes)
 }
 
 /// Create an initial receipt without leaving a second link after a crash.

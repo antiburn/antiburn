@@ -40,14 +40,28 @@ pub const CAPTURE_AND_SESSION_SCOPE: &str = "capture:write sessions:list session
 #[cfg(test)]
 pub const CAPTURE_SESSION_AND_TEAM_JOIN_SCOPE: &str =
     "capture:write sessions:list sessions:read workspaces:join";
+/// CLI read scope plus workspace member listing. Used only in tests.
+#[cfg(test)]
+pub const CAPTURE_SESSION_AND_MEMBERS_SCOPE: &str =
+    "capture:write sessions:list sessions:read members:read";
 
 /// Device actions this version understands. Unknown names never enable a feature.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum DeviceAction {
     CaptureWrite,
     SessionList,
     SessionRead,
+    MembersRead,
 }
+
+/// Actions this release needs for Desktop and its bundled CLI. The server checks workspace permissions separately.
+pub(super) const REQUIRED_ACTIONS: &[DeviceAction] = &[
+    #[cfg(unix)]
+    DeviceAction::CaptureWrite,
+    DeviceAction::SessionList,
+    DeviceAction::SessionRead,
+    DeviceAction::MembersRead,
+];
 
 impl DeviceAction {
     pub(super) const fn name(self) -> &'static str {
@@ -55,6 +69,7 @@ impl DeviceAction {
             Self::CaptureWrite => "capture:write",
             Self::SessionList => "sessions:list",
             Self::SessionRead => "sessions:read",
+            Self::MembersRead => "members:read",
         }
     }
 }
@@ -289,6 +304,10 @@ impl Session {
         self.grant_id == grant_id && self.expires_at == expires_at
     }
 
+    pub(super) fn needs_access_update(&self) -> bool {
+        REQUIRED_ACTIONS.iter().any(|&action| !self.allows(action))
+    }
+
     /// Pin account grant authority and the local Personal anchor across rotation.
     pub fn same_grant(&self, other: &Self) -> bool {
         self.user.id == other.user.id
@@ -486,50 +505,57 @@ pub(super) struct AccessUpgrade {
     pub requested_scope: String,
 }
 
-/// OS-only refresh record. `session: None` permits logout only, never authentication;
-/// cleanup can retain one extra returned proof without replacing the original.
+/// Store verified grant authority and its rotating refresh proof only in the OS vault.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Credential {
+    pub version: u8,
+    #[serde(rename = "generation")]
     pub epoch: String,
     pub issuer: String,
     pub resource: String,
     pub refresh_token: String,
-    #[serde(default)]
-    pub cleanup_refresh_tokens: Vec<String>,
-    /// Old keyring records omit this bit. Their proofs remain logout-only.
-    #[serde(default)]
-    pub account_grant: bool,
-    pub session: Option<Session>,
+    pub session: Session,
     /// Keep the previous credential intact until the new epoch is active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) replacement: Option<ReplacementCredential>,
+    /// Keep both proofs for logout when neither may restore access.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) logout_only: bool,
 }
 
 /// Verified candidate saved alongside the previous credential in the same OS entry.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ReplacementCredential {
+    #[serde(rename = "generation")]
     pub epoch: String,
     pub refresh_token: String,
     pub session: Session,
 }
 
 impl Credential {
-    /// Resolve authority using only the committed nonsecret state epoch.
+    /// Select only the committed proof. Keep the other proof for revocation after a crash.
     pub(super) fn for_epoch(mut self, epoch: &str) -> Option<Self> {
-        if self.epoch == epoch {
-            self.replacement = None;
-            return Some(self);
+        if self.logout_only {
+            return None;
         }
-        let replacement = self
+        if self.epoch != epoch {
+            self.select_replacement(|other| other == epoch);
+        }
+        (self.epoch == epoch).then_some(self)
+    }
+
+    pub(super) fn select_replacement(&mut self, matches: impl FnOnce(&str) -> bool) {
+        if let Some(other) = self
             .replacement
-            .take()
-            .filter(|replacement| replacement.epoch == epoch)?;
-        self.epoch = replacement.epoch;
-        self.refresh_token = replacement.refresh_token;
-        self.session = Some(replacement.session);
-        Some(self)
+            .as_mut()
+            .filter(|other| matches(&other.epoch))
+        {
+            std::mem::swap(&mut self.epoch, &mut other.epoch);
+            std::mem::swap(&mut self.refresh_token, &mut other.refresh_token);
+            std::mem::swap(&mut self.session, &mut other.session);
+        }
     }
 }
 
@@ -539,13 +565,12 @@ impl Credential {
 /// Implementors must use secure storage, replace the whole record on write, and
 /// return errors without secrets. A read failure is not an absent credential.
 /// A successful write must be durable before it returns. Failed writes must not
-/// claim success; the engine closes access and keeps revocation uncertainty.
+/// claim success. Local state selects the generation that can restore access.
 /// These synchronous calls require the Cloud blocking-work permit.
 pub trait Vault: Send + Sync {
     /// Return absence only for a missing entry; malformed or inaccessible storage is an error.
     fn read(&self) -> Result<Option<Credential>, Failure>;
     /// Delete only when given `None`; deleting an absent credential succeeds.
-    /// The engine records confirmed revocation before requesting deletion.
     fn write(&self, credential: Option<&Credential>) -> Result<(), Failure>;
 }
 
@@ -557,21 +582,20 @@ pub struct KeyringVault {
 }
 impl KeyringVault {
     /// Derive the namespace in memory without opening the keyring during UI setup.
-    pub fn new(service: String, directory: &std::path::Path) -> Self {
-        let namespace =
-            URL_SAFE_NO_PAD.encode(Sha256::digest(directory.as_os_str().as_encoded_bytes()));
+    pub fn new(service: String, directory: &std::path::Path, config: Option<&Config>) -> Self {
+        let mut hash = Sha256::new();
+        hash.update(directory.as_os_str().as_encoded_bytes());
+        if let Some(config) = config {
+            hash.update([0]);
+            hash.update(&config.issuer);
+            hash.update([0]);
+            hash.update(&config.resource);
+        }
         Self {
             service,
-            account: format!("cloud-grant-v2-{namespace}"),
+            account: format!("cloud-grant-{}", URL_SAFE_NO_PAD.encode(hash.finalize())),
         }
     }
-}
-
-/// Derive an isolated slot from exact authority IDs, never from display labels.
-pub(super) fn workspace_namespace(config: &Config, account: &str, workspace: &str) -> String {
-    let binding = serde_json::to_vec(&(&config.issuer, &config.resource, account, workspace))
-        .expect("string tuple serialization");
-    URL_SAFE_NO_PAD.encode(Sha256::digest(binding))
 }
 
 impl Vault for KeyringVault {
@@ -582,16 +606,12 @@ impl Vault for KeyringVault {
             Ok(value) => {
                 let credential: Credential =
                     serde_json::from_str(&value).map_err(|_| Failure::CredentialFailed)?;
-                if credential.cleanup_refresh_tokens.len() > 1
+                if credential.version != 1
                     || !bounded(&credential.refresh_token, 16_384)
                     || credential
                         .replacement
                         .as_ref()
                         .is_some_and(|replacement| !bounded(&replacement.refresh_token, 16_384))
-                    || credential
-                        .cleanup_refresh_tokens
-                        .iter()
-                        .any(|proof| !bounded(proof, 16_384))
                 {
                     return Err(Failure::CredentialFailed);
                 }

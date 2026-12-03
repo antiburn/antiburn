@@ -63,6 +63,62 @@ it("loads every Settings page in cursor order without saving folder choices", as
   }
 })
 
+it.each([null, "2"])(
+  "restarts at page one when page two reports policy %s",
+  async (policyGeneration) => {
+    const { port, ongoing } = cloudProjectFixture()
+    const stale = projectGroup()
+    const replacement = projectGroup({ id: "replacement" })
+    let finish!: (page: ProjectPage) => void
+    ongoing.groups
+      .mockResolvedValueOnce({ ...projectPage([stale], firstCursor), policyGeneration: "1" })
+      .mockResolvedValueOnce({
+        ...projectPage(policyGeneration ? [replacement] : []),
+        partial: !policyGeneration,
+        policyGeneration,
+      })
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve
+          }),
+      )
+    const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
+    const stop = session.subscribe(vi.fn())
+    try {
+      await vi.waitFor(() => expect(ongoing.groups).toHaveBeenCalledTimes(3))
+      expect(ongoing.groups.mock.calls.map(([, cursor]) => cursor)).toEqual([
+        null,
+        firstCursor,
+        null,
+      ])
+      const display = session.getSnapshot()
+      expect(display.projects?.groups).toMatchObject([
+        {
+          id: stale.id,
+          previouslyEligible: true,
+          captureSupported: false,
+          discoveryStale: true,
+        },
+      ])
+      expect(await session.changeSettingsFolder(display, stale.id, "synthetic-personal")).toBe(
+        false,
+      )
+      await session.startSync(display)
+      expect(ongoing.enable).not.toHaveBeenCalled()
+      expect(ongoing.setProject).not.toHaveBeenCalled()
+      finish({ ...projectPage([replacement]), policyGeneration: "2" })
+      await vi.waitFor(() =>
+        expect(session.getSnapshot().projects?.groups).toMatchObject([
+          { id: replacement.id, captureSupported: true },
+        ]),
+      )
+    } finally {
+      stop()
+    }
+  },
+)
+
 it("keeps Settings choices unselected when the port supports onboarding previews", async () => {
   const { port, ongoing } = cloudProjectFixture()
   const group = projectGroup({ githubOrganization: "example-org" })
@@ -174,16 +230,23 @@ it.each(["same", "changed"] as const)(
           { id: "studio", sessionCount: 7 },
           {
             id: "later",
-            discoveryStale: boundary === "changed",
-            captureSupported: boundary === "same",
+            discoveryStale: true,
+            captureSupported: false,
           },
         ],
       })
       expect(
         session.getSnapshot().projects?.groups[0]?.memberPaths?.includes(oldWorktree),
-      ).toBe(boundary === "same")
-      if (boundary === "changed")
-        expect(session.getSnapshot().contextRevision).toBeGreaterThan(previousRevision)
+      ).toBe(true)
+      expect(session.getSnapshot().contextRevision).toBeGreaterThan(previousRevision)
+      expect(
+        await session.changeSettingsFolder(
+          session.getSnapshot(),
+          "later",
+          "synthetic-personal",
+        ),
+      ).toBe(false)
+      expect(ongoing.enable).not.toHaveBeenCalled()
       finish(projectPage([{ ...first, sessionCount: 6 }, later]))
       await refresh
       expect(ongoing.groups).toHaveBeenCalledTimes(4)
@@ -226,6 +289,34 @@ it("continues through an empty partial Settings page to its next cursor", async 
       hasMore: false,
       partial: true,
       groups: [{ id: "studio" }, { id: "later" }],
+    })
+  } finally {
+    stop()
+    vi.useRealTimers()
+  }
+})
+
+it("bounds a listing across different cursors and keeps the unfinished page available", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const group = projectGroup()
+  let turns = 0
+  ongoing.groups.mockImplementation(async () => {
+    const cursor = { ...firstCursor, cwd: `/Example/Page-${++turns}` }
+    await new Promise((resolve) => setTimeout(resolve, 5_000))
+    return projectPage([group], cursor)
+  })
+  vi.useFakeTimers()
+  const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.advanceTimersByTimeAsync(119_999)
+    expect(turns).toBe(24)
+    expect(session.getSnapshot().projects?.refreshError).toBeUndefined()
+    await vi.advanceTimersByTimeAsync(30_001)
+    expect(turns).toBe(24)
+    expect(session.getSnapshot().projects).toMatchObject({
+      hasMore: true,
+      refreshError: "Could not check session folders.",
     })
   } finally {
     stop()

@@ -298,7 +298,7 @@ it("accepts usable partial rows immediately and rechecks on focus", async () => 
   }
 })
 
-it("keeps usable cached rows without retrying an empty partial refresh", async () => {
+it("keeps cached rows for display only after an empty partial refresh", async () => {
   const { port, ongoing } = cloudProjectFixture()
   ongoing.groups
     .mockResolvedValue({ ...discovery, groups: [], sourceRoots: [], partial: true })
@@ -315,7 +315,13 @@ it("keeps usable cached rows without retrying an empty partial refresh", async (
       loaded: true,
       loading: false,
       partial: true,
-      groups: [expect.objectContaining({ id: "studio", captureSupported: true })],
+      groups: [
+        expect.objectContaining({
+          id: "studio",
+          captureSupported: false,
+          previouslyEligible: true,
+        }),
+      ],
     })
     expect(session.getSnapshot().projects?.retrying).not.toBe(true)
     expect(ongoing.enable).not.toHaveBeenCalled()
@@ -737,7 +743,7 @@ it("blocks approval if a new workspace check denies access to cached rows", asyn
   }
 })
 
-it("keeps verified choices usable after a workspace refresh times out", async () => {
+it("blocks cached approvals after a workspace refresh times out", async () => {
   const { port, ongoing } = cloudProjectFixture()
   const workspaces = vi.mocked(port.workspaces!)
   vi.useFakeTimers()
@@ -764,14 +770,14 @@ it("keeps verified choices usable after a workspace refresh times out", async ()
     const save = session.startSync(rendered)
     await vi.advanceTimersByTimeAsync(1_000)
     await save
-    expect(ongoing.enable).toHaveBeenCalledOnce()
+    expect(ongoing.enable).not.toHaveBeenCalled()
   } finally {
     stop()
     vi.useRealTimers()
   }
 })
 
-it("keeps cached choices usable when a folder refresh hangs without dispatching another read", async () => {
+it("blocks cached approvals while a folder refresh hangs", async () => {
   const { port, ongoing } = cloudProjectFixture()
   vi.useFakeTimers()
   const session = new CloudSession(port, { analytics: false })
@@ -804,12 +810,11 @@ it("keeps cached choices usable when a folder refresh hangs without dispatching 
     expect(ongoing.groups).toHaveBeenCalledTimes(2)
 
     await session.startSync()
-    expect(ongoing.enable).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ projects: projectGroup().projects }),
-    )
+    expect(ongoing.enable).not.toHaveBeenCalled()
     finish({ ...discovery, groups: [] })
+    await vi.advanceTimersByTimeAsync(0)
     await recheck
-    expect(ongoing.groups).toHaveBeenCalledTimes(2)
+    expect(ongoing.groups).toHaveBeenCalledTimes(3)
     expect(session.getSnapshot().projects?.groups.map(({ id }) => id)).toEqual(["studio"])
   } finally {
     stop()

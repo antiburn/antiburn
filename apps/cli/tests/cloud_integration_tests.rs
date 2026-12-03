@@ -65,14 +65,15 @@ impl Fixture {
     }
 
     fn run_connected(&self, command: &mut Command) -> Output {
-        self.run_with_broker_reply(
-            command,
-            json!({
-                "origin": self.origin,
-                "read_token": KEY,
-                "personal_workspace_id": WORKSPACE
-            }),
-        )
+        self.run_with_broker_reply(command, self.connected_reply())
+    }
+
+    fn connected_reply(&self) -> Value {
+        json!({
+            "origin": self.origin,
+            "read_token": KEY,
+            "personal_workspace_id": WORKSPACE
+        })
     }
 
     fn run_with_broker_reply(&self, command: &mut Command, body: Value) -> Output {
@@ -81,6 +82,25 @@ impl Fixture {
     }
 
     fn run_with_broker(command: &mut Command, data: &Path, body: Value) -> Output {
+        let request = if command.get_args().any(|arg| {
+            matches!(
+                arg.to_str(),
+                Some("--author-name" | "--author-id" | "--author-email")
+            )
+        }) {
+            "device-read-authors-v1\n"
+        } else {
+            "device-read-session-v1\n"
+        };
+        Self::run_with_scope(command, data, body, request)
+    }
+
+    fn run_with_scope(
+        command: &mut Command,
+        data: &Path,
+        body: Value,
+        request_line: &str,
+    ) -> Output {
         let path = data.join("cloud-device.sock");
         let listener = UnixListener::bind(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -97,7 +117,7 @@ impl Fixture {
                                 .unwrap();
                             let mut request = String::new();
                             BufReader::new(&stream).read_line(&mut request).unwrap();
-                            assert_eq!(request, "device-read-session-v1\n");
+                            assert_eq!(request, request_line);
                             writeln!(stream, "{body}").unwrap();
                             break;
                         }
@@ -329,8 +349,15 @@ fn assert_private_error(output: Output, expected: &str) {
     assert!(!error.contains("private-synthetic-body"), "{error}");
 }
 
-fn item(id: &str, title: &str, _: Option<&str>) -> Value {
-    json!({"workspace_id":WORKSPACE,"session_id":id,"revision":REVISION,"title":title,"author":{"user_id":THIRD,"display_name":"Robin Vale"},"agent":{"name":null,"version":null},"activity_started_at":"1970-01-01T00:00:15Z","activity_ended_at":"1970-01-02T02:00:00Z","match":null})
+fn item(id: &str, title: &str, source: Option<&str>) -> Value {
+    use sha2::{Digest, Sha256};
+    let key = source.map(|value| {
+        Sha256::digest(value.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    });
+    json!({"source_key":key,"workspace_id":WORKSPACE,"session_id":id,"revision":REVISION,"title":title,"author":{"user_id":THIRD,"display_name":"Robin Vale"},"agent":{"name":null,"version":null},"activity_started_at":"1970-01-01T00:00:15Z","activity_ended_at":"1970-01-02T02:00:00Z","match":null})
 }
 fn search_page(items: Vec<Value>, size: u16, next: Option<&str>) -> Value {
     json!({"items":items,"page":{"size":size,"next_cursor":next,"previous_cursor":null,"total_count":null},"author_filter_applied":false,"rank_version":1})
@@ -553,7 +580,7 @@ fn rejects_an_unprotected_device_socket_but_local_search_ignores_it() {
 }
 
 #[test]
-fn keeps_local_and_cloud_matches_separate_with_an_unbound_receipt() {
+fn pairs_only_the_accepted_local_binding_from_the_same_resource() {
     let mut older = item(OTHER, "Cloud two", Some("scope/sample-two"));
     older["activity_started_at"] = json!("1970-01-01T00:00:15.100Z");
     let mut newer = item(THIRD, "Cloud three", Some("scope/sample-three"));
@@ -579,7 +606,13 @@ fn keeps_local_and_cloud_matches_separate_with_an_unbound_receipt() {
     assert_eq!(result["sources"]["cloud"]["truncated"], false);
     assert_eq!(result["sources"]["local"]["truncated"], false);
     let matches = result["sessions"].as_array().unwrap();
-    assert_eq!(matches.len(), 7);
+    assert_eq!(matches.len(), 6);
+    assert_eq!(matches[0]["local"]["identity"]["environment_key"], "native");
+    assert_eq!(matches[0]["local"]["identity"]["session_id"], "sample-one");
+    assert_eq!(
+        matches[3]["local"]["identity"]["environment_key"],
+        "wsl:synthetic"
+    );
     assert_eq!(matches[0]["cloud"]["session_id"], SESSION);
     assert_eq!(matches[1]["cloud"]["session_id"], OTHER);
     assert_eq!(matches[2]["cloud"]["session_id"], THIRD);
@@ -593,7 +626,7 @@ fn keeps_local_and_cloud_matches_separate_with_an_unbound_receipt() {
 }
 
 #[test]
-fn a_matching_opencode_path_does_not_prove_the_connected_account() {
+fn opencode_binding_requires_the_exact_database_path_even_for_the_same_basename() {
     const SOURCE: &str = "scope-opencode/opencode/b3BlbmNvZGUuZGI/c2FtcGxl";
     let mut remote = item(SESSION, "Cloud OpenCode", Some(SOURCE));
     remote["agent"]["name"] = json!("opencode");
@@ -620,9 +653,9 @@ fn a_matching_opencode_path_does_not_prove_the_connected_account() {
     insert_receipt(&db, SOURCE, &origin, true);
     let args = ["search", "Select this", "--source", "all"];
     let result = read_success(fixture.run(&args));
-    assert_eq!(result["sessions"].as_array().unwrap().len(), 2);
+    assert_eq!(result["sessions"].as_array().unwrap().len(), 1);
     assert_eq!(
-        result["sessions"][1]["local"]["identity"]["session_id"],
+        result["sessions"][0]["local"]["identity"]["session_id"],
         "sample"
     );
     assert_eq!(result["sessions"][0]["cloud"]["session_id"], SESSION);
@@ -653,7 +686,7 @@ fn explicit_combined_search_cannot_hide_cloud_access_denial() {
     for (status, expected) in [
         (
             "401 Unauthorized",
-            "unauthenticated: not signed in to Cloud; open Antiburn Desktop, sign in, approve session reads, and try again",
+            "unauthenticated: sign in to Antiburn Desktop and try again",
         ),
         ("403 Forbidden", "Cloud access denied"),
     ] {
@@ -1238,6 +1271,7 @@ fn personal_search_keeps_the_null_author_and_reports_the_ignored_filter() {
         json!({"q":"sample","filter":{"author":{"id":THIRD}},"page":{"size":20}}),
         page.clone(),
     );
+    row.as_object_mut().unwrap().remove("source_key");
     assert_eq!(result["sessions"][0]["cloud"], row);
     assert_eq!(result["author_filter_applied"], false);
 
@@ -1265,6 +1299,7 @@ fn team_search_keeps_the_author_id_when_the_display_name_is_null() {
     let fixture = Fixture::new(&origin);
     let result = read_success(fixture.run(&["search", "team", "--workspace", OTHER]));
     assert_cloud_post(server, &format!("{ROUTE_PREFIX}/{OTHER}/sessions/search"));
+    row.as_object_mut().unwrap().remove("source_key");
     assert_eq!(result["sessions"][0]["cloud"], row);
 }
 
@@ -1304,7 +1339,12 @@ fn cloud_text_hint_keeps_the_page_size_after_the_config_changes() {
         json!({"q":"sample", "page":{"size":7,"after":"-next"}}),
         search_page(vec![], 7, None),
     );
-    let next = follow_search_hint(&fixture, &output, "Continue with ");
+    let next = follow_search_hint(
+        &fixture,
+        &output,
+        "Continue with ",
+        "device-read-session-v1\n",
+    );
     assert!(next.status.success(), "{:?}", next.stderr);
     assert_cloud_post(
         server,
@@ -1312,7 +1352,7 @@ fn cloud_text_hint_keeps_the_page_size_after_the_config_changes() {
     );
 }
 
-fn follow_search_hint(fixture: &Fixture, output: &Output, label: &str) -> Output {
+fn follow_search_hint(fixture: &Fixture, output: &Output, label: &str, request: &str) -> Output {
     assert!(
         output.status.success(),
         "{}",
@@ -1326,10 +1366,13 @@ fn follow_search_hint(fixture: &Fixture, output: &Output, label: &str) -> Output
     let bin = tempfile::tempdir_in(fixture.root.path()).unwrap();
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_antiburn"), bin.path().join("antiburn"))
         .unwrap();
-    fixture.run_connected(
+    Fixture::run_with_scope(
         Command::new("/bin/sh")
             .args(["-c", hint])
             .env("PATH", bin.path()),
+        &fixture.root.path().join("ai.antiburn.desktop"),
+        fixture.connected_reply(),
+        request,
     )
 }
 
@@ -1395,7 +1438,7 @@ fn scoped_search_hints_keep_the_query_and_filters_as_literal_shell_arguments() {
     ] {
         request["page"] = json!({"size":3, direction:cursor});
         let server = serve_search_page(&listener, request.clone(), search_page(vec![], 3, None));
-        let output = follow_search_hint(&fixture, &first, label);
+        let output = follow_search_hint(&fixture, &first, label, "device-read-authors-v1\n");
         assert!(output.status.success(), "{:?}", output.stderr);
         assert_cloud_post(server, &target);
     }
@@ -1457,6 +1500,7 @@ fn scoped_author_activity_and_reverse_page_use_the_search_wire_contract() {
         search_page(vec![row.clone()], 100, None),
     );
     assert_eq!(response["author_filter_applied"], false);
+    row.as_object_mut().unwrap().remove("source_key");
     assert_eq!(response["sessions"][0]["cloud"], row);
     expect_search(
         &listener,
@@ -1525,10 +1569,354 @@ fn combined_one_row_pages_exhaust_cloud_before_each_distinct_local_identity() {
 }
 
 #[test]
+fn combined_limit_one_skips_only_a_local_identity_on_a_previously_emitted_pair() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let fixture = Fixture::new(&origin);
+    fixture.local_database(&origin);
+    let args = ["search", "sample", "--source", "all", "--limit", "1"];
+    let mut cursor = None::<String>;
+    let row = item(SESSION, "Cloud label", Some("scope/sample-one"));
+    let key = "6f37d93f074dfca7574a2884f47facc5561a0a1e7d48b2a459a4b21b049e683a";
+    assert_eq!(row["source_key"], key);
+    for (index, (environment, id)) in [
+        ("native", "sample-one"),
+        ("wsl:synthetic", "sample-one"),
+        ("native", "sample-two"),
+        ("native", "sample-three"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut cmd = args.to_vec();
+        if let Some(cursor) = cursor.as_deref() {
+            cmd.extend(["--after", cursor]);
+        }
+        let result = expect_search(
+            &listener,
+            &fixture,
+            &cmd,
+            json!({"q":"sample","page":{"size":1}}),
+            search_page(vec![row.clone()], 1, None),
+        );
+        assert_eq!(result["sessions"].as_array().unwrap().len(), 1);
+        let hit = &result["sessions"][0];
+        assert_eq!(hit.get("cloud").is_some(), index == 0);
+        assert_eq!(hit["local"]["identity"]["environment_key"], environment);
+        assert_eq!(hit["local"]["identity"]["session_id"], id);
+        assert!(!result.to_string().contains(key));
+        cursor = result["next_cursor"].as_str().map(str::to_owned);
+        if let Some(token) = &cursor {
+            let decoded = String::from_utf8(URL_SAFE_NO_PAD.decode(token).unwrap()).unwrap();
+            assert!(!decoded.contains(key));
+            assert!(!decoded.contains(fixture.root.path().to_str().unwrap()));
+        }
+    }
+    assert!(cursor.is_none());
+}
+
+#[test]
+fn duplicate_cloud_keys_on_different_pages_never_hide_an_eligible_row() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let fixture = Fixture::new(&origin);
+    let db = Connection::open(fixture.local_database(&origin)).unwrap();
+    db.execute("UPDATE session SET session_id='/synthetic/path/demo' WHERE agent='claude-code' AND session_id='sample-two'", []).unwrap();
+    let mut cursor = None::<String>;
+    let mut local_ids = Vec::new();
+    for index in 0..40 {
+        let mut args = vec!["search", "--source", "all", "--limit", "1"];
+        if let Some(cursor) = cursor.as_deref() {
+            args.extend(["--after", cursor]);
+        }
+        let mut body = json!({"page":{"size":1}});
+        if (1..35).contains(&index) {
+            body["page"]["after"] = json!(index.to_string());
+        }
+        let next = (index < 34).then(|| (index + 1).to_string());
+        let id = format!("81000000-0000-4000-8000-{index:012}");
+        let page = expect_search(
+            &listener,
+            &fixture,
+            &args,
+            body,
+            search_page(
+                vec![item(&id, "Cloud", Some("scope/sample-one"))],
+                1,
+                next.as_deref(),
+            ),
+        );
+        let row = &page["sessions"][0];
+        if index < 35 {
+            assert_eq!(row["cloud"]["session_id"], id);
+            assert!(row.get("local").is_none());
+        } else {
+            assert!(row.get("cloud").is_none());
+            local_ids.push(row["local"]["identity"].clone());
+        }
+        cursor = page["next_cursor"].as_str().map(str::to_owned);
+        if let Some(value) = &cursor {
+            use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+            assert!(
+                !String::from_utf8(URL_SAFE_NO_PAD.decode(value).unwrap())
+                    .unwrap()
+                    .contains("/synthetic/path/demo")
+            );
+        }
+    }
+    assert!(cursor.is_none());
+    assert_eq!(
+        local_ids,
+        [
+            ("native", "sample-one"),
+            ("wsl:synthetic", "sample-one"),
+            ("native", "/synthetic/path/demo"),
+            ("native", SESSION),
+            ("native", "sample-three"),
+        ]
+        .map(|(environment_key, session_id)| json!({
+            "environment_key": environment_key, "agent": "claude-code", "session_id": session_id
+        }))
+    );
+}
+
+#[test]
+fn combined_search_checks_receipts_only_for_a_requested_source_key() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let fixture = Fixture::new(&origin);
+    let db = Connection::open(fixture.local_database(&origin)).unwrap();
+    db.execute(
+        "UPDATE cloud_sync_source SET record_json = 'invalid json' WHERE source_id = 'scope/sample-two'",
+        [],
+    )
+    .unwrap();
+    let result = expect_search(
+        &listener,
+        &fixture,
+        &["search", "sample", "--source", "all"],
+        json!({"q":"sample","page":{"size":20}}),
+        search_page(
+            vec![item(SESSION, "Cloud match", Some("scope/sample-one"))],
+            20,
+            None,
+        ),
+    );
+    assert_eq!(result["sessions"][0]["cloud"]["session_id"], SESSION);
+    assert_eq!(
+        result["sessions"][0]["local"]["identity"]["session_id"],
+        "sample-one"
+    );
+    assert!(result["sessions"].as_array().unwrap().iter().any(|row| {
+        row["local"]["identity"]["session_id"] == "sample-two" && row.get("cloud").is_none()
+    }));
+}
+
+#[test]
+fn search_requires_a_nullable_lowercase_digest_without_printing_it() {
+    for key in [None, Some("ABC"), Some("not-a-digest")] {
+        let mut hit = item(SESSION, "Synthetic", None);
+        hit.as_object_mut().unwrap().remove("source_key");
+        if let Some(key) = key {
+            hit["source_key"] = json!(key);
+        }
+        let (origin, server) = serve(list(WORKSPACE, vec![hit]));
+        let output = Fixture::new(&origin).run(&["search", "Synthetic", "--source", "cloud"]);
+        if let Some(key) = key {
+            assert!(!String::from_utf8_lossy(&output.stderr).contains(key));
+        }
+        assert_private_error(
+            output,
+            if key.is_some() {
+                "does not match the request"
+            } else {
+                "invalid response"
+            },
+        );
+        assert_cloud_post(
+            server,
+            &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
+        );
+    }
+}
+
+#[test]
+fn a_local_continuation_does_not_pair_a_new_hit_from_its_access_check() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let fixture = Fixture::new(&origin);
+    fixture.local_database(&origin);
+    let args = ["search", "sample", "--source", "all", "--limit", "1"];
+    let body = json!({"q":"sample","page":{"size":1}});
+    let first = expect_search(
+        &listener,
+        &fixture,
+        &args,
+        body.clone(),
+        search_page(vec![item(OTHER, "Other", None)], 1, None),
+    );
+    let mut next = args.to_vec();
+    next.extend(["--after", first["next_cursor"].as_str().unwrap()]);
+    let second = expect_search(
+        &listener,
+        &fixture,
+        &next,
+        body,
+        search_page(
+            vec![item(SESSION, "New hit", Some("scope/sample-one"))],
+            1,
+            None,
+        ),
+    );
+    assert!(second["sessions"][0].get("cloud").is_none());
+    assert_eq!(
+        second["sessions"][0]["local"]["identity"]["environment_key"],
+        "native"
+    );
+    assert_eq!(
+        second["sessions"][0]["local"]["identity"]["session_id"],
+        "sample-one"
+    );
+}
+
+#[test]
+fn a_pair_cannot_hide_a_local_hit_after_the_publication_changes() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let fixture = Fixture::new(&origin);
+    fixture.local_database(&origin);
+    let row = item(SESSION, "Cloud", Some("scope/sample-one"));
+    let args = ["search", "sample", "--source", "all", "--limit", "2"];
+    let first = expect_search(
+        &listener,
+        &fixture,
+        &args,
+        json!({"q":"sample","page":{"size":2}}),
+        search_page(vec![row.clone()], 2, None),
+    );
+    let mut next = vec!["search", "sample", "--source", "all", "--limit", "1"];
+    next.extend(["--after", first["next_cursor"].as_str().unwrap()]);
+    let continued = expect_search(
+        &listener,
+        &fixture,
+        &next,
+        json!({"q":"sample","page":{"size":2}}),
+        search_page(vec![row.clone()], 2, None),
+    );
+    assert_eq!(continued["sessions"].as_array().unwrap().len(), 1);
+    let mut changed = row;
+    changed["revision"] = json!(THIRD);
+    for items in [vec![changed], vec![]] {
+        let server = serve_on(
+            listener.try_clone().unwrap(),
+            http("200 OK", &search_page(items, 2, None).to_string()),
+        );
+        assert_private_error(fixture.run(&next), "combined search changed");
+        assert_cloud_post(
+            server,
+            &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
+        );
+    }
+}
+
+#[test]
+fn proof_requires_the_requested_destination_and_agreement_on_upload_account() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let fixture = Fixture::new(&origin);
+    let db = Connection::open(fixture.local_database(&origin)).unwrap();
+    db.execute("INSERT INTO cloud_sync_service_scope SELECT account_id,?1,resource_origin,source_kind,root_path,'second-scope' FROM cloud_sync_service_scope WHERE destination_id=?2",params![OTHER,WORKSPACE]).unwrap();
+    db.execute("INSERT INTO cloud_sync_source SELECT account_id,?1,'second-scope/sample-one',json_set(record_json,'$.fingerprint.destination_id',?1,'$.fingerprint.source_id','second-scope/sample-one') FROM cloud_sync_source WHERE source_id='scope/sample-one'",[OTHER]).unwrap();
+    fixture.set_cloud_option("workspace_id", json!(OTHER));
+    let run = |source: &str| {
+        let server = serve_on(
+            listener.try_clone().unwrap(),
+            list(OTHER, vec![item(SESSION, "Cloud", Some(source))]),
+        );
+        let result = read_success(fixture.run(&["search", "sample-one", "--source", "all"]));
+        assert_cloud_post(server, &format!("{ROUTE_PREFIX}/{OTHER}/sessions/search"));
+        result["sessions"][0].get("local").is_some()
+    };
+    assert!(!run("scope/sample-one"));
+    assert!(run("second-scope/sample-one"));
+    db.execute("UPDATE cloud_sync_source SET record_json=json_set(record_json,'$.fingerprint.account_id','different-uploader') WHERE destination_id=?1",[OTHER]).unwrap();
+    assert!(!run("second-scope/sample-one"));
+}
+
+#[test]
+fn changing_readers_invalidates_the_cursor_but_does_not_change_the_upload_binding() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let fixture = Fixture::new(&origin);
+    fixture.local_database(&origin);
+    let args = ["search", "sample-one", "--source", "all", "--limit", "1"];
+    let page = search_page(
+        vec![item(SESSION, "Cloud", Some("scope/sample-one"))],
+        1,
+        None,
+    );
+    let first = expect_search(
+        &listener,
+        &fixture,
+        &args,
+        json!({"q":"sample-one","page":{"size":1}}),
+        page.clone(),
+    );
+    let changed_reader = |extra: &[&str]| {
+        fixture.run_with_broker_reply(
+            fixture.command().args(args).args(extra).arg("--json"),
+            json!({"origin":origin,"read_token":KEY,"personal_workspace_id":OTHER}),
+        )
+    };
+    assert_private_error(
+        changed_reader(&["--after", first["next_cursor"].as_str().unwrap()]),
+        "another search or account",
+    );
+    let server = serve_on(listener, http("200 OK", &page.to_string()));
+    let fresh = read_success(changed_reader(&[]));
+    assert_eq!(fresh["sessions"][0]["cloud"]["session_id"], SESSION);
+    assert_eq!(
+        fresh["sessions"][0]["local"]["identity"]["session_id"],
+        "sample-one"
+    );
+    assert_cloud_post(
+        server,
+        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
+    );
+}
+
+#[test]
+fn multiple_accepted_upload_accounts_for_the_same_local_path_stay_separate() {
+    let (origin, server) = serve(list(
+        WORKSPACE,
+        vec![item(SESSION, "Cloud", Some("scope/sample-one"))],
+    ));
+    let fixture = Fixture::new(&origin);
+    let db = Connection::open(fixture.local_database(&origin)).unwrap();
+    db.execute("INSERT INTO cloud_sync_service_scope SELECT ?1,destination_id,resource_origin,source_kind,root_path,'other-scope' FROM cloud_sync_service_scope",[OTHER]).unwrap();
+    db.execute("INSERT INTO cloud_sync_source SELECT ?1,destination_id,'other-scope/sample-one',json_set(record_json,'$.fingerprint.account_id',?1,'$.fingerprint.source_id','other-scope/sample-one') FROM cloud_sync_source WHERE source_id='scope/sample-one'",[OTHER]).unwrap();
+    let result = read_success(fixture.run(&["search", "sample-one", "--source", "all"]));
+    let rows = result["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(
+        rows.iter()
+            .all(|row| row.get("local").is_none() || row.get("cloud").is_none())
+    );
+    assert_cloud_post(
+        server,
+        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
+    );
+}
+
+#[test]
 fn search_reports_pinned_errors_without_disclosing_local_results() {
     for (status, code) in [
         ("400 Bad Request", "invalid_query"),
-        ("401 Unauthorized", "unauthenticated"),
+        (
+            "401 Unauthorized",
+            "unauthenticated: sign in to Antiburn Desktop and try again",
+        ),
         ("403 Forbidden", "forbidden"),
         ("404 Not Found", "not_found"),
         ("409 Conflict", "author_ambiguous"),
@@ -1644,6 +2032,218 @@ fn changed_revision_requires_reading_the_current_document_before_citation() {
         assert_cloud_request(
             server,
             &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document"),
+        );
+    }
+}
+
+fn member_exchange(args: &[&str], query: Value, status: &str, response: &str) -> Output {
+    const TOKEN: &str = "synthetic-directory-only-child";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
+    let reply = http(status, response);
+    let server = serve_request(listener, move |stream, body| {
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), query);
+        stream.write_all(reply.as_bytes()).unwrap();
+    });
+    let output = Fixture::run_with_scope(
+        fixture
+            .command()
+            .args(["members", "--workspace", OTHER, "--json"])
+            .args(args),
+        &fixture.root.path().join("ai.antiburn.desktop"),
+        json!({"origin":fixture.origin,"personal_workspace_id":WORKSPACE,"read_token":TOKEN}),
+        "device-read-members-v1\n",
+    );
+    let lines = server.join().unwrap();
+    assert_eq!(
+        lines[0],
+        format!("POST /v1/workspaces/{OTHER}/members/search HTTP/1.1")
+    );
+    assert!(lines.contains(&format!("authorization: Bearer {TOKEN}")));
+    assert!(lines.contains(&"content-type: application/json".to_string()));
+    assert!(!lines.iter().any(|h| h.starts_with("cookie:")
+        || h.starts_with("origin:")
+        || h.starts_with("x-csrf-token:")));
+    output
+}
+
+#[test]
+fn member_directory_sends_only_the_selected_filter_and_opaque_page() {
+    let page = json!({"items":[{"user_id":"74000000-0000-4000-8000-000000000004","display_name":"Robin Sample"}],"page":{"size":10,"next_cursor":null,"previous_cursor":null,"total_count":null}});
+    for (args, query) in [
+        (vec![], json!({})),
+        (
+            vec!["--email", " ROBIN@example.test "],
+            json!({"email":" ROBIN@example.test "}),
+        ),
+        (vec!["--name-prefix", "Ro%_"], json!({"name_prefix":"Ro%_"})),
+    ] {
+        assert_eq!(
+            read_success(member_exchange(&args, query, "200 OK", &page.to_string())),
+            page
+        );
+    }
+    let mut first = page.clone();
+    first["page"]["size"] = json!(1);
+    first["page"]["next_cursor"] = json!("s+/=1");
+    let first = read_success(member_exchange(
+        &["--limit", "1"],
+        json!({"page":{"size":1}}),
+        "200 OK",
+        &first.to_string(),
+    ));
+    let mut next = page;
+    next["items"][0] =
+        json!({"user_id":"74000000-0000-4000-8000-000000000005","display_name":null});
+    next["page"] = json!({"size":1,"next_cursor":null,"previous_cursor":"b&?","total_count":null});
+    assert_eq!(
+        read_success(member_exchange(
+            &[
+                "--limit",
+                "1",
+                "--after",
+                first["page"]["next_cursor"].as_str().unwrap()
+            ],
+            json!({"page":{"size":1,"after":"s+/=1"}}),
+            "200 OK",
+            &next.to_string()
+        )),
+        next
+    );
+    assert_eq!(
+        read_success(member_exchange(
+            &[
+                "--limit",
+                "1",
+                "--before",
+                next["page"]["previous_cursor"].as_str().unwrap()
+            ],
+            json!({"page":{"size":1,"before":"b&?"}}),
+            "200 OK",
+            &first.to_string()
+        )),
+        first
+    );
+}
+
+#[test]
+fn member_directory_reports_denial_without_an_empty_success_or_retry() {
+    for (status, code) in [
+        ("400 Bad Request", "invalid_query"),
+        (
+            "401 Unauthorized",
+            "unauthenticated: sign in to Antiburn Desktop and try again",
+        ),
+        ("403 Forbidden", "forbidden"),
+        ("404 Not Found", "not_found"),
+        ("503 Service Unavailable", "service_unavailable"),
+    ] {
+        assert_private_error(
+            member_exchange(&[], json!({}), status, "private-synthetic-body"),
+            code,
+        );
+    }
+}
+
+#[test]
+fn member_directory_rejects_conflicting_or_unsupported_options_before_connecting() {
+    let fixture = Fixture::new("http://127.0.0.1");
+    for args in [
+        &["--after", "x", "--before", "y"][..],
+        &["--email", "r@example.test", "--name-prefix", "r"],
+        &["--limit", "101"],
+        &["--limit", "0"],
+        &["--include-total"],
+        &["--api-key", "example"],
+    ] {
+        assert_eq!(
+            fixture
+                .command()
+                .args(["members", "--workspace", OTHER])
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .code(),
+            Some(2)
+        );
+    }
+    let output = fixture
+        .command()
+        .args([
+            "members",
+            "--workspace",
+            "00000000-0000-0000-0000-000000000000",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("workspace must not be a nil UUID"));
+}
+
+#[test]
+fn default_search_falls_back_only_when_the_broker_reports_disconnection() {
+    let fixture = Fixture::new("http://127.0.0.1");
+    fixture.local_database(&fixture.origin);
+    let output = fixture.run_with_broker_reply(
+        fixture.command().args(["search", "sample", "--json"]),
+        json!({"status":"not_connected"}),
+    );
+    assert_eq!(read_success(output)["source"], "local");
+    let output = fixture.run_with_broker_reply(
+        fixture.command().args(["search", "sample", "--json"]),
+        json!({"status":"reauth_required"}),
+    );
+    assert_private_error(
+        output,
+        "reauth_required: sign in to Antiburn Desktop and try again",
+    );
+}
+
+#[test]
+fn member_broker_reports_denial_disconnection_and_transient_failure_separately() {
+    let fixture = Fixture::new("http://127.0.0.1");
+    for (status, expected) in [
+        ("not_connected", "not_connected:"),
+        ("reauth_required", "reauth_required:"),
+        ("unavailable", "temporarily_unavailable:"),
+        ("access_denied", "access_denied:"),
+    ] {
+        let output = Fixture::run_with_scope(
+            fixture
+                .command()
+                .args(["members", "--workspace", WORKSPACE, "--json"]),
+            &fixture.root.path().join("ai.antiburn.desktop"),
+            json!({"status":status}),
+            "device-read-members-v1\n",
+        );
+        assert_private_error(output, expected);
+    }
+}
+
+#[test]
+fn missing_device_actions_use_one_settings_recovery_instruction() {
+    let fixture = Fixture::new("http://127.0.0.1");
+    for (args, wire) in [
+        (vec!["workspaces"], "device-read-session-v1\n"),
+        (
+            vec!["search", "invoice", "--source", "cloud"],
+            "device-read-session-v1\n",
+        ),
+        (
+            vec!["members", "--workspace", WORKSPACE],
+            "device-read-members-v1\n",
+        ),
+    ] {
+        let output = Fixture::run_with_scope(
+            fixture.command().args(args),
+            &fixture.root.path().join("ai.antiburn.desktop"),
+            json!({"status":"update_required"}),
+            wire,
+        );
+        assert_private_error(
+            output,
+            "Open Antiburn Desktop Settings, choose Update device access, then retry.",
         );
     }
 }

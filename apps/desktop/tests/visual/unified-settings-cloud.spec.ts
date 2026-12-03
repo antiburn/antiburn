@@ -33,7 +33,7 @@ for (const theme of ["light", "dark"] as const) {
     await expect(
       sessionFolders.getByRole("switch", { name: "Scan research-notes locally" }),
     ).toBeChecked()
-    const localOnly = sessionFolders.getByText("Local only", { exact: true })
+    const localOnly = sessionFolders.getByText("Sync unavailable", { exact: true })
     await expect(localOnly).toBeVisible()
     await expect(
       sessionFolders.getByRole("combobox", { name: /Sync destination for research-notes:/ }),
@@ -91,11 +91,120 @@ test("real Settings keeps its local folder list while Cloud discovery is loading
     animations: "disabled",
   })
 
+  await saved.focus()
+  await page.keyboard.press("Alt+ArrowDown")
+  await expect(saved).toBeFocused()
+  await expect(sessionFolders.locator("select:open")).toHaveCount(1)
   await page.evaluate(() => window.dispatchEvent(new Event("fixture:release-unified-projects")))
   await expect(saved).toBeEnabled()
   await expect(saved).toHaveValue("fixture-personal")
   await expect(unchecked).toHaveCount(0)
-  await expect(sessionFolders.getByText("Local only", { exact: true })).toBeVisible()
+  await expect(sessionFolders.getByText("Sync unavailable", { exact: true })).toBeVisible()
+  await expect(saved).toBeFocused()
+  await expect(sessionFolders.locator("select:open")).toHaveCount(1)
+  await page.keyboard.press("Escape")
+})
+
+test("real Settings retries seven interrupted uploads while other uploads continue", async ({
+  page,
+}, testInfo) => {
+  await page.setViewportSize({ width: 720, height: 680 })
+  await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" })
+  await page.goto(
+    "/tests/visual/?surface=settings&theme=dark&unifiedSettings=1&unifiedInterruptedUploads=1",
+  )
+  await page.getByRole("tab", { name: "Sessions", exact: true }).click()
+  const alert = page.getByRole("alert").filter({ hasText: "7 uploads were interrupted." })
+  const retry = page.getByRole("button", { name: "Retry saved uploads" })
+  const progress = page.locator("footer").getByRole("status")
+  await expect(alert).toBeVisible()
+  await expect(progress).toHaveText("Syncing 1 of 3 sessions")
+  await expect(retry).toBeEnabled()
+  await retry.focus()
+  await page.screenshot({
+    path: testInfo.outputPath("settings-interrupted-uploads.png"),
+    animations: "disabled",
+  })
+  await page.keyboard.press("Enter")
+  await expect(alert).toHaveCount(0)
+  await expect(progress).toHaveText("Syncing 1 of 3 sessions")
+  const writes = await page.evaluate(() =>
+    window.__ANTIBURN_VISUAL_SETTINGS_CALLS__?.filter(({ command }) =>
+      [
+        "cloud_retry_sync",
+        "cloud_backfill_sync",
+        "cloud_enable_sync",
+        "cloud_set_sync_enabled",
+      ].includes(command),
+    ),
+  )
+  expect(writes).toEqual([
+    {
+      command: "cloud_retry_sync",
+      args: {
+        binding: { accountId: "fixture-account", destinationId: "fixture-personal" },
+        expectedPolicyRevision: "fixture-settings-policy",
+      },
+    },
+  ])
+})
+
+test("a failed folder check shows a status and keeps retry at the list level", async ({
+  page,
+}) => {
+  await page.goto("/tests/visual/?surface=settings&unifiedSettings=1&unifiedProjectsLoading=1")
+  await page.getByRole("tab", { name: "Sessions", exact: true }).click()
+  const row = page
+    .getByRole("listitem")
+    .filter({ has: page.getByRole("switch", { name: "Scan research-notes locally" }) })
+  await expect(row.getByText("Checking…")).toBeVisible()
+  await page.evaluate(() =>
+    window.dispatchEvent(
+      new CustomEvent("fixture:release-unified-projects", { detail: "partial" }),
+    ),
+  )
+  await expect(row.getByText("Sync unavailable", { exact: true })).toBeVisible()
+  await expect(row.getByRole("button", { name: "Retry", exact: true })).toHaveCount(0)
+  const section = page.getByRole("group", { name: "Session folders" })
+  const retry = section.getByRole("button", { name: "Retry folder check" })
+  await retry.focus()
+  await page.keyboard.press("Enter")
+  await expect(section).toBeFocused()
+  await expect(row.getByText("Checking…")).toBeVisible()
+  await page.evaluate(() => window.dispatchEvent(new Event("fixture:release-unified-projects")))
+  await expect(row.getByText("Sync unavailable")).toBeVisible()
+  await expect(
+    section.getByRole("combobox", { name: /Sync destination for antiburn:/ }),
+  ).toBeFocused()
+})
+
+test("empty folder retry focuses the section, then the retry or a verified folder", async ({
+  page,
+}) => {
+  await page.goto(
+    "/tests/visual/?surface=settings&unifiedSettings=1&unifiedProjectsLoading=1&unifiedEmptyFolders=1",
+  )
+  await page.getByRole("tab", { name: "Sessions", exact: true }).click()
+  const section = page.getByRole("group", { name: "Session folders" })
+  await expect(section.getByRole("listitem")).toHaveCount(0)
+  const releasePartial = () =>
+    page.evaluate(() =>
+      window.dispatchEvent(
+        new CustomEvent("fixture:release-unified-projects", { detail: "partial" }),
+      ),
+    )
+  await expect(section.getByText("Checking folders…")).toBeVisible()
+  await releasePartial()
+  const retry = section.getByRole("button", { name: "Retry folder check" })
+  await retry.focus()
+  await page.keyboard.press("Enter")
+  await expect(section).toBeFocused()
+  await releasePartial()
+  await expect(retry).toBeFocused()
+  await page.keyboard.press("Enter")
+  await expect(section).toBeFocused()
+  await page.evaluate(() => window.dispatchEvent(new Event("fixture:release-unified-projects")))
+  await expect(section.getByRole("combobox")).toBeFocused()
 })
 
 test("unified Settings offers an explicit Personal choice with no other workspace", async ({

@@ -176,8 +176,6 @@ pub(crate) struct Status {
     exact_projects: Option<Vec<ProjectSelection>>,
     /// Current Team eligibility is verified, but saved folder consent is stale.
     folder_confirmation_required: bool,
-    #[serde(flatten, skip_serializing_if = "Option::is_none")]
-    recovery: Option<super::workspace_grants::Recovery>,
     device_upload_enabled: bool,
     paused: bool,
     source_confirmation_required: bool,
@@ -705,7 +703,6 @@ fn saved_team_statuses(
     store: &Store,
     anchor: Option<&auth::Session>,
     live_status: impl Fn(&Policy) -> Option<Status>,
-    installation: (&Engine, &str),
     eligible: Option<&Result<Vec<auth::EligibleWorkspace>, auth::Failure>>,
 ) -> Result<Vec<Status>, String> {
     let Some(anchor) =
@@ -721,51 +718,20 @@ fn saved_team_statuses(
             &anchor.iss,
         )
         .map_err(|_| "Could not read saved team consent.")?;
-    let registered = store
-        .cloud_workspace_slots(&anchor.iss, &anchor.resource)
-        .map_err(|_| "Could not read saved workspace connections.")?;
-    let mut statuses: Vec<_> = policies
+    Ok(policies
         .iter()
         .map(|policy| {
-            let key = (policy.account_id.clone(), policy.destination_id.clone());
             let live = live_status(policy);
-            let mut status = match eligible {
+            match eligible {
                 Some(Ok(entries)) => {
                     let live = live.filter(|_| team_has_proof(policy, entries));
                     team_policy_status(policy, live, Some(entries))
                 }
                 Some(Err(error)) => team_lookup_failed(policy, live, *error),
                 None => team_policy_status(policy, live, None),
-            };
-            status.recovery = Some(if registered.contains(&key) {
-                super::workspace_grants::recovery(installation.0, installation.1, &key)
-            } else {
-                Default::default()
-            });
-            status
+            }
         })
-        .collect();
-    // The browser can lose its callback before the user saves any folder consent.
-    // Report recovery for that slot without creating or implying a policy.
-    for key in registered {
-        if key.0 != anchor.user.id
-            || key.1 == anchor.workspace.id
-            || policies.iter().any(|policy| policy.destination_id == key.1)
-        {
-            continue;
-        }
-        let recovery = super::workspace_grants::recovery(installation.0, installation.1, &key);
-        if recovery.local_reset_available || recovery.remote_revocation_unconfirmed {
-            statuses.push(Status {
-                status: State::ReauthRequired,
-                account_id: Some(key.0),
-                destination_id: Some(key.1),
-                recovery: Some(recovery),
-                ..Status::default()
-            });
-        }
-    }
-    Ok(statuses)
+        .collect())
 }
 
 fn saved_team_runner_status(

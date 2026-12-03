@@ -26,6 +26,10 @@ impl Fixture {
         self.home.join(".claude/skills/antiburn/SKILL.md")
     }
 
+    fn shared_skill(&self) -> PathBuf {
+        self.home.join(".agents/skills/antiburn/SKILL.md")
+    }
+
     fn receipt(&self) -> PathBuf {
         self.data.join("skill-install/receipt.json")
     }
@@ -270,6 +274,7 @@ fn successful_startup_and_repair_reconcile_the_skill_under_the_runtime_lock() {
     reconcile_bound(&f.data, &f.home, &runtime).unwrap();
     drop(lock);
     assert_eq!(fs::read(f.skill()).unwrap(), f.proposed());
+    assert_eq!(fs::read(f.shared_skill()).unwrap(), f.proposed());
     assert!(!f.home.join(".local").exists());
     let inode = fs::metadata(f.skill()).unwrap().ino();
     let receipt_inode = fs::metadata(f.receipt()).unwrap().ino();
@@ -279,6 +284,23 @@ fn successful_startup_and_repair_reconcile_the_skill_under_the_runtime_lock() {
     assert!(repaired.executable.is_file());
     assert_eq!(fs::metadata(f.skill()).unwrap().ino(), inode);
     assert_eq!(fs::metadata(f.receipt()).unwrap().ino(), receipt_inode);
+}
+
+#[test]
+fn a_conflict_in_either_location_does_not_block_the_other_skill() {
+    for claude_conflict in [true, false] {
+        let f = Fixture::new();
+        let (conflict, available) = if claude_conflict {
+            (f.skill(), f.shared_skill())
+        } else {
+            (f.shared_skill(), f.skill())
+        };
+        fs::create_dir_all(conflict.parent().unwrap()).unwrap();
+        fs::write(&conflict, b"user skill").unwrap();
+        assert_eq!(f.install(), Err(Reason::OwnershipConflict));
+        assert_eq!(fs::read(conflict).unwrap(), b"user skill");
+        assert_eq!(fs::read(available).unwrap(), f.proposed());
+    }
 }
 
 #[test]
@@ -302,10 +324,12 @@ fn upgrade_replaces_only_receipt_owned_bytes() {
     ensure_directory(&profile.join("skills")).unwrap();
     let settings = profile.join("settings.json");
     fs::write(&settings, b"{}").unwrap();
-    reconcile(&f.data, &f.home, b"previous canonical skill").unwrap();
+    ensure_directory(f.receipt().parent().unwrap()).unwrap();
+    reconcile_profile(profile, &f.receipt(), b"previous canonical skill").unwrap();
     assert_eq!(fs::read(f.skill()).unwrap(), b"previous canonical skill");
     f.install().unwrap();
     assert_eq!(fs::read(f.skill()).unwrap(), f.proposed());
+    assert_eq!(fs::read(f.shared_skill()).unwrap(), f.proposed());
     assert_eq!(fs::read(settings).unwrap(), b"{}");
 
     fs::write(f.skill(), b"user edit").unwrap();

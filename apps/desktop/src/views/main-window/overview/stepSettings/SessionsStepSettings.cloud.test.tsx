@@ -16,6 +16,18 @@ const invoke = vi.hoisted(() => vi.fn())
 const uploadLabel = "Upload sessions to Antiburn Cloud"
 const studioLabel = "Sync destination for Studio: /Example/Studio"
 const personalBinding = { accountId: "synthetic-account", destinationId: "synthetic-personal" }
+const localStudio: RepositoryItemPayload = {
+  key: "local-studio",
+  repoName: "Studio",
+  fullName: "example/Studio",
+  status: "accessible",
+  repoRoot: "/Example/Studio",
+  suspectedPath: null,
+  worktreeCount: 0,
+  sessionCount: 3,
+  wslDistro: null,
+  enabled: true,
+}
 vi.mock("@tauri-apps/api/core", () => ({ invoke, isTauri: () => true }))
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }))
 vi.mock("@tauri-apps/plugin-dialog", () => ({ confirm: vi.fn(), open: vi.fn() }))
@@ -448,27 +460,7 @@ it("pauses and resumes Team uploads without requiring Personal folders", async (
 })
 
 it("shows local scan and Cloud sync on the same folder row without changing upload consent", async () => {
-  mockCloud(
-    false,
-    false,
-    {},
-    undefined,
-    [projectGroup()],
-    [
-      {
-        key: "local-studio",
-        repoName: "Studio",
-        fullName: "example/Studio",
-        status: "accessible",
-        repoRoot: "/Example/Studio",
-        suspectedPath: null,
-        worktreeCount: 0,
-        sessionCount: 3,
-        wslDistro: null,
-        enabled: true,
-      },
-    ],
-  )
+  mockCloud(false, false, {}, undefined, [projectGroup()], [localStudio])
   render(<SessionsStepSettings />)
 
   await screen.findByRole("combobox", { name: studioLabel })
@@ -486,40 +478,308 @@ it("shows local scan and Cloud sync on the same folder row without changing uplo
   expect(invoke.mock.calls.some(([command]) => command === "cloud_enable_sync")).toBe(false)
 })
 
-it("shows Checking in place of the destination picker while discovery retries", async () => {
+it("rechecks folder access after a local scan toggle supersedes a pending page", async () => {
+  mockCloud(false, false, {}, undefined, [], [localStudio])
+  const { port, ongoing } = cloudProjectFixture()
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(() => {})
+  const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
+  const picker = await screen.findByRole("combobox", { name: studioLabel })
+  const listing = await ongoing.groups.getMockImplementation()!(personalBinding, null)
+  const older = deferred<typeof listing>()
+  const newer = deferred<typeof listing>()
+  ongoing.groups.mockReturnValueOnce(older.promise).mockReturnValueOnce(newer.promise)
+  vi.mocked(confirm).mockResolvedValueOnce(true)
+  act(() => {
+    void session.retryFolderScope()
+  })
+  await waitFor(() => expect(ongoing.groups.mock.results.at(-1)?.value).toBe(older.promise))
+  expect(within(picker).getByRole("option", { name: "Personal" })).toBeEnabled()
+  picker.focus()
+  fireEvent.change(picker, { target: { value: personalBinding.destinationId } })
+  expect(confirm).toHaveBeenCalledOnce()
+  expect(picker).toHaveValue(personalBinding.destinationId)
+  expect(picker).toHaveFocus()
+  expect(ongoing.enable).not.toHaveBeenCalled()
+  const scan = screen.getByRole("switch", { name: "Scan Studio locally" })
+  fireEvent.click(scan)
+  await waitFor(() => expect(scan).not.toBeChecked())
+  await act(async () => older.resolve(listing))
+  await waitFor(() => expect(ongoing.groups.mock.results.at(-1)?.value).toBe(newer.promise))
+  expect(within(picker).getByRole("option", { name: "Personal" })).toBeEnabled()
+  expect(picker).toHaveValue(personalBinding.destinationId)
+  expect(ongoing.enable).not.toHaveBeenCalled()
+  await act(async () => newer.resolve({ ...listing, groups: [], sourceRoots: [] }))
+  await screen.findByText("Sync unavailable")
+  expect(screen.queryByRole("combobox", { name: studioLabel })).toBeNull()
+  expect(ongoing.enable).not.toHaveBeenCalled()
+  expect(ongoing.setProject).not.toHaveBeenCalled()
+  unmount()
+  stop()
+})
+
+it.each(["success", "failure"])(
+  "keeps keyboard focus during an empty folder retry: %s",
+  async (outcome) => {
+    mockCloud(false, false)
+    const { port, ongoing } = cloudProjectFixture()
+    const listing = await ongoing.groups.getMockImplementation()!(personalBinding, null)
+    const empty = { ...listing, groups: [], sourceRoots: [] }
+    ongoing.groups.mockResolvedValue({ ...empty, partial: true })
+    const session = new CloudSession(port, { analytics: false })
+    const stop = session.subscribe(() => {})
+    const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
+    try {
+      const retry = await screen.findByRole("button", { name: "Retry folder check" })
+      const pending = deferred<typeof listing>()
+      ongoing.groups.mockReturnValueOnce(pending.promise)
+      retry.focus()
+      fireEvent.click(retry)
+      expect(screen.getByRole("group", { name: "Session folders" })).toHaveFocus()
+      expect(screen.queryByRole("button", { name: "Retry folder check" })).toBeNull()
+      await act(async () =>
+        pending.resolve(outcome === "success" ? listing : { ...empty, partial: true }),
+      )
+      const target =
+        outcome === "success"
+          ? await screen.findByRole("combobox", { name: studioLabel })
+          : await screen.findByRole("button", { name: "Retry folder check" })
+      await waitFor(() => expect(target).toHaveFocus())
+    } finally {
+      unmount()
+      stop()
+    }
+  },
+)
+
+it("shows a quiet folder failure and retries from the list without changing local scanning", async () => {
+  mockCloud(false, false, {}, undefined, [], [localStudio])
+  const { port, ongoing } = cloudProjectFixture()
+  const listing = await ongoing.groups.getMockImplementation()!(personalBinding, null)
+  const first = deferred<typeof listing>()
+  ongoing.groups.mockReturnValueOnce(first.promise)
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(() => {})
+  const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
+  await screen.findByText("Checking…")
+  const scan = screen.getByRole("switch", { name: "Scan Studio locally" })
+  const row = within(scan.closest("li")!)
+  expect(await row.findByText("Checking…")).toBeVisible()
+  expect(row.getByText("3 sessions")).toBeVisible()
+  expect(row.queryByRole("combobox", { name: studioLabel })).toBeNull()
+  await act(async () =>
+    first.resolve({
+      ...listing,
+      partial: false,
+      groups: [projectGroup({ groupingComplete: false })],
+    }),
+  )
+  expect(await row.findByText("Sync unavailable")).toBeVisible()
+  expect(row.queryByRole("combobox", { name: studioLabel })).toBeNull()
+  expect(row.queryByText("Checking…")).toBeNull()
+  expect(scan).toBeEnabled()
+  expect(row.queryByRole("button", { name: "Retry" })).toBeNull()
+  const retry = screen.getByRole("button", { name: "Retry folder check" })
+  const recheck = deferred<typeof listing>()
+  ongoing.groups.mockReturnValueOnce(recheck.promise)
+  retry.focus()
+  fireEvent.click(retry)
+  expect(screen.getByRole("group", { name: "Session folders" })).toHaveFocus()
+  expect(row.getByText("Checking…")).toBeVisible()
+  expect(row.queryByRole("combobox", { name: studioLabel })).toBeNull()
+  await act(async () => recheck.resolve(listing))
+  const picker = row.getByRole("combobox", { name: studioLabel })
+  await waitFor(() => expect(picker).toHaveFocus())
+  expect(picker).toBeEnabled()
+  expect(picker).toHaveValue("")
+  expect(row.queryByText("Checking…")).toBeNull()
+  expect(row.getByText("12 sessions")).toBeVisible()
+  expect(row.getByRole("switch", { name: "Scan Studio locally" })).toBe(scan)
+  expect(scan).toBeChecked()
+  expect(ongoing.enable).not.toHaveBeenCalled()
+  unmount()
+  stop()
+})
+
+it.each([false, true])(
+  "keeps a verified folder picker across a partial refresh (saved: %s)",
+  async (saved) => {
+    mockCloud(false, false, {}, undefined, [], [localStudio])
+    const { port, ongoing } = cloudProjectFixture()
+    if (saved)
+      ongoing.status.mockResolvedValue(ongoingStatus({ projects: projectGroup().projects }))
+    const session = new CloudSession(port, { analytics: false })
+    const stop = session.subscribe(() => {})
+    const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
+    const menu = await screen.findByRole("combobox", { name: studioLabel })
+    const selected = saved ? personalBinding.destinationId : ""
+    await waitFor(() => expect(menu).toHaveValue(selected))
+    const row = within(menu.closest("li")!)
+    const scan = row.getByRole("switch", { name: "Scan Studio locally" })
+    menu.focus()
+    const listing = await ongoing.groups.getMockImplementation()!(personalBinding, null)
+    const next = deferred<typeof listing>()
+    ongoing.groups.mockReturnValueOnce(next.promise)
+    let refresh!: Promise<void>
+    act(() => {
+      refresh = session.retryFolderScope()
+    })
+    await waitFor(() => expect(session.getSnapshot().projects?.retrying).toBe(true))
+    expect(menu).toHaveFocus()
+    expect(menu).toHaveValue(selected)
+    expect(row.queryByText("Checking…")).toBeNull()
+    await act(async () => {
+      next.resolve({ ...listing, groups: [], sourceRoots: [], partial: true })
+      await refresh
+    })
+    expect(screen.getByRole("combobox", { name: studioLabel })).toBe(menu)
+    expect(menu).toHaveFocus()
+    expect(menu).toHaveValue(selected)
+    expect(row.queryByText("Checking…")).toBeNull()
+    expect(row.getByText("Sync unavailable")).toBeVisible()
+    expect(row.queryByRole("button", { name: "Retry" })).toBeNull()
+    expect(row.getByText("12 sessions")).toBeVisible()
+    expect(scan).toBeChecked()
+    expect(within(menu).getByRole("option", { name: "Personal" })).toBeEnabled()
+    expect(ongoing.enable).not.toHaveBeenCalled()
+    unmount()
+    stop()
+  },
+)
+
+it("keeps the verified repository picker focused when the display path changes", async () => {
+  mockCloud(false, false, {}, undefined, [], [localStudio])
+  const { port, ongoing } = cloudProjectFixture()
+  const listing = await ongoing.groups.getMockImplementation()!(personalBinding, null)
+  const studio = projectGroup({ repositoryWide: true })
+  const initial = deferred<typeof listing>()
+  ongoing.groups.mockReturnValueOnce(initial.promise)
+  ongoing.status.mockResolvedValue(
+    ongoingStatus({ projects: studio.projects, repositoryGroupIds: [studio.id] }),
+  )
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(() => {})
+  const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
+  try {
+    const scan = await screen.findByRole("switch", { name: "Scan Studio locally" })
+    scan.focus()
+    await act(async () => initial.resolve({ ...listing, groups: [studio] }))
+    const picker = await screen.findByRole("combobox", { name: studioLabel })
+    expect(scan).toHaveFocus()
+    expect(picker).toHaveValue(personalBinding.destinationId)
+    picker.focus()
+
+    const clonePath = "/Example/Another clone"
+    ongoing.groups.mockResolvedValueOnce({
+      ...listing,
+      groups: [
+        {
+          ...studio,
+          path: clonePath,
+          folderPaths: [clonePath],
+          projects: [{ ...studio.projects[0]!, projectPath: clonePath }],
+        },
+      ],
+    })
+    await act(() => session.retryFolderScope())
+    expect(
+      screen.getByRole("combobox", { name: `Sync destination for Studio: ${clonePath}` }),
+    ).toBe(picker)
+    expect(picker).toHaveValue(personalBinding.destinationId)
+    expect(picker).toHaveFocus()
+    expect(
+      screen.getByRole("switch", { name: "Scan Studio locally", checked: true }),
+    ).toBeEnabled()
+    expect(screen.getByText("Sync unavailable")).toBeVisible()
+    expect(ongoing.enable).not.toHaveBeenCalled()
+    expect(ongoing.setProject).not.toHaveBeenCalled()
+  } finally {
+    unmount()
+    stop()
+  }
+})
+
+it("keeps a provisional folder read in Checking until Cloud verifies the workspace", async () => {
+  mockCloud(false, false, {}, undefined, [], [localStudio])
+  const { port, ongoing } = cloudProjectFixture()
+  const personal = (await port.read()).destination!
+  const workspaces = deferred<[typeof personal]>()
+  port.workspaces = vi.fn(() => workspaces.promise)
+  const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
+  const stop = session.subscribe(() => {})
+  const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
+  try {
+    await waitFor(() =>
+      expect(session.getSnapshot().projects?.groups[0]?.captureSupported).toBe(true),
+    )
+    const scan = screen.getByRole("switch", { name: "Scan Studio locally" })
+    const row = within(scan.closest("li")!)
+    expect(row.getByText("Checking…")).toBeVisible()
+    expect(row.queryByRole("combobox")).toBeNull()
+    scan.focus()
+    await act(async () => workspaces.resolve([personal]))
+    expect(await row.findByRole("combobox", { name: studioLabel })).toHaveValue("")
+    expect(row.queryByText("Checking…")).toBeNull()
+    expect(scan).toHaveFocus()
+    expect(ongoing.enable).not.toHaveBeenCalled()
+  } finally {
+    unmount()
+    stop()
+  }
+})
+
+it("does not save a destination when incomplete Git metadata invalidates an open confirmation", async () => {
   mockCloud(false, false)
   const { port, ongoing } = cloudProjectFixture()
   const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(() => {})
   const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
   const menu = await screen.findByRole("combobox", { name: studioLabel })
-  const studio = within(menu.closest("li")!)
-  await waitFor(() => expect(menu).toBeEnabled())
-
-  let finish!: () => void
+  const approval = deferred<boolean>()
+  vi.mocked(confirm).mockReturnValueOnce(approval.promise)
+  fireEvent.change(menu, { target: { value: personalBinding.destinationId } })
+  await screen.findByText("Confirming…")
   const listing = await ongoing.groups.getMockImplementation()!(personalBinding, null)
-  ongoing.groups.mockImplementationOnce(
-    () =>
-      new Promise((resolve) => {
-        finish = () => resolve(listing)
-      }),
-  )
+  ongoing.groups.mockResolvedValueOnce({
+    ...listing,
+    groups: [projectGroup({ groupingComplete: false })],
+    partial: false,
+  })
+  await act(async () => session.retryFolderScope())
+  await act(async () => approval.resolve(true))
+  expect(await screen.findByText("Could not save. Try again.")).toBeVisible()
+  const retained = screen.getByRole("combobox", { name: studioLabel })
+  expect(within(retained).getByRole("option", { name: "Personal" })).toBeEnabled()
+  expect(ongoing.enable).not.toHaveBeenCalled()
+  expect(ongoing.setProject).not.toHaveBeenCalled()
+  unmount()
+  stop()
+})
+
+it("discards a folder reply that arrives after the grant is revoked", async () => {
+  mockCloud(false, false)
+  const { port, ongoing, emit } = cloudProjectFixture()
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(() => {})
+  const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
+  await screen.findByRole("combobox", { name: studioLabel })
+  const listing = await ongoing.groups.getMockImplementation()!(personalBinding, null)
+  const next = deferred<typeof listing>()
+  ongoing.groups.mockReturnValueOnce(next.promise)
   act(() => {
     void session.retryFolderScope()
   })
-  await waitFor(() => expect(finish).toBeDefined())
-  expect(studio.queryByRole("combobox", { name: studioLabel })).not.toBeInTheDocument()
-  expect(studio.getByRole("status")).toHaveTextContent("Checking…")
-
-  await act(async () => finish())
-  expect(await studio.findByRole("combobox", { name: studioLabel })).toBeEnabled()
-  expect(studio.queryByRole("status")).not.toBeInTheDocument()
+  await waitFor(() => expect(ongoing.groups.mock.results.at(-1)?.value).toBe(next.promise))
+  act(() => emit({ ...emptyCloudSnapshot, status: "signed_out" }))
+  await act(async () => next.resolve(listing))
+  expect(screen.queryByRole("combobox", { name: studioLabel })).toBeNull()
+  expect(session.getSnapshot().projects).toBeNull()
   expect(ongoing.enable).not.toHaveBeenCalled()
   unmount()
   stop()
 })
 
-it.each([false, true])("pages Pi folders (endless: %s)", async (endless) => {
+it("finds and saves a Pi folder after more than 30 seconds of active discovery", async () => {
   mockCloud(false, false)
   const { port, ongoing } = cloudProjectFixture()
   const source = { sourceKind: "pi_jsonl" as const, path: "/Example/Pi/sessions" }
@@ -548,7 +808,7 @@ it.each([false, true])("pages Pi folders (endless: %s)", async (endless) => {
   port.ongoing!.previewGroups = vi.fn(async () => page)
   let turns = 0
   ongoing.groups.mockImplementation(async () => {
-    if (++turns > 8 && !endless)
+    if (++turns > 8)
       return {
         ...page,
         groups: [studio, late],
@@ -567,15 +827,6 @@ it.each([false, true])("pages Pi folders (endless: %s)", async (endless) => {
   try {
     await act(() => vi.advanceTimersByTimeAsync(7_000))
     expect(screen.getByRole("combobox", { name: studioLabel })).toBeEnabled()
-    if (endless) {
-      await act(() => vi.advanceTimersByTimeAsync(120_000))
-      const stoppedAt = turns
-      expect(stoppedAt).toBeGreaterThan(8)
-      await act(() => vi.advanceTimersByTimeAsync(30_000))
-      expect(turns).toBe(stoppedAt)
-      expect(screen.getByRole("combobox", { name: studioLabel })).toBeEnabled()
-      return
-    }
     await act(() => vi.advanceTimersByTimeAsync(35_000))
     expect(turns).toBe(9)
     expect(session.getSnapshot().projects?.hasMore).toBe(false)
@@ -588,6 +839,55 @@ it.each([false, true])("pages Pi folders (endless: %s)", async (endless) => {
       projects: late.projects,
       projectChoices: { late: true },
     })
+  } finally {
+    unmount()
+    stop()
+    vi.useRealTimers()
+  }
+})
+
+it("stops an advancing folder listing at two minutes and offers retry", async () => {
+  mockCloud(false, false)
+  const { port, ongoing } = cloudProjectFixture()
+  const complete = await ongoing.groups.getMockImplementation()!(personalBinding, null)
+  const page = { ...complete, partial: true, retrySamePage: true, scanAdvanced: true }
+  port.ongoing!.previewGroups = vi.fn(async () => page)
+  let turns = 0
+  ongoing.groups.mockImplementation(async () => {
+    turns++
+    await new Promise((resolve) => setTimeout(resolve, 5_000))
+    return page
+  })
+  vi.useFakeTimers()
+  const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
+  const stop = session.subscribe(() => {})
+  const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
+  try {
+    await act(() => vi.advanceTimersByTimeAsync(119_999))
+    expect(session.getSnapshot().projects?.refreshError).toBeUndefined()
+    expect(turns).toBeGreaterThanOrEqual(23)
+    expect(turns).toBeLessThanOrEqual(25)
+    const picker = screen.getByRole("combobox", { name: studioLabel })
+    const row = within(picker.closest("li")!)
+    expect(row.getByText("Checking sessions…")).toBeVisible()
+    picker.focus()
+    await act(() => vi.advanceTimersByTimeAsync(1))
+    const retry = screen.getByRole("button", { name: "Retry folder check" })
+    expect(retry).toBeEnabled()
+    expect(session.getSnapshot().projects?.hasMore).toBe(true)
+    expect(picker).toHaveFocus()
+    expect(picker).toBeEnabled()
+    const stoppedAt = turns
+    await act(() => vi.advanceTimersByTimeAsync(30_000))
+    expect(turns).toBe(stoppedAt)
+
+    ongoing.groups.mockResolvedValue(complete)
+    await act(async () => fireEvent.click(retry))
+    expect(session.getSnapshot().projects?.hasMore).toBe(false)
+    expect(screen.queryByRole("button", { name: "Retry folder check" })).toBeNull()
+    expect(screen.getByRole("combobox", { name: studioLabel })).toBe(picker)
+    expect(row.queryByText("Checking sessions…")).toBeNull()
+    expect(row.getByText("12 sessions")).toBeVisible()
   } finally {
     unmount()
     stop()
@@ -647,15 +947,26 @@ it("shows each confirmed folder choice while saving and only rolls back the fail
     await waitFor(() => expect(studioPicker).toBeEnabled())
     const selectPersonal = (picker: HTMLElement) =>
       fireEvent.change(picker, { target: { value: personalBinding.destinationId } })
+    const studioOptions = within(studioPicker)
+    const stopStudio = studioOptions.getByRole("option", { name: "Don't sync" })
+    studioPicker.focus()
     selectPersonal(studioPicker)
     expect(studioRow.getByRole("status")).toHaveTextContent("Confirming…")
-    expect(studioRow.queryByRole("combobox")).not.toBeInTheDocument()
+    expect(studioRow.getByRole("combobox")).toBe(studioPicker)
+    expect(studioPicker).toHaveValue(personalBinding.destinationId)
+    expect(studioPicker).toHaveFocus()
+    expect(studioPicker).toBeEnabled()
+    expect(stopStudio).toBeDisabled()
+    expect(studioOptions.getByRole("option", { name: "Personal" })).toBeEnabled()
     expect(save).not.toHaveBeenCalled()
     expect(otherPicker).toBeEnabled()
 
     await act(async () => studioApproval.resolve(true))
-    expect(studioRow.getByRole("status")).toHaveTextContent("Personal · Saving…")
-    expect(studioRow.queryByRole("combobox")).not.toBeInTheDocument()
+    expect(studioRow.getByRole("status")).toHaveTextContent("Saving…")
+    expect(studioRow.getByRole("combobox")).toBe(studioPicker)
+    expect(stopStudio).toBeDisabled()
+    expect(studioPicker).toHaveFocus()
+    expect(within(otherPicker).getByRole("option", { name: "Personal" })).toBeEnabled()
     const more = screen.getByRole("button", { name: "Load more folders" })
     expect(more).toBeEnabled()
     fireEvent.click(more)
@@ -663,22 +974,21 @@ it("shows each confirmed folder choice while saving and only rolls back the fail
       expect(ongoing.groups).toHaveBeenCalledWith(personalBinding, nextCursor),
     )
     selectPersonal(otherPicker)
-    await waitFor(() =>
-      expect(otherRow.getByRole("status")).toHaveTextContent("Personal · Saving…"),
-    )
-    expect(otherRow.queryByRole("combobox")).not.toBeInTheDocument()
+    await waitFor(() => expect(otherRow.getByRole("status")).toHaveTextContent("Saving…"))
+    expect(otherRow.getByRole("combobox")).toBe(otherPicker)
     expect(save).toHaveBeenCalledTimes(2)
 
     await act(async () => otherWrite.resolve())
     expect(otherRow.getByRole("combobox")).toBeEnabled()
     expect(otherRow.getByRole("combobox")).toHaveValue(personalBinding.destinationId)
-    expect(studioRow.queryByRole("combobox")).not.toBeInTheDocument()
+    expect(studioRow.getByRole("combobox")).toBe(studioPicker)
     await act(async () => nextPage.resolve({ ...initialListing, groups: [] }))
-    expect(studioRow.getByRole("status")).toHaveTextContent("Personal · Saving…")
+    expect(studioRow.getByRole("status")).toHaveTextContent("Saving…")
 
     await act(async () => studioWrite.resolve())
     expect(studioRow.getByRole("combobox")).toHaveValue("")
     expect(studioRow.getByRole("combobox")).toBeEnabled()
+    expect(stopStudio).toBeEnabled()
     expect(otherRow.getByRole("combobox")).toHaveValue(personalBinding.destinationId)
     expect(screen.getByText("Could not save. Try again.")).toBeVisible()
   } finally {
@@ -743,10 +1053,9 @@ it("shows the folder is off when a move stops the old rule but cannot save the n
     const row = within(picker.closest("li")!)
     await waitFor(() => expect(picker).toHaveValue(personalBinding.destinationId))
     fireEvent.change(picker, { target: { value: team.id } })
-    await waitFor(() =>
-      expect(row.getByRole("status")).toHaveTextContent(/^Team: Example Team · Saving…$/),
-    )
-    expect(row.queryByRole("combobox")).not.toBeInTheDocument()
+    await waitFor(() => expect(row.getByRole("status")).toHaveTextContent("Saving…"))
+    expect(row.getByRole("combobox")).toBe(picker)
+    expect(picker).toHaveValue(team.id)
     expect(confirm).toHaveBeenCalledWith(
       expect.stringMatching(
         /Sync to Personal will stop\. Existing uploads stay there\.[\s\S]*Upload full sessions[\s\S]*Team owners and admins can read them\./,
@@ -838,9 +1147,7 @@ it("can pause and revoke during a setup error but cannot resume or approve new f
   expect(pause).toBeChecked()
   const savedDestination = screen.getByRole("combobox", { name: studioLabel })
   expect(savedDestination).toHaveValue(personalBinding.destinationId)
-  expect(
-    within(savedDestination).queryByRole("option", { name: "Example Team" }),
-  ).not.toBeInTheDocument()
+  expect(within(savedDestination).getByRole("option", { name: "Example Team" })).toBeDisabled()
   fireEvent.click(pause)
   expect(pause).not.toBeChecked()
   expect(pause).toBeDisabled()
@@ -969,7 +1276,7 @@ it.each([
       } else {
         await waitFor(() => expect(confirmation).toBeDisabled())
         await waitFor(() =>
-          expect(screen.getByRole("group", { name: "Session folders" })).toHaveFocus(),
+          expect(screen.getByRole("combobox", { name: studioLabel })).toHaveFocus(),
         )
       }
     }
@@ -1001,22 +1308,35 @@ it("retries only the chosen verified Team and only on explicit activation", asyn
       }),
     ],
   })
+  const invokeCloud = invoke.getMockImplementation()!
+  const pending = deferred<void>()
+  invoke.mockImplementation(async (...args) => {
+    if (args[0] === "cloud_retry_sync") await pending.promise
+    return invokeCloud(...args)
+  })
   render(<SessionsStepSettings />)
   const retry = await screen.findByRole("button", {
     name: "Retry saved uploads to Example Team",
   })
+  const other = screen.getByRole("button", { name: "Retry saved uploads to Other Team" })
   const retryCalls = () =>
     invoke.mock.calls.filter(([command]) => command === "cloud_retry_sync")
   expect(retryCalls()).toEqual([])
   retry.focus()
   fireEvent.click(retry)
+  expect(retry).toHaveFocus()
+  expect(retry).toHaveAttribute("aria-disabled", "true")
+  expect(retry).toHaveAttribute("aria-busy", "true")
+  expect(retry).toHaveTextContent("Retrying uploads…")
+  expect(other).toHaveAttribute("aria-disabled", "true")
+  expect(other).not.toHaveAttribute("aria-busy")
+  expect(other).toHaveTextContent("Retry saved uploads")
+  fireEvent.click(other)
+  expect(retryCalls()).toHaveLength(1)
+  await act(async () => pending.resolve())
   await waitFor(() => expect(retry).not.toBeInTheDocument())
-  await waitFor(() =>
-    expect(screen.getByRole("group", { name: "Session folders" })).toHaveFocus(),
-  )
-  expect(
-    screen.getByRole("button", { name: "Retry saved uploads to Other Team" }),
-  ).toBeEnabled()
+  await waitFor(() => expect(screen.getByRole("combobox", { name: studioLabel })).toHaveFocus())
+  expect(other).not.toHaveAttribute("aria-disabled")
   expect(retryCalls()).toEqual([
     [
       "cloud_retry_sync",

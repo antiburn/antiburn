@@ -11,7 +11,9 @@ declare global {
 }
 
 export async function open(): Promise<string | null> {
-  return null
+  return new URLSearchParams(window.location.search).has("folderStability")
+    ? "/Users/fixture/new-folder"
+    : null
 }
 
 export async function save(): Promise<string | null> {

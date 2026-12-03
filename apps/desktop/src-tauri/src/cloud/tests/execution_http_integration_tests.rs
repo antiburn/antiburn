@@ -90,12 +90,7 @@ fn connected(directory: &Path, origin: &str) -> Engine {
         StateStore::new(directory),
     )
     .with_clock(|| 100);
-    let record = engine
-        .state
-        .lock()
-        .unwrap()
-        .replace(Phase::Active, Cleanup::None)
-        .unwrap();
+    let record = engine.state.lock().unwrap().replace(Phase::Active).unwrap();
     engine.access = Some(Arc::new(Access {
         token: "synthetic-api-access".into(),
         expires_at: 900,

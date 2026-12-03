@@ -246,6 +246,9 @@ pub(crate) async fn search(
         }
         let client = match source {
             Some(SearchMode::Local) => None,
+            Some(_) if filters.has_author() => {
+                Some(cloud::CloudClient::connect_author_search(&config).await?)
+            }
             Some(_) => Some(cloud_client(&config).await?),
             None => cloud::CloudClient::connect(&config).await?,
         };

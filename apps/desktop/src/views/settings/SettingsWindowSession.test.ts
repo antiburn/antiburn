@@ -135,10 +135,7 @@ describe("SettingsWindowSession", () => {
     isVisible.mockResolvedValue(false)
     takeSettingsPane.mockResolvedValue("sessions")
     const { port, ongoing } = cloudProjectFixture()
-    const folders = new CloudSession(
-      { ...port, watchWorkspace: async () => () => {} },
-      { analytics: false, projectMode: "automatic" },
-    )
+    const folders = new CloudSession(port, { analytics: false, projectMode: "automatic" })
     const session = new SettingsWindowSession(folders)
     const unsubscribe = session.subscribe(() => {})
     const stopPane = folders.subscribeSnapshot(() => {})
@@ -176,10 +173,7 @@ describe("SettingsWindowSession", () => {
     appInfo.mockResolvedValue({ cloudEnabled: true })
     takeSettingsPane.mockResolvedValue("sessions")
     const { port, ongoing, emit } = cloudProjectFixture()
-    const folders = new CloudSession(
-      { ...port, watchWorkspace: async () => () => {} },
-      { analytics: false, projectMode: "automatic" },
-    )
+    const folders = new CloudSession(port, { analytics: false, projectMode: "automatic" })
     const session = new SettingsWindowSession(folders)
     const unsubscribe = session.subscribe(() => {})
 
@@ -226,10 +220,7 @@ describe("SettingsWindowSession", () => {
       return () => {}
     })
     const { port } = cloudProjectFixture()
-    const folders = new CloudSession(
-      { ...port, watchWorkspace: async () => () => {} },
-      { analytics: false, projectMode: "automatic" },
-    )
+    const folders = new CloudSession(port, { analytics: false, projectMode: "automatic" })
     const session = new SettingsWindowSession(folders)
     const unsubscribeFirst = session.subscribe(() => {})
     try {

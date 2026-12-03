@@ -285,12 +285,14 @@ pub(crate) struct Group {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Discovery {
+    /// All pages must use this policy generation. None discards the scan and restarts at page one.
+    policy_generation: Option<String>,
     groups: Vec<Group>,
     source_roots: Vec<SourceSelection>,
     next_cursor: Option<Cursor>,
     /// An inspection failed or exceeded a supported source, selection, or origin bound.
     partial: bool,
-    /// A retry of this cursor can continue Git listing work. This is not consent.
+    /// Retry this cursor to continue discovery under the same folder policy.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     retry_same_page: bool,
     /// This call advanced a scan and saved its next position.
@@ -2022,6 +2024,7 @@ fn discover_project_preview(
     let mut lookups = ListingLookups::new(None, [0; 32], deadline).limit_path_deadline(deadline);
     let mut paths_left = 8;
     let mut preview = Discovery {
+        policy_generation: Some(policy.generation.to_string()),
         groups: Vec::new(),
         source_roots: Vec::new(),
         next_cursor: None,
@@ -2135,6 +2138,8 @@ fn discover_project_preview(
         .repository_policy_is_current(policy.generation)
         .unwrap_or(false)
     {
+        preview.policy_generation = None;
+        preview.partial = true;
         preview.groups.clear();
         preview.source_roots.clear();
     }
@@ -2547,9 +2552,20 @@ fn discover_projects(
         .repository_policy_is_current(policy.generation)
         .unwrap_or(false)
     {
-        groups.clear();
-        qualified.fill(false);
-    } else if provider_retry {
+        // Earlier pages can also contain paths that the new policy excludes.
+        cache.provider_progress = None;
+        cache.listing_progress = None;
+        return Ok(Discovery {
+            policy_generation: None,
+            groups: Vec::new(),
+            source_roots: Vec::new(),
+            next_cursor: None,
+            partial: true,
+            retry_same_page: false,
+            scan_advanced: false,
+        });
+    }
+    if provider_retry {
         cache.provider_progress = Some(ProviderProgress {
             headers,
             key: progress_key,
@@ -2572,6 +2588,7 @@ fn discover_projects(
         }
     }
     Ok(Discovery {
+        policy_generation: Some(policy.generation.to_string()),
         groups,
         source_roots: roots
             .into_iter()
@@ -2682,6 +2699,9 @@ fn list_project_roots_and_groups(
         current,
         ListingWindow::new(deadline),
     )?;
+    if page.policy_generation.is_none() {
+        return Ok(page);
+    }
     if !inventory.claude.complete || !inventory.cursor.complete() {
         let continue_roots = advanced || (resume_provider && cache.provider_progress.is_none());
         page.partial = true;
