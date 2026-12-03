@@ -383,17 +383,25 @@ describe("Team tab", () => {
     expect(result.chosen[0]).toMatchObject({ staged: true, otherDestinations: [] })
   })
 
-  it("counts saved rules for any destination when destinations misses a group", () => {
-    const wide = group("api", { repositoryWide: true })
+  it("shows one clone rule of a repository-wide group as its own row", () => {
+    const wide = group("api", {
+      repositoryWide: true,
+      memberPaths: ["/code/api", "/other/api"],
+    })
     const rules = sources({
       groups: [wide],
       destinations: () => [],
-      savedFolders: [{ path: "/code/api", destination: "ws-personal" }],
+      savedFolders: [{ path: "/other/api", destination: "ws-acme" }],
     })
-    expect(sessionsTabFolders(team, rules)).toEqual({ chosen: [], suggested: [], cantSync: [] })
-    expect(
-      sessionsTabFolders(team, { ...rules, staged: new Map([["api", "ws-acme"]]) }).chosen[0],
-    ).toMatchObject({ staged: true, otherDestinations: [] })
+    expect(sessionsTabFolders(team, rules)).toMatchObject({
+      chosen: [{ path: "/other/api", missing: false, canOpen: true, worktreePaths: [] }],
+      suggested: [],
+    })
+    expect(sessionsTabFolders(tabFor("personal"), rules)).toEqual({
+      chosen: [],
+      suggested: [],
+      cantSync: [],
+    })
   })
 
   it("shows a saved rule that discovery did not find as missing", () => {
@@ -490,6 +498,15 @@ describe("Team tab", () => {
         reason: { kind: "wsl", distro: "Ubuntu" },
       }),
     ])
+  })
+
+  it("trims the local distribution name in the WSL reason", () => {
+    const groups = [group("wsl", { environment: "wsl:ubuntu" })]
+    const result = sessionsTabFolders(
+      team,
+      sources({ groups, local: [repo("wsl", { wslDistro: " Ubuntu " })] }),
+    )
+    expect(result.cantSync[0]?.reason).toEqual({ kind: "wsl", distro: "Ubuntu" })
   })
 
   it("leaves another owner's folders out of the can't-sync list", () => {
