@@ -13,7 +13,7 @@ use crate::{
     sessions::{SearchResponse, SearchSources, SessionMatch, SourceState},
 };
 
-use super::{CloudClient, bounded_body, send};
+use super::{CloudClient, Endpoint, read_body};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -106,8 +106,6 @@ struct Page {
     next_cursor: Option<String>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     previous_cursor: Option<String>,
-    #[serde(rename = "total_count")]
-    _total_count: (),
 }
 
 /// Combined search exhausts Cloud first. A local continuation rechecks Cloud access.
@@ -154,27 +152,15 @@ async fn fetch_page(
 ) -> Result<SearchPage, String> {
     let mut url = client.origin.clone();
     url.set_path(&format!("/v1/workspaces/{workspace}/sessions/search"));
-    let response = send(
+    let bytes = read_body(
         client
             .authed(client.http.post(url))
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body.to_string()),
+        MAX_SEARCH_BYTES,
+        Endpoint::Search,
     )
     .await?;
-    let error = match response.status().as_u16() {
-        200 => None,
-        400 => Some("invalid_query: Cloud rejected the request"),
-        401 => Some("unauthenticated: not signed in to Cloud"),
-        403 => Some("forbidden: Cloud access denied"),
-        404 => Some("not_found: Cloud workspace not found or session read access unavailable"),
-        409 => Some("author_ambiguous: select an exact account ID or verified email"),
-        503 => Some("service_unavailable: Cloud is unavailable; try again"),
-        _ => Some("Cloud request failed"),
-    };
-    if let Some(error) = error {
-        return Err(error.into());
-    }
-    let bytes = bounded_body(response, MAX_SEARCH_BYTES).await?;
     let result: SearchPage =
         serde_json::from_slice(&bytes).map_err(|_| "Cloud returned an invalid response")?;
     let mut ids = HashSet::new();
@@ -208,7 +194,7 @@ pub(crate) async fn search(
         ));
     }
     let combined = matches!(mode, SearchMode::All);
-    let limit = request.limit.unwrap_or(10);
+    let limit = request.limit.unwrap_or(config.search_limit);
     let mut body = query_body(&request);
     let context = json!([
         client.origin.as_str(),
@@ -236,19 +222,21 @@ pub(crate) async fn search(
         (_, after) => after.map(|cursor| Position::Cloud(cursor.into())),
     };
     let mut page = Map::new();
-    if request.limit.is_some() {
-        page.insert("size".into(), json!(limit));
-    }
+    // Local continuation needs only proof that the workspace still allows this search.
+    let cloud_limit = if matches!(position, Some(Position::Local(_))) {
+        1
+    } else {
+        limit
+    };
+    page.insert("size".into(), json!(cloud_limit));
     if let Some(Position::Cloud(cursor)) = &position {
         page.insert("after".into(), json!(cursor));
     }
     if let Some(cursor) = &request.before {
         page.insert("before".into(), json!(cursor));
     }
-    if !page.is_empty() {
-        body["page"] = Value::Object(page);
-    }
-    let result = fetch_page(&client, request.workspace_id, body, limit).await?;
+    body["page"] = Value::Object(page);
+    let result = fetch_page(&client, request.workspace_id, body, cloud_limit).await?;
     let previous_cursor = if combined {
         None
     } else {
@@ -268,7 +256,7 @@ pub(crate) async fn search(
         }
     }
     let cloud_truncated = next.is_some();
-    let mut local_truncated = combined;
+    let mut local_truncated = false;
     if combined && next.is_none() {
         let remaining = limit - sessions.len() as u16;
         let local = lookup_page(request.query, Some(remaining), config, local_after).await?;

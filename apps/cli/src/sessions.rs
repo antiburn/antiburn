@@ -67,7 +67,8 @@ impl SessionMatch {
     }
 }
 
-/// Completeness of each requested source before merging and applying the result limit.
+/// Records whether this source reported more matches on this page.
+/// Local truncation stays false until combined search reaches the local index.
 #[derive(Serialize)]
 pub(crate) struct SourceState {
     pub truncated: bool,
@@ -146,10 +147,19 @@ impl SessionOutput {
                     text.push_str("More matches may exist. Narrow the query or raise --limit.\n");
                 }
                 if let Some(cursor) = &response.next_cursor {
-                    let _ = writeln!(text, "Continue with --after {}", safe_text(cursor));
+                    let _ = writeln!(
+                        text,
+                        "Continue with --source {} --after {}",
+                        response.source,
+                        safe_text(cursor)
+                    );
                 }
                 if let Some(cursor) = &response.previous_cursor {
-                    let _ = writeln!(text, "Previous page: --before {}", safe_text(cursor));
+                    let _ = writeln!(
+                        text,
+                        "Previous page: --source cloud --before {}",
+                        safe_text(cursor)
+                    );
                 }
                 if response.author_filter_applied == Some(false) {
                     text.push_str(
