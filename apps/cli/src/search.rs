@@ -48,28 +48,20 @@ pub struct SearchResponse {
     pub truncated: bool,
 }
 
-/// Open the product database and run one query off the async runtime thread.
-pub(crate) async fn lookup(
-    query: String,
-    limit: Option<u16>,
-    config: Config,
-) -> Result<SearchResponse, String> {
-    lookup_page(query, limit, config, None).await
-}
-
 /// Last emitted local row, in database sort order.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct LocalPosition(pub Option<i64>, pub String, pub String, pub String);
 
+/// Read one local page off the runtime thread. A zero limit checks for more
+/// matches when Cloud results fill the page.
 pub(crate) async fn lookup_page(
     query: String,
-    limit: Option<u16>,
+    limit: u16,
     config: Config,
     after: Option<LocalPosition>,
 ) -> Result<SearchResponse, String> {
     tokio::task::spawn_blocking(move || {
         let connection = open_session_database(&config)?;
-        let limit = limit.unwrap_or(config.search_limit);
         read_sessions(&connection, &query, limit, after)
             .map_err(|error| format!("could not search Antiburn sessions: {error}"))
     })
