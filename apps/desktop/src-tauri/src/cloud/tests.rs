@@ -1346,7 +1346,7 @@ fn access_update_preflight_rejects_expired_and_unreadable_attempts() {
             let started_at = if unreadable_state {
                 std::fs::write(
                     fixture.directory.path().join("cloud/auth/state.json"),
-                    b"{torn",
+                    b"not JSON",
                 )
                 .unwrap();
                 103
