@@ -388,7 +388,7 @@ export class CloudProjectReader {
       : undefined
     let scopeVerified = more
     let workspaces = existing?.workspaces
-    const cursor = more ? (next ?? null) : null
+    let cursor = more ? (next ?? null) : null
     let latest: ProjectPages | undefined
     let retrySamePage = false
     let scanAdvanced = false
@@ -420,13 +420,16 @@ export class CloudProjectReader {
         refreshError: keepChoices ? message : undefined,
       })
     }, folderForegroundTimeout)
-    const publish = (pages: ProjectPages, phase?: "settled" | "paused" | "paging") => {
+    const publish = (
+      pages: ProjectPages,
+      phase?: "settled" | "paused" | "paging" | "refreshing",
+    ) => {
       const foregroundExpired = retryDeadline.signal.aborted
       if (scopeVerified) {
         projectPagesByPort.set(this.port, { binding: scopeKey, pages })
         this.pageScope = scopeKey
         const state =
-          phase === "paused" || phase === "paging"
+          phase === "paused" || phase === "paging" || phase === "refreshing"
             ? phase
             : phase === "settled" || foregroundExpired
               ? undefined
@@ -439,12 +442,31 @@ export class CloudProjectReader {
         observer.publishGroups(pages, undefined, "provisional")
       }
     }
+    const readPolicyPage = async (admissionSignal: AbortSignal) => {
+      for (let attempt = 0; ; attempt++) {
+        const page = await this.folderLane.request(
+          () => port.groups(binding, cursor),
+          signal,
+          admissionSignal,
+        )
+        signal.throwIfAborted()
+        const first = (latest ?? previous)?.pages.get(JSON.stringify(null))
+        if (
+          page.policyGeneration !== null &&
+          (!first || first.policyGeneration === page.policyGeneration)
+        )
+          return page
+
+        // A new policy can exclude a folder on any earlier page, even when its cursor still matches.
+        cursor = null
+        this.automaticCursor = undefined
+        latest = startProjectScan(latest ?? previous)
+        if (current()) publish(latest, "refreshing")
+        if (attempt > 0) throw new Error(folderReadError)
+      }
+    }
     const requestPage = async (admissionSignal: AbortSignal) => {
-      const page = await this.folderLane.request(
-        () => port.groups(binding, cursor),
-        signal,
-        admissionSignal,
-      )
+      const page = await readPolicyPage(admissionSignal)
       signal.throwIfAborted()
       retrySamePage = !!page.retrySamePage
       scanAdvanced = retrySamePage && !!page.scanAdvanced

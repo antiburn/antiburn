@@ -697,25 +697,25 @@ function AccountSessionFolders({
                   ? "Could not check session folders."
                   : "No session folders found."}
             </p>
-            {canRetryCheck && !local.scanning && (
-              <PushButton onClick={() => void cloud.retryFolderScope()}>
-                Retry folder check
-              </PushButton>
-            )}
-            {value?.cloud.captureEnabled &&
-              !checkFailed &&
-              !value.cloud.setupError &&
-              !value.error &&
-              projects?.loaded &&
-              projects.groups.length === 0 &&
-              !projects.error &&
-              !projects.partial &&
-              !projects.hasMore &&
-              !projects.loading &&
-              !local.scanning && (
-                <PushButton onClick={() => void cloud.loadProjects()}>
-                  Check folders again
-                </PushButton>
+            {!local.scanning &&
+              (canRetryCheck ||
+                (discoveryComplete && !value?.error && projects?.groups.length === 0)) && (
+                <button
+                  type="button"
+                  className="ui-push-button"
+                  data-folder-retry
+                  onClick={(event) =>
+                    void changeFolderWithFocus(
+                      event.currentTarget,
+                      id,
+                      undefined,
+                      cloud.retryFolderScope,
+                      '[data-cloud-folder] select:not(:disabled), button[data-folder-retry], [data-cloud-folder] button[role="switch"]:not(:disabled)',
+                    )
+                  }
+                >
+                  {canRetryCheck ? "Retry folder check" : "Check folders again"}
+                </button>
               )}
           </div>
         )}

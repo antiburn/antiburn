@@ -63,6 +63,62 @@ it("loads every Settings page in cursor order without saving folder choices", as
   }
 })
 
+it.each([null, "2"])(
+  "restarts at page one when page two reports policy %s",
+  async (policyGeneration) => {
+    const { port, ongoing } = cloudProjectFixture()
+    const stale = projectGroup()
+    const replacement = projectGroup({ id: "replacement" })
+    let finish!: (page: ProjectPage) => void
+    ongoing.groups
+      .mockResolvedValueOnce({ ...projectPage([stale], firstCursor), policyGeneration: "1" })
+      .mockResolvedValueOnce({
+        ...projectPage(policyGeneration ? [replacement] : []),
+        partial: !policyGeneration,
+        policyGeneration,
+      })
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve
+          }),
+      )
+    const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
+    const stop = session.subscribe(vi.fn())
+    try {
+      await vi.waitFor(() => expect(ongoing.groups).toHaveBeenCalledTimes(3))
+      expect(ongoing.groups.mock.calls.map(([, cursor]) => cursor)).toEqual([
+        null,
+        firstCursor,
+        null,
+      ])
+      const display = session.getSnapshot()
+      expect(display.projects?.groups).toMatchObject([
+        {
+          id: stale.id,
+          previouslyEligible: true,
+          captureSupported: false,
+          discoveryStale: true,
+        },
+      ])
+      expect(await session.changeSettingsFolder(display, stale.id, "synthetic-personal")).toBe(
+        false,
+      )
+      await session.startSync(display)
+      expect(ongoing.enable).not.toHaveBeenCalled()
+      expect(ongoing.setProject).not.toHaveBeenCalled()
+      finish({ ...projectPage([replacement]), policyGeneration: "2" })
+      await vi.waitFor(() =>
+        expect(session.getSnapshot().projects?.groups).toMatchObject([
+          { id: replacement.id, captureSupported: true },
+        ]),
+      )
+    } finally {
+      stop()
+    }
+  },
+)
+
 it("keeps Settings choices unselected when the port supports onboarding previews", async () => {
   const { port, ongoing } = cloudProjectFixture()
   const group = projectGroup({ githubOrganization: "example-org" })

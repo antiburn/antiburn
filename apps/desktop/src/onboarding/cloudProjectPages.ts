@@ -59,11 +59,12 @@ export function mergeProjectPage(
 }
 
 /** Keep saved row identities for display. Only replies to the new scan can supply bindings. */
-export function startProjectScan(previous: ProjectPages): ProjectPages {
+export function startProjectScan(previous?: ProjectPages): ProjectPages {
   return {
     pages: new Map(),
-    groups: previous.groups.map((group) => ({
+    groups: (previous?.groups ?? []).map((group) => ({
       ...group,
+      projects: [],
       discoveryStale: true,
       captureSupported: false,
     })),

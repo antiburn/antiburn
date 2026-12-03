@@ -129,6 +129,35 @@ test("retry keeps keyboard focus in the folder while checking and after recovery
   await expect(row.getByRole("switch")).toBeFocused()
 })
 
+test("empty folder retry focuses the section, then the retry or a verified folder", async ({
+  page,
+}) => {
+  await page.goto(
+    "/tests/visual/?surface=settings&unifiedSettings=1&unifiedProjectsLoading=1&unifiedEmptyFolders=1",
+  )
+  await page.getByRole("tab", { name: "Sessions", exact: true }).click()
+  const section = page.getByRole("group", { name: "Session folders" })
+  await expect(section.getByRole("listitem")).toHaveCount(0)
+  const releasePartial = () =>
+    page.evaluate(() =>
+      window.dispatchEvent(
+        new CustomEvent("fixture:release-unified-projects", { detail: "partial" }),
+      ),
+    )
+  await expect(section.getByText("Checking folders…")).toBeVisible()
+  await releasePartial()
+  const retry = section.getByRole("button", { name: "Retry folder check" })
+  await retry.focus()
+  await page.keyboard.press("Enter")
+  await expect(section).toBeFocused()
+  await releasePartial()
+  await expect(retry).toBeFocused()
+  await page.keyboard.press("Enter")
+  await expect(section).toBeFocused()
+  await page.evaluate(() => window.dispatchEvent(new Event("fixture:release-unified-projects")))
+  await expect(section.getByRole("combobox")).toBeFocused()
+})
+
 test("unified Settings offers an explicit Personal choice with no other workspace", async ({
   page,
 }, testInfo) => {

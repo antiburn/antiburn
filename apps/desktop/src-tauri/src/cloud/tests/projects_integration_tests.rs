@@ -1491,9 +1491,11 @@ impl Fixture {
 }
 
 #[test]
-fn project_discovery_retries_when_folder_access_changes_during_the_scan() {
+fn project_discovery_restarts_at_the_first_page_when_folder_access_changes_during_a_later_page() {
     let mut fixture = Fixture::new();
     let authority = fixture.authority();
+    let before = fixture.discover(vec![fixture.source.clone()]);
+    assert!(before.policy_generation.is_some());
     let changed = std::cell::Cell::new(false);
     let now = || {
         if !changed.replace(true) {
@@ -1505,7 +1507,10 @@ fn project_discovery_retries_when_folder_access_changes_during_the_scan() {
         &fixture.store,
         &mut fixture.cache,
         (&authority, 0),
-        None,
+        Some(&Cursor {
+            environment: "native".into(),
+            cwd: fixture.project.clone(),
+        }),
         (vec![fixture.source.clone()], false),
         &|| true,
         ListingWindow {
@@ -1515,9 +1520,12 @@ fn project_discovery_retries_when_folder_access_changes_during_the_scan() {
     )
     .unwrap();
     assert!(changed.get());
-    assert!(page.partial && page.retry_same_page);
+    assert!(page.partial && page.policy_generation.is_none());
+    assert!(!page.retry_same_page);
     assert!(!page.scan_advanced && page.groups.is_empty() && page.source_roots.is_empty());
     let retry = fixture.discover(vec![fixture.source.clone()]);
+    assert!(retry.policy_generation.is_some());
+    assert_ne!(before.policy_generation, retry.policy_generation);
     assert!(retry.groups.iter().any(|group| group.capture_supported));
 }
 

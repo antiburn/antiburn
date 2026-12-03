@@ -194,6 +194,8 @@ export interface CloudProjectCursor {
 }
 /** One desktop metadata page, never authority to upload source content. */
 interface CloudProjectDiscovery {
+  /** Native pages share one folder policy. Null means discard every page and restart at the first. */
+  policyGeneration?: string | null
   groups: DesktopCloudProjectGroup[]
   sourceRoots: CloudSourceSelection[]
   nextCursor: CloudProjectCursor | null

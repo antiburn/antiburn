@@ -510,6 +510,40 @@ it("rechecks folder access after a local scan toggle supersedes a pending page",
   stop()
 })
 
+it.each(["success", "failure"])(
+  "keeps keyboard focus during an empty folder retry: %s",
+  async (outcome) => {
+    mockCloud(false, false)
+    const { port, ongoing } = cloudProjectFixture()
+    const listing = await ongoing.groups.getMockImplementation()!(personalBinding, null)
+    const empty = { ...listing, groups: [], sourceRoots: [] }
+    ongoing.groups.mockResolvedValue({ ...empty, partial: true })
+    const session = new CloudSession(port, { analytics: false })
+    const stop = session.subscribe(() => {})
+    const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
+    try {
+      const retry = await screen.findByRole("button", { name: "Retry folder check" })
+      const pending = deferred<typeof listing>()
+      ongoing.groups.mockReturnValueOnce(pending.promise)
+      retry.focus()
+      fireEvent.click(retry)
+      expect(screen.getByRole("group", { name: "Session folders" })).toHaveFocus()
+      expect(screen.queryByRole("button", { name: "Retry folder check" })).toBeNull()
+      await act(async () =>
+        pending.resolve(outcome === "success" ? listing : { ...empty, partial: true }),
+      )
+      const target =
+        outcome === "success"
+          ? await screen.findByRole("combobox", { name: studioLabel })
+          : await screen.findByRole("button", { name: "Retry folder check" })
+      await waitFor(() => expect(target).toHaveFocus())
+    } finally {
+      unmount()
+      stop()
+    }
+  },
+)
+
 it("lets a local folder retry an incomplete first check without changing local scanning", async () => {
   mockCloud(false, false, {}, undefined, [], [localStudio])
   const { port, ongoing } = cloudProjectFixture()

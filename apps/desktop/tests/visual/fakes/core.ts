@@ -391,6 +391,8 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
     return Promise.reject(new Error("Fixture interface scale save failure"))
   if (fault === "peek-data" && command === "get_popover_peek_data")
     return Promise.reject(new Error("Fixture preview data failure"))
+  const emptyFolders = new URLSearchParams(window.location.search).has("unifiedEmptyFolders")
+  if (emptyFolders && ["list_session_folders", "list_scan_roots"].includes(command)) return []
   switch (command) {
     case "get_agent_integrations":
       return []
@@ -484,7 +486,13 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
             (event) =>
               resolve(
                 event instanceof CustomEvent && event.detail === "partial"
-                  ? { ...discovery, groups: discovery.groups.slice(0, 1), partial: true }
+                  ? {
+                      ...discovery,
+                      groups: emptyFolders
+                        ? discovery.groups.slice(1)
+                        : discovery.groups.slice(0, 1),
+                      partial: true,
+                    }
                   : discovery,
               ),
             {
@@ -533,6 +541,7 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
           confirmedUploadBytes: 0,
         },
       }
+      if (emptyFolders) return { ...policy, savedFolders: [], projects: [], projectChoices: {} }
       if (!new URLSearchParams(window.location.search).has("unifiedTeamSelected")) return policy
       return {
         ...policy,

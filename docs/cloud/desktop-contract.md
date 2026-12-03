@@ -412,8 +412,9 @@ verified choices with an error. During a partial refresh, the folder keeps its
 destination picker and saved selection. A folder without verified evidence
 shows **Checking…** or a check error with **Retry**. Before a user can choose
 a new destination, the current scan must verify the folder. A matching page
-cursor from the last scan does not verify it. Local scanning does not require
-Cloud eligibility.
+cursor from the last scan does not verify it. If folder access changes while
+Desktop reads the pages, Desktop starts again at the first page and checks
+each folder under the new policy. Local scanning does not require Cloud eligibility.
 
 After initial consent, Settings shows the saved folder rules. Turning off a
 group removes its folder or repository rule immediately. Adding a folder does not grant
