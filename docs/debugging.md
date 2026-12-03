@@ -244,6 +244,24 @@ keep indexed sessions. Use the fresh-profile procedure above instead when you
 need a true first-install test without touching an existing debug profile's
 other data.
 
+To erase an entire local Desktop profile on macOS or Linux, quit Desktop and
+run one of these commands from the checkout:
+
+| Command | Profile to erase |
+| --- | --- |
+| `scripts/reset.sh` or `scripts/reset.sh dev` | Debug |
+| `scripts/reset.sh release` | Release |
+
+Type `reset dev` or `reset release` when prompted. This deletes the selected
+profile's database, settings, logs, and caches without a backup. It removes its
+credentials from the macOS Keychain or Linux Secret Service, including old
+workspace grants. Use the same OS login as Desktop. Changing `HOME` does not
+select a different keychain. The reset leaves the other profile, original
+provider transcripts, and Cloud data alone. On macOS, it names the cookie file if
+privacy settings prevent it from checking that file. A release reset does
+not change the macOS login item; turn off **Start at login** before quitting
+Desktop if you want to remove that registration too.
+
 ## Show sample notifications
 
 Run the normal `dev` command, then open **Settings → Notifications → Sample
