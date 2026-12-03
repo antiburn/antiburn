@@ -309,7 +309,9 @@ function AccountSessionFolders({
   )
   const canRetryCheck =
     personal &&
-    checkFailed &&
+    (checkFailed ||
+      (!projects?.hasMore &&
+        (incompletePaths.size > 0 || projectGroups.some((group) => group.discoveryStale)))) &&
     !discoveryChecking &&
     value?.cloud.setupError !== cloudCaptureUnsupported
   const canStageDestination =
@@ -498,7 +500,7 @@ function AccountSessionFolders({
               choicePending ||
               eligible ||
               (projects?.loaded && group.previouslyEligible)
-            const retryFolder =
+            const folderCheckFailed =
               canCheckFolder &&
               !eligible &&
               (checkFailed || (incomplete && !projects?.hasMore)) &&
@@ -534,7 +536,7 @@ function AccountSessionFolders({
                         <CloudFolderSyncControl
                           label={`Sync destination for ${group.name}: ${group.path}`}
                           descriptionId={
-                            hasError || saving || confirming || retryFolder
+                            hasError || saving || confirming || folderCheckFailed
                               ? `${descriptionId} ${statusId}`
                               : descriptionId
                           }
@@ -572,7 +574,7 @@ function AccountSessionFolders({
                             Sync unavailable
                           </span>
                         </Tooltip>
-                      ) : canCheckFolder && !retryFolder ? (
+                      ) : canCheckFolder && !folderCheckFailed ? (
                         <span
                           role="status"
                           className="px-2 py-1 type-footnote text-label-secondary"
@@ -589,27 +591,14 @@ function AccountSessionFolders({
                           {saving ? "Saving…" : "Confirming…"}
                         </span>
                       )}
-                      {retryFolder && !choicePending && (
-                        <div className="flex flex-wrap items-center justify-end gap-1 type-footnote text-label-secondary">
-                          <span id={hasError ? undefined : statusId} role="status">
-                            Could not check folder.
-                          </span>
-                          <button
-                            type="button"
-                            className="ui-push-button"
-                            data-folder-retry
-                            onClick={(event) =>
-                              void changeFolderWithFocus(
-                                event.currentTarget,
-                                id,
-                                key,
-                                cloud.retryFolderScope,
-                              )
-                            }
-                          >
-                            Retry
-                          </button>
-                        </div>
+                      {folderCheckFailed && !choicePending && (
+                        <span
+                          id={hasError ? undefined : statusId}
+                          role="status"
+                          className="type-footnote text-label-secondary"
+                        >
+                          Sync unavailable
+                        </span>
                       )}
                     </div>
                   )}
@@ -798,28 +787,29 @@ function AccountSessionFolders({
               )}
           </div>
         )}
-        {projects?.hasMore && (
+        {(projects?.hasMore ||
+          (canRetryCheck && !!(rows.length || local.scanRoots.length || remaining.length))) && (
           <div className="border-t border-separator px-3 py-2">
             <button
               className="ui-push-button"
               type="button"
-              data-folder-retry={projects.refreshError ? true : undefined}
+              data-folder-retry={canRetryCheck || undefined}
               disabled={
-                projects.loading ||
-                projects.retrying ||
-                projects.paging === "loading" ||
-                projects.paging === "retrying"
+                projects?.loading ||
+                projects?.retrying ||
+                projects?.paging === "loading" ||
+                projects?.paging === "retrying"
               }
               onClick={(event) =>
                 void changeFolderWithFocus(
                   event.currentTarget,
                   id,
                   undefined,
-                  projects.refreshError ? cloud.retryFolderScope : cloud.loadMoreProjects,
+                  canRetryCheck ? cloud.retryFolderScope : cloud.loadMoreProjects,
                 )
               }
             >
-              {projects.refreshError ? "Retry folder check" : "Load more folders"}
+              {canRetryCheck ? "Retry folder check" : "Load more folders"}
             </button>
           </div>
         )}

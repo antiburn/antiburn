@@ -552,7 +552,7 @@ it.each(["success", "failure"])(
   },
 )
 
-it("lets a local folder retry an incomplete first check without changing local scanning", async () => {
+it("shows a quiet folder failure and retries from the list without changing local scanning", async () => {
   mockCloud(false, false, {}, undefined, [], [localStudio])
   const { port, ongoing } = cloudProjectFixture()
   const listing = await ongoing.groups.getMockImplementation()!(personalBinding, null)
@@ -570,21 +570,21 @@ it("lets a local folder retry an incomplete first check without changing local s
   await act(async () =>
     first.resolve({
       ...listing,
-      partial: true,
+      partial: false,
       groups: [projectGroup({ groupingComplete: false })],
     }),
   )
-  expect(await row.findByText("Could not check folder.")).toBeVisible()
+  expect(await row.findByText("Sync unavailable")).toBeVisible()
   expect(row.queryByRole("combobox", { name: studioLabel })).toBeNull()
   expect(row.queryByText("Checking…")).toBeNull()
-  expect(row.queryByText("Sync unavailable")).toBeNull()
   expect(scan).toBeEnabled()
-  const retry = row.getByRole("button", { name: "Retry" })
+  expect(row.queryByRole("button", { name: "Retry" })).toBeNull()
+  const retry = screen.getByRole("button", { name: "Retry folder check" })
   const recheck = deferred<typeof listing>()
   ongoing.groups.mockReturnValueOnce(recheck.promise)
   retry.focus()
   fireEvent.click(retry)
-  expect(scan.closest("li")).toHaveFocus()
+  expect(screen.getByRole("group", { name: "Session folders" })).toHaveFocus()
   expect(row.getByText("Checking…")).toBeVisible()
   expect(row.queryByRole("combobox", { name: studioLabel })).toBeNull()
   await act(async () => recheck.resolve(listing))
@@ -636,8 +636,8 @@ it.each([false, true])(
     expect(menu).toHaveFocus()
     expect(menu).toHaveValue(selected)
     expect(row.queryByText("Checking…")).toBeNull()
-    expect(row.getByText("Could not check folder.")).toBeVisible()
-    expect(row.getByRole("button", { name: "Retry" })).toBeEnabled()
+    expect(row.getByText("Sync unavailable")).toBeVisible()
+    expect(row.queryByRole("button", { name: "Retry" })).toBeNull()
     expect(row.getByText("12 sessions")).toBeVisible()
     expect(scan).toBeChecked()
     expect(within(menu).getByRole("option", { name: "Personal" })).toBeEnabled()

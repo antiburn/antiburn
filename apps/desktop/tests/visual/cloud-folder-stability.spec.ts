@@ -260,7 +260,7 @@ test("real Settings keeps the folder picker and scan switch during discovery and
   expect(await position()).toEqual(beforeRefresh)
   await expect(section.getByText("Obsolete")).toHaveCount(0)
   await reply(page, null)
-  await expect(row.getByRole("button", { name: "Retry", exact: true })).toBeVisible()
+  await expect(row.getByText("Sync unavailable", { exact: true })).toBeVisible()
   await expect(picker.and(page.locator("select:open"))).toHaveCount(1)
 
   await page.evaluate(() => {
@@ -268,7 +268,7 @@ test("real Settings keeps the folder picker and scan switch during discovery and
     document.body.dataset.holdFolderWorkspaces = "true"
   })
   await refocus(page)
-  await expect(row.getByRole("button", { name: "Retry", exact: true })).toHaveCount(0)
+  await expect(row.getByText("Sync unavailable", { exact: true })).toHaveCount(0)
   await keyboardChoose(page, picker, "fixture-team", "d")
   await expect(row.getByText("Saving…")).toBeVisible()
   await page.evaluate(() => {

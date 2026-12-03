@@ -149,7 +149,7 @@ test("real Settings retries seven interrupted uploads while other uploads contin
   ])
 })
 
-test("retry keeps keyboard focus in the folder while checking and after recovery", async ({
+test("a failed folder check shows a status and keeps retry at the list level", async ({
   page,
 }) => {
   await page.goto("/tests/visual/?surface=settings&unifiedSettings=1&unifiedProjectsLoading=1")
@@ -163,14 +163,19 @@ test("retry keeps keyboard focus in the folder while checking and after recovery
       new CustomEvent("fixture:release-unified-projects", { detail: "partial" }),
     ),
   )
-  const retry = row.getByRole("button", { name: "Retry", exact: true })
+  await expect(row.getByText("Sync unavailable", { exact: true })).toBeVisible()
+  await expect(row.getByRole("button", { name: "Retry", exact: true })).toHaveCount(0)
+  const section = page.getByRole("group", { name: "Session folders" })
+  const retry = section.getByRole("button", { name: "Retry folder check" })
   await retry.focus()
   await page.keyboard.press("Enter")
-  await expect(row).toBeFocused()
+  await expect(section).toBeFocused()
   await expect(row.getByText("Checking…")).toBeVisible()
   await page.evaluate(() => window.dispatchEvent(new Event("fixture:release-unified-projects")))
   await expect(row.getByText("Sync unavailable")).toBeVisible()
-  await expect(row.getByRole("switch")).toBeFocused()
+  await expect(
+    section.getByRole("combobox", { name: /Sync destination for antiburn:/ }),
+  ).toBeFocused()
 })
 
 test("empty folder retry focuses the section, then the retry or a verified folder", async ({
