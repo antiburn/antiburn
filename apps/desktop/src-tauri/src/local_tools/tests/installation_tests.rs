@@ -591,7 +591,7 @@ fn refuses_redirected_skill_directories_without_touching_the_target() {
 }
 
 #[test]
-fn installs_in_the_shared_skills_directory_without_an_agent_profile() {
+fn installs_the_same_debug_skill_in_both_locations() {
     let fixture = Fixture::new();
     let installation = &fixture.installation;
     fs::remove_dir(&installation.profile).unwrap();
@@ -604,6 +604,55 @@ fn installs_in_the_shared_skills_directory_without_an_agent_profile() {
             .is_file()
     );
     assert!(!installation.profile.with_file_name(".config").exists());
+    let claude = installation
+        .profile
+        .with_file_name(".claude")
+        .join("skills/antiburn-debug/SKILL.md");
+    assert_eq!(
+        fs::read(&claude).unwrap(),
+        installation.skill(&fixture.runtime).unwrap()
+    );
+    fs::write(&claude, b"user edit").unwrap();
+    assert_eq!(
+        installation.inspect(&fixture.runtime),
+        Err(Reason::OwnedFileChanged)
+    );
+    assert_eq!(
+        installation.reconcile(&fixture.runtime),
+        Err(Reason::OwnedFileChanged)
+    );
+    assert_eq!(fs::read(claude).unwrap(), b"user edit");
+}
+
+#[test]
+fn claude_conflict_leaves_the_shared_skill_and_config_ready_for_retry() {
+    let fixture = Fixture::new();
+    let installation = &fixture.installation;
+    let claude = installation
+        .profile
+        .with_file_name(".claude")
+        .join("skills/antiburn-debug/SKILL.md");
+    let directory = claude.parent().unwrap();
+    fs::create_dir_all(directory).unwrap();
+    fs::write(&claude, b"user skill").unwrap();
+    assert_eq!(
+        installation.reconcile(&fixture.runtime),
+        Err(Reason::OwnershipConflict)
+    );
+    assert_eq!(fs::read(&claude).unwrap(), b"user skill");
+    let shared = installation.skill_directory().join("SKILL.md");
+    let original_inode = fs::metadata(&shared).unwrap().ino();
+    assert_eq!(
+        fs::read(&shared).unwrap(),
+        installation.skill(&fixture.runtime).unwrap()
+    );
+    assert!(installation.tools().join("config.json").is_file());
+    assert!(!installation.claude_receipt().exists());
+    fs::remove_file(&claude).unwrap();
+    fs::remove_dir(directory).unwrap();
+    installation.reconcile(&fixture.runtime).unwrap();
+    assert_eq!(fs::read(claude).unwrap(), fs::read(&shared).unwrap());
+    assert_eq!(fs::metadata(shared).unwrap().ino(), original_inode);
 }
 
 #[test]

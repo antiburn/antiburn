@@ -131,9 +131,9 @@ Neither the status check nor Test needs the original payload.
 
 ### Debug CLI and skill
 
-On macOS, the debug profile installs `antiburn-debug` at
-`~/.agents/skills/antiburn-debug/SKILL.md`. Agents that support the shared
-skills directory can discover it without a vendor profile. An older
+On macOS, the debug profile installs the same `antiburn-debug` skill in
+`~/.agents/skills/antiburn-debug/SKILL.md` and
+`~/.claude/skills/antiburn-debug/SKILL.md`. An older
 `antiburn-debug` in an OpenCode profile can take precedence; move that copy
 outside the agent's skills directory to use the shared one.
 
@@ -186,26 +186,28 @@ ancestor ACLs, including the usual home-directory deny-delete entry, remain
 unchanged. Unrelated mutation grants block setup; it never fixes permissions or
 removes an ACL.
 
-### Claude Code skill on macOS
+### Release skill on macOS
 
-The macOS release app generates `~/.claude/skills/antiburn/SKILL.md` from the
-[canonical skill](../apps/cli/skills/antiburn/SKILL.md). It binds each command
-example to the validated absolute path of the private CLI after successful
+The macOS release app installs the
+[canonical skill](../apps/cli/skills/antiburn/SKILL.md) as
+`~/.agents/skills/antiburn/SKILL.md` and `~/.claude/skills/antiburn/SKILL.md`.
+It binds each command example to the validated absolute path of the private CLI after successful
 staging at launch or after CLI Repair. You do not need to open Claude Code, run
-a setup command, or change PATH. The app creates missing directories for the
-default skill path. It does not edit Claude settings, install hooks, or write
+a setup command, or change PATH. The app creates missing directories for both
+skill paths. It does not edit Claude settings, install hooks, or write
 to a custom Claude configuration directory.
 
-The app keeps an ownership receipt in its data directory. On upgrade, it
-replaces only the bytes recorded in that receipt. It leaves existing unmanaged
-skills, local edits, removed managed files, and symbolic links untouched. If
+The app keeps a separate ownership receipt for each copy in its data directory.
+If one copy conflicts with an existing file, the app still tries the other.
+On upgrade, it replaces only the bytes recorded in each receipt. It leaves
+existing unmanaged skills, local edits, removed managed files, and symbolic links untouched. If
 the first install stops after the receipt records a staged file, the app
 can finish only from that exact stage or the exact file already published.
 An unsafe staged file, including a file with an extended ACL, is not published. If
 installation cannot finish, resolve any unwanted path conflict and use CLI Repair
 or relaunch. Do not delete the receipt to force an install.
 
-Installing the file does not prove that Claude Code loaded it or can invoke
+Installing the file does not prove that an agent loaded it or can invoke
 the CLI in a real session.
 
 ## Resolver and Settings contract
@@ -229,7 +231,7 @@ terminal installation or removal IPC.
 Startup emits `cli-install:state` to Settings after reconciliation.
 
 Settings → CLI shows **CLI installed** beside the verified runtime. The managed
-terminal command and the debug OpenCode skill report their own status. An
+terminal command and the debug skill report their own status. An
 unverified PATH, conflicting terminal command, or skill problem does not remove
 the CLI badge. **Technical details** contains **Test**, **Repair**, the copyable
 location, and runtime diagnostics. Test results appear separately from the

@@ -16,7 +16,7 @@ pub(super) const SKILL: &str = include_str!("../../../../cli/skills/antiburn/SKI
 
 type Result<T> = std::result::Result<T, Reason>;
 
-/// Destinations derive from the active debug app and the user's shared skills root.
+/// Destinations derive from the active debug app and the user's home directory.
 pub(super) struct Installation {
     pub data: PathBuf,
     pub profile: PathBuf,
@@ -72,6 +72,18 @@ impl Installation {
 
     fn skill_directory(&self) -> PathBuf {
         self.profile.join("skills/antiburn-debug")
+    }
+
+    fn claude_profile(&self) -> Result<PathBuf> {
+        Ok(self
+            .profile
+            .parent()
+            .ok_or(Reason::ProfileUnavailable)?
+            .join(".claude"))
+    }
+
+    fn claude_receipt(&self) -> PathBuf {
+        self.tools().join("claude-receipt.json")
     }
 
     fn check_binding(&self, runtime: &CliRuntime) -> Result<()> {
@@ -136,6 +148,10 @@ impl Installation {
         }
         let config = self.config()?;
         let skill = self.skill(runtime)?;
+        let claude_receipt =
+            read_optional(&self.claude_receipt())?.ok_or(Reason::OwnedFileChanged)?;
+        let claude_skill: FileReceipt =
+            serde_json::from_slice(&claude_receipt).map_err(|_| Reason::OwnershipConflict)?;
         for (path, file, expected) in [
             (
                 self.tools().join("config.json"),
@@ -145,6 +161,12 @@ impl Installation {
             (
                 self.skill_directory().join("SKILL.md"),
                 &receipt.skill,
+                skill.as_slice(),
+            ),
+            (
+                self.claude_profile()?
+                    .join("skills/antiburn-debug/SKILL.md"),
+                &claude_skill,
                 skill.as_slice(),
             ),
         ] {
@@ -230,44 +252,84 @@ impl Installation {
         };
         check_owned(current_config.as_deref(), &receipt.config)?;
         check_owned(current_skill.as_deref(), &receipt.skill)?;
-        if receipt.config.active.as_deref() == Some(config.as_slice())
-            && receipt.skill.active.as_deref() == Some(skill.as_slice())
-            && receipt.config.pending.is_none()
-            && receipt.skill.pending.is_none()
+        let receipt_path = tools.join("receipt.json");
+        if receipt.config.active.as_deref() != Some(config.as_slice())
+            || receipt.skill.active.as_deref() != Some(skill.as_slice())
+            || receipt.config.pending.is_some()
+            || receipt.skill.pending.is_some()
         {
-            return self.inspect(runtime);
-        }
-        receipt
-            .config
-            .prepare_replacement(current_config.as_deref(), config.clone());
-        receipt
-            .skill
-            .prepare_replacement(current_skill.as_deref(), skill.clone());
-        save(&tools.join("receipt.json"), &receipt, &mut receipt_bytes)?;
-        ensure_directory(&self.profile)?;
-        ensure_directory(&skills)?;
-        ensure_directory(&self.skill_directory())?;
-        for (path, current, proposed) in [
-            (&config_path, current_config.as_deref(), config.as_slice()),
-            (&skill_path, current_skill.as_deref(), skill.as_slice()),
-        ] {
-            if current != Some(proposed) {
-                publish(path, current, proposed)?;
+            receipt
+                .config
+                .prepare_replacement(current_config.as_deref(), config.clone());
+            receipt
+                .skill
+                .prepare_replacement(current_skill.as_deref(), skill.clone());
+            save(&receipt_path, &receipt, &mut receipt_bytes)?;
+            ensure_directory(&self.profile)?;
+            ensure_directory(&skills)?;
+            ensure_directory(&self.skill_directory())?;
+            for (path, current, proposed) in [
+                (&config_path, current_config.as_deref(), config.as_slice()),
+                (&skill_path, current_skill.as_deref(), skill.as_slice()),
+            ] {
+                if current != Some(proposed) {
+                    publish(path, current, proposed)?;
+                }
+                if read_optional(path)?.as_deref() != Some(proposed) {
+                    return Err(Reason::OwnedFileChanged);
+                }
             }
-            if read_optional(path)?.as_deref() != Some(proposed) {
-                return Err(Reason::OwnedFileChanged);
-            }
+            receipt.config.active = receipt.config.pending.take();
+            receipt.skill.active = receipt.skill.pending.take();
+            save(&receipt_path, &receipt, &mut receipt_bytes)?;
         }
-        receipt.config = FileReceipt {
-            active: Some(config),
-            pending: None,
-        };
-        receipt.skill = FileReceipt {
-            active: Some(skill),
-            pending: None,
-        };
-        save(&tools.join("receipt.json"), &receipt, &mut receipt_bytes)?;
+        self.reconcile_claude(&skill)?;
         self.inspect(runtime)
+    }
+
+    /// Install the Claude copy after the shared skill and CLI config are ready.
+    /// A Claude conflict leaves the working shared copy in place.
+    fn reconcile_claude(&self, skill: &[u8]) -> Result<()> {
+        let claude_profile = self.claude_profile()?;
+        let claude_skills = claude_profile.join("skills");
+        let claude_directory = claude_skills.join("antiburn-debug");
+        let claude_path = claude_directory.join("SKILL.md");
+        let current = read_optional(&claude_path)?;
+        let receipt_path = self.claude_receipt();
+        let mut receipt_bytes = read_optional(&receipt_path)?;
+        let mut receipt: FileReceipt = if let Some(bytes) = &receipt_bytes {
+            serde_json::from_slice(bytes).map_err(|_| Reason::OwnershipConflict)?
+        } else {
+            if present(&claude_directory)?
+                && (current.as_deref() != Some(skill)
+                    || fs::read_dir(&claude_directory)
+                        .map_err(|_| Reason::ProfileUnavailable)?
+                        .any(|entry| !entry.is_ok_and(|entry| entry.file_name() == "SKILL.md")))
+            {
+                return Err(Reason::OwnershipConflict);
+            }
+            FileReceipt {
+                active: None,
+                pending: current.clone(),
+            }
+        };
+        check_owned(current.as_deref(), &receipt)?;
+        if receipt.active.as_deref() == Some(skill) && receipt.pending.is_none() {
+            return Ok(());
+        }
+        receipt.prepare_replacement(current.as_deref(), skill.to_vec());
+        save(&receipt_path, &receipt, &mut receipt_bytes)?;
+        ensure_directory(&claude_profile)?;
+        ensure_directory(&claude_skills)?;
+        ensure_directory(&claude_directory)?;
+        if current.as_deref() != Some(skill) {
+            publish(&claude_path, current.as_deref(), skill)?;
+        }
+        if read_optional(&claude_path)?.as_deref() != Some(skill) {
+            return Err(Reason::OwnedFileChanged);
+        }
+        receipt.active = receipt.pending.take();
+        save(&receipt_path, &receipt, &mut receipt_bytes)
     }
 }
 
