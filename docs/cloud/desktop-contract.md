@@ -498,21 +498,28 @@ It uses the current signed-in account without refreshing the Cloud session.
 Settings can show local suggestions while it checks workspace access. A
 background refresh does not block already verified choices in the same scope.
 
-Listings can return partial results. Listing stops starting new provider
-reads after its 3-second work budget. An in-progress read can take longer.
-If Desktop checked some folder paths before deferring the rest, Settings
-can check the same page once in the background. These results do not replace
-the fresh checks required for approval.
-Folder approval checks current evidence and can inspect up to 4,096
-candidates across up to 100 source roots. Each provider page holds at most
-512 candidates. Desktop gives each root a first
-turn, then uses the remaining budget on later pages. Cursor IDE uses its full
-assigned share because it does not report how many IDs it inspected. Codex
-and Pi count each inspected ID, even when opening the file fails. These pages
-use native ID order, not session dates. Before opening any session file, each
-Codex or Pi page indexes at most 4,096 directory entries. It descends at most
-three levels for Codex and one for Pi. Later folder pages add cached project
-suggestions. They do not scan all provider history.
+Listings can return partial results. Desktop checks the standard Pi and Codex
+locations before paging the Claude index and Cursor directories. A provider
+scan gets its own 3-second budget. The interface stops waiting for a page after
+30 seconds without progress or two minutes even if the scan is advancing.
+Requests that continue the same page share its deadline. The next cursor page
+gets a new deadline. A user can retry an unfinished listing.
+For Codex and Pi, Settings can show a folder as soon as a native header proves
+its path. The same listing page can continue while the user confirms the folder.
+Confirmation reopens the source and checks the folder evidence. The header does
+not establish that the session ID is unique for upload.
+
+Desktop shares a budget of 4,096 visits across source roots per listing call.
+Each root gets a first turn before later pages use the remaining
+budget. A Codex or Pi directory open, entry read, header check, or directory
+validation uses one visit. Desktop descends at most three levels for Codex and
+one for Pi. The visit budget applies per call, without a total entry limit.
+Memory grows with the number of session IDs and directories in the root.
+After restart, Desktop uses saved
+folder choices and starts a fresh scan. Before uploading, the scheduler finishes
+the inventory and withholds conflicting IDs. Accepted receipts prevent a new
+upload of an unchanged source. Cursor IDE uses its assigned share because it
+does not report how many IDs it inspected.
 Claude folder checks share a 64 MiB budget for uncached metadata reads. The
 first uncached transcript can use up to 128 MiB on its own. Evidence that does
 not fit the remaining budget makes the result partial.
@@ -603,7 +610,8 @@ The scan cannot recover history the coding tool removed, use files outside
 approved source roots, or read sources that exceed the provider limits.
 Settings shows when the scan is active. The scan can finish before Cloud
 accepts every upload.
-If Desktop restarts before the scan finishes, select **Sync now** again.
+After Desktop restarts, background sync scans the saved folders again.
+Select **Sync now** to start a new explicit scan with its own progress counts.
 Each destination can report `uploadProgress` for its last explicit scan in
 the current Desktop run and sign-in. `uploaded` counts Cloud acceptance for
 source versions found in that scan. `total` counts sources that match the saved
@@ -685,14 +693,14 @@ has found so far. It is not a final total. If Desktop can identify one current
 upload, `uploadTransfer` reports confirmed compressed bytes and the bytes the
 service requires for that upload. It does not count reused bytes or prove that
 Cloud accepted the session.
-`recoveryRequiredCount` identifies missing or incomplete local captures that
-cannot resume from their saved state. These count as interrupted, not queued.
+`recoveryRequiredCount` identifies missing or incomplete local captures with
+no saved retry path. These count as interrupted, not queued.
 They do not block healthy sources. When only these failures remain, Settings
 shows a local-recovery message without a Retry button that cannot fix them.
 `automaticRecoveryCount` is a subset of `queuedCount`. It counts saved work
 the current scheduler can advance without **Retry saved uploads**. This
 includes eligible integrity polls, bounded retries of the same upload,
-proved capacity waits, and saved decisions to clear an empty local entry.
+proved capacity waits, and saved decisions to recover an empty preparation.
 Ordinary queued uploads, exhausted conflict probes, incomplete captures,
 and missing entries without saved recovery proof do not count. Desktop
 omits the count when it cannot verify current scheduling authority or storage,
@@ -779,14 +787,19 @@ Saved bytes from older builds can still upload. Their old file observation
 does not prove a match with the current file generation.
 Jobs bind the approved tree used for admission, not unrelated folders in the
 same provider store. Removing an unrelated folder does not fence the job.
-Retry can replace only a present, verified empty capture that has no reservation.
-The desktop saves that recovery decision before removing the empty entry.
-The scheduler can finish the saved decision after a crash without reading source.
-Missing entries cannot start recovery or authorize recapture. They can only
-finish a previously saved empty-recovery decision. Partial captures and
-post-reservation interruptions keep their IDs and bytes; they are not replaced
-with newer source. Missing or unreadable saved state is not permission to discard
-retry files.
+Retry can replace a verified empty preparation. It must have only its queue
+record and no manifest, plan, status, or completion. Desktop saves intent before
+acting. If the preparation has a reservation, Desktop checks current account,
+workspace, service, and folder consent before asking Cloud to cancel that
+reservation. Only HTTP 204 lets Desktop save cancellation confirmation and
+release the empty record. HTTP 403 defers cancellation under the destination's
+retry delay. Other failures leave the record available for Retry. A restart can
+finish a saved decision without reading source.
+Missing entries cannot start recovery or prove remote cancellation. They can
+only finish a saved local release after Desktop has the required proof.
+Partial and frozen captures keep their IDs and bytes. Once Desktop retires a
+verified empty preparation, normal discovery checks consent and source eligibility
+again before assigning a new capture ID.
 
 Older jobs with no saved issuer cannot resume. They keep their IDs and spool
 files but do not use active job slots. Approve the folder again with the current

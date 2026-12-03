@@ -519,6 +519,82 @@ it("shows Checking in place of the destination picker while discovery retries", 
   stop()
 })
 
+it.each([false, true])("pages Pi folders (endless: %s)", async (endless) => {
+  mockCloud(false, false)
+  const { port, ongoing } = cloudProjectFixture()
+  const source = { sourceKind: "pi_jsonl" as const, path: "/Example/Pi/sessions" }
+  const project = {
+    sourceKind: source.sourceKind,
+    sourcePath: source.path,
+    projectPath: "/Example/Studio",
+  }
+  const studio = projectGroup({ folderPaths: [project.projectPath], projects: [project] })
+  const page = {
+    groups: [studio],
+    sourceRoots: [source],
+    nextCursor: null,
+    partial: true,
+    retrySamePage: true,
+    scanAdvanced: true,
+  }
+  const late = projectGroup({
+    ...studio,
+    id: "late",
+    label: "Late",
+    path: "/Example/Late",
+    folderPaths: ["/Example/Late"],
+    projects: [{ ...project, projectPath: "/Example/Late" }],
+  })
+  port.ongoing!.previewGroups = vi.fn(async () => page)
+  let turns = 0
+  ongoing.groups.mockImplementation(async () => {
+    if (++turns > 8 && !endless)
+      return {
+        ...page,
+        groups: [studio, late],
+        partial: false,
+        retrySamePage: false,
+        scanAdvanced: false,
+      }
+    await new Promise((resolve) => setTimeout(resolve, 5_000))
+    return page
+  })
+  vi.mocked(confirm).mockResolvedValue(true)
+  vi.useFakeTimers()
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(() => {})
+  const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
+  try {
+    await act(() => vi.advanceTimersByTimeAsync(7_000))
+    expect(screen.getByRole("combobox", { name: studioLabel })).toBeEnabled()
+    if (endless) {
+      await act(() => vi.advanceTimersByTimeAsync(120_000))
+      const stoppedAt = turns
+      expect(stoppedAt).toBeGreaterThan(8)
+      await act(() => vi.advanceTimersByTimeAsync(30_000))
+      expect(turns).toBe(stoppedAt)
+      expect(screen.getByRole("combobox", { name: studioLabel })).toBeEnabled()
+      return
+    }
+    await act(() => vi.advanceTimersByTimeAsync(35_000))
+    expect(turns).toBe(9)
+    expect(session.getSnapshot().projects?.hasMore).toBe(false)
+    const picker = screen.getByRole("combobox", { name: /Sync destination for Late/ })
+    expect(picker).toBeEnabled()
+    await act(async () =>
+      fireEvent.change(picker, { target: { value: personalBinding.destinationId } }),
+    )
+    expect(ongoing.enable.mock.calls[0]?.[0]).toMatchObject({
+      projects: late.projects,
+      projectChoices: { late: true },
+    })
+  } finally {
+    unmount()
+    stop()
+    vi.useRealTimers()
+  }
+})
+
 it("shows each confirmed folder choice while saving and only rolls back the failed folder", async () => {
   mockCloud(false, false)
   const { port, ongoing, emitSync } = cloudProjectFixture()

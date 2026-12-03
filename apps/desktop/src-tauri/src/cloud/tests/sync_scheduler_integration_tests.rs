@@ -57,9 +57,12 @@ const RESERVE_DENIED: usize = 31;
 const STATUS_REPLAY_DENIED: usize = 32;
 const CAPS_SMALL: usize = 33;
 const CURSOR_IDE: usize = 34;
+const PI_CAPACITY: usize = 35;
 
 #[path = "sync_background_integration_tests.rs"]
 mod background_tests;
+#[path = "sync_preparation_recovery_integration_tests.rs"]
+mod preparation_recovery_tests;
 #[path = "sync_runtime_activity_integration_tests.rs"]
 mod runtime_activity_tests;
 #[path = "sync_transfer_integration_tests.rs"]
@@ -85,8 +88,17 @@ struct Service {
     capacity_rejections: Arc<AtomicUsize>,
     reserve_identities: Arc<Mutex<Vec<CaptureIdentity>>>,
     reserve_database: Arc<Mutex<Option<std::path::PathBuf>>>,
+    change_source_on_reserve: Arc<Mutex<Option<std::path::PathBuf>>>,
+    cancellations: Arc<Mutex<Cancellations>>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct Cancellations {
+    ids: Vec<String>,
+    status: Option<u16>,
+    fence_on_reply: Option<Arc<AtomicU64>>,
 }
 
 impl Service {
@@ -104,6 +116,8 @@ impl Service {
         let capacity_rejections = Arc::new(AtomicUsize::new(0));
         let reserve_identities = Arc::new(Mutex::new(Vec::new()));
         let reserve_database = Arc::new(Mutex::new(None::<std::path::PathBuf>));
+        let change_source_on_reserve = Arc::new(Mutex::new(None::<std::path::PathBuf>));
+        let cancellations = Arc::new(Mutex::new(Cancellations::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let (worker_mode, worker_requests, worker_reserves, worker_stop) = (
             mode.clone(),
@@ -115,6 +129,8 @@ impl Service {
         let worker_capacity_rejections = capacity_rejections.clone();
         let worker_reserve_identities = reserve_identities.clone();
         let worker_reserve_database = reserve_database.clone();
+        let worker_change_source = change_source_on_reserve.clone();
+        let worker_cancellations = cancellations.clone();
         let worker_renewals = renewals.clone();
         let worker_conflicts = conflicts.clone();
         let worker_finalizations = finalizations.clone();
@@ -176,7 +192,7 @@ impl Service {
                         (404, serde_json::json!({}))
                     } else {
                         let mut formats = vec!["ClaudeJsonl", "OpenCodeSqliteV2"];
-                        if mode == CODEX_AND_PI {
+                        if matches!(mode, CODEX_AND_PI | PI_CAPACITY) {
                             formats.extend(["CodexJsonl", "PiJsonl"]);
                         }
                         if mode == CURSOR_IDE {
@@ -249,7 +265,7 @@ impl Service {
                                 "message":"Synthetic limit.", "request_id": "synthetic-request",
                             }),
                         )
-                    } else if mode == RESERVE_CAPACITY
+                    } else if matches!(mode, RESERVE_CAPACITY | PI_CAPACITY)
                         || (matches!(mode, CAPACITY_ONE | VERIFY_PENDING) && active)
                     {
                         worker_capacity_rejections.fetch_add(1, Ordering::AcqRel);
@@ -286,8 +302,46 @@ impl Service {
                         finalized_request = None;
                         renewed = false;
                         active = true;
+                        if let Some(path) = worker_change_source.lock().unwrap().take() {
+                            let line = fs::read(&path).unwrap();
+                            fs::OpenOptions::new()
+                                .append(true)
+                                .open(path)
+                                .unwrap()
+                                .write_all(&line)
+                                .unwrap();
+                        }
                         (200, serde_json::json!({"reservation_id": "reservation"}))
                     }
+                } else if let Some(capture_id) = line
+                    .strip_prefix("POST /v1/captures/")
+                    .and_then(|path| path.strip_suffix("/cancel HTTP/1.1"))
+                {
+                    assert!(
+                        worker_reserve_identities
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .any(|identity| identity.capture_id == capture_id)
+                    );
+                    assert_eq!(
+                        input,
+                        serde_json::json!({
+                            "reservation_id": "reservation",
+                            "manifest_sha256": null,
+                            "plan_id": null,
+                        })
+                    );
+                    let mut cancellations = worker_cancellations.lock().unwrap();
+                    cancellations.ids.push(capture_id.to_owned());
+                    let status = cancellations.status.unwrap_or(204);
+                    if status == 204 {
+                        active = false;
+                    }
+                    if let Some(generation) = cancellations.fence_on_reply.take() {
+                        generation.fetch_add(1, Ordering::AcqRel);
+                    }
+                    (status, serde_json::json!({}))
                 } else if line.contains("/manifest ") && mode == IDLE_MANIFEST && !renewed {
                     conflicted_request = Some((line.clone(), body.clone()));
                     (
@@ -484,7 +538,9 @@ impl Service {
                 } else {
                     output.to_string()
                 };
-                let retry_after = if status == 429 || status == 503 {
+                let retry_after = if matches!(status, 429 | 503)
+                    || (status == 403 && line.ends_with("/cancel HTTP/1.1"))
+                {
                     "Retry-After: 90\r\n"
                 } else if status == 403 && mode == PART_DENIED {
                     "Retry-After: 3600\r\n"
@@ -506,6 +562,8 @@ impl Service {
             capacity_rejections,
             reserve_identities,
             reserve_database,
+            change_source_on_reserve,
+            cancellations,
             stop,
             worker: Some(worker),
         }
@@ -880,6 +938,198 @@ fn one_session_that_matches_two_workspace_folders_has_two_bound_captures() {
     assert_eq!(reservations[1].destination_id, "team");
     assert_ne!(reservations[0].capture_id, reservations[1].capture_id);
     assert_ne!(reservations[0].source_id, reservations[1].source_id);
+}
+
+#[test]
+fn scheduler_restarts_large_pi_inventory_and_withholds_duplicate_ids() {
+    let mut fixture = Fixture::new(PI_CAPACITY, 0);
+    // Settings excludes hidden folders, including the scheduler fixture's .tmp parent.
+    let project = tempfile::Builder::new()
+        .prefix("sync-project-")
+        .tempdir()
+        .unwrap();
+    fixture.project = project.path().canonicalize().unwrap();
+    let pi = fixture.root.join("pi-sessions");
+    fs::create_dir(&pi).unwrap();
+    for index in 0..128 {
+        let dir = pi.join(format!("bucket-{index}"));
+        fs::create_dir(&dir).unwrap();
+        for n in 0..129 {
+            fs::write(dir.join(format!("other-{n}")), b"").unwrap();
+        }
+    }
+    // Fill the last directory without changing the root's enumeration order.
+    let last = fs::read_dir(&pi).unwrap().last().unwrap().unwrap().path();
+    for (prefix, id) in [("a", "ambiguous"), ("b", "ambiguous"), ("c", "unique")] {
+        fs::write(
+            last.join(format!("{prefix}_{id}.jsonl")),
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"session","version":3,"id":id,"cwd":fixture.project})
+            ),
+        )
+        .unwrap();
+    }
+    let root = SourceSelection {
+        source_kind: SourceKind::PiJsonl,
+        path: pi.to_str().unwrap().into(),
+    };
+    let missing = SourceSelection {
+        source_kind: SourceKind::CodexJsonl,
+        path: fixture
+            .root
+            .join("removed-rollouts")
+            .to_str()
+            .unwrap()
+            .into(),
+    };
+    let codex_dir = Path::new(&missing.path);
+    fs::create_dir(codex_dir).unwrap();
+    let id = "12345678-1234-1234-1234-123456789abc";
+    let rollout = codex_dir.join(format!("rollout-2026-11-19T12-00-00-{id}.jsonl"));
+    fs::write(
+        &rollout,
+        format!(
+            "{}\n",
+            serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":fixture.project}})
+        ),
+    )
+    .unwrap();
+    let roots = vec![missing.clone(), root];
+    let (projects, choices) = crate::cloud::projects::tests::confirm_late_folder(
+        &fixture.store,
+        &roots,
+        &fixture.project,
+    );
+    fixture.policy = fixture
+        .store
+        .save_cloud_sync_policy(
+            "account",
+            "personal",
+            &fixture.service.origin,
+            &roots,
+            &projects,
+            &choices,
+        )
+        .unwrap();
+    let rollout_bytes = fs::read(&rollout).unwrap();
+    fs::remove_file(&rollout).unwrap();
+    fs::remove_dir(codex_dir).unwrap();
+    fixture.restart_scheduler();
+    fixture.schedule_backfill();
+    fixture.turn();
+    assert!(fixture.runner.discovery_continuation_due());
+    assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 0);
+    fixture.restart_scheduler();
+    for _ in 0..50 {
+        fixture.turn();
+        if fixture.service.reserves.load(Ordering::Acquire) != 0 {
+            break;
+        }
+    }
+    assert_eq!(
+        fixture.service.capacity_rejections.load(Ordering::Acquire),
+        1
+    );
+    fixture.restart_scheduler();
+    fixture.service.mode.store(CODEX_AND_PI, Ordering::Release);
+    fs::create_dir(codex_dir).unwrap();
+    fs::write(&rollout, rollout_bytes).unwrap();
+    fixture.allow_capacity_retry();
+    fixture.turn();
+    assert!(fixture.runner.discovery_continuation_due());
+    // The Codex upload can start while the saved Pi job is still scanning.
+    assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 2);
+    assert!(fixture.runner.waiting_inventory.is_some());
+    fixture
+        .runner
+        .turn(
+            &fixture.store,
+            &mut fixture.host,
+            &mut fixture.engine,
+            &|| false,
+            (&|| true, None),
+            &mut fixture.cache,
+        )
+        .unwrap();
+    assert!(fixture.runner.waiting_inventory.is_some());
+    assert!(!fixture.runner.discovery_continuation_due());
+    assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 2);
+    for _ in 0..50 {
+        fixture.turn();
+        fixture.runner.next_integrity_poll = None;
+        if fixture.service.reserves.load(Ordering::Acquire) == 3 {
+            break;
+        }
+    }
+    fixture.accept_count(2);
+    assert!(fixture.runner.waiting_inventory.is_none());
+    fixture.restart_scheduler();
+    for _ in 0..45 {
+        fixture.turn();
+    }
+    let reservations = fixture.service.reserve_identities.lock().unwrap();
+    assert_eq!(reservations.len(), 3);
+    assert!(reservations[1].source_id.ends_with(&format!("/codex/{id}")));
+    assert_eq!(reservations[0], reservations[2]);
+    assert!(reservations[0].source_id.ends_with("/pi/unique"));
+}
+
+#[test]
+fn scheduler_releases_waiting_inventory_on_confirmed_stops() {
+    type StopCase = (&'static str, State, fn(&mut Fixture));
+    let stops: &[StopCase] = &[
+        ("device uploads off", State::Paused, |fixture| {
+            fixture
+                .store
+                .set_cloud_device_upload_enabled(false)
+                .unwrap();
+        }),
+        ("policy paused", State::Paused, |fixture| {
+            fixture
+                .store
+                .set_cloud_sync_paused(&fixture.policy, true)
+                .unwrap();
+        }),
+        ("signed out", State::ReauthRequired, |fixture| {
+            fixture.engine.sign_out().unwrap();
+        }),
+        ("no consent", State::ConsentRequired, |fixture| {
+            fixture
+                .store
+                .lock()
+                .execute("DELETE FROM cloud_sync_policy", [])
+                .unwrap();
+        }),
+        ("policy fenced", State::Fenced, |fixture| {
+            fixture.runner.team.as_mut().unwrap().1 = "old-membership".into();
+        }),
+    ];
+    for &(reason, expected_state, stop) in stops {
+        let mut fixture = Fixture::for_workspace(
+            READY,
+            0,
+            Workspace {
+                id: "team".into(),
+                name: "Example Team".into(),
+                kind: WorkspaceKind::Team,
+            },
+        );
+        let mut scan = file_sources::TreeScan::new(SourceKind::PiJsonl, &fixture.root).unwrap();
+        assert!(!scan.turn(1, &Limits::default()).complete);
+        fixture.runner.waiting_inventory = Some(("synthetic-capture".into(), scan));
+
+        stop(&mut fixture);
+        fixture.turn();
+
+        assert_eq!(fixture.runner.state, expected_state, "{reason}");
+        assert!(fixture.runner.waiting_inventory.is_none(), "{reason}");
+        assert_eq!(
+            fixture.service.requests.load(Ordering::Acquire),
+            0,
+            "{reason}"
+        );
+    }
 }
 
 #[test]

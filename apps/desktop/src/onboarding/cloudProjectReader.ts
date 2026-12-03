@@ -26,6 +26,7 @@ import {
 
 const folderForegroundTimeout = 7_000
 const folderReadTimeout = 30_000
+const folderListingTimeout = 120_000
 const nativeContinuationLimit = 4
 const folderReadError = "Could not check session folders."
 const scopeReadError = "Could not check Cloud setup or workspaces."
@@ -329,7 +330,14 @@ export class CloudProjectReader {
     const read = (this.read = new AbortController())
     const { signal } = read
     const timeoutError = new Error(folderReadError)
-    const timeout = setTimeout(() => read.abort(timeoutError), folderReadTimeout)
+    const listingDeadline = performance.now() + folderListingTimeout
+    let idleDeadline = performance.now() + folderReadTimeout
+    const expire = () => {
+      const remaining = Math.min(idleDeadline, listingDeadline) - performance.now()
+      if (remaining > 0) timeout = setTimeout(expire, Math.ceil(remaining))
+      else read.abort(timeoutError)
+    }
+    let timeout = setTimeout(expire, folderReadTimeout)
     const retryDeadline = new AbortController()
     signal.addEventListener("abort", () => retryDeadline.abort(signal.reason), { once: true })
     const retrySignal = retryDeadline.signal
@@ -378,6 +386,7 @@ export class CloudProjectReader {
     const cursor = more ? (next ?? null) : null
     let latest: ProjectPages | undefined
     let retrySamePage = false
+    let scanAdvanced = false
     let remainingEmptyRechecks = 1
     let pageContinuations = 0
     let checkedGroupIds = new Set<string>()
@@ -406,14 +415,14 @@ export class CloudProjectReader {
         refreshError: keepChoices ? message : undefined,
       })
     }, folderForegroundTimeout)
-    const publish = (pages: ProjectPages, phase?: "settled" | "paused") => {
+    const publish = (pages: ProjectPages, phase?: "settled" | "paused" | "paging") => {
       const foregroundExpired = retryDeadline.signal.aborted
       if (scopeVerified) {
         projectPagesByPort.set(this.port, { binding: scopeKey, pages })
         this.pageScope = scopeKey
         const state =
-          phase === "paused"
-            ? "paused"
+          phase === "paused" || phase === "paging"
+            ? phase
             : phase === "settled" || foregroundExpired
               ? undefined
               : more
@@ -433,6 +442,8 @@ export class CloudProjectReader {
       )
       signal.throwIfAborted()
       retrySamePage = !!page.retrySamePage
+      scanAdvanced = retrySamePage && !!page.scanAdvanced
+      if (scanAdvanced) idleDeadline = performance.now() + folderReadTimeout
       const verifiedGroupIds = new Set(
         page.groups.filter((group) => group.captureSupported).map((group) => group.id),
       )
@@ -455,7 +466,8 @@ export class CloudProjectReader {
       const continuing = continueSamePage && !retrySignal.aborted
       if (this.automaticPaging && current())
         this.automaticCursor = page.retrySamePage ? cursor : (page.nextCursor ?? undefined)
-      if (current() && (!more ? latest.groups.length : continuing)) publish(latest)
+      if (current() && (!more ? latest.groups.length : continuing))
+        publish(latest, scopeVerified && retrySamePage ? "paging" : undefined)
       return page
     }
     const readPage = () =>
@@ -546,7 +558,7 @@ export class CloudProjectReader {
       }
       for (
         let batch = 0;
-        batch < nativeContinuationLimit && nativeCanContinue() && current();
+        (batch < nativeContinuationLimit || scanAdvanced) && nativeCanContinue() && current();
         batch++
       ) {
         await requestPage(signal)
