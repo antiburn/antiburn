@@ -60,7 +60,7 @@ const CURSOR_IDE: usize = 34;
 const PI_CAPACITY: usize = 35;
 const ALL_FORMATS: usize = 36;
 
-#[path = "six_route_scheduler_tests.rs"]
+#[path = "six_route_scheduler_integration_tests.rs"]
 mod six_route_scheduler_tests;
 
 #[path = "sync_background_integration_tests.rs"]
