@@ -326,6 +326,18 @@ describe("Team tab", () => {
     ).toEqual([])
   })
 
+  it("does not show a saved rule as missing when discovery found it for another destination", () => {
+    const result = sessionsTabFolders(
+      team,
+      sources({
+        groups: [group("api")],
+        destinations: () => ["ws-personal"],
+        savedFolders: [{ path: "/code/api", destination: "ws-acme" }],
+      }),
+    )
+    expect(result.chosen).toEqual([])
+  })
+
   it("does not repeat a saved rule that a group already covers", () => {
     const result = sessionsTabFolders(
       team,
@@ -437,13 +449,22 @@ describe("cantSyncReason", () => {
     ).toEqual({ kind: "wsl", distro: "ubuntu" })
   })
 
-  it("treats native and SSH environments as not WSL", () => {
+  it("treats a native environment as not WSL", () => {
     expect(
       cantSyncReason(group("n", { captureSupported: false, environment: "native" })),
     ).toEqual({ kind: "no_eligible_sessions" })
+  })
+
+  it("names the SSH host instead of asking for a retry", () => {
     expect(
-      cantSyncReason(group("s", { captureSupported: false, environment: "ssh:box" })),
-    ).toEqual({ kind: "no_eligible_sessions" })
+      cantSyncReason(
+        group("s", {
+          captureSupported: false,
+          environment: "ssh:box",
+          groupingComplete: false,
+        }),
+      ),
+    ).toEqual({ kind: "ssh", host: "box" })
   })
 
   it("asks for a retry when the check did not finish", () => {
