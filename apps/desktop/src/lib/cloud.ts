@@ -6,7 +6,6 @@ import { appInfo, hasShell } from "./ipc"
 import { listen } from "./tauriEvents"
 import type { LocalToolsStatus } from "./ipcPayloads"
 import { desktopLocalTools } from "./localToolsIpc"
-import { NATIVE_ENVIRONMENT_KEY } from "./presentation/localIdentity"
 
 /** Closed desktop auth states. A signed-in account still needs content consent. */
 export type CloudStatus =
@@ -104,13 +103,12 @@ export interface CloudProjectGroup {
   confirmationKey?: string
 }
 export function cloudFolderLocalOnlyReason(group: CloudProjectGroup) {
-  // Use the same order as the can't-sync reasons: a WSL or SSH folder gets its environment
-  // reason first, and only a failed check stops the agent reason.
+  // The current folder list and onboarding use this line for all environments. The Sessions
+  // tabs use `cantSyncReason`, which gives a WSL or SSH folder its environment reason first.
   if (
-    group.environment === NATIVE_ENVIRONMENT_KEY &&
     !group.captureSupported &&
     !group.discoveryStale &&
-    group.groupingComplete !== false &&
+    group.groupingComplete &&
     cloudUncapturedAgents(group)?.every((agent) => agent === "antigravity")
   ) {
     return "Antiburn can scan Antigravity sessions locally. Cloud sync for Antigravity is unavailable."
