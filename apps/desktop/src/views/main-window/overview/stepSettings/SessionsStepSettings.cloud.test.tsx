@@ -519,7 +519,7 @@ it("shows Checking in place of the destination picker while discovery retries", 
   stop()
 })
 
-it("shows the early Pi folder and saves the late folder after 40 seconds of progress", async () => {
+it.each([false, true])("pages Pi folders (endless: %s)", async (endless) => {
   mockCloud(false, false)
   const { port, ongoing } = cloudProjectFixture()
   const source = { sourceKind: "pi_jsonl" as const, path: "/Example/Pi/sessions" }
@@ -548,7 +548,7 @@ it("shows the early Pi folder and saves the late folder after 40 seconds of prog
   port.ongoing!.previewGroups = vi.fn(async () => page)
   let turns = 0
   ongoing.groups.mockImplementation(async () => {
-    if (++turns > 8)
+    if (++turns > 8 && !endless)
       return {
         ...page,
         groups: [studio, late],
@@ -567,6 +567,15 @@ it("shows the early Pi folder and saves the late folder after 40 seconds of prog
   try {
     await act(() => vi.advanceTimersByTimeAsync(7_000))
     expect(screen.getByRole("combobox", { name: studioLabel })).toBeEnabled()
+    if (endless) {
+      await act(() => vi.advanceTimersByTimeAsync(120_000))
+      const stoppedAt = turns
+      expect(stoppedAt).toBeGreaterThan(8)
+      await act(() => vi.advanceTimersByTimeAsync(30_000))
+      expect(turns).toBe(stoppedAt)
+      expect(screen.getByRole("combobox", { name: studioLabel })).toBeEnabled()
+      return
+    }
     await act(() => vi.advanceTimersByTimeAsync(35_000))
     expect(turns).toBe(9)
     expect(session.getSnapshot().projects?.hasMore).toBe(false)
