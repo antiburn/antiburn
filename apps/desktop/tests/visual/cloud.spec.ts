@@ -1316,8 +1316,10 @@ test("onboarding keeps a known folder destination visible during continuation", 
   await expect(page.getByRole("button", { name: "Retry folder check" })).toHaveCount(0)
   await expect(destination).toBeEnabled()
   await expect(destination.locator("option:checked")).toHaveText("Don't sync")
-  const checking = page.getByText("Checking folders…", { exact: true })
+  const folders = page.getByRole("region", { name: "Project folders" })
+  const checking = folders.getByText("Checking folders…", { exact: true })
   const footer = page.locator(".cloud-folder-footer")
+  const footerChecking = footer.getByText("Checking folders…", { exact: true })
   const count = footer.getByText("1 found", { exact: true })
   await expect(checking).toBeVisible()
   await expect(checking).toHaveCSS(
@@ -1330,6 +1332,14 @@ test("onboarding keeps a known folder destination visible during continuation", 
     path: testInfo.outputPath("onboarding-rechecking-destination-light.png"),
     animations: "disabled",
   })
+  await folders.evaluate((viewport) => {
+    viewport.style.maxHeight = "1px"
+  })
+  await expect(footerChecking).toBeVisible()
+  await expect(checking).toBeHidden()
+  await folders.evaluate((viewport) => viewport.style.removeProperty("max-height"))
+  await expect(checking).toBeVisible()
+  await expect(footerChecking).toHaveCount(0)
   await destination.selectOption({ label: "Personal" })
   await expect(destination.locator("option:checked")).toHaveText("Personal")
   await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:finish-folders")))

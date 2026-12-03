@@ -428,6 +428,7 @@ export function SessionFolderIdentity({
 
 /** Show one local choice per project. Only Start saves the current selection.
  * Pass an empty list only after a complete, successful discovery.
+ * Keep the cue's space when the footer shows the check message.
  */
 export function CloudProjectFolders({
   groups,
@@ -440,7 +441,8 @@ export function CloudProjectFolders({
   savedDestinations,
   editedDestinations,
   suggestedProjectIds,
-  checkingMore = false,
+  checkingMessage,
+  checkingMessageVisible = true,
   onCheckingMoreVisibility,
   id,
   onOpenFolder,
@@ -460,7 +462,8 @@ export function CloudProjectFolders({
   >
   editedDestinations?: ReadonlyMap<string, string | null>
   suggestedProjectIds?: ReadonlySet<string> | undefined
-  checkingMore?: boolean
+  checkingMessage?: string | undefined
+  checkingMessageVisible?: boolean
   onCheckingMoreVisibility?: (visible: boolean) => void
   /** Focus this list when the last page removes its Load more button. */
   id?: string
@@ -577,15 +580,15 @@ export function CloudProjectFolders({
           </p>
         )}
       </div>
-      {checkingMore && (
+      {checkingMessage && (
         <div className="cloud-folder-loading-row px-4 py-2 type-callout text-onboarding-muted">
           <div
             ref={observeCheckingMore}
             aria-hidden
-            className="flex w-fit max-w-full items-center gap-2"
+            className={`flex w-fit max-w-full items-center gap-2${checkingMessageVisible ? "" : " invisible"}`}
           >
             <LoaderCircle size={14} className="shrink-0 motion-safe:animate-spin" />
-            <span>Checking folders…</span>
+            <span>{checkingMessage}</span>
           </div>
         </div>
       )}

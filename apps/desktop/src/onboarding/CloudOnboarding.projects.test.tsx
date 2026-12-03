@@ -148,7 +148,8 @@ it.each([false, true])(
     const destination = await screen.findByRole("combobox", {
       name: "Sync destination for Studio: /Example/Studio",
     })
-    expect(screen.getByText("Checking folders…")).toBeVisible()
+    const folders = within(screen.getByRole("region", { name: "Project folders" }))
+    expect(folders.getByText("Checking folders…")).toBeVisible()
     fireEvent.change(destination, { target: { value: team.id } })
     expect(destination).toHaveValue(team.id)
     expect(screen.getByRole("button", { name: "Start syncing" })).toBeDisabled()
@@ -596,7 +597,8 @@ it("keeps Start disabled while workspace availability is loading or missing", as
   const provisional = await screen.findByRole("combobox", {
     name: /Sync destination for Studio/,
   })
-  expect(screen.getByText("Checking folders…")).toBeVisible()
+  const folders = within(screen.getByRole("region", { name: "Project folders" }))
+  expect(await folders.findByText("Checking folders…")).toBeVisible()
   const start = screen.getByRole("button", { name: "Start syncing" })
   expect(start).toBeDisabled()
   expect(provisional).toBeEnabled()
@@ -1278,7 +1280,8 @@ it("automatically finishes additional native discovery batches", async () => {
       <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
     )
     await act(() => vi.advanceTimersByTimeAsync(7_100))
-    expect(screen.getByText("Checking folders…", { exact: true })).toBeVisible()
+    const folders = within(screen.getByRole("region", { name: "Project folders" }))
+    expect(folders.getByText("Checking folders…")).toBeVisible()
     expect(screen.getByText("7 sessions")).toBeVisible()
     expect(screen.getByText("1 found")).toBeVisible()
     expect(screen.queryByRole("button", { name: "Check folders" })).not.toBeInTheDocument()
@@ -1357,14 +1360,15 @@ it.each([
       )
       await act(() => vi.advanceTimersByTimeAsync(7_100))
       expect(finishBatch).toBeTypeOf("function")
-      expect(screen.getByText("Checking folders…")).toBeVisible()
+      const folders = within(screen.getByRole("region", { name: "Project folders" }))
+      expect(folders.getByText("Checking folders…")).toBeVisible()
       const destination = screen.getByRole("combobox", { name: /Sync destination for Studio/ })
       const start = screen.getByRole("button", { name: "Start syncing" })
       fireEvent.change(destination, { target: { value: workspace.id } })
       expect(start).toBeEnabled()
       if (changed) {
         await act(async () => finishBatch({ ...listing, groups: [updated, other] }))
-        expect(screen.getByText("Checking folders…")).toBeVisible()
+        expect(folders.getByText("Checking folders…")).toBeVisible()
         expect(start).toBeDisabled()
         fireEvent.click(start)
         expect(ongoing.enable).not.toHaveBeenCalled()

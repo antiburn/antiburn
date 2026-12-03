@@ -27,6 +27,9 @@ import "./onboarding.css"
 import "../styles/session-rows.css"
 import "./cloud.css"
 
+const checkingFoldersLabel = "Checking folders"
+const checkingFoldersMessage = `${checkingFoldersLabel}…`
+
 /** Existing optional setup flow. The desktop build capability gates its caller;
  * runtime service or platform failures must still allow local completion.
  */
@@ -358,14 +361,16 @@ export function CloudOnboarding({
     (retryStage === "setup" || retryStage === "workspaces")
       ? cloudDiscoveryRetryMessage(retryStage)
       : undefined
-  const initialCheckMessage = retryMessage ?? "Checking folders…"
+  const initialCheckMessage = retryMessage ?? checkingFoldersMessage
   const hideFooterLoading = checkingFolders && inlineStatusVisible && !retryMessage
   const folderStatusMessage =
     folderMessage ||
     (initialCheck
       ? ""
       : checkingFolders
-        ? (retryMessage ?? (hideFooterLoading ? "Checking folders" : initialCheckMessage))
+        ? hideFooterLoading
+          ? checkingFoldersLabel
+          : initialCheckMessage
         : projectListComplete && !selectableFolders
           ? "No folders available to sync"
           : "")
@@ -617,7 +622,10 @@ export function CloudOnboarding({
               id={foldersId}
               groups={visibleGroups}
               suggestedProjectIds={projects.suggestedProjectIds}
-              checkingMore={checkingFolders && !retryMessage}
+              checkingMessage={
+                checkingFolders && !retryMessage ? checkingFoldersMessage : undefined
+              }
+              checkingMessageVisible={inlineStatusVisible}
               onCheckingMoreVisibility={setInlineStatusVisible}
               choices={projects.choices}
               disabled={
