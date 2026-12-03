@@ -1,6 +1,6 @@
 //! Browse or filter one workspace directory using a member-read child token.
 
-use super::{CloudClient, bounded_body, device::ReadScope, send};
+use super::{CloudClient, SIGN_IN_GUIDANCE, bounded_body, device::ReadScope, send};
 use crate::{cli::MembersArgs, config::Config, terminal::safe_text};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
@@ -81,7 +81,7 @@ pub(crate) async fn list(args: MembersArgs, config: &Config) -> Result<String, S
     match response.status().as_u16() {
         200 => {}
         400 => return Err("invalid_query: Cloud rejected the member query".into()),
-        401 => return Err("unauthenticated: not signed in to Cloud".into()),
+        401 => return Err(format!("unauthenticated: {SIGN_IN_GUIDANCE}")),
         403 => return Err("forbidden: member directory access denied".into()),
         404 => return Err("not_found: member directory not found".into()),
         503 => return Err("service_unavailable: Cloud is unavailable; try again".into()),

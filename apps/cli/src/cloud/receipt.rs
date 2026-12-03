@@ -1,12 +1,16 @@
 //! Compare Cloud source keys with current local bindings and accepted receipts.
 
-use std::path::Path;
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write,
+    path::Path,
+};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
 
-use crate::checks::SessionIdentity;
+use crate::{checks::SessionIdentity, search::SESSION_METADATA_COLUMNS};
 
 /// A match must bind the exact local source, not just its provider ID.
 pub(super) struct ReceiptLookup<'a> {
@@ -14,6 +18,7 @@ pub(super) struct ReceiptLookup<'a> {
     workspace_id: &'a str,
     origin: &'a str,
     opencode_path: bool,
+    scopes: HashMap<String, HashMap<String, Vec<String>>>,
 }
 
 impl<'a> ReceiptLookup<'a> {
@@ -23,7 +28,7 @@ impl<'a> ReceiptLookup<'a> {
         workspace_id: &'a str,
         origin: &'a str,
     ) -> rusqlite::Result<Option<Self>> {
-        let available = connection.query_row(
+        let (available, opencode_path) = connection.query_row(
             "SELECT
                 (SELECT count(*) FROM sqlite_schema WHERE type='table'
                     AND name IN ('cloud_sync_service_scope', 'cloud_sync_source')) = 2
@@ -34,60 +39,94 @@ impl<'a> ReceiptLookup<'a> {
             [],
             |row| Ok((row.get::<_, bool>(0)?, row.get(1)?)),
         )?;
-        Ok(available.0.then_some(Self {
+        if !available {
+            return Ok(None);
+        }
+        // Scope rows describe source roots. Load them once for this workspace, not per session.
+        let mut statement = connection.prepare(
+            "SELECT source_kind, root_path, source_scope_id FROM cloud_sync_service_scope
+             WHERE destination_id=?1 AND resource_origin=?2
+               AND source_kind IN ('\"claude_jsonl\"', '\"opencode_sqlite_v2\"')",
+        )?;
+        let mut scopes = HashMap::<String, HashMap<String, Vec<String>>>::new();
+        let mut rows = statement.query(params![workspace_id, origin])?;
+        while let Some(row) = rows.next()? {
+            scopes
+                .entry(row.get(0)?)
+                .or_default()
+                .entry(row.get(1)?)
+                .or_default()
+                .push(row.get(2)?);
+        }
+        Ok((!scopes.is_empty()).then_some(Self {
             connection,
             workspace_id,
             origin,
-            opencode_path: available.1,
+            opencode_path,
+            scopes,
         }))
     }
 
-    /// Return a scoped key only for an exact source path with an accepted receipt.
-    /// The receipt and scope must agree on the account, workspace and origin.
-    pub(super) fn source_key(&self, local: &SessionIdentity) -> rusqlite::Result<Option<String>> {
-        if local.environment_key != "native" {
-            return Ok(None);
-        }
+    /// Read candidate paths with session metadata. Older indexes cannot prove an OpenCode path.
+    pub(super) fn candidates(&self) -> rusqlite::Result<rusqlite::Statement<'_>> {
+        let opencode = if self.opencode_path {
+            "WHEN agent='opencode' AND source_kind='providerDb'
+              AND source_format IN ('\"open_code_sqlite_v2\"', '\"open_code_v2_sqlite\"')
+             THEN fingerprint_source_path"
+        } else {
+            ""
+        };
+        self.connection.prepare(&format!(
+            "SELECT * FROM (
+                 SELECT {SESSION_METADATA_COLUMNS}, CASE
+                     WHEN agent='claude-code' AND source_kind='file'
+                       AND source_format='\"claude_jsonl\"' THEN source_label
+                     {opencode}
+                 END
+                 FROM session
+             )
+             WHERE environment_key='native' AND agent IN ('claude-code','opencode')
+               AND (instr(lower(session_id), lower(?1))>0 OR instr(lower(display_title),lower(?1))>0)"
+        ))
+    }
+
+    /// Check receipts only when the exact local source could match a requested Cloud key.
+    pub(super) fn requested_key(
+        &self,
+        local: &SessionIdentity,
+        path: String,
+        keys: &HashSet<&str>,
+    ) -> rusqlite::Result<Option<String>> {
         let id = local.session_id.as_str();
         let source = match local.agent.as_str() {
-            "claude-code" if safe_claude_id(id) => {
-                self.source_path(local, "SELECT source_label FROM session
-                    WHERE environment_key=?1 AND agent=?2 AND session_id=?3 AND source_kind='file' AND source_format='\"claude_jsonl\"'")?
-                    .and_then(|label| claude_location(&label, id))
+            "claude-code" if safe_claude_id(id) => claude_location(&path, id),
+            "opencode"
+                if !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control) =>
+            {
+                opencode_location(path, id)
             }
-            "opencode" if self.opencode_path && !id.is_empty() && id.len() <= 128
-                && !id.chars().any(char::is_control) => self
-                .source_path(local, "SELECT fingerprint_source_path FROM session
-                    WHERE environment_key=?1 AND agent=?2 AND session_id=?3 AND source_kind='providerDb'
-                      AND source_format IN ('\"open_code_sqlite_v2\"', '\"open_code_v2_sqlite\"')")?
-                .and_then(|path| opencode_location(path, id)),
             _ => None,
         };
         let Some(source) = source else {
             return Ok(None);
         };
-        self.accepted_key(source)
-    }
-
-    fn source_path(
-        &self,
-        identity: &SessionIdentity,
-        sql: &str,
-    ) -> rusqlite::Result<Option<String>> {
-        use rusqlite::OptionalExtension;
-
-        self.connection
-            .query_row(
-                sql,
-                params![
-                    identity.environment_key,
-                    identity.agent,
-                    identity.session_id
-                ],
-                |row| row.get(0),
-            )
-            .optional()
-            .map(Option::flatten)
+        let possible_match = self
+            .scopes
+            .get(source.kind)
+            .and_then(|roots| roots.get(&source.root))
+            .is_some_and(|scopes| {
+                scopes.iter().any(|scope| {
+                    let source_id = format!("{scope}/{}", source.native_key);
+                    keys.contains(source_key(&source_id).as_str())
+                })
+            });
+        if !possible_match {
+            return Ok(None);
+        }
+        // Check all receipts for this source. A second account can make the binding ambiguous.
+        Ok(self
+            .accepted_key(source)?
+            .filter(|key| keys.contains(key.as_str())))
     }
 
     fn accepted_key(&self, source: SourceLocation) -> rusqlite::Result<Option<String>> {
@@ -126,9 +165,17 @@ impl<'a> ReceiptLookup<'a> {
         if rows.next()?.is_some() {
             return Ok(None);
         }
-        let digest = Sha256::digest(source_id.as_bytes());
-        Ok(Some(digest.iter().map(|b| format!("{b:02x}")).collect()))
+        Ok(Some(source_key(&source_id)))
     }
+}
+
+fn source_key(source_id: &str) -> String {
+    let digest = Sha256::digest(source_id.as_bytes());
+    let mut key = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(key, "{byte:02x}");
+    }
+    key
 }
 
 struct SourceLocation {

@@ -685,7 +685,7 @@ fn explicit_combined_search_cannot_hide_cloud_access_denial() {
     for (status, expected) in [
         (
             "401 Unauthorized",
-            "unauthenticated: not signed in to Cloud; open Antiburn Desktop, sign in, approve session reads, and try again",
+            "unauthenticated: sign in to Antiburn Desktop and try again",
         ),
         ("403 Forbidden", "Cloud access denied"),
     ] {
@@ -1562,17 +1562,51 @@ fn duplicate_cloud_keys_on_different_pages_never_hide_an_eligible_row() {
         }
     }
     assert!(cursor.is_none());
-    assert_eq!(local_ids.len(), 5);
-    assert!(
-        local_ids
-            .iter()
-            .any(|row| row["session_id"] == "/synthetic/path/demo")
+    assert_eq!(
+        local_ids,
+        [
+            ("native", "sample-one"),
+            ("wsl:synthetic", "sample-one"),
+            ("native", "/synthetic/path/demo"),
+            ("native", SESSION),
+            ("native", "sample-three"),
+        ]
+        .map(|(environment_key, session_id)| json!({
+            "environment_key": environment_key, "agent": "claude-code", "session_id": session_id
+        }))
     );
-    assert!(
-        local_ids
-            .iter()
-            .any(|row| row["environment_key"] == "native" && row["session_id"] == "sample-one")
+}
+
+#[test]
+fn combined_search_checks_receipts_only_for_a_requested_source_key() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let fixture = Fixture::new(&origin);
+    let db = Connection::open(fixture.local_database(&origin)).unwrap();
+    db.execute(
+        "UPDATE cloud_sync_source SET record_json = 'invalid json' WHERE source_id = 'scope/sample-two'",
+        [],
+    )
+    .unwrap();
+    let result = expect_search(
+        &listener,
+        &fixture,
+        &["search", "sample", "--source", "all"],
+        json!({"q":"sample","page":{"size":20}}),
+        search_page(
+            vec![item(SESSION, "Cloud match", Some("scope/sample-one"))],
+            20,
+            None,
+        ),
     );
+    assert_eq!(result["sessions"][0]["cloud"]["session_id"], SESSION);
+    assert_eq!(
+        result["sessions"][0]["local"]["identity"]["session_id"],
+        "sample-one"
+    );
+    assert!(result["sessions"].as_array().unwrap().iter().any(|row| {
+        row["local"]["identity"]["session_id"] == "sample-two" && row.get("cloud").is_none()
+    }));
 }
 
 #[test]
@@ -1775,7 +1809,10 @@ fn multiple_accepted_upload_accounts_for_the_same_local_path_stay_separate() {
 fn search_reports_pinned_errors_without_disclosing_local_results() {
     for (status, code) in [
         ("400 Bad Request", "invalid_query"),
-        ("401 Unauthorized", "unauthenticated"),
+        (
+            "401 Unauthorized",
+            "unauthenticated: sign in to Antiburn Desktop and try again",
+        ),
         ("403 Forbidden", "forbidden"),
         ("404 Not Found", "not_found"),
         ("409 Conflict", "author_ambiguous"),
@@ -1989,7 +2026,10 @@ fn member_directory_sends_only_the_selected_filter_and_opaque_page() {
 fn member_directory_reports_denial_without_an_empty_success_or_retry() {
     for (status, code) in [
         ("400 Bad Request", "invalid_query"),
-        ("401 Unauthorized", "unauthenticated"),
+        (
+            "401 Unauthorized",
+            "unauthenticated: sign in to Antiburn Desktop and try again",
+        ),
         ("403 Forbidden", "forbidden"),
         ("404 Not Found", "not_found"),
         ("503 Service Unavailable", "service_unavailable"),
@@ -2024,6 +2064,36 @@ fn member_directory_rejects_conflicting_or_unsupported_options_before_connecting
             Some(2)
         );
     }
+    let output = fixture
+        .command()
+        .args([
+            "members",
+            "--workspace",
+            "00000000-0000-0000-0000-000000000000",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("workspace must not be a nil UUID"));
+}
+
+#[test]
+fn default_search_falls_back_only_when_the_broker_reports_disconnection() {
+    let fixture = Fixture::new("http://127.0.0.1");
+    fixture.local_database(&fixture.origin);
+    let output = fixture.run_with_broker_reply(
+        fixture.command().args(["search", "sample", "--json"]),
+        json!({"status":"not_connected"}),
+    );
+    assert_eq!(read_success(output)["source"], "local");
+    let output = fixture.run_with_broker_reply(
+        fixture.command().args(["search", "sample", "--json"]),
+        json!({"status":"reauth_required"}),
+    );
+    assert_private_error(
+        output,
+        "reauth_required: sign in to Antiburn Desktop and try again",
+    );
 }
 
 #[test]
@@ -2031,6 +2101,7 @@ fn member_broker_reports_denial_disconnection_and_transient_failure_separately()
     let fixture = Fixture::new("http://127.0.0.1");
     for (status, expected) in [
         ("not_connected", "not_connected:"),
+        ("reauth_required", "reauth_required:"),
         ("unavailable", "temporarily_unavailable:"),
         ("access_denied", "access_denied:"),
     ] {

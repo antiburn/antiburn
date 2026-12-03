@@ -13,14 +13,11 @@ use crate::{
     document::{IndexedDatabase, LocalSource, SessionDocument, read_local},
 };
 
-pub(super) const SESSION_METADATA: &str = "WITH session_metadata AS (
-    SELECT environment_key, agent, session_id, updated_at_epoch,
-           CASE WHEN title_source IN ('userRename', 'aiGenerated', 'explicit')
-                THEN title END AS display_title
-      FROM session
-)
-SELECT environment_key, agent, session_id, display_title, updated_at_epoch
-  FROM session_metadata";
+/// Column order for `read_metadata`, including only titles meant for display.
+pub(super) const SESSION_METADATA_COLUMNS: &str = "environment_key, agent, session_id,
+     CASE WHEN title_source IN ('userRename', 'aiGenerated', 'explicit')
+          THEN title END AS display_title,
+     updated_at_epoch";
 
 /// Local session metadata. The full identity distinguishes sessions that share an ID.
 #[derive(Debug, Clone, Serialize)]
@@ -215,7 +212,7 @@ pub(super) fn read_sessions(
     after: Option<LocalPosition>,
 ) -> rusqlite::Result<SearchResponse> {
     let mut statement = connection.prepare(&format!(
-        "{SESSION_METADATA}
+        "SELECT * FROM (SELECT {SESSION_METADATA_COLUMNS} FROM session)
          WHERE (instr(lower(session_id), lower(?1)) > 0
             OR instr(lower(display_title), lower(?1)) > 0)
            AND (?3 IS NULL OR updated_at_epoch < ?4 OR (updated_at_epoch IS NULL AND ?4 IS NOT NULL)

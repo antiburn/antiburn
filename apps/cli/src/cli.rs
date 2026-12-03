@@ -57,6 +57,7 @@ pub enum Command {
     Workspaces(WorkspacesArgs),
     /// Browse a Team workspace directory or filter its members.
     #[cfg(feature = "cloud")]
+    #[command(hide = HIDE_CLOUD_HELP)]
     Members(MembersArgs),
 }
 
@@ -195,7 +196,7 @@ pub struct WorkspacesArgs {
 #[derive(Debug, Args)]
 pub struct MembersArgs {
     /// Team workspace ID from the readable workspace list.
-    #[arg(long)]
+    #[arg(long, value_name = "UUID", value_parser = parse_workspace)]
     pub(crate) workspace: uuid::Uuid,
     /// Match the start of a display name, ignoring case.
     #[arg(long, conflicts_with = "email")]
@@ -204,7 +205,7 @@ pub struct MembersArgs {
     #[arg(long)]
     pub(crate) email: Option<String>,
     /// Page size from 1 through 100. The service defaults to 10.
-    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=100))]
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=i64::from(MAX_SEARCH_LIMIT)))]
     pub(crate) limit: Option<u16>,
     #[arg(long, conflicts_with = "before", allow_hyphen_values = true)]
     pub(crate) after: Option<String>,

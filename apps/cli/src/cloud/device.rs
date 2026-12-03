@@ -113,7 +113,7 @@ pub(super) async fn current(
             } => Err(super::UPDATE_REQUIRED.into()),
             DeviceReply::Unavailable {
                 status: BrokerStatus::ReauthRequired,
-            } => Err(super::SIGNED_OUT.into()),
+            } => Err(format!("reauth_required: {}", super::SIGN_IN_GUIDANCE)),
             DeviceReply::Unavailable {
                 status: BrokerStatus::NotConnected,
             } => Ok(None),

@@ -20,9 +20,11 @@ pub(crate) mod workspaces;
 
 pub(crate) use search::{CloudSession, SearchRequest, SessionFilters, search};
 
-/// Shown when no signed-in Cloud device is available or the access token is rejected.
+/// Shown when no signed-in Cloud device is available.
 pub(crate) const SIGNED_OUT: &str =
     "not_connected: not signed in to Cloud; sign in to Antiburn Desktop and try again";
+
+const SIGN_IN_GUIDANCE: &str = "sign in to Antiburn Desktop and try again";
 
 pub(crate) const UPDATE_REQUIRED: &str =
     "approval_required: Open Antiburn Desktop Settings, choose Update device access, then retry.";
@@ -188,10 +190,7 @@ async fn read_body(
                     _ => "Cloud rejected the request",
                 },
             ),
-            StatusCode::UNAUTHORIZED => (
-                "unauthenticated",
-                "not signed in to Cloud; open Antiburn Desktop, sign in, approve session reads, and try again",
-            ),
+            StatusCode::UNAUTHORIZED => ("unauthenticated", SIGN_IN_GUIDANCE),
             StatusCode::FORBIDDEN => ("forbidden", ACCESS_DENIED),
             StatusCode::NOT_FOUND => (
                 "not_found",

@@ -194,16 +194,16 @@ fn local_matches(
     let Some(lookup) = ReceiptLookup::new(db, workspace, origin)? else {
         return Ok(result);
     };
-    let mut statement = db.prepare(&format!(
-        "{}
-        WHERE environment_key='native' AND agent IN ('claude-code','opencode')
-          AND (instr(lower(session_id), lower(?1))>0 OR instr(lower(display_title),lower(?1))>0)",
-        search::SESSION_METADATA
-    ))?;
-    for row in statement.query_map([query], search::read_metadata)? {
-        let row = row?;
-        if let Some(key) = lookup.source_key(&row.identity)?
-            && keys.contains(key.as_str())
+    let mut statement = lookup.candidates()?;
+    for row in statement.query_map([query], |row| {
+        Ok((
+            search::read_metadata(row)?,
+            row.get::<_, Option<String>>(5)?,
+        ))
+    })? {
+        let (row, path) = row?;
+        if let Some(path) = path
+            && let Some(key) = lookup.requested_key(&row.identity, path, keys)?
         {
             result
                 .entry(key)

@@ -267,7 +267,9 @@ local contents match the current Cloud revision.
 Combined search pairs rows only when the whole Cloud result fits on the first
 page. A later page can contain another session with the same source key.
 For a multi-page Cloud result, the CLI returns every Cloud row and then the
-local rows separately. Each continuation makes one authorized search request.
+local rows separately. A continuation that passes local cursor validation makes
+one authorized Cloud search request. Cursors that fail those checks make no
+Cloud search request.
 If an earlier one-page pair loses visibility or its revision changes, start a
 new search. A local continuation references a row in the local database. It
 does not encode its session ID or source path.

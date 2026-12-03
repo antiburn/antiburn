@@ -60,7 +60,8 @@ in the requester's time zone for each end of a day. If a name is ambiguous, ask
 for an exact account ID or verified email. If `author_filter_applied` is false,
 do not use these hits to answer a question about that person.
 
-If the user asks for a Team member lookup, pass a readable Team workspace ID.
+For a Team member lookup, the connected account must be an owner or admin
+of that Team. Pass its workspace ID. The device grant must include `members:read`.
 Use the returned `user_id` with `--author-id` only after identifying the person.
 
 ```sh
