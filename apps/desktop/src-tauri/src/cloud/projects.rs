@@ -48,6 +48,7 @@ const CACHE_BYTES: usize = 4 * 1024 * 1024;
 const REQUEST_CONTEXT_ENTRIES: usize = 512;
 const PROJECT_ORIGIN_LOOKUP_BUDGET: Duration = Duration::from_secs(2);
 const PROJECT_LISTING_BUDGET: Duration = Duration::from_secs(3);
+const PROJECT_PREVIEW_BUDGET: Duration = Duration::from_millis(250);
 /// Repository consent uses observed anchors. This bound is for display checks.
 const REPOSITORY_WORKTREE_LIMIT: usize = 512;
 const PROJECT_PAGE_SIZE: usize = 32;
@@ -1320,6 +1321,10 @@ pub(super) fn confirm_project_sources(
         }
         let verified = match root.source_kind {
             SourceKind::ClaudeJsonl => {
+                // After restart, confirmation can run before listing rebuilds
+                // the alias cache. The saved hint belongs to the device's
+                // local index and survives account changes. Each use checks
+                // the current canonical path and index entry.
                 let mut verified = false;
                 let alias_key = format!("internal:cloud-claude-root:{}", root.path);
                 let saved_alias = store.internal_value(&alias_key);
@@ -2586,8 +2591,9 @@ struct RootInventory {
     started: bool,
 }
 
-/// Run the same provider-root inventory for Settings and onboarding. The first turn
-/// can check standard Pi and Codex roots before touching the Claude index or Cursor directories.
+/// Start full listings with the standard Pi and Codex roots. Later turns page
+/// through Claude and Cursor. The preview checks both in its own short budget
+/// and leaves the full listing's inventory and progress untouched.
 #[allow(clippy::too_many_arguments)]
 fn list_project_roots_and_groups(
     store: &Store,
@@ -2600,6 +2606,9 @@ fn list_project_roots_and_groups(
     opencode: impl IntoIterator<Item = PathBuf>,
     current: &dyn Fn() -> bool,
 ) -> Result<Discovery, String> {
+    let preview_deadline = tokio::time::Instant::now() + PROJECT_PREVIEW_BUDGET;
+    let preview_current = || current() && tokio::time::Instant::now() < preview_deadline;
+    let current: &dyn Fn() -> bool = if preview { &preview_current } else { current };
     let mut inventory = (!preview)
         .then(|| cache.root_scan.take())
         .flatten()
@@ -2625,13 +2634,19 @@ fn list_project_roots_and_groups(
     let mut advanced = !inventory.started;
     let resume_provider = cache.provider_progress.is_some();
     if preview || (inventory.started && !resume_provider) {
-        let cursor_deadline = tokio::time::Instant::now() + PROJECT_LISTING_BUDGET / 8;
+        // Leave part of the preview budget for checking candidate folders.
+        let slice_budget = if preview {
+            PROJECT_PREVIEW_BUDGET / 4
+        } else {
+            PROJECT_LISTING_BUDGET / 8
+        };
+        let cursor_deadline = tokio::time::Instant::now() + slice_budget;
         advanced |= inventory
             .cursor
             .advance(&|| current() && tokio::time::Instant::now() < cursor_deadline);
         let previous = inventory.claude.after.clone();
         if !inventory.claude.complete && current() {
-            let deadline = tokio::time::Instant::now() + PROJECT_LISTING_BUDGET / 8;
+            let deadline = tokio::time::Instant::now() + slice_budget;
             inventory.claude.advance(store, &|| {
                 current() && tokio::time::Instant::now() < deadline
             })?;
@@ -2648,17 +2663,16 @@ fn list_project_roots_and_groups(
             .flat_map(super::file_sources::standard_roots),
     );
     known.extend(inventory.cursor.roots.iter().cloned());
-    let deadline = tokio::time::Instant::now()
-        + if preview {
-            Duration::from_millis(250)
-        } else {
-            PROJECT_LISTING_BUDGET
-        };
     if preview {
-        return discover_project_preview(store, &authority.binding, known, deadline, &|| {
-            current() && tokio::time::Instant::now() < deadline
-        });
+        return discover_project_preview(
+            store,
+            &authority.binding,
+            known,
+            preview_deadline,
+            current,
+        );
     }
+    let deadline = tokio::time::Instant::now() + PROJECT_LISTING_BUDGET;
     let mut page = discover_projects(
         store,
         cache,

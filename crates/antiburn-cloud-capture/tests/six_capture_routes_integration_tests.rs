@@ -10,23 +10,20 @@
 use antiburn_cloud_capture::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::read::GzDecoder;
-use md5::{Digest, Md5};
-use rusqlite::Connection;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+#[path = "../../../fixtures/cloud/six-routes/materialize.rs"]
+mod fixtures;
+use fixtures::{CURSOR_CLI_SESSION_ID, PROJECT_TOKEN};
+
 const PACKAGE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../fixtures/cloud/six-routes"
+    "/../../fixtures/cloud/six-routes/"
 );
-const PROJECT_TOKEN: &str = "__SYNTHETIC_PROJECT__";
 const SCOPE: &str = "synthetic-scope";
-
-fn package(relative: &str) -> PathBuf {
-    Path::new(PACKAGE).join(relative)
-}
 
 /// Private canonical temporary root plus an existing canonical project folder.
 struct SyntheticTree {
@@ -53,28 +50,15 @@ impl SyntheticTree {
         ProjectSelection::new(vec![self.project.clone()]).unwrap()
     }
 
+    fn materialize(&self, kind: CaptureSourceKind) -> PathBuf {
+        fixtures::materialize(Path::new(PACKAGE), &self.root, &self.project, kind)
+    }
+
     /// An unrelated approved folder that no fixture CWD matches.
     fn unrelated_selection(&self) -> ProjectSelection {
         let other = self.root.join("unrelated-project");
         fs::create_dir(&other).unwrap();
         ProjectSelection::new(vec![other.canonicalize().unwrap()]).unwrap()
-    }
-}
-
-/// Copy a package tree, substituting the synthetic project token in file bytes.
-fn copy_tree_with_project(source: &Path, destination: &Path, project: &Path) {
-    fs::create_dir_all(destination).unwrap();
-    for entry in fs::read_dir(source).unwrap() {
-        let entry = entry.unwrap();
-        let target = destination.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_tree_with_project(&entry.path(), &target, project);
-        } else {
-            let bytes = fs::read(entry.path()).unwrap();
-            let text = String::from_utf8(bytes).expect("synthetic fixture files are UTF-8");
-            let replaced = text.replace(PROJECT_TOKEN, project.to_str().unwrap());
-            fs::write(&target, replaced).unwrap();
-        }
     }
 }
 
@@ -385,12 +369,7 @@ fn check_metadata(
 #[test]
 fn claude_jsonl_folder_selected_through_spool() {
     let tree = SyntheticTree::new();
-    let claude_root = tree.root.join("claude-project");
-    copy_tree_with_project(
-        &package("claude/projects/synthetic-project"),
-        &claude_root,
-        &tree.project,
-    );
+    let claude_root = tree.materialize(CaptureSourceKind::ClaudeJsonl);
     let candidates = discover_claude(&claude_root, &Limits::default()).unwrap();
     let root = candidates
         .iter()
@@ -444,12 +423,7 @@ fn claude_jsonl_folder_selected_through_spool() {
 #[test]
 fn claude_child_transcript_folder_selected_through_spool() {
     let tree = SyntheticTree::new();
-    let claude_root = tree.root.join("claude-project");
-    copy_tree_with_project(
-        &package("claude/projects/synthetic-project"),
-        &claude_root,
-        &tree.project,
-    );
+    let claude_root = tree.materialize(CaptureSourceKind::ClaudeJsonl);
     let candidates = discover_claude(&claude_root, &Limits::default()).unwrap();
     let child = candidates
         .iter()
@@ -525,9 +499,9 @@ fn claude_child_transcript_folder_selected_through_spool() {
 #[test]
 fn codex_jsonl_folder_selected_through_spool() {
     let tree = SyntheticTree::new();
-    let rollout_dir = tree.root.join("codex-rollouts");
-    copy_tree_with_project(&package("codex"), &rollout_dir, &tree.project);
-    let rollout = rollout_dir.join("sessions/2026/01/01/rollout-2026-01-01T00-00-00-019b76da-a801-7000-8000-000000000002.jsonl");
+    let sessions = tree.materialize(CaptureSourceKind::CodexJsonl);
+    let rollout = sessions
+        .join("2026/01/01/rollout-2026-01-01T00-00-00-019b76da-a801-7000-8000-000000000002.jsonl");
     assert!(rollout.is_file());
     let candidate = reopen_codex(
         &rollout,
@@ -580,8 +554,7 @@ fn codex_jsonl_folder_selected_through_spool() {
 #[test]
 fn pi_jsonl_folder_selected_through_spool() {
     let tree = SyntheticTree::new();
-    let pi_dir = tree.root.join("pi-sessions");
-    copy_tree_with_project(&package("pi"), &pi_dir, &tree.project);
+    let pi_dir = tree.materialize(CaptureSourceKind::PiJsonl);
     let session = pi_dir.join("2026-01-01T00-00-00-000Z_synthetic-pi-session.jsonl");
     assert!(session.is_file());
     let candidate = reopen_pi(&session, "synthetic-pi-session", &Limits::default()).unwrap();
@@ -628,12 +601,7 @@ fn pi_jsonl_folder_selected_through_spool() {
 #[test]
 fn opencode_sqlite_v2_folder_selected_through_spool() {
     let tree = SyntheticTree::new();
-    let database = tree.root.join("opencode.db");
-    let sql = fs::read_to_string(package("opencode/opencode.sql")).unwrap();
-    let sql = sql.replace(PROJECT_TOKEN, tree.project.to_str().unwrap());
-    let connection = Connection::open(&database).unwrap();
-    connection.execute_batch(&sql).unwrap();
-    drop(connection);
+    let database = tree.materialize(CaptureSourceKind::OpenCodeSqliteV2);
 
     let candidates = discover_opencode(&database, &Limits::default()).unwrap();
     let candidate = candidates
@@ -702,23 +670,7 @@ fn opencode_sqlite_v2_folder_selected_through_spool() {
 #[test]
 fn cursor_ide_composer_folder_selected_through_spool() {
     let tree = SyntheticTree::new();
-    let user = tree.root.join("Cursor/User");
-    let workspace = user.join("workspaceStorage/synthetic-workspace");
-    fs::create_dir_all(&workspace).unwrap();
-    fs::create_dir_all(user.join("globalStorage")).unwrap();
-
-    seed(
-        &workspace.join("state.vscdb"),
-        &fs::read_to_string(package("cursor-ide/workspace.sql")).unwrap(),
-    );
-    seed(
-        &user.join("globalStorage/state.vscdb"),
-        &fs::read_to_string(package("cursor-ide/global.sql")).unwrap(),
-    );
-    let workspace_json = fs::read_to_string(package("cursor-ide/workspace.json"))
-        .unwrap()
-        .replace(PROJECT_TOKEN, tree.project.to_str().unwrap());
-    fs::write(workspace.join("workspace.json"), workspace_json).unwrap();
+    let workspace = tree.materialize(CaptureSourceKind::CursorIdeComposer);
 
     let page = discover_cursor_ide_page(&workspace, None, &Limits::default()).unwrap();
     let candidate = page
@@ -778,41 +730,12 @@ fn cursor_ide_composer_folder_selected_through_spool() {
 #[test]
 fn cursor_cli_agent_jsonl_folder_selected_through_spool() {
     let tree = SyntheticTree::new();
-    let cursor = tree.root.join(".cursor");
-    let session = "synthetic-cli-session";
-    let project_key = tree
-        .project
-        .to_str()
-        .unwrap()
-        .strip_prefix('/')
-        .unwrap()
-        .replace('/', "-");
-    let workspace_key = Md5::digest(tree.project.to_str().unwrap())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-
-    let transcripts = cursor.join(format!("projects/{project_key}/agent-transcripts"));
-    let transcript_dir = transcripts.join(session);
-    fs::create_dir_all(&transcript_dir).unwrap();
-    fs::copy(
-        package("cursor-cli/synthetic-cli-session.jsonl"),
-        transcript_dir.join(format!("{session}.jsonl")),
-    )
-    .unwrap();
-
-    let chat = cursor.join(format!("chats/{workspace_key}/{session}"));
-    fs::create_dir_all(&chat).unwrap();
-    let meta = fs::read_to_string(package("cursor-cli/meta.json"))
-        .unwrap()
-        .replace(PROJECT_TOKEN, tree.project.to_str().unwrap());
-    fs::write(chat.join("meta.json"), meta).unwrap();
-
+    let transcripts = tree.materialize(CaptureSourceKind::CursorCliAgentJsonl);
     let page = discover_cursor_cli_page(&transcripts, None, &Limits::default()).unwrap();
     let candidate = page
         .candidates
         .iter()
-        .find(|candidate| candidate.native_session_id() == session)
+        .find(|candidate| candidate.native_session_id() == CURSOR_CLI_SESSION_ID)
         .expect("CLI session discovered")
         .clone();
     assert_eq!(
@@ -826,7 +749,12 @@ fn cursor_cli_agent_jsonl_folder_selected_through_spool() {
         CaptureSourceKind::CursorCliAgentJsonl,
         "capture-cursor-cli",
     );
-    check_metadata(&outcome, "cursor", "CursorCliAgentJsonl", session);
+    check_metadata(
+        &outcome,
+        "cursor",
+        "CursorCliAgentJsonl",
+        CURSOR_CLI_SESSION_ID,
+    );
 
     let transcript = outcome
         .manifest
@@ -845,11 +773,6 @@ fn cursor_cli_agent_jsonl_folder_selected_through_spool() {
     assert_eq!(outcome.metadata["owned_version_complete"], false);
     assert_eq!(
         outcome.native_streams,
-        fs::read(package("cursor-cli/synthetic-cli-session.jsonl")).unwrap()
+        fs::read(Path::new(PACKAGE).join("cursor-cli/synthetic-cli-session.jsonl")).unwrap()
     );
-}
-
-fn seed(path: &Path, sql: &str) {
-    let connection = Connection::open(path).unwrap();
-    connection.execute_batch(sql).unwrap();
 }
