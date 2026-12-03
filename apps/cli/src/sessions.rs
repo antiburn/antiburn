@@ -5,6 +5,9 @@ use std::fmt::Write;
 use serde::Serialize;
 
 #[cfg(feature = "cloud")]
+mod paging;
+
+#[cfg(feature = "cloud")]
 use crate::cloud::{self, CloudSession};
 use crate::{
     cli::{GetArgs, GetSource, SearchArgs, SearchMode},
@@ -107,7 +110,11 @@ pub struct SessionOutput {
 }
 
 enum SessionResult {
-    Search(SearchResponse),
+    Search {
+        response: SearchResponse,
+        #[cfg(feature = "cloud")]
+        continuations: String,
+    },
     Get(Box<SessionDocument>),
 }
 
@@ -118,7 +125,9 @@ impl SessionOutput {
     ) -> Result<(), String> {
         if self.json {
             return match self.result {
-                SessionResult::Search(response) => super::write_response(writer, &response).await,
+                SessionResult::Search { response, .. } => {
+                    super::write_response(writer, &response).await
+                }
                 SessionResult::Get(response) => {
                     super::write_output(writer, &response.to_json()?).await
                 }
@@ -126,7 +135,11 @@ impl SessionOutput {
         }
         let mut text = String::new();
         match self.result {
-            SessionResult::Search(response) => {
+            SessionResult::Search {
+                response,
+                #[cfg(feature = "cloud")]
+                continuations,
+            } => {
                 let count = response.sessions.len();
                 let _ = writeln!(
                     text,
@@ -140,14 +153,8 @@ impl SessionOutput {
                 if response.truncated {
                     text.push_str("More matches may exist. Narrow the query or raise --limit.\n");
                 }
-                if let Some(cursor) = &response.next_cursor {
-                    let _ = writeln!(
-                        text,
-                        "Continue with --source {} --after {}",
-                        response.source,
-                        safe_text(cursor)
-                    );
-                }
+                #[cfg(feature = "cloud")]
+                text.push_str(&continuations);
                 if response.author_filter_applied == Some(false) {
                     text.push_str(
                         "The service did not apply the author filter; results are not attributed to that author.\n",
@@ -163,7 +170,12 @@ impl SessionOutput {
 }
 
 /// Search local metadata by default. Cloud requires the feature and read setup.
-pub(crate) async fn search(args: SearchArgs, config: Config) -> Result<SessionOutput, String> {
+pub(crate) async fn search(
+    args: SearchArgs,
+    config: Config,
+    #[cfg(feature = "cloud")] config_path: Option<&std::path::Path>,
+    #[cfg(feature = "cloud")] debug_terminal: bool,
+) -> Result<SessionOutput, String> {
     #[cfg(feature = "cloud")]
     let filters = cloud::SessionFilters {
         active_from: args.active_from.clone(),
@@ -179,7 +191,7 @@ pub(crate) async fn search(args: SearchArgs, config: Config) -> Result<SessionOu
         || filters.active_before.is_some()
         || args.before.is_some();
     #[cfg(feature = "cloud")]
-    let args = {
+    let mut args = {
         let mut args = args;
         if cloud_only {
             if matches!(args.source, Some(SearchMode::Local | SearchMode::All)) {
@@ -197,7 +209,9 @@ pub(crate) async fn search(args: SearchArgs, config: Config) -> Result<SessionOu
         }
         args
     };
-    let query = args.query.unwrap_or_default();
+    #[cfg(feature = "cloud")]
+    let limit = args.limit.unwrap_or(config.search_limit);
+    let query = args.query.clone().unwrap_or_default();
     let response = match args.source {
         Some(SearchMode::Local) => local_search(query, args.limit, config).await?,
         #[cfg(feature = "cloud")]
@@ -210,8 +224,8 @@ pub(crate) async fn search(args: SearchArgs, config: Config) -> Result<SessionOu
                     query,
                     limit: args.limit,
                     filters,
-                    after: args.after,
-                    before: args.before,
+                    after: args.after.take(),
+                    before: args.before.take(),
                     workspace_id,
                 },
                 config,
@@ -229,8 +243,8 @@ pub(crate) async fn search(args: SearchArgs, config: Config) -> Result<SessionOu
                         query,
                         limit: args.limit,
                         filters,
-                        after: args.after,
-                        before: args.before,
+                        after: args.after.take(),
+                        before: args.before.take(),
                         workspace_id,
                     },
                     config,
@@ -245,7 +259,17 @@ pub(crate) async fn search(args: SearchArgs, config: Config) -> Result<SessionOu
     };
     Ok(SessionOutput {
         json: args.json,
-        result: SessionResult::Search(response),
+        result: SessionResult::Search {
+            #[cfg(feature = "cloud")]
+            continuations: paging::continuations(
+                &args,
+                &response,
+                limit,
+                config_path,
+                debug_terminal,
+            ),
+            response,
+        },
     })
 }
 
