@@ -1026,6 +1026,63 @@ fn scheduler_restarts_large_pi_inventory_and_withholds_duplicate_ids() {
 }
 
 #[test]
+fn scheduler_releases_waiting_inventory_on_confirmed_stops() {
+    type StopCase = (&'static str, State, fn(&mut Fixture));
+    let stops: &[StopCase] = &[
+        ("device uploads off", State::Paused, |fixture| {
+            fixture
+                .store
+                .set_cloud_device_upload_enabled(false)
+                .unwrap();
+        }),
+        ("policy paused", State::Paused, |fixture| {
+            fixture
+                .store
+                .set_cloud_sync_paused(&fixture.policy, true)
+                .unwrap();
+        }),
+        ("signed out", State::ReauthRequired, |fixture| {
+            fixture.engine.sign_out().unwrap();
+        }),
+        ("no consent", State::ConsentRequired, |fixture| {
+            fixture
+                .store
+                .lock()
+                .execute("DELETE FROM cloud_sync_policy", [])
+                .unwrap();
+        }),
+        ("policy fenced", State::Fenced, |fixture| {
+            fixture.runner.team.as_mut().unwrap().1 = "old-membership".into();
+        }),
+    ];
+    for &(reason, expected_state, stop) in stops {
+        let mut fixture = Fixture::for_workspace(
+            READY,
+            0,
+            Workspace {
+                id: "team".into(),
+                name: "Example Team".into(),
+                kind: WorkspaceKind::Team,
+            },
+        );
+        let mut scan = file_sources::TreeScan::new(SourceKind::PiJsonl, &fixture.root).unwrap();
+        assert!(!scan.turn(1, &Limits::default()).complete);
+        fixture.runner.waiting_inventory = Some(("synthetic-capture".into(), scan));
+
+        stop(&mut fixture);
+        fixture.turn();
+
+        assert_eq!(fixture.runner.state, expected_state, "{reason}");
+        assert!(fixture.runner.waiting_inventory.is_none(), "{reason}");
+        assert_eq!(
+            fixture.service.requests.load(Ordering::Acquire),
+            0,
+            "{reason}"
+        );
+    }
+}
+
+#[test]
 fn codex_and_pi_scheduler_requires_folder_consent_and_advertised_formats() {
     let mut fixture = Fixture::new(READY, 0);
     let codex_root = fixture.root.join("codex");
