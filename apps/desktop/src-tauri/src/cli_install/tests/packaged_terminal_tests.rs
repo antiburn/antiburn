@@ -18,6 +18,7 @@ fn new_terminal_uses_the_installed_command_after_upgrade_and_repair() {
         let name = terminal_command(!debug, debug, identifier).unwrap();
         let bin = home.join(".local/bin").join(name);
         let bash = Path::new("/bin/bash");
+        std::fs::write(home.join(".bash_profile"), "export PATH=/usr/bin:/bin\n").unwrap();
         let mut cli = Installation {
             root: data.join("cli"),
             terminal: data.join("cli/terminal/antiburn-cli"),

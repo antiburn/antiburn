@@ -56,6 +56,11 @@ pub(super) enum PathStatus {
     Shadowed,
 }
 
+enum Startup {
+    Profile(PathBuf),
+    SystemLoginPath,
+}
+
 /// Check command resolution against supported PATH assignments in startup order.
 /// Append the bin directory only if requested and it will be used. Never run startup scripts.
 pub(super) fn check_path(
@@ -65,6 +70,19 @@ pub(super) fn check_path(
     command: &Path,
     configure: bool,
 ) -> Result<PathStatus> {
+    check_path_with_login_path(home, shell, config, command, configure, system_login_path)
+}
+
+fn check_path_with_login_path(
+    home: &Path,
+    shell: &Path,
+    config: Option<&Path>,
+    command: &Path,
+    configure: bool,
+    login_path: impl Fn(Vec<PathBuf>) -> Result<Vec<PathBuf>>,
+) -> Result<PathStatus> {
+    use Startup::{Profile, SystemLoginPath};
+
     ensure!(
         shell.is_absolute(),
         "The configured shell path is not absolute"
@@ -76,12 +94,13 @@ pub(super) fn check_path(
             let root = config.unwrap_or(home);
             let rc = root.join(".zshrc");
             let env = root.join(".zshenv");
-            let interactive = vec![env.clone(), rc.clone()];
+            let interactive = vec![Profile(env.clone()), Profile(rc.clone())];
             let login = vec![
-                env,
-                root.join(".zprofile"),
-                rc.clone(),
-                root.join(".zlogin"),
+                Profile(env),
+                SystemLoginPath,
+                Profile(root.join(".zprofile")),
+                Profile(rc.clone()),
+                Profile(root.join(".zlogin")),
             ];
             (vec![(login, rc.clone()), (interactive, rc)], POSIX_BLOCK)
         }
@@ -89,7 +108,10 @@ pub(super) fn check_path(
             let login = bash_profile(home)?;
             let rc = home.join(".bashrc");
             (
-                vec![(vec![login.clone()], login), (vec![rc.clone()], rc)],
+                vec![
+                    (vec![SystemLoginPath, Profile(login.clone())], login),
+                    (vec![Profile(rc.clone())], rc),
+                ],
                 POSIX_BLOCK,
             )
         }
@@ -106,15 +128,18 @@ pub(super) fn check_path(
             let rc = root.join("config.fish");
             let mut files = fish_fragments(&root.join("conf.d"))?;
             files.push(rc.clone());
-            (vec![(files, rc)], FISH_BLOCK)
+            (
+                vec![(files.into_iter().map(Profile).collect(), rc)],
+                FISH_BLOCK,
+            )
         }
         _ => bail!("Desktop cannot verify PATH for this shell"),
     };
 
     let name = command.file_name().context("The CLI command has no name")?;
     let expected = command.canonicalize()?;
-    let resolve = |files: &[PathBuf], append: Option<&Path>| {
-        let path = configured_path(files, home, &bin, block, append)?;
+    let resolve = |startup: &[Startup], append: Option<&Path>| {
+        let path = configured_path(startup, home, &bin, block, append, &login_path)?;
         command_status(&path, name, &expected)
     };
     let mut missing = false;
@@ -185,14 +210,19 @@ fn command_status(path: &[PathBuf], name: &OsStr, expected: &Path) -> Result<Pat
 }
 
 fn configured_path(
-    files: &[PathBuf],
+    startup: &[Startup],
     home: &Path,
     bin: &Path,
     block: &str,
     append: Option<&Path>,
+    login_path: &impl Fn(Vec<PathBuf>) -> Result<Vec<PathBuf>>,
 ) -> Result<Vec<PathBuf>> {
     let mut path = vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin")];
-    for file in files {
+    for step in startup {
+        let Startup::Profile(file) = step else {
+            path = login_path(path)?;
+            continue;
+        };
         let mut read = || -> Result<()> {
             let mut text = read_shell_profile(file)?;
             ensure!(
@@ -216,6 +246,44 @@ fn configured_path(
         };
         read().with_context(|| format!("Cannot verify PATH settings in {}", file.display()))?;
     }
+    Ok(path)
+}
+
+/// Read the PATH that the standard macOS login profile sets, without sourcing it.
+fn system_login_path(path: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+    if !cfg!(target_os = "macos") {
+        return Ok(path);
+    }
+    let inherited = std::env::join_paths(path).context("Cannot pass PATH to path_helper")?;
+    let output = std::process::Command::new("/usr/libexec/path_helper")
+        .arg("-s")
+        .env_clear()
+        .env("PATH", inherited)
+        .output()
+        .context("Cannot read the macOS login PATH")?;
+    ensure!(
+        output.status.success() && output.stderr.is_empty(),
+        "Cannot read the macOS login PATH"
+    );
+    parse_login_path(&output.stdout)
+}
+
+fn parse_login_path(output: &[u8]) -> Result<Vec<PathBuf>> {
+    let value = std::str::from_utf8(output)?
+        .strip_prefix("PATH=\"")
+        .and_then(|output| output.strip_suffix("\"; export PATH;\n"))
+        .context("Unsupported macOS login PATH output")?;
+    ensure!(
+        !value
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '"' | '\\' | '$' | '`')),
+        "Unsupported macOS login PATH output"
+    );
+    let path: Vec<_> = std::env::split_paths(value).collect();
+    ensure!(
+        path.iter().all(|entry| entry.is_absolute()),
+        "The macOS login PATH contains a relative directory"
+    );
     Ok(path)
 }
 
@@ -512,6 +580,60 @@ mod tests {
             );
             assert_eq!(fs::read_to_string(&startup).unwrap(), configured);
             assert_eq!(fs::read(&existing).unwrap(), b"synthetic command");
+        }
+    }
+
+    #[test]
+    fn macos_login_path_can_shadow_the_managed_command() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let command = executable(&home.join(".local/bin"));
+        let system_bin = home.join("system bin");
+        executable(&system_bin);
+        let startup = home.join(".zshrc");
+        let check = |configure| {
+            check_path_with_login_path(
+                &home,
+                Path::new("/bin/zsh"),
+                None,
+                &command,
+                configure,
+                |path| {
+                    let inherited = std::env::join_paths(path).unwrap();
+                    let output = format!(
+                        "PATH=\"{}:{}\"; export PATH;\n",
+                        system_bin.display(),
+                        inherited.to_str().unwrap()
+                    );
+                    parse_login_path(output.as_bytes())
+                },
+            )
+            .unwrap()
+        };
+
+        assert_eq!(check(true), PathStatus::Shadowed);
+        assert!(!startup.exists());
+
+        fs::write(
+            home.join(".zshenv"),
+            "export PATH=\"$HOME/.local/bin:$PATH\"\n",
+        )
+        .unwrap();
+        fs::write(&startup, POSIX_BLOCK).unwrap();
+        assert_eq!(check(false), PathStatus::Shadowed);
+
+        fs::write(&startup, "export PATH=\"$HOME/.local/bin:$PATH\"\n").unwrap();
+        assert_eq!(check(false), PathStatus::Ready);
+    }
+
+    #[test]
+    fn refuses_login_path_output_that_can_change_when_evaluated() {
+        for output in [
+            "PATH=\"/usr/bin:$HOME/.local/bin\"; export PATH;\n",
+            "PATH=\"/usr/bin:relative\"; export PATH;\n",
+            "PATH=\"/usr/bin:\"; export PATH;\n",
+        ] {
+            assert!(parse_login_path(output.as_bytes()).is_err());
         }
     }
 }
