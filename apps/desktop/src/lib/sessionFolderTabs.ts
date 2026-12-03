@@ -232,13 +232,16 @@ function localRowKey(item: LocalRepositoryItem) {
 function sumPerRoot(
   items: readonly LocalRepositoryItem[],
   count: (item: LocalRepositoryItem) => number | null | undefined,
-) {
+): number | null {
   const byRoot = new Map<string, number>()
   for (const item of items) {
+    const value = count(item)
+    if (value == null) continue
     const root = item.repoRoot ?? item.key
-    byRoot.set(root, Math.max(byRoot.get(root) ?? 0, count(item) ?? 0))
+    byRoot.set(root, Math.max(byRoot.get(root) ?? 0, value))
   }
-  return [...byRoot.values()].reduce((sum, value) => sum + value, 0)
+  // Keep an unknown count unknown. Zero means that the count is known.
+  return byRoot.size ? [...byRoot.values()].reduce((sum, value) => sum + value, 0) : null
 }
 
 /** Merge local clones by repository identity, so one repository is one row. */
@@ -285,7 +288,7 @@ function localTab(sources: SessionFolderSources): SessionsTabFolders {
       path,
       ...(group && { groupId: group.id }),
       sessionCount: sumPerRoot(items, (item) => item.sessionCount),
-      worktreeCount: sumPerRoot(items, (item) => item.worktreeCount),
+      worktreeCount: sumPerRoot(items, (item) => item.worktreeCount) ?? 0,
       worktreePaths: [...new Set(otherPaths)].filter((other) => other !== path),
       isRepository: first.isRepository !== false,
       ...(distro && { wslDistro: distro }),
@@ -345,21 +348,26 @@ function cloudTab(tab: SessionsTab, sources: SessionFolderSources): SessionsTabF
   const suggested: SessionFolderEntry[] = []
   const cantSync: CantSyncEntry[] = []
   const coveredPaths = new Set<string>()
-  const rulePathsHere = new Set(
-    sources.savedFolders
-      .filter((rule) => rule.destination === destination)
-      .map((rule) => rule.path),
-  )
+  // Saved rule destinations by exact path, for all destinations.
+  const ruleDestinations = new Map<string, string[]>()
+  for (const rule of sources.savedFolders)
+    ruleDestinations.set(rule.path, [
+      ...(ruleDestinations.get(rule.path) ?? []),
+      rule.destination,
+    ])
   const distroLabel = distroLabels(sources.local)
   for (const group of sources.groups) {
-    const saved = sources.destinations(group.id)
+    // A saved rule at one of a native group's paths also counts as saved. A repository-wide
+    // group can miss it in `destinations`, which matches such groups by ID.
+    const rulePaths = nativeGroup(group) ? [group.path, ...group.memberPaths] : []
+    const saved = [
+      ...new Set([
+        ...sources.destinations(group.id),
+        ...rulePaths.flatMap((path) => ruleDestinations.get(path) ?? []),
+      ]),
+    ]
     const stagedTo = sources.staged.get(group.id)
-    // A saved rule for this destination at one of the group's paths also counts as saved,
-    // so the folder never asks for consent again.
-    const savedHere =
-      saved.includes(destination) ||
-      (nativeGroup(group) &&
-        [group.path, ...group.memberPaths].some((path) => rulePathsHere.has(path)))
+    const savedHere = saved.includes(destination)
     // Discovery found these paths, so a saved rule for them is not missing. Saved rules
     // apply only to native folders, so a WSL or SSH group does not cover a rule.
     if (nativeGroup(group))

@@ -259,6 +259,13 @@ describe("Local tab", () => {
     expect(result.chosen[0]?.groupId).toBeUndefined()
   })
 
+  it("keeps an unknown session count unknown", () => {
+    const { sessionCount: _, ...unknown } = repo("app")
+    expect(sessionsTabFolders(local, sources({ local: [unknown] })).chosen[0]).toMatchObject({
+      sessionCount: null,
+    })
+  })
+
   it("shows a repository with no clone on this Mac as missing", () => {
     const result = sessionsTabFolders(
       local,
@@ -374,6 +381,19 @@ describe("Team tab", () => {
       }),
     )
     expect(result.chosen[0]).toMatchObject({ staged: true, otherDestinations: [] })
+  })
+
+  it("counts saved rules for any destination when destinations misses a group", () => {
+    const wide = group("api", { repositoryWide: true })
+    const rules = sources({
+      groups: [wide],
+      destinations: () => [],
+      savedFolders: [{ path: "/code/api", destination: "ws-personal" }],
+    })
+    expect(sessionsTabFolders(team, rules)).toEqual({ chosen: [], suggested: [], cantSync: [] })
+    expect(
+      sessionsTabFolders(team, { ...rules, staged: new Map([["api", "ws-acme"]]) }).chosen[0],
+    ).toMatchObject({ staged: true, otherDestinations: [] })
   })
 
   it("shows a saved rule that discovery did not find as missing", () => {
