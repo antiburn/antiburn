@@ -147,7 +147,7 @@ function distroLabels(local: readonly LocalRepositoryItem[]): DistroLabel {
   const names = new Map<string, string>()
   for (const { wslDistro } of local) {
     const key = wslDistro && wslDistroKey(environmentKey(wslDistro))
-    if (key && wslDistro) names.set(key, wslDistro)
+    if (key && wslDistro) names.set(key, wslDistro.trim())
   }
   return (key) => names.get(key) ?? key
 }
@@ -198,7 +198,10 @@ function cloudGroupEligible(group: CloudProjectGroup) {
   return !!group.captureSupported && !blockedGroup(group)
 }
 
-/** Give the most specific reason why an ineligible group cannot sync. */
+/**
+ * Give the most specific reason why an ineligible group cannot sync.
+ * Without `distroLabel`, a WSL reason names the lowercase distribution key.
+ */
 export function cantSyncReason(
   group: CloudProjectGroup,
   distroLabel: DistroLabel = (key) => key,
@@ -324,7 +327,8 @@ function ownerFits(tab: SessionsTab, group: CloudProjectGroup, login: string | u
   return !group.githubOrganization || sameOwner(group.githubOrganization, owner)
 }
 
-function missingEntry(rule: SavedSessionFolder): SessionFolderEntry {
+/** A row for a saved rule that no shown group covers. `found` is true when discovery found the path. */
+function ruleEntry(rule: SavedSessionFolder, found: boolean): SessionFolderEntry {
   return {
     key: `saved:${rule.destination}:${rule.path}`,
     name: folderName(rule.path),
@@ -333,11 +337,11 @@ function missingEntry(rule: SavedSessionFolder): SessionFolderEntry {
     worktreeCount: 0,
     worktreePaths: [],
     isRepository: true,
-    missing: true,
+    missing: !found,
     partlyScanned: false,
     otherDestinations: [],
     staged: false,
-    canOpen: false,
+    canOpen: found,
   }
 }
 
@@ -347,7 +351,9 @@ function cloudTab(tab: SessionsTab, sources: SessionFolderSources): SessionsTabF
   const chosen: SessionFolderEntry[] = []
   const suggested: SessionFolderEntry[] = []
   const cantSync: CantSyncEntry[] = []
+  // Paths that a group row on this tab covers, and paths that discovery found.
   const coveredPaths = new Set<string>()
+  const foundPaths = new Set<string>()
   // Saved rule destinations by exact path, for all destinations.
   const ruleDestinations = new Map<string, string[]>()
   for (const rule of sources.savedFolders)
@@ -358,20 +364,19 @@ function cloudTab(tab: SessionsTab, sources: SessionFolderSources): SessionsTabF
   const distroLabel = distroLabels(sources.local)
   for (const group of sources.groups) {
     // A saved rule at one of a native group's paths also counts as saved. A repository-wide
-    // group can miss it in `destinations`, which matches such groups by ID.
-    const rulePaths = nativeGroup(group) ? [group.path, ...group.memberPaths] : []
-    const saved = [
-      ...new Set([
-        ...sources.destinations(group.id),
-        ...rulePaths.flatMap((path) => ruleDestinations.get(path) ?? []),
-      ]),
-    ]
+    // group is saved only by its ID, so one clone rule does not save the whole group.
+    const paths = nativeGroup(group) ? [group.path, ...group.memberPaths] : []
+    const ruleSaved = paths.flatMap((path) => ruleDestinations.get(path) ?? [])
+    const idSaved = sources.destinations(group.id)
+    const saved = [...new Set([...idSaved, ...(group.repositoryWide ? [] : ruleSaved)])]
     const stagedTo = sources.staged.get(group.id)
     const savedHere = saved.includes(destination)
-    // Discovery found these paths, so a saved rule for them is not missing. Saved rules
-    // apply only to native folders, so a WSL or SSH group does not cover a rule.
-    if (nativeGroup(group))
-      for (const path of [group.path, ...group.memberPaths]) coveredPaths.add(path)
+    // Saved rules apply only to native folders, so a WSL or SSH group does not cover a rule.
+    // A clone rule in a repository-wide group that is not saved by ID gets its own row.
+    for (const path of paths) {
+      foundPaths.add(path)
+      if (!group.repositoryWide || idSaved.length) coveredPaths.add(path)
+    }
     // A staged move away hides the row here. A staged add or move to here shows it.
     const movingAway = stagedTo !== undefined && stagedTo !== destination
     if ((savedHere && !movingAway) || stagedTo === destination) {
@@ -382,7 +387,7 @@ function cloudTab(tab: SessionsTab, sources: SessionFolderSources): SessionsTabF
       chosen.push(groupEntry(group, others, pending, distroLabel))
       continue
     }
-    if (saved.length || stagedTo !== undefined) continue
+    if (saved.length || ruleSaved.length || stagedTo !== undefined) continue
     // Keep blocked groups. Their Git check can fail, and they need a can't-sync reason.
     if (!sources.includeNonRepoFolders && group.isRepository === false && !blockedGroup(group))
       continue
@@ -404,7 +409,7 @@ function cloudTab(tab: SessionsTab, sources: SessionFolderSources): SessionsTabF
   for (const rule of sources.discoveryComplete ? sources.savedFolders : []) {
     if (rule.destination !== destination || coveredPaths.has(rule.path)) continue
     coveredPaths.add(rule.path)
-    chosen.push(missingEntry(rule))
+    chosen.push(ruleEntry(rule, foundPaths.has(rule.path)))
   }
   return {
     chosen: chosen.sort(byCountThenName),
