@@ -1,0 +1,301 @@
+/**
+ * Pure view model for the Sessions tabs (Local, Personal, each Team).
+ * A suggestion is not a choice. Callers get consent (Sync now) before they save.
+ */
+import type { CloudProjectGroup, CloudWorkspace } from "./cloud"
+import type { LocalRepositoryItem } from "./types/repository"
+
+/** The tab kinds. Local reads sessions on this Mac. The other kinds upload. */
+type SessionsTabKind = "local" | "personal" | "team"
+
+/**
+ * One Sessions tab. A Personal or Team tab without `workspace` is a placeholder
+ * for a signed-out user or a user without a team. The view shows a pitch there.
+ */
+export interface SessionsTab {
+  /** Stable key: `local`, `personal`, `team`, or `team:<workspace id>`. */
+  id: string
+  kind: SessionsTabKind
+  label: string
+  workspace?: CloudWorkspace
+}
+
+/** Agent slugs whose sessions Cloud can capture. Keep in step with `CloudSourceKind`. */
+const cloudAgents: ReadonlySet<string> = new Set([
+  "claude-code",
+  "codex",
+  "cursor",
+  "opencode",
+  "pi",
+])
+
+/**
+ * Build the tabs in display order: Local, Personal, then teams by name.
+ * Personal and one Team tab always show, so a signed-out user sees what Cloud does.
+ */
+export function sessionsTabs(workspaces: readonly CloudWorkspace[] | undefined): SessionsTab[] {
+  const personal = workspaces?.find((workspace) => workspace.kind === "personal")
+  const teams = (workspaces ?? [])
+    .filter((workspace) => workspace.kind === "team")
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }))
+  return [
+    { id: "local", kind: "local", label: "Local" },
+    {
+      id: "personal",
+      kind: "personal",
+      label: "Personal",
+      ...(personal && { workspace: personal }),
+    },
+    ...(teams.length
+      ? teams.map((workspace): SessionsTab => ({
+          id: `team:${workspace.id}`,
+          kind: "team",
+          label: `Team · ${workspace.name}`,
+          workspace,
+        }))
+      : [{ id: "team", kind: "team" as const, label: "Team" }]),
+  ]
+}
+
+/** One folder row on a tab. Display data only. It carries no permission. */
+interface SessionFolderEntry {
+  /** Stable row key across reads. */
+  key: string
+  name: string
+  path: string
+  /** Cloud discovery group ID, when discovery found this folder. */
+  groupId?: string
+  sessionCount: number | null
+  worktreeCount: number
+  /** Known worktree and clone paths, without `path`. Empty when only a count is known. */
+  worktreePaths: readonly string[]
+  githubOrganization?: string
+  isRepository: boolean
+  wslDistro?: string
+  /** Local: no clone is on this Mac. Cloud: discovery did not find this saved folder. */
+  missing: boolean
+  /** Local scanning is on for some clones of this repository, not all. */
+  partlyScanned: boolean
+  /** Other saved destinations (workspace IDs) for this folder. Cloud tabs only. */
+  otherDestinations: readonly string[]
+  /** The user added or moved this folder here, but has not confirmed it with Sync now. */
+  staged: boolean
+  canOpen: boolean
+}
+
+/**
+ * Why a folder cannot sync to Cloud. Each reason maps to one short line.
+ * `check_failed` is the only reason that the user can retry.
+ */
+export type CantSyncReason =
+  | { kind: "agents"; agents: readonly string[] }
+  | { kind: "wsl"; distro: string }
+  | { kind: "check_failed" }
+  | { kind: "no_eligible_sessions" }
+
+/** One row in the "Can't sync" list. */
+interface CantSyncEntry {
+  entry: SessionFolderEntry
+  reason: CantSyncReason
+}
+
+/** The three lists on one tab. */
+export interface SessionsTabFolders {
+  /** Watching (Local) or Syncing (Cloud), including staged folders. */
+  chosen: SessionFolderEntry[]
+  suggested: SessionFolderEntry[]
+  /** Empty on Local, and empty until folder discovery finishes. */
+  cantSync: CantSyncEntry[]
+}
+
+/** A saved Cloud rule for one destination. */
+interface SavedSessionFolder {
+  path: string
+  destination: string
+}
+
+/** Everything the model reads. Callers take these from SourcesSession and CloudSession. */
+export interface SessionFolderSources {
+  local: readonly LocalRepositoryItem[]
+  groups: readonly CloudProjectGroup[]
+  /** Saved destinations for a group, as `CloudSession.settingsFolderDestinations` gives them. */
+  destinations: (groupId: string) => readonly string[]
+  /** Saved rules for all destinations. A rule that matches no group shows as a missing folder. */
+  savedFolders: readonly SavedSessionFolder[]
+  /** Staged adds and moves: group ID to destination workspace ID. */
+  staged: ReadonlyMap<string, string>
+  includeNonRepoFolders: boolean
+  /** True when Cloud discovery finished without an error. Can't-sync reasons need it. */
+  discoveryComplete: boolean
+  /** The signed-in GitHub login. Personal suggests folders from this owner. */
+  login?: string
+}
+
+const byCountThenName = (a: SessionFolderEntry, b: SessionFolderEntry) =>
+  (b.sessionCount ?? 0) - (a.sessionCount ?? 0) ||
+  a.name.localeCompare(b.name, undefined, { sensitivity: "base" })
+
+const folderName = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path
+
+/** Desktop names WSL environments `wsl:<distro>`. */
+const distroName = (environment: string) => environment.replace(/^wsl:/, "")
+
+const sameOwner = (a: string | undefined, b: string | undefined) =>
+  !!a && !!b && a.toLowerCase() === b.toLowerCase()
+
+function groupEntry(
+  group: CloudProjectGroup,
+  otherDestinations: readonly string[],
+  staged: boolean,
+): SessionFolderEntry {
+  return {
+    key: `cloud:${group.id}`,
+    name: group.name,
+    path: group.path,
+    groupId: group.id,
+    sessionCount: group.sessionCount,
+    worktreeCount: group.worktreeCount,
+    worktreePaths: group.memberPaths.filter((path) => path !== group.path),
+    ...(group.githubOrganization && { githubOrganization: group.githubOrganization }),
+    isRepository: group.isRepository !== false,
+    ...(group.environment && { wslDistro: distroName(group.environment) }),
+    missing: false,
+    partlyScanned: false,
+    otherDestinations,
+    staged,
+    canOpen: !!group.canOpen,
+  }
+}
+
+/** True when discovery verified that Cloud can capture this group now. */
+function cloudGroupEligible(group: CloudProjectGroup) {
+  return !!group.captureSupported && !group.discoveryStale && group.groupingComplete !== false
+}
+
+/** Give the most specific reason why an ineligible group cannot sync. */
+export function cantSyncReason(group: CloudProjectGroup): CantSyncReason {
+  if (group.environment) return { kind: "wsl", distro: distroName(group.environment) }
+  if (group.discoveryStale || group.groupingComplete === false) return { kind: "check_failed" }
+  const agents = group.indexedAgents ?? []
+  if (agents.length && agents.every((agent) => !cloudAgents.has(agent)))
+    return { kind: "agents", agents }
+  return { kind: "no_eligible_sessions" }
+}
+
+/** Merge local clones by repository root, so one repository is one row. */
+function localTab(sources: SessionFolderSources): SessionsTabFolders {
+  const groupByPath = new Map(sources.groups.map((group) => [group.path, group]))
+  const rows = new Map<string, LocalRepositoryItem[]>()
+  for (const item of sources.local) {
+    if (!sources.includeNonRepoFolders && item.isRepository === false) continue
+    const key =
+      item.repoRoot && !item.wslDistro ? `folder:${item.repoRoot}` : `local:${item.key}`
+    const row = rows.get(key)
+    if (row) row.push(item)
+    else rows.set(key, [item])
+  }
+  const chosen: SessionFolderEntry[] = []
+  const suggested: SessionFolderEntry[] = []
+  for (const [key, items] of rows) {
+    const first = items[0]!
+    const present = items.filter((item) => item.status !== "not_cloned")
+    const scanning = present.filter((item) => item.enabled)
+    const path = first.repoRoot ?? first.suspectedPath ?? ""
+    const group =
+      first.repoRoot && !first.wslDistro ? groupByPath.get(first.repoRoot) : undefined
+    const entry: SessionFolderEntry = {
+      key,
+      name: first.repoName || first.fullName || folderName(path),
+      path,
+      ...(group && { groupId: group.id }),
+      sessionCount: items.reduce((sum, item) => sum + (item.sessionCount ?? 0), 0),
+      worktreeCount: Math.max(...items.map((item) => item.worktreeCount ?? 0)),
+      worktreePaths: group ? group.memberPaths.filter((member) => member !== group.path) : [],
+      isRepository: first.isRepository !== false,
+      ...(first.wslDistro && { wslDistro: first.wslDistro }),
+      missing: present.length === 0,
+      partlyScanned: scanning.length > 0 && scanning.length < present.length,
+      otherDestinations: [],
+      staged: false,
+      canOpen: present.length > 0 && !first.wslDistro,
+    }
+    if (entry.missing || scanning.length > 0) chosen.push(entry)
+    else suggested.push(entry)
+  }
+  return {
+    chosen: chosen.sort(byCountThenName),
+    suggested: suggested.sort(byCountThenName),
+    cantSync: [],
+  }
+}
+
+/** Team suggests its GitHub organization. Personal suggests the login and folders with no owner. */
+function suggests(tab: SessionsTab, group: CloudProjectGroup, login: string | undefined) {
+  if (tab.kind === "team")
+    return sameOwner(group.githubOrganization, tab.workspace?.githubOrganization)
+  return !group.githubOrganization || sameOwner(group.githubOrganization, login)
+}
+
+function missingEntry(rule: SavedSessionFolder): SessionFolderEntry {
+  return {
+    key: `saved:${rule.destination}:${rule.path}`,
+    name: folderName(rule.path),
+    path: rule.path,
+    sessionCount: null,
+    worktreeCount: 0,
+    worktreePaths: [],
+    isRepository: true,
+    missing: true,
+    partlyScanned: false,
+    otherDestinations: [],
+    staged: false,
+    canOpen: false,
+  }
+}
+
+function cloudTab(tab: SessionsTab, sources: SessionFolderSources): SessionsTabFolders {
+  const destination = tab.workspace?.id
+  if (!destination) return { chosen: [], suggested: [], cantSync: [] }
+  const chosen: SessionFolderEntry[] = []
+  const suggested: SessionFolderEntry[] = []
+  const cantSync: CantSyncEntry[] = []
+  const coveredPaths = new Set<string>()
+  for (const group of sources.groups) {
+    const saved = sources.destinations(group.id)
+    const stagedTo = sources.staged.get(group.id)
+    const savedHere = saved.includes(destination)
+    if (savedHere) for (const path of [group.path, ...group.memberPaths]) coveredPaths.add(path)
+    // A staged move away hides the row here. A staged add or move to here shows it.
+    const movingAway = stagedTo !== undefined && stagedTo !== destination
+    if ((savedHere && !movingAway) || stagedTo === destination) {
+      const others = saved.filter((id) => id !== destination)
+      chosen.push(groupEntry(group, others, stagedTo === destination && !savedHere))
+      continue
+    }
+    if (saved.length || stagedTo !== undefined) continue
+    if (!sources.includeNonRepoFolders && group.isRepository === false) continue
+    if (cloudGroupEligible(group)) {
+      if (suggests(tab, group, sources.login)) suggested.push(groupEntry(group, [], false))
+    } else if (sources.discoveryComplete && (group.sessionCount ?? 0) > 0) {
+      cantSync.push({ entry: groupEntry(group, [], false), reason: cantSyncReason(group) })
+    }
+  }
+  for (const rule of sources.savedFolders) {
+    if (rule.destination !== destination || coveredPaths.has(rule.path)) continue
+    coveredPaths.add(rule.path)
+    chosen.push(missingEntry(rule))
+  }
+  return {
+    chosen: chosen.sort(byCountThenName),
+    suggested: suggested.sort(byCountThenName),
+    cantSync: cantSync.sort((a, b) => byCountThenName(a.entry, b.entry)),
+  }
+}
+
+/** Sort every folder for one tab into chosen, suggested, and can't-sync lists. */
+export function sessionsTabFolders(
+  tab: SessionsTab,
+  sources: SessionFolderSources,
+): SessionsTabFolders {
+  return tab.kind === "local" ? localTab(sources) : cloudTab(tab, sources)
+}

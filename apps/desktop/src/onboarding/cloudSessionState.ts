@@ -871,6 +871,10 @@ export function projectViewGroups(
       worktreeCount: group.worktreeCount,
       ...(group.cloneCount !== undefined && { cloneCount: group.cloneCount }),
       ...(group.githubOrganization && { githubOrganization: group.githubOrganization }),
+      ...(group.environment &&
+        group.environment !== "native" && {
+          environment: group.environment,
+        }),
       isRepository: group.isRepository ?? !!group.repositoryWide,
       groupingComplete: group.groupingComplete,
       ...(group.repositoryWide && { repositoryWide: true }),

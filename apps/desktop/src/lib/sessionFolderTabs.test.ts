@@ -1,0 +1,307 @@
+import { describe, expect, it } from "vitest"
+
+import type { CloudProjectGroup, CloudWorkspace } from "./cloud"
+import {
+  cantSyncReason,
+  sessionsTabFolders,
+  sessionsTabs,
+  type SessionFolderSources,
+  type SessionsTab,
+} from "./sessionFolderTabs"
+import type { LocalRepositoryItem } from "./types/repository"
+
+const personal: CloudWorkspace = { id: "ws-personal", name: "Avery", kind: "personal" }
+const acme: CloudWorkspace = {
+  id: "ws-acme",
+  name: "Acme",
+  kind: "team",
+  githubOrganization: "AcmeCo",
+}
+const beta: CloudWorkspace = { id: "ws-beta", name: "beta", kind: "team" }
+
+function group(id: string, overrides: Partial<CloudProjectGroup> = {}): CloudProjectGroup {
+  return {
+    id,
+    name: id,
+    path: `/code/${id}`,
+    memberPaths: [`/code/${id}`],
+    sessionCount: 3,
+    worktreeCount: 0,
+    isRepository: true,
+    groupingComplete: true,
+    captureSupported: true,
+    indexedAgents: ["claude-code"],
+    ...overrides,
+  }
+}
+
+function repo(name: string, overrides: Partial<LocalRepositoryItem> = {}): LocalRepositoryItem {
+  return {
+    key: name,
+    repoName: name,
+    fullName: `avery/${name}`,
+    status: "accessible",
+    repoRoot: `/code/${name}`,
+    sessionCount: 2,
+    worktreeCount: 0,
+    enabled: true,
+    isRepository: true,
+    ...overrides,
+  }
+}
+
+function sources(overrides: Partial<SessionFolderSources> = {}): SessionFolderSources {
+  return {
+    local: [],
+    groups: [],
+    destinations: () => [],
+    savedFolders: [],
+    staged: new Map(),
+    includeNonRepoFolders: false,
+    discoveryComplete: true,
+    login: "avery",
+    ...overrides,
+  }
+}
+
+const tabFor = (id: string, workspaces = [personal, acme, beta]) =>
+  sessionsTabs(workspaces).find((tab) => tab.id === id) as SessionsTab
+const names = (entries: readonly { name: string }[]) => entries.map(({ name }) => name)
+
+describe("sessionsTabs", () => {
+  it("puts Local and Personal first, then teams by name", () => {
+    expect(sessionsTabs([beta, personal, acme]).map(({ id, label }) => [id, label])).toEqual([
+      ["local", "Local"],
+      ["personal", "Personal"],
+      ["team:ws-acme", "Team · Acme"],
+      ["team:ws-beta", "Team · beta"],
+    ])
+  })
+
+  it("keeps Personal and Team placeholders when signed out", () => {
+    const tabs = sessionsTabs(undefined)
+    expect(tabs.map(({ id }) => id)).toEqual(["local", "personal", "team"])
+    expect(tabs.every((tab) => tab.workspace === undefined)).toBe(true)
+  })
+})
+
+describe("Local tab", () => {
+  const local = tabFor("local")
+
+  it("watches scanned repositories and suggests the rest", () => {
+    const result = sessionsTabFolders(
+      local,
+      sources({
+        local: [
+          repo("small", { sessionCount: 1 }),
+          repo("big", { sessionCount: 9 }),
+          repo("off", { enabled: false, status: "disabled" }),
+        ],
+      }),
+    )
+    expect(names(result.chosen)).toEqual(["big", "small"])
+    expect(names(result.suggested)).toEqual(["off"])
+    expect(result.cantSync).toEqual([])
+  })
+
+  it("merges clones of one repository and marks partial scanning", () => {
+    const result = sessionsTabFolders(
+      local,
+      sources({
+        local: [
+          repo("app", { key: "a", sessionCount: 4 }),
+          repo("app", { key: "b", sessionCount: 1, enabled: false }),
+        ],
+      }),
+    )
+    expect(result.chosen).toHaveLength(1)
+    expect(result.chosen[0]).toMatchObject({ sessionCount: 5, partlyScanned: true })
+  })
+
+  it("shows a repository with no clone on this Mac as missing", () => {
+    const result = sessionsTabFolders(
+      local,
+      sources({ local: [repo("gone", { status: "not_cloned", repoRoot: null })] }),
+    )
+    expect(result.chosen[0]).toMatchObject({ name: "gone", missing: true, canOpen: false })
+  })
+
+  it("hides non-repository folders until the user includes them", () => {
+    const notes = repo("notes", { isRepository: false })
+    expect(sessionsTabFolders(local, sources({ local: [notes] })).chosen).toEqual([])
+    expect(
+      names(
+        sessionsTabFolders(local, sources({ local: [notes], includeNonRepoFolders: true }))
+          .chosen,
+      ),
+    ).toEqual(["notes"])
+  })
+
+  it("lists worktree paths from the matching Cloud group", () => {
+    const result = sessionsTabFolders(
+      local,
+      sources({
+        local: [repo("app")],
+        groups: [group("app", { memberPaths: ["/code/app", "/wt/app-fix"] })],
+      }),
+    )
+    expect(result.chosen[0]?.worktreePaths).toEqual(["/wt/app-fix"])
+  })
+})
+
+describe("Team tab", () => {
+  const team = tabFor("team:ws-acme")
+
+  it("suggests GitHub organization matches and never pre-selects them", () => {
+    const result = sessionsTabFolders(
+      team,
+      sources({
+        groups: [
+          group("api", { githubOrganization: "acmeco" }),
+          group("other", { githubOrganization: "someone" }),
+          group("plain"),
+        ],
+      }),
+    )
+    expect(result.chosen).toEqual([])
+    expect(names(result.suggested)).toEqual(["api"])
+  })
+
+  it("shows saved folders with their other destinations", () => {
+    const result = sessionsTabFolders(
+      team,
+      sources({
+        groups: [group("api", { githubOrganization: "AcmeCo" })],
+        destinations: () => ["ws-acme", "ws-personal"],
+      }),
+    )
+    expect(result.chosen[0]).toMatchObject({
+      name: "api",
+      staged: false,
+      otherDestinations: ["ws-personal"],
+    })
+    expect(result.suggested).toEqual([])
+  })
+
+  it("shows a staged add as chosen and staged", () => {
+    const result = sessionsTabFolders(
+      team,
+      sources({ groups: [group("api")], staged: new Map([["api", "ws-acme"]]) }),
+    )
+    expect(result.chosen[0]).toMatchObject({ name: "api", staged: true })
+  })
+
+  it("hides a folder that is staged to move away", () => {
+    const result = sessionsTabFolders(
+      team,
+      sources({
+        groups: [group("api")],
+        destinations: () => ["ws-acme"],
+        staged: new Map([["api", "ws-beta"]]),
+      }),
+    )
+    expect(result.chosen).toEqual([])
+    expect(
+      sessionsTabFolders(
+        tabFor("team:ws-beta"),
+        sources({
+          groups: [group("api")],
+          destinations: () => ["ws-acme"],
+          staged: new Map([["api", "ws-beta"]]),
+        }),
+      ).chosen[0],
+    ).toMatchObject({ name: "api", staged: true })
+  })
+
+  it("shows a saved rule that discovery did not find as missing", () => {
+    const result = sessionsTabFolders(
+      team,
+      sources({ savedFolders: [{ path: "/code/old-api", destination: "ws-acme" }] }),
+    )
+    expect(result.chosen[0]).toMatchObject({ name: "old-api", missing: true })
+  })
+
+  it("does not repeat a saved rule that a group already covers", () => {
+    const result = sessionsTabFolders(
+      team,
+      sources({
+        groups: [group("api", { memberPaths: ["/code/api", "/wt/api-2"] })],
+        destinations: () => ["ws-acme"],
+        savedFolders: [{ path: "/wt/api-2", destination: "ws-acme" }],
+      }),
+    )
+    expect(names(result.chosen)).toEqual(["api"])
+  })
+
+  it("gives can't-sync reasons only after discovery finishes", () => {
+    const groups = [group("gem", { captureSupported: false, indexedAgents: ["gemini"] })]
+    expect(
+      sessionsTabFolders(team, sources({ groups, discoveryComplete: false })).cantSync,
+    ).toEqual([])
+    expect(sessionsTabFolders(team, sources({ groups })).cantSync).toEqual([
+      expect.objectContaining({ reason: { kind: "agents", agents: ["gemini"] } }),
+    ])
+  })
+
+  it("leaves folders with no sessions out of the can't-sync list", () => {
+    const groups = [group("empty", { captureSupported: false, sessionCount: 0 })]
+    expect(sessionsTabFolders(team, sources({ groups })).cantSync).toEqual([])
+  })
+
+  it("shows nothing on a placeholder tab", () => {
+    const placeholder = tabFor("team", [personal])
+    expect(sessionsTabFolders(placeholder, sources({ groups: [group("api")] }))).toEqual({
+      chosen: [],
+      suggested: [],
+      cantSync: [],
+    })
+  })
+})
+
+describe("Personal tab", () => {
+  it("suggests the login's repositories and folders with no owner", () => {
+    const result = sessionsTabFolders(
+      tabFor("personal"),
+      sources({
+        groups: [
+          group("mine", { githubOrganization: "Avery" }),
+          group("local-only"),
+          group("work", { githubOrganization: "AcmeCo" }),
+        ],
+      }),
+    )
+    expect(names(result.suggested)).toEqual(["local-only", "mine"])
+    expect(result.chosen).toEqual([])
+  })
+})
+
+describe("cantSyncReason", () => {
+  it("names WSL first, with the distribution", () => {
+    expect(
+      cantSyncReason(group("w", { captureSupported: false, environment: "wsl:ubuntu" })),
+    ).toEqual({ kind: "wsl", distro: "ubuntu" })
+  })
+
+  it("asks for a retry when the check did not finish", () => {
+    expect(cantSyncReason(group("s", { discoveryStale: true }))).toEqual({
+      kind: "check_failed",
+    })
+    expect(cantSyncReason(group("g", { groupingComplete: false }))).toEqual({
+      kind: "check_failed",
+    })
+  })
+
+  it("names the agents when none of them can sync", () => {
+    expect(
+      cantSyncReason(group("a", { captureSupported: false, indexedAgents: ["antigravity"] })),
+    ).toEqual({ kind: "agents", agents: ["antigravity"] })
+  })
+
+  it("falls back to a general reason when a supported agent is present", () => {
+    expect(
+      cantSyncReason(
+        group("m", { captureSupported: false, indexedAgents: ["antigravity", "codex"] }),
+      ),
+    ).toEqual({ kind: "no_eligible_sessions" })
+  })
+})

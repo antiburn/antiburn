@@ -143,3 +143,12 @@ it("keeps one repository anchor per source when discovery pages include another 
   expect(merged?.folderPaths).toEqual([first.projectPath, checkout])
   expect(merged?.path).toBe(first.projectPath)
 })
+
+it("keeps a WSL environment on the view group and drops the native one", () => {
+  const [native, wsl] = projectViewGroups(
+    [projectGroup(), { ...projectGroup(), id: "wsl-group", environment: "wsl:ubuntu" }],
+    [],
+  )
+  expect(native).not.toHaveProperty("environment")
+  expect(wsl?.environment).toBe("wsl:ubuntu")
+})

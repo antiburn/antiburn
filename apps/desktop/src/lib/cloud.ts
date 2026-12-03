@@ -59,6 +59,8 @@ export interface CloudProjectGroup {
   cloneCount?: number
   canOpen?: boolean
   githubOrganization?: string
+  /** The WSL environment of this group. Absent for native folders. Cloud cannot capture WSL folders. */
+  environment?: string
   isRepository?: boolean
   /** Approval covers checkouts of the same Git repository. */
   repositoryWide?: boolean
