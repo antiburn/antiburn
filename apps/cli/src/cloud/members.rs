@@ -1,7 +1,7 @@
 //! Browse or filter one workspace directory using a member-read child token.
 
 use super::{CloudClient, bounded_body, device::ReadScope, send};
-use crate::{cli::MembersArgs, config::Config, sessions::safe_text};
+use crate::{cli::MembersArgs, config::Config, terminal::safe_text};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 use uuid::Uuid;
