@@ -230,6 +230,7 @@ const allSelected = { studio: true, website: true }
 it("leaves undecided project groups out of the selected paths", () => {
   expect(selectedCloudProjectPaths(projects, {})).toEqual([])
   expect(cloudGroupSelected({}, "unknown-group")).toBe(false)
+  expect(cloudGroupSelected({}, "constructor")).toBe(false)
   expect(cloudGroupSelected({ studio: true }, "studio")).toBe(true)
 })
 

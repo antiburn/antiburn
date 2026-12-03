@@ -104,7 +104,7 @@ export function cloudFolderLocalOnlyReason(group: CloudProjectGroup) {
 export type CloudProjectChoices = Readonly<Record<string, boolean>>
 /** True only when the user selected the group. Undecided groups stay off. */
 export function cloudGroupSelected(choices: CloudProjectChoices, groupId: string): boolean {
-  return choices[groupId] ?? false
+  return Object.hasOwn(choices, groupId) && choices[groupId] === true
 }
 /** Shorten the exact home prefix for display. Keep raw paths for selections and consent. */
 export function cloudDisplayPath(
