@@ -10,21 +10,23 @@ if [[ ! -t 0 ]]; then
   echo 'Run scripts/reset.sh in an interactive terminal.' >&2
   exit 1
 fi
-echo "Quit Desktop first. This permanently deletes the $profile Desktop data, logs, and credentials."
+echo "Quit both Desktop profiles and stop any running antiburn CLI commands."
+echo "This permanently deletes the $profile Desktop data, logs, and credentials."
 printf 'Type "reset %s" to continue: ' "$profile"
 if ! IFS= read -r answer || [[ "$answer" != "reset $profile" ]]; then
   echo 'Reset cancelled.'
   exit 0
 fi
 
-python3 - "$profile" <<'PY'
+python3 - "$profile" "$0" <<'PY'
 import errno
 import os
 import platform
+import re
 import stat
 import subprocess
 import sys
-from contextlib import contextmanager, ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 
@@ -32,38 +34,81 @@ def fail(message):
     sys.exit(message)
 
 
+def error_name(error):
+    return errno.errorcode.get(error.errno, "unknown OS error")
+
+
+profiles = {
+    "dev": ("ai.antiburn.desktop.debug", "antiburn-debug"),
+    "release": ("ai.antiburn.desktop", "antiburn"),
+}
+
+
 def root(value):
     parts = value.split("/")
-    if (parts[0] or any(p in ("", ".", "..", "ai.antiburn.desktop.debug", "ai.antiburn.desktop")
-                        for p in parts[1:])
+    forbidden = {"", ".", ".."} | {identifier for identifier, _ in profiles.values()}
+    if (parts[0] or forbidden.intersection(parts[1:])
             or not value or any(ord(c) < 32 for c in value)):
         fail("Use absolute HOME and XDG roots outside Desktop profiles, without empty, . or .. components.")
     return Path(value)
 
 
+def resolve_home():
+    # Some Linux systems link /home to a different directory. Resolve that prefix
+    # once, then keep the no-link rule for HOME itself and for storage below it.
+    try:
+        if configured_home.is_symlink():
+            fail("HOME itself must not be a symbolic link.")
+        resolved = root(str(configured_home.resolve(strict=True)))
+        if not resolved.is_dir():
+            fail("HOME must be an existing directory.")
+        return resolved
+    except OSError as error:
+        fail(f"Could not inspect HOME ({error_name(error)}). Check its path and permissions.")
+    except RuntimeError:
+        fail("Could not resolve HOME. Check its path for symbolic link loops.")
+
+
+def macos_storage(library, identifier, log_directory):
+    dirs = [library / parent / identifier for parent in (
+        "Application Support", "Caches", "Logs", "WebKit", "HTTPStorages")]
+    dirs += [library / "Logs" / log_directory,
+             library / "Saved Application State" / (identifier + ".savedState")]
+    files = [library / "Preferences" / (identifier + ".plist"),
+             library / "Cookies" / (identifier + ".binarycookies"),
+             library / "HTTPStorages" / (identifier + ".binarycookies")]
+    return dirs, files
+
+
 profile = sys.argv[1]
-app_id, log_name = (("ai.antiburn.desktop.debug", "antiburn-debug") if profile == "dev"
-                    else ("ai.antiburn.desktop", "antiburn"))
+app_id, log_name = profiles[profile]
+other_app_id, other_log_name = profiles["release" if profile == "dev" else "dev"]
+services = [app_id, app_id + ".typesafe"]
 os_name = platform.system()
-home = root(os.environ.get("HOME", ""))
+configured_home = root(os.environ.get("HOME", ""))
+home = resolve_home()
 if os_name == "Darwin":
     library = home / "Library"
-    dirs = [library / parent / app_id for parent in (
-        "Application Support", "Caches", "Logs", "WebKit", "HTTPStorages")]
-    dirs += [library / "Logs" / log_name, library / "Saved Application State" / (app_id + ".savedState")]
+    dirs, files = macos_storage(library, app_id, log_name)
     legacy_cookie = library / "Cookies" / (app_id + ".binarycookies")
-    files = [library / "Preferences" / (app_id + ".plist"),
-             legacy_cookie,
-             library / "HTTPStorages" / (app_id + ".binarycookies")]
+    other_dirs, other_files = macos_storage(library, other_app_id, other_log_name)
 elif os_name == "Linux":
     def xdg(name, default):
-        return root(os.environ.get(name) or str(home / default))
+        path = root(os.environ.get(name) or str(home / default))
+        if path == configured_home or configured_home in path.parents:
+            return home / path.relative_to(configured_home)
+        return path
 
-    dirs = [xdg("XDG_DATA_HOME", ".local/share") / app_id,
-            xdg("XDG_CONFIG_HOME", ".config") / app_id,
-            xdg("XDG_CACHE_HOME", ".cache") / app_id,
-            xdg("XDG_STATE_HOME", ".local/state") / log_name / "logs"]
-    files = [dirs[1].parent / "autostart/antiburn.desktop"] if profile == "release" else []
+    xdg_defaults = {
+        "XDG_DATA_HOME": ".local/share",
+        "XDG_CONFIG_HOME": ".config",
+        "XDG_CACHE_HOME": ".cache",
+        "XDG_STATE_HOME": ".local/state",
+    }
+    xdg_roots = {name: xdg(name, default) for name, default in xdg_defaults.items()}
+    dirs = [xdg_roots[name] / app_id for name in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME")]
+    dirs.append(xdg_roots["XDG_STATE_HOME"] / log_name / "logs")
+    files = []
 else:
     fail("Desktop reset requires macOS or Linux.")
 
@@ -76,14 +121,7 @@ ancestor_flags = os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_SEARCH", os.O_R
 def target_label(path):
     if os_name == "Darwin":
         return "~/" + str(path.relative_to(home))
-    if path in files:
-        return "autostart/antiburn.desktop under XDG_CONFIG_HOME"
-    roots = ["XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"]
-    return f"{profile} storage under " + roots[dirs.index(path)]
-
-
-def error_name(error):
-    return errno.errorcode.get(error.errno, "unknown OS error")
+    return f"{profile} storage under " + tuple(xdg_roots)[dirs.index(path)]
 
 
 @contextmanager
@@ -193,18 +231,48 @@ def check_target(path, remove):
 
 def run_tool(args, **options):
     try:
-        return subprocess.run(args, **options)
+        return subprocess.run(args, check=False, **options)
     except OSError as error:
         fail(f"Could not start {args[0]} ({error_name(error)}). Check that it is installed and executable on PATH.")
 
 
-def check_closed(args, label):
+def overlaps(path, other):
+    return path == other or path in other.parents or other in path.parents
+
+
+def only_unrelated_fuse_warnings(stderr, target):
+    # lsof reads the whole mount table, even for one target. Retain errors for
+    # the target and other warnings that could make its reader check incomplete.
+    lines = iter(stderr.splitlines())
+    for line in lines:
+        warning = re.fullmatch(
+            rb"lsof: WARNING: can't stat\(\) (?:fuse\.gvfsd-fuse file system (/run/user/[0-9]+/gvfs)"
+            rb"|fuse\.portal file system (/run/user/[0-9]+/doc))",
+            line,
+        )
+        if not warning or overlaps(target, Path(os.fsdecode(warning[1] or warning[2]))):
+            return False
+        if next(lines, b"").strip() != b"Output information may be incomplete.":
+            return False
+    return True
+
+
+def check_closed(args, label, target=None):
     result = run_tool(args, capture_output=True)
     # macOS lsof +D can print a matching PID and exit 1 when other files are closed.
     if result.returncode == 0 or result.stdout:
+        if target is None:
+            fail("Quit both Antiburn Desktop profiles and stop any running antiburn CLI commands before resetting.")
         fail("Close Antiburn and other Desktop storage readers before resetting.")
-    if result.returncode != 1 or result.stderr:
+    stderr = result.stderr
+    if target is not None and os_name == "Linux" and only_unrelated_fuse_warnings(stderr, target):
+        stderr = b""
+    if result.returncode != 1 or stderr:
         fail(f"Could not check {label} with {args[0]} (exit {result.returncode}). Check process and file access.")
+
+
+def check_readers(path):
+    check_closed(["lsof", "-nP", "-Fp", "+D" if path in dirs else "--", str(path)], target_label(path), path)
 
 
 def check_storage_boundaries():
@@ -228,10 +296,15 @@ def check_storage_boundaries():
     ide_roots = {home / ".config", dirs[1].parent} if os_name == "Linux" else {home / "Library/Application Support"}
     for base in ide_roots:
         protected.extend(base / app for app in ("Antigravity", "Claude", "Code", "Cursor", "Kiro",
-                                                 "Windsurf", "opencode"))
-    if os_name == "Linux":
-        other_log_name = "antiburn" if profile == "dev" else "antiburn-debug"
-        protected.extend((home / ".local/state" / other_log_name, dirs[3].parent.with_name(other_log_name)))
+                                                  "Windsurf", "opencode"))
+    if os_name == "Darwin":
+        protected.extend(other_dirs + other_files)
+    else:
+        for name, default in xdg_defaults.items():
+            for base in {home / default, xdg_roots[name]}:
+                protected.append(base / (other_log_name if name == "XDG_STATE_HOME" else other_app_id))
+                if name == "XDG_CONFIG_HOME":
+                    protected.append(base / "autostart/antiburn.desktop")
 
     def comparable(path):
         return Path(str(path).casefold()) if os_name == "Darwin" else path
@@ -244,11 +317,13 @@ def check_storage_boundaries():
         fail("Could not resolve a protected storage path. Check provider paths before resetting.")
     for path in targets:
         target = comparable(path)
-        if any(target == p or target in p.parents or p in target.parents for p in boundaries):
+        if any(overlaps(target, boundary) for boundary in boundaries):
             fail(f"Cannot reset {target_label(path)}. It overlaps provider, shared, or other profile storage.")
 
 
 def preflight():
+    if resolve_home() != home:
+        fail("HOME changed during the reset. Check its path and retry.")
     check_storage_boundaries()
     existing = []
     cookie_blocked = False
@@ -267,71 +342,149 @@ def preflight():
             pass
         except OSError as error:
             fail(f"Could not inspect {db.name} ({error_name(error)}). Check database permissions.")
-    check_closed(["pgrep", "-x", "antiburn"], "the Antiburn process")
+    # A running Desktop can reopen storage even when lsof finds no open files.
+    # Both profiles and the CLI use this process name.
+    check_closed(["pgrep", "-x", "antiburn"], "the antiburn process")
     for path in existing:
-        check_closed(["lsof", "-nP", "-Fp", "+D" if path in dirs else "--", str(path)], target_label(path))
+        check_readers(path)
     return existing, cookie_blocked
 
 
-def clear_credentials():
-    services = [app_id, app_id + ".typesafe"]
-    if os_name == "Darwin":
-        # The security CLI can report a failed keychain search as item-not-found.
-        result = run_tool(["swift", "-", *services], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, input=b'''
-import Foundation
-import Security
-var keychain: SecKeychain?
-guard SecKeychainCopyDomainDefault(.user, &keychain) == errSecSuccess, let keychain else { exit(1) }
-for service in CommandLine.arguments.dropFirst() {
-    let query: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: service,
-                                  kSecMatchSearchList: [keychain]]
-    var status: OSStatus
-    repeat { status = SecItemDelete(query as CFDictionary) } while status == errSecSuccess
-    guard status == errSecItemNotFound else { exit(1) }
-}
-''')
-        if result.returncode:
-            fail("Could not clear Desktop credentials. Check Swift and Keychain access and retry.")
-        return
+def dbus_call(destination, path, method, *args):
+    result = run_tool(["gdbus", "call", "--session", "--dest", destination, "--object-path", path,
+                       "--method", method, *args], capture_output=True)
+    return result.stdout.strip() if result.returncode == 0 else b""
 
-    def empty(service):
-        result = run_tool(["gdbus", "call", "--session", "--dest", "org.freedesktop.secrets",
-                                 "--object-path", "/org/freedesktop/secrets", "--method",
-                                 "org.freedesktop.Secret.Service.SearchItems", "{'service': '%s'}" % service],
-                                capture_output=True)
-        if result.returncode:
-            fail("Could not check Desktop credentials. Check Secret Service access and retry.")
-        return result.stdout.strip() == b"(@ao [], @ao [])"
 
+def linux_credential_items(owner, service):
+    # SearchItems returns object paths only. Reject an unknown reply without
+    # showing it or reading any credential values.
+    output = dbus_call(owner, "/org/freedesktop/secrets", "org.freedesktop.Secret.Service.SearchItems",
+                       f"{{'service': '{service}'}}")
+    item = rb"'(?:/[A-Za-z0-9_]+)+'"
+    array = rb"(?:@ao \[\]|\[objectpath (" + item + rb"(?:, " + item + rb")*)\])"
+    reply = re.fullmatch(rb"\(" + array + rb", " + array + rb"\)", output)
+    if not reply:
+        fail("Could not check Desktop credentials. Check Secret Service access and retry.")
+    unlocked, locked = reply.groups()
+    if locked:
+        fail("Unlock the Desktop keyring in your password manager and retry.")
+    return [path[1:-1].decode("ascii") for path in unlocked.split(b", ")] if unlocked else []
+
+
+def prepare_linux_credentials():
+    name = "org.freedesktop.secrets"
+    bus = ("org.freedesktop.DBus", "/org/freedesktop/DBus")
+    # Ask the bus to activate the service if it is not running.
+    dbus_call(*bus, "org.freedesktop.DBus.StartServiceByName", name, "0")
+    # Item paths belong to this service instance. A replacement service can
+    # reuse a path, so address the original connection for all reset requests.
+    output = dbus_call(*bus, "org.freedesktop.DBus.GetNameOwner", name)
+    reply = re.fullmatch(rb"\('(:[A-Za-z0-9_.-]+)',\)", output)
+    if not reply:
+        fail("Could not check Desktop credentials. Check Secret Service access and retry.")
+    owner = reply[1].decode("ascii")
     for service in services:
-        if not empty(service):
-            result = run_tool(["secret-tool", "clear", "service", service],
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if result.returncode or not empty(service):
-                fail("Could not clear Desktop credentials. Unlock the keyring and retry.")
+        linux_credential_items(owner, service)
+    return owner
 
 
-try:
-    if not home.is_dir() or home.resolve(strict=True) != home:
-        fail("HOME must be an existing directory without symbolic links.")
-except OSError as error:
-    fail(f"Could not inspect HOME ({error_name(error)}). Check its path and permissions.")
+def clear_linux_credentials(owner):
+    items = {service: linux_credential_items(owner, service) for service in services}
+    for service, paths in items.items():
+        for path in paths:
+            result = dbus_call(owner, path, "org.freedesktop.Secret.Item.Delete")
+            if not result:
+                fail("Could not clear Desktop credentials. Check Secret Service access and retry.")
+            # Do not invoke a Delete prompt. It would delete the item after
+            # the user's wait, outside the reset's reader and mount checks.
+            if result != b"(objectpath '/',)":
+                fail(f"Secret Service needs confirmation to delete a credential for {service}. "
+                     "Remove the matching credential in your password manager and retry.")
+    if any(linux_credential_items(owner, service) for service in services):
+        fail("Some Desktop credentials remain. Check the Desktop keyring and retry.")
 
-preflight()
-clear_credentials()
-# Unlocking a keyring can wait for user input. Finish all checks before the first deletion.
-existing, cookie_blocked = preflight()
-for path in existing:
-    if check_target(path, remove=True) is None:
-        cookie_blocked = True
-if os_name == "Darwin":
-    result = run_tool(["swift", "-", app_id], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, input=b'''
-import Foundation
-UserDefaults.standard.removePersistentDomain(forName: CommandLine.arguments[1])
-guard UserDefaults.standard.synchronize() else { exit(1) }
-''')
-    if result.returncode:
-        fail("Could not clear Desktop preferences. Check Swift access and retry.")
+
+@contextmanager
+def macos_reset():
+    script = Path(sys.argv[2]).resolve().with_name("reset-macos.swift")
+    try:
+        process = subprocess.Popen(["swift", str(script), *services], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+    except OSError as error:
+        fail(f"Could not start swift ({error_name(error)}). Check that Swift is installed and on PATH.")
+    with process:
+        if process.stdout.readline() != b"ready\n":
+            fail("Could not prepare the Desktop keychain. Check Swift and Keychain access and retry.")
+        yield process
+
+
+def macos_step(process, command, reply, error_message):
+    try:
+        process.stdin.write(command + b"\n")
+        if process.stdout.readline() == reply + b"\n":
+            return
+    except OSError:
+        pass
+    fail(error_message)
+
+
+def remove_profile(existing, cookie_blocked, macos, owner):
+    deleted = []
+    removing = None
+    credentials_cleared = False
+    preferences_started = False
+    try:
+        if macos is not None:
+            macos_step(macos, b"clear credentials", b"credentials cleared",
+                       "Could not clear Desktop credentials. Check Keychain access and retry.")
+        else:
+            clear_linux_credentials(owner)
+        credentials_cleared = True
+        for path in existing:
+            # This check narrows the window for new readers. It does not lock
+            # the target or prevent a reader from opening it during deletion.
+            check_readers(path)
+            removing = target_label(path)
+            removed = check_target(path, remove=True)
+            if removed:
+                deleted.append(removing)
+            elif removed is None:
+                cookie_blocked = True
+            removing = None
+        if macos is not None:
+            preferences_started = True
+            macos_step(macos, b"clear preferences", b"preferences cleared",
+                       "Could not clear Desktop preferences. Check Swift access and retry.")
+    except (SystemExit, KeyboardInterrupt) as error:
+        print(error.code if isinstance(error, SystemExit) else "Reset interrupted.", file=sys.stderr)
+        credential_status = ("Selected Desktop credentials were cleared." if credentials_cleared
+                             else "Some selected Desktop credentials may have been removed.")
+        print(f"Reset incomplete. {credential_status}", file=sys.stderr)
+        if deleted:
+            print("Deleted: " + ", ".join(deleted) + ".", file=sys.stderr)
+        if removing is not None:
+            print(f"Some files in {removing} may already be gone.", file=sys.stderr)
+        elif not deleted:
+            print("No Desktop files were removed.", file=sys.stderr)
+        if macos is not None and not preferences_started:
+            print("The macOS preferences cleanup did not run.", file=sys.stderr)
+        fail(f"Fix the reported problem, then rerun scripts/reset.sh {profile}.")
+    return cookie_blocked
+
+
+with ExitStack() as stack:
+    preflight()
+    macos, owner = None, None
+    if os_name == "Darwin":
+        macos = stack.enter_context(macos_reset())
+    else:
+        owner = prepare_linux_credentials()
+    # Unlock can wait for the user. Check all paths again, including new targets
+    # and mounts, before allowing either credential or file deletion.
+    existing, cookie_blocked = preflight()
+    cookie_blocked = remove_profile(existing, cookie_blocked, macos, owner)
+
 if cookie_blocked:
     print(f"macOS denied access to {target_label(legacy_cookie)}. This legacy cookie may remain. "
           "Check that exact file from a terminal with access.", file=sys.stderr)

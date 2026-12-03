@@ -244,8 +244,9 @@ keep indexed sessions. Use the fresh-profile procedure above instead when you
 need a true first-install test without touching an existing debug profile's
 other data.
 
-To erase an entire local Desktop profile on macOS or Linux, quit Desktop and
-run one of these commands from the checkout:
+To erase a local Desktop profile on macOS or Linux, quit both Desktop profiles
+and stop any running `antiburn` CLI commands. Both apps and the CLI share a
+process name. Run one of these commands from the checkout:
 
 | Command | Profile to erase |
 | --- | --- |
@@ -257,10 +258,25 @@ profile's database, settings, logs, and caches without a backup. It removes its
 credentials from the macOS Keychain or Linux Secret Service, including old
 workspace grants. Use the same OS login as Desktop. Changing `HOME` does not
 select a different keychain. The reset leaves the other profile, original
-provider transcripts, and Cloud data alone. On macOS, it names the cookie file if
-privacy settings prevent it from checking that file. A release reset does
-not change the macOS login item; turn off **Start at login** before quitting
-Desktop if you want to remove that registration too.
+provider transcripts, and Cloud data alone. The separate login registration
+stays in place, including `autostart/antiburn.desktop` on Linux. To remove it,
+turn off **Start at login** in the installed app before quitting.
+
+Use a real directory for `HOME`. Its parent can use a symbolic link, such as
+`/home` on some Linux systems. The script rejects symbolic links in the paths
+from that directory to the selected storage targets.
+
+On macOS, unlock the default user keychain if prompted. The script names the
+legacy cookie file if privacy settings prevent it from checking that file. On
+Linux, unlock a locked keyring in your password manager, then rerun the reset.
+The script checks storage again before it deletes any credentials or files.
+If deletion stops partway through, fix the reported problem and rerun the same
+command. The script reports which targets it finished deleting.
+
+The debug reset uses the identifier from `pnpm --filter @antiburn/desktop dev`.
+A bare `cargo run` can put `antiburn-debug.sqlite3` in the release data folder.
+The debug reset leaves that database in place. A release reset deletes the
+whole release data folder, including that database if it is present.
 
 ## Show sample notifications
 

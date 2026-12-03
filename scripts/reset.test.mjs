@@ -13,11 +13,49 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import test from "node:test";
 
 const script = join(import.meta.dirname, "reset.sh");
 const profiles = ["dev", "release"];
+const desktop = join(import.meta.dirname, "../apps/desktop/src-tauri");
+const identifiers = Object.fromEntries(
+  [
+    ["dev", "tauri.debug.conf.json"],
+    ["release", "tauri.conf.json"],
+  ].map(([profile, config]) => [
+    profile,
+    JSON.parse(readFileSync(join(desktop, config), "utf8")).identifier,
+  ]),
+);
+const logNames = { dev: "antiburn-debug", release: "antiburn" };
+
+test("reset fixtures match the Desktop storage names and CLI defaults", () => {
+  const cliConfig = readFileSync(
+    join(import.meta.dirname, "../apps/cli/src/config.rs"),
+    "utf8",
+  );
+  const store = readFileSync(join(desktop, "src/store/mod.rs"), "utf8");
+  const app = readFileSync(join(desktop, "src/lib.rs"), "utf8");
+  assert.equal(
+    cliConfig.match(/const DEFAULT_APP_IDENTIFIER: &str = "([^"]+)"/)?.[1],
+    identifiers.release,
+  );
+  assert.equal(
+    cliConfig.match(/const DEFAULT_DATABASE_FILENAME: &str = "([^"]+)"/)?.[1],
+    `${logNames.release}.sqlite3`,
+  );
+  assert.deepEqual(
+    store
+      .match(/fn database_file\(\)[\s\S]*?\n}/)?.[0]
+      .match(/"[^"]+\.sqlite3"/g),
+    profiles.map((profile) => `"${logNames[profile]}.sqlite3"`),
+  );
+  assert.deepEqual(
+    app.match(/let log_directory_name = [\s\S]*?};/)?.[0].match(/"[^"]+"/g),
+    profiles.map((profile) => `"${logNames[profile]}"`),
+  );
+});
 
 function seed(path) {
   mkdirSync(dirname(path), { recursive: true });
@@ -26,9 +64,8 @@ function seed(path) {
 }
 
 function profileFiles(home, os, profile, config) {
-  const dev = profile === "dev";
-  const id = dev ? "ai.antiburn.desktop.debug" : "ai.antiburn.desktop";
-  const app = dev ? "antiburn-debug" : "antiburn";
+  const id = identifiers[profile];
+  const app = logNames[profile];
   const database = `${app}.sqlite3`;
   if (os === "Linux") {
     return [
@@ -36,7 +73,6 @@ function profileFiles(home, os, profile, config) {
       join(config, id, "settings"),
       join(home, ".cache", id, "cache"),
       join(home, ".local/state", app, "logs/session.log"),
-      ...(dev ? [] : [join(config, "autostart/antiburn.desktop")]),
     ];
   }
   const library = join(home, "Library");
@@ -63,30 +99,69 @@ function setup(t, os) {
   const credentials = join(root, "credentials.log");
   writeFileSync(credentials, "");
   // Only these real programs can run. Host credential and database tools stay off PATH.
-  for (const name of ["python3", "cat"]) {
+  for (const name of ["python3", "ln"]) {
     const path = execFileSync("/bin/sh", ["-c", `command -v ${name}`], {
       encoding: "utf8",
     }).trim();
     symlinkSync(path, join(bin, name));
   }
   const commands = {
-    pgrep: "exit 1",
+    pgrep:
+      'if [ -n "$TEST_ANTIBURN_RUNNING" ]; then echo 123; exit 0; fi\nexit 1',
     lsof: `for arg do
   if [ "$arg" = "$TEST_READER_DIR" ]; then echo p123; fi
-done
+  if [ "$arg" = "$TEST_LATE_READER_DIR" ] && [ -f "$TMPDIR/keyring-prepared" ]; then echo p123; fi
+  if [ "$arg" = "$TEST_READER_DURING_REMOVAL" ] && [ ! -e "$TEST_FIRST_FILE" ]; then echo p123; fi
+ done
+if [ -n "$TEST_LSOF_WARNING" ]; then printf '%s\\n' "$TEST_LSOF_WARNING" >&2; fi
 exit 1`,
-    swift: 'cat >/dev/null\nprintf "%s\\n" "$*" >> "$TEST_CREDENTIALS"',
-    gdbus: `for query do :; done
-service=\${query#*": '"}
-service=\${service%"'}"}
-if [ -f "$TMPDIR/$service.cleared" ]; then
-  echo "(@ao [], @ao [])"
-else
-  echo "([objectpath '/example/item'], @ao [])"
-fi`,
-    "secret-tool": `[ "$1" = clear ] && [ "$2" = service ] || exit 2
-printf '%s\\n' "$3" >> "$TEST_CREDENTIALS"
-: > "$TMPDIR/$3.cleared"`,
+    swift: `shift
+if [ -n "$TEST_PREPARE_LINK" ]; then ln -s "$TEST_LINK_TARGET" "$TEST_PREPARE_LINK" || exit 2; fi
+: > "$TMPDIR/keyring-prepared"
+printf 'ready\\n'
+IFS= read -r step || exit 0
+[ "$step" = 'clear credentials' ] || exit 2
+printf '%s\\n' "$@" >> "$TEST_CREDENTIALS"
+printf 'credentials cleared\\n'
+IFS= read -r step || exit 0
+[ "$step" = 'clear preferences' ] || exit 2
+: > "$TMPDIR/preferences-cleared"
+printf 'preferences cleared\\n'`,
+    gdbus: `exec python3 - "$@" <<'PY'
+import os, sys
+from pathlib import Path
+
+root = Path(os.environ["TMPDIR"])
+destination, path, method = sys.argv[4], sys.argv[6], sys.argv[8]
+if method == "org.freedesktop.DBus.StartServiceByName":
+    print("(uint32 1,)")
+elif method == "org.freedesktop.DBus.GetNameOwner":
+    print("(':1.42',)")
+elif destination != ":1.42":
+    sys.exit(2)
+elif method == "org.freedesktop.Secret.Service.SearchItems":
+    service = sys.argv[9][len("{'service': '"):-len("'}")]
+    (root / "keyring-prepared").touch()
+    paths = [f"'/example/{service.replace('.', '_')}/{account}'"
+             for account in ("current", "legacy") if (root / f"{service}.{account}").exists()]
+    items = "[objectpath " + ", ".join(paths) + "]" if paths else "@ao []"
+    if os.environ.get("TEST_LOCKED_SERVICE") == service:
+        print(f"(@ao [], {items})")
+    else:
+        print(f"({items}, @ao [])")
+elif method == "org.freedesktop.Secret.Item.Delete":
+    _, _, key, account = path.split("/")
+    service = key.replace("_", ".")
+    if os.environ.get("TEST_DELETE_PROMPT") == service:
+        print("(objectpath '/example/prompt',)")
+    else:
+        (root / f"{service}.{account}").unlink()
+        with open(os.environ["TEST_CREDENTIALS"], "a") as log:
+            print(service, file=log)
+        print("(objectpath '/',)")
+else:
+    sys.exit(2)
+PY`,
   };
   for (const [name, body] of Object.entries(commands)) {
     writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
@@ -99,11 +174,28 @@ printf '%s\\n' "$3" >> "$TEST_CREDENTIALS"
   const files = Object.fromEntries(
     profiles.map((p) => [p, profileFiles(home, os, p, config).map(seed)]),
   );
-  const providers = [
+  const protectedFiles = [
     ".claude/projects/example/session.jsonl",
     ".codex/sessions/example.jsonl",
     ".local/share/opencode/opencode.db",
   ].map((name) => seed(join(home, name)));
+  if (os === "Linux") {
+    protectedFiles.push(seed(join(config, "autostart/antiburn.desktop")));
+  }
+  function credentialFiles(profile) {
+    const id = identifiers[profile];
+    return [id, `${id}.typesafe`].flatMap((service) =>
+      ["current", "legacy"].map((account) =>
+        join(root, `${service}.${account}`),
+      ),
+    );
+  }
+  if (os === "Linux") {
+    for (const path of profiles.flatMap(credentialFiles)) {
+      seed(path);
+    }
+    protectedFiles.push(seed(join(root, `${identifiers.dev}.other.current`)));
+  }
 
   function run(args, answer = `reset ${args[0] ?? "dev"}`, env = {}) {
     // Give Bash terminal input without attaching it to the developer's terminal.
@@ -134,12 +226,20 @@ sys.exit(result.returncode)`;
   }
 
   function preserved(paths) {
-    for (const path of [...paths, ...providers]) {
+    for (const path of [...paths, ...protectedFiles]) {
       assert.equal(readFileSync(path, "utf8"), path);
     }
   }
 
-  return { credentials, files, home, preserved, run };
+  return {
+    credentialFiles,
+    credentials,
+    files,
+    home,
+    preferences: join(root, "preferences-cleared"),
+    preserved,
+    run,
+  };
 }
 
 for (const os of ["Linux", "Darwin"]) {
@@ -149,17 +249,31 @@ for (const os of ["Linux", "Darwin"]) {
     ["release", ["release"], "release"],
   ]) {
     test(`${os}: ${label} clears only the ${profile} profile`, (t) => {
-      const { credentials, files, preserved, run } = setup(t, os);
+      const {
+        credentialFiles,
+        credentials,
+        files,
+        preferences,
+        preserved,
+        run,
+      } = setup(t, os);
+      const other = profile === "dev" ? "release" : "dev";
       const result = run(args);
       assert.equal(result.status, 0, result.output);
       for (const file of files[profile]) {
         assert.equal(existsSync(file), false, file);
       }
-      preserved(files[profile === "dev" ? "release" : "dev"]);
-      const log = readFileSync(credentials, "utf8");
-      const ids = log.match(/ai\.antiburn\.desktop(?:\.[a-z]+)*/g) ?? [];
-      const id = `ai.antiburn.desktop${profile === "dev" ? ".debug" : ""}`;
-      assert.deepEqual(new Set(ids), new Set([id, `${id}.typesafe`]));
+      preserved(files[other]);
+      const cleared = readFileSync(credentials, "utf8").trim().split("\n");
+      const id = identifiers[profile];
+      if (os === "Linux") {
+        assert.deepEqual(cleared, [id, id, `${id}.typesafe`, `${id}.typesafe`]);
+        assert.equal(credentialFiles(profile).some(existsSync), false);
+        preserved(credentialFiles(other));
+      } else {
+        assert.deepEqual(cleared, [id, `${id}.typesafe`]);
+        assert.equal(existsSync(preferences), true);
+      }
     });
   }
 }
@@ -191,7 +305,10 @@ for (const protection of ["symbolic link", "open reader"]) {
     const readerDir = protection === "open reader" ? cache : "";
     const result = run(["dev"], "reset dev", { TEST_READER_DIR: readerDir });
     assert.notEqual(result.status, 0, result.output);
-    assert.match(result.output, readerDir ? /storage readers/i : /symbolic link/i);
+    assert.match(
+      result.output,
+      readerDir ? /storage readers/i : /symbolic link/i,
+    );
     preserved([...files.dev, ...files.release]);
     assert.equal(readFileSync(credentials, "utf8"), "");
   });
@@ -205,7 +322,11 @@ for (const variable of ["XDG_CACHE_HOME", "CODEX_HOME"]) {
       ? join(home, ".codex/sessions/nested-cache")
       : join(dirname(files.dev[0]), "codex-home");
     const canary = seed(
-      join(root, cacheInsideProvider ? "ai.antiburn.desktop.debug" : "sessions", "example"),
+      join(
+        root,
+        cacheInsideProvider ? "ai.antiburn.desktop.debug" : "sessions",
+        "example",
+      ),
     );
     const result = run(["dev"], "reset dev", { [variable]: root });
     assert.notEqual(result.status, 0, result.output);
@@ -213,6 +334,237 @@ for (const variable of ["XDG_CACHE_HOME", "CODEX_HOME"]) {
     assert.equal(readFileSync(credentials, "utf8"), "");
   });
 }
+
+for (const variable of ["XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"]) {
+  test(`${variable} under the debug logs protects the release profile`, (t) => {
+    const { credentials, files, preserved, run } = setup(t, "Linux");
+    const logs = dirname(files.dev[3]);
+    const other = seed(join(logs, identifiers.release, "release data"));
+    const result = run(["dev"], "reset dev", { [variable]: logs });
+    assert.equal(result.status, 1, result.output);
+    assert.match(result.output, /overlaps.*other profile storage/);
+    preserved([...files.dev, ...files.release, other]);
+    assert.equal(readFileSync(credentials, "utf8"), "");
+  });
+}
+
+test("debug reset leaves a bare cargo run database under the release identity", (t) => {
+  const { files, preserved, run } = setup(t, "Linux");
+  const database = seed(
+    join(dirname(files.release[0]), `${logNames.dev}.sqlite3`),
+  );
+  const result = run(["dev"]);
+  assert.equal(result.status, 0, result.output);
+  preserved([...files.release, database]);
+});
+
+test("macOS protects a release data directory that links into debug storage", (t) => {
+  const { credentials, files, home, preserved, run } = setup(t, "Darwin");
+  const release = dirname(files.release[0]);
+  const dev = dirname(files.dev[0]);
+  const outside = join(home, "original release data");
+  renameSync(release, outside);
+  symlinkSync(dev, release);
+  const database = seed(join(dev, basename(files.release[0])));
+  const result = run(["dev"]);
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, /overlaps.*other profile storage/);
+  preserved([...files.dev, ...files.release.slice(1), database]);
+  assert.equal(readFileSync(credentials, "utf8"), "");
+});
+
+test("Linux resolves a linked HOME ancestor and its XDG prefix", (t) => {
+  const { files, home, preserved, run } = setup(t, "Linux");
+  const alias = join(dirname(home), "linked homes");
+  symlinkSync(dirname(home), alias);
+  const linkedHome = join(alias, basename(home));
+  const result = run(["dev"], "reset dev", {
+    HOME: linkedHome,
+    XDG_CONFIG_HOME: join(linkedHome, "xdg config"),
+  });
+  assert.equal(result.status, 0, result.output);
+  assert.equal(files.dev.some(existsSync), false);
+  preserved(files.release);
+});
+
+test("a symbolic link at HOME itself stops the reset", (t) => {
+  const { credentials, files, home, preserved, run } = setup(t, "Linux");
+  const alias = join(dirname(home), "linked home");
+  symlinkSync(home, alias);
+  const result = run(["dev"], "reset dev", { HOME: alias });
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, /HOME itself must not be a symbolic link/);
+  preserved([...files.dev, ...files.release]);
+  assert.equal(readFileSync(credentials, "utf8"), "");
+});
+
+const fuseWarnings = [
+  "lsof: WARNING: can't stat() fuse.gvfsd-fuse file system /run/user/1000/gvfs",
+  "      Output information may be incomplete.",
+  "lsof: WARNING: can't stat() fuse.portal file system /run/user/1000/doc",
+  "      Output information may be incomplete.",
+].join("\n");
+
+test("Linux ignores only unrelated lsof desktop mount warnings", (t) => {
+  const { files, preserved, run } = setup(t, "Linux");
+  const result = run(["dev"], "reset dev", { TEST_LSOF_WARNING: fuseWarnings });
+  assert.equal(result.status, 0, result.output);
+  assert.equal(files.dev.some(existsSync), false);
+  preserved(files.release);
+});
+
+test("an lsof access error still stops the reset alongside mount warnings", (t) => {
+  const { credentials, files, preserved, run } = setup(t, "Linux");
+  const result = run(["dev"], "reset dev", {
+    TEST_LSOF_WARNING: `${fuseWarnings}\nlsof: can't open ${dirname(files.dev[0])}`,
+  });
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, /Could not check .* with lsof/);
+  preserved([...files.dev, ...files.release]);
+  assert.equal(readFileSync(credentials, "utf8"), "");
+});
+
+test("a running antiburn process stops reset even without an open file", (t) => {
+  const { credentials, files, preserved, run } = setup(t, "Linux");
+  const result = run(["dev"], "reset dev", { TEST_ANTIBURN_RUNNING: "1" });
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, /Quit both Antiburn Desktop profiles.*CLI/);
+  preserved([...files.dev, ...files.release]);
+  assert.equal(readFileSync(credentials, "utf8"), "");
+});
+
+for (const os of ["Darwin", "Linux"]) {
+  test(`${os}: a reader that appears during keyring preparation prevents both deletions`, (t) => {
+    const { credentials, files, preferences, preserved, run } = setup(t, os);
+    const result = run(["dev"], "reset dev", {
+      TEST_LATE_READER_DIR: dirname(files.dev[0]),
+    });
+    assert.equal(result.status, 1, result.output);
+    assert.match(result.output, /storage readers/);
+    assert.doesNotMatch(result.output, /Reset incomplete/);
+    preserved([...files.dev, ...files.release]);
+    assert.equal(readFileSync(credentials, "utf8"), "");
+    assert.equal(existsSync(preferences), false);
+  });
+}
+
+test("the check after Keychain unlock finds a new linked target", (t) => {
+  const { credentials, files, home, preserved, run } = setup(t, "Darwin");
+  const caches = dirname(files.dev[1]);
+  const outside = join(home, "outside selected profile");
+  renameSync(caches, outside);
+  const result = run(["dev"], "reset dev", {
+    TEST_PREPARE_LINK: caches,
+    TEST_LINK_TARGET: outside,
+  });
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, /symbolic link/);
+  preserved([...files.dev, ...files.release]);
+  assert.equal(readFileSync(credentials, "utf8"), "");
+});
+
+test("a locked Linux credential stops before clearing either service", (t) => {
+  const { credentialFiles, credentials, files, preserved, run } = setup(
+    t,
+    "Linux",
+  );
+  const result = run(["dev"], "reset dev", {
+    TEST_LOCKED_SERVICE: `${identifiers.dev}.typesafe`,
+  });
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, /Unlock the Desktop keyring/);
+  preserved([...files.dev, ...files.release, ...credentialFiles("dev")]);
+  assert.equal(readFileSync(credentials, "utf8"), "");
+});
+
+test("Linux does not invoke a credential deletion prompt", (t) => {
+  const { credentials, files, preserved, run } = setup(t, "Linux");
+  const id = identifiers.dev;
+  const result = run(["dev"], "reset dev", {
+    TEST_DELETE_PROMPT: `${id}.typesafe`,
+  });
+  assert.equal(result.status, 1, result.output);
+  assert.match(
+    result.output,
+    /Secret Service needs confirmation to delete a credential for .*\.typesafe/,
+  );
+  assert.match(
+    result.output,
+    /Some selected Desktop credentials may have been removed/,
+  );
+  assert.match(result.output, /No Desktop files were removed/);
+  assert.match(result.output, /rerun scripts\/reset.sh dev/);
+  preserved([...files.dev, ...files.release]);
+  assert.equal(readFileSync(credentials, "utf8"), `${id}\n${id}\n`);
+});
+
+test("a reader that opens a later target stops removal and reports progress", (t) => {
+  const { files, preferences, preserved, run } = setup(t, "Darwin");
+  const result = run(["dev"], "reset dev", {
+    TEST_FIRST_FILE: files.dev[0],
+    TEST_READER_DURING_REMOVAL: dirname(files.dev[1]),
+  });
+  assert.equal(result.status, 1, result.output);
+  assert.match(
+    result.output,
+    /Close Antiburn and other Desktop storage readers before resetting\./,
+  );
+  assert.match(
+    result.output,
+    /Reset incomplete\. Selected Desktop credentials were cleared\./,
+  );
+  assert.match(
+    result.output,
+    /Deleted: ~\/Library\/Application Support\/ai\.antiburn\.desktop\.debug\./,
+  );
+  assert.match(result.output, /The macOS preferences cleanup did not run\./);
+  assert.match(
+    result.output,
+    /Fix the reported problem, then rerun scripts\/reset\.sh dev\./,
+  );
+  assert.doesNotMatch(result.output, /Start the dev app/);
+  assert.equal(existsSync(files.dev[0]), false);
+  assert.equal(existsSync(preferences), false);
+  preserved([...files.dev.slice(1), ...files.release]);
+});
+
+test(
+  "a failed unlink reports cleared credentials, deleted targets and the incomplete target",
+  { skip: process.getuid?.() === 0 && "root bypasses directory permissions" },
+  (t) => {
+    const { files, preferences, preserved, run } = setup(t, "Darwin");
+    const cache = dirname(files.dev[1]);
+    chmodSync(cache, 0o500);
+    let result;
+    try {
+      result = run(["dev"]);
+    } finally {
+      chmodSync(cache, 0o700);
+    }
+    assert.equal(result.status, 1, result.output);
+    assert.match(
+      result.output,
+      /Could not remove ~\/Library\/Caches\/.* \(EACCES\)/,
+    );
+    assert.match(
+      result.output,
+      /Reset incomplete\. Selected Desktop credentials were cleared\./,
+    );
+    assert.match(result.output, /Deleted: ~\/Library\/Application Support\//);
+    assert.match(
+      result.output,
+      /Some files in ~\/Library\/Caches\/.* may already be gone\./,
+    );
+    assert.match(result.output, /The macOS preferences cleanup did not run\./);
+    assert.match(
+      result.output,
+      /Fix the reported problem, then rerun scripts\/reset\.sh dev\./,
+    );
+    assert.equal(existsSync(files.dev[0]), false);
+    assert.equal(existsSync(preferences), false);
+    preserved([...files.dev.slice(1), ...files.release]);
+  },
+);
 
 test(
   "macOS reports protected Cookies and resets the other selected files",
