@@ -41,6 +41,17 @@ export type CloudSourceKind =
   | "pi_jsonl"
   | "cursor_cli_agent_jsonl"
   | "cursor_ide_composer"
+/** The agent slug for each source kind. Every source kind must have an entry. */
+const cloudSourceAgents: Record<CloudSourceKind, string> = {
+  claude_jsonl: "claude-code",
+  opencode_sqlite_v2: "opencode",
+  codex_jsonl: "codex",
+  pi_jsonl: "pi",
+  cursor_cli_agent_jsonl: "cursor",
+  cursor_ide_composer: "cursor",
+}
+/** Agent slugs whose sessions Cloud can capture. */
+export const cloudCaptureAgents: ReadonlySet<string> = new Set(Object.values(cloudSourceAgents))
 /** Renderer display data from desktop project/CWD evidence, not a provider source.
  * Desktop code owns grouping, path identity, distinct-session counts, and worktree
  * membership. Include all current path members, including external worktrees and

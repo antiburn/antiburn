@@ -15,6 +15,7 @@ import {
   type SyncResult,
 } from "../lib/cloud"
 import { personalCloudDestination } from "../lib/cloudDestination"
+import { NATIVE_ENVIRONMENT_KEY } from "../lib/presentation/localIdentity"
 import type { LocalToolsStatus } from "../lib/ipcPayloads"
 import { canRetryTeamUploads } from "./cloudTeamRetry"
 
@@ -801,7 +802,7 @@ export function hasSavedProjectPermission(
   policy: SavedProjectBindings | null | undefined,
   exact: boolean,
 ) {
-  if (group?.environment !== "native" || !policy) return false
+  if (group?.environment !== NATIVE_ENVIRONMENT_KEY || !policy) return false
   if (group.repositoryWide) return policy.repositoryGroupIds?.includes(group.id) === true
   return savedExactProjects(policy).some((project) =>
     [group.path, ...group.folderPaths].some(
@@ -872,7 +873,7 @@ export function projectViewGroups(
       ...(group.cloneCount !== undefined && { cloneCount: group.cloneCount }),
       ...(group.githubOrganization && { githubOrganization: group.githubOrganization }),
       ...(group.environment &&
-        group.environment !== "native" && {
+        group.environment !== NATIVE_ENVIRONMENT_KEY && {
           environment: group.environment,
         }),
       isRepository: group.isRepository ?? !!group.repositoryWide,

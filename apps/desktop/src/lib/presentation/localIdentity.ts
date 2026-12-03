@@ -42,6 +42,11 @@ export function environmentKey(
     : NATIVE_ENVIRONMENT_KEY
 }
 
+/** Give the WSL distribution key from an environment key, or undefined for other environments. */
+export function wslDistroKey(environment?: string | null): string | undefined {
+  return environment?.startsWith("wsl:") ? environment.slice(4) : undefined
+}
+
 /** True when two environments are the same, ignoring ASCII distribution-name case. */
 export function sameEnvironment(a?: string | null, b?: string | null): boolean {
   return environmentKey(a) === environmentKey(b)
