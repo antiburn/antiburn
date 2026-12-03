@@ -356,8 +356,10 @@ cargo nextest run --manifest-path apps/desktop/src-tauri/Cargo.toml --lib --run-
 ```
 
 The test installs the previous payload, upgrades it to the current payload,
-and repeats Repair. It opens a new Bash shell for each step and checks the
-release and debug command names in separate temporary homes.
+and repeats Repair. At each step a new Bash shell compares the installed command
+with the staged executable before running it. This detects stale binaries even
+when both payloads have the same CLI version. The test checks the release and
+debug command names in separate temporary homes.
 
 The ignored runtime test
 `native_payload_installs_repairs_and_runs_after_bundle_removal` can run
