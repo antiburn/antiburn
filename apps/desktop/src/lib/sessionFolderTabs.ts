@@ -3,7 +3,11 @@
  * A suggestion is not a choice. Callers get consent (Sync now) before they save.
  */
 import { cloudCaptureAgents, type CloudProjectGroup, type CloudWorkspace } from "./cloud"
-import { environmentKey, wslDistroKey } from "./presentation/localIdentity"
+import {
+  environmentKey,
+  NATIVE_ENVIRONMENT_KEY,
+  wslDistroKey,
+} from "./presentation/localIdentity"
 import type { LocalRepositoryItem } from "./types/repository"
 
 /** The tab kinds. Local reads sessions on this Mac. The other kinds upload. */
@@ -215,7 +219,14 @@ function localRowKey(item: LocalRepositoryItem) {
 
 /** Merge local clones by repository identity, so one repository is one row. */
 function localTab(sources: SessionFolderSources): SessionsTabFolders {
-  const groupByPath = new Map(sources.groups.map((group) => [group.path, group]))
+  // Local rows with a group are native. Ignore WSL and SSH groups at the same path.
+  const groupByPath = new Map(
+    sources.groups
+      .filter(
+        (group) => (group.environment ?? NATIVE_ENVIRONMENT_KEY) === NATIVE_ENVIRONMENT_KEY,
+      )
+      .map((group) => [group.path, group]),
+  )
   const rows = new Map<string, LocalRepositoryItem[]>()
   for (const item of sources.local) {
     if (!sources.includeNonRepoFolders && item.isRepository === false) continue
@@ -275,6 +286,12 @@ function suggests(tab: SessionsTab, group: CloudProjectGroup, login: string | un
   return !group.githubOrganization || sameOwner(group.githubOrganization, login)
 }
 
+/** False when the group has a GitHub owner other than the tab's owner. */
+function ownerFits(tab: SessionsTab, group: CloudProjectGroup, login: string | undefined) {
+  const owner = tab.kind === "team" ? tab.workspace?.githubOrganization : login
+  return !group.githubOrganization || sameOwner(group.githubOrganization, owner)
+}
+
 function missingEntry(rule: SavedSessionFolder): SessionFolderEntry {
   return {
     key: `saved:${rule.destination}:${rule.path}`,
@@ -321,7 +338,11 @@ function cloudTab(tab: SessionsTab, sources: SessionFolderSources): SessionsTabF
     if (cloudGroupEligible(group)) {
       if (suggests(tab, group, sources.login))
         suggested.push(groupEntry(group, [], false, distroLabel))
-    } else if (sources.discoveryComplete && (group.sessionCount ?? 0) > 0) {
+    } else if (
+      sources.discoveryComplete &&
+      (group.sessionCount ?? 0) > 0 &&
+      ownerFits(tab, group, sources.login)
+    ) {
       cantSync.push({
         entry: groupEntry(group, [], false, distroLabel),
         reason: cantSyncReason(group, distroLabel),

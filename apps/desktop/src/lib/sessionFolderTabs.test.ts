@@ -161,6 +161,27 @@ describe("Local tab", () => {
     })
   })
 
+  it("matches native rows only to native Cloud groups at the same path", () => {
+    const result = sessionsTabFolders(
+      local,
+      sources({
+        local: [repo("app")],
+        groups: [
+          group("native-app", { path: "/code/app", memberPaths: ["/code/app", "/wt/native"] }),
+          group("ssh-app", {
+            path: "/code/app",
+            environment: "ssh:box",
+            memberPaths: ["/code/app", "/wt/ssh"],
+          }),
+        ],
+      }),
+    )
+    expect(result.chosen[0]).toMatchObject({
+      groupId: "native-app",
+      worktreePaths: ["/wt/native"],
+    })
+  })
+
   it("shows a repository with no clone on this Mac as missing", () => {
     const result = sessionsTabFolders(
       local,
@@ -326,6 +347,24 @@ describe("Team tab", () => {
         reason: { kind: "wsl", distro: "Ubuntu" },
       }),
     ])
+  })
+
+  it("leaves another owner's folders out of the can't-sync list", () => {
+    const groups = [
+      group("theirs", { captureSupported: false, githubOrganization: "OtherCo" }),
+      group("ours", { captureSupported: false, githubOrganization: "acmeco" }),
+      group("unowned", { captureSupported: false }),
+    ]
+    expect(
+      names(sessionsTabFolders(team, sources({ groups })).cantSync.map(({ entry }) => entry)),
+    ).toEqual(["ours", "unowned"])
+    expect(
+      names(
+        sessionsTabFolders(tabFor("personal"), sources({ groups })).cantSync.map(
+          ({ entry }) => entry,
+        ),
+      ),
+    ).toEqual(["unowned"])
   })
 
   it("leaves folders with no sessions out of the can't-sync list", () => {
