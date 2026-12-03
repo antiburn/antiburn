@@ -784,15 +784,15 @@ fn preserves_projected_sections_and_semantic_numbers() {
 #[test]
 fn reads_a_document_at_the_wire_size_limit() {
     let mut content = "\u{7f}".repeat(14 * 1024 * 1024);
-    content.push('\u{2028}');
+    content.push_str("\u{2028}\u{e0061}");
     let padding = DOCUMENT_BYTES - document(SESSION, "").to_string().len() - content.len();
     content.push_str(&"x".repeat(padding));
     let body = document(SESSION, &content).to_string();
     assert_eq!(body.len(), DOCUMENT_BYTES);
     let args = ["get", SESSION, "--source", "cloud"];
-    for (json, escaped_del, escaped_separator) in [
-        (true, "\\u007f", "\\u2028"),
-        (false, "\\u{7f}", "\\u{2028}"),
+    for (json, escaped_del, escaped_separator, escaped_tag) in [
+        (true, r"\u007f", r"\u2028", r"\udb40\udc61"),
+        (false, r"\u{7f}", r"\u{2028}", r"\u{e0061}"),
     ] {
         let (origin, server) = serve(http("200 OK", &body));
         let fixture = Fixture::new(&origin);
@@ -811,7 +811,8 @@ fn reads_a_document_at_the_wire_size_limit() {
         let stdout = std::str::from_utf8(&output.stdout).unwrap();
         assert!(stdout.contains(escaped_del));
         assert!(stdout.contains(escaped_separator));
-        assert!(!stdout.contains(['\u{7f}', '\u{2028}']));
+        assert!(stdout.contains(escaped_tag));
+        assert!(!stdout.contains(['\u{7f}', '\u{2028}', '\u{e0061}']));
         if json {
             let decoded = read_success(output);
             assert_eq!(
