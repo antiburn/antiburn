@@ -54,6 +54,20 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+it("reads the current account when the sign-out command fails", async () => {
+  const { port } = fixture(signedIn)
+  port.signOut = vi.fn().mockRejectedValue(new Error("command failed"))
+  const session = new CloudSession(port)
+  const stop = session.subscribe(vi.fn())
+  await settle()
+  await session.signOut()
+  expect(session.getSnapshot().cloud).toMatchObject({
+    identity: signedIn.identity,
+    status: "signed_in",
+  })
+  stop()
+})
+
 it("shows marketing by default and never polls the browser or infers authentication", async () => {
   vi.useFakeTimers()
   const { port, ongoing } = fixture()

@@ -1904,6 +1904,25 @@ fn cloud_logout_keyring_delete_failure_cannot_restore_an_account() {
 }
 
 #[test]
+fn explicit_sign_out_reclaims_a_credential_after_state_loss() {
+    for damage in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.sign_in();
+        let path = fixture.directory.path().join("cloud/auth/state.json");
+        if damage {
+            std::fs::write(path, b"damaged").unwrap();
+        } else {
+            std::fs::remove_file(path).unwrap();
+        }
+        let proof = fixture.engine.sign_out().unwrap().unwrap();
+        fixture.engine.revoke_in_background(proof);
+        fixture.engine.wait_remote_logout();
+        assert!(fixture.vault.read().unwrap().is_none());
+        assert_eq!(fixture.transport.revocations.load(Ordering::Acquire), 1);
+    }
+}
+
+#[test]
 fn future_state_is_never_replaced_even_by_explicit_sign_out() {
     let mut fixture = Fixture::new();
     fixture.sign_in();

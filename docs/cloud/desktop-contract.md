@@ -302,7 +302,9 @@ proof. If both the state write and credential removal fail, Desktop reports a
 storage failure. An old credential left in a locked keyring cannot restore
 access after a successful commit. On startup or repeated sign-out, Desktop uses
 the closed generation to identify and remove that exact credential after the
-keyring unlocks. A newer credential stays intact.
+keyring unlocks. A newer credential stays intact. If state is missing or damaged,
+explicit sign-out uses the credential for this profile, issuer, and resource to
+identify the generation to close. An unknown state version still blocks cleanup.
 Desktop tries to revoke available proofs at their original service. Offline
 sign-out cannot confirm revocation. Check active devices in Cloud Settings to
 revoke a grant. No remote response or local reset is required to reconnect.

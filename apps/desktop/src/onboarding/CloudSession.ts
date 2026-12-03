@@ -824,8 +824,14 @@ export class CloudSession {
       return consistent && value.status !== "credential_failed"
     } catch (error) {
       if (this.active && generation === this.generation) {
-        if (action === "sign_out" && this.revision === revision)
-          this.receive({ ...this.snapshot.cloud, status: "credential_failed" })
+        if (action === "sign_out" && this.revision === revision) {
+          const account = await this.port.read().catch(() => null)
+          if (!this.active || generation !== this.generation) return false
+          if (this.revision === revision) {
+            this.closingGrant = undefined
+            this.receive(account ?? { ...this.snapshot.cloud, status: "credential_failed" })
+          }
+        }
         this.publish({ error: failureMessage(error) })
       }
       return false

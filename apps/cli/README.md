@@ -183,7 +183,8 @@ choose **Update device access**, then retry. Settings shows one update for all
 actions missing from this release. Canceling leaves your current connection in place. The CLI
 does not ask for a separate key or store a credential. Use a matching Desktop build that
 provides a read-only token. If Cloud is disabled, the app is closed,
-or the device is not connected, search uses only the local index. Pass
+or the device is not connected, search uses only the local index. If Desktop is
+connected but cannot issue a token, search reports the error. Pass
 `--source local` to keep any search query on the device.
 `get` reads a local document unless you pass `--source cloud`.
 

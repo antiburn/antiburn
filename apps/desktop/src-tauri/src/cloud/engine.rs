@@ -883,15 +883,17 @@ impl Engine {
         }
         let (sender, receiver) = sync_channel(0);
         tauri::async_runtime::spawn_blocking(move || {
-            let _permit = permit;
             let result = request(transport.as_ref());
-            if let Err(std::sync::mpsc::SendError(Ok(value))) = sender.send(result) {
+            if let Err(std::sync::mpsc::SendError((Ok(value), _permit))) =
+                sender.send((result, permit))
+            {
                 abandoned(transport.as_ref(), value);
             }
         });
         loop {
             match receiver.recv_timeout(std::time::Duration::from_millis(25)) {
-                Ok(result) => return result,
+                // Release the exchange permit before the next verification request.
+                Ok((result, _permit)) => return result,
                 Err(RecvTimeoutError::Timeout) if current() => (),
                 Err(RecvTimeoutError::Timeout) => return Err(Failure::Cancelled),
                 Err(RecvTimeoutError::Disconnected) => return Err(Failure::Unavailable),
@@ -1256,7 +1258,9 @@ impl Engine {
         }
         let mut logout = None;
         if self
-            .remove_matching_credential(&closed, &mut logout)
+            .vault
+            .read()
+            .and_then(|saved| self.remove_matching_credential(saved, &closed, &mut logout))
             .is_ok()
         {
             self.reclaimed_epoch = Some(closed.epoch);
@@ -1268,10 +1272,11 @@ impl Engine {
 
     fn remove_matching_credential(
         &self,
+        saved: Option<Credential>,
         record: &Record,
         logout: &mut Option<RemoteLogout>,
     ) -> Result<(), Failure> {
-        if let Some(credential) = self.vault.read()?
+        if let Some(credential) = saved
             && self.owns_credential(&credential)
             && (record.closes(&credential.epoch)
                 || credential
@@ -1297,15 +1302,32 @@ impl Engine {
         self.sign_out_marker_failed = true;
         self.status = AuthStatus::CredentialFailed;
         let mut guard = self.state.lock()?;
-        let previous = guard.read_for_sign_out()?;
+        let mut previous = guard.read_for_sign_out()?;
+        let saved = self.vault.read();
+        let unknown_credential = previous.phase == Phase::SignedOut
+            && !previous.epoch.starts_with("closed-")
+            && saved.is_err();
+        // After state loss, bind cleanup to the credential under the profile lock.
+        // A repeated sign-out must keep an existing closed generation's fence.
+        if !previous.epoch.starts_with("closed-")
+            && let Ok(Some(saved)) = &saved
+            && self.owns_credential(saved)
+        {
+            previous.epoch.clone_from(&saved.epoch);
+            previous.phase = Phase::Active;
+        }
         let closure = previous.closed()?;
         let closed = guard.write(&closure);
         let mut logout = None;
-        let removed = self.remove_matching_credential(&closure, &mut logout);
+        let removed =
+            saved.and_then(|saved| self.remove_matching_credential(saved, &closure, &mut logout));
         if removed.is_ok() {
             self.reclaimed_epoch = Some(closure.epoch);
         }
         self.sign_out_marker_failed = closed.is_err();
+        if unknown_credential {
+            return Err(Failure::CredentialFailed);
+        }
         if let Err(error) = closed.map(|_| ()).or(removed) {
             if let Some(proof) = logout {
                 self.revoke_in_background(proof);
