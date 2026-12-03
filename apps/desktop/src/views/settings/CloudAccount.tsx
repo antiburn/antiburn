@@ -41,6 +41,7 @@ import {
 } from "../../onboarding/CloudOnboardingFolders"
 import {
   confirmationContextKey,
+  displayedProjectConfirmationKey,
   folderSaveRecovery,
   matchesUploadPolicy,
   uploadPolicy,
@@ -598,7 +599,7 @@ function CloudProjectsAccount({
   const [folderMove, setFolderMove] = useState<{
     accountId: string
     groupId: string
-    confirmationKey: CloudProjectGroup["confirmationKey"]
+    confirmationKey: string | undefined
     from: string
     to: string | undefined
     sourceRevision: string
@@ -690,7 +691,7 @@ function CloudProjectsAccount({
     (group) =>
       folderMove?.accountId === identity.id &&
       folderMove.groupId === group.id &&
-      folderMove.confirmationKey === group.confirmationKey &&
+      folderMove.confirmationKey === displayedProjectConfirmationKey(group) &&
       !group.discoveryStale &&
       group.groupingComplete !== false &&
       projects.workspaces?.some(({ id }) => id === folderMove.from),
@@ -1187,7 +1188,7 @@ function CloudProjectsAccount({
           !current.projects?.groups.some(
             (group) =>
               group.id === move.groupId &&
-              group.confirmationKey === move.confirmationKey &&
+              displayedProjectConfirmationKey(group) === move.confirmationKey &&
               !group.discoveryStale,
           ) ||
           !savedMoveChange(move.groupId, move.from, false) ||
@@ -1425,7 +1426,8 @@ function CloudProjectsAccount({
                                         : {
                                             accountId: identity.id,
                                             groupId: group.id,
-                                            confirmationKey: group.confirmationKey,
+                                            confirmationKey:
+                                              displayedProjectConfirmationKey(group),
                                             from: savedDestination,
                                             to,
                                             sourceRevision,

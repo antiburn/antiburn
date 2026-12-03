@@ -23,7 +23,11 @@ import { CloudProjectFolders } from "./CloudOnboardingFolders"
 import { CloudOnboardingLocalTools } from "./CloudOnboardingLocalTools"
 import { changeFolderWithFocus } from "./cloudFolderFocus"
 import { cloudCaptureUnsupported, cloudDiscoveryRetryMessage } from "./cloudProjectScope"
-import { teamFoldersToConfirm } from "./cloudSessionState"
+import {
+  displayedProjectConfirmationKey,
+  displayedProjectHasSavedPermission,
+  teamFoldersToConfirm,
+} from "./cloudSessionState"
 import "./onboarding.css"
 import "../styles/session-rows.css"
 import "./cloud.css"
@@ -178,11 +182,16 @@ export function CloudOnboarding({
   >()
   for (const group of projects?.groups ?? []) {
     const saved: { id: string; label?: string }[] = []
-    if (personalDestination && session.projectHasSavedPermission(group.id, value.ongoing)) {
+    const hasSavedPermission = (policy: typeof value.ongoing) =>
+      session.projectHasSavedPermission(group.id, policy) ||
+      (group.discoveryMissing &&
+        !projects?.scopeInvalid &&
+        displayedProjectHasSavedPermission(group, policy))
+    if (personalDestination && hasSavedPermission(value.ongoing)) {
       saved.push({ id: personalDestination.id, label: "Personal" })
     }
     for (const policy of savedTeamPolicies) {
-      if (policy.destinationId && session.projectHasSavedPermission(group.id, policy))
+      if (policy.destinationId && hasSavedPermission(policy))
         saved.push({
           id: policy.destinationId,
           label: policy.workspaceName ?? "Team workspace",
@@ -215,14 +224,18 @@ export function CloudOnboarding({
   }
   const stagedEdits = new Map(
     Object.entries(folderEdits).filter(([id, { context }]) => {
-      const key = context.projects?.groups.find((group) => group.id === id)?.confirmationKey
+      const key = displayedProjectConfirmationKey(
+        context.projects?.groups.find((group) => group.id === id),
+      )
       return (
         context.cloud.identity?.id === value.cloud.identity?.id &&
         context.cloud.destination?.id === value.cloud.destination?.id &&
         context.cloud.grantId === value.cloud.grantId &&
         context.cloud.grantExpiresAt === value.cloud.grantExpiresAt &&
         !!key &&
-        projects?.groups.some((group) => group.id === id && group.confirmationKey === key)
+        projects?.groups.some(
+          (group) => group.id === id && displayedProjectConfirmationKey(group) === key,
+        )
       )
     }),
   )

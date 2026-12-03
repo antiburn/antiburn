@@ -25,7 +25,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
     : "Design Studio"
   const deferFolders = params.has("deferFolders")
   const pausedFolderCheck = name === "native-preview" && params.has("pausedFolderCheck")
-  const recheckFolderDetails = pausedFolderCheck && params.has("recheckFolderDetails")
+  const recheckFolderId = pausedFolderCheck ? params.get("recheckFolderId") : null
   const folderStability = params.has("folderStability")
   const rollingProgress = params.has("rollingProgress")
   const backgroundProgress = params.has("backgroundProgress")
@@ -171,7 +171,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
             path,
             label: displayLabel,
             folderPaths,
-            ...(recheckFolderDetails && label === "Studio" && { canOpen: true }),
+            ...(displayLabel === recheckFolderId && { canOpen: true }),
             worktreeCount: folderPaths.length - 1,
             agents: ["claude"],
             sessionCount: count,
@@ -546,10 +546,10 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
           if (folderReleasePending) folderReleasePending = false
           else await new Promise<void>((resolve) => pendingFolderReads.add(resolve))
         }
-        const recheckingStudio = folderDetailsCheck === "omit"
+        const omittingRecheckedFolder = folderDetailsCheck === "omit"
         if (folderDetailsCheck === "waiting")
           await new Promise<void>((resolve) => pendingFolderReads.add(resolve))
-        if (recheckingStudio) folderDetailsCheck = "waiting"
+        if (omittingRecheckedFolder) folderDetailsCheck = "waiting"
         const paused = pausedFolderCheck && folderDetailsCheck !== "complete"
         const emptyPage =
           ["folders-empty-partial", "folders-empty-paged"].includes(name) && !after
@@ -559,8 +559,10 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
         return {
           groups: emptyPage
             ? []
-            : hideStudio || recheckingStudio
-              ? groups.filter(({ id }) => id !== "Studio")
+            : hideStudio || omittingRecheckedFolder
+              ? groups.filter(
+                  ({ id }) => id !== (omittingRecheckedFolder ? recheckFolderId : "Studio"),
+                )
               : pagedSettingsFolders
                 ? after
                   ? groups.slice(1)
@@ -791,17 +793,17 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
       const releaseFolders = () => {
         // Keep an early release for the next read. A remount can replace this watcher.
         if (folderWatcher !== releaseFolders) return
-        if (recheckFolderDetails) folderDetailsCheck = "complete"
+        if (recheckFolderId) folderDetailsCheck = "complete"
         if (pendingFolderReads.size === 0) folderReleasePending = true
         releasePendingFolderReads()
       }
       const recheckFolders = () => {
-        if (recheckFolderDetails) folderDetailsCheck = "omit"
+        if (recheckFolderId) folderDetailsCheck = "omit"
         hideStudio = hideGroupedFolderOnRefresh
         refreshFailures = Number(params.get("refreshFailures") ?? 0)
         refreshFolders?.()
       }
-      if (deferFolders || recheckFolderDetails) {
+      if (deferFolders || recheckFolderId) {
         folderWatcher = releaseFolders
         window.addEventListener("cloud-fixture:recheck-folders", recheckFolders)
         window.addEventListener("cloud-fixture:finish-folders", releaseFolders)

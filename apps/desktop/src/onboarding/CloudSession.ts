@@ -30,6 +30,7 @@ import {
   cloudUploadStatusUnknown,
   confirmationContextKey,
   confirmsSavedWrite,
+  displayedProjectConfirmationKey,
   expectedFolderRoute,
   folderSaveError,
   hasSavedProjectPermission,
@@ -1083,12 +1084,14 @@ export class CloudSession {
             teamFoldersToConfirm(view, destination)))
       )
         return
+      const confirmationKey = displayedProjectConfirmationKey(displayed)
       const groups = view.projects?.groups.filter(
         (group) =>
           group.captureSupported &&
           !group.discoveryStale &&
-          (displayed.confirmationKey
-            ? group.id === displayed.id && group.confirmationKey === displayed.confirmationKey
+          (confirmationKey
+            ? group.id === displayed.id &&
+              displayedProjectConfirmationKey(group) === confirmationKey
             : group.path === displayed.path || group.memberPaths.includes(displayed.path)),
       )
       if (groups?.length === 1 && groups[0]) return { context: view, group: groups[0] }

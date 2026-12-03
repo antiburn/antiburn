@@ -10,6 +10,8 @@ import { matchingCloudTeam, sortOnboardingProjectGroups } from "./CloudOnboardin
 import { startProjectScan, type ProjectPages } from "./cloudProjectPages"
 import {
   cloudUploadStatusUnknown,
+  displayedProjectConfirmationKey,
+  displayedProjectHasSavedPermission,
   projectConfirmationKey,
   projectConfirmationMayBeIncomplete,
   projectSelectionKey,
@@ -156,6 +158,7 @@ export class CloudProjectDraft {
       this.observer.sortNewGroups && !provisional && !prior?.scopeInvalid
     const current = new Map(discovered.map((group) => [group.id, group]))
     const discoveredPaths = new Set(discovered.flatMap((group) => group.memberPaths))
+    const savedPolicies = [snapshot.ongoing, ...Object.values(snapshot.teamStatuses ?? {})]
     const retained = (prior?.groups ?? []).flatMap((previous) => {
       if (!previous.captureSupported && !previous.previouslyEligible) return []
       const next = current.get(previous.id)
@@ -167,31 +170,32 @@ export class CloudProjectDraft {
         canKeepOnboardingChoice &&
         previous.confirmation &&
         next?.confirmation &&
-        next.confirmationKey !== previous.confirmationKey &&
+        displayedProjectConfirmationKey(next) !== displayedProjectConfirmationKey(previous) &&
         projectConfirmationMayBeIncomplete(next.confirmation, previous.confirmation)
+      const retainedRow = previous.discoveryMissing ? next : previous
       // Retained paths and keys describe the row the user saw. They cannot grant sync.
       if (
-        (incompleteRead &&
-          !previous.discoveryMissing &&
-          (!next?.captureSupported || missingMembers || proofIncomplete)) ||
-        next?.groupingComplete === false
+        retainedRow &&
+        ((incompleteRead && (!next?.captureSupported || missingMembers || proofIncomplete)) ||
+          next?.groupingComplete === false)
       ) {
         current.delete(previous.id)
         return [
           {
-            ...previous,
+            ...retainedRow,
             captureSupported: false,
             discoveryStale: true,
             previouslyEligible: true,
-            confirmationPending: canKeepOnboardingChoice && !!previous.confirmationKey,
+            confirmationPending: canKeepOnboardingChoice && !!retainedRow.confirmation,
           },
         ]
       }
       if (!next) {
+        if (!this.observer.sortNewGroups || prior?.scopeInvalid) return []
+        const regrouped = previous.memberPaths.some((path) => discoveredPaths.has(path))
         if (
-          !this.observer.sortNewGroups ||
-          prior?.scopeInvalid ||
-          previous.memberPaths.some((path) => discoveredPaths.has(path))
+          regrouped &&
+          !savedPolicies.some((policy) => displayedProjectHasSavedPermission(previous, policy))
         )
           return []
         const missing: CloudProjectGroup = {
@@ -203,7 +207,6 @@ export class CloudProjectDraft {
         }
         delete missing.confirmationPending
         delete missing.confirmation
-        delete missing.confirmationKey
         return [missing]
       }
       if (previous.destinationNeedsReview) next.destinationNeedsReview = true
@@ -236,7 +239,8 @@ export class CloudProjectDraft {
       for (const [id, binding] of this.discoveryChoices) {
         const group = groupsById.get(id)
         if (group?.discoveryStale || (!group && incompleteRead)) continue
-        if (group?.captureSupported && group.confirmationKey === binding) continue
+        if (group?.captureSupported && displayedProjectConfirmationKey(group) === binding)
+          continue
         this.discoveryChoices.delete(id)
         delete this.targets[id]
         if (this.suggestedProjectIds.has(id)) {
@@ -317,7 +321,8 @@ export class CloudProjectDraft {
         continue
       this.choices[group.id] = true
       this.targets[group.id] = team.id
-      if (group.confirmationKey) this.discoveryChoices.set(group.id, group.confirmationKey)
+      const key = displayedProjectConfirmationKey(group)
+      if (key) this.discoveryChoices.set(group.id, key)
       suggested.add(group.id)
     }
     for (const id of previousSuggestions) {
@@ -342,7 +347,7 @@ export class CloudProjectDraft {
         group.discoveryStale ||
         group.confirmationPending ||
         !staged ||
-        group.confirmationKey !== staged
+        displayedProjectConfirmationKey(group) !== staged
       )
     })
   }
@@ -351,7 +356,7 @@ export class CloudProjectDraft {
   select(projects: Projects, id: string, selected: boolean, target?: string, settings = false) {
     const group = projects.groups.find((item) => item.id === id)
     if (!settings) {
-      const key = group?.confirmationKey
+      const key = displayedProjectConfirmationKey(group)
       if (selected && target && key) this.discoveryChoices.set(id, key)
       else this.discoveryChoices.delete(id)
     }

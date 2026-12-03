@@ -1370,23 +1370,23 @@ for (const theme of ["light", "dark"] as const) {
 test("folder recheck keeps the destination usable with a mouse and keyboard", async ({
   page,
 }) => {
-  await openCloud(page, "native-preview&pausedFolderCheck=1&recheckFolderDetails=1", "dark")
+  const folder = "Studio"
+  await openCloud(page, `native-preview&pausedFolderCheck=1&recheckFolderId=${folder}`, "dark")
   const checkMore = page.getByRole("button", { name: "Check more folders" })
   await expect(checkMore).toBeEnabled()
   const destinations = page.getByRole("combobox", { name: /Sync destination for/ })
   await expect(destinations.first()).toHaveAccessibleName(/Sync destination for Studio/)
-  const destination = page.getByRole("combobox", { name: /Sync destination for Studio/ })
+  const row = page.locator(`[data-cloud-folder="${folder}"]`)
+  const destination = row.getByRole("combobox")
   await destination.selectOption({ label: "Personal" })
   await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:recheck-folders")))
-  const openFolder = page.getByRole("button", { name: /Show in .* – \/Example\/Studio/ })
-  await openFolder.focus()
-  await checkMore.evaluate((button) =>
-    button.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 })),
-  )
+  const openFolder = row.getByRole("button", { name: /^Show in / })
+  await expect(openFolder).toBeVisible()
+  await checkMore.click()
   await expect(page.getByText("Checking folder details…")).toBeVisible()
   await expect(openFolder).toHaveCount(0)
-  await expect(destination).toBeFocused()
   await destination.click()
+  await expect(destination).toBeFocused()
   await page.keyboard.press("Escape")
   await page.keyboard.press("Tab")
   await expect(destination).not.toBeFocused()

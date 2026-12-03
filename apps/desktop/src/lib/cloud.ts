@@ -63,6 +63,7 @@ export interface CloudProjectGroup {
   legacyOptOutId?: string
   name: string
   path: string
+  environment?: string
   memberPaths: readonly string[]
   sessionCount: number | null
   worktreeCount: number
@@ -85,10 +86,9 @@ export interface CloudProjectGroup {
   previouslyEligible?: boolean
   /** Keep this destination staged until discovery verifies the previous folder scope. */
   confirmationPending?: boolean
+  /** Freeze this group's exact paths and source bindings, including when unchecked. */
   confirmation?: CloudProjectConfirmation
   destinationNeedsReview?: boolean
-  /** Freeze this group's exact paths and source bindings, including when unchecked. */
-  confirmationKey?: string
 }
 export function cloudFolderLocalOnlyReason(group: CloudProjectGroup) {
   if (

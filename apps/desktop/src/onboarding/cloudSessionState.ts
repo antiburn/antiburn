@@ -765,6 +765,11 @@ export function projectConfirmationKey(
   return JSON.stringify(projectConfirmationFields(group, selections))
 }
 
+/** Derive a key from the scope stored on the displayed row. */
+export function displayedProjectConfirmationKey(group: CloudProjectGroup | undefined) {
+  return group?.confirmation ? JSON.stringify(group.confirmation) : undefined
+}
+
 /** Check whether unread pages can still restore the previous folder scope. */
 export function projectConfirmationMayBeIncomplete(
   current: CloudProjectConfirmation,
@@ -800,7 +805,7 @@ export function projectProofMatches(
         group.captureSupported &&
         !group.discoveryStale &&
         !group.confirmationPending &&
-        group.confirmationKey === key,
+        displayedProjectConfirmationKey(group) === key,
     )
   )
 }
@@ -827,7 +832,12 @@ export function reviewableProjectSelections(
 
 /** Match repository grants by ID and exact folder grants by directory boundary. */
 export function hasSavedProjectPermission(
-  group: DesktopCloudProjectGroup | undefined,
+  group:
+    | Pick<
+        DesktopCloudProjectGroup,
+        "id" | "environment" | "path" | "folderPaths" | "repositoryWide"
+      >
+    | undefined,
   policy: SavedProjectBindings | null | undefined,
   exact: boolean,
 ) {
@@ -841,6 +851,25 @@ export function hasSavedProjectPermission(
           (path.startsWith(`${project.projectPath.replace(/\/+$/, "")}/`) ||
             project.projectPath.startsWith(`${path.replace(/\/+$/, "")}/`))),
     ),
+  )
+}
+
+/** Match saved grants for a retained folder row. */
+export function displayedProjectHasSavedPermission(
+  group: CloudProjectGroup,
+  policy: SavedProjectBindings | null | undefined,
+) {
+  if (group.environment !== "native") return false
+  return hasSavedProjectPermission(
+    {
+      id: group.id,
+      environment: group.environment,
+      path: group.path,
+      folderPaths: [...group.memberPaths],
+      ...(group.repositoryWide && { repositoryWide: true }),
+    },
+    policy,
+    true,
   )
 }
 
@@ -892,11 +921,11 @@ export function projectViewGroups(
 ): CloudProjectGroup[] {
   return groups.map((group) => {
     const selections = supportedProjectSelections(group, sources)
-    const confirmation = projectConfirmationFields(group, selections)
     return {
       id: group.id,
       name: group.label,
       path: group.path,
+      environment: group.environment,
       memberPaths: group.folderPaths,
       ...(group.canOpen && { canOpen: true }),
       worktreeCount: group.worktreeCount,
@@ -910,8 +939,7 @@ export function projectViewGroups(
       sessionCount: group.sessionCount,
       captureSupported: selections.length > 0,
       indexedAgents: group.agents,
-      confirmation,
-      confirmationKey: JSON.stringify(confirmation),
+      confirmation: projectConfirmationFields(group, selections),
     }
   })
 }

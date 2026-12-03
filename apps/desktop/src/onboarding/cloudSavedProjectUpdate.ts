@@ -8,6 +8,7 @@ import type {
 import {
   cloudUploadStatusUnknown,
   confirmsSavedWrite,
+  displayedProjectConfirmationKey,
   expectedFolderRoute,
   matchesUploadPolicy,
   projectProofMatches,
@@ -151,9 +152,9 @@ export function createFolderDestinationChange({
   ) => {
     const scope = scopeFor(context, !destination)
     const group = getGroup(id)
-    const confirmation = context.projects?.groups.find(
-      (group) => group.id === id,
-    )?.confirmationKey
+    const confirmation = displayedProjectConfirmationKey(
+      context.projects?.groups.find((group) => group.id === id),
+    )
     if (!scope || !group || !confirmation) return Promise.resolve(false)
     const routes = savedProjectRoutes(group, context)
     const readRoutes = () => savedProjectRoutes(group, getSnapshot())
@@ -162,7 +163,7 @@ export function createFolderDestinationChange({
       !!getSnapshot().projects?.groups.some(
         (row) =>
           row.id === id &&
-          row.confirmationKey === confirmation &&
+          displayedProjectConfirmationKey(row) === confirmation &&
           (!destination || (row.captureSupported && !row.discoveryStale)),
       )
     const routesMatch = () => sameSavedProjectRoutes(readRoutes(), routes)

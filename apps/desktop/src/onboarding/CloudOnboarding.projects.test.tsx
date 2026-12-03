@@ -1451,7 +1451,9 @@ it.each([
   },
 )
 
-async function prepareFolderRecheck() {
+async function prepareFolderRecheck(
+  saved?: (studio: ReturnType<typeof projectGroup>) => CloudOngoingStatus,
+) {
   const { port, ongoing } = cloudProjectFixture()
   const studio = projectGroup({ canOpen: true })
   const archive = projectGroup({
@@ -1477,6 +1479,7 @@ async function prepareFolderRecheck() {
   const openProjectFolder = vi.fn(async () => {})
   port.ongoing!.openProjectFolder = openProjectFolder
   port.workspaces = vi.fn(async () => [personal, team])
+  if (saved) ongoing.status.mockResolvedValue(saved(studio))
   ongoing.groups.mockResolvedValue(paused)
   const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
   render(
@@ -1678,6 +1681,62 @@ it("replaces the missing row when its path returns under a new group", async () 
   expect(destination).not.toBeInTheDocument()
   expect(screen.queryByText("Folder unavailable for sync")).toBeNull()
   expect(screen.getByText("2 found", { exact: true })).toBeVisible()
+})
+
+it("lets a missing folder stage a choice when it returns without proof during paging", async () => {
+  const { archive, finishRecheck, listing, ongoing, recheck, session, start, studio } =
+    await prepareFolderRecheck()
+  await recheck()
+  await finishRecheck({ ...listing, groups: [archive] })
+  expect(screen.getByText("Folder unavailable for sync")).toBeVisible()
+
+  ongoing.groups.mockResolvedValue({
+    ...listing,
+    groups: [archive, { ...studio, projects: [] }],
+    partial: true,
+  })
+  await act(async () => session.loadProjects())
+  const picker = await screen.findByRole("combobox", { name: /Sync destination for Studio/ })
+  expect(screen.getByText("Folder details need refresh")).toBeVisible()
+  fireEvent.change(picker, { target: { value: team.id } })
+  expect(picker).toHaveValue(team.id)
+  expect(start).toBeDisabled()
+  expect(ongoing.enable).not.toHaveBeenCalled()
+
+  ongoing.groups.mockResolvedValue(listing)
+  await act(async () => session.loadProjects())
+  expect(picker).toHaveValue("")
+  expect(screen.getByText("Folder changed. Choose a destination again.")).toBeVisible()
+})
+
+it("keeps the saved exact destination when the path is discovered in a new repository group", async () => {
+  const { archive, destination, listing, ongoing, session, studio } =
+    await prepareFolderRecheck((folder) =>
+      ongoingStatus({
+        status: "ready",
+        consentVersion: "desktop-project-sync-v1",
+        projects: folder.projects,
+        exactProjects: folder.projects,
+        projectChoices: { [folder.id]: true },
+      }),
+    )
+  expect(destination).toHaveValue(personal.id)
+  const regrouped = {
+    ...studio,
+    id: "studio-repository",
+    label: "Studio repository",
+    repositoryWide: true,
+  }
+  ongoing.groups.mockResolvedValue({ ...listing, groups: [archive, regrouped] })
+  await act(async () => session.loadProjects())
+
+  expect(destination).toHaveValue(personal.id)
+  expect(within(destination).getByRole("option", { name: "Don't sync" })).toBeDisabled()
+  expect(
+    screen.getByRole("combobox", { name: /Sync destination for Studio repository/ }),
+  ).toHaveValue("")
+  expect(ongoing.enable).not.toHaveBeenCalled()
+  expect(ongoing.setProject).not.toHaveBeenCalled()
 })
 
 it("holds a pending choice across a partial result with no more pages", async () => {

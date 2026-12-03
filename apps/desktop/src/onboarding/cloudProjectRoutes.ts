@@ -16,6 +16,7 @@ import {
   checkOnboardingFolderRoutes,
   cloudUploadStatusUnknown,
   confirmsSavedWrite,
+  displayedProjectConfirmationKey,
   expectedFolderRoute,
   projectBinding,
   projectProofMatches,
@@ -76,7 +77,7 @@ function isCurrentProjectFolderRoute(
       (group) =>
         destinationFor(group.id) === id &&
         !hasSavedProject(group.id) &&
-        projectProofMatches(projects, group.id, group.confirmationKey),
+        projectProofMatches(projects, group.id, displayedProjectConfirmationKey(group)),
     )
   )
 }
@@ -147,12 +148,13 @@ export function createFolderRouteWriter(session: FolderRouteSession) {
     for (const group of groups) {
       if (!stillBound()) return
       const personal = session.getSnapshot().cloud.destination?.id
+      const key = displayedProjectConfirmationKey(group)
       const member = session.getPages()?.groups.find(({ id }) => id === group.id)
       const policy = session.policy(binding.destinationId)
       if (
         !member ||
-        !projectProofMatches(session.getSnapshot().projects, group.id, group.confirmationKey) ||
-        group.confirmationKey !== session.confirmationKey(member) ||
+        !projectProofMatches(session.getSnapshot().projects, group.id, key) ||
+        key !== session.confirmationKey(member) ||
         (targets[group.id] ?? (settings ? undefined : personal)) !== binding.destinationId ||
         session.hasSavedProject(group.id, settings) ||
         !policy?.policyRevision ||
