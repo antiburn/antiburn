@@ -351,7 +351,7 @@ function cloudTab(tab: SessionsTab, sources: SessionFolderSources): SessionsTabF
   const chosen: SessionFolderEntry[] = []
   const suggested: SessionFolderEntry[] = []
   const cantSync: CantSyncEntry[] = []
-  // Paths that a group row on this tab covers, and paths that discovery found.
+  // Paths that a row on this tab covers, and paths that discovery found.
   const coveredPaths = new Set<string>()
   const foundPaths = new Set<string>()
   // Saved rule destinations by exact path, for all destinations.
@@ -364,7 +364,8 @@ function cloudTab(tab: SessionsTab, sources: SessionFolderSources): SessionsTabF
   const distroLabel = distroLabels(sources.local)
   for (const group of sources.groups) {
     // A saved rule at one of a native group's paths also counts as saved. A repository-wide
-    // group is saved only by its ID, so one clone rule does not save the whole group.
+    // group is saved only by its ID, so one clone rule does not save the whole group. Its
+    // clone rules still stop a suggestion, because those clones already sync.
     const paths = nativeGroup(group) ? [group.path, ...group.memberPaths] : []
     const ruleSaved = paths.flatMap((path) => ruleDestinations.get(path) ?? [])
     const idSaved = sources.destinations(group.id)
@@ -372,10 +373,11 @@ function cloudTab(tab: SessionsTab, sources: SessionFolderSources): SessionsTabF
     const stagedTo = sources.staged.get(group.id)
     const savedHere = saved.includes(destination)
     // Saved rules apply only to native folders, so a WSL or SSH group does not cover a rule.
-    // A clone rule in a repository-wide group that is not saved by ID gets its own row.
+    // The rules of a normal group are part of `saved`, so the group decides their row. A clone
+    // rule in a repository-wide group gets its own row unless the group row shows here.
     for (const path of paths) {
       foundPaths.add(path)
-      if (!group.repositoryWide || idSaved.length) coveredPaths.add(path)
+      if (!group.repositoryWide) coveredPaths.add(path)
     }
     // A staged move away hides the row here. A staged add or move to here shows it.
     const movingAway = stagedTo !== undefined && stagedTo !== destination
@@ -385,6 +387,7 @@ function cloudTab(tab: SessionsTab, sources: SessionFolderSources): SessionsTabF
       // A staged row is pending when it is new here or when Sync now drops other destinations.
       const pending = stagedTo === destination && (!savedHere || saved.length > 1)
       chosen.push(groupEntry(group, others, pending, distroLabel))
+      for (const path of paths) coveredPaths.add(path)
       continue
     }
     if (saved.length || ruleSaved.length || stagedTo !== undefined) continue
