@@ -49,14 +49,25 @@ for service in CommandLine.arguments.dropFirst() {
     kSecClass: kSecClassGenericPassword,
     kSecAttrService: service,
     kSecMatchSearchList: [keychain],
+    kSecMatchLimit: kSecMatchLimitAll,
+    kSecReturnRef: true,
   ]
-  var status: OSStatus
-  repeat { status = SecItemDelete(query as CFDictionary) } while status == errSecSuccess
-  guard status == errSecItemNotFound else {
-    stop(
-      "Could not clear credentials for \(service) (OSStatus \(status)). "
-        + "Check that your default user keychain is unlocked and allows deletion in Keychain Access."
-    )
+  var matches: CFTypeRef?
+  let status = SecItemCopyMatching(query as CFDictionary, &matches)
+  if status == errSecItemNotFound { continue }
+  guard status == errSecSuccess, let items = matches as? [SecKeychainItem] else {
+    stop("Could not find credentials for \(service) (OSStatus \(status)).")
+  }
+  // Desktop created these items. Use item deletion, as the security command
+  // does, instead of SecItemDelete's check for the creating app.
+  for item in items {
+    let status = SecKeychainItemDelete(item)
+    guard status == errSecSuccess || status == errSecItemNotFound else {
+      stop(
+        "Could not clear credentials for \(service) (OSStatus \(status)). "
+          + "Check that your default user keychain is unlocked and allows deletion in Keychain Access."
+      )
+    }
   }
 }
 report("credentials cleared")
