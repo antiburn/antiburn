@@ -349,7 +349,8 @@ function cloudTab(tab: SessionsTab, sources: SessionFolderSources): SessionsTabF
       })
     }
   }
-  for (const rule of sources.savedFolders) {
+  // Discovery loads in pages. Wait for it to finish before a saved rule shows as missing.
+  for (const rule of sources.discoveryComplete ? sources.savedFolders : []) {
     if (rule.destination !== destination || coveredPaths.has(rule.path)) continue
     coveredPaths.add(rule.path)
     chosen.push(missingEntry(rule))
