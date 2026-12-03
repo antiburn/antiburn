@@ -86,6 +86,7 @@ interface SessionFolderEntry {
 export type CantSyncReason =
   | { kind: "agents"; agents: readonly string[] }
   | { kind: "wsl"; distro: string }
+  | { kind: "ssh"; host: string }
   | { kind: "check_failed" }
   | { kind: "no_eligible_sessions" }
 
@@ -175,13 +176,18 @@ function groupEntry(
   }
 }
 
+/** The SSH host of a group, when the group comes from an SSH environment. */
+const sshHost = (environment?: string) =>
+  environment?.startsWith("ssh:") ? environment.slice("ssh:".length) : undefined
+
 /**
- * True when a WSL environment or an unfinished check blocks the group, whatever its
- * agents. Cloud never captures WSL. A blocked group always gets a can't-sync reason.
+ * True when a non-native environment or an unfinished check blocks the group, whatever
+ * its agents. Cloud captures only native folders. A blocked group always gets a
+ * can't-sync reason.
  */
 function blockedGroup(group: CloudProjectGroup) {
   return (
-    !!wslDistroKey(group.environment) ||
+    (group.environment ?? NATIVE_ENVIRONMENT_KEY) !== NATIVE_ENVIRONMENT_KEY ||
     !!group.discoveryStale ||
     group.groupingComplete === false
   )
@@ -199,6 +205,9 @@ export function cantSyncReason(
 ): CantSyncReason {
   const distro = wslDistroKey(group.environment)
   if (distro) return { kind: "wsl", distro: distroLabel(distro) }
+  // Discovery never finishes the check for an SSH folder, so a retry cannot help.
+  const host = sshHost(group.environment)
+  if (host) return { kind: "ssh", host }
   if (group.discoveryStale || group.groupingComplete === false) return { kind: "check_failed" }
   const agents = group.indexedAgents ?? []
   if (agents.length && agents.every((agent) => !cloudCaptureAgents.has(agent)))
@@ -330,7 +339,8 @@ function cloudTab(tab: SessionsTab, sources: SessionFolderSources): SessionsTabF
     const saved = sources.destinations(group.id)
     const stagedTo = sources.staged.get(group.id)
     const savedHere = saved.includes(destination)
-    if (savedHere) for (const path of [group.path, ...group.memberPaths]) coveredPaths.add(path)
+    // Discovery found these paths, so a saved rule for them is not missing.
+    for (const path of [group.path, ...group.memberPaths]) coveredPaths.add(path)
     // A staged move away hides the row here. A staged add or move to here shows it.
     const movingAway = stagedTo !== undefined && stagedTo !== destination
     if ((savedHere && !movingAway) || stagedTo === destination) {
