@@ -1,7 +1,6 @@
 use super::super::{Phase, Snapshot, Status, inspect_tested, state};
 use super::*;
 use sha2::{Digest, Sha256};
-use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 
 struct Fixture {
@@ -20,7 +19,7 @@ impl Fixture {
             .join("owner's ``` $HOME");
         fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
         let data = base.join(DEBUG_IDENTIFIER);
-        let profile = base.join("selected opencode");
+        let profile = base.join(".agents");
         for path in [&data, &data.join("cli"), &profile] {
             fs::DirBuilder::new().mode(0o700).create(path).unwrap();
         }
@@ -398,6 +397,24 @@ fn recovers_exact_generated_skill_without_replacing_the_file() {
 }
 
 #[test]
+fn reset_preserves_an_edited_skill_with_the_original_debug_command() {
+    let fixture = Fixture::new();
+    let installation = &fixture.installation;
+    installation.reconcile(&fixture.runtime).unwrap();
+    fs::remove_file(installation.tools().join("receipt.json")).unwrap();
+    fs::remove_file(installation.tools().join("config.json")).unwrap();
+    let path = installation.skill_directory().join("SKILL.md");
+    let mut edited = fs::read(&path).unwrap();
+    edited.extend_from_slice(b"\nUser notes.\n");
+    fs::write(&path, &edited).unwrap();
+    assert_eq!(
+        installation.reconcile(&fixture.runtime),
+        Err(Reason::OwnershipConflict)
+    );
+    assert_eq!(fs::read(path).unwrap(), edited);
+}
+
+#[test]
 fn refuses_to_adopt_a_custom_skill_directory_or_conflicting_config() {
     for conflict in ["edited skill", "config", "extra file"] {
         let fixture = Fixture::new();
@@ -574,43 +591,35 @@ fn refuses_redirected_skill_directories_without_touching_the_target() {
 }
 
 #[test]
-fn profile_selection_honors_explicit_and_xdg_roots_without_creating_profiles() {
+fn installs_in_the_shared_skills_directory_without_an_agent_profile() {
     let fixture = Fixture::new();
-    let home = fixture.installation.profile.parent().unwrap();
-    let selected = fixture.installation.profile.clone();
-    let env = BTreeMap::from([
-        (
-            "OPENCODE_CONFIG_DIR".into(),
-            selected.to_str().unwrap().into(),
-        ),
-        (
-            "XDG_CONFIG_HOME".into(),
-            home.join("other").to_str().unwrap().into(),
-        ),
-    ]);
-    let profile = discovery::profile(Vendor::OpenCode, home, &env, None).unwrap();
-    assert_eq!(profile.root, selected);
-    assert!(!home.join("other").exists());
-    let env = BTreeMap::from([(
-        "XDG_CONFIG_HOME".into(),
-        home.join("other").to_str().unwrap().into(),
-    )]);
-    assert_eq!(
-        discovery::profile(Vendor::OpenCode, home, &env, None)
-            .unwrap()
-            .root,
-        home.join("other/opencode")
+    let installation = &fixture.installation;
+    fs::remove_dir(&installation.profile).unwrap();
+    installation.reconcile(&fixture.runtime).unwrap();
+    installation.inspect(&fixture.runtime).unwrap();
+    assert!(
+        installation
+            .profile
+            .join("skills/antiburn-debug/SKILL.md")
+            .is_file()
     );
+    assert!(!installation.profile.with_file_name(".config").exists());
 }
 
 #[test]
-fn invalid_explicit_profile_environment_does_not_fall_back_to_global_setup() {
-    assert_eq!(
-        profile_environment(
-            |key| (key == "OPENCODE_CONFIG_DIR").then(|| OsString::from_vec(vec![0xff]))
-        ),
-        Err(Reason::ProfileUnavailable),
-    );
+fn keeps_cli_config_when_installing_in_the_shared_directory() {
+    let fixture = Fixture::new();
+    let installation = &fixture.installation;
+    let previous = Installation {
+        data: installation.data.clone(),
+        profile: installation.profile.with_file_name("old-agent-profile"),
+    };
+    previous.reconcile(&fixture.runtime).unwrap();
+    let config = installation.tools().join("config.json");
+    let before = fs::metadata(&config).unwrap().ino();
+    installation.reconcile(&fixture.runtime).unwrap();
+    installation.inspect(&fixture.runtime).unwrap();
+    assert_eq!(fs::metadata(config).unwrap().ino(), before);
 }
 
 #[test]

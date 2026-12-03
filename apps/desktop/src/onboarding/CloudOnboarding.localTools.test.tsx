@@ -93,9 +93,8 @@ it("keeps a verified CLI installed when the skill and terminal need attention", 
   )
   expect(await screen.findByText("CLI installed")).toBeVisible()
   expect(screen.getByText("Skill not installed. Check Settings → CLI.")).toBeVisible()
-  expect(
-    screen.getByText("Terminal PATH needs setup. Try Repair in Settings → CLI."),
-  ).toBeVisible()
+  expect(screen.getByText("Terminal PATH needs setup.")).toBeVisible()
+  expect(screen.getAllByText(/Settings → CLI/)).toHaveLength(1)
   expect(screen.getByRole("button", { name: "Done" })).toBeEnabled()
 })
 

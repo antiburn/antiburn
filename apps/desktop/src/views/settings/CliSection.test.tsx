@@ -519,32 +519,30 @@ describe("CLI Settings", () => {
     })
     await ready()
     expect(
-      await screen.findByText(
-        /Review the debug skill and CLI config files before using Repair/,
-      ),
+      await screen.findByText(/Review the skill and CLI config files before using Repair/),
     ).toBeVisible()
     expect(screen.getByText("CLI installed")).toBeVisible()
     expect(screen.getByText("Terminal command configured: antiburn-dev")).toBeVisible()
     expect(screen.getByRole("button", { name: "Repair" })).toBeEnabled()
     act(() => publishTools?.({ ...tools, revision: 2 }))
-    expect(screen.getByText("OpenCode skill installed")).toBeVisible()
+    expect(screen.getByText("Debug skill installed")).toBeVisible()
     expect(screen.queryByRole("button", { name: "Repair" })).not.toBeInTheDocument()
   })
 
   it("keeps the skill ready when an older pending event arrives", async () => {
     await ready()
     act(() => publishTools?.({ ...tools, revision: 10 }))
-    expect(screen.getByText("OpenCode skill installed")).toBeVisible()
+    expect(screen.getByText("Debug skill installed")).toBeVisible()
 
     act(() => publishTools?.({ ...pendingTools, revision: 8 }))
-    expect(screen.getByText("OpenCode skill installed")).toBeVisible()
-    expect(screen.queryByText("Checking OpenCode skill…")).not.toBeInTheDocument()
+    expect(screen.getByText("Debug skill installed")).toBeVisible()
+    expect(screen.queryByText("Checking debug skill…")).not.toBeInTheDocument()
   })
 
   it.each([
-    { revision: 8, expected: "OpenCode skill installed" },
-    { revision: 10, expected: "Checking OpenCode skill…" },
-    { revision: 11, expected: "Checking OpenCode skill…" },
+    { revision: 8, expected: "Debug skill installed" },
+    { revision: 10, expected: "Checking debug skill…" },
+    { revision: 11, expected: "Checking debug skill…" },
   ])(
     "compares skill read revision $revision with a ready event at revision 10",
     async ({ revision, expected }) => {
@@ -559,7 +557,7 @@ describe("CLI Settings", () => {
       await waitFor(() => expect(desktopLocalTools.read).toHaveBeenCalledOnce())
 
       act(() => publishTools?.({ ...tools, revision: 10 }))
-      expect(screen.getByText("OpenCode skill installed")).toBeVisible()
+      expect(screen.getByText("Debug skill installed")).toBeVisible()
       await act(async () => finish({ ...pendingTools, revision }))
       expect(screen.getByText(expected)).toBeVisible()
 
@@ -582,8 +580,8 @@ describe("CLI Settings", () => {
     act(() => publishTools?.({ ...tools, revision: 10 }))
     await act(async () => fail(new Error("Skill status read failed")))
 
-    expect(screen.getByText("OpenCode skill installed")).toBeVisible()
-    expect(screen.queryByText(/Couldn’t check the OpenCode skill/)).not.toBeInTheDocument()
+    expect(screen.getByText("Debug skill installed")).toBeVisible()
+    expect(screen.queryByText(/Couldn’t check the debug skill/)).not.toBeInTheDocument()
   })
 
   it("keeps a skill event received during registration if the read fails", async () => {
@@ -600,8 +598,8 @@ describe("CLI Settings", () => {
     })
 
     expect(desktopLocalTools.read).toHaveBeenCalledOnce()
-    expect(screen.getByText("OpenCode skill installed")).toBeVisible()
-    expect(screen.queryByText(/Couldn’t check the OpenCode skill/)).not.toBeInTheDocument()
+    expect(screen.getByText("Debug skill installed")).toBeVisible()
+    expect(screen.queryByText(/Couldn’t check the debug skill/)).not.toBeInTheDocument()
   })
 
   it("starts a fresh skill subscription and ignores callbacks from the closed one", async () => {
@@ -620,18 +618,18 @@ describe("CLI Settings", () => {
     await waitFor(() => expect(desktopLocalTools.read).toHaveBeenCalledOnce())
     const [oldPublish] = vi.mocked(desktopLocalTools.watch).mock.calls[0]!
     act(() => oldPublish({ ...tools, revision: 10 }))
-    expect(screen.getByText("OpenCode skill installed")).toBeVisible()
+    expect(screen.getByText("Debug skill installed")).toBeVisible()
     unmount()
     await waitFor(() => expect(stop).toHaveBeenCalledOnce())
 
     await ready()
-    expect(await screen.findByText("Checking OpenCode skill…")).toBeVisible()
+    expect(await screen.findByText("Checking debug skill…")).toBeVisible()
     act(() => oldPublish({ ...tools, revision: 11 }))
     await act(async () => finish({ ...tools, revision: 12 }))
-    expect(screen.getByText("Checking OpenCode skill…")).toBeVisible()
+    expect(screen.getByText("Checking debug skill…")).toBeVisible()
 
     act(() => publishTools?.(tools))
-    expect(screen.getByText("OpenCode skill installed")).toBeVisible()
+    expect(screen.getByText("Debug skill installed")).toBeVisible()
   })
 
   it("offers a terminal check without marking the CLI or skill as broken", async () => {
@@ -639,7 +637,7 @@ describe("CLI Settings", () => {
     vi.mocked(getCliInstallState).mockResolvedValue({ ...state, terminal })
     vi.mocked(desktopLocalTools.read).mockResolvedValue({ ...tools, terminal })
     await ready()
-    expect(await screen.findByText("OpenCode skill installed")).toBeVisible()
+    expect(await screen.findByText("Debug skill installed")).toBeVisible()
     expect(screen.getByText("CLI installed")).toBeVisible()
     expect(screen.getByText(/run command -v antiburn-dev/)).toBeVisible()
     expect(screen.queryByRole("button", { name: "Repair" })).not.toBeInTheDocument()
@@ -647,7 +645,7 @@ describe("CLI Settings", () => {
       publish?.({ ...state, terminal: { ...terminal, availability: "link_unavailable" } }),
     )
     expect(screen.getByText("CLI installed")).toBeVisible()
-    expect(screen.getByText("OpenCode skill installed")).toBeVisible()
+    expect(screen.getByText("Debug skill installed")).toBeVisible()
     expect(screen.getByText("Terminal link unavailable. Select Repair to retry.")).toBeVisible()
     expect(screen.getByRole("button", { name: "Repair" })).toBeEnabled()
   })

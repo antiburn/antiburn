@@ -6,14 +6,14 @@ function terminalStatus({ availability, command }: TerminalStatus) {
     case "ready":
       return `Terminal command ready: ${command}`
     case "path_missing":
-      return "Terminal PATH needs setup. Try Repair in Settings → CLI."
+      return "Terminal PATH needs setup."
     case "link_unavailable":
-      return "Terminal link unavailable. Try Repair in Settings → CLI."
+      return "Terminal link unavailable."
     case "link_conflict":
     case "command_shadowed":
-      return "Another terminal command is in use. Check Settings → CLI."
+      return "Another terminal command is in use."
     case "path_unverified":
-      return `Open a new terminal and run command -v ${command}. See Settings → CLI.`
+      return `Open a new terminal and run command -v ${command}.`
   }
 }
 
@@ -58,7 +58,15 @@ export function CloudOnboardingLocalTools({
         ? "Skill not installed. Check Settings → CLI."
         : "Skill setup needs a working CLI."
     details = [cli, skill]
-    if (terminal) details.push(terminalStatus(terminal))
+    if (terminal) {
+      details.push(terminalStatus(terminal))
+      if (
+        phase === "ready" &&
+        needsTerminalCheck &&
+        terminal.availability !== "path_unverified"
+      )
+        details.push("Check Settings → CLI.")
+    }
   }
 
   return (

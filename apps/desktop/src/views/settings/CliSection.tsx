@@ -71,19 +71,19 @@ const skillStore = createExternalStore<{ status: LocalToolsStatus | null; error:
 
 function skillMessage(status: LocalToolsStatus | null) {
   if (!status || status.phase === "unavailable") return null
-  if (status.skillInstalled) return "OpenCode skill installed"
-  if (status.phase === "pending") return "Checking OpenCode skill…"
-  if (!status.cliTested) return "OpenCode skill setup needs a working CLI. Select Repair."
+  if (status.skillInstalled) return "Debug skill installed"
+  if (status.phase === "pending") return "Checking debug skill…"
+  if (!status.cliTested) return "Debug skill setup needs a working CLI. Select Repair."
   switch (status.reason) {
     case "profile_unavailable":
-      return "OpenCode profile unavailable. Check that the selected profile exists and can be read, then select Repair."
+      return "Shared skills folder unavailable. Check access to ~/.agents/skills, then select Repair."
     case "profile_changed":
-      return "The skill is bound to another OpenCode profile. Switch back to that profile, then select Repair."
+      return "The shared skills folder contains a conflicting skill. Review it, then select Repair."
     case "ownership_conflict":
     case "owned_file_changed":
-      return "OpenCode skill setup found a conflict. Review the debug skill and CLI config files before using Repair."
+      return "Debug skill setup found a conflict. Review the skill and CLI config files before using Repair."
     default:
-      return "Couldn’t set up the OpenCode skill. Select Repair to retry."
+      return "Couldn’t set up the debug skill. Select Repair to retry."
   }
 }
 
@@ -150,7 +150,7 @@ export function CliSection() {
   const needsRepair = Boolean(error || state?.diagnostic || (state && !state.runtime))
   const terminal = state?.terminal
   const skillStatus = skillError
-    ? "Couldn’t check the OpenCode skill. Reopen CLI settings to try again."
+    ? "Couldn’t check the debug skill. Reopen CLI settings to try again."
     : skillMessage(skill)
   const showRepair =
     needsRepair ||

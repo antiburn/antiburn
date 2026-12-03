@@ -1,14 +1,12 @@
 //! Receipt-owned debug config and a generated copy of the canonical CLI skill.
 
-use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
 
-use crate::agent_integrations::{Vendor, discovery, transaction};
+use crate::agent_integrations::transaction;
 use crate::cli_install::CliRuntime;
 
 use super::{DEBUG_IDENTIFIER, Reason};
@@ -18,7 +16,7 @@ pub(super) const SKILL: &str = include_str!("../../../../cli/skills/antiburn/SKI
 
 type Result<T> = std::result::Result<T, Reason>;
 
-/// All destinations derive from the active debug app and selected OpenCode root.
+/// Destinations derive from the active debug app and the user's shared skills root.
 pub(super) struct Installation {
     pub data: PathBuf,
     pub profile: PathBuf,
@@ -52,7 +50,7 @@ struct Receipt {
 }
 
 impl Installation {
-    /// Resolve the process-selected profile without creating an OpenCode profile.
+    /// Resolve the shared user skills location without selecting an agent.
     pub(super) fn for_app(app: &tauri::AppHandle) -> Result<Self> {
         let data = app
             .path()
@@ -64,10 +62,7 @@ impl Installation {
             .map_err(|_| Reason::ProfileUnavailable)?
             .canonicalize()
             .map_err(|_| Reason::ProfileUnavailable)?;
-        let env = profile_environment(|key| std::env::var_os(key))?;
-        let profile = discovery::profile(Vendor::OpenCode, &home, &env, None)
-            .map_err(|_| Reason::ProfileUnavailable)?
-            .root;
+        let profile = home.join(".agents");
         Ok(Self { data, profile })
     }
 
@@ -91,7 +86,10 @@ impl Installation {
         }
         checked_directory(&self.data).map_err(|_| Reason::SetupUnavailable)?;
         checked_directory(&self.data.join("cli")).map_err(|_| Reason::SetupUnavailable)?;
-        checked_directory(&self.profile).map_err(|_| Reason::ProfileUnavailable)
+        if present(&self.profile)? {
+            checked_directory(&self.profile)?;
+        }
+        Ok(())
     }
 
     fn config(&self) -> Result<Vec<u8>> {
@@ -126,9 +124,6 @@ impl Installation {
         if receipt.schema != 1 || receipt.owner != OWNER {
             return Err(Reason::OwnershipConflict);
         }
-        if receipt.profile != self.profile {
-            return Err(Reason::ProfileChanged);
-        }
         Ok(Some((receipt, bytes)))
     }
 
@@ -136,6 +131,9 @@ impl Installation {
     pub(super) fn inspect(&self, runtime: &CliRuntime) -> Result<()> {
         self.check_binding(runtime)?;
         let (receipt, _) = self.receipt()?.ok_or(Reason::OwnershipConflict)?;
+        if receipt.profile != self.profile {
+            return Err(Reason::ProfileChanged);
+        }
         let config = self.config()?;
         let skill = self.skill(runtime)?;
         for (path, file, expected) in [
@@ -161,8 +159,8 @@ impl Installation {
     }
 
     /// Publish absent files and replace only receipt-owned bytes. If reset removed
-    /// the receipt, recover exact generated files for this binding without
-    /// replacing them. The write-ahead receipt permits retry after interruption.
+    /// the receipt, keep an unchanged generated skill in place.
+    /// The write-ahead receipt permits retry after interruption.
     /// Success requires the published receipt and files to pass status inspection.
     pub(super) fn reconcile(&self, runtime: &CliRuntime) -> Result<()> {
         self.check_binding(runtime)?;
@@ -182,7 +180,22 @@ impl Installation {
             return Err(Reason::OwnershipConflict);
         }
         let saved = self.receipt()?;
-        let (mut receipt, mut receipt_bytes) = if let Some((receipt, bytes)) = saved {
+        let (mut receipt, mut receipt_bytes) = if let Some((mut receipt, bytes)) = saved {
+            if receipt.profile != self.profile {
+                if self.profile.file_name().and_then(|name| name.to_str()) != Some(".agents")
+                    || current_skill.is_some()
+                    || present(&self.skill_directory())?
+                {
+                    return Err(Reason::ProfileChanged);
+                }
+                // The previous receipt can still own the CLI config. It cannot
+                // own a skill file in the new shared directory.
+                receipt.profile = self.profile.clone();
+                receipt.skill = FileReceipt {
+                    active: None,
+                    pending: None,
+                };
+            }
             (receipt, Some(bytes))
         } else {
             if current_skill.as_deref() == Some(skill.as_slice()) {
@@ -231,6 +244,7 @@ impl Installation {
             .skill
             .prepare_replacement(current_skill.as_deref(), skill.clone());
         save(&tools.join("receipt.json"), &receipt, &mut receipt_bytes)?;
+        ensure_directory(&self.profile)?;
         ensure_directory(&skills)?;
         ensure_directory(&self.skill_directory())?;
         for (path, current, proposed) in [
@@ -255,24 +269,6 @@ impl Installation {
         save(&tools.join("receipt.json"), &receipt, &mut receipt_bytes)?;
         self.inspect(runtime)
     }
-}
-
-/// Reject an unreadable explicit selection instead of using a different profile.
-fn profile_environment(
-    mut read: impl FnMut(&str) -> Option<OsString>,
-) -> Result<BTreeMap<String, String>> {
-    let mut env = BTreeMap::new();
-    for key in ["OPENCODE_CONFIG_DIR", "XDG_CONFIG_HOME"] {
-        if let Some(value) = read(key) {
-            env.insert(
-                key.to_owned(),
-                value
-                    .into_string()
-                    .map_err(|_| Reason::ProfileUnavailable)?,
-            );
-        }
-    }
-    Ok(env)
 }
 
 pub(super) fn check_owned(current: Option<&[u8]>, receipt: &FileReceipt) -> Result<()> {

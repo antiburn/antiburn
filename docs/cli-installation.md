@@ -131,12 +131,11 @@ Neither the status check nor Test needs the original payload.
 
 ### Debug CLI and skill
 
-On macOS, the debug profile also installs a generated `antiburn-debug` skill in
-the selected existing OpenCode configuration root's
-`skills/antiburn-debug/SKILL.md`. An explicit `OPENCODE_CONFIG_DIR` selects that
-root. Otherwise, `XDG_CONFIG_HOME/opencode` or `~/.config/opencode` applies.
-A missing or unsafe selected root blocks setup; the app does not create an
-OpenCode profile or switch to another one. A saved receipt pins this selection.
+On macOS, the debug profile installs `antiburn-debug` at
+`~/.agents/skills/antiburn-debug/SKILL.md`. Agents that support the shared
+skills directory can discover it without a vendor profile. An older
+`antiburn-debug` in an OpenCode profile can take precedence; move that copy
+outside the agent's skills directory to use the shared one.
 
 The generated skill uses the canonical
 [`apps/cli/skills/antiburn/SKILL.md`](../apps/cli/skills/antiburn/SKILL.md) body.
@@ -152,14 +151,11 @@ Setup runs after CLI startup and explicit CLI Repair. It first tests the validat
 runtime with an empty PATH. A private write-ahead receipt in `cli/tools` owns the
 exact config and generated skill bytes. Healthy startup does not rewrite them.
 Interrupted writes can resume from recorded bytes. After a reset removes the
-receipt, Desktop recovers the skill only if the selected profile contains the
-exact generated `SKILL.md` in its own directory. A surviving config must also
-match. Setup recreates the receipt and any missing config under the setup lock.
-It leaves the matching skill file in place and verifies both files before
-reporting the skill installed.
+receipt, Desktop reinstalls missing files and keeps a matching generated
+skill in place. It reports a conflict if another file already uses that path.
 
-Unknown files, edited files, and symlinks block recovery. With a receipt in
-place, setup also preserves removed files and the saved profile selection.
+Unrelated files and symlinks block recovery. With a receipt in place, setup
+also preserves edited and removed files.
 Review conflicting files before you use **Repair** or relaunch. Do not delete
 ownership receipts to force installation. Publication that preserves file
 metadata is currently supported only on macOS.
@@ -177,7 +173,7 @@ command after the CLI passes its test. It does not change `phase`. Status reads
 recheck the tested runtime digest, terminal command, and files in a ready setup.
 They do not install, repair, or invoke checks.
 
-Installed files do not prove that OpenCode selected or loaded the skill. Skill
+Installed files do not prove that an agent selected or loaded the skill. Skill
 discovery, permissions, conflicting project skill IDs, and a real session call
 need separate host verification. This setup does not register callbacks or
 enable the closed native integration gates. The local `local_tools_setup`
