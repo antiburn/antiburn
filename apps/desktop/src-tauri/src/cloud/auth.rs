@@ -56,6 +56,7 @@ pub(super) enum DeviceAction {
 
 /// Actions this release needs for Desktop and its bundled CLI. The server checks workspace permissions separately.
 pub(super) const REQUIRED_ACTIONS: &[DeviceAction] = &[
+    #[cfg(unix)]
     DeviceAction::CaptureWrite,
     DeviceAction::SessionList,
     DeviceAction::SessionRead,
@@ -518,6 +519,9 @@ pub struct Credential {
     /// Keep the previous credential intact until the new epoch is active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) replacement: Option<ReplacementCredential>,
+    /// Keep both proofs for logout when neither may restore access.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) logout_only: bool,
 }
 
 /// Verified candidate saved alongside the previous credential in the same OS entry.
@@ -533,16 +537,25 @@ pub(super) struct ReplacementCredential {
 impl Credential {
     /// Select only the committed proof. Keep the other proof for revocation after a crash.
     pub(super) fn for_epoch(mut self, epoch: &str) -> Option<Self> {
+        if self.logout_only {
+            return None;
+        }
         if self.epoch != epoch {
-            let other = self
-                .replacement
-                .as_mut()
-                .filter(|other| other.epoch == epoch)?;
+            self.select_replacement(|other| other == epoch);
+        }
+        (self.epoch == epoch).then_some(self)
+    }
+
+    pub(super) fn select_replacement(&mut self, matches: impl FnOnce(&str) -> bool) {
+        if let Some(other) = self
+            .replacement
+            .as_mut()
+            .filter(|other| matches(&other.epoch))
+        {
             std::mem::swap(&mut self.epoch, &mut other.epoch);
             std::mem::swap(&mut self.refresh_token, &mut other.refresh_token);
             std::mem::swap(&mut self.session, &mut other.session);
         }
-        Some(self)
     }
 }
 

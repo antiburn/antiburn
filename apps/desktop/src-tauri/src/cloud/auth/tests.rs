@@ -187,7 +187,7 @@ fn cloud_account_wire_rejects_legacy_claims_and_requires_membership_generations(
 /// parses, no new field is emitted, and unknown scope names on downgrade do
 /// not invalidate an otherwise valid connection. `members:read` is a scope
 /// string, never a strict keyring field, and an unknown scope never enables a
-/// known action. No keyring migration, namespace change, or reset is needed.
+/// known action. This test checks the stored payload, not legacy keyring names.
 #[test]
 fn cloud_old_shape_keyring_and_unknown_scope_preserve_valid_session() {
     let origin = "https://api.example";
@@ -633,6 +633,7 @@ mod debug_http {
             refresh_token: "synthetic-refresh".into(),
             session,
             replacement: None,
+            logout_only: false,
         };
         let mut engine = Engine::new(
             Config::from_origins(None, None),

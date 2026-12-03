@@ -138,12 +138,13 @@ including any unknown actions, stays the same across refresh.
 
 Desktop requires the token and session bindings to match before it saves a
 refresh credential. A changed grant, account, scope, or fixed deadline
-cannot restore the saved connection. Settings compares the signed-in grant with the four actions this release requires.
-If any are missing, Settings shows one **Update device access** button, regardless
+cannot restore the saved connection. Settings checks the actions supported
+on this platform. If any are missing, Settings shows one **Update device access** button, regardless
 of workspace or role. Onboarding does not ask for an access update. If all
 actions are present, Settings shows no update prompt.
 Desktop asks the same account to approve the union of its existing actions and
 all required actions. This preserves existing actions, including unknown ones.
+If that scope exceeds the service limit, Desktop stops before opening approval.
 The CLI uses this same connection. It does not start browser approval.
 An access update cannot overlap
 another browser approval. Once the approval expires, a new attempt can start.
@@ -152,9 +153,14 @@ Desktop keeps the current grant until it verifies and securely saves the
 replacement. Both refresh proofs share one keyring entry during this change.
 Desktop commits the replacement generation before trying to revoke the previous
 grant. After a restart it uses only the proof for the committed generation. If
-both proofs remain, Desktop attempts to revoke the other grant without waiting for
-a reply.
-Denial, cancellation and failed verification leave the previous grant in place.
+both proofs remain, Desktop attempts to revoke the other grant in the background.
+A later access update replaces that proof only after Cloud confirms revocation.
+After a rejected refresh or sign-out, Desktop keeps a staged proof in the
+keyring until the logout worker tries it. The saved proof cannot sign in.
+Desktop can start a fresh sign-in while that work runs.
+Denial and failed verification keep the previous grant. Cancellation keeps it
+when rollback succeeds. If Desktop cannot confirm rollback, a restart uses
+only the grant selected by the committed generation.
 An access update does not change folder settings.
 
 Device authentication requests use the configured API origin:

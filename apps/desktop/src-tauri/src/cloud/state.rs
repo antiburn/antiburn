@@ -4,9 +4,11 @@
 
 use super::auth::{Failure, random};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
+use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -71,6 +73,38 @@ impl Record {
 
     pub(super) fn closes(&self, epoch: &str) -> bool {
         self.phase == Phase::SignedOut && self.epoch == Self::closed_epoch(epoch)
+    }
+}
+
+/// Check for ambiguous keys before deciding whether sign-out may repair a record.
+struct StateFields {
+    values: BTreeMap<String, Box<RawValue>>,
+    has_duplicate: bool,
+}
+
+impl<'de> Deserialize<'de> for StateFields {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Object;
+        impl<'de> de::Visitor<'de> for Object {
+            type Value = StateFields;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an auth state object")
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<StateFields, A::Error> {
+                let mut values = BTreeMap::new();
+                let mut has_duplicate = false;
+                while let Some((key, value)) = map.next_entry()? {
+                    has_duplicate |= values.insert(key, value).is_some();
+                }
+                Ok(StateFields {
+                    values,
+                    has_duplicate,
+                })
+            }
+        }
+        deserializer.deserialize_map(Object)
     }
 }
 
@@ -226,18 +260,20 @@ impl Guard {
         if bytes.len() > 4096 {
             return Err(Failure::CredentialFailed);
         }
-        let parsed: serde_json::Value = match serde_json::from_slice(&bytes) {
+        let parsed: StateFields = match serde_json::from_slice(&bytes) {
             Ok(value) => value,
             Err(_) if closing => return Ok(Record::default()),
             Err(_) => return Err(Failure::CredentialFailed),
         };
-        if parsed
-            .get("version")
-            .is_some_and(|version| version.as_u64() != Some(1))
+        if parsed.has_duplicate
+            || parsed
+                .values
+                .get("version")
+                .is_some_and(|version| serde_json::from_str::<u8>(version.get()).ok() != Some(1))
         {
             return Err(Failure::CredentialFailed);
         }
-        let record = match serde_json::from_value(parsed) {
+        let record = match serde_json::from_slice(&bytes) {
             Ok(record) => record,
             Err(_) if closing => Record::default(),
             Err(_) => return Err(Failure::CredentialFailed),
