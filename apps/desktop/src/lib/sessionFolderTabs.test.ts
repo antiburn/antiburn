@@ -515,6 +515,25 @@ describe("Team tab", () => {
     ])
   })
 
+  it("keeps a blocked folder with an unknown session count in the can't-sync list", () => {
+    const groups = [group("wsl", { environment: "wsl:ubuntu", sessionCount: null })]
+    expect(sessionsTabFolders(team, sources({ groups })).cantSync).toMatchObject([
+      { reason: { kind: "wsl" } },
+    ])
+  })
+
+  it("matches a shared member path to the same group in any order", () => {
+    const wide = group("b-wide", { repositoryWide: true, memberPaths: ["/code/app", "/wt/a"] })
+    const other = group("a-other", { path: "/other/app", memberPaths: ["/wt/a"] })
+    const local = [repo("app", { repoRoot: "/wt/a" })]
+    const groupIds = (groups: CloudProjectGroup[]) => {
+      const tab = sessionsTabFolders(tabFor("local"), sources({ groups, local }))
+      return [...tab.chosen, ...tab.suggested].map((entry) => entry.groupId)
+    }
+    expect(groupIds([wide, other])).toEqual(["b-wide"])
+    expect(groupIds([other, wide])).toEqual(["b-wide"])
+  })
+
   it("trims the local distribution name in the WSL reason", () => {
     const groups = [group("wsl", { environment: "wsl:ubuntu" })]
     const result = sessionsTabFolders(
