@@ -28,10 +28,34 @@ impl Terminal {
         }
     }
 
-    pub(crate) fn title(self, escaped: String) -> String {
+    pub(crate) fn title(self, title: &str) -> String {
+        let escaped = safe_text(title).to_string();
         match self.width {
             Some(width) => textwrap::fill(&escaped, width),
             None => escaped,
         }
     }
+}
+
+pub(super) fn terminal_control(character: char) -> bool {
+    character.is_control()
+        || matches!(
+            character,
+            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Escape terminal controls and quoted-text delimiters without changing graphemes.
+pub(crate) fn safe_text(value: &str) -> impl std::fmt::Display + '_ {
+    std::fmt::from_fn(move |output| {
+        let mut start = 0;
+        for (index, character) in value.char_indices() {
+            if terminal_control(character) || matches!(character, '\\' | '"') {
+                output.write_str(&value[start..index])?;
+                write!(output, "{}", character.escape_debug())?;
+                start = index + character.len_utf8();
+            }
+        }
+        output.write_str(&value[start..])
+    })
 }

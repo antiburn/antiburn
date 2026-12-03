@@ -11,6 +11,7 @@ use crate::{
     config::Config,
     document::SessionDocument,
     search::{self, SearchSession},
+    terminal::safe_text,
 };
 
 /// A result carries each source identity separately. Only a confirmed match has both.
@@ -39,7 +40,7 @@ impl SessionMatch {
         let _ = writeln!(
             text,
             "{}",
-            terminal.title(safe_text(local_title.unwrap_or("Untitled session")))
+            terminal.title(local_title.unwrap_or("Untitled session"))
         );
         if let Some(local) = &self.local {
             let id = &local.identity;
@@ -66,7 +67,8 @@ impl SessionMatch {
     }
 }
 
-/// Completeness of each requested source before merging and applying the result limit.
+/// Records whether this source reported more matches on this page.
+/// Local truncation stays false until combined search reaches the local index.
 #[derive(Serialize)]
 pub(crate) struct SourceState {
     pub truncated: bool,
@@ -145,10 +147,19 @@ impl SessionOutput {
                     text.push_str("More matches may exist. Narrow the query or raise --limit.\n");
                 }
                 if let Some(cursor) = &response.next_cursor {
-                    let _ = writeln!(text, "Continue with --after {}", safe_text(cursor));
+                    let _ = writeln!(
+                        text,
+                        "Continue with --source {} --after {}",
+                        response.source,
+                        safe_text(cursor)
+                    );
                 }
                 if let Some(cursor) = &response.previous_cursor {
-                    let _ = writeln!(text, "Previous page: --before {}", safe_text(cursor));
+                    let _ = writeln!(
+                        text,
+                        "Previous page: --source cloud --before {}",
+                        safe_text(cursor)
+                    );
                 }
                 if response.author_filter_applied == Some(false) {
                     text.push_str(
@@ -329,17 +340,4 @@ async fn cloud_client(config: &Config) -> Result<cloud::CloudClient, String> {
     cloud::CloudClient::connect(config)
         .await?
         .ok_or_else(|| cloud::SIGNED_OUT.to_string())
-}
-
-/// Render untrusted metadata on one terminal line without control codes.
-pub(super) fn safe_text(value: &str) -> String {
-    let mut text = String::with_capacity(value.len());
-    for character in value.chars() {
-        if super::document::terminal_control(character) {
-            text.extend(character.escape_debug());
-        } else {
-            text.push(character);
-        }
-    }
-    text
 }

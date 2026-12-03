@@ -365,7 +365,7 @@ fn list(workspace: &str, mut items: Vec<Value>) -> String {
     for item in &mut items {
         item["workspace_id"] = json!(workspace);
     }
-    http("200 OK", &search_page(items, 10, None).to_string())
+    http("200 OK", &search_page(items, 20, None).to_string())
 }
 
 #[test]
@@ -492,7 +492,7 @@ fn searches_cloud_without_opening_the_local_database() {
         "200 OK",
         &search_page(
             vec![item(SESSION, "Cloud match", None)],
-            10,
+            20,
             Some("another-page"),
         )
         .to_string(),
@@ -514,7 +514,7 @@ fn searches_cloud_without_opening_the_local_database() {
 fn debug_command_uses_its_installed_cloud_broker_without_a_config() {
     let (origin, server) = serve(http(
         "200 OK",
-        &search_page(vec![item(SESSION, "Debug Cloud match", None)], 10, None).to_string(),
+        &search_page(vec![item(SESSION, "Debug Cloud match", None)], 20, None).to_string(),
     ));
     let fixture = Fixture::new(&origin);
     let data = fixture.root.path().join("custom-debug");
@@ -683,7 +683,10 @@ fn opencode_binding_requires_the_exact_database_path_even_for_the_same_basename(
 #[test]
 fn explicit_combined_search_cannot_hide_cloud_access_denial() {
     for (status, expected) in [
-        ("401 Unauthorized", "not signed in to Cloud"),
+        (
+            "401 Unauthorized",
+            "unauthenticated: not signed in to Cloud; open Antiburn Desktop, sign in, approve session reads, and try again",
+        ),
         ("403 Forbidden", "Cloud access denied"),
     ] {
         let (origin, server) = serve(http(status, "private-synthetic-body"));
@@ -854,9 +857,11 @@ fn reads_a_document_at_the_wire_size_limit() {
 
 #[test]
 fn displays_document_status_and_escapes_text() {
-    let mut body = document(SESSION, "Synthetic reply.\x1b[2J");
+    let title = "Cafe\u{301} ❤️ 👩‍💻 'reply' \"quoted\" \\n\nnext";
+    let escaped = r#"Café ❤️ 👩‍💻 'reply' \"quoted\" \\n\nnext"#;
+    let mut body = document(SESSION, &format!("{title}\x1b[2J"));
     body["environment_key"] = json!("synthetic-cloud-environment");
-    body["title"] = json!("Synthetic title\nsecond line");
+    body["title"] = json!(title);
     body["document"]["header"]["title"] = json!("Recorded title");
     body["document"]["coverage"]["source"] = json!("partial");
     let (origin, server) = serve(http("200 OK", &body.to_string()));
@@ -868,7 +873,7 @@ fn displays_document_status_and_escapes_text() {
     );
     assert!(output.status.success(), "{:?}", output.stderr);
     let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.starts_with("Synthetic title\\nsecond line\n"));
+    assert!(text.starts_with(&format!("{escaped}\n")));
     assert!(text.contains(&format!("Session {SESSION} (cloud)")));
     assert!(text.contains("Agent: claude-code"));
     assert!(!text.contains("Environment:"));
@@ -876,7 +881,7 @@ fn displays_document_status_and_escapes_text() {
     assert!(text.contains("Cloud returned an older publication."));
     assert!(text.contains("Source coverage: partial"));
     assert!(text.contains("Document projection is partial."));
-    assert!(text.contains("Assistant: \"Synthetic reply.\\u{1b}[2J\""));
+    assert!(text.contains(&format!("Assistant: \"{escaped}\\u{{1b}}[2J\"")));
     assert!(!text.contains('\x1b'));
     assert_cloud_request(
         server,
@@ -1140,6 +1145,37 @@ fn readable_workspaces_uses_the_broker_and_preserves_paging_metadata() {
 }
 
 #[test]
+fn empty_workspace_summary_distinguishes_an_empty_page_from_an_empty_list() {
+    for (previous, total, after, expected) in [
+        (None, "0", false, "No readable workspaces."),
+        (Some("prev"), "7", true, "No workspaces on this page."),
+        (None, "7", false, "No workspaces on this page."),
+        (None, "0", true, "No workspaces on this page."),
+    ] {
+        let page = json!({"items": [], "page": {"size":10,"next_cursor":null,"previous_cursor":previous,"total_count":total}});
+        let (origin, server) = serve(http("200 OK", &page.to_string()));
+        let fixture = Fixture::new(&origin);
+        let mut command = fixture.command();
+        command.args(["workspaces", "--include-total"]);
+        let target = if after {
+            command.args(["--after", "last"]);
+            "/v1/me/workspaces?page%5Bsize%5D=10&page%5Bafter%5D=last&include_total=true"
+        } else {
+            "/v1/me/workspaces?page%5Bsize%5D=10&include_total=true"
+        };
+        let output = fixture.run_connected(&mut command);
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(text.lines().next(), Some(expected));
+        assert!(text.contains(&format!("Total: {total}")));
+        if let Some(cursor) = previous {
+            assert!(text.contains(&format!("Previous cursor: {cursor}")));
+        }
+        assert_cloud_request(server, target);
+    }
+}
+
+#[test]
 fn readable_workspaces_reports_each_error_without_printing_a_partial_page() {
     for (status, code) in [
         ("400 Bad Request", "invalid_query"),
@@ -1217,12 +1253,12 @@ fn personal_search_keeps_the_null_author_and_reports_the_ignored_filter() {
     ];
     let mut row = item(SESSION, "Sample session", None);
     row["author"] = Value::Null;
-    let page = search_page(vec![row.clone()], 10, None);
+    let page = search_page(vec![row.clone()], 20, None);
     let result = expect_search(
         &listener,
         &fixture,
         &args,
-        json!({"q":"sample","filter":{"author":{"id":THIRD}}}),
+        json!({"q":"sample","filter":{"author":{"id":THIRD}},"page":{"size":20}}),
         page.clone(),
     );
     row.as_object_mut().unwrap().remove("source_key");
@@ -1248,13 +1284,87 @@ fn team_search_keeps_the_author_id_when_the_display_name_is_null() {
     let mut row = item(SESSION, "Team session", None);
     row["workspace_id"] = json!(OTHER);
     row["author"] = json!({"user_id": THIRD, "display_name": null});
-    let page = search_page(vec![row.clone()], 10, None);
+    let page = search_page(vec![row.clone()], 20, None);
     let (origin, server) = serve(http("200 OK", &page.to_string()));
     let fixture = Fixture::new(&origin);
     let result = read_success(fixture.run(&["search", "team", "--workspace", OTHER]));
     assert_cloud_post(server, &format!("{ROUTE_PREFIX}/{OTHER}/sessions/search"));
     row.as_object_mut().unwrap().remove("source_key");
     assert_eq!(result["sessions"][0]["cloud"], row);
+}
+
+#[test]
+fn cloud_text_hint_continues_the_same_search_with_the_configured_page_size() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
+    std::fs::write(
+        &fixture.config,
+        json!({"data_root": fixture.root.path(), "search_limit": 7}).to_string(),
+    )
+    .unwrap();
+    let mut reply = search_page(vec![], 7, Some("-next"));
+    reply["page"]["total_count"] = json!(12);
+    let server = serve_request(listener.try_clone().unwrap(), move |stream, bytes| {
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"q":"sample", "page":{"size":7}})
+        );
+        stream
+            .write_all(http("200 OK", &reply.to_string()).as_bytes())
+            .unwrap();
+    });
+    let output = fixture.run_connected(
+        fixture
+            .command()
+            .args(["search", "sample", "--source", "cloud"]),
+    );
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    let hint = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Continue with "))
+        .unwrap();
+    let mut args = vec!["search", "sample"];
+    args.extend(hint.split_whitespace());
+    expect_search(
+        &listener,
+        &fixture,
+        &args,
+        json!({"q":"sample", "page":{"size":7,"after":"-next"}}),
+        search_page(vec![], 7, None),
+    );
+}
+
+#[test]
+fn local_continuation_rechecks_access_with_one_cloud_row() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let fixture = Fixture::new(&origin);
+    fixture.local_database(&origin);
+    let mut args = vec!["search", "sample", "--source", "all", "--limit", "3"];
+    let first = expect_search(
+        &listener,
+        &fixture,
+        &args,
+        json!({"q":"sample","page":{"size":3}}),
+        search_page(vec![item(SESSION, "Cloud match", None)], 3, None),
+    );
+    args.extend(["--after", first["next_cursor"].as_str().unwrap()]);
+    let page = expect_search(
+        &listener,
+        &fixture,
+        &args,
+        json!({"q":"sample","page":{"size":1}}),
+        search_page(vec![item(SESSION, "Cloud match", None)], 1, None),
+    );
+    let rows = page["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.get("local").is_some()));
 }
 
 #[test]
@@ -1292,20 +1402,20 @@ fn scoped_author_activity_and_reverse_page_use_the_search_wire_contract() {
         &listener,
         &fixture,
         &["search", "--source", "cloud", "--after", "-next"],
-        json!({"page":{"after":"-next"}}),
-        search_page(vec![], 10, None),
+        json!({"page":{"after":"-next","size":20}}),
+        search_page(vec![], 20, None),
     );
     for (flag, key, value) in [
         ("--author-id", "id", OTHER),
         ("--author-email", "email", "robin@example.test"),
     ] {
-        let mut reply = search_page(vec![], 10, None);
+        let mut reply = search_page(vec![], 20, None);
         reply["author_filter_applied"] = json!(true);
         let result = expect_search(
             &listener,
             &fixture,
             &["search", flag, value],
-            json!({"filter":{"author":{key:value}}}),
+            json!({"filter":{"author":{key:value}},"page":{"size":20}}),
             reply,
         );
         assert_eq!(result["author_filter_applied"], true);
@@ -1338,6 +1448,9 @@ fn combined_one_row_pages_exhaust_cloud_before_each_distinct_local_identity() {
             (index != 1).then_some("server-cursor"),
         );
         let page = expect_search(&listener, &fixture, &cmd, query, reply);
+        if index == 0 {
+            assert_eq!(page["sources"]["local"]["truncated"], false);
+        }
         if index < 2 {
             assert_eq!(page["sessions"][0]["cloud"]["session_id"], id);
         } else {
@@ -1536,22 +1649,30 @@ fn a_pair_cannot_hide_a_local_hit_after_the_publication_changes() {
     let fixture = Fixture::new(&origin);
     fixture.local_database(&origin);
     let row = item(SESSION, "Cloud", Some("scope/sample-one"));
-    let args = ["search", "sample", "--source", "all", "--limit", "1"];
+    let args = ["search", "sample", "--source", "all", "--limit", "2"];
     let first = expect_search(
         &listener,
         &fixture,
         &args,
-        json!({"q":"sample","page":{"size":1}}),
-        search_page(vec![row.clone()], 1, None),
+        json!({"q":"sample","page":{"size":2}}),
+        search_page(vec![row.clone()], 2, None),
     );
-    let mut next = args.to_vec();
+    let mut next = vec!["search", "sample", "--source", "all", "--limit", "1"];
     next.extend(["--after", first["next_cursor"].as_str().unwrap()]);
+    let continued = expect_search(
+        &listener,
+        &fixture,
+        &next,
+        json!({"q":"sample","page":{"size":2}}),
+        search_page(vec![row.clone()], 2, None),
+    );
+    assert_eq!(continued["sessions"].as_array().unwrap().len(), 1);
     let mut changed = row;
     changed["revision"] = json!(THIRD);
     for items in [vec![changed], vec![]] {
         let server = serve_on(
             listener.try_clone().unwrap(),
-            http("200 OK", &search_page(items, 1, None).to_string()),
+            http("200 OK", &search_page(items, 2, None).to_string()),
         );
         assert_private_error(fixture.run(&next), "combined search changed");
         assert_cloud_post(

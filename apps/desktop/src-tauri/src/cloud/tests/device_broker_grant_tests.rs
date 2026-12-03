@@ -136,7 +136,7 @@ async fn cli_search_uses_only_the_requested_child_and_fails_closed_on_bad_echo()
             assert_eq!(requested, json!({"scope":child}));
             if !bad_echo {
                 let applied = directory_allowed && requested["scope"] == AUTHOR_SCOPE;
-                let page = json!({"items":[],"page":{"size":10,"next_cursor":null,"previous_cursor":null,"total_count":null},"author_filter_applied":applied,"rank_version":1});
+                let page = json!({"items":[],"page":{"size":20,"next_cursor":null,"previous_cursor":null,"total_count":null},"author_filter_applied":applied,"rank_version":1});
                 let search = serve_one(&listener, Some((200, page.to_string())));
                 assert_eq!(
                     search.line,
@@ -146,10 +146,9 @@ async fn cli_search_uses_only_the_requested_child_and_fails_closed_on_bad_echo()
                     search.header("authorization"),
                     Some("Bearer synthetic-child")
                 );
-                assert_eq!(
-                    serde_json::from_slice::<Value>(&search.body).unwrap()["filter"]["author"],
-                    json!({"name":"Alex"})
-                );
+                let search_body: Value = serde_json::from_slice(&search.body).unwrap();
+                assert_eq!(search_body["page"]["size"], 20);
+                assert_eq!(search_body["filter"]["author"], json!({"name":"Alex"}));
             }
         });
         if bad_echo {
