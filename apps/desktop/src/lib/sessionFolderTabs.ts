@@ -2,7 +2,7 @@
  * Pure view model for the Sessions tabs (Local, Personal, each Team).
  * A suggestion is not a choice. Callers get consent (Sync now) before they save.
  */
-import { cloudCaptureAgents, type CloudProjectGroup, type CloudWorkspace } from "./cloud"
+import { cloudUncapturedAgents, type CloudProjectGroup, type CloudWorkspace } from "./cloud"
 import {
   environmentKey,
   NATIVE_ENVIRONMENT_KEY,
@@ -119,7 +119,11 @@ export interface SessionFolderSources {
   destinations: (groupId: string) => readonly string[]
   /** Saved rules for all destinations. A rule that matches no group shows as a missing folder. */
   savedFolders: readonly SavedSessionFolder[]
-  /** Staged adds and moves: group ID to destination workspace ID. */
+  /**
+   * Staged adds and moves: group ID to the one destination workspace ID that the folder
+   * will sync to after Sync now. A folder syncs to one destination, so a staged entry
+   * for a folder saved elsewhere is a move.
+   */
   staged: ReadonlyMap<string, string>
   includeNonRepoFolders: boolean
   /** True when Cloud discovery finished without an error. Can't-sync reasons need it. */
@@ -180,17 +184,17 @@ function groupEntry(
 const sshHost = (environment?: string) =>
   environment?.startsWith("ssh:") ? environment.slice("ssh:".length) : undefined
 
+/** True when the group is on this Mac, not in WSL or over SSH. */
+const nativeGroup = (group: CloudProjectGroup) =>
+  (group.environment ?? NATIVE_ENVIRONMENT_KEY) === NATIVE_ENVIRONMENT_KEY
+
 /**
  * True when a non-native environment or an unfinished check blocks the group, whatever
  * its agents. Cloud captures only native folders. A blocked group always gets a
  * can't-sync reason.
  */
 function blockedGroup(group: CloudProjectGroup) {
-  return (
-    (group.environment ?? NATIVE_ENVIRONMENT_KEY) !== NATIVE_ENVIRONMENT_KEY ||
-    !!group.discoveryStale ||
-    group.groupingComplete === false
-  )
+  return !nativeGroup(group) || !!group.discoveryStale || group.groupingComplete === false
 }
 
 /** True when discovery verified that Cloud can capture this group now. */
@@ -209,9 +213,8 @@ export function cantSyncReason(
   const host = sshHost(group.environment)
   if (host) return { kind: "ssh", host }
   if (group.discoveryStale || group.groupingComplete === false) return { kind: "check_failed" }
-  const agents = group.indexedAgents ?? []
-  if (agents.length && agents.every((agent) => !cloudCaptureAgents.has(agent)))
-    return { kind: "agents", agents }
+  const agents = cloudUncapturedAgents(group)
+  if (agents) return { kind: "agents", agents }
   return { kind: "no_eligible_sessions" }
 }
 
@@ -229,13 +232,13 @@ function localRowKey(item: LocalRepositoryItem) {
 /** Merge local clones by repository identity, so one repository is one row. */
 function localTab(sources: SessionFolderSources): SessionsTabFolders {
   // Local rows with a group are native. Ignore WSL and SSH groups at the same path.
-  const groupByPath = new Map(
-    sources.groups
-      .filter(
-        (group) => (group.environment ?? NATIVE_ENVIRONMENT_KEY) === NATIVE_ENVIRONMENT_KEY,
-      )
-      .map((group) => [group.path, group]),
-  )
+  // A repository-wide group lists its other clones in memberPaths. An exact path wins.
+  const nativeGroups = sources.groups.filter(nativeGroup)
+  const groupByPath = new Map<string, CloudProjectGroup>()
+  for (const group of nativeGroups)
+    for (const member of group.memberPaths)
+      if (!groupByPath.has(member)) groupByPath.set(member, group)
+  for (const group of nativeGroups) groupByPath.set(group.path, group)
   const rows = new Map<string, LocalRepositoryItem[]>()
   for (const item of sources.local) {
     if (!sources.includeNonRepoFolders && item.isRepository === false) continue
@@ -339,8 +342,10 @@ function cloudTab(tab: SessionsTab, sources: SessionFolderSources): SessionsTabF
     const saved = sources.destinations(group.id)
     const stagedTo = sources.staged.get(group.id)
     const savedHere = saved.includes(destination)
-    // Discovery found these paths, so a saved rule for them is not missing.
-    for (const path of [group.path, ...group.memberPaths]) coveredPaths.add(path)
+    // Discovery found these paths, so a saved rule for them is not missing. Saved rules
+    // apply only to native folders, so a WSL or SSH group does not cover a rule.
+    if (nativeGroup(group))
+      for (const path of [group.path, ...group.memberPaths]) coveredPaths.add(path)
     // A staged move away hides the row here. A staged add or move to here shows it.
     const movingAway = stagedTo !== undefined && stagedTo !== destination
     if ((savedHere && !movingAway) || stagedTo === destination) {
