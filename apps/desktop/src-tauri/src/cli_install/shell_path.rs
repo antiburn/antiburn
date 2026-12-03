@@ -1,9 +1,13 @@
 use std::ffi::{CStr, CString, OsStr};
+use std::fs::OpenOptions;
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use antiburn_cli_runtime::{append_path_config, read_shell_profile, validate_directory_ancestors};
 use anyhow::{Context, Result, bail, ensure};
+use sha2::{Digest, Sha256};
 
 const POSIX_BLOCK: &str = r#"
 # Antiburn CLI
@@ -70,7 +74,20 @@ pub(super) fn check_path(
     command: &Path,
     configure: bool,
 ) -> Result<PathStatus> {
-    check_path_with_login_path(home, shell, config, command, configure, system_login_path)
+    check_path_with_login_path(home, shell, config, command, configure, |path| {
+        if !cfg!(target_os = "macos") {
+            return Ok(path);
+        }
+        let name = shell
+            .file_name()
+            .and_then(OsStr::to_str)
+            .context("Cannot identify the macOS login shell")?;
+        ensure!(
+            shell.canonicalize()? == Path::new("/bin").join(name),
+            "Cannot verify PATH for a non-system macOS login shell"
+        );
+        macos_login_path(Path::new("/etc"), name, path)
+    })
 }
 
 fn check_path_with_login_path(
@@ -249,11 +266,9 @@ fn configured_path(
     Ok(path)
 }
 
-/// Read the PATH that the standard macOS login profile sets, without sourcing it.
-fn system_login_path(path: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
-    if !cfg!(target_os = "macos") {
-        return Ok(path);
-    }
+/// Model a clean macOS login. Terminal-specific hooks and resumed sessions are outside this probe.
+fn macos_login_path(etc: &Path, shell: &str, path: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+    verify_macos_login_profiles(etc, shell)?;
     let inherited = std::env::join_paths(path).context("Cannot pass PATH to path_helper")?;
     let output = std::process::Command::new("/usr/libexec/path_helper")
         .arg("-s")
@@ -266,6 +281,101 @@ fn system_login_path(path: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         "Cannot read the macOS login PATH"
     );
     parse_login_path(&output.stdout)
+}
+
+/// Check the full system profiles. A custom profile can call path_helper and still change PATH.
+fn verify_macos_login_profiles(etc: &Path, shell: &str) -> Result<()> {
+    match shell {
+        "zsh" => {
+            // Apple Open Source tags zsh-84, zsh-84.120.1, and zsh-118.
+            verify_stock_profile(
+                &etc.join("zprofile"),
+                &[
+                    "0235d3c1b6cf21e7043fbc98e239ee4bc648048aafaf6be1a94a576300584ef2",
+                    "f320016e2cf13573731fbee34f9fe97ba867dd2a31f24893d3120154e9306e92",
+                ],
+            )?;
+            verify_stock_profile(
+                &etc.join("zshrc"),
+                &[
+                    "395fd54f8f263ce5a367326aa088e1d60bacbd2d279d1bc1d412a85a5d32b7f4",
+                    "fb5827cb4712b7e7932d438067ec4852c8955a9ff0f55e282473684623ebdfa1",
+                    "4d1ab5704f9d167a042fecac0d056c8a79a8ebd71e032d3489536c8db9ffe3e0",
+                ],
+            )?;
+            // Zsh can run a compiled profile in place of the text file.
+            for name in [
+                "zshenv",
+                "zlogin",
+                "zshenv.zwc",
+                "zprofile.zwc",
+                "zshrc.zwc",
+                "zlogin.zwc",
+            ] {
+                let path = etc.join(name);
+                match std::fs::symlink_metadata(&path) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!("Cannot check system shell profile {}", path.display())
+                        });
+                    }
+                    Ok(_) => bail!("Unexpected system shell profile {}", path.display()),
+                }
+            }
+        }
+        "bash" => {
+            // Apple Open Source tags bash-86.1 and bash-144.
+            verify_stock_profile(
+                &etc.join("profile"),
+                &["a3fe9f414586c0d3cacbe3b6920a09d8718e503bca22e23fef882203bf765065"],
+            )?;
+            verify_stock_profile(
+                &etc.join("bashrc"),
+                &[
+                    "b514a0f0c517eece8223ad09d5addc9e9a05058e440d0f63f89cc81d07098b73",
+                    "444c716ac2ccd9e1e3347858cb08a00d2ea38e8c12fdc5798380dc261e32e9ef",
+                ],
+            )?;
+        }
+        _ => bail!("Desktop cannot verify this macOS login shell"),
+    }
+    Ok(())
+}
+
+/// Reject profile symlinks. The parent can be macOS's standard /etc directory symlink.
+fn verify_stock_profile(path: &Path, expected_digests: &[&str]) -> Result<()> {
+    const MAX_PROFILE_BYTES: u64 = 16 * 1024;
+    let verify = || -> Result<()> {
+        ensure!(
+            std::fs::symlink_metadata(path)?.is_file(),
+            "System shell profile is redirected or is not a regular file"
+        );
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        ensure!(
+            file.metadata()?.is_file(),
+            "System shell profile is not a regular file"
+        );
+        let mut bytes = Vec::new();
+        file.take(MAX_PROFILE_BYTES + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 <= MAX_PROFILE_BYTES,
+            "System shell profile exceeds its size limit"
+        );
+        let digest: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        ensure!(
+            expected_digests.contains(&digest.as_str()),
+            "System shell profile has unsupported contents"
+        );
+        Ok(())
+    };
+    verify().with_context(|| format!("Cannot verify system shell profile {}", path.display()))
 }
 
 fn parse_login_path(output: &[u8]) -> Result<Vec<PathBuf>> {
@@ -419,6 +529,15 @@ mod tests {
         command
     }
 
+    fn check_user_path(
+        home: &Path,
+        shell: &Path,
+        command: &Path,
+        configure: bool,
+    ) -> Result<PathStatus> {
+        check_path_with_login_path(home, shell, None, command, configure, Ok)
+    }
+
     #[test]
     fn repairs_zsh_once_without_replacing_existing_profile() {
         let temp = tempfile::tempdir().unwrap();
@@ -436,13 +555,13 @@ mod tests {
         fs::set_permissions(&startup, fs::Permissions::from_mode(0o640)).unwrap();
 
         assert_eq!(
-            check_path(&home, shell, None, &command, false).unwrap(),
+            check_user_path(&home, shell, &command, false).unwrap(),
             PathStatus::Missing
         );
         assert_eq!(fs::read_to_string(&startup).unwrap(), original);
         for _ in 0..2 {
             assert_eq!(
-                check_path(&home, shell, None, &command, true).unwrap(),
+                check_user_path(&home, shell, &command, true).unwrap(),
                 PathStatus::Ready
             );
         }
@@ -456,7 +575,7 @@ mod tests {
         );
 
         #[cfg(target_os = "macos")]
-        {
+        if verify_macos_login_profiles(Path::new("/etc"), "zsh").is_ok() {
             let output = std::process::Command::new("/bin/zsh")
                 .args(["-fc", r#". "$1"; printf '%s' "$PATH""#, "fixture"])
                 .arg(&startup)
@@ -480,7 +599,7 @@ mod tests {
         let configured = "export PATH=\"$HOME/.local/bin:/usr/bin:/bin\"\n";
         fs::write(&startup, configured).unwrap();
         assert_eq!(
-            check_path(&home, shell, None, &command, true).unwrap(),
+            check_user_path(&home, shell, &command, true).unwrap(),
             PathStatus::Ready
         );
         assert_eq!(fs::read_to_string(&startup).unwrap(), configured);
@@ -495,7 +614,7 @@ mod tests {
         fs::create_dir_all(fish_config.parent().unwrap()).unwrap();
         let configured = "set -gx PATH \"$HOME/.local/bin\" $PATH\n";
         fs::write(&fish_config, configured).unwrap();
-        check_path(&home, Path::new("/bin/fish"), None, &command, true).unwrap();
+        check_user_path(&home, Path::new("/bin/fish"), &command, true).unwrap();
         assert_eq!(fs::read_to_string(&fish_config).unwrap(), configured);
 
         fs::write(
@@ -503,7 +622,7 @@ mod tests {
             "export PATH=\"$HOME/.local/bin:$PATH\"\n",
         )
         .unwrap();
-        check_path(&home, Path::new("/bin/bash"), None, &command, true).unwrap();
+        check_user_path(&home, Path::new("/bin/bash"), &command, true).unwrap();
         assert!(!home.join(".bash_profile").exists());
         assert_eq!(
             fs::read_to_string(home.join(".bashrc")).unwrap(),
@@ -523,7 +642,7 @@ mod tests {
         let script = "touch \"$HOME/executed\"\n";
         fs::write(&login, reset).unwrap();
         assert!(
-            check_path(&home, shell, None, &command, true)
+            check_user_path(&home, shell, &command, true)
                 .unwrap_err()
                 .to_string()
                 .contains(".zshrc")
@@ -532,14 +651,14 @@ mod tests {
         fs::remove_file(&login).unwrap();
 
         fs::write(&startup, script).unwrap();
-        assert!(check_path(&home, shell, None, &command, true).is_err());
+        assert!(check_user_path(&home, shell, &command, true).is_err());
         assert_eq!(fs::read_to_string(&startup).unwrap(), script);
         assert!(!home.join("executed").exists());
         fs::remove_file(&startup).unwrap();
 
         fs::write(&login, script).unwrap();
         symlink(&login, &startup).unwrap();
-        assert!(check_path(&home, shell, None, &command, true).is_err());
+        assert!(check_user_path(&home, shell, &command, true).is_err());
         assert_eq!(fs::read_to_string(&login).unwrap(), script);
         assert!(fs::symlink_metadata(&startup).unwrap().is_symlink());
         assert!(!home.join("executed").exists());
@@ -556,7 +675,7 @@ mod tests {
             "export PATH=/usr/bin:/bin\r\n",
         ] {
             fs::write(&startup, contents).unwrap();
-            let error = check_path(&home, Path::new("/bin/zsh"), None, &command, true).unwrap_err();
+            let error = check_user_path(&home, Path::new("/bin/zsh"), &command, true).unwrap_err();
             assert!(format!("{error:#}").contains("unsupported line endings"));
             assert_eq!(fs::read_to_string(&startup).unwrap(), contents);
         }
@@ -575,7 +694,7 @@ mod tests {
         ] {
             fs::write(&startup, configured).unwrap();
             assert_eq!(
-                check_path(&home, Path::new("/bin/zsh"), None, &command, true).unwrap(),
+                check_user_path(&home, Path::new("/bin/zsh"), &command, true).unwrap(),
                 PathStatus::Shadowed
             );
             assert_eq!(fs::read_to_string(&startup).unwrap(), configured);
@@ -624,6 +743,56 @@ mod tests {
 
         fs::write(&startup, "export PATH=\"$HOME/.local/bin:$PATH\"\n").unwrap();
         assert_eq!(check(false), PathStatus::Ready);
+    }
+
+    #[test]
+    fn custom_macos_login_profiles_leave_user_profiles_untouched() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let command = executable(&home.join(".local/bin"));
+        let etc = root.join("etc");
+        fs::create_dir(&etc).unwrap();
+        for (shell, profile, user_profile) in [
+            ("zsh", "zprofile", ".zshrc"),
+            ("bash", "profile", ".bash_profile"),
+        ] {
+            let shell_path = Path::new("/bin").join(shell);
+            let system_profile = etc.join(profile);
+            let startup = home.join(user_profile);
+            let original = "# Keep this comment\n";
+            fs::write(&startup, original).unwrap();
+            let check = |configure| {
+                check_path_with_login_path(&home, &shell_path, None, &command, configure, |path| {
+                    macos_login_path(&etc, shell, path)
+                })
+                .unwrap_err()
+            };
+
+            for contents in [
+                ". /nix/system/login-script\n",
+                "if [ -x /usr/libexec/path_helper ]; then\n\
+                 eval `/usr/libexec/path_helper -s`\n\
+                 fi\n\
+                 export PATH=\"/custom/bin:$PATH\"\n",
+            ] {
+                fs::write(&system_profile, contents).unwrap();
+                for configure in [false, true] {
+                    let error = format!("{:#}", check(configure));
+                    assert!(error.contains(profile) && error.contains("unsupported contents"));
+                }
+            }
+
+            let target = etc.join(format!("{profile}.custom"));
+            fs::rename(&system_profile, &target).unwrap();
+            symlink(&target, &system_profile).unwrap();
+            assert!(format!("{:#}", check(true)).contains("redirected"));
+            fs::remove_file(target).unwrap();
+            assert!(format!("{:#}", check(true)).contains("redirected"));
+
+            assert_eq!(fs::read_to_string(startup).unwrap(), original);
+            assert!(!home.join(".bashrc").exists());
+        }
     }
 
     #[test]

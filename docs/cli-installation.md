@@ -29,10 +29,14 @@ private runtime remains available when a terminal link cannot be created.
 
 Desktop reads simple PATH assignments for Zsh, Bash, and Fish in startup order.
 It starts with a clean PATH and checks which executable comes first without
-running startup scripts. When Desktop first creates the link or you select
-**Repair**, it appends `~/.local/bin` only if the command will resolve to the
-installed CLI. Existing commands keep their priority. Desktop leaves redirected
-files, Windows-style line endings, and scripts it cannot verify untouched.
+running startup scripts. For standard macOS Zsh and Bash login profiles, Desktop
+includes the PATH order from Apple's `path_helper`. If Desktop cannot verify a
+profile, it asks you to check the command in a new terminal.
+
+When Desktop first creates the link or you select **Repair**, it appends
+`~/.local/bin` only if the command will resolve to the installed CLI. Existing
+commands keep their priority. Desktop leaves redirected files, Windows-style
+line endings, and scripts it cannot verify untouched.
 To check a new terminal, run `command -v antiburn` or `command -v antiburn-dev`
 and check that it shows the link in `~/.local/bin`.
 
