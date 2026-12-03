@@ -58,6 +58,10 @@ const STATUS_REPLAY_DENIED: usize = 32;
 const CAPS_SMALL: usize = 33;
 const CURSOR_IDE: usize = 34;
 const PI_CAPACITY: usize = 35;
+const ALL_FORMATS: usize = 36;
+
+#[path = "six_route_scheduler_integration_tests.rs"]
+mod six_route_scheduler_tests;
 
 #[path = "sync_background_integration_tests.rs"]
 mod background_tests;
@@ -192,8 +196,11 @@ impl Service {
                         (404, serde_json::json!({}))
                     } else {
                         let mut formats = vec!["ClaudeJsonl", "OpenCodeSqliteV2"];
-                        if matches!(mode, CODEX_AND_PI | PI_CAPACITY) {
+                        if matches!(mode, CODEX_AND_PI | PI_CAPACITY | ALL_FORMATS) {
                             formats.extend(["CodexJsonl", "PiJsonl"]);
+                        }
+                        if mode == ALL_FORMATS {
+                            formats.extend(["CursorIdeComposer", "CursorCliAgentJsonl"]);
                         }
                         if mode == CURSOR_IDE {
                             formats.push("CursorIdeComposer");

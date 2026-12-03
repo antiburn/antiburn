@@ -696,6 +696,12 @@ terminal state and acknowledgment.
 
 ## Synthetic fixtures and checks
 
+The [six-provider fixtures](../../fixtures/cloud/six-routes/README.md) exercise
+folder-selected capture through the spool and the Desktop scheduler. Rebuild
+the native sources in a temporary directory. The Cursor CLI fixture covers a
+prompt, a reply, and an idle record. It does not establish a producer version
+or how that CLI records tools.
+
 [`fixtures/cloud/capture-v1`](../../fixtures/cloud/capture-v1) is the public
 `claude-native-capture-fixtures-v1` package. Its manifest pins each native input,
 typed section example, and independent reference stream part by length and

@@ -1,0 +1,6 @@
+{"type":"session","version":3,"id":"synthetic-pi-session","timestamp":"2026-01-01T00:00:00.000Z","cwd":"__SYNTHETIC_PROJECT__"}
+{"type":"session_info","id":"synthetic-info","parentId":null,"timestamp":"2026-01-01T00:00:00.500Z","name":"Synthetic native title"}
+{"type":"message","id":"00000001","parentId":"synthetic-info","timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":[{"type":"text","text":"Synthetic request."}]}}
+{"type":"message","id":"00000002","parentId":"00000001","timestamp":"2026-01-01T00:00:02.000Z","message":{"role":"assistant","provider":"synthetic","model":"synthetic-model","content":[{"type":"toolCall","id":"synthetic-call","name":"read","arguments":{"path":"/synthetic/missing.txt"}}]}}
+{"type":"message","id":"00000003","parentId":"00000002","timestamp":"2026-01-01T00:00:03.000Z","message":{"role":"toolResult","toolCallId":"synthetic-call","toolName":"read","isError":false,"content":[{"type":"text","text":"Synthetic file content"}]}}
+{"type":"message","id":"00000004","parentId":"00000001","timestamp":"2026-01-01T00:00:04.000Z","message":{"role":"user","content":[{"type":"text","text":"Try another branch."}]}}
