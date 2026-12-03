@@ -109,6 +109,10 @@ fn check_path_with_login_path(
     let (profiles, block) = match shell.file_name().and_then(OsStr::to_str) {
         Some("zsh") => {
             let root = config.unwrap_or(home);
+            // Zsh can run a newer compiled profile instead of the text file.
+            for name in [".zshenv.zwc", ".zprofile.zwc", ".zshrc.zwc", ".zlogin.zwc"] {
+                require_missing_profile(&root.join(name))?;
+            }
             let rc = root.join(".zshrc");
             let env = root.join(".zshenv");
             let interactive = vec![Profile(env.clone()), Profile(rc.clone())];
@@ -312,16 +316,7 @@ fn verify_macos_login_profiles(etc: &Path, shell: &str) -> Result<()> {
                 "zshrc.zwc",
                 "zlogin.zwc",
             ] {
-                let path = etc.join(name);
-                match std::fs::symlink_metadata(&path) {
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) => {
-                        return Err(error).with_context(|| {
-                            format!("Cannot check system shell profile {}", path.display())
-                        });
-                    }
-                    Ok(_) => bail!("Unexpected system shell profile {}", path.display()),
-                }
+                require_missing_profile(&etc.join(name))?;
             }
         }
         "bash" => {
@@ -341,6 +336,16 @@ fn verify_macos_login_profiles(etc: &Path, shell: &str) -> Result<()> {
         _ => bail!("Desktop cannot verify this macOS login shell"),
     }
     Ok(())
+}
+
+fn require_missing_profile(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            Err(error).with_context(|| format!("Cannot check shell profile {}", path.display()))
+        }
+        Ok(_) => bail!("Unexpected shell profile {}", path.display()),
+    }
 }
 
 /// Reject profile symlinks. The parent can be macOS's standard /etc directory symlink.
@@ -383,10 +388,12 @@ fn parse_login_path(output: &[u8]) -> Result<Vec<PathBuf>> {
         .strip_prefix("PATH=\"")
         .and_then(|output| output.strip_suffix("\"; export PATH;\n"))
         .context("Unsupported macOS login PATH output")?;
+    // The Apple profiles pass unquoted helper output to eval, which can collapse spaces.
     ensure!(
         !value
             .chars()
-            .any(|ch| ch.is_control() || matches!(ch, '"' | '\\' | '$' | '`')),
+            .any(|ch| ch.is_control() || matches!(ch, '"' | '\\' | '$' | '`'))
+            && !value.contains("  "),
         "Unsupported macOS login PATH output"
     );
     let path: Vec<_> = std::env::split_paths(value).collect();
@@ -799,10 +806,40 @@ mod tests {
     fn refuses_login_path_output_that_can_change_when_evaluated() {
         for output in [
             "PATH=\"/usr/bin:$HOME/.local/bin\"; export PATH;\n",
+            "PATH=\"/usr/bin:/opt/two  spaces/bin\"; export PATH;\n",
             "PATH=\"/usr/bin:relative\"; export PATH;\n",
             "PATH=\"/usr/bin:\"; export PATH;\n",
         ] {
             assert!(parse_login_path(output.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn leaves_user_zsh_profiles_with_compiled_companions_untouched() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let command = executable(&home.join(".local/bin"));
+        let config = home.join("zsh-config");
+        fs::create_dir(&config).unwrap();
+        let startup = config.join(".zshrc");
+        let original = "# Keep this comment\n";
+        fs::write(&startup, original).unwrap();
+
+        for name in [".zshenv.zwc", ".zprofile.zwc", ".zshrc.zwc", ".zlogin.zwc"] {
+            let compiled = config.join(name);
+            fs::write(&compiled, b"synthetic compiled profile").unwrap();
+            let error = check_path_with_login_path(
+                &home,
+                Path::new("/bin/zsh"),
+                Some(&config),
+                &command,
+                true,
+                Ok,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains(name));
+            assert_eq!(fs::read_to_string(&startup).unwrap(), original);
+            fs::remove_file(compiled).unwrap();
         }
     }
 }
