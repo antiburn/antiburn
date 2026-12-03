@@ -87,7 +87,8 @@ interface SessionFolderEntry {
 export type CantSyncReason =
   | { kind: "agents"; agents: readonly string[] }
   | { kind: "wsl"; distro: string }
-  | { kind: "ssh"; host: string }
+  /** `hostId` is the remote host ID from the environment key, not a display name. */
+  | { kind: "ssh"; hostId: string }
   | { kind: "check_failed" }
   | { kind: "no_eligible_sessions" }
 
@@ -209,8 +210,8 @@ export function cantSyncReason(
   const distro = wslDistroKey(group.environment)
   if (distro) return { kind: "wsl", distro: distroLabel(distro) }
   // Discovery never finishes the check for an SSH folder, so a retry cannot help.
-  const host = sshHostKey(group.environment)
-  if (host) return { kind: "ssh", host }
+  const hostId = sshHostKey(group.environment)
+  if (hostId) return { kind: "ssh", hostId }
   if (group.discoveryStale || group.groupingComplete === false) return { kind: "check_failed" }
   const agents = cloudUncapturedAgents(group)
   if (agents) return { kind: "agents", agents }

@@ -587,16 +587,28 @@ describe("cantSyncReason", () => {
     ).toEqual({ kind: "no_eligible_sessions" })
   })
 
-  it("names the SSH host instead of asking for a retry", () => {
+  it("gives the SSH host ID instead of asking for a retry", () => {
     expect(
       cantSyncReason(
         group("s", {
           captureSupported: false,
-          environment: "ssh:box",
+          environment: "ssh:11111111-2222-3333-4444-555555555555",
           groupingComplete: false,
         }),
       ),
-    ).toEqual({ kind: "ssh", host: "box" })
+    ).toEqual({ kind: "ssh", hostId: "11111111-2222-3333-4444-555555555555" })
+  })
+
+  it("gives a WSL folder with only Antigravity sessions the WSL reason", () => {
+    expect(
+      cantSyncReason(
+        group("w", {
+          captureSupported: false,
+          environment: "wsl:ubuntu",
+          indexedAgents: ["antigravity"],
+        }),
+      ).kind,
+    ).toBe("wsl")
   })
 
   it("asks for a retry when the check did not finish", () => {
