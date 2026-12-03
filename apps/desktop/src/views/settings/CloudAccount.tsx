@@ -668,6 +668,14 @@ function CloudProjectsAccount({
       : savedTeams(moveGroup.id).some(([id]) => id === folderMove.from))
       ? folderMove
       : undefined
+  const cachedMove =
+    folderMove?.accountId === identity.id &&
+    projects?.groups.some(
+      (group) =>
+        group.id === folderMove.groupId && group.discoveryStale && group.previouslyEligible,
+    )
+      ? folderMove
+      : undefined
   const moveTargetUnavailable =
     !!move?.to && !projects?.workspaces?.some(({ id }) => id === move.to)
   const moveSourcePolicy = (snapshot: CloudViewSnapshot, from: string) =>
@@ -866,7 +874,9 @@ function CloudProjectsAccount({
         syncActivity))
     : null
   const canSubmit =
-    !syncPending && (canSave || (!hasStagedChoices && canSyncSavedFolders(value)))
+    !syncPending &&
+    !cachedMove &&
+    (canSave || (!hasStagedChoices && canSyncSavedFolders(value)))
   const hasUsableFolder =
     canSubmit ||
     (!storageUnknown &&
@@ -1151,39 +1161,52 @@ function CloudProjectsAccount({
                       : undefined
                   const syncFound =
                     folderProgress && folderSyncFoundCount(group, folderProgress)
-                  const pendingMove = move?.groupId === group.id ? move : undefined
+                  const cachedChoice = !!(
+                    group.discoveryStale &&
+                    group.previouslyEligible &&
+                    !storageUnknown &&
+                    !projects.scopeInvalid &&
+                    !projects.error &&
+                    !value.cloud.setupError
+                  )
+                  const displayedMove =
+                    cachedChoice && cachedMove && cachedMove.from === savedDestination
+                      ? cachedMove
+                      : move
+                  const pendingMove =
+                    displayedMove?.groupId === group.id ? displayedMove : undefined
                   const sourceRevision =
                     savedDestination &&
                     moveSourcePolicy(value, savedDestination)?.policyRevision
-                  const canMove =
+                  const showMovePicker =
                     !value.cloud.setupError &&
                     !projects.scopeInvalid &&
                     (multipleWorkspaces || !!pendingMove) &&
                     !!savedDestination &&
                     !!sourceRevision &&
                     projects.workspaces?.some(({ id }) => id === savedDestination) &&
-                    !unverifiedGroup &&
-                    group.captureSupported
-                  const showChoice = canMove || teams.length === 0 || savedPersonal
+                    ((!unverifiedGroup && group.captureSupported) || cachedChoice)
+                  const showChoice = showMovePicker || teams.length === 0 || savedPersonal
                   const descriptionId = `cloud-settings-folder-${encodeURIComponent(group.id)}`
                   if (!showChoice && displayedTeams.length === 0) return null
                   const showPersonal =
-                    !canMove && savedPersonal && (teams.length > 0 || multipleWorkspaces)
+                    !showMovePicker && savedPersonal && (teams.length > 0 || multipleWorkspaces)
                   const draftTarget = projects.targets?.[group.id]
                   const pickWorkspace =
-                    canMove ||
+                    showMovePicker ||
                     (!savedPersonal &&
                       (multipleWorkspaces || (!!draftTarget && draftTarget !== personalId)))
                   const label = `Sync ${group.name}: ${group.path}`
                   const controlLabel = showPersonal ? `${label} to Personal` : label
                   const hasSavedControl = !!savedDestination || savedPersonal
-                  const unavailable = hasSavedControl ? null : folderUploadUnavailable(group)
+                  const unavailable =
+                    hasSavedControl || cachedChoice ? null : folderUploadUnavailable(group)
                   const controlMessage =
                     unavailable ??
                     (storageUnknown
                       ? "Sync status unavailable"
                       : (savedPersonal && !policy?.policyRevision) ||
-                          (canMove && move && !pendingMove)
+                          (showMovePicker && move && !pendingMove)
                         ? "Saved"
                         : !hasSavedControl && projects.loading
                           ? "Not ready"
@@ -1215,14 +1238,14 @@ function CloudProjectsAccount({
                         />
                       </div>
                       <div className="col-start-2 flex min-w-0 max-w-full flex-col items-start gap-2 @min-[30rem]:col-start-3 @min-[30rem]:items-end">
-                        {!canMove &&
+                        {!showMovePicker &&
                           displayedTeams.map(([team, teamPolicy]) =>
                             savedTeamControl(group.id, label, team, teamPolicy, descriptionId),
                           )}
                         {showChoice && (
                           <div
                             data-cloud-workspace={
-                              canMove
+                              showMovePicker
                                 ? savedDestination
                                 : savedPersonal
                                   ? personalId
@@ -1244,24 +1267,36 @@ function CloudProjectsAccount({
                                 selected={
                                   pendingMove
                                     ? !!pendingMove.to
-                                    : savedPersonal || (!unverifiedGroup && selected(group.id))
+                                    : savedPersonal ||
+                                      ((!unverifiedGroup || cachedChoice) && selected(group.id))
                                 }
                                 showSelectedWorkspaceLabel
                                 keepWorkspacePicker={!!pendingMove}
                                 workspaces={pickWorkspace ? projects.workspaces : undefined}
                                 destinationId={personalId}
                                 selectedWorkspace={
-                                  canMove
+                                  showMovePicker
                                     ? (pendingMove?.to ?? savedDestination)
                                     : pickWorkspace
                                       ? draftTarget
                                       : undefined
                                 }
-                                disabled={!!controlMessage || !!(canMove && projects.loading)}
-                                busy={folderControlsBusy}
+                                disabled={
+                                  !!controlMessage || !!(showMovePicker && projects.loading)
+                                }
+                                disableWorkspaceOptions={cachedChoice}
+                                disableOffOption={cachedChoice && !!showMovePicker}
+                                busy={
+                                  folderControlsBusy ||
+                                  (cachedChoice && !pickWorkspace && !savedPersonal)
+                                }
                                 onSelect={(next, workspace) => {
-                                  if (folderControlsBusy) return
-                                  if (canMove && savedDestination && sourceRevision) {
+                                  if (
+                                    folderControlsBusy ||
+                                    (cachedChoice && (next || showMovePicker))
+                                  )
+                                    return
+                                  if (showMovePicker && savedDestination && sourceRevision) {
                                     const to = next ? workspace : undefined
                                     setFolderMove(
                                       to === savedDestination

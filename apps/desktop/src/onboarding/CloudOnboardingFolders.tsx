@@ -205,6 +205,7 @@ export function CloudFolderSyncControl({
   keepWorkspacePicker = false,
   forceWorkspacePicker = false,
   disableWorkspaceOptions = false,
+  disableOffOption = false,
   selectedWorkspaceLabel,
   onSelect,
 }: {
@@ -226,6 +227,8 @@ export function CloudFolderSyncControl({
   forceWorkspacePicker?: boolean
   /** Keep destinations visible while their folder evidence needs a fresh check. */
   disableWorkspaceOptions?: boolean
+  /** A staged removal also needs a verified folder before it can be saved. */
+  disableOffOption?: boolean
   selectedWorkspaceLabel?: string | undefined
   onSelect: (selected: boolean, destination?: string) => void
 }) {
@@ -244,7 +247,7 @@ export function CloudFolderSyncControl({
         ? (selectedWorkspace ?? destinationId)
         : ""
     const options = [
-      { id: "", label: "Don't sync" },
+      { id: "", label: "Don't sync", disabled: disableOffOption },
       ...(needsWorkspaceChoice
         ? [{ id: chooseWorkspace, label: "Choose a workspace", disabled: true }]
         : []),
@@ -278,8 +281,9 @@ export function CloudFolderSyncControl({
         disabled={disabled || busy}
         onChange={(event) => {
           const target = event.currentTarget.value
-          if (target === "") onSelect(false)
-          else if (
+          if (target === "") {
+            if (!disableOffOption) onSelect(false)
+          } else if (
             !disableWorkspaceOptions &&
             workspaces?.some((workspace) => workspace.id === target)
           )

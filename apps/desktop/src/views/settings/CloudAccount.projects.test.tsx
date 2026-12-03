@@ -774,8 +774,31 @@ it("keeps a staged workspace change editable when its target disappears", async 
   fireEvent.change(picker, { target: { value: team.id } })
   expect(save).toBeEnabled()
 
+  const page = await ongoing.groups.getMockImplementation()!(
+    { accountId: "synthetic-user", destinationId: personal.id },
+    null,
+  )
+  let finish!: (value: typeof page) => void
+  ongoing.groups.mockReturnValueOnce(
+    new Promise((resolve) => {
+      finish = resolve
+    }),
+  )
   workspaces.mockResolvedValue([personal])
-  await act(() => session.loadProjects())
+  picker.focus()
+  let refresh!: Promise<void>
+  act(() => {
+    refresh = session.loadProjects()
+  })
+  await waitFor(() => expect(ongoing.groups).toHaveBeenCalledTimes(2))
+  expect(picker).toHaveFocus()
+  expect(picker).toHaveValue(team.id)
+  expect(within(picker).getByRole("option", { name: "Personal" })).toBeDisabled()
+  expect(save).toBeDisabled()
+  await act(async () => {
+    finish(page)
+    await refresh
+  })
 
   expect(picker).toHaveValue(team.id)
   expect(picker).toBeEnabled()
@@ -1738,22 +1761,28 @@ it("refreshes eligible workspaces and signs out while a folder save is pending",
   expect(ongoing.backfill).not.toHaveBeenCalled()
 })
 
-it("keeps usable cached choices and focus after a background read fails", async () => {
+it("keeps the focused choice and requires a fresh folder check after a background read fails", async () => {
   const { port, ongoing } = cloudProjectFixture()
   const session = new CloudSession(port, { analytics: false })
   render(<Account session={session} />)
   const choice = await screen.findByRole("switch", { name: /Sync Studio/ })
   choice.focus()
+  const discover = ongoing.groups.getMockImplementation()!
   ongoing.groups.mockRejectedValue(new Error("Synthetic discovery failure"))
   await act(() => session.loadProjects(false, false))
 
   expect(choice).toBeVisible()
-  expect(choice).toBeEnabled()
+  expect(choice).toBeChecked()
   expect(choice).toHaveFocus()
-  expect(screen.queryByRole("alert")).not.toBeInTheDocument()
-  expect(footerStatus()).toHaveTextContent("Folder sync not started")
-  expect(screen.getByRole("button", { name: "Start syncing" })).toBeEnabled()
-  expect(screen.queryByRole("button", { name: "Retry folders" })).not.toBeInTheDocument()
+  expect(choice).toHaveAttribute("aria-disabled", "true")
+  expect(screen.getByRole("alert")).toHaveTextContent("Could not check session folders.")
+  expect(screen.queryByRole("button", { name: "Start syncing" })).not.toBeInTheDocument()
+  ongoing.groups.mockImplementation(discover)
+  fireEvent.click(screen.getByRole("button", { name: "Check again" }))
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Start syncing" })).toBeEnabled(),
+  )
+  expect(choice).not.toHaveAttribute("aria-disabled")
   expect(ongoing.enable).not.toHaveBeenCalled()
 })
 
@@ -2765,7 +2794,8 @@ it("keeps cached exclusions during a failed read and leaves new groups unapprove
   })
   await waitFor(() => expect(ongoing.groups).toHaveBeenCalledTimes(2))
   expect(studio).toBeVisible()
-  expect(studio).toBeEnabled()
+  expect(studio).toHaveAttribute("aria-disabled", "true")
+  fireEvent.click(studio)
   expect(studio).not.toBeChecked()
   expect(screen.queryByText("No session folders found.")).not.toBeInTheDocument()
   await act(async () => {
