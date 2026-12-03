@@ -169,7 +169,7 @@ pub(crate) enum GetSource {
 #[derive(Debug, Args)]
 pub struct WorkspacesArgs {
     /// Number of workspaces per page.
-    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u16).range(1..=100))]
+    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u16).range(1..=i64::from(MAX_SEARCH_LIMIT)))]
     pub(crate) limit: u16,
     /// Request the page after this cursor.
     #[arg(long, conflicts_with = "before", allow_hyphen_values = true)]
@@ -244,10 +244,16 @@ fn parse_rfc3339(value: &str) -> Result<String, String> {
 
 #[cfg(feature = "cloud")]
 fn parse_after(value: &str) -> Result<String, String> {
+    validate_search_cursor(value)?;
+    Ok(value.to_owned())
+}
+
+#[cfg(feature = "cloud")]
+pub(crate) fn validate_search_cursor(value: &str) -> Result<(), String> {
     if value.is_empty() || value.len() > 131072 || value.chars().any(char::is_control) {
         return Err("cursor must contain 1 to 131072 bytes without control characters".into());
     }
-    Ok(value.to_owned())
+    Ok(())
 }
 
 #[cfg(test)]
