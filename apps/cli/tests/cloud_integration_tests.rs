@@ -65,14 +65,15 @@ impl Fixture {
     }
 
     fn run_connected(&self, command: &mut Command) -> Output {
-        self.run_with_broker_reply(
-            command,
-            json!({
-                "origin": self.origin,
-                "read_token": KEY,
-                "personal_workspace_id": WORKSPACE
-            }),
-        )
+        self.run_with_broker_reply(command, self.connected_reply())
+    }
+
+    fn connected_reply(&self) -> Value {
+        json!({
+            "origin": self.origin,
+            "read_token": KEY,
+            "personal_workspace_id": WORKSPACE
+        })
     }
 
     fn run_with_broker_reply(&self, command: &mut Command, body: Value) -> Output {
@@ -1332,7 +1333,12 @@ fn cloud_text_hint_continues_the_same_search_with_the_configured_page_size() {
         json!({"q":"sample", "page":{"size":7,"after":"-next"}}),
         search_page(vec![], 7, None),
     );
-    let next = follow_search_hint(&fixture, &output, "Continue with ");
+    let next = follow_search_hint(
+        &fixture,
+        &output,
+        "Continue with ",
+        "device-read-session-v1\n",
+    );
     assert!(next.status.success(), "{:?}", next.stderr);
     assert_cloud_post(
         server,
@@ -1340,7 +1346,7 @@ fn cloud_text_hint_continues_the_same_search_with_the_configured_page_size() {
     );
 }
 
-fn follow_search_hint(fixture: &Fixture, output: &Output, label: &str) -> Output {
+fn follow_search_hint(fixture: &Fixture, output: &Output, label: &str, request: &str) -> Output {
     assert!(
         output.status.success(),
         "{}",
@@ -1354,10 +1360,13 @@ fn follow_search_hint(fixture: &Fixture, output: &Output, label: &str) -> Output
     let bin = tempfile::tempdir_in(fixture.root.path()).unwrap();
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_antiburn"), bin.path().join("antiburn"))
         .unwrap();
-    fixture.run_connected(
+    Fixture::run_with_scope(
         Command::new("/bin/sh")
             .args(["-c", hint])
             .env("PATH", bin.path()),
+        &fixture.root.path().join("ai.antiburn.desktop"),
+        fixture.connected_reply(),
+        request,
     )
 }
 
@@ -1423,7 +1432,7 @@ fn scoped_search_hints_keep_the_query_and_filters_as_literal_shell_arguments() {
     ] {
         request["page"] = json!({"size":3, direction:cursor});
         let server = serve_search_page(&listener, request.clone(), search_page(vec![], 3, None));
-        let output = follow_search_hint(&fixture, &first, label);
+        let output = follow_search_hint(&fixture, &first, label, "device-read-authors-v1\n");
         assert!(output.status.success(), "{:?}", output.stderr);
         assert_cloud_post(server, &target);
     }
