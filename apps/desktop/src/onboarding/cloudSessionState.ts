@@ -11,7 +11,6 @@ import {
   type CloudSnapshot,
   type CloudSourceSelection,
   type CloudWorkspace,
-  type CloudWorkspaceRecovery,
   type DesktopCloudProjectGroup,
   type SyncResult,
 } from "../lib/cloud"
@@ -77,7 +76,6 @@ export interface CloudViewSnapshot {
   deviceUploadEnabled?: boolean
   lastTeamSync?: CloudOngoingStatus | null
   teamStatuses?: Readonly<Record<string, CloudOngoingStatus>> | undefined
-  workspaceConnections?: Readonly<Record<string, CloudWorkspaceRecovery>>
 }
 
 /** Compare consent-relevant roots without treating display-count changes as edits. */
@@ -316,21 +314,13 @@ const messages = {
   rejected: "Cloud could not verify this connection. Sign in again to continue.",
   invalid_response: "Cloud returned an unexpected response. Try again later.",
   credential_failed:
-    "Antiburn could not open your saved sign-in. Unlock your device's password storage, or sign out and sign in again.",
+    "Antiburn could not read or save sign-in on this device. Unlock your device's password storage and try again.",
   unavailable: "Cloud is not available in this build. You can continue locally.",
   reauth_required: "Sign in again to use Antiburn Cloud.",
-  revocation_unconfirmed:
-    "Signed out on this device. Cloud has not confirmed that the connection is closed. Open Cloud settings to finish.",
 } as const
 
 /** Map closed desktop states to safe copy without exposing provider errors. */
 export const cloudStatusMessage = (status: CloudSnapshot["status"]) => messages[status]
-
-/** A closed account grant can retain proof that must be cleaned up before reconnecting. */
-export const cloudAccountCleanupPending = (value: CloudSnapshot) =>
-  !!(value.revocationPending || value.localCleanupPending)
-
-export const cloudSignOutBeforeSignIn = "Sign out on this device before you sign in again."
 
 /** Distinguish fresh setup from an unreadable saved-upload state. */
 export const cloudUploadStatusUnknown = (value: CloudOngoingStatus | null | undefined) =>
@@ -607,7 +597,6 @@ export function accountViewPatch(
           ongoing: null,
           lastTeamSync: null,
           teamStatuses: {},
-          workspaceConnections: {},
           uploadActionError: null,
         }
       : value.setupError && !previous.cloud.setupError && previous.projects
@@ -664,29 +653,6 @@ export function matchesFolderGrant(
     cloud.grantId === grant.grantId &&
     cloud.grantExpiresAt === grant.grantExpiresAt
   )
-}
-
-/** Merge new workspace recovery facts without clearing a known display name. */
-export function workspaceRecoveryPatch(
-  snapshot: CloudViewSnapshot,
-  recovery: CloudWorkspaceRecovery,
-): Partial<CloudViewSnapshot> | null {
-  if (
-    recovery.localResetAvailable === undefined &&
-    recovery.remoteRevocationUnconfirmed === undefined
-  )
-    return null
-  const id = recovery.workspaceId
-  return {
-    workspaceConnections: {
-      ...snapshot.workspaceConnections,
-      [id]: {
-        ...recovery,
-        workspaceName:
-          recovery.workspaceName ?? snapshot.workspaceConnections?.[id]?.workspaceName,
-      },
-    },
-  }
 }
 
 /** Keep saved Team labels and known folders when an older event omits display metadata. */

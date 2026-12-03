@@ -9,7 +9,6 @@ import {
   type DesktopCloudProjectGroup,
   type CloudOngoingStatus,
   type CloudDestinationBinding,
-  type CloudWorkspaceRecovery,
 } from "../lib/cloud"
 import { noteCloudAction, noteCloudScreenViewed } from "../lib/onboardingAnalytics"
 import { advanceFolderMoveScope, createFolderMove } from "./cloudFolderMove"
@@ -45,7 +44,6 @@ import {
   teamFoldersToConfirm,
   teamStatusPatch,
   uploadPolicy,
-  workspaceRecoveryPatch,
   type CloudViewSnapshot,
 } from "./cloudSessionState"
 import {
@@ -96,12 +94,12 @@ export class CloudSession {
   private listeners = new Set<() => void>()
   private stop: (() => void) | undefined
   private stopOngoing: (() => void) | undefined
-  private stopWorkspace: (() => void) | undefined
   private stopLocalTools: (() => void) | undefined
   private localToolsLoading = false
   private localToolsEventGeneration = 0
   private localToolsStatusRevision = -1
   private accountRead: AbortController | undefined
+  private closingGrant: { accountId: string; grantId: CloudSnapshot["grantId"] } | undefined
   private accountActionPending = false
   private otherActionPending = false
   private workspaceRead: AbortController | undefined
@@ -156,7 +154,6 @@ export class CloudSession {
         if (!this.accountActionPending) this.receive(cloud)
       },
       receivePolicy: (status) => this.receiveOngoing(status),
-      receiveWorkspace: (recovery) => this.receiveWorkspaceRecovery(recovery),
       isActive: () => this.active,
       isVisible: () => this.visible,
       getPages: () => this.projectDraft.pages,
@@ -212,12 +209,11 @@ export class CloudSession {
         this.stop = undefined
         this.stopOngoing?.()
         this.stopOngoing = undefined
-        this.stopWorkspace?.()
-        this.stopWorkspace = undefined
         this.stopLocalTools?.()
         this.stopLocalTools = undefined
         this.localToolsLoading = false
         this.accountActionPending = false
+        this.closingGrant = undefined
         this.projectReader.abort()
         this.accountRead?.abort()
         this.workspaceRead?.abort()
@@ -291,6 +287,12 @@ export class CloudSession {
    * Setup failures stop pending discovery and keep cached choices available.
    */
   private receive(value: CloudSnapshot) {
+    if (
+      value.identity &&
+      this.closingGrant?.accountId === value.identity.id &&
+      this.closingGrant.grantId === value.grantId
+    )
+      return
     this.revision++
     const previous = this.snapshot.cloud
     const { resetProjects, contextChanged, sourcesChanged } = cloudContextChange(
@@ -465,16 +467,6 @@ export class CloudSession {
         }
         this.stopOngoing = stop
       }
-      if (this.port.watchWorkspace && !this.stopWorkspace) {
-        const stop = await this.port.watchWorkspace((connection) => {
-          if (this.active && generation === this.generation) this.receiveWorkspace(connection)
-        })
-        if (!currentLoad()) {
-          stop()
-          return
-        }
-        this.stopWorkspace = stop
-      }
       if (this.port.displayHome) {
         void this.port
           .displayHome()
@@ -522,18 +514,6 @@ export class CloudSession {
       (!this.snapshot.projects || projectsAtDispatch === this.snapshot.projects)
     )
       await this.loadProjects()
-  }
-  /** Apply legacy cleanup only to the active account. It does not change consent. */
-  private receiveWorkspace(recovery: CloudWorkspaceRecovery) {
-    const { accountId, workspaceId } = recovery
-    const binding = this.projectBinding(true)
-    if (binding?.accountId !== accountId || binding.destinationId === workspaceId) return
-    this.receiveWorkspaceRecovery(recovery)
-  }
-  /** Merge recovery from a status read or a newer cleanup event. */
-  private receiveWorkspaceRecovery(recovery: CloudWorkspaceRecovery) {
-    const patch = workspaceRecoveryPatch(this.snapshot, recovery)
-    if (patch) this.publish(patch)
   }
   /** Accept only the observed account's policy. No status event grants new consent. */
   private receiveOngoing(status: CloudOngoingStatus, includeTeams = false) {
@@ -827,6 +807,11 @@ export class CloudSession {
     if (this.analytics && action) noteCloudAction(this.snapshot.screen, action)
     const generation = this.generation
     this.accountActionPending = true
+    if (action === "sign_out") {
+      const { identity, grantId } = this.snapshot.cloud
+      this.closingGrant = identity ? { accountId: identity.id, grantId } : undefined
+      this.receive({ ...emptyCloudSnapshot, authEnabled: this.snapshot.cloud.authEnabled })
+    }
     // An account read already in flight can hold state from before this action.
     const revision = ++this.revision
     this.publish({ error: null, accountReadFailed: false })
@@ -838,11 +823,15 @@ export class CloudSession {
       const consistent = fresh || JSON.stringify(this.snapshot.cloud) === JSON.stringify(value)
       return consistent && value.status !== "credential_failed"
     } catch (error) {
-      if (this.active && generation === this.generation)
+      if (this.active && generation === this.generation) {
+        if (action === "sign_out" && this.revision === revision)
+          this.receive({ ...this.snapshot.cloud, status: "credential_failed" })
         this.publish({ error: failureMessage(error) })
+      }
       return false
     } finally {
       if (this.active && generation === this.generation) {
+        this.closingGrant = undefined
         this.accountActionPending = false
         this.publish({})
       }
@@ -866,7 +855,7 @@ export class CloudSession {
   cancel = () => this.run("cancel", this.port.cancel)
   /** Cancel while navigating away without adding a second action event. */
   cancelSilently = () => this.run(null, this.port.cancel)
-  /** Close the account connection and let desktop code clean up old Team grants. */
+  /** Stop folder work before Desktop closes the account connection. */
   signOut = () =>
     this.run(
       "sign_out",
@@ -880,55 +869,6 @@ export class CloudSession {
       },
       { canInterrupt: true },
     )
-  /** Run only after the UI's separate reset confirmation; keep the remote warning. */
-  resetLocal = () => this.run(null, this.port.resetLocal)
-  /** Clear an old Team connection without changing the account or folder consent. */
-  resetWorkspace = async (workspaceId: string) => {
-    const binding = this.projectBinding(true)
-    const connection = this.snapshot.workspaceConnections?.[workspaceId]
-    const reset = this.port.resetWorkspace
-    if (
-      !this.active ||
-      !binding ||
-      connection?.accountId !== binding.accountId ||
-      !connection.localResetAvailable ||
-      !reset ||
-      this.snapshot.busy
-    )
-      return false
-    const generation = this.generation
-    const authority = this.folderMoveScope.authority
-    const current = () =>
-      this.active &&
-      generation === this.generation &&
-      authority === this.folderMoveScope.authority &&
-      this.projectBinding(true)?.accountId === binding.accountId &&
-      this.projectBinding(true)?.destinationId === binding.destinationId
-    this.publish({ busy: true, error: null, accountReadFailed: false })
-    try {
-      const status = await reset(binding, workspaceId)
-      if (!current()) return false
-      if (status !== "signed_out") {
-        this.publish({ error: "Could not clear the old Team connection. Try again." })
-        return false
-      }
-      if (this.snapshot.workspaceConnections?.[workspaceId] === connection)
-        this.receiveWorkspace({
-          ...connection,
-          localResetAvailable: false,
-          remoteRevocationUnconfirmed: true,
-        })
-      return true
-    } catch {
-      if (current())
-        this.publish({
-          error: "Could not clear the old Team connection. Try again.",
-        })
-      return false
-    } finally {
-      if (this.active && generation === this.generation) this.publish({ busy: false })
-    }
-  }
   /** Fence in-flight work when its account, sources, or selected folders change. */
   private invalidateContentConfirmation() {
     this.consentRevision++

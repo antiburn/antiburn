@@ -397,9 +397,7 @@ fn cloud_http_returns_decoded_logout_proof_before_authority_validation() {
         );
         worker.join().unwrap();
         assert!(engine.session().is_none());
-        let cleanup = vault.read().unwrap().unwrap();
-        assert!(cleanup.session.is_none());
-        assert_eq!(cleanup.refresh_token, "synthetic-desktop-refresh");
+        assert!(vault.read().unwrap().is_none());
     }
 }
 

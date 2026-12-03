@@ -4,7 +4,6 @@ import type {
   CloudPort,
   CloudSnapshot,
   CloudWorkspace,
-  CloudWorkspaceRecovery,
 } from "../lib/cloud"
 import { retryCloudRead } from "./cloudReadRetry"
 import {
@@ -95,7 +94,6 @@ export interface ProjectScopeObserver {
   policyRevision: () => number
   receiveAccount: (value: CloudSnapshot) => void
   receivePolicy: (value: CloudOngoingStatus) => void
-  receiveWorkspace: (value: CloudWorkspaceRecovery) => void
 }
 
 /** Read workspaces for the current account and keep newer desktop events.
@@ -186,14 +184,6 @@ export async function readCloudProjectScope(
       const current = observer.getSnapshot()
       if (previous.teamStatuses?.[id] === current.teamStatuses?.[id])
         observer.receivePolicy(team)
-      if (previous.workspaceConnections?.[id] === current.workspaceConnections?.[id])
-        observer.receiveWorkspace({
-          accountId: team.accountId,
-          workspaceId: id,
-          workspaceName: team.workspaceName,
-          localResetAvailable: team.localResetAvailable,
-          remoteRevocationUnconfirmed: team.remoteRevocationUnconfirmed,
-        })
     }
   }
   if (status && revision === observer.policyRevision()) observer.receivePolicy(status)

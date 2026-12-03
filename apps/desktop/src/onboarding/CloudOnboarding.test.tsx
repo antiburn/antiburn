@@ -362,8 +362,7 @@ it("cancels only the pending browser attempt before local completion", async () 
   port.cancel = vi.fn(async () => ({
     ...emptyCloudSnapshot,
     authEnabled: true,
-    status: "revocation_unconfirmed" as const,
-    revocationPending: true,
+    status: "cancelled" as const,
   }))
   const done = vi.fn()
   render(<CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={done} />)

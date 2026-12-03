@@ -113,12 +113,8 @@ attempt, and a process restart invalidate the old attempt. A restarted process
 does not restore an ephemeral listener or reuse its verifier.
 An OS missing-launcher error before browser handoff clears only that attempt and
 permits retry. Other opener errors do not prove that handoff failed.
-Browser approval can create a connection before the callback arrives. Canceling,
-replacing, or losing that callback therefore preserves unconfirmed revocation.
-Without a refresh credential, Settings offers a local reset for that exact
-workspace. Reset permits a new connection without waiting for remote
-revocation. An unresolved team approval does not block Personal sign-in. An
-explicit browser denial does not need a reset.
+After an abandoned approval, start a new sign-in. A missing callback cannot
+prove that Cloud revoked a grant. Use Cloud Settings to check active devices.
 
 The user signs in through the browser. The browser may require work email
 verification and show matching workspace invitations before approval. It must
@@ -153,24 +149,11 @@ An access update cannot overlap
 another browser approval. Once the approval expires, a new attempt can start.
 You can still cancel an access update if Desktop loses the current session.
 Desktop keeps the current grant until it verifies and securely saves the
-replacement. It records unconfirmed
-revocation with the replacement epoch, then tries to revoke the old grant
-before returning from the callback. That request can take up to 15 seconds.
-It leaves the detached logout slot free for sign-out. Both proofs share one
-keyring entry until Desktop replaces or deletes the entry, for example during
-credential rotation or sign-out. Desktop does not queue a revocation retry.
-After a confirmed revoke, Desktop restores the previous cleanup state for the
-same epoch without clearing earlier warnings. If that write fails, Desktop
-keeps revocation uncertainty.
-If Desktop cannot confirm rollback to the old epoch, it leaves both proofs
-in place. A later refresh selects the proof that matches the active epoch.
-
-Denial or cancellation does not revoke the old grant. If Desktop abandons
-an update after the browser may have opened, it records revocation uncertainty
-without blocking the current grant. This also applies if a verified callback
-fails before Desktop has proof it can use to revoke the replacement. Explicit
-denial and confirmed launch failure do not add uncertainty. The update does not
-change folder settings.
+replacement. Both refresh proofs share one keyring entry during this change.
+Desktop commits the replacement generation before trying to revoke the previous
+grant. After a restart it uses only the proof for the committed generation.
+Denial, cancellation and failed verification leave the previous grant in place.
+An access update does not change folder settings.
 
 Device authentication requests use the configured API origin:
 
@@ -285,63 +268,37 @@ Workspace and folder reads can run while a save or scan is in progress.
 Credential changes and folder policy writes keep their required order.
 Sign-out and browser cancellation invalidate the earlier account or browser
 generation before waiting for cleanup. A request that has lost its account or
-browser attempt cannot replace newer state. A local reset invalidates late work
-after it succeeds. Cloud tables initialize before the first operation that
-needs them. A failed initialization can be retried and does not hide credential
-cleanup.
+browser attempt cannot replace newer state. Cloud tables initialize before the first operation that needs them.
+A database failure does not prevent local sign-out.
 
 Loopback accept, read, write, cancellation polling, and expiry use Tokio async I/O
 outside the controller mutex and blocking-work permit. The existing HTTP transport
 remains synchronous with a 15-second timeout per request. Normal requests use
 admitted blocking work, including access update revocation. Best-effort logout
-for sign-out and older Team slots uses a separate blocking worker.
+for sign-out uses a separate blocking worker.
 
-A process-wide mutex serializes credential operations. One lifetime OS lock owns
-the vault namespace. A second process cannot write credentials until that owner
-exits. The vault namespace includes the application identifier and state
-directory. Atomic state-file replacement uses a separate stable lock file. State
-contains only a random generation, a closed state, and a revocation flag, never a
-credential, callback, or verifier.
+Desktop stores `cloud/auth/state.json` under its platform app-data directory.
+On macOS the directory is `~/Library/Application Support/ai.antiburn.desktop`.
+The profile lock `cloud/auth/owner.lock` has a stable name across versions.
+The state file contains `version`, `generation` and `state`. Missing state means
+signed out. Desktop rejects an unknown version and keeps its contents intact.
+Desktop binds the versioned OS keyring entry to the profile, issuer and resource.
+Only the credential for the committed active generation can restore access.
 
-Before sending a refresh, the client flushes a reauth-required marker. An
-uncertain response, process exit, invalid response, keyring failure, or failed
-session verification must not retry the predecessor. A non-timeout connection
-setup failure proves that no HTTP proof was sent; only that result can restore
-retry eligibility for the current account generation. Successful rotation needs
-the same grant ID, account, resource, scope, issuer, and fixed deadline.
-Generation checks before and after storage prevent late results from restoring a
-cancelled account.
-Rejected refresh responses save the original and returned proofs for logout
-before updating local state. These cleanup credentials cannot restore a
-session. Best-effort logout can try both proofs without waiting on the main
-Cloud worker. A failed secure-storage write leaves remote revocation unconfirmed.
-Decoded responses retain bounded logout proof even when token bounds or authority
-are invalid. An unreadable authentication state keeps remote uncertainty; cleanup
-of a newer connection cannot prove that an older connection was revoked.
+Before sending a refresh, Desktop saves a reauthentication state. A lost reply
+cannot cause a second exchange with the same proof. A connection failure before
+dispatch permits retry. A locked keyring before dispatch does not consume the
+credential. Successful rotation requires the same grant ID, account, resource,
+scope, issuer and fixed deadline.
 
-Settings keeps the connection action available after onboarding. Desktop sign-out
-first flushes a new signed-out generation. Browser cancellation changes only the
-pending browser-attempt generation; it does not cancel an established connection
-or its refresh. Desktop closes local access and tries to remove the keyring
-credential before returning from sign-out. It does not wait for Cloud to revoke
-the old grant. A deletion failure leaves the closed marker in place and allows
-Desktop to retry local deletion. Reconnect can proceed once local cleanup
-finishes.
-
-At most one detached logout runs at a time for the account and old Team slots.
-An occupied slot skips the new attempt. Desktop does not queue it for later.
-The worker sends old proofs only to their original service and cannot change
-credentials or account state. If Desktop cannot confirm remote revocation,
-the old grant can expire at its existing deadline. Settings does not show a
-warning about earlier attempts that no longer block this device.
-Status reads can rotate credentials or close access. Desktop state updates reach
-every account surface, including before the requesting renderer receives its
-reply. Renderers attach their listener before reading and clear content consent
-when authority changes.
-
-Settings still offers local reset for older cleanup records with no refresh
-credential. A reset does not revoke the old connection, remove retry bytes, or
-accept late browser callbacks.
+Sign-out stops local access, approval callbacks, new uploads and CLI token
+requests. Desktop commits a new signed-out generation before removing local
+proof. If both the state write and credential removal fail, Desktop reports a
+storage failure. An old credential left in a locked keyring cannot restore
+access after a successful commit. Unlock the keyring to sign in again.
+Desktop tries to revoke available proofs at their original service. Offline
+sign-out cannot confirm revocation. Check active devices in Cloud Settings to
+revoke a grant. No remote response or local reset is required to reconnect.
 
 Callback URLs, codes, tokens, PKCE material, and raw provider errors do not enter
 renderer events, logs, or analytics. Identity and folder paths do not enter
@@ -542,7 +499,7 @@ A saved policy permits at most 100 source roots and 100 distinct project
 directories. It can store up to 512 exact pairs of source and project directory.
 Missing access, unsupported schemas, and exceeded bounds do not become a
 complete empty listing or permission to upload an excluded source.
-Setup failures do not hide account cleanup controls.
+You can still sign out when folder setup fails.
 
 Before enabling sync or making a capture, Desktop reads
 `GET /v1/captures/capabilities`. It sends only formats in the response: `ClaudeJsonl`,

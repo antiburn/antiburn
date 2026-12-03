@@ -142,7 +142,7 @@ impl Vault for Arc<MemoryVault> {
         {
             return Err(Failure::CredentialFailed);
         }
-        if value.is_some_and(|credential| credential.session.is_some())
+        if value.is_some()
             && let Some(action) = &self.on_credential_write
         {
             action();
@@ -395,54 +395,6 @@ fn cloud_workspace_unauthorized_closes_cached_access_without_revoking_the_grant(
 }
 
 #[test]
-fn cloud_lost_team_callback_resets_locally_without_blocking_personal() {
-    let mut fixture = Fixture::new();
-    let account = session().user.id;
-    let team = Workspace {
-        id: "synthetic-team".into(),
-        name: "Example Team".into(),
-        kind: WorkspaceKind::Team,
-    };
-    let mut scoped = fixture
-        .engine
-        .workspace_engine("synthetic".into(), account.clone(), team.clone())
-        .unwrap();
-    scoped.vault = Box::new(Arc::new(MemoryVault::default()));
-    scoped
-        .state
-        .lock()
-        .unwrap()
-        .replace(state::Phase::Pending, state::Cleanup::None)
-        .unwrap();
-    assert!(matches!(scoped.begin(now(), 1), Err(Failure::Unavailable)));
-    drop(scoped);
-
-    let mut restarted = fixture
-        .engine
-        .workspace_engine("synthetic".into(), account.clone(), team.clone())
-        .unwrap();
-    restarted.vault = Box::new(Arc::new(MemoryVault::default()));
-    restarted.reset_local().unwrap();
-    assert!(
-        fixture
-            .engine
-            .workspace_cleanup_unconfirmed(&account, &team.id)
-            .unwrap()
-    );
-    assert!(restarted.cleanup.prior_unconfirmed());
-    assert!(matches!(
-        restarted.begin(now(), 2),
-        Err(Failure::Unavailable)
-    ));
-    fixture.sign_in();
-    assert_eq!(
-        fixture.engine.session().unwrap().workspace.kind,
-        WorkspaceKind::Personal
-    );
-    assert_eq!(fixture.transport.revocations.load(Ordering::Acquire), 0);
-}
-
-#[test]
 fn cloud_personal_slot_rejects_a_verified_team_workspace() {
     let mut fixture = Fixture::new();
     let mut team = session().workspace;
@@ -459,7 +411,7 @@ fn cloud_personal_slot_rejects_a_verified_team_workspace() {
         Err(Failure::ReauthRequired)
     );
     assert!(fixture.engine.session().is_none());
-    assert!(fixture.vault.read().unwrap().unwrap().session.is_none());
+    assert!(fixture.vault.read().unwrap().is_none());
     fixture.engine.wait_remote_logout();
     assert_eq!(fixture.transport.revocations.load(Ordering::Acquire), 1);
 }
@@ -588,7 +540,7 @@ fn cloud_authorize_uses_only_first_party_fields_and_literal_ephemeral_loopback()
     assert_eq!(callback.path(), "/cloud/callback");
     assert_eq!(listener.callback(), attempt.callback);
     let stored =
-        std::fs::read_to_string(fixture.directory.path().join("cloud-auth-state-v2")).unwrap();
+        std::fs::read_to_string(fixture.directory.path().join("cloud/auth/state.json")).unwrap();
     for secret in [&attempt.state, &attempt.verifier] {
         assert!(!stored.contains(secret));
     }
@@ -685,23 +637,22 @@ fn cloud_browser_does_not_open_after_invalidation_before_launch() {
         drop(listener);
         assert!(fixture.engine.status == AuthStatus::Cancelled);
         assert!(fixture.engine.attempt.is_none());
-        assert!(!fixture.engine.cleanup.blocks_connection());
         fixture.restart();
         assert!(fixture.engine.begin(101, 3).is_ok());
     }
 }
 
 #[test]
-fn cloud_browser_prelaunch_abort_allows_retry_and_preserves_prior_warnings() {
-    for prior_warning in [false, true] {
+fn cloud_browser_prelaunch_abort_allows_retry_with_or_without_existing_state() {
+    for existing_state in [false, true] {
         let mut fixture = Fixture::new();
-        if prior_warning {
+        if existing_state {
             fixture
                 .engine
                 .state
                 .lock()
                 .unwrap()
-                .replace(state::Phase::SignedOut, state::Cleanup::RemoteUnconfirmed)
+                .replace(state::Phase::SignedOut)
                 .unwrap();
         }
         let (_, listener, attempt) = fixture.engine.begin(100, 1).unwrap();
@@ -709,8 +660,6 @@ fn cloud_browser_prelaunch_abort_allows_retry_and_preserves_prior_warnings() {
         fixture.engine.abort_browser_launch(&attempt).unwrap();
         assert!(fixture.engine.status == AuthStatus::BrowserFailed);
         assert!(fixture.engine.attempt.is_none());
-        assert!(!fixture.engine.cleanup.blocks_connection());
-        assert_eq!(fixture.engine.cleanup.prior_unconfirmed(), prior_warning);
         assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 0);
         assert!(fixture.vault.read().unwrap().is_none());
         fixture.restart();
@@ -732,7 +681,6 @@ fn cloud_browser_prelaunch_abort_allows_retry_and_preserves_prior_warnings() {
             .unwrap();
         fixture.engine.abort_browser_launch(&attempt).unwrap();
         assert!(fixture.engine.session().is_some());
-        assert_eq!(fixture.engine.cleanup.prior_unconfirmed(), prior_warning);
     }
 }
 
@@ -755,7 +703,7 @@ fn cloud_cancel_during_session_request_never_saves_credentials() {
         Err(Failure::Cancelled)
     );
     assert!(fixture.engine.session().is_none());
-    assert!(fixture.vault.read().unwrap().unwrap().session.is_none());
+    assert!(fixture.vault.read().unwrap().is_none());
     fixture.restart();
     assert!(fixture.engine.refresh(102, || true).is_ok());
 }
@@ -767,19 +715,17 @@ fn cloud_restart_does_not_restore_an_ephemeral_listener() {
     drop(listener);
     fixture.restart();
     fixture.engine.refresh(101, || true).unwrap();
-    assert!(fixture.engine.status == AuthStatus::Cancelled);
-    assert!(fixture.engine.cleanup.prior_unconfirmed());
+    assert!(fixture.engine.status == AuthStatus::SignedOut);
     assert!(fixture.engine.session().is_none());
 }
 
 #[test]
-fn cloud_abandoned_browser_approval_allows_reconnect_without_losing_its_warning() {
+fn cloud_abandoned_browser_approval_allows_reconnect_after_cancellation() {
     let mut fixture = Fixture::new();
     let (_, _listener, _) = fixture.engine.begin(100, 0).unwrap();
     fixture.engine.cancel(1).unwrap();
     assert!(fixture.engine.status == AuthStatus::Cancelled);
     fixture.engine.begin(101, 1).unwrap();
-    assert!(fixture.engine.cleanup == state::Cleanup::RemoteUnconfirmed);
 }
 
 #[test]
@@ -792,7 +738,6 @@ fn cloud_expired_or_replaced_browser_attempt_does_not_claim_remote_revocation() 
         } else {
             fixture.engine.refresh(700, || true).unwrap();
         }
-        assert!(fixture.engine.cleanup == state::Cleanup::RemoteUnconfirmed);
         assert!(fixture.engine.session().is_none());
     }
 }
@@ -805,11 +750,9 @@ fn cloud_browser_denial_is_confirmed_but_native_pending_logout_is_not() {
         .engine
         .callback(&attempt, auth::Callback::Cancelled, 101, || true)
         .unwrap();
-    assert!(fixture.engine.cleanup == state::Cleanup::None);
     fixture.engine.begin(102, 1).unwrap();
     fixture.engine.sign_out().unwrap();
     assert!(fixture.engine.status == AuthStatus::SignedOut);
-    assert!(fixture.engine.cleanup == state::Cleanup::RemoteUnconfirmed);
 }
 
 #[test]
@@ -830,7 +773,7 @@ fn cloud_rotates_under_shared_state_and_keeps_access_only_in_memory() {
         ["code", "synthetic-refresh-0", "synthetic-refresh-1"]
     );
     let stored =
-        std::fs::read_to_string(fixture.directory.path().join("cloud-auth-state-v2")).unwrap();
+        std::fs::read_to_string(fixture.directory.path().join("cloud/auth/state.json")).unwrap();
     assert!(!stored.contains("access"));
     assert!(!stored.contains("refresh"));
 }
@@ -881,18 +824,7 @@ fn cloud_expired_exchange_session_or_vault_work_never_installs_access() {
             };
             assert_eq!(result, Err(Failure::ReauthRequired), "{refresh}/{stage}");
             assert!(fixture.engine.session().is_none(), "{refresh}/{stage}");
-            let cleanup = fixture.vault.read().unwrap().unwrap();
-            assert!(cleanup.session.is_none(), "{refresh}/{stage}");
-            assert_eq!(cleanup.refresh_token, "synthetic-refresh-0");
-            assert_eq!(
-                cleanup.cleanup_refresh_tokens,
-                if refresh {
-                    vec!["synthetic-refresh-1"]
-                } else {
-                    Vec::new()
-                }
-            );
-            assert!(fixture.engine.cleanup.blocks_connection());
+            assert!(fixture.vault.read().unwrap().is_none());
             fixture.restart();
             fixture.engine.refresh(started_at + 2, || true).unwrap();
             assert!(fixture.engine.session().is_none());
@@ -950,8 +882,7 @@ fn cloud_vault_work_cannot_outlast_session_or_fixed_grant_deadlines() {
             Err(Failure::ReauthRequired)
         );
         assert!(fixture.engine.session().is_none());
-        assert!(fixture.vault.read().unwrap().unwrap().session.is_none());
-        assert!(fixture.engine.cleanup.blocks_connection());
+        assert!(fixture.vault.read().unwrap().is_none());
     }
 }
 
@@ -992,7 +923,7 @@ fn cloud_cached_session_hides_expired_token_session_and_grant_authority() {
         assert!(fixture.engine.session().is_some());
         clock.store(expires_at, Ordering::Release);
         assert!(fixture.engine.session().is_none());
-        assert!(fixture.vault.read().unwrap().unwrap().session.is_some());
+        assert!(fixture.vault.read().unwrap().is_some());
         assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 1);
     }
 }
@@ -1039,7 +970,6 @@ fn cloud_refresh_retries_an_unsent_proof_after_reconnect_or_restart() {
             .store(true, Ordering::Release);
         assert_eq!(fixture.engine.refresh(200, || true), Err(Failure::Offline));
         assert!(fixture.engine.session().is_none());
-        assert!(!fixture.engine.cleanup.blocks_connection());
         assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 1);
         fixture
             .transport
@@ -1092,7 +1022,6 @@ fn cloud_unsent_refresh_does_not_reopen_a_cancelled_generation() {
         fixture.restart();
         fixture.engine.refresh(201, || true).unwrap();
         assert!(fixture.engine.status == AuthStatus::ReauthRequired);
-        assert!(fixture.engine.cleanup.blocks_connection());
         assert_eq!(transport.calls.load(Ordering::Acquire), 0);
         assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 1);
     }
@@ -1131,8 +1060,6 @@ fn cloud_refresh_uses_the_grant_deadline_not_the_previous_access_deadline() {
         .as_mut()
         .unwrap()
         .session
-        .as_mut()
-        .unwrap()
         .access_expires_at = 120;
     fixture.restart();
     fixture.engine.refresh(200, || true).unwrap();
@@ -1168,7 +1095,7 @@ fn cloud_sign_in_rejects_mismatched_or_malformed_scopes() {
             "{token_scope:?} vs {session_scope:?}",
         );
         assert!(fixture.engine.session().is_none());
-        assert!(fixture.vault.read().unwrap().unwrap().session.is_none());
+        assert!(fixture.vault.read().unwrap().is_none());
         fixture.engine.wait_remote_logout();
         assert_eq!(
             *fixture.transport.revoked.lock().unwrap(),
@@ -1303,7 +1230,6 @@ fn rejected_browser_starts_leave_the_live_access_update_current() {
         fixture.engine.attempt.as_ref().unwrap().callback,
         listener.callback()
     );
-    assert!(!fixture.engine.remote_logout_unconfirmed());
 
     offer_session_access_update(&fixture, "synthetic-user");
     fixture
@@ -1322,7 +1248,7 @@ fn rejected_browser_starts_leave_the_live_access_update_current() {
 }
 
 #[test]
-fn expired_access_update_allows_retry_with_revocation_uncertainty() {
+fn expired_access_update_allows_retry() {
     let mut fixture = Fixture::new();
     fixture.sign_in();
     let expired = begin_session_access_update(&mut fixture);
@@ -1340,7 +1266,6 @@ fn expired_access_update_allows_retry_with_revocation_uncertainty() {
     .unwrap();
     assert_eq!(next, expired.generation + 1);
     assert!(fixture.engine.attempt.is_none());
-    assert!(fixture.engine.remote_logout_unconfirmed());
 
     let (_, _listener, retry) = fixture
         .engine
@@ -1373,7 +1298,6 @@ fn sign_in_restores_the_saved_grant_after_cancelling_an_offline_access_update() 
 
     fixture.engine.cancel(attempt.generation + 1).unwrap();
     assert!(fixture.engine.access_update.is_none());
-    assert!(fixture.engine.remote_logout_unconfirmed());
     assert!(fixture.engine.status == AuthStatus::Offline);
     let saved = fixture.vault.read().unwrap().unwrap();
     assert!(matches!(
@@ -1398,7 +1322,6 @@ fn sign_in_restores_the_saved_grant_after_cancelling_an_offline_access_update() 
     );
     assert!(fixture.engine.status == AuthStatus::SignedIn);
     assert!(fixture.engine.attempt.is_none());
-    assert!(fixture.engine.remote_logout_unconfirmed());
     let refreshed = fixture.vault.read().unwrap().unwrap();
     assert_eq!(refreshed.epoch, saved.epoch);
     assert_eq!(refreshed.refresh_token, "synthetic-refresh-1");
@@ -1410,112 +1333,7 @@ fn sign_in_restores_the_saved_grant_after_cancelling_an_offline_access_update() 
 }
 
 #[test]
-fn rejected_local_reset_leaves_the_access_update_current() {
-    let mut fixture = Fixture::new();
-    fixture.sign_in();
-    let attempt = begin_session_access_update(&mut fixture);
-    assert!(launch_account_browser(&mut fixture.engine, &attempt, || true, || Ok(())).unwrap());
-    let account = AtomicU64::new(0);
-    let browser = AtomicU64::new(attempt.generation);
-
-    assert_eq!(
-        reset_local_account(&mut fixture.engine, &account, &browser, 0),
-        Err(Failure::Unavailable)
-    );
-    assert_eq!(account.load(Ordering::Acquire), 0);
-    assert_eq!(fixture.engine.generation, 0);
-    assert_eq!(browser.load(Ordering::Acquire), attempt.generation);
-    assert!(matches!(
-        fixture.engine.access_update,
-        Some(AccessUpdateStatus::Waiting)
-    ));
-    assert!(!fixture.engine.remote_logout_unconfirmed());
-
-    offer_session_access_update(&fixture, "synthetic-user");
-    fixture
-        .engine
-        .callback(
-            &attempt,
-            auth::Callback::Code("synthetic-replacement".into()),
-            103,
-            || account.load(Ordering::Acquire) == 0 && browser.load(Ordering::Acquire) == 1,
-        )
-        .unwrap();
-    assert_eq!(
-        fixture.engine.session().unwrap().grant_id,
-        "replacement-grant"
-    );
-}
-
-#[test]
-fn local_reset_reports_storage_failure_only_for_current_closed_recovery() {
-    let mut fixture = Fixture::new();
-    let record = fixture
-        .engine
-        .state
-        .lock()
-        .unwrap()
-        .replace(
-            state::Phase::ReauthRequired,
-            state::Cleanup::Revoke {
-                prior_unconfirmed: false,
-            },
-        )
-        .unwrap();
-    fixture.engine.refresh(102, || true).unwrap();
-    assert!(fixture.engine.local_reset_available);
-    fixture.vault.fail_read.store(true, Ordering::Release);
-    let account = AtomicU64::new(0);
-    let browser = AtomicU64::new(1);
-
-    assert_eq!(
-        reset_local_account(&mut fixture.engine, &account, &browser, 1),
-        Ok(false)
-    );
-    assert!(fixture.engine.status == AuthStatus::ReauthRequired);
-    assert_eq!(
-        reset_local_account(&mut fixture.engine, &account, &browser, 0),
-        Ok(true)
-    );
-    assert!(fixture.engine.status == AuthStatus::CredentialFailed);
-    assert_eq!(account.load(Ordering::Acquire), 0);
-    assert_eq!(browser.load(Ordering::Acquire), 1);
-    assert_eq!(
-        fixture.engine.state.lock().unwrap().read().unwrap().epoch,
-        record.epoch
-    );
-}
-
-#[test]
-fn successful_local_reset_fences_late_work() {
-    let mut fixture = Fixture::new();
-    fixture
-        .engine
-        .state
-        .lock()
-        .unwrap()
-        .replace(
-            state::Phase::SignedOut,
-            state::Cleanup::Revoke {
-                prior_unconfirmed: false,
-            },
-        )
-        .unwrap();
-    let account = AtomicU64::new(0);
-    let browser = AtomicU64::new(0);
-    assert_eq!(
-        reset_local_account(&mut fixture.engine, &account, &browser, 0),
-        Ok(true)
-    );
-    assert_eq!(account.load(Ordering::Acquire), 1);
-    assert_eq!(fixture.engine.generation, 1);
-    assert_eq!(browser.load(Ordering::Acquire), 1);
-    assert!(fixture.engine.status == AuthStatus::SignedOut);
-    assert!(fixture.engine.remote_logout_unconfirmed());
-}
-
-#[test]
-fn access_update_preflight_records_uncertainty_only_for_current_code() {
+fn access_update_preflight_rejects_expired_and_unreadable_attempts() {
     for unreadable_state in [false, true] {
         for (code, current) in [(true, true), (false, true), (true, false)] {
             let mut fixture = Fixture::new();
@@ -1526,7 +1344,7 @@ fn access_update_preflight_records_uncertainty_only_for_current_code() {
             );
             let started_at = if unreadable_state {
                 std::fs::write(
-                    fixture.directory.path().join("cloud-auth-state-v2"),
+                    fixture.directory.path().join("cloud/auth/state.json"),
                     b"{torn",
                 )
                 .unwrap();
@@ -1552,9 +1370,7 @@ fn access_update_preflight_records_uncertainty_only_for_current_code() {
             );
             assert_eq!(fixture.engine.attempt.is_none(), current);
             assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 1);
-            assert_eq!(fixture.engine.remote_logout_unconfirmed(), code && current);
             fixture.restart();
-            assert_eq!(fixture.engine.remote_logout_unconfirmed(), code && current);
         }
     }
 }
@@ -1562,7 +1378,7 @@ fn access_update_preflight_records_uncertainty_only_for_current_code() {
 #[test]
 fn successful_access_update_commits_and_only_then_revokes_the_prior_grant() {
     let mut fixture = Fixture::new();
-    let marker = fixture.directory.path().join("cloud-auth-state-v2");
+    let marker = fixture.directory.path().join("cloud/auth/state.json");
     let vault = fixture.vault.clone();
     fixture.transport = Arc::new(FakeTransport {
         on_revoke: Some(Arc::new(move || {
@@ -1572,8 +1388,6 @@ fn successful_access_update_commits_and_only_then_revokes_the_prior_grant() {
             assert_ne!(record.epoch, credential.epoch);
             assert_eq!(record.epoch, credential.replacement.unwrap().epoch);
             assert!(record.phase == state::Phase::Active);
-            assert!(record.cleanup.prior_unconfirmed());
-            assert!(!record.cleanup.blocks_connection());
         })),
         ..FakeTransport::default()
     });
@@ -1597,7 +1411,6 @@ fn successful_access_update_commits_and_only_then_revokes_the_prior_grant() {
 
     fixture.restart();
     fixture.engine.refresh(104, || true).unwrap();
-    assert!(!fixture.engine.remote_logout_unconfirmed());
     assert_eq!(
         fixture.transport.seen.lock().unwrap().last().unwrap(),
         "synthetic-refresh-1"
@@ -1609,84 +1422,13 @@ fn successful_access_update_commits_and_only_then_revokes_the_prior_grant() {
 }
 
 #[test]
-fn access_update_preserves_older_revocation_warnings_and_failed_revokes() {
-    for (prior_marker, detached_warning, revoke_fails) in [
-        (true, false, false),
-        (false, true, false),
-        (false, false, true),
-    ] {
-        let mut fixture = Fixture::new();
-        if detached_warning {
-            let path = fixture.engine.state.remote_logout_warning_path();
-            fixture.transport = Arc::new(FakeTransport {
-                on_revoke: Some(Arc::new(move || {
-                    state::record_remote_logout_failure(&path).unwrap();
-                })),
-                ..FakeTransport::default()
-            });
-            fixture.engine.transport = Arc::new(fixture.transport.clone());
-        }
-        fixture.sign_in();
-        if prior_marker {
-            let mut guard = fixture.engine.state.lock().unwrap();
-            let mut record = guard.read().unwrap();
-            record.cleanup = state::Cleanup::RemoteUnconfirmed;
-            guard.write(&record).unwrap();
-        }
-        fixture
-            .transport
-            .fail_revoke
-            .store(revoke_fails, Ordering::Release);
-        let attempt = begin_session_access_update(&mut fixture);
-        offer_session_access_update(&fixture, "synthetic-user");
-        return_session_access_update(&mut fixture, &attempt).unwrap();
-        assert!(fixture.engine.remote_logout_unconfirmed());
-
-        fixture.restart();
-        fixture.engine.refresh(104, || true).unwrap();
-        assert!(fixture.engine.remote_logout_unconfirmed());
-    }
-}
-
-#[test]
-fn access_update_keeps_warning_when_clearing_the_marker_fails() {
-    let mut fixture = Fixture::new();
-    let marker = fixture.directory.path().join("cloud-auth-state-v2");
-    let committed = fixture.directory.path().join("committed-marker");
-    let blocked_marker = marker.clone();
-    let saved_marker = committed.clone();
-    fixture.transport = Arc::new(FakeTransport {
-        on_revoke: Some(Arc::new(move || {
-            std::fs::rename(&blocked_marker, &saved_marker).unwrap();
-            std::fs::create_dir(&blocked_marker).unwrap();
-        })),
-        ..FakeTransport::default()
-    });
-    fixture.engine.transport = Arc::new(fixture.transport.clone());
-    fixture.sign_in();
-    let attempt = begin_session_access_update(&mut fixture);
-    offer_session_access_update(&fixture, "synthetic-user");
-    return_session_access_update(&mut fixture, &attempt).unwrap();
-
-    std::fs::remove_dir(&marker).unwrap();
-    std::fs::rename(&committed, &marker).unwrap();
-    assert!(fixture.engine.remote_logout_unconfirmed());
-    assert!(state::remote_logout_unconfirmed(
-        &fixture.engine.state.remote_logout_warning_path()
-    ));
-    fixture.restart();
-    fixture.engine.refresh(104, || true).unwrap();
-    assert!(fixture.engine.remote_logout_unconfirmed());
-}
-
-#[test]
 fn access_update_revokes_the_candidate_only_after_confirmed_rollback() {
     for rollback_fails in [false, true] {
         let mut fixture = Fixture::new();
         fixture.sign_in();
         let attempt = begin_session_access_update(&mut fixture);
         offer_session_access_update(&fixture, "synthetic-user");
-        let marker = fixture.directory.path().join("cloud-auth-state-v2");
+        let marker = fixture.directory.path().join("cloud/auth/state.json");
         let committed = fixture.directory.path().join("committed-marker");
 
         let result = fixture.engine.callback(
@@ -1713,7 +1455,6 @@ fn access_update_revokes_the_candidate_only_after_confirmed_rollback() {
             std::fs::rename(&committed, &marker).unwrap();
             assert_eq!(result, Err(Failure::CredentialFailed));
             assert!(fixture.engine.session().is_none());
-            assert!(fixture.engine.remote_logout_unconfirmed());
             assert!(fixture.transport.revoked.lock().unwrap().is_empty());
             let saved = fixture.vault.read().unwrap().unwrap();
             assert_eq!(saved.refresh_token, "synthetic-refresh-0");
@@ -1838,15 +1579,6 @@ fn rejected_or_uncertain_access_update_keeps_the_previous_connection() {
             }
             _ => unreachable!(),
         }
-        let expected_warning = matches!(
-            failure,
-            "cancelled" | "uncertain launch" | "vault read failure" | "lost exchange"
-        );
-        assert_eq!(
-            fixture.engine.remote_logout_unconfirmed(),
-            expected_warning,
-            "{failure}"
-        );
         assert_eq!(
             fixture.engine.session().unwrap().grant_id,
             "synthetic-grant"
@@ -1865,11 +1597,6 @@ fn rejected_or_uncertain_access_update_keeps_the_previous_connection() {
         *fixture.transport.returned_session.lock().unwrap() = None;
         fixture.restart();
         fixture.engine.refresh(104, || true).unwrap();
-        assert_eq!(
-            fixture.engine.remote_logout_unconfirmed(),
-            expected_warning,
-            "{failure}"
-        );
         assert_eq!(
             fixture.transport.seen.lock().unwrap().last().unwrap(),
             "synthetic-refresh-0"
@@ -1890,8 +1617,7 @@ fn sign_out_records_an_abandoned_access_update_and_revokes_the_active_grant() {
 
     let logout = fixture.engine.sign_out().unwrap().unwrap();
     assert!(fixture.engine.session().is_none());
-    assert!(fixture.engine.remote_logout_unconfirmed());
-    fixture.engine.try_remote_logout(logout).unwrap();
+    fixture.engine.revoke_in_background(logout);
     fixture.engine.wait_remote_logout();
     assert_eq!(
         *fixture.transport.revoked.lock().unwrap(),
@@ -1901,7 +1627,6 @@ fn sign_out_records_an_abandoned_access_update_and_revokes_the_active_grant() {
     fixture.restart();
     fixture.engine.refresh(104, || true).unwrap();
     assert!(fixture.engine.status == AuthStatus::SignedOut);
-    assert!(fixture.engine.remote_logout_unconfirmed());
 }
 
 #[test]
@@ -1938,7 +1663,7 @@ fn cloud_refresh_after_restart_requires_the_original_scope() {
             } else {
                 assert_eq!(result, Err(Failure::ReauthRequired));
                 assert!(fixture.engine.session().is_none());
-                assert!(fixture.vault.read().unwrap().unwrap().session.is_none());
+                assert!(fixture.vault.read().unwrap().is_none());
                 fixture.engine.wait_remote_logout();
                 assert_eq!(
                     *fixture.transport.revoked.lock().unwrap(),
@@ -1951,7 +1676,7 @@ fn cloud_refresh_after_restart_requires_the_original_scope() {
 }
 
 #[test]
-fn cloud_rejected_refresh_keeps_both_grant_proofs_until_explicit_local_sign_out() {
+fn cloud_rejected_refresh_revokes_both_proofs_without_storing_them() {
     let mut fixture = Fixture::new();
     fixture.sign_in();
     *fixture.transport.token_grant.lock().unwrap() = Some("another-grant".into());
@@ -1960,25 +1685,14 @@ fn cloud_rejected_refresh_keeps_both_grant_proofs_until_explicit_local_sign_out(
         fixture.engine.refresh(200, || true),
         Err(Failure::ReauthRequired)
     );
-    let cleanup = fixture.vault.read().unwrap().unwrap();
-    assert_eq!(cleanup.refresh_token, "synthetic-refresh-0");
-    assert_eq!(cleanup.cleanup_refresh_tokens, ["synthetic-refresh-1"]);
-    assert!(cleanup.session.is_none());
-    fixture.engine.wait_remote_logout();
-    fixture.restart();
-    let proof = fixture.engine.sign_out().unwrap().unwrap();
-    assert!(!proof.send(fixture.engine.transport.as_ref()));
-    assert!(fixture.engine.remote_logout_unconfirmed());
     assert!(fixture.vault.read().unwrap().is_none());
+    fixture.engine.wait_remote_logout();
     assert_eq!(
         *fixture.transport.revoked.lock().unwrap(),
-        [
-            "synthetic-refresh-0",
-            "synthetic-refresh-1",
-            "synthetic-refresh-0",
-            "synthetic-refresh-1",
-        ]
+        ["synthetic-refresh-0", "synthetic-refresh-1"]
     );
+    fixture.restart();
+    assert!(fixture.engine.sign_out().unwrap().is_none());
     assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 2);
 }
 
@@ -1994,10 +1708,7 @@ fn cloud_invalid_token_bounds_keep_logout_proof_without_restoring_access() {
             Err(Failure::ReauthRequired)
         );
         assert!(fixture.engine.session().is_none());
-        let cleanup = fixture.vault.read().unwrap().unwrap();
-        assert!(cleanup.session.is_none());
-        assert_eq!(cleanup.refresh_token, "synthetic-refresh-0");
-        assert_eq!(cleanup.cleanup_refresh_tokens, ["synthetic-refresh-1"]);
+        assert!(fixture.vault.read().unwrap().is_none());
         fixture.restart();
         fixture.engine.refresh(201, || true).unwrap();
         assert!(fixture.engine.session().is_none());
@@ -2012,11 +1723,11 @@ fn cloud_invalid_token_bounds_keep_logout_proof_without_restoring_access() {
 
 #[cfg(unix)]
 #[test]
-fn cloud_state_write_failure_still_retains_both_cleanup_proofs() {
+fn cloud_rejected_refresh_removes_proof_even_if_state_write_fails() {
     use std::os::unix::fs::PermissionsExt;
     let mut fixture = Fixture::new();
     fixture.sign_in();
-    let directory = fixture.directory.path().to_owned();
+    let directory = fixture.directory.path().join("cloud/auth");
     let blocked = directory.clone();
     let transport = Arc::new(FakeTransport {
         calls: AtomicU64::new(1),
@@ -2029,21 +1740,11 @@ fn cloud_state_write_failure_still_retains_both_cleanup_proofs() {
     fixture.engine.transport = Arc::new(transport);
     let result = fixture.engine.refresh(200, || true);
     std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
-    assert_eq!(result, Err(Failure::CredentialFailed));
-    let cleanup = fixture.vault.read().unwrap().unwrap();
-    assert_eq!(cleanup.refresh_token, "synthetic-refresh-0");
-    assert_eq!(cleanup.cleanup_refresh_tokens, ["synthetic-refresh-1"]);
-    assert!(cleanup.session.is_none());
+    assert_eq!(result, Err(Failure::ReauthRequired));
+    assert!(fixture.vault.read().unwrap().is_none());
     fixture.restart();
     fixture.engine.refresh(201, || true).unwrap();
     assert!(fixture.engine.session().is_none());
-    let proof = fixture.engine.sign_out().unwrap().unwrap();
-    assert!(proof.send(fixture.engine.transport.as_ref()));
-    assert_eq!(
-        *fixture.transport.revoked.lock().unwrap(),
-        ["synthetic-refresh-0", "synthetic-refresh-1",]
-    );
-    assert!(fixture.vault.read().unwrap().is_none());
 }
 
 #[test]
@@ -2077,12 +1778,6 @@ fn cloud_reordered_account_cleanup_cannot_restore_an_older_generation() {
 #[test]
 fn cloud_keyring_read_and_write_failures_are_fail_closed() {
     let mut fixture = Fixture::new();
-    fixture.vault.fail_write.store(true, Ordering::Release);
-    assert!(matches!(
-        fixture.engine.begin(100, 0),
-        Err(Failure::CredentialFailed)
-    ));
-    fixture.vault.fail_write.store(false, Ordering::Release);
     fixture.sign_in();
     fixture.vault.fail_read.store(true, Ordering::Release);
     assert_eq!(
@@ -2093,7 +1788,7 @@ fn cloud_keyring_read_and_write_failures_are_fail_closed() {
     fixture.vault.fail_read.store(false, Ordering::Release);
     fixture.restart();
     fixture.engine.refresh(201, || true).unwrap();
-    assert!(fixture.engine.status == AuthStatus::ReauthRequired);
+    assert!(fixture.engine.status == AuthStatus::SignedIn);
 }
 
 #[test]
@@ -2105,13 +1800,11 @@ fn cloud_logout_marker_blocks_restart_when_remote_revocation_is_unconfirmed() {
     assert!(fixture.engine.status == AuthStatus::SignedOut);
     assert!(fixture.engine.session().is_none());
     assert!(fixture.vault.read().unwrap().is_none());
-    assert!(!fixture.engine.remote_logout_unconfirmed());
-    fixture.engine.try_remote_logout(proof).unwrap();
+    fixture.engine.revoke_in_background(proof);
     fixture.engine.wait_remote_logout();
     fixture.restart();
     fixture.engine.refresh(102, || true).unwrap();
     assert!(fixture.engine.status == AuthStatus::SignedOut);
-    assert!(fixture.engine.remote_logout_unconfirmed());
     assert!(fixture.engine.session().is_none());
     fixture.engine.begin(103, 1).unwrap();
 }
@@ -2121,18 +1814,16 @@ fn cloud_confirmed_remote_logout_leaves_no_warning_after_restart() {
     let mut fixture = Fixture::new();
     fixture.sign_in();
     let proof = fixture.engine.sign_out().unwrap().unwrap();
-    assert!(!fixture.engine.remote_logout_unconfirmed());
-    fixture.engine.try_remote_logout(proof).unwrap();
+    fixture.engine.revoke_in_background(proof);
     fixture.engine.wait_remote_logout();
     assert_eq!(fixture.transport.revocations.load(Ordering::Acquire), 1);
     fixture.restart();
     fixture.engine.refresh(102, || true).unwrap();
     assert!(fixture.engine.status == AuthStatus::SignedOut);
-    assert!(!fixture.engine.remote_logout_unconfirmed());
 }
 
 #[test]
-fn cloud_reconnect_does_not_wait_for_remote_logout_and_skips_an_occupied_slot() {
+fn cloud_reconnect_does_not_wait_for_remote_logout_or_change_its_proofs() {
     use std::{sync::mpsc, time::Duration};
     let mut fixture = Fixture::new();
     let (started, running) = mpsc::channel();
@@ -2154,23 +1845,24 @@ fn cloud_reconnect_does_not_wait_for_remote_logout_and_skips_an_occupied_slot() 
     let old = fixture.engine.sign_out().unwrap().unwrap();
     assert!(fixture.engine.session().is_none());
     assert!(fixture.vault.read().unwrap().is_none());
-    assert!(fixture.engine.try_remote_logout(old).is_some());
+    let first = fixture.engine.revoke_in_background(old);
     running.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(!fixture.engine.remote_logout_unconfirmed());
 
     fixture.sign_in();
     assert!(fixture.engine.session().is_some());
     let other = fixture.engine.sign_out().unwrap().unwrap();
-    assert!(fixture.engine.try_remote_logout(other).is_none());
-    assert!(fixture.engine.remote_logout_unconfirmed());
+    let second = fixture.engine.revoke_in_background(other);
     fixture.sign_in();
     assert!(fixture.engine.session().is_some());
     release.send(()).unwrap();
-    fixture.engine.wait_remote_logout();
-    assert!(fixture.engine.remote_logout_unconfirmed());
+    release.send(()).unwrap();
+    tauri::async_runtime::block_on(async {
+        first.await.unwrap();
+        second.await.unwrap();
+    });
     assert_eq!(
         *fixture.transport.revoked.lock().unwrap(),
-        ["synthetic-refresh-0"]
+        ["synthetic-refresh-0", "synthetic-refresh-1"]
     );
     assert!(fixture.engine.session().is_some());
     assert_eq!(
@@ -2186,7 +1878,6 @@ fn cloud_logout_keyring_delete_failure_cannot_restore_an_account() {
     fixture.vault.fail_write.store(true, Ordering::Release);
     assert!(fixture.engine.sign_out().unwrap().is_some());
     assert!(fixture.engine.status == AuthStatus::SignedOut);
-    assert!(fixture.engine.cleanup.blocks_connection());
     fixture.vault.fail_write.store(false, Ordering::Release);
     fixture.restart();
     fixture.engine.refresh(200, || true).unwrap();
@@ -2195,6 +1886,129 @@ fn cloud_logout_keyring_delete_failure_cannot_restore_an_account() {
     assert_eq!(fixture.transport.revocations.load(Ordering::Acquire), 0);
     fixture.engine.sign_out().unwrap();
     assert!(fixture.engine.status == AuthStatus::SignedOut);
+}
+
+#[cfg(unix)]
+#[test]
+fn old_profile_owner_blocks_retirement_and_unrelated_files_survive() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let profile = tempfile::tempdir().unwrap();
+    let open_private = |name: &str| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(profile.path().join(name))
+            .unwrap()
+    };
+    let owner = open_private("cloud-auth-owner-v2.lock");
+    owner.try_lock().unwrap();
+    open_private("cloud-remote-logout-unconfirmed");
+    open_private("cloud-auth-state-v2-unrelated");
+    let state = state::StateStore::new(profile.path()).with_legacy_service("synthetic".into());
+    assert!(matches!(state.lock(), Err(Failure::Unavailable)));
+    assert!(
+        profile
+            .path()
+            .join("cloud-remote-logout-unconfirmed")
+            .exists()
+    );
+    drop(owner);
+    assert!(state.lock().unwrap().read().unwrap().phase == state::Phase::SignedOut);
+    assert!(
+        profile
+            .path()
+            .join("cloud-auth-state-v2-unrelated")
+            .exists()
+    );
+    assert!(!profile.path().join("cloud-auth-owner-v2.lock").exists());
+    assert!(
+        !profile
+            .path()
+            .join("cloud-remote-logout-unconfirmed")
+            .exists()
+    );
+}
+
+#[test]
+fn future_state_is_never_replaced_even_by_explicit_sign_out() {
+    let mut fixture = Fixture::new();
+    fixture.sign_in();
+    let path = fixture.directory.path().join("cloud/auth/state.json");
+    let future = br#"{"version":2,"generation":"later","state":"new"}"#;
+    std::fs::write(&path, future).unwrap();
+    assert_eq!(
+        fixture.engine.sign_out().err(),
+        Some(Failure::CredentialFailed)
+    );
+    assert!(fixture.engine.session().is_none());
+    assert_eq!(
+        fixture.engine.begin(200, 1).err(),
+        Some(Failure::CredentialFailed)
+    );
+    assert_eq!(std::fs::read(path).unwrap(), future);
+    assert!(fixture.vault.read().unwrap().is_some());
+}
+
+#[test]
+fn locked_vault_cannot_restore_previous_generation_or_prevent_new_approval_after_unlock() {
+    let mut fixture = Fixture::new();
+    fixture.sign_in();
+    let old_generation = fixture.vault.read().unwrap().unwrap().epoch;
+    fixture.vault.fail_read.store(true, Ordering::Release);
+    assert!(fixture.engine.sign_out().unwrap().is_none());
+    let path = fixture.directory.path().join("cloud/auth/state.json");
+    let closed: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(closed.as_object().unwrap().len(), 3);
+    assert_eq!(closed["version"], 1);
+    assert_eq!(closed["state"], "signed_out");
+    assert_ne!(closed["generation"], old_generation);
+    fixture.restart();
+    fixture.engine.refresh(200, || true).unwrap();
+    assert!(fixture.engine.status == AuthStatus::SignedOut);
+    fixture.vault.fail_read.store(false, Ordering::Release);
+    assert_eq!(fixture.vault.read().unwrap().unwrap().epoch, old_generation);
+    fixture.sign_in();
+    assert_ne!(fixture.vault.read().unwrap().unwrap().epoch, old_generation);
+    assert_eq!(
+        fixture.transport.seen.lock().unwrap().as_slice(),
+        ["code", "code"]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_sign_out_commit_requires_durable_credential_removal() {
+    use std::os::unix::fs::PermissionsExt;
+    for (read_fails, delete_fails) in [(false, false), (true, false), (false, true)] {
+        let mut fixture = Fixture::new();
+        fixture.sign_in();
+        let directory = fixture.directory.path().join("cloud/auth");
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500)).unwrap();
+        fixture.vault.fail_read.store(read_fails, Ordering::Release);
+        fixture
+            .vault
+            .fail_write
+            .store(delete_fails, Ordering::Release);
+        let result = fixture.engine.sign_out();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(fixture.engine.session().is_none());
+        if read_fails || delete_fails {
+            assert_eq!(result.err(), Some(Failure::CredentialFailed));
+            assert!(fixture.engine.status == AuthStatus::CredentialFailed);
+            fixture.engine.wait_remote_logout();
+            assert_eq!(
+                fixture.transport.revocations.load(Ordering::Acquire),
+                u64::from(delete_fails)
+            );
+        } else {
+            assert!(result.unwrap().is_some());
+            fixture.restart();
+            fixture.engine.refresh(200, || true).unwrap();
+            assert!(fixture.engine.status == AuthStatus::SignedOut);
+            fixture.sign_in();
+        }
+    }
 }
 
 #[test]
@@ -2224,9 +2038,7 @@ fn cloud_process_lock_child() {
     let mut guard = store.lock().unwrap();
     let record = guard.read().unwrap();
     assert!(record.phase == state::Phase::SignedOut);
-    guard
-        .replace(state::Phase::ReauthRequired, state::Cleanup::None)
-        .unwrap();
+    guard.replace(state::Phase::ReauthRequired).unwrap();
 }
 
 #[test]
@@ -2234,9 +2046,7 @@ fn cloud_lock_serializes_separate_processes() {
     let directory = tempfile::tempdir().unwrap();
     let store = state::StateStore::new(directory.path());
     let mut guard = store.lock().unwrap();
-    guard
-        .replace(state::Phase::SignedOut, state::Cleanup::None)
-        .unwrap();
+    guard.replace(state::Phase::SignedOut).unwrap();
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command
         .args([
@@ -2280,10 +2090,6 @@ fn cloud_snapshot_includes_grant_identifier_without_credentials() {
         grant_expires_at: Some(10_000),
         grant_id: Some(session().grant_id),
         destination: Some(session().workspace),
-        revocation_pending: false,
-        local_cleanup_pending: false,
-        local_reset_available: false,
-        remote_revocation_unconfirmed: false,
         setup_error: None,
         draft: Draft::default(),
     };
@@ -2328,7 +2134,7 @@ fn cloud_state_read_failure_clears_cached_access_and_logout_repairs_only_closed_
     let mut fixture = Fixture::new();
     fixture.sign_in();
     std::fs::write(
-        fixture.directory.path().join("cloud-auth-state-v2"),
+        fixture.directory.path().join("cloud/auth/state.json"),
         b"{torn",
     )
     .unwrap();
@@ -2341,7 +2147,7 @@ fn cloud_state_read_failure_clears_cached_access_and_logout_repairs_only_closed_
     fixture.restart();
     fixture.engine.refresh(103, || true).unwrap();
     assert!(fixture.engine.status == AuthStatus::SignedOut);
-    assert!(fixture.vault.read().unwrap().is_none());
+    fixture.sign_in();
 }
 
 #[test]
@@ -2593,17 +2399,16 @@ fn cloud_restart_finishes_local_deletion_after_a_process_exit() {
     let (mut engine, transport) = process_engine(directory.path(), 2);
     engine.refresh(200, || true).unwrap();
     assert!(engine.status == AuthStatus::SignedOut);
-    assert!(!engine.remote_logout_unconfirmed());
     assert_eq!(transport.revocations.load(Ordering::Acquire), 0);
     engine.begin(201, 1).unwrap();
 }
 
 #[test]
-fn cloud_sign_out_repairs_corrupt_state_without_losing_the_warning() {
+fn cloud_sign_out_repairs_corrupt_state_and_preserves_saved_uploads() {
     let mut fixture = Fixture::new();
     let (_, _listener, attempt) = fixture.engine.begin(100, 0).unwrap();
     std::fs::write(
-        fixture.directory.path().join("cloud-auth-state-v2"),
+        fixture.directory.path().join("cloud/auth/state.json"),
         b"{torn",
     )
     .unwrap();
@@ -2612,7 +2417,6 @@ fn cloud_sign_out_repairs_corrupt_state_without_losing_the_warning() {
     fixture.engine.sign_out().unwrap();
     assert!(fixture.engine.status == AuthStatus::SignedOut);
     assert_eq!(fixture.transport.revocations.load(Ordering::Acquire), 0);
-    assert!(fixture.engine.cleanup == state::Cleanup::RemoteUnconfirmed);
     assert_eq!(
         fixture
             .engine
@@ -2622,56 +2426,14 @@ fn cloud_sign_out_repairs_corrupt_state_without_losing_the_warning() {
     fixture.restart();
     fixture.engine.refresh(103, || true).unwrap();
     assert!(fixture.engine.status == AuthStatus::SignedOut);
-    assert!(fixture.engine.cleanup == state::Cleanup::RemoteUnconfirmed);
     fixture.sign_in();
-    assert!(fixture.engine.cleanup == state::Cleanup::RemoteUnconfirmed);
     fixture.engine.sign_out().unwrap();
     fixture.restart();
     fixture.engine.refresh(104, || true).unwrap();
-    assert!(fixture.engine.cleanup == state::Cleanup::RemoteUnconfirmed);
     assert_eq!(
         std::fs::read(retry).unwrap(),
         b"unchanged synthetic compressed retry bytes"
     );
-}
-
-#[test]
-fn cloud_local_reset_does_not_discard_a_recoverable_refresh_credential() {
-    let mut fixture = Fixture::new();
-    fixture.sign_in();
-    fixture
-        .engine
-        .state
-        .lock()
-        .unwrap()
-        .replace(
-            state::Phase::SignedOut,
-            state::Cleanup::Revoke {
-                prior_unconfirmed: false,
-            },
-        )
-        .unwrap();
-    assert_eq!(fixture.engine.reset_local(), Err(Failure::Unavailable));
-    assert!(fixture.vault.read().unwrap().is_some());
-}
-
-#[test]
-fn cloud_corrupt_state_cannot_clear_an_earlier_connection_warning() {
-    let mut fixture = Fixture::new();
-    fixture.engine.begin(100, 0).unwrap();
-    fixture.engine.cancel(1).unwrap();
-    fixture.sign_in();
-    std::fs::write(
-        fixture.directory.path().join("cloud-auth-state-v2"),
-        b"{torn",
-    )
-    .unwrap();
-    fixture.engine.sign_out().unwrap();
-    assert!(fixture.vault.read().unwrap().is_none());
-    assert!(fixture.engine.cleanup == state::Cleanup::RemoteUnconfirmed);
-    fixture.restart();
-    fixture.engine.refresh(200, || true).unwrap();
-    assert!(fixture.engine.cleanup == state::Cleanup::RemoteUnconfirmed);
 }
 
 #[test]

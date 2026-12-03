@@ -88,7 +88,7 @@ it("deduplicates visible entries and resumes the actual draft without phantom id
   expect(stopWatch).toHaveBeenCalledOnce()
 })
 
-it.each(["account", "ongoing", "workspace"] as const)(
+it.each(["account", "ongoing"] as const)(
   "stops a %s watch returned to a superseded load",
   async (kind) => {
     const { port, ongoing } = cloudProjectFixture()
@@ -101,8 +101,7 @@ it.each(["account", "ongoing", "workspace"] as const)(
     const watch = vi.fn<() => Promise<() => void>>()
     watch.mockReturnValueOnce(first).mockResolvedValueOnce(stopCurrent)
     if (kind === "account") port.watch = watch
-    else if (kind === "ongoing") ongoing.watch = watch
-    else port.watchWorkspace = watch
+    else ongoing.watch = watch
 
     const session = new CloudSession(port)
     const stop = session.subscribe(vi.fn())

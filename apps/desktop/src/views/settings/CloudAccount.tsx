@@ -39,8 +39,6 @@ import {
   folderSessionsFoundLabel,
 } from "../../onboarding/CloudOnboardingFolders"
 import {
-  cloudAccountCleanupPending,
-  cloudSignOutBeforeSignIn,
   confirmationContextKey,
   folderSaveRecovery,
   matchesUploadPolicy,
@@ -54,7 +52,6 @@ import {
   cloudDisplayPath,
   type CloudOngoingStatus,
   type CloudProjectGroup,
-  type CloudWorkspaceRecovery,
 } from "../../lib/cloud"
 
 const uploadErrors: Partial<Record<CloudOngoingStatus["status"], string>> = {
@@ -299,9 +296,7 @@ function CloudDashboardShortcut({ open }: { open: () => Promise<void> }) {
   )
 }
 
-/** Render one observed account. Setup errors block source actions, not revocation.
- * Local reset needs a separate confirmation and cannot claim remote deletion.
- */
+/** Keep sign-out available when folder setup fails. */
 export function CloudAccount({
   session,
   value,
@@ -320,7 +315,6 @@ export function CloudAccount({
   /** The row ID when the caller renders an upload switch. */
   uploadSwitchRowId?: string | undefined
 }) {
-  const [confirmReset, setConfirmReset] = useState(false)
   const [retryingSignInRead, setRetryingSignInRead] = useState(false)
   const [refreshingWorkspaces, setRefreshingWorkspaces] = useState(false)
   const accessUpdateWaiting = value.cloud.accessUpdate === "waiting"
@@ -330,11 +324,8 @@ export function CloudAccount({
     value.loaded && value.accountReadFailed && !value.cloud.identity && !waitingForBrowser
   const checkingAgain = retryingSignInRead && !value.cloud.identity
   const checkingAccount = !value.loaded || checkingAgain
-  const cleanupPending = cloudAccountCleanupPending(value.cloud)
-  const requiresAccountCleanup = cleanupPending && value.cloud.status === "reauth_required"
   const needsSignOut =
     !!value.cloud.identity ||
-    cleanupPending ||
     value.cloud.status === "reauth_required" ||
     value.cloud.status === "credential_failed"
   const workspaceCount =
@@ -351,11 +342,9 @@ export function CloudAccount({
     : (value.error ??
       (waitingForBrowser
         ? cloudStatusMessage("waiting")
-        : requiresAccountCleanup
-          ? cloudSignOutBeforeSignIn
-          : !["idle", "signed_in", "signed_out"].includes(value.cloud.status)
-            ? cloudStatusMessage(value.cloud.status)
-            : null))
+        : !["idle", "signed_in", "signed_out"].includes(value.cloud.status)
+          ? cloudStatusMessage(value.cloud.status)
+          : null))
   if (!value.loaded)
     return (
       <>
@@ -460,9 +449,6 @@ export function CloudAccount({
           value.cloud.authEnabled &&
           !readFailed &&
           !value.cloud.identity &&
-          !requiresAccountCleanup &&
-          !value.cloud.localCleanupPending &&
-          value.cloud.status !== "credential_failed" &&
           !accessUpdateWaiting &&
           !checkingSignIn && (
             <button
@@ -482,11 +468,7 @@ export function CloudAccount({
             disabled={value.accountBusy}
             onClick={() => void session.signOut()}
           >
-            {value.cloud.localCleanupPending
-              ? "Finish signing out"
-              : value.cloud.revocationPending && value.cloud.status !== "reauth_required"
-                ? "Retry sign-out"
-                : "Sign out"}
+            Sign out
           </button>
         )}
       </div>
@@ -498,59 +480,6 @@ export function CloudAccount({
           cancel={session.cancel}
         />
       )}
-      {value.cloud.localResetAvailable && (
-        <div className="flex flex-col gap-3 px-4 py-3 type-callout text-label">
-          {confirmReset ? (
-            <>
-              <p>Reset sign-in on this device? This clears local sign-in only.</p>
-              <div className="flex gap-2">
-                <button
-                  className="ui-push-button"
-                  disabled={value.busy}
-                  onClick={() => {
-                    setConfirmReset(false)
-                    void session.resetLocal()
-                  }}
-                >
-                  Reset sign-in
-                </button>
-                <button
-                  className="ui-push-button"
-                  disabled={value.busy}
-                  onClick={() => setConfirmReset(false)}
-                >
-                  Cancel
-                </button>
-              </div>
-            </>
-          ) : (
-            <button
-              className="ui-push-button"
-              disabled={value.busy}
-              onClick={() => setConfirmReset(true)}
-            >
-              Reset sign-in on this device
-            </button>
-          )}
-        </div>
-      )}
-      {Object.values(value.workspaceConnections ?? {})
-        .filter((connection) => connection.localResetAvailable)
-        .map((connection) => (
-          <TeamConnectionRecovery
-            key={`${connection.accountId}:${connection.workspaceId}`}
-            connection={connection}
-            name={
-              value.projects?.workspaces?.find(
-                (workspace) => workspace.id === connection.workspaceId,
-              )?.name ??
-              connection.workspaceName ??
-              `team workspace (${connection.workspaceId})`
-            }
-            busy={value.busy}
-            reset={session.resetWorkspace}
-          />
-        ))}
       {!loadingSyncStatus && children && (
         <div className="border-t border-separator">{children}</div>
       )}
@@ -573,55 +502,6 @@ export function CloudAccount({
         />
       )}
     </>
-  )
-}
-
-/** Clear the named legacy connection when it still needs local cleanup. */
-function TeamConnectionRecovery({
-  connection,
-  name,
-  busy,
-  reset,
-}: {
-  connection: CloudWorkspaceRecovery
-  name: string
-  busy: boolean
-  reset: (workspaceId: string) => Promise<boolean>
-}) {
-  const [confirm, setConfirm] = useState(false)
-  return (
-    <div className="flex flex-col items-start gap-2 px-4 py-3">
-      {confirm ? (
-        <>
-          <p className="type-callout text-label">
-            Clear the old connection for {name} from this device? This does not close it in
-            Cloud or change which folders sync.
-          </p>
-          <div className="flex gap-2">
-            <button
-              className="ui-push-button"
-              disabled={busy}
-              onClick={async () => {
-                if (await reset(connection.workspaceId)) setConfirm(false)
-              }}
-            >
-              Confirm cleanup for {name}
-            </button>
-            <button
-              className="ui-push-button"
-              disabled={busy}
-              onClick={() => setConfirm(false)}
-            >
-              Cancel
-            </button>
-          </div>
-        </>
-      ) : (
-        <button className="ui-push-button" disabled={busy} onClick={() => setConfirm(true)}>
-          Clear old connection for {name}
-        </button>
-      )}
-    </div>
   )
 }
 

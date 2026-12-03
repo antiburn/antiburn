@@ -2,7 +2,8 @@
 //! the lifetime owner lock excludes other processes from the same vault namespace.
 //! Synchronous file operations require admitted blocking work.
 
-use super::auth::{Failure, random};
+use super::auth::{Failure, KeyringVault, Vault, random};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
@@ -22,127 +23,173 @@ pub enum Phase {
     ReauthRequired,
 }
 
-/// Keep remote uncertainty separate from local credential deletion.
-///
-/// `Revoke` retains proof until every stored proof has confirmed revocation.
-/// Persist `DeleteCredential` before deleting proof so restart can finish safely.
-/// `RemoteUnconfirmed` permits reconnect after explicit reset, but a later
-/// connection's cleanup must not clear that earlier warning.
-#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Cleanup {
-    #[default]
-    None,
-    Revoke {
-        prior_unconfirmed: bool,
-    },
-    DeleteCredential {
-        prior_unconfirmed: bool,
-    },
-    RemoteUnconfirmed,
-}
-
-impl Cleanup {
-    /// Block reconnect until retained proof is revoked and securely removed.
-    pub fn blocks_connection(self) -> bool {
-        matches!(self, Self::Revoke { .. } | Self::DeleteCredential { .. })
-    }
-
-    /// Preserve uncertainty about an older connection across later grant cleanup.
-    pub fn prior_unconfirmed(self) -> bool {
-        match self {
-            Self::None => false,
-            Self::Revoke { prior_unconfirmed } | Self::DeleteCredential { prior_unconfirmed } => {
-                prior_unconfirmed
-            }
-            Self::RemoteUnconfirmed => true,
-        }
-    }
-
-    /// Clear the current cleanup obligation without clearing an earlier remote warning.
-    pub fn prior_warning_only(self) -> Self {
-        if self.prior_unconfirmed() {
-            Self::RemoteUnconfirmed
-        } else {
-            Self::None
-        }
-    }
-}
-
-/// Credential-free marker. A fresh epoch prevents old callbacks or vault records restoring access.
-#[derive(Default, Serialize, Deserialize)]
+/// Credential-free local state. Only the committed generation can restore a grant.
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
+    pub version: u8,
+    #[serde(rename = "generation")]
     pub epoch: String,
+    #[serde(rename = "state")]
     pub phase: Phase,
-    pub cleanup: Cleanup,
 }
 
-/// Bind state files and lifetime process ownership to one desktop state directory.
-/// The owner lock is not in-process serialization; the controller supplies that.
+impl Default for Record {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            epoch: String::new(),
+            phase: Phase::SignedOut,
+        }
+    }
+}
+
+/// One owner serializes all local grants for this application profile.
 pub struct StateStore {
-    directory: PathBuf,
-    filename: String,
-    owner: Arc<Mutex<Option<Arc<File>>>>,
+    profile: PathBuf,
+    legacy_service: Option<String>,
+    owner: Mutex<Option<Arc<File>>>,
 }
 
 impl StateStore {
-    /// Save the directory in memory without opening files during UI setup.
-    pub fn new(directory: &Path) -> Self {
+    /// Defer filesystem access until a blocking worker needs the profile.
+    pub fn new(profile: &Path) -> Self {
         Self {
-            directory: directory.to_owned(),
-            filename: "cloud-auth-state-v2".into(),
-            owner: Arc::new(Mutex::new(None)),
+            profile: profile.to_owned(),
+            legacy_service: None,
+            owner: Mutex::default(),
         }
     }
 
-    /// Give one workspace its own lifecycle file under the same process owner lock.
-    pub(super) fn workspace(&self, namespace: &str) -> Self {
-        Self {
-            directory: self.directory.clone(),
-            filename: format!("cloud-auth-state-v2-{namespace}"),
-            owner: self.owner.clone(),
-        }
+    /// Only the installed app can retire entries under its keyring service name.
+    pub fn with_legacy_service(mut self, service: String) -> Self {
+        self.legacy_service = Some(service);
+        self
     }
 
-    /// Derive a keyring namespace without opening another directory.
-    pub(super) fn workspace_vault_namespace(&self) -> PathBuf {
-        self.directory.join(&self.filename)
-    }
-
-    /// Personal and old Team slots share one display-only warning file.
-    pub(super) fn remote_logout_warning_path(&self) -> PathBuf {
-        self.directory.join("cloud-remote-logout-unconfirmed")
-    }
-
-    /// Acquire lifetime process ownership once. Call only in serialized blocking
-    /// work; returned guards do not exclude concurrent callers in this process.
+    /// Keep the stable owner lock for the lifetime of the controller.
     pub fn lock(&self) -> Result<Guard, Failure> {
         let mut owner = self.owner.lock().map_err(|_| Failure::Unavailable)?;
+        let cloud = self.profile.join("cloud");
+        let directory = cloud.join("auth");
         if owner.is_none() {
-            let mut options = private_options();
-            options.read(true).write(true).create(true);
-            let file = options
-                .open(self.directory.join("cloud-auth-owner-v2.lock"))
+            private_directory(&cloud)?;
+            private_directory(&directory)?;
+            let file = private_options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .open(directory.join("owner.lock"))
                 .map_err(|_| Failure::CredentialFailed)?;
             verify_file(&file)?;
             file.try_lock().map_err(|_| Failure::Unavailable)?;
-            sync_directory(&self.directory)?;
+            sync_directory(&directory)?;
+            if let Some(service) = &self.legacy_service {
+                retire_legacy(&self.profile, service)?;
+            }
             *owner = Some(Arc::new(file));
         }
         Ok(Guard {
-            directory: self.directory.clone(),
-            filename: self.filename.clone(),
+            directory,
             _owner: owner.as_ref().ok_or(Failure::Unavailable)?.clone(),
         })
     }
 }
 
-/// Keep process ownership alive while reading or atomically replacing state.
-/// Callers still need controller serialization and the blocking-work permit.
+/// Exclude a running prelaunch build before touching its known files and keyring slots.
+/// Keep an empty, closed marker for retry if the keyring is locked.
+fn retire_legacy(profile: &Path, service: &str) -> Result<(), Failure> {
+    let lock_path = profile.join("cloud-auth-owner-v2.lock");
+    let lock = match private_options().read(true).write(true).open(&lock_path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(Failure::CredentialFailed),
+    };
+    verify_file(&lock)?;
+    lock.try_lock().map_err(|_| Failure::Unavailable)?;
+    let mut complete = true;
+    for entry in fs::read_dir(profile).map_err(|_| Failure::CredentialFailed)? {
+        let path = entry.map_err(|_| Failure::CredentialFailed)?.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let slot = if name == "cloud-auth-state-v2" {
+            profile
+        } else if name
+            .strip_prefix("cloud-auth-state-v2-")
+            .is_some_and(|suffix| {
+                suffix.len() == 43
+                    && URL_SAFE_NO_PAD
+                        .decode(suffix)
+                        .is_ok_and(|bytes| bytes.len() == 32)
+            })
+        {
+            &path
+        } else if name == "cloud-remote-logout-unconfirmed" {
+            let file = private_options()
+                .read(true)
+                .open(&path)
+                .map_err(|_| Failure::CredentialFailed)?;
+            verify_file(&file)?;
+            fs::remove_file(path).map_err(|_| Failure::CredentialFailed)?;
+            continue;
+        } else {
+            continue;
+        };
+        let marker = private_options()
+            .write(true)
+            .open(&path)
+            .map_err(|_| Failure::CredentialFailed)?;
+        verify_file(&marker)?;
+        marker
+            .set_len(0)
+            .and_then(|()| marker.sync_all())
+            .map_err(|_| Failure::CredentialFailed)?;
+        if KeyringVault::legacy(service.into(), slot)
+            .write(None)
+            .is_ok()
+        {
+            fs::remove_file(path).map_err(|_| Failure::CredentialFailed)?;
+        } else {
+            complete = false;
+        }
+    }
+    if complete {
+        fs::remove_file(lock_path).map_err(|_| Failure::CredentialFailed)?;
+    }
+    sync_directory(profile)
+}
+
+/// Do not follow links or share auth directories with another user.
+fn private_directory(path: &Path) -> Result<(), Failure> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(path) {
+        Ok(()) => sync_directory(path.parent().ok_or(Failure::CredentialFailed)?)?,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+        Err(_) => return Err(Failure::CredentialFailed),
+    }
+    let metadata = fs::symlink_metadata(path).map_err(|_| Failure::CredentialFailed)?;
+    if !metadata.is_dir() {
+        return Err(Failure::CredentialFailed);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+            return Err(Failure::CredentialFailed);
+        }
+    }
+    Ok(())
+}
+
+/// Hold the profile lock while reading or replacing the committed generation.
 pub struct Guard {
     directory: PathBuf,
-    filename: String,
     _owner: Arc<File>,
 }
 
@@ -187,30 +234,21 @@ fn sync_directory(directory: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Record a failure without holding the owner lock or changing credential or epoch state.
-pub(super) fn record_remote_logout_failure(path: &Path) -> Result<(), Failure> {
-    match private_options().write(true).create_new(true).open(path) {
-        Ok(file) => file.sync_all().map_err(|_| Failure::CredentialFailed)?,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(_) => return Err(Failure::CredentialFailed),
-    }
-    sync_directory(path.parent().ok_or(Failure::CredentialFailed)?)
-}
-
-/// Only the marker's presence matters. The file does not store proof.
-pub(super) fn remote_logout_unconfirmed(path: &Path) -> bool {
-    match fs::symlink_metadata(path) {
-        Ok(_) => true,
-        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-    }
-}
-
 impl Guard {
-    /// Read bounded, credential-free state and reject invalid cleanup/phase combinations.
+    /// Read only the current bounded, credential-free state format.
     pub fn read(&mut self) -> Result<Record, Failure> {
+        self.read_record(false)
+    }
+
+    /// Allow explicit sign-out to replace damaged JSON, but never a future format or an unsafe file.
+    pub fn read_for_sign_out(&mut self) -> Result<Record, Failure> {
+        self.read_record(true)
+    }
+
+    fn read_record(&self, closing: bool) -> Result<Record, Failure> {
         let file = match private_options()
             .read(true)
-            .open(self.directory.join(&self.filename))
+            .open(self.directory.join("state.json"))
         {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -226,15 +264,22 @@ impl Guard {
         if bytes.len() > 4096 {
             return Err(Failure::CredentialFailed);
         }
-        let record: Record =
-            serde_json::from_slice(&bytes).map_err(|_| Failure::CredentialFailed)?;
-        if matches!(record.cleanup, Cleanup::DeleteCredential { .. })
-            && record.phase != Phase::SignedOut
-            || matches!(record.cleanup, Cleanup::Revoke { .. })
-                && !matches!(record.phase, Phase::SignedOut | Phase::ReauthRequired)
+        let parsed: serde_json::Value = match serde_json::from_slice(&bytes) {
+            Ok(value) => value,
+            Err(_) if closing => return Ok(Record::default()),
+            Err(_) => return Err(Failure::CredentialFailed),
+        };
+        if parsed
+            .get("version")
+            .is_some_and(|version| version.as_u64() != Some(1))
         {
             return Err(Failure::CredentialFailed);
         }
+        let record = match serde_json::from_value(parsed) {
+            Ok(record) => record,
+            Err(_) if closing => Record::default(),
+            Err(_) => return Err(Failure::CredentialFailed),
+        };
         Ok(record)
     }
 
@@ -254,7 +299,7 @@ impl Guard {
             file.write_all(&bytes)
                 .and_then(|()| file.sync_all())
                 .map_err(|_| Failure::CredentialFailed)?;
-            fs::rename(&temporary, self.directory.join(&self.filename))
+            fs::rename(&temporary, self.directory.join("state.json"))
                 .map_err(|_| Failure::CredentialFailed)?;
             sync_directory(&self.directory)
         })();
@@ -265,11 +310,11 @@ impl Guard {
     }
 
     /// Persist a fresh epoch for a lifecycle boundary before returning it to the engine.
-    pub fn replace(&mut self, phase: Phase, cleanup: Cleanup) -> Result<Record, Failure> {
+    pub fn replace(&mut self, phase: Phase) -> Result<Record, Failure> {
         let value = Record {
             epoch: random()?,
             phase,
-            cleanup,
+            version: 1,
         };
         self.write(&value)?;
         Ok(value)

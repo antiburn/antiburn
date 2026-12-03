@@ -504,21 +504,17 @@ pub(super) struct AccessUpgrade {
     pub requested_scope: String,
 }
 
-/// OS-only refresh record. `session: None` permits logout only, never authentication;
-/// cleanup can retain one extra returned proof without replacing the original.
+/// Store verified grant authority and its rotating refresh proof only in the OS vault.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Credential {
+    pub version: u8,
+    #[serde(rename = "generation")]
     pub epoch: String,
     pub issuer: String,
     pub resource: String,
     pub refresh_token: String,
-    #[serde(default)]
-    pub cleanup_refresh_tokens: Vec<String>,
-    /// Old keyring records omit this bit. Their proofs remain logout-only.
-    #[serde(default)]
-    pub account_grant: bool,
-    pub session: Option<Session>,
+    pub session: Session,
     /// Keep the previous credential intact until the new epoch is active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) replacement: Option<ReplacementCredential>,
@@ -528,6 +524,7 @@ pub struct Credential {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ReplacementCredential {
+    #[serde(rename = "generation")]
     pub epoch: String,
     pub refresh_token: String,
     pub session: Session,
@@ -546,7 +543,7 @@ impl Credential {
             .filter(|replacement| replacement.epoch == epoch)?;
         self.epoch = replacement.epoch;
         self.refresh_token = replacement.refresh_token;
-        self.session = Some(replacement.session);
+        self.session = replacement.session;
         Some(self)
     }
 }
@@ -557,13 +554,12 @@ impl Credential {
 /// Implementors must use secure storage, replace the whole record on write, and
 /// return errors without secrets. A read failure is not an absent credential.
 /// A successful write must be durable before it returns. Failed writes must not
-/// claim success; the engine closes access and keeps revocation uncertainty.
+/// claim success. Local state selects the generation that can restore access.
 /// These synchronous calls require the Cloud blocking-work permit.
 pub trait Vault: Send + Sync {
     /// Return absence only for a missing entry; malformed or inaccessible storage is an error.
     fn read(&self) -> Result<Option<Credential>, Failure>;
     /// Delete only when given `None`; deleting an absent credential succeeds.
-    /// The engine records confirmed revocation before requesting deletion.
     fn write(&self, credential: Option<&Credential>) -> Result<(), Failure>;
 }
 
@@ -575,7 +571,22 @@ pub struct KeyringVault {
 }
 impl KeyringVault {
     /// Derive the namespace in memory without opening the keyring during UI setup.
-    pub fn new(service: String, directory: &std::path::Path) -> Self {
+    pub fn new(service: String, directory: &std::path::Path, config: Option<&Config>) -> Self {
+        let mut hash = Sha256::new();
+        hash.update(directory.as_os_str().as_encoded_bytes());
+        if let Some(config) = config {
+            hash.update([0]);
+            hash.update(&config.issuer);
+            hash.update([0]);
+            hash.update(&config.resource);
+        }
+        Self {
+            service,
+            account: format!("cloud-grant-{}", URL_SAFE_NO_PAD.encode(hash.finalize())),
+        }
+    }
+
+    pub(super) fn legacy(service: String, directory: &std::path::Path) -> Self {
         let namespace =
             URL_SAFE_NO_PAD.encode(Sha256::digest(directory.as_os_str().as_encoded_bytes()));
         Self {
@@ -583,13 +594,6 @@ impl KeyringVault {
             account: format!("cloud-grant-v2-{namespace}"),
         }
     }
-}
-
-/// Derive an isolated slot from exact authority IDs, never from display labels.
-pub(super) fn workspace_namespace(config: &Config, account: &str, workspace: &str) -> String {
-    let binding = serde_json::to_vec(&(&config.issuer, &config.resource, account, workspace))
-        .expect("string tuple serialization");
-    URL_SAFE_NO_PAD.encode(Sha256::digest(binding))
 }
 
 impl Vault for KeyringVault {
@@ -600,16 +604,12 @@ impl Vault for KeyringVault {
             Ok(value) => {
                 let credential: Credential =
                     serde_json::from_str(&value).map_err(|_| Failure::CredentialFailed)?;
-                if credential.cleanup_refresh_tokens.len() > 1
+                if credential.version != 1
                     || !bounded(&credential.refresh_token, 16_384)
                     || credential
                         .replacement
                         .as_ref()
                         .is_some_and(|replacement| !bounded(&replacement.refresh_token, 16_384))
-                    || credential
-                        .cleanup_refresh_tokens
-                        .iter()
-                        .any(|proof| !bounded(proof, 16_384))
                 {
                     return Err(Failure::CredentialFailed);
                 }

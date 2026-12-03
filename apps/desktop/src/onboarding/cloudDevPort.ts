@@ -276,18 +276,6 @@ export function createCloudDevPort(scenario: CloudDevScenario): CloudPort {
       value = { ...value, status: "signed_out", identity: null }
       return value
     },
-    resetLocal: async () => {
-      clear()
-      value = {
-        ...value,
-        status: "signed_out",
-        identity: null,
-        revocationPending: false,
-        localResetAvailable: false,
-        remoteRevocationUnconfirmed: true,
-      }
-      return value
-    },
     localTools: {
       read: async () => {
         const phase =

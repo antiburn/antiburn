@@ -22,7 +22,6 @@ import {
 import { CloudProjectFolders, orderOnboardingProjectGroups } from "./CloudOnboardingFolders"
 import { changeFolderWithFocus } from "./cloudFolderFocus"
 import { cloudCaptureUnsupported, cloudDiscoveryRetryMessage } from "./cloudProjectScope"
-import { cloudAccountCleanupPending, cloudSignOutBeforeSignIn } from "./cloudSessionState"
 import "./onboarding.css"
 import "../styles/session-rows.css"
 import "./cloud.css"
@@ -144,7 +143,6 @@ export function CloudOnboarding({
     value.cloud.authEnabled &&
     ["waiting", "opening"].includes(value.cloud.status)
   const checkingSignIn = value.cloud.authEnabled && value.cloud.status === "returned"
-  const cleanupPending = cloudAccountCleanupPending(value.cloud)
   const signInFailed =
     value.loaded &&
     [
@@ -154,7 +152,6 @@ export function CloudOnboarding({
       "rejected",
       "invalid_response",
       "credential_failed",
-      "revocation_unconfirmed",
     ].includes(value.cloud.status)
   const footerError = error ?? (value.screen !== "complete" ? value.error : null)
   const ongoing = value.lastTeamSync ?? value.ongoing
@@ -536,16 +533,6 @@ export function CloudOnboarding({
             >
               Cancel sign-in
             </button>
-          ) : cleanupPending ? (
-            !value.cloud.localResetAvailable && (
-              <button
-                className="onboarding-secondary"
-                disabled={disabled || !value.loaded}
-                onClick={() => void session.signOut()}
-              >
-                {value.cloud.localCleanupPending ? "Finish signing out" : "Sign out"}
-              </button>
-            )
           ) : !accessUpdateWaiting && !checkingSignIn ? (
             <button
               className={
@@ -571,15 +558,11 @@ export function CloudOnboarding({
             role="status"
           >
             {value.loaded
-              ? cleanupPending
-                ? value.cloud.localResetAvailable
-                  ? "Open Cloud in Settings to reset sign-in on this device."
-                  : cloudSignOutBeforeSignIn
-                : accessUpdateWaiting
-                  ? "Continue locally, then open Settings to cancel the pending device access update before signing in."
-                  : value.cloud.authEnabled || value.cloud.status === "browser_failed"
-                    ? cloudStatusMessage(value.cloud.status)
-                    : ""
+              ? accessUpdateWaiting
+                ? "Continue locally, then open Settings to cancel the pending device access update before signing in."
+                : value.cloud.authEnabled || value.cloud.status === "browser_failed"
+                  ? cloudStatusMessage(value.cloud.status)
+                  : ""
               : "Checking sign-in availability…"}
           </p>
         </CloudHandoff>

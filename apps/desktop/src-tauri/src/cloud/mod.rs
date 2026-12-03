@@ -23,7 +23,6 @@ pub(crate) mod sync;
 mod tests;
 mod upload;
 mod work;
-pub(crate) mod workspace_grants;
 
 use crate::store::cloud_capture::SourceKind;
 use auth::{Config, EligibleWorkspace, Failure, HttpTransport, Identity, KeyringVault, Workspace};
@@ -60,7 +59,6 @@ pub enum AuthStatus {
     CredentialFailed,
     Unavailable,
     ReauthRequired,
-    RevocationUnconfirmed,
 }
 
 /// Status of a browser access update, including when local access expires.
@@ -194,10 +192,6 @@ pub struct Snapshot {
     grant_expires_at: Option<i64>,
     grant_id: Option<String>,
     destination: Option<Workspace>,
-    revocation_pending: bool,
-    local_cleanup_pending: bool,
-    local_reset_available: bool,
-    remote_revocation_unconfirmed: bool,
     setup_error: Option<String>,
     draft: Draft,
 }
@@ -210,7 +204,6 @@ pub(crate) struct Controller {
     reads: BlockingWork,
     setup_ready: AtomicBool,
     engine: Mutex<Engine>,
-    workspace_cleanup_failed: AtomicBool,
     capture: Mutex<capture::Host>,
     sync: sync::Scheduler,
     project_cache: Mutex<projects::Cache>,
@@ -307,21 +300,6 @@ fn snapshot(app: &tauri::AppHandle, engine: &Engine) -> Snapshot {
     if session.is_some() && !cfg!(unix) {
         setup_error = Some("Desktop capture is not supported on this platform.".into());
     }
-    let team_cleanup_unconfirmed = app
-        .state::<Controller>()
-        .setup_ready
-        .load(Ordering::Acquire)
-        && engine.config.as_ref().is_some_and(|config| {
-            app.state::<crate::store::Store>()
-                .cloud_workspace_slots(&config.issuer, &config.resource)
-                .map_or(true, |slots| {
-                    slots.iter().any(|(account, workspace)| {
-                        engine
-                            .workspace_cleanup_unconfirmed(account, workspace)
-                            .unwrap_or(true)
-                    })
-                })
-        });
     let current = current();
     let session = session.filter(|_| current && engine.session().is_some());
     if !current || session.is_none() {
@@ -375,15 +353,6 @@ fn snapshot(app: &tauri::AppHandle, engine: &Engine) -> Snapshot {
         grant_expires_at: session.map(|session| session.expires_at),
         grant_id: session.map(|session| session.grant_id.clone()),
         destination: session.map(|session| session.workspace.clone()),
-        revocation_pending: matches!(engine.cleanup, state::Cleanup::Revoke { .. }),
-        local_cleanup_pending: matches!(engine.cleanup, state::Cleanup::DeleteCredential { .. }),
-        local_reset_available: engine.local_reset_available,
-        remote_revocation_unconfirmed: team_cleanup_unconfirmed
-            || app
-                .state::<Controller>()
-                .workspace_cleanup_failed
-                .load(Ordering::Acquire)
-            || engine.remote_logout_unconfirmed(),
         setup_error,
         draft,
     }
@@ -419,10 +388,9 @@ fn publish(app: &tauri::AppHandle, engine: &Engine) -> Snapshot {
             AuthStatus::Offline => Some(Event::Offline),
             AuthStatus::CredentialFailed => Some(Event::CredentialFailed),
             AuthStatus::Unavailable => Some(Event::Unavailable),
-            AuthStatus::Rejected
-            | AuthStatus::InvalidResponse
-            | AuthStatus::ReauthRequired
-            | AuthStatus::RevocationUnconfirmed => Some(Event::Failed),
+            AuthStatus::Rejected | AuthStatus::InvalidResponse | AuthStatus::ReauthRequired => {
+                Some(Event::Failed)
+            }
         };
         if let Some(event) = event {
             crate::analytics::record_cloud_status(app, event);
@@ -441,7 +409,8 @@ pub fn initialize(
     app.add_capability(include_str!("../../cloud-capabilities/account.json"))?;
     #[cfg(debug_assertions)]
     app.add_capability(include_str!("../../cloud-capabilities/dev.json"))?;
-    let logout_app = app.clone();
+    let config = Config::from_build();
+    let vault = KeyringVault::new(app.config().identifier.clone(), directory, config.as_ref());
     app.manage(Controller {
         auth_changes: BlockingWork::default(),
         sync_work: BlockingWork::default(),
@@ -454,21 +423,12 @@ pub fn initialize(
         project_listing_cache: Mutex::new(projects::Cache::default()),
         project_listing_authority: Mutex::new(None),
         onboarding_locations: Mutex::new(None),
-        engine: Mutex::new(
-            Engine::new(
-                Config::from_build(),
-                Box::new(KeyringVault::new(
-                    app.config().identifier.clone(),
-                    directory,
-                )),
-                Box::new(HttpTransport),
-                state::StateStore::new(directory),
-            )
-            .with_remote_logout_notification(move || {
-                notify_remote_logout_failure(logout_app.clone())
-            }),
-        ),
-        workspace_cleanup_failed: AtomicBool::new(false),
+        engine: Mutex::new(Engine::new(
+            config,
+            Box::new(vault),
+            Box::new(HttpTransport),
+            state::StateStore::new(directory).with_legacy_service(app.config().identifier.clone()),
+        )),
         attempt_generation: AtomicU64::new(0),
         account_generation: AtomicU64::new(0),
         recorded_status: Mutex::new(AuthStatus::Idle),
@@ -477,23 +437,6 @@ pub fn initialize(
     device_broker::start(app.clone(), directory.to_path_buf());
     sync::start(app.clone());
     Ok(())
-}
-
-/// Publish the durable warning with whichever account is current, without refreshing it.
-fn notify_remote_logout_failure(app: tauri::AppHandle) {
-    tauri::async_runtime::spawn(async move {
-        let work = app.state::<Controller>().reads.clone();
-        let _ = work
-            .run(move || {
-                let controller = app.state::<Controller>();
-                let engine = controller
-                    .engine
-                    .lock()
-                    .map_err(|_| "Cloud is unavailable.")?;
-                Ok(emit_snapshot(&app, snapshot(&app, &engine)))
-            })
-            .await;
-    });
 }
 
 /// Refresh native authority and notify all account surfaces, including when a
@@ -727,11 +670,7 @@ pub async fn cloud_begin(
                         } else if attempt.upgrade.is_some() {
                             engine.access_update = Some(AccessUpdateStatus::Failed);
                         } else {
-                            engine.status = if engine.cleanup.blocks_connection() {
-                                AuthStatus::RevocationUnconfirmed
-                            } else {
-                                AuthStatus::Expired
-                            };
+                            engine.status = AuthStatus::Expired;
                         }
                         false
                     };
@@ -758,7 +697,7 @@ pub async fn cloud_begin(
 }
 
 /// Reject live overlaps before making a listener stale. Retire an expired
-/// attempt through normal cancellation to preserve revocation uncertainty.
+/// attempt through normal cancellation.
 /// The caller holds the engine lock across the generation claim and attempt start.
 fn claim_browser_attempt(
     engine: &mut Engine,
@@ -862,7 +801,7 @@ fn launch_account_browser(
 }
 
 /// A native missing-launcher error proves no handoff. Launcher exit failures and
-/// other errors can follow browser launch, so they must retain remote uncertainty.
+/// other errors can follow browser launch.
 fn browser_launch_did_not_start(error: &tauri_plugin_opener::Error) -> bool {
     matches!(
         error,
@@ -879,8 +818,7 @@ pub fn invalidate_pending(app: &tauri::AppHandle) {
     }
 }
 
-/// Cancel a browser attempt. A lost approval leaves a
-/// warning but does not block reconnect. Established auth and requests survive.
+/// Cancel browser approval without changing established access or saved uploads.
 #[tauri::command]
 pub async fn cloud_cancel(app: tauri::AppHandle) -> Result<Snapshot, String> {
     let generation = app
@@ -932,84 +870,15 @@ pub async fn cloud_sign_out(app: tauri::AppHandle) -> Result<Snapshot, String> {
         }
         match engine.sign_out() {
             Ok(Some(proof)) => {
-                engine.try_remote_logout(proof);
+                engine.revoke_in_background(proof);
             }
             Ok(None) => {}
             Err(error) => engine.status = error.into(),
         }
-        let store = app.state::<crate::store::Store>();
-        let workspace_cleanup_failed = ensure_cloud_setup(&controller.setup_ready, &store).is_err()
-            || workspace_grants::close(&store, &app.config().identifier, &engine).is_err();
-        controller
-            .workspace_cleanup_failed
-            .store(workspace_cleanup_failed, Ordering::Release);
         engine.generation = generation;
         Ok(publish(&app, &engine))
     })
     .await
-}
-
-/// Apply an explicitly confirmed reset only when no secure refresh proof remains.
-/// Fence late work only after the reset succeeds. Keep revocation uncertainty.
-#[tauri::command]
-pub async fn cloud_reset_local(app: tauri::AppHandle) -> Result<Snapshot, String> {
-    let expected = app
-        .state::<Controller>()
-        .account_generation
-        .load(Ordering::Acquire);
-    let work = app.state::<Controller>().auth_changes.clone();
-    work.run(move || {
-        let controller = app.state::<Controller>();
-        let mut engine = controller
-            .engine
-            .lock()
-            .map_err(|_| "Cloud is unavailable.")?;
-        if reset_local_account(
-            &mut engine,
-            &controller.account_generation,
-            &controller.attempt_generation,
-            expected,
-        )
-        .map_err(|_| "Could not reset Cloud sign-in.".to_owned())?
-        {
-            Ok(publish(&app, &engine))
-        } else {
-            Ok(snapshot(&app, &engine))
-        }
-    })
-    .await
-}
-
-/// Run under the engine lock. Return true to publish a successful reset or a
-/// storage failure for current closed recovery. Rejected resets do not fence work.
-fn reset_local_account(
-    engine: &mut Engine,
-    account_generation: &AtomicU64,
-    attempt_generation: &AtomicU64,
-    expected: u64,
-) -> Result<bool, Failure> {
-    if engine.generation != expected || account_generation.load(Ordering::Acquire) != expected {
-        return Ok(false);
-    }
-    if let Err(error) = engine.reset_local() {
-        if account_generation.load(Ordering::Acquire) != expected {
-            return Ok(false);
-        }
-        if error == Failure::CredentialFailed
-            && engine.local_reset_available
-            && engine.session().is_none()
-            && engine.attempt.is_none()
-        {
-            engine.status = error.into();
-            return Ok(true);
-        }
-        return Err(error);
-    }
-    if !advance_account_generation(account_generation, engine, expected) {
-        return Ok(false);
-    }
-    attempt_generation.fetch_add(1, Ordering::AcqRel);
-    Ok(true)
 }
 
 /// Save account-bound preferences in admitted blocking work. Counts are display

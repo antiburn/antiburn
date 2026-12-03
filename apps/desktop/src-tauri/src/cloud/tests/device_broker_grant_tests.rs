@@ -6,7 +6,7 @@ use crate::cloud::{
         EligibleWorkspace, TokenRequest, Tokens,
     },
     engine::Access,
-    state::{Cleanup, Phase, StateStore},
+    state::{Phase, StateStore},
     tests::{MemoryVault, session},
 };
 use std::sync::Arc;
@@ -39,11 +39,7 @@ fn engine(directory: &std::path::Path, scope: &str) -> Engine {
     session.scope = scope.into();
     let config = Config::parse(&session.iss, &session.resource).unwrap();
     let state = StateStore::new(directory);
-    let record = state
-        .lock()
-        .unwrap()
-        .replace(Phase::Active, Cleanup::None)
-        .unwrap();
+    let record = state.lock().unwrap().replace(Phase::Active).unwrap();
     let mut engine = Engine::new(
         Some(config),
         Box::new(Arc::new(MemoryVault::default())),
@@ -303,6 +299,22 @@ fn never_falls_back_to_device_proof_when_token_is_unavailable() {
             Some("Bearer synthetic-access")
         );
     }
+}
+
+#[test]
+fn sign_out_rejects_new_mints_and_tokens_that_return_after_sign_out() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut engine = engine(directory.path(), CAPTURE_AND_SESSION_SCOPE);
+    let old_request = engine.cli_access(ReadScope::Sessions, &|| true).unwrap();
+    engine.sign_out().unwrap();
+    assert_eq!(
+        engine.cli_device_session(ReadScope::Sessions, &|| true),
+        Err(Failure::ReauthRequired)
+    );
+    assert_eq!(
+        engine.finish_cli_device_session(&old_request, &|| true, Ok("synthetic-late-child".into())),
+        Err(Failure::Cancelled)
+    );
 }
 
 #[test]
