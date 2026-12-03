@@ -538,9 +538,8 @@ function git(...args) {
 }
 
 export function listChangedFiles(base, head, runGit = git) {
-  // Do not filter statuses here. A deletion can remove executable code or a
-  // dependency boundary just as surely as an addition can introduce one.
-  return runGit("diff", "--name-only", base, head)
+  // Both sides of a rename can have different owners.
+  return runGit("diff", "--name-only", "--no-renames", base, head)
     .split(/\r?\n/)
     .filter(Boolean);
 }
