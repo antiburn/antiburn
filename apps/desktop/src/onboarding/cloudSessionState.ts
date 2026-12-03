@@ -830,53 +830,40 @@ export function reviewableProjectSelections(
   )
 }
 
+type SavedPermissionGroup = Pick<
+  CloudProjectGroup,
+  "id" | "environment" | "path" | "repositoryWide"
+> &
+  ({ folderPaths: readonly string[] } | { memberPaths: readonly string[] })
+
 /** Match repository grants by ID and exact folder grants by directory boundary. */
 export function hasSavedProjectPermission(
-  group:
-    | Pick<
-        DesktopCloudProjectGroup,
-        "id" | "environment" | "path" | "folderPaths" | "repositoryWide"
-      >
-    | undefined,
+  group: SavedPermissionGroup | undefined,
   policy: SavedProjectBindings | null | undefined,
   exact: boolean,
 ) {
   if (group?.environment !== "native" || !policy) return false
   if (group.repositoryWide) return policy.repositoryGroupIds?.includes(group.id) === true
-  return savedExactProjects(policy).some((project) =>
-    [group.path, ...group.folderPaths].some(
-      (path) =>
-        path === project.projectPath ||
-        (!exact &&
-          (path.startsWith(`${project.projectPath.replace(/\/+$/, "")}/`) ||
-            project.projectPath.startsWith(`${path.replace(/\/+$/, "")}/`))),
-    ),
-  )
+  const members = "memberPaths" in group ? group.memberPaths : group.folderPaths
+  return savedExactProjects(policy).some(({ projectPath }) => {
+    const matches = (path: string) =>
+      path === projectPath ||
+      (!exact &&
+        (path.startsWith(`${projectPath.replace(/\/+$/, "")}/`) ||
+          projectPath.startsWith(`${path.replace(/\/+$/, "")}/`)))
+    return matches(group.path) || members.some(matches)
+  })
 }
 
-/** Match saved grants for a retained folder row. */
-export function displayedProjectHasSavedPermission(
-  group: CloudProjectGroup,
-  policy: SavedProjectBindings | null | undefined,
-) {
-  if (group.environment !== "native") return false
-  return hasSavedProjectPermission(
-    {
-      id: group.id,
-      environment: group.environment,
-      path: group.path,
-      folderPaths: [...group.memberPaths],
-      ...(group.repositoryWide && { repositoryWide: true }),
-    },
-    policy,
-    true,
-  )
+/** Get the current Personal and Team policies that can hold folder grants. */
+export function savedProjectPolicies(snapshot: CloudViewSnapshot) {
+  return [snapshot.ongoing, ...Object.values(snapshot.teamStatuses ?? {})]
 }
 
 /** Compare this folder's saved rules without including unrelated policy revisions. */
 export function savedProjectRoutes(group: DesktopCloudProjectGroup, view: CloudViewSnapshot) {
   const routes = new Map<string, string>()
-  for (const policy of [view.ongoing, ...Object.values(view.teamStatuses ?? {})]) {
+  for (const policy of savedProjectPolicies(view)) {
     if (!policy?.destinationId || !hasSavedProjectPermission(group, policy, true)) continue
     const bindings = group.repositoryWide
       ? savedRepositoryProjects(policy, group.id)

@@ -23,11 +23,7 @@ import { CloudProjectFolders } from "./CloudOnboardingFolders"
 import { CloudOnboardingLocalTools } from "./CloudOnboardingLocalTools"
 import { changeFolderWithFocus } from "./cloudFolderFocus"
 import { cloudCaptureUnsupported, cloudDiscoveryRetryMessage } from "./cloudProjectScope"
-import {
-  displayedProjectConfirmationKey,
-  displayedProjectHasSavedPermission,
-  teamFoldersToConfirm,
-} from "./cloudSessionState"
+import { displayedProjectConfirmationKey, teamFoldersToConfirm } from "./cloudSessionState"
 import "./onboarding.css"
 import "../styles/session-rows.css"
 import "./cloud.css"
@@ -182,16 +178,11 @@ export function CloudOnboarding({
   >()
   for (const group of projects?.groups ?? []) {
     const saved: { id: string; label?: string }[] = []
-    const hasSavedPermission = (policy: typeof value.ongoing) =>
-      session.projectHasSavedPermission(group.id, policy) ||
-      (group.discoveryMissing &&
-        !projects?.scopeInvalid &&
-        displayedProjectHasSavedPermission(group, policy))
-    if (personalDestination && hasSavedPermission(value.ongoing)) {
+    if (personalDestination && session.projectHasSavedPermission(group.id, value.ongoing)) {
       saved.push({ id: personalDestination.id, label: "Personal" })
     }
     for (const policy of savedTeamPolicies) {
-      if (policy.destinationId && hasSavedPermission(policy))
+      if (policy.destinationId && session.projectHasSavedPermission(group.id, policy))
         saved.push({
           id: policy.destinationId,
           label: policy.workspaceName ?? "Team workspace",

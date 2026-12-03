@@ -693,6 +693,7 @@ function CloudProjectsAccount({
       folderMove.groupId === group.id &&
       folderMove.confirmationKey === displayedProjectConfirmationKey(group) &&
       !group.discoveryStale &&
+      !group.discoveryMissing &&
       group.groupingComplete !== false &&
       projects.workspaces?.some(({ id }) => id === folderMove.from),
   )
@@ -1268,7 +1269,9 @@ function CloudProjectsAccount({
                     true,
                   )
                   const unverifiedGroup =
-                    group.discoveryStale || group.groupingComplete === false
+                    group.discoveryStale ||
+                    group.discoveryMissing ||
+                    group.groupingComplete === false
                   const savedDestination =
                     teams.length === 0 && savedPersonal
                       ? personalId

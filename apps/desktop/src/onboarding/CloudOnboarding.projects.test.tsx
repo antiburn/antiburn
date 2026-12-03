@@ -1735,6 +1735,10 @@ it("keeps the saved exact destination when the path is discovered in a new repos
   expect(
     screen.getByRole("combobox", { name: /Sync destination for Studio repository/ }),
   ).toHaveValue("")
+  const context = session.getSnapshot()
+  const retired = context.projects!.groups.find(({ id }) => id === studio.id)!
+  expect(retired.discoveryMissing).toBe(true)
+  expect(await session.checkSettingsFolder(context, retired, personal.id)).toBeUndefined()
   expect(ongoing.enable).not.toHaveBeenCalled()
   expect(ongoing.setProject).not.toHaveBeenCalled()
 })

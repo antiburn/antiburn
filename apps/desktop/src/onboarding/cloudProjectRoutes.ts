@@ -8,7 +8,6 @@ import type {
   CloudProjectSelection,
   CloudSourceSelection,
   CloudWorkspace,
-  DesktopCloudProjectGroup,
   SyncResult,
 } from "../lib/cloud"
 import type { ProjectPages } from "./cloudProjectPages"
@@ -19,9 +18,11 @@ import {
   displayedProjectConfirmationKey,
   expectedFolderRoute,
   projectBinding,
+  projectConfirmationKey,
   projectProofMatches,
   sameCloudPolicyVersion,
   selectedProjects,
+  supportedProjectSelections,
   teamFoldersToConfirm,
   type CloudViewSnapshot,
   type RequestedFolderRoute,
@@ -113,8 +114,6 @@ interface FolderRouteSession {
   generation: () => number | undefined
   authority: () => number
   hasSavedProject: (id: string, exact?: boolean) => boolean
-  confirmationKey: (group: DesktopCloudProjectGroup) => string
-  supportedSelections: (group: DesktopCloudProjectGroup) => CloudProjectSelection[]
   canUseChoices: () => boolean
   finishRead: () => void
   readBack: () => Promise<void>
@@ -149,19 +148,22 @@ export function createFolderRouteWriter(session: FolderRouteSession) {
       if (!stillBound()) return
       const personal = session.getSnapshot().cloud.destination?.id
       const key = displayedProjectConfirmationKey(group)
-      const member = session.getPages()?.groups.find(({ id }) => id === group.id)
+      const pages = session.getPages()
+      const member = pages?.groups.find(({ id }) => id === group.id)
+      const selected =
+        member && pages ? supportedProjectSelections(member, pages.sources) : undefined
       const policy = session.policy(binding.destinationId)
       if (
         !member ||
         !projectProofMatches(session.getSnapshot().projects, group.id, key) ||
-        key !== session.confirmationKey(member) ||
+        !selected ||
+        key !== projectConfirmationKey(member, selected) ||
         (targets[group.id] ?? (settings ? undefined : personal)) !== binding.destinationId ||
         session.hasSavedProject(group.id, settings) ||
         !policy?.policyRevision ||
         (binding.destinationId === personal && !policy.storageKnown)
       )
         throw new Error("The saved workspace or folder changed.")
-      const selected = session.supportedSelections(member)
       const status = await port.setProject({
         ...binding,
         groupId: group.id,

@@ -2,11 +2,15 @@ const destinationPicker = 'select:not(:disabled, [aria-disabled="true"])'
 const retryButton = 'button[data-folder-retry]:not(:disabled, [aria-disabled="true"])'
 
 function folderFocusTarget(row: Element | null | undefined, fallback: HTMLElement | null) {
-  return row?.isConnected
-    ? (row.querySelector<HTMLElement>(
-        `${destinationPicker}, ${retryButton}, button[role="switch"]:not(:disabled)`,
-      ) ?? fallback)
-    : fallback
+  if (!row?.isConnected) return fallback
+  return (
+    row.querySelector<HTMLElement>(destinationPicker) ??
+    row.querySelector<HTMLElement>(retryButton) ??
+    row.querySelector<HTMLElement>(
+      'button[role="switch"]:not(:disabled, [aria-disabled="true"])',
+    ) ??
+    fallback
+  )
 }
 
 /** Restore focus after a recheck removes the focused folder path button. */

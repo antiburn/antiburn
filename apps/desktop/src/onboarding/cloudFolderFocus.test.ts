@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it } from "vitest"
-import { changeFolderWithFocus } from "./cloudFolderFocus"
+import { changeFolderWithFocus, restoreFocusAfterFolderActionRemoval } from "./cloudFolderFocus"
 
 let root: HTMLDivElement
 let trigger: HTMLButtonElement
@@ -72,4 +72,24 @@ it("does not restore focus after the user leaves the window", async () => {
     trigger.disabled = false
   })
   expect(document.body).toHaveFocus()
+})
+
+it("prefers the destination picker over earlier retry and switch controls", async () => {
+  folders.dataset.cloudFolderRows = ""
+  const row = document.createElement("div")
+  row.dataset.cloudFolder = "studio"
+  const retry = document.createElement("button")
+  retry.dataset.folderRetry = ""
+  const toggle = document.createElement("button")
+  toggle.setAttribute("role", "switch")
+  const picker = document.createElement("select")
+  row.append(trigger, retry, toggle, picker)
+  folders.append(row)
+  trigger.focus()
+
+  restoreFocusAfterFolderActionRemoval(trigger)?.()
+  trigger.remove()
+  await Promise.resolve()
+
+  expect(picker).toHaveFocus()
 })

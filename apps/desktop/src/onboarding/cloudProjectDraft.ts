@@ -11,10 +11,11 @@ import { startProjectScan, type ProjectPages } from "./cloudProjectPages"
 import {
   cloudUploadStatusUnknown,
   displayedProjectConfirmationKey,
-  displayedProjectHasSavedPermission,
+  hasSavedProjectPermission,
   projectConfirmationKey,
   projectConfirmationMayBeIncomplete,
   projectSelectionKey,
+  savedProjectPolicies,
   selectedProjects,
   supportedProjectSelections,
   teamFoldersToConfirm,
@@ -158,7 +159,7 @@ export class CloudProjectDraft {
       this.observer.sortNewGroups && !provisional && !prior?.scopeInvalid
     const current = new Map(discovered.map((group) => [group.id, group]))
     const discoveredPaths = new Set(discovered.flatMap((group) => group.memberPaths))
-    const savedPolicies = [snapshot.ongoing, ...Object.values(snapshot.teamStatuses ?? {})]
+    const savedPolicies = savedProjectPolicies(snapshot)
     const retained = (prior?.groups ?? []).flatMap((previous) => {
       if (!previous.captureSupported && !previous.previouslyEligible) return []
       const next = current.get(previous.id)
@@ -195,7 +196,7 @@ export class CloudProjectDraft {
         const regrouped = previous.memberPaths.some((path) => discoveredPaths.has(path))
         if (
           regrouped &&
-          !savedPolicies.some((policy) => displayedProjectHasSavedPermission(previous, policy))
+          !savedPolicies.some((policy) => hasSavedProjectPermission(previous, policy, true))
         )
           return []
         const missing: CloudProjectGroup = {
