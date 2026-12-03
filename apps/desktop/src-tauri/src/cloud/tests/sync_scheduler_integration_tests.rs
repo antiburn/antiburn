@@ -955,7 +955,8 @@ fn scheduler_restarts_large_pi_inventory_and_withholds_duplicate_ids() {
             &choices,
         )
         .unwrap();
-    fs::remove_file(rollout).unwrap();
+    let rollout_bytes = fs::read(&rollout).unwrap();
+    fs::remove_file(&rollout).unwrap();
     fs::remove_dir(codex_dir).unwrap();
     fixture.restart_scheduler();
     fixture.schedule_backfill();
@@ -975,24 +976,29 @@ fn scheduler_restarts_large_pi_inventory_and_withholds_duplicate_ids() {
     );
     fixture.restart_scheduler();
     fixture.service.mode.store(CODEX_AND_PI, Ordering::Release);
+    fs::create_dir(codex_dir).unwrap();
+    fs::write(&rollout, rollout_bytes).unwrap();
     fixture.allow_capacity_retry();
     fixture.turn();
     assert!(fixture.runner.discovery_continuation_due());
-    assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 1);
+    // The Codex upload can start while the saved Pi job is still scanning.
+    assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 2);
     for _ in 0..50 {
         fixture.turn();
-        if fixture.service.reserves.load(Ordering::Acquire) == 2 {
+        fixture.runner.next_integrity_poll = None;
+        if fixture.service.reserves.load(Ordering::Acquire) == 3 {
             break;
         }
     }
-    fixture.accept_count(1);
+    fixture.accept_count(2);
     fixture.restart_scheduler();
     for _ in 0..45 {
         fixture.turn();
     }
     let reservations = fixture.service.reserve_identities.lock().unwrap();
-    assert_eq!(reservations.len(), 2);
-    assert_eq!(reservations[0], reservations[1]);
+    assert_eq!(reservations.len(), 3);
+    assert!(reservations[1].source_id.ends_with(&format!("/codex/{id}")));
+    assert_eq!(reservations[0], reservations[2]);
     assert!(reservations[0].source_id.ends_with("/pi/unique"));
 }
 
