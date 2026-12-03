@@ -188,7 +188,10 @@ async fn read_body(
                     _ => "Cloud rejected the request",
                 },
             ),
-            StatusCode::UNAUTHORIZED => ("unauthenticated", SIGNED_OUT),
+            StatusCode::UNAUTHORIZED => (
+                "unauthenticated",
+                "not signed in to Cloud; open Antiburn Desktop, sign in, approve session reads, and try again",
+            ),
             StatusCode::FORBIDDEN => ("forbidden", ACCESS_DENIED),
             StatusCode::NOT_FOUND => (
                 "not_found",
