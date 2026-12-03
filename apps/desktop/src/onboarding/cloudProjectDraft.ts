@@ -285,11 +285,9 @@ export class CloudProjectDraft {
       if (previous) {
         previousSuggestions.delete(group.id)
         // Keep the old proof for comparison when this folder is checked again.
-        const suspend = !eligible && (paused || group.discoveryStale || !group.groupingComplete)
-        const target = this.clearSuggestion(group.id, previous, suspend)
-        if (suspend) continue
-        if (!eligible || target !== team?.id || previous.binding !== binding)
-          this.choices[group.id] = false
+        const target = this.clearSuggestion(group.id, previous, !eligible)
+        if (!eligible) continue
+        if (target !== team?.id || previous.binding !== binding) this.choices[group.id] = false
       }
       if (
         !team ||
