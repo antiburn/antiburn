@@ -140,6 +140,27 @@ describe("Local tab", () => {
     })
   })
 
+  it("takes the Cloud group of the shown clone and lists every group's paths", () => {
+    const result = sessionsTabFolders(
+      local,
+      sources({
+        local: [
+          repo("app", { key: "a", repoRoot: "/other/app", enabled: false }),
+          repo("app", { key: "b", repoRoot: "/code/app" }),
+        ],
+        groups: [
+          group("other-app", { path: "/other/app", memberPaths: ["/other/app", "/wt/other"] }),
+          group("app", { memberPaths: ["/code/app", "/wt/app-fix"] }),
+        ],
+      }),
+    )
+    expect(result.chosen[0]).toMatchObject({
+      path: "/code/app",
+      groupId: "app",
+      worktreePaths: ["/other/app", "/wt/app-fix", "/wt/other"],
+    })
+  })
+
   it("shows a repository with no clone on this Mac as missing", () => {
     const result = sessionsTabFolders(
       local,

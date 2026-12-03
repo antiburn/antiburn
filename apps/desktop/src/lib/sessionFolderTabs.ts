@@ -233,14 +233,13 @@ function localTab(sources: SessionFolderSources): SessionsTabFolders {
     // Show a scanned clone first, then any present clone.
     const main = scanning[0] ?? present[0] ?? first
     const path = main.repoRoot ?? main.suspectedPath ?? ""
-    const roots = [...new Set(present.flatMap((item) => item.repoRoot ?? []))]
-    const group = first.wslDistro
-      ? undefined
-      : roots.map((root) => groupByPath.get(root)).find((match) => match !== undefined)
-    const otherPaths = [
-      ...roots,
-      ...(group ? group.memberPaths.filter((member) => member !== group.path) : []),
+    // Put the shown clone first, so the row takes its Cloud group.
+    const roots = [
+      ...new Set([path, ...present.flatMap((item) => item.repoRoot ?? [])].filter(Boolean)),
     ]
+    const groups = first.wslDistro ? [] : roots.flatMap((root) => groupByPath.get(root) ?? [])
+    const group = groups[0]
+    const otherPaths = [...roots, ...groups.flatMap((match) => match.memberPaths)]
     const entry: SessionFolderEntry = {
       key,
       name: first.repoName || first.fullName || folderName(path),
