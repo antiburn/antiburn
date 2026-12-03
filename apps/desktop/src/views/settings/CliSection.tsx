@@ -39,15 +39,33 @@ const cliStore = createExternalStore<{ state: CliInstallState | null; error: str
   },
 })
 
+/** Keep the highest skill status revision until the last subscriber leaves. */
 const skillStore = createExternalStore<{ status: LocalToolsStatus | null; error: boolean }>({
   initial: { status: null, error: false },
   resetOnStop: true,
-  subscribe: (set) => desktopLocalTools.watch((status) => set({ status, error: false })),
-  load: async () => {
-    try {
-      return { status: await desktopLocalTools.read(), error: false }
-    } catch {
-      return { status: null, error: true }
+  subscribe: async (set) => {
+    let stopped = false
+    const receive = (status: LocalToolsStatus) => {
+      const current = skillStore.getSnapshot().status
+      if (!current || status.revision >= current.revision) set({ status, error: false })
+    }
+
+    // Read after registering for events. The read can succeed even if registration fails.
+    const subscription = desktopLocalTools.watch(receive).catch(() => undefined)
+    void subscription.then(async () => {
+      if (stopped) return
+      const beforeRead = skillStore.getSnapshot()
+      try {
+        // Use the Desktop revision for both sources. The store's load gives any event priority.
+        receive(await desktopLocalTools.read())
+      } catch {
+        // A skill event accepted during the read takes priority over the error.
+        if (skillStore.getSnapshot() === beforeRead) set({ ...beforeRead, error: true })
+      }
+    })
+    return () => {
+      stopped = true
+      void subscription.then((stop) => stop?.())
     }
   },
 })

@@ -43,6 +43,7 @@ const tools: LocalToolsStatus = {
   terminal: { command: "antiburn-dev", availability: "ready" },
   reason: null,
 }
+const pendingTools: LocalToolsStatus = { ...tools, phase: "pending", skillInstalled: false }
 let publish: ((value: CliInstallState) => void) | undefined
 let publishTools: ((value: LocalToolsStatus) => void) | undefined
 
@@ -528,6 +529,91 @@ describe("CLI Settings", () => {
     act(() => publishTools?.({ ...tools, revision: 2 }))
     expect(screen.getByText("OpenCode skill installed")).toBeVisible()
     expect(screen.queryByRole("button", { name: "Repair" })).not.toBeInTheDocument()
+  })
+
+  it("keeps the skill ready when an older pending event arrives", async () => {
+    await ready()
+    act(() => publishTools?.({ ...tools, revision: 10 }))
+    expect(screen.getByText("OpenCode skill installed")).toBeVisible()
+
+    act(() => publishTools?.({ ...pendingTools, revision: 8 }))
+    expect(screen.getByText("OpenCode skill installed")).toBeVisible()
+    expect(screen.queryByText("Checking OpenCode skill…")).not.toBeInTheDocument()
+  })
+
+  it.each([
+    { revision: 8, expected: "OpenCode skill installed" },
+    { revision: 10, expected: "Checking OpenCode skill…" },
+    { revision: 11, expected: "Checking OpenCode skill…" },
+  ])(
+    "compares skill read revision $revision with a ready event at revision 10",
+    async ({ revision, expected }) => {
+      let finish!: (status: LocalToolsStatus) => void
+      vi.mocked(desktopLocalTools.read).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve
+          }),
+      )
+      await ready()
+      await waitFor(() => expect(desktopLocalTools.read).toHaveBeenCalledOnce())
+
+      act(() => publishTools?.({ ...tools, revision: 10 }))
+      expect(screen.getByText("OpenCode skill installed")).toBeVisible()
+      await act(async () => finish({ ...pendingTools, revision }))
+      expect(screen.getByText(expected)).toBeVisible()
+
+      act(() => publishTools?.({ ...tools, revision: 9 }))
+      expect(screen.getByText(expected)).toBeVisible()
+    },
+  )
+
+  it("keeps a skill event when an earlier read fails", async () => {
+    let fail!: (error: Error) => void
+    vi.mocked(desktopLocalTools.read).mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          fail = reject
+        }),
+    )
+    await ready()
+    await waitFor(() => expect(desktopLocalTools.read).toHaveBeenCalledOnce())
+
+    act(() => publishTools?.({ ...tools, revision: 10 }))
+    await act(async () => fail(new Error("Skill status read failed")))
+
+    expect(screen.getByText("OpenCode skill installed")).toBeVisible()
+    expect(screen.queryByText(/Couldn’t check the OpenCode skill/)).not.toBeInTheDocument()
+  })
+
+  it("starts a fresh skill subscription and ignores callbacks from the closed one", async () => {
+    const stop = vi.fn()
+    let finish!: (status: LocalToolsStatus) => void
+    vi.mocked(desktopLocalTools.watch).mockResolvedValueOnce(stop)
+    vi.mocked(desktopLocalTools.read)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve
+          }),
+      )
+      .mockResolvedValueOnce({ ...pendingTools, revision: 0 })
+    const { unmount } = await ready()
+    await waitFor(() => expect(desktopLocalTools.read).toHaveBeenCalledOnce())
+    const [oldPublish] = vi.mocked(desktopLocalTools.watch).mock.calls[0]!
+    act(() => oldPublish({ ...tools, revision: 10 }))
+    expect(screen.getByText("OpenCode skill installed")).toBeVisible()
+    unmount()
+    await waitFor(() => expect(stop).toHaveBeenCalledOnce())
+
+    await ready()
+    expect(await screen.findByText("Checking OpenCode skill…")).toBeVisible()
+    act(() => oldPublish({ ...tools, revision: 11 }))
+    await act(async () => finish({ ...tools, revision: 12 }))
+    expect(screen.getByText("Checking OpenCode skill…")).toBeVisible()
+
+    act(() => publishTools?.(tools))
+    expect(screen.getByText("OpenCode skill installed")).toBeVisible()
   })
 
   it("offers a terminal check without marking the CLI or skill as broken", async () => {
