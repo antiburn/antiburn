@@ -244,12 +244,21 @@ function localTab(sources: SessionFolderSources): SessionsTabFolders {
     // Show a scanned clone first, then any present clone.
     const main = scanning[0] ?? present[0] ?? first
     const path = main.repoRoot ?? main.suspectedPath ?? ""
-    // Put the shown clone first, so the row takes its Cloud group.
     const roots = [
       ...new Set([path, ...present.flatMap((item) => item.repoRoot ?? [])].filter(Boolean)),
     ]
     const groups = first.wslDistro ? [] : roots.flatMap((root) => groupByPath.get(root) ?? [])
-    const group = groups[0]
+    // The row acts on the shown clone, so it takes only that clone's Cloud group.
+    const group = first.wslDistro ? undefined : groupByPath.get(path)
+    // Count each clone root once, then add the counts of separate clones.
+    const worktreesByRoot = new Map<string, number>()
+    for (const item of items) {
+      const root = item.repoRoot ?? item.key
+      worktreesByRoot.set(
+        root,
+        Math.max(worktreesByRoot.get(root) ?? 0, item.worktreeCount ?? 0),
+      )
+    }
     const otherPaths = [...roots, ...groups.flatMap((match) => match.memberPaths)]
     const entry: SessionFolderEntry = {
       key,
@@ -257,7 +266,7 @@ function localTab(sources: SessionFolderSources): SessionsTabFolders {
       path,
       ...(group && { groupId: group.id }),
       sessionCount: items.reduce((sum, item) => sum + (item.sessionCount ?? 0), 0),
-      worktreeCount: Math.max(...items.map((item) => item.worktreeCount ?? 0)),
+      worktreeCount: [...worktreesByRoot.values()].reduce((sum, count) => sum + count, 0),
       worktreePaths: [...new Set(otherPaths)].filter((other) => other !== path),
       isRepository: first.isRepository !== false,
       ...(first.wslDistro && { wslDistro: first.wslDistro }),
