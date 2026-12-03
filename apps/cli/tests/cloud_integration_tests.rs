@@ -724,15 +724,18 @@ fn large_document_body(size: usize) -> (String, String) {
 
 #[test]
 fn reads_one_document_and_drops_unknown_fields() {
-    let mut body = document(SESSION, "Synthetic reply.");
+    let message = "Synthetic\u{2060} reply\u{e0061}.";
+    let mut body = document(SESSION, message);
     body["environment_key"] = json!("synthetic-cloud-environment");
     body["future_envelope_field"] = json!("synthetic");
     body["document"]["messages"][0]["future_message_field"] = json!({"sample": 1});
     body["document"]["messages"][0]["parts"][0]["future_part_field"] = json!("synthetic");
     let (origin, server) = serve(http("200 OK", &body.to_string()));
     let fixture = Fixture::new(&origin);
-    let result = read_success(fixture.run(&["get", SESSION, "--source", "cloud"]));
-    assert_eq!(result, document(SESSION, "Synthetic reply."));
+    let output = fixture.run(&["get", SESSION, "--source", "cloud"]);
+    let text = std::str::from_utf8(&output.stdout).unwrap();
+    assert!(text.contains(r"Synthetic\u2060 reply\udb40\udc61."));
+    assert_eq!(read_success(output), document(SESSION, message));
     assert_cloud_request(
         server,
         &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document"),
@@ -825,8 +828,8 @@ fn reads_a_document_at_the_wire_size_limit() {
 
 #[test]
 fn displays_document_status_and_escapes_text() {
-    let title = "Cafe\u{301} ❤️ 👩‍💻 'reply' \"quoted\" \\n\nnext";
-    let escaped = r#"Café ❤️ 👩‍💻 'reply' \"quoted\" \\n\nnext"#;
+    let title = "Cafe\u{301} ❤️ 👩‍💻 'reply' \"quoted\" \\n\nnext\u{00ad}\u{2064}\u{e0061}";
+    let escaped = r#"Café ❤️ 👩‍💻 'reply' \"quoted\" \\n\nnext\u{ad}\u{2064}\u{e0061}"#;
     let mut body = document(SESSION, &format!("{title}\x1b[2J"));
     body["environment_key"] = json!("synthetic-cloud-environment");
     body["title"] = json!(title);
@@ -1115,9 +1118,19 @@ fn readable_workspaces_uses_the_broker_and_preserves_paging_metadata() {
 #[test]
 fn empty_workspace_summary_distinguishes_an_empty_page_from_an_empty_list() {
     for (previous, total, after, expected) in [
-        (None, "0", false, "No readable workspaces."),
+        (
+            None,
+            "0000000000000000000000000000000000",
+            false,
+            "No readable workspaces.",
+        ),
         (Some("prev"), "7", true, "No workspaces on this page."),
-        (None, "7", false, "No workspaces on this page."),
+        (
+            None,
+            "7000000000000000000000000000000000",
+            false,
+            "No workspaces on this page.",
+        ),
         (None, "0", true, "No workspaces on this page."),
     ] {
         let page = json!({"items": [], "page": {"size":10,"next_cursor":null,"previous_cursor":previous,"total_count":total}});

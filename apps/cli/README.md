@@ -106,9 +106,12 @@ antiburn get example-session-id --agent pi --environment native --json
 ```
 
 `search` and `get` show a text summary by default. Pass `--json` for scripts
-and agents. On interactive terminals the CLI wraps titles and colors source labels.
-Set `NO_COLOR` to a nonempty value to disable color. IDs and cursors stay intact. Redirected output
-and JSON have no color codes. Errors go to stderr with a non-zero exit code and no result on stdout.
+and agents. Text titles escape double quotes, backslashes, and invisible
+control characters. For example, a literal `\n` prints as `\\n` to distinguish
+it from a newline. On interactive terminals, the CLI wraps titles at spaces
+and colors source labels. Set `NO_COLOR` to a nonempty value to disable color.
+IDs and cursors do not wrap. Redirected output and JSON have no color codes.
+Errors go to stderr with a non-zero exit code and no result on stdout.
 
 Local search matches a literal substring in stored IDs and titles, ignoring
 ASCII case. `get` takes an exact ID. If more than one session has that ID,
