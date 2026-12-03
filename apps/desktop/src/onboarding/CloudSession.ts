@@ -180,8 +180,8 @@ export class CloudSession {
         if (selectionKey !== projects.selectionKey) this.invalidateContentConfirmation()
         this.publish({ projects: { ...projects, workspaces, selectionKey } })
       },
-      publishGroups: (pages, workspaces, state, verifiedPausedGroupIds) =>
-        this.projectDraft.publishGroups(pages, workspaces, state, verifiedPausedGroupIds),
+      publishGroups: (pages, workspaces, state) =>
+        this.projectDraft.publishGroups(pages, workspaces, state),
     })
   }
   /** Return the stable snapshot expected by useSyncExternalStore. */

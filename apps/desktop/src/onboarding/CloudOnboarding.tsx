@@ -171,6 +171,7 @@ export function CloudOnboarding({
   const workspaces = projects?.workspaces ?? (personalDestination ? [personalDestination] : [])
   const hasWorkspaceChoice = workspaces.length > 1
   const savedTeamPolicies = Object.values(value.teamStatuses ?? {})
+  const savedTeamFolderIds = new Set<string>()
   const savedDestinations = new Map<
     string,
     { id: string; label?: string; editable: boolean; allowedWorkspaceIds?: readonly string[] }
@@ -181,11 +182,13 @@ export function CloudOnboarding({
       saved.push({ id: personalDestination.id, label: "Personal" })
     }
     for (const policy of savedTeamPolicies) {
-      if (policy.destinationId && session.projectHasSavedPermission(group.id, policy))
+      if (policy.destinationId && session.projectHasSavedPermission(group.id, policy)) {
+        savedTeamFolderIds.add(group.id)
         saved.push({
           id: policy.destinationId,
           label: policy.workspaceName ?? "Team workspace",
         })
+      }
     }
     const first = saved[0]
     if (first) {
@@ -269,11 +272,10 @@ export function CloudOnboarding({
   const workspaceUnavailable = selectedWorkspaceIds.some(
     (id) => !workspaces.some((workspace) => workspace.id === id),
   )
-  const hasTeamSelection = workspaces.some(
-    ({ id, kind }) =>
-      kind === "team" &&
-      (selectedWorkspaceIds.includes(id) || [...editedDestinations.values()].includes(id)),
-  )
+  const chosenWorkspaceIds = new Set([...selectedWorkspaceIds, ...editedDestinations.values()])
+  const hasTeamSelection =
+    [...savedTeamFolderIds].some((id) => !editedDestinations.has(id)) ||
+    workspaces.some(({ id, kind }) => kind === "team" && chosenWorkspaceIds.has(id))
   const editsNeedProof = [...editedDestinations].some(
     ([id, target]) =>
       !!target && !selectableGroups.some((group) => group.id === id && !group.discoveryStale),

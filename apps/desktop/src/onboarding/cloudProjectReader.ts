@@ -59,7 +59,6 @@ interface ProjectReaderObserver extends ProjectScopeObserver {
     pages: ProjectPages,
     workspaces: readonly CloudWorkspace[] | undefined,
     state?: ProjectPublishState,
-    verifiedPausedGroupIds?: ReadonlySet<string>,
   ) => void
 }
 
@@ -94,7 +93,6 @@ export class CloudProjectReader {
   private pendingPageRelease: Promise<void> | undefined
   private readonly folderLane = new FolderPageRequests()
   private pageScope: string | undefined
-  private verifiedPages = new WeakSet<object>()
   private readonly port: CloudPort
   private readonly observer: ProjectReaderObserver
   private automaticCursor: CloudProjectCursor | null | undefined
@@ -183,23 +181,6 @@ export class CloudProjectReader {
     const hasMore =
       !provisional && (this.hasUnreadAutomaticPages || nextProjectCursor(pages) !== undefined)
     return { groups, hasMore }
-  }
-
-  /** Only suggest folders whose contributing pages were checked in this scan. */
-  private verifiedGroupIds(pages: ProjectPages) {
-    const verified = new Set<string>()
-    const cached = new Set<string>()
-    for (const page of pages.pages.values()) {
-      if (this.verifiedPages.has(page)) {
-        for (const group of page.groups) {
-          if (group.captureSupported) verified.add(group.id)
-        }
-      } else {
-        for (const group of page.groups) cached.add(group.id)
-      }
-    }
-    for (const id of cached) verified.delete(id)
-    return verified
   }
 
   /** Cancel retries without publishing state during account or source changes. */
@@ -298,10 +279,7 @@ export class CloudProjectReader {
   load(more: boolean, retryInBackground: boolean) {
     if (this.hasRead) return Promise.resolve()
     this.failedPendingPage = undefined
-    if (!more) {
-      this.automaticCursor = undefined
-      this.verifiedPages = new WeakSet<object>()
-    }
+    if (!more) this.automaticCursor = undefined
     const read = this.readProjectPages(more, retryInBackground, ++this.generation)
     this.pagesRead = read
     if (!more) this.scopeRead = read
@@ -467,29 +445,21 @@ export class CloudProjectReader {
     }, folderForegroundTimeout)
     const publish = (
       pages: ProjectPages,
-      phase?: "settled" | "paused" | "paused-after-error" | "paging" | "refreshing",
+      phase?: "settled" | Exclude<ProjectPublishState, "provisional" | "preview">,
     ) => {
       const foregroundExpired = retryDeadline.signal.aborted
       if (scopeVerified) {
         projectPagesByPort.set(this.port, { binding: scopeKey, pages })
         this.pageScope = scopeKey
         const state =
-          phase === "paused" ||
-          phase === "paused-after-error" ||
-          phase === "paging" ||
-          phase === "refreshing"
+          phase && phase !== "settled"
             ? phase
             : phase === "settled" || foregroundExpired
               ? undefined
               : more
                 ? "paging"
                 : "refreshing"
-        observer.publishGroups(
-          pages,
-          workspaces,
-          state,
-          state === "paused" ? this.verifiedGroupIds(pages) : undefined,
-        )
+        observer.publishGroups(pages, workspaces, state)
       } else if (!usableChoices && !foregroundExpired) {
         this.pageScope = undefined
         observer.publishGroups(
@@ -549,7 +519,6 @@ export class CloudProjectReader {
         latest = { ...fallback, partial: true, deferred: page.retrySamePage ? null : undefined }
       } else {
         latest = mergeProjectPage(fallback, cursor, page)
-        this.verifiedPages.add(page)
       }
       const continuing = continueSamePage && !retrySignal.aborted
       if (this.automaticPaging && current())

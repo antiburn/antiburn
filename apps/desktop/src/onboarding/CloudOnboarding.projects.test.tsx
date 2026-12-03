@@ -1030,6 +1030,11 @@ it("keeps the saved Team destination when starting another folder in Personal", 
   const next = screen.getByRole("combobox", { name: /Sync destination for Local/ })
   fireEvent.change(next, { target: { value: personal.id } })
   expect(screen.getByText("2 folders selected")).toBeVisible()
+  expect(screen.getByRole("button", { name: "Start syncing" })).toHaveAccessibleDescription(
+    expect.stringContaining(
+      "Team owners and admins can read sessions synced to their workspace.",
+    ),
+  )
   fireEvent.click(screen.getByRole("button", { name: "Start syncing" }))
   await waitFor(() => expect(ongoing.enable).toHaveBeenCalledOnce())
   expect(ongoing.enable).toHaveBeenCalledWith(
@@ -1501,6 +1506,67 @@ it("keeps a cached folder unselected until a paused scan verifies it", async () 
   await waitFor(() => expect(destination).toHaveValue(team.id))
   expect(ongoing.enable).not.toHaveBeenCalled()
 })
+
+it.each(["unchanged", "changed", "opted out"] as const)(
+  "checks the %s Team choice across a pause before the folder is verified",
+  async (outcome) => {
+    const { port, ongoing } = cloudProjectFixture()
+    const workspace = { ...team, githubOrganization: "example-org" }
+    const group = projectGroup({ githubOrganization: "example-org" })
+    const { sourceKind, sourcePath } = group.projects[0]!
+    const listing = {
+      groups: [group],
+      sourceRoots: [{ sourceKind, path: sourcePath }],
+      nextCursor: null,
+      partial: false,
+    }
+    const firstPage = {
+      ...listing,
+      groups: [],
+      nextCursor: { environment: "native", cwd: group.path },
+    }
+    port.workspaces = vi.fn(async () => [personal, workspace])
+    port.ongoing!.previewGroups = vi.fn(async () => listing)
+    ongoing.groups.mockResolvedValue(listing)
+    const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+    render(
+      <CloudOnboarding
+        session={session}
+        analytics={false}
+        onBack={vi.fn()}
+        onComplete={vi.fn()}
+      />,
+    )
+
+    const destination = await screen.findByRole("combobox", {
+      name: /Sync destination for Studio/,
+    })
+    await waitFor(() => expect(destination).toHaveValue(team.id))
+    if (outcome === "opted out") fireEvent.change(destination, { target: { value: "" } })
+
+    ongoing.groups.mockResolvedValue({ ...firstPage, partial: true, retrySamePage: true })
+    await act(async () => session.loadProjects())
+    const retry = await screen.findByRole("button", { name: "Check more folders" })
+    expect(screen.getByRole("button", { name: "Start syncing" })).toBeDisabled()
+
+    ongoing.groups.mockImplementation(async (_binding, cursor) =>
+      cursor
+        ? {
+            ...listing,
+            groups: [
+              outcome === "changed"
+                ? { ...group, folderPaths: [...group.folderPaths, "/Example/New Worktree"] }
+                : group,
+            ],
+          }
+        : firstPage,
+    )
+    fireEvent.click(retry)
+    await waitFor(() => expect(retry).not.toBeInTheDocument())
+    expect(destination).toHaveValue(outcome === "unchanged" ? team.id : "")
+    expect(ongoing.enable).not.toHaveBeenCalled()
+  },
+)
 
 it.each(["start syncing", "opt out", "folder changed", "organization changed"] as const)(
   "suggests Team sync during a paused scan and respects a later %s",
