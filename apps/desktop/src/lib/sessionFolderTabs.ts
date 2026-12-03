@@ -264,6 +264,8 @@ function localTab(sources: SessionFolderSources): SessionsTabFolders {
   const suggested: SessionFolderEntry[] = []
   for (const [key, items] of rows) {
     const first = items[0]!
+    // Treat a blank WSL name as native, as environmentKey does.
+    const distro = first.wslDistro?.trim()
     const present = items.filter((item) => item.status !== "not_cloned")
     const scanning = present.filter((item) => item.enabled)
     // Show a scanned clone first, then any present clone.
@@ -274,9 +276,9 @@ function localTab(sources: SessionFolderSources): SessionsTabFolders {
     const roots = [
       ...new Set([path, ...present.flatMap((item) => item.repoRoot ?? [])].filter(Boolean)),
     ]
-    const groups = first.wslDistro ? [] : roots.flatMap((root) => groupByPath.get(root) ?? [])
+    const groups = distro ? [] : roots.flatMap((root) => groupByPath.get(root) ?? [])
     // The row acts on the shown clone, so it takes only that clone's Cloud group.
-    const group = first.wslDistro ? undefined : groupByPath.get(path)
+    const group = distro ? undefined : groupByPath.get(path)
     const otherPaths = [...roots, ...groups.flatMap((match) => match.memberPaths)]
     const entry: SessionFolderEntry = {
       key,
@@ -287,12 +289,13 @@ function localTab(sources: SessionFolderSources): SessionsTabFolders {
       worktreeCount: sumPerRoot(items, (item) => item.worktreeCount),
       worktreePaths: [...new Set(otherPaths)].filter((other) => other !== path),
       isRepository: first.isRepository !== false,
-      ...(first.wslDistro && { wslDistro: first.wslDistro }),
+      ...(distro && { wslDistro: distro }),
       missing: present.length === 0,
       partlyScanned: scanning.length > 0 && scanning.length < present.length,
       otherDestinations: [],
       staged: false,
-      canOpen: present.length > 0 && !first.wslDistro,
+      // A blocked clone can have no known path. Open needs a path on this Mac.
+      canOpen: main.status !== "not_cloned" && path !== "" && !distro,
     }
     // A missing repository that the user turned off is neither watched nor suggested.
     if (entry.missing && !items.some((item) => item.enabled)) continue
@@ -357,9 +360,9 @@ function cloudTab(tab: SessionsTab, sources: SessionFolderSources): SessionsTabF
     if ((savedHere && !movingAway) || stagedTo === destination) {
       // After Sync now, a staged folder syncs only to its staged destination.
       const others = stagedTo === undefined ? saved.filter((id) => id !== destination) : []
-      chosen.push(
-        groupEntry(group, others, stagedTo === destination && !savedHere, distroLabel),
-      )
+      // A staged row is pending when it is new here or when Sync now drops other destinations.
+      const pending = stagedTo === destination && (!savedHere || saved.length > 1)
+      chosen.push(groupEntry(group, others, pending, distroLabel))
       continue
     }
     if (saved.length || stagedTo !== undefined) continue
@@ -393,7 +396,11 @@ function cloudTab(tab: SessionsTab, sources: SessionFolderSources): SessionsTabF
   }
 }
 
-/** Sort every folder for one tab into chosen, suggested, and can't-sync lists. */
+/**
+ * Sort every folder for one tab into chosen, suggested, and can't-sync lists.
+ * The Sessions tabs in Settings and the Cloud onboarding folder step use this model.
+ * Later PRs in this stack connect those views.
+ */
 export function sessionsTabFolders(
   tab: SessionsTab,
   sources: SessionFolderSources,
