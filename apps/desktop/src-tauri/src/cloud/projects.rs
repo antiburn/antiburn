@@ -1321,7 +1321,10 @@ pub(super) fn confirm_project_sources(
         let verified = match root.source_kind {
             SourceKind::ClaudeJsonl => {
                 let mut verified = false;
+                let alias_key = format!("internal:cloud-claude-root:{}", root.path);
+                let saved_alias = store.internal_value(&alias_key);
                 for recorded in std::iter::once(&root.path)
+                    .chain(saved_alias.as_ref())
                     .chain(cache.claude_aliases.get(&root.path).into_iter().flatten())
                     .chain(
                         cache
@@ -1338,6 +1341,11 @@ pub(super) fn confirm_project_sources(
                             .cloud_has_claude_source_root(recorded)
                             .map_err(|_| "Could not read cached session source metadata.")?
                     {
+                        if recorded != &root.path && saved_alias.as_ref() != Some(recorded) {
+                            store
+                                .set_internal_value_checked(&alias_key, recorded)
+                                .map_err(|_| "Could not save the confirmed session source.")?;
+                        }
                         verified = true;
                         break;
                     }
@@ -2616,7 +2624,7 @@ fn list_project_roots_and_groups(
     }
     let mut advanced = !inventory.started;
     let resume_provider = cache.provider_progress.is_some();
-    if inventory.started && !resume_provider {
+    if preview || (inventory.started && !resume_provider) {
         let cursor_deadline = tokio::time::Instant::now() + PROJECT_LISTING_BUDGET / 8;
         advanced |= inventory
             .cursor
@@ -2627,7 +2635,7 @@ fn list_project_roots_and_groups(
             inventory.claude.advance(store, &|| {
                 current() && tokio::time::Instant::now() < deadline
             })?;
-            if inventory.claude.complete {
+            if !preview && inventory.claude.complete {
                 cache.claude_aliases = std::mem::take(&mut inventory.claude.aliases);
             }
             advanced |= previous != inventory.claude.after;

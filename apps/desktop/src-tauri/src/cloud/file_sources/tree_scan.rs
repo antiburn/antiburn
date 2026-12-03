@@ -33,6 +33,8 @@ mod tests;
 /// new generation starts a new inventory; the job store owns upload receipts.
 pub(in crate::cloud) struct TreeScan {
     kind: SourceKind,
+    root: PathBuf,
+    restarts: u8,
     max_levels: usize,
     directories: Vec<DirectoryFrame>,
     next_directory: Option<PathBuf>,
@@ -66,6 +68,8 @@ impl TreeScan {
         }
         Ok(Self {
             kind,
+            root: root.into(),
+            restarts: 0,
             max_levels,
             directories: Vec::new(),
             next_directory: Some(root.into()),
@@ -115,7 +119,19 @@ impl TreeScan {
             let levels = self.directories.len();
             let Some(directory) = self.directories.last_mut() else {
                 if let Some((path, generation)) = self.validate.pop() {
-                    self.missing_names |= !matches!(generation.matches_path(&path), Ok(true));
+                    match generation.matches_path(&path) {
+                        Ok(true) => (),
+                        Ok(false) if self.restarts < 2 => {
+                            self.restarts += 1;
+                            self.next_directory = Some(self.root.clone());
+                            self.validate.clear();
+                            self.paths.clear();
+                            self.partial = false;
+                            self.missing_names = false;
+                            preview.clear();
+                        }
+                        _ => self.missing_names = true,
+                    }
                 }
                 continue;
             };
