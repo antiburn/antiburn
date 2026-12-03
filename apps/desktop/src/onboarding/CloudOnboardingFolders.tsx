@@ -21,6 +21,7 @@ import {
 } from "../lib/cloud"
 
 import { detectPlatform } from "../lib/platform"
+import { restoreFocusAfterFolderActionRemoval } from "./cloudFolderFocus"
 
 const chooseWorkspace = ":choose-workspace"
 
@@ -642,6 +643,7 @@ function CloudFolderPath({
     <span className="min-w-0">
       <button
         type="button"
+        ref={restoreFocusAfterFolderActionRemoval}
         aria-label={`${label} – ${displayPath}`}
         title={`${label} · ${path}`}
         className="cloud-folder-path block! min-h-0! max-w-full truncate rounded-control! p-0! text-left hover:text-onboarding-ink focus-visible:text-onboarding-ink"

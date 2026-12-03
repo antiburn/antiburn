@@ -1,3 +1,23 @@
+const destinationPicker = 'select:not(:disabled, [aria-disabled="true"])'
+
+/** Restore focus after a recheck removes the focused folder path button. */
+export function restoreFocusAfterFolderActionRemoval(trigger: HTMLButtonElement | null) {
+  if (!trigger) return
+  return () => {
+    const doc = trigger.ownerDocument
+    if (doc.activeElement !== trigger) return
+    const row = trigger.closest("[data-cloud-folder]")
+    const list = row?.closest<HTMLElement>("[data-cloud-folder-rows]")
+    if (!list) return
+    queueMicrotask(() => {
+      if (trigger.isConnected || !list.isConnected || doc.activeElement !== doc.body) return
+      const picker = row?.querySelector<HTMLSelectElement>(destinationPicker)
+      const target = picker?.isConnected ? picker : list
+      target.focus({ preventScroll: true })
+    })
+  }
+}
+
 /** Restore a usable trigger, replacement control, or list only if the action removed focus. */
 export async function changeFolderWithFocus(
   trigger: Element | null,
@@ -47,15 +67,14 @@ export async function changeFolderWithFocus(
       : Array.from(folders?.querySelectorAll<HTMLElement>("[data-cloud-folder]") ?? []).find(
           (row) => row.dataset.cloudFolder === folderId,
         )
-    const destination = 'select:not(:disabled, [aria-disabled="true"])'
     const retry = 'button[data-folder-retry]:not(:disabled, [aria-disabled="true"])'
     const control = row?.querySelector<HTMLElement>(
-      `${destination}, ${retry}, button[role="switch"]:not(:disabled)`,
+      `${destinationPicker}, ${retry}, button[role="switch"]:not(:disabled)`,
     )
     const sectionControl = fallbackControl
       ? folders?.querySelector<HTMLElement>(fallbackControl)
       : !row && !folderId
-        ? (folders?.querySelector<HTMLElement>(`[data-cloud-folder] ${destination}`) ??
+        ? (folders?.querySelector<HTMLElement>(`[data-cloud-folder] ${destinationPicker}`) ??
           folders?.querySelector<HTMLElement>(retry))
         : null
     const target =

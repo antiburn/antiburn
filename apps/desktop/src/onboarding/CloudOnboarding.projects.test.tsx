@@ -1492,7 +1492,8 @@ it.each([
 
   const retry = await screen.findByRole("button", { name: "Check more folders" })
   const openStudio = { name: /Show in .* – \/Example\/Studio/ }
-  expect(screen.getByRole("button", openStudio)).toBeEnabled()
+  const openAction = screen.getByRole("button", openStudio)
+  expect(openAction).toBeEnabled()
   const destination = screen.getByRole("combobox", { name: /Sync destination for Studio/ })
   const archiveDestination = screen.getByRole("combobox", {
     name: /Sync destination for Archive/,
@@ -1504,8 +1505,14 @@ it.each([
   fireEvent.change(archiveDestination, { target: { value: personal.id } })
   if (lostWorkspace) vi.mocked(port.workspaces!).mockResolvedValue([personal])
   ongoing.groups.mockResolvedValueOnce(incomplete).mockReturnValue(delayedListing)
-  fireEvent.click(retry)
-  destination.focus()
+  const focusedControl =
+    result === "same folder"
+      ? openAction
+      : result === "opt out"
+        ? archiveDestination
+        : destination
+  focusedControl.focus()
+  fireEvent.click(retry, { detail: 1 })
 
   expect(await screen.findByText("Checking folder details…")).toBeVisible()
   expect(screen.queryByRole("button", openStudio)).toBeNull()
@@ -1516,7 +1523,8 @@ it.each([
     expect(screen.getByText(/A selected workspace can’t receive uploads/)).toBeVisible()
   }
   expect(destination).toBeEnabled()
-  expect(destination).toHaveFocus()
+  expect(result === "opt out" ? archiveDestination : destination).toHaveFocus()
+  destination.focus()
   expect(destination).toHaveValue(initialTarget)
   expect(archiveDestination).toBeEnabled()
   expect(start).toBeDisabled()

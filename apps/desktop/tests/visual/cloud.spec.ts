@@ -1378,10 +1378,15 @@ test("folder recheck keeps the destination usable with a mouse and keyboard", as
   const destination = page.getByRole("combobox", { name: /Sync destination for Studio/ })
   await destination.selectOption({ label: "Personal" })
   await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:recheck-folders")))
-  await checkMore.click()
-  await destination.click()
+  const openFolder = page.getByRole("button", { name: /Show in .* – \/Example\/Studio/ })
+  await openFolder.focus()
+  await checkMore.evaluate((button) =>
+    button.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 })),
+  )
   await expect(page.getByText("Checking folder details…")).toBeVisible()
+  await expect(openFolder).toHaveCount(0)
   await expect(destination).toBeFocused()
+  await destination.click()
   await page.keyboard.press("Escape")
   await page.keyboard.press("Tab")
   await expect(destination).not.toBeFocused()

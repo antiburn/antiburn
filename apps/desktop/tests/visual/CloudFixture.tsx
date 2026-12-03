@@ -171,6 +171,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
             path,
             label: displayLabel,
             folderPaths,
+            ...(recheckFolderDetails && label === "Studio" && { canOpen: true }),
             worktreeCount: folderPaths.length - 1,
             agents: ["claude"],
             sessionCount: count,
