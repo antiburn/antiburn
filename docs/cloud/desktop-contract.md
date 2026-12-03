@@ -693,14 +693,14 @@ has found so far. It is not a final total. If Desktop can identify one current
 upload, `uploadTransfer` reports confirmed compressed bytes and the bytes the
 service requires for that upload. It does not count reused bytes or prove that
 Cloud accepted the session.
-`recoveryRequiredCount` identifies missing or incomplete local captures that
-cannot resume from their saved state. These count as interrupted, not queued.
+`recoveryRequiredCount` identifies missing or incomplete local captures with
+no saved retry path. These count as interrupted, not queued.
 They do not block healthy sources. When only these failures remain, Settings
 shows a local-recovery message without a Retry button that cannot fix them.
 `automaticRecoveryCount` is a subset of `queuedCount`. It counts saved work
 the current scheduler can advance without **Retry saved uploads**. This
 includes eligible integrity polls, bounded retries of the same upload,
-proved capacity waits, and saved decisions to clear an empty local entry.
+proved capacity waits, and saved decisions to recover an empty preparation.
 Ordinary queued uploads, exhausted conflict probes, incomplete captures,
 and missing entries without saved recovery proof do not count. Desktop
 omits the count when it cannot verify current scheduling authority or storage,
@@ -787,14 +787,19 @@ Saved bytes from older builds can still upload. Their old file observation
 does not prove a match with the current file generation.
 Jobs bind the approved tree used for admission, not unrelated folders in the
 same provider store. Removing an unrelated folder does not fence the job.
-Retry can replace only a present, verified empty capture that has no reservation.
-The desktop saves that recovery decision before removing the empty entry.
-The scheduler can finish the saved decision after a crash without reading source.
-Missing entries cannot start recovery or authorize recapture. They can only
-finish a previously saved empty-recovery decision. Partial captures and
-post-reservation interruptions keep their IDs and bytes; they are not replaced
-with newer source. Missing or unreadable saved state is not permission to discard
-retry files.
+Retry can replace a verified empty preparation. It must have only its queue
+record and no manifest, plan, status, or completion. Desktop saves intent before
+acting. If the preparation has a reservation, Desktop checks current account,
+workspace, service, and folder consent before asking Cloud to cancel that
+reservation. Only HTTP 204 lets Desktop save cancellation confirmation and
+release the empty record. HTTP 403 defers cancellation under the destination's
+retry delay. Other failures leave the record available for Retry. A restart can
+finish a saved decision without reading source.
+Missing entries cannot start recovery or prove remote cancellation. They can
+only finish a saved local release after Desktop has the required proof.
+Partial and frozen captures keep their IDs and bytes. Once Desktop retires a
+verified empty preparation, normal discovery checks consent and source eligibility
+again before assigning a new capture ID.
 
 Older jobs with no saved issuer cannot resume. They keep their IDs and spool
 files but do not use active job slots. Approve the folder again with the current
