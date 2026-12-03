@@ -545,7 +545,9 @@ impl Service {
                 } else {
                     output.to_string()
                 };
-                let retry_after = if status == 429 || status == 503 {
+                let retry_after = if matches!(status, 429 | 503)
+                    || (status == 403 && line.ends_with("/cancel HTTP/1.1"))
+                {
                     "Retry-After: 90\r\n"
                 } else if status == 403 && mode == PART_DENIED {
                     "Retry-After: 3600\r\n"

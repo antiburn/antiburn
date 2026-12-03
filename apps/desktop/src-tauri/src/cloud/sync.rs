@@ -908,7 +908,8 @@ impl Runner {
         state: State,
     ) -> bool {
         if job.state.recovering_preparation() {
-            return saved_retry(job, entry, is_empty_preparation).is_some();
+            return (job.state != JobState::CancellingPreparation || state != State::RouteDenied)
+                && saved_retry(job, entry, is_empty_preparation).is_some();
         }
         if matches!(state, State::RouteDenied | State::UploadUnavailable) {
             return false;
@@ -1344,18 +1345,6 @@ impl Runner {
                 job.identity.capture_id == *owner && waiting_is_due(job) && job.allowed(&policy)
             })
         });
-        if session.allows(auth::DeviceAction::CaptureWrite)
-            && self.recover_preparation(
-                store,
-                host.spool()?,
-                &policy,
-                (&jobs, &entries),
-                engine,
-                (account_current, current),
-            )?
-        {
-            return Ok(());
-        }
         for job in &mut jobs {
             if !current() {
                 return Ok(());
@@ -1415,14 +1404,29 @@ impl Runner {
         self.conflict_finalization_replays
             .retain(|id, _| jobs.iter().any(|job| &job.identity.capture_id == id));
         let now_instant = Instant::now();
-        if self
+        let route_denied = self
             .route_denied_until
-            .is_some_and(|deadline| deadline > now_instant)
-        {
+            .is_some_and(|deadline| deadline > now_instant);
+        if route_denied {
             self.state = State::RouteDenied;
+        } else {
+            self.route_denied_until = None;
+        }
+        if session.allows(auth::DeviceAction::CaptureWrite)
+            && self.recover_preparation(
+                store,
+                host.spool()?,
+                &policy,
+                (&jobs, &entries),
+                engine,
+                (account_current, current),
+            )?
+        {
             return Ok(());
         }
-        self.route_denied_until = None;
+        if route_denied {
+            return Ok(());
+        }
         let backfill_active = self.backfill_revision.as_deref() == Some(&policy.revision);
         let can_poll_integrity = !(backfill_active && self.backfill_discovery_due)
             && self
