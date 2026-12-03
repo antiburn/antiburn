@@ -5,8 +5,9 @@ use antiburn_cloud_capture::{CaptureState, QueueEntry, Spool};
 use std::collections::BTreeSet;
 
 impl Runner {
-    /// Finish at most one saved recovery per turn. A failed cancellation keeps
-    /// the entry and returns the job to manual Retry so other work can advance.
+    /// Finish one saved recovery per turn. The caller clears expired route
+    /// deadlines first. A denial defers the saved intent; other failures keep
+    /// the entry and return the job to manual Retry.
     pub(super) fn recover_preparation(
         &mut self,
         store: &Store,
@@ -18,10 +19,14 @@ impl Runner {
     ) -> Result<bool, String> {
         let (jobs, entries) = snapshots;
         let (account_current, current) = authority;
+        let route_denied = self.route_denied_until.is_some();
         for job in jobs
             .iter()
             .filter(|job| job.state.recovering_preparation() && job.allowed(policy))
         {
+            if route_denied && job.state == JobState::CancellingPreparation {
+                continue;
+            }
             let entry = entry_for_job(entries, job);
             let action = saved_retry(job, entry, empty_preparation(spool, entry)?);
             if action.is_none() || !account_current() || !current() {
@@ -36,11 +41,15 @@ impl Runner {
                     .resource_origin
                     .as_deref()
                     .ok_or("Confirm Cloud sync for this service.")?;
-                let result =
+                let mut transport =
                     upload::HttpTransport::new(engine, account_current, current, origin, None)
-                        .with_membership_generation(job.membership_generation.as_deref())
-                        .cancel_preparation(&job.identity, reservation);
+                        .with_membership_generation(job.membership_generation.as_deref());
+                let result = transport.cancel_preparation(&job.identity, reservation);
                 if !account_current() || !current() {
+                    return Ok(true);
+                }
+                if transport.failure == Some(upload::Failure::RouteDenied) {
+                    self.defer_route_denial(transport.retry_after);
                     return Ok(true);
                 }
                 let next = if result.is_ok() {
@@ -60,7 +69,9 @@ impl Runner {
             if account_current() && current() {
                 finish_empty_recovery(store, spool, &job, entry)?;
                 self.request_backfill_refresh();
-                self.state = State::Ready;
+                if !route_denied {
+                    self.state = State::Ready;
+                }
             }
             return Ok(true);
         }
