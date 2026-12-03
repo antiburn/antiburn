@@ -178,8 +178,15 @@ async fn run_command(
         }
         Command::Get(args) => {
             #[cfg(feature = "cloud")]
-            if matches!(args.source, cli::GetSource::Local) && args.workspace.is_some() {
-                return Err(CliError::usage("--workspace requires --source cloud"));
+            if matches!(args.source, cli::GetSource::Local) {
+                if args.workspace.is_some() {
+                    return Err(CliError::usage("--workspace requires --source cloud"));
+                }
+                if args.matched_revision.is_some() {
+                    return Err(CliError::usage(
+                        "--matched-revision requires --source cloud",
+                    ));
+                }
             }
             validate_id(&args.session_id).map_err(CliError::usage)?;
             return sessions::get(args, load_config(config, debug_terminal).await?)

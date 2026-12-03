@@ -2518,6 +2518,19 @@ fn confirm_claude_root_accepts_the_recorded_alias_until_it_is_retargeted() {
     );
     let mut authority = fixture.authority();
     authority.expires_at = i64::MAX;
+    let preview = list_project_roots_and_groups(
+        &fixture.store,
+        &mut fixture.cache,
+        &authority,
+        0,
+        None,
+        true,
+        None,
+        Vec::new(),
+        &|| true,
+    )
+    .unwrap();
+    assert!(preview.groups.iter().any(|group| group.capture_supported));
     let page = loop {
         let page = list_project_roots_and_groups(
             &fixture.store,
@@ -2551,10 +2564,10 @@ fn confirm_claude_root_accepts_the_recorded_alias_until_it_is_retargeted() {
     )
     .unwrap();
     assert!(refreshing.retry_same_page);
-    let mut confirm = || {
+    let confirm = |cache: &mut Cache| {
         confirm_project_sources(
             &fixture.store,
-            &mut fixture.cache,
+            cache,
             &authority.binding,
             &choices,
             &projects,
@@ -2563,10 +2576,11 @@ fn confirm_claude_root_accepts_the_recorded_alias_until_it_is_retargeted() {
             &[],
         )
     };
-    assert!(confirm().is_ok());
+    assert!(confirm(&mut fixture.cache).is_ok());
+    assert!(confirm(&mut Cache::default()).is_ok());
     fs::remove_file(&alias).unwrap();
     std::os::unix::fs::symlink(&base, &alias).unwrap();
-    assert!(confirm().is_err());
+    assert!(confirm(&mut Cache::default()).is_err());
 }
 
 #[test]

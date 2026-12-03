@@ -486,7 +486,8 @@ background refresh does not block already verified choices in the same scope.
 
 Listings can return partial results. Desktop checks the standard Pi and Codex
 locations before paging the Claude index and Cursor directories. A provider
-scan gets its own 3-second budget. An in-progress read can take longer.
+scan gets its own 3-second budget. The interface stops waiting after 30 seconds
+without progress or two minutes in total. A user can retry an unfinished listing.
 For Codex and Pi, Settings can show a folder as soon as a native header proves
 its path. The same listing page can continue while the user confirms the folder.
 Confirmation reopens the source and checks the folder evidence. The header does
@@ -496,7 +497,9 @@ Desktop shares a budget of 4,096 visits across source roots per listing call.
 Each root gets a first turn before later pages use the remaining
 budget. A Codex or Pi directory open, entry read, header check, or directory
 validation uses one visit. Desktop descends at most three levels for Codex and
-one for Pi. It keeps unfinished scans in memory. After restart, it uses saved
+one for Pi. The visit budget applies per call, without a total entry limit.
+Memory grows with the number of session IDs and directories in the root.
+After restart, Desktop uses saved
 folder choices and starts a fresh scan. Before uploading, the scheduler finishes
 the inventory and withholds conflicting IDs. Accepted receipts prevent a new
 upload of an unchanged source. Cursor IDE uses its assigned share because it

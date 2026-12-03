@@ -404,21 +404,25 @@ impl SessionDocument {
         Ok(output.0)
     }
 
+    /// Cloud supplies a nullable display title. Only local reads use the recorded title.
+    fn display_title(&self) -> &str {
+        match &self.title {
+            Some(title) => title.as_deref(),
+            None => self.document.header.title.as_deref(),
+        }
+        .unwrap_or("Untitled session")
+    }
+
     fn write_text(
         &self,
         output: &mut impl Write,
         terminal: crate::terminal::Terminal,
     ) -> io::Result<()> {
         let header = &self.document.header;
-        let title = self
-            .title
-            .as_ref()
-            .map_or(header.title.as_deref(), Option::as_deref)
-            .unwrap_or("Untitled session");
         writeln!(
             output,
             "{}",
-            terminal.title(crate::sessions::safe_text(title))
+            terminal.title(crate::sessions::safe_text(self.display_title()))
         )?;
         write!(output, "{} ", terminal.label("Session"))?;
         write_escaped_text(output, &self.session_id)?;

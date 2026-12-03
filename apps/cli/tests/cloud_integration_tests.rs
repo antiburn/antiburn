@@ -1672,18 +1672,20 @@ fn search_reports_pinned_errors_without_disclosing_local_results() {
 }
 
 #[test]
-fn workspace_on_a_local_get_is_rejected_before_loading_the_profile() {
+fn cloud_get_options_are_rejected_before_loading_the_local_profile() {
     let fixture = Fixture::new("http://127.0.0.1");
     std::fs::write(&fixture.config, "invalid config").unwrap();
     for source in [vec![], vec!["--source", "local"]] {
-        let output = fixture
-            .command()
-            .args(["get", SESSION, "--workspace", WORKSPACE])
-            .args(source)
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(2));
-        assert_private_error(output, "--workspace requires --source cloud");
+        for (option, value) in [("--workspace", WORKSPACE), ("--matched-revision", REVISION)] {
+            let output = fixture
+                .command()
+                .args(["get", SESSION, option, value])
+                .args(&source)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(2));
+            assert_private_error(output, &format!("{option} requires --source cloud"));
+        }
     }
 }
 
