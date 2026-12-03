@@ -106,27 +106,61 @@ pub(super) fn serve_one(listener: &TcpListener, reply: Option<(u16, String)>) ->
 }
 
 #[test]
-fn cloud_http_workspace_list_uses_only_valid_team_organization_metadata() {
-    let (config, worker) = server(
-        200,
-        r#"{"workspaces":[
-            {"workspace_id":"12345678-1234-1234-1234-123456789abc","name":"Team","type":"team","membership_generation":"opaque","github_organization":"Example-Org"},
-            {"workspace_id":"12345678-1234-1234-1234-123456789abd","name":"Personal","type":"personal","membership_generation":null,"github_organization":"example-org"},
-            {"workspace_id":"12345678-1234-1234-1234-123456789abe","name":"Other","type":"team","membership_generation":"opaque","github_organization":"https://github.com/example-org"}
-        ]}"#,
-    );
+fn cloud_http_workspace_list_uses_only_one_valid_github_identity_per_team() {
+    use serde_json::json;
+
+    let identity = json!({
+        "provider":"github", "authority":"https://github.com",
+        "subject":"12345", "login":"Example-Org"
+    });
+    let single = json!([identity]);
+    let with_field = |field: &str, value| {
+        let mut changed = identity.clone();
+        changed[field] = value;
+        json!([changed])
+    };
+    let entries = [
+        ("team", single.clone()),
+        ("personal", single.clone()),
+        ("team", json!([identity, identity])),
+        ("team", json!(null)),
+        ("team", identity.clone()),
+        (
+            "team",
+            with_field("authority", json!("https://other.example")),
+        ),
+        ("team", with_field("provider", json!("other"))),
+        ("team", with_field("subject", json!(12345))),
+        ("team", with_field("subject", json!(" "))),
+        ("team", with_field("login", json!("example-org/repo"))),
+    ];
+    let workspaces: Vec<_> = entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, (kind, identities))| {
+            json!({
+                "workspace_id": format!("12345678-1234-1234-1234-{index:012x}"),
+                "name": "Workspace",
+                "type": kind,
+                "membership_generation": (kind == "team").then_some("opaque"),
+                "identities": identities
+            })
+        })
+        .collect();
+    let (config, worker) = server(200, &json!({ "workspaces": workspaces }).to_string());
     let workspaces = HttpTransport
         .workspaces(&config, "synthetic-access")
         .unwrap();
-    assert_eq!(
-        workspaces[0].github_organization.as_deref(),
-        Some("example-org")
-    );
-    assert_eq!(workspaces[1].github_organization, None);
-    assert_eq!(workspaces[2].github_organization, None);
-    let dto = serde_json::to_value(&workspaces[0]).unwrap();
-    assert_eq!(dto["githubOrganization"], "example-org");
-    assert!(dto.get("membershipGeneration").is_none());
+    for (index, workspace) in workspaces.into_iter().enumerate() {
+        let dto = serde_json::to_value(workspace).unwrap();
+        let expected = if index == 0 {
+            single.clone()
+        } else {
+            json!([])
+        };
+        assert_eq!(dto["identities"], expected, "workspace {index}");
+        assert!(dto.get("membershipGeneration").is_none());
+    }
     worker.join().unwrap();
 }
 
@@ -151,17 +185,18 @@ fn cloud_http_workspace_list_uses_only_the_current_bearer() {
         workspaces[0].membership_generation.as_deref(),
         Some("opaque-generation")
     );
-    assert_eq!(workspaces[0].github_organization, None);
+    assert!(workspaces[0].identities.is_empty());
+    assert_eq!(
+        serde_json::to_value(&workspaces[0]).unwrap()["identities"],
+        serde_json::json!([])
+    );
     let request = worker.join().unwrap();
     assert_eq!(request.line, "GET /v1/captures/destinations HTTP/1.1");
     assert_eq!(
         request.header("authorization"),
         Some("Bearer synthetic-access")
     );
-    assert_eq!(
-        request.header("antiburn-workspace-metadata"),
-        Some("github-organization")
-    );
+    assert!(request.header("antiburn-workspace-metadata").is_none());
     assert!(request.body.is_empty());
     request.native_only();
 

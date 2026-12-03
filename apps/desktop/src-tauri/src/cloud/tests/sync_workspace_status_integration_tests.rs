@@ -540,7 +540,7 @@ fn cloud_team_folder_confirmation_requires_current_eligibility_and_stale_consent
             kind,
         },
         membership_generation: generation.map(str::to_owned),
-        github_organization: None,
+        identities: Vec::new(),
     };
     let team = |generation| eligible(TEAM, auth::WorkspaceKind::Team, Some(generation));
     let confirm_required = |policy, entries: Option<&[auth::EligibleWorkspace]>| {
@@ -702,7 +702,7 @@ fn cloud_scheduler_keeps_unverified_team_work_without_running_it() {
             kind: auth::WorkspaceKind::Team,
         },
         membership_generation: Some("synthetic-membership".into()),
-        github_organization: None,
+        identities: Vec::new(),
     }];
     assert_eq!(
         verified_team_turns(&policies, &session, &mut runners, Ok(&eligible), |_| {}).len(),

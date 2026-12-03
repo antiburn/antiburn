@@ -1,6 +1,33 @@
 /** Pure destination checks. This policy cannot create grants or authorize content reads. */
 import type { CloudWorkspace } from "./cloud"
 
+/** Read the verified GitHub organization from an eligible Team workspace. */
+function workspaceGithubIdentity(workspace: CloudWorkspace) {
+  return workspace.kind === "team" && workspace.identities?.length === 1
+    ? workspace.identities[0]
+    : undefined
+}
+
+/** Compare the workspace and its linked organization without treating letter case as a change. */
+export function workspaceGithubBinding(workspace: CloudWorkspace): string | undefined {
+  const identity = workspaceGithubIdentity(workspace)
+  if (identity)
+    return JSON.stringify([workspace.id, identity.subject, identity.login.toLowerCase()])
+}
+
+/** Find the only eligible Team with an exact, case-insensitive GitHub organization match. */
+export function matchingCloudTeam(
+  githubOrganization: string | undefined,
+  workspaces: readonly CloudWorkspace[] | undefined,
+) {
+  if (!githubOrganization) return
+  const login = githubOrganization.toLowerCase()
+  const matches = workspaces?.filter(
+    (workspace) => workspaceGithubIdentity(workspace)?.login.toLowerCase() === login,
+  )
+  return matches?.length === 1 ? matches[0] : undefined
+}
+
 /** A deliberate team default belongs to one internal account, never the installation. */
 export interface SavedTeamDefault {
   accountId: string

@@ -5,6 +5,7 @@ import type {
   CloudWorkspace,
 } from "../lib/cloud"
 import { traceEvent } from "../lib/perfTrace"
+import type { ProjectPublishState } from "./cloudProjectDraft"
 import {
   mergeProjectPage,
   nextProjectCursor,
@@ -57,7 +58,7 @@ interface ProjectReaderObserver extends ProjectScopeObserver {
   publishGroups: (
     pages: ProjectPages,
     workspaces: readonly CloudWorkspace[] | undefined,
-    state?: "provisional" | "preview" | "refreshing" | "paging" | "paused",
+    state?: ProjectPublishState,
   ) => void
 }
 
@@ -425,7 +426,8 @@ export class CloudProjectReader {
       if (!current()) return
       const keepChoices = this.canUseChoices
       const checkedPages = latest ?? previous
-      if (scopeVerified && keepChoices && checkedPages) publish(checkedPages, "paused")
+      if (scopeVerified && keepChoices && checkedPages)
+        publish(checkedPages, "paused-after-error")
       const projects = observer.getSnapshot().projects!
       const message = scopeVerified ? folderReadError : scopeReadError
       const pendingPage = this.folderLane.pending
@@ -443,14 +445,14 @@ export class CloudProjectReader {
     }, folderForegroundTimeout)
     const publish = (
       pages: ProjectPages,
-      phase?: "settled" | "paused" | "paging" | "refreshing",
+      phase?: "settled" | Exclude<ProjectPublishState, "provisional" | "preview">,
     ) => {
       const foregroundExpired = retryDeadline.signal.aborted
       if (scopeVerified) {
         projectPagesByPort.set(this.port, { binding: scopeKey, pages })
         this.pageScope = scopeKey
         const state =
-          phase === "paused" || phase === "paging" || phase === "refreshing"
+          phase && phase !== "settled"
             ? phase
             : phase === "settled" || foregroundExpired
               ? undefined
@@ -505,7 +507,22 @@ export class CloudProjectReader {
           (pageContinuations === 1 &&
             [...verifiedGroupIds].some((id) => !checkedGroupIds.has(id))))
       checkedGroupIds = verifiedGroupIds
-      latest = mergeProjectPage(latest ?? previous, cursor, page)
+      const fallback = latest ?? previous
+      if (
+        !more &&
+        page.retrySamePage &&
+        page.partial &&
+        !page.groups.length &&
+        !page.nextCursor &&
+        fallback &&
+        !fallback.next &&
+        fallback.pages.get(JSON.stringify(cursor))?.groups.length
+      ) {
+        // Keep evidence only from a checked page in this scan while the cursor can resume.
+        latest = { ...fallback, partial: true, deferred: cursor }
+      } else {
+        latest = mergeProjectPage(fallback, cursor, page)
+      }
       const continuing = continueSamePage && !retrySignal.aborted
       if (this.automaticPaging && current())
         this.automaticCursor = page.retrySamePage ? cursor : (page.nextCursor ?? undefined)
@@ -621,7 +638,7 @@ export class CloudProjectReader {
         const keepChoices = this.canUseChoices && !scopeInvalid
         const checkedPages = latest ?? previous
         if (scopeVerified && keepChoices && checkedPages) {
-          publish(checkedPages, "paused")
+          publish(checkedPages, "paused-after-error")
           projects = observer.getSnapshot().projects!
         }
         if (more && observer.automaticPaging && keepChoices)

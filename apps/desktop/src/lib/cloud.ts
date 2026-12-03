@@ -24,12 +24,20 @@ export type CloudStatus =
   | "credential_failed"
   | "unavailable"
   | "reauth_required"
-/** Verified destination display data. Only a granted personal workspace is usable. */
+/** Verified display identity from the eligible workspace list. It does not grant access. */
+export interface CloudWorkspaceIdentity {
+  provider: "github"
+  authority: "https://github.com"
+  subject: string
+  login: string
+}
+
+/** Workspace display data. Only entries from the eligible list include identities. */
 export interface CloudWorkspace {
   id: string
   name: string
   kind: "personal" | "team"
-  githubOrganization?: string
+  identities?: readonly CloudWorkspaceIdentity[]
 }
 /** Nested setup view, separate from the host's persisted onboarding step. */
 export type CloudScreen = "handoff" | "identity" | "folders" | "complete"

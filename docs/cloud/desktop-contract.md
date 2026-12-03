@@ -196,9 +196,14 @@ from the eligible workspace list.
 Older Cloud-enabled builds reject extra fields in some responses. Update those
 builds before sending fields they do not recognize.
 
-The workspace list returns `{workspaces:[{workspace_id,name,type,membership_generation}]}`.
+The workspace list returns `{workspaces:[{workspace_id,name,type,membership_generation,identities}]}`.
 Each `workspace_id` is a UUID string and `type` is `personal` or `team`.
 `membership_generation` is an opaque string for Team and `null` for Personal.
+`identities` is an array. A Team can have one verified GitHub organization,
+with `provider: "github"`, `authority: "https://github.com"`, a stable string
+`subject`, and the organization `login`. Personal has an empty array.
+If the field is absent or invalid, Desktop treats it as an empty array.
+The identities do not affect workspace access or folder consent.
 Desktop verifies that the list includes the signed-in account's Personal
 workspace. With multiple eligible workspaces, the user chooses a destination
 for each folder. With only Personal available, Desktop shows a folder switch.
@@ -427,10 +432,15 @@ Only qualified Claude, OpenCode V2, Codex, Pi,
 and [Cursor](cursor.md) sources can produce upload jobs.
 A suggested project or checked row does not add support for another provider.
 
-With one eligible workspace, new onboarding choices start selected. With
-multiple workspaces, new choices start off. Loading the page or changing an
-onboarding row does not save consent or turn on uploads. Existing choices and
-saved opt-outs take precedence.
+Onboarding matches a repository's GitHub origin owner to the eligible Teams'
+GitHub organization logins. The match ignores letter case and must identify
+exactly one Team. Desktop shows that Team's badge and can preselect it for a
+verified folder, even if a scan pauses. Rows seen only in the cache cannot
+get a suggestion. If the folder proof or linked organization changes,
+Desktop clears the suggestion and asks the user to choose a destination.
+Manual choices, saved destinations, and saved opt-outs take precedence.
+Loading the page or changing an onboarding row does not save consent or
+turn on uploads.
 **Start syncing** approves only the selected groups. **Load more folders**
 does not approve unseen groups.
 Until confirmation, an existing saved policy stays unchanged.

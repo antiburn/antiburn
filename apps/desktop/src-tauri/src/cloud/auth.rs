@@ -243,9 +243,18 @@ pub struct EligibleWorkspace {
     /// Opaque membership fence for Team; Personal has no membership generation.
     #[serde(skip_serializing)]
     pub membership_generation: Option<String>,
-    /// Verified GitHub organization for destination suggestions, when supplied.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub github_organization: Option<String>,
+    /// Verified provider identities for display and destination suggestions only.
+    pub identities: Vec<WorkspaceIdentity>,
+}
+
+/// Display identity for a workspace. It does not prove membership or grant consent.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceIdentity {
+    provider: String,
+    authority: String,
+    subject: String,
+    login: String,
 }
 
 /// Account session plus the local Personal anchor used by older desktop adapters.
@@ -826,7 +835,6 @@ impl Transport for HttpTransport {
     fn workspaces(&self, config: &Config, access: &str) -> Result<Vec<EligibleWorkspace>, Failure> {
         let response = client(&config.workspaces)?
             .get(config.workspaces.clone())
-            .header("Antiburn-Workspace-Metadata", "github-organization")
             .bearer_auth(access)
             .send()
             .map_err(|_| Failure::Offline)?;
@@ -866,7 +874,7 @@ struct WorkspaceEntry {
     // This field is required, including when its value is null.
     #[serde(deserialize_with = "Option::deserialize")]
     membership_generation: Option<String>,
-    github_organization: Option<serde_json::Value>,
+    identities: Option<serde_json::Value>,
 }
 
 /// Accept a single GitHub account slug without aliases or path components.
@@ -880,6 +888,31 @@ pub(super) fn github_organization_slug(value: &str) -> Option<String> {
             .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
         && !value.contains("--"))
     .then(|| value.to_ascii_lowercase())
+}
+
+/// Retain at most one GitHub organization on a Team. Bad metadata leaves the destination usable.
+fn workspace_identities(
+    kind: &WorkspaceKind,
+    value: Option<serde_json::Value>,
+) -> Vec<WorkspaceIdentity> {
+    let Some(serde_json::Value::Array(mut identities)) = value else {
+        return Vec::new();
+    };
+    if *kind != WorkspaceKind::Team || identities.len() != 1 {
+        return Vec::new();
+    }
+    let Ok(identity) = serde_json::from_value::<WorkspaceIdentity>(identities.remove(0)) else {
+        return Vec::new();
+    };
+    if identity.provider != "github"
+        || identity.authority != "https://github.com"
+        || !bounded(&identity.subject, 256)
+        || identity.subject.trim() != identity.subject
+        || github_organization_slug(&identity.login).is_none()
+    {
+        return Vec::new();
+    }
+    vec![identity]
 }
 
 impl TryFrom<WorkspaceResponse> for Vec<EligibleWorkspace> {
@@ -917,16 +950,11 @@ impl TryFrom<WorkspaceResponse> for Vec<EligibleWorkspace> {
                 {
                     return Err(Failure::InvalidResponse);
                 }
-                let github_organization = entry
-                    .github_organization
-                    .as_ref()
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|_| workspace.kind == WorkspaceKind::Team)
-                    .and_then(github_organization_slug);
+                let identities = workspace_identities(&workspace.kind, entry.identities);
                 Ok(EligibleWorkspace {
                     workspace,
                     membership_generation: entry.membership_generation,
-                    github_organization,
+                    identities,
                 })
             })
             .collect()

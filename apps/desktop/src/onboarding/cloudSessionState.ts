@@ -15,7 +15,7 @@ import {
   type DesktopCloudProjectGroup,
   type SyncResult,
 } from "../lib/cloud"
-import { personalCloudDestination } from "../lib/cloudDestination"
+import { personalCloudDestination, workspaceGithubBinding } from "../lib/cloudDestination"
 import type { LocalToolsStatus } from "../lib/ipcPayloads"
 import { canRetryTeamUploads } from "./cloudTeamRetry"
 
@@ -733,7 +733,9 @@ export function projectSelectionKey(
     repositoryGroupIds(groups.filter((group) => choices[group.id] ?? true)).sort(),
     selections,
     Object.entries(targets).sort(),
-    (workspaces ?? []).map((workspace) => [workspace.id, workspace.kind]).sort(),
+    (workspaces ?? [])
+      .map((workspace) => [workspace.id, workspace.kind, workspaceGithubBinding(workspace)])
+      .sort(),
   ])
 }
 

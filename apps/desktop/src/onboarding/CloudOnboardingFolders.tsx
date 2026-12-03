@@ -19,25 +19,12 @@ import {
   type CloudProjectGroup,
   type CloudWorkspace,
 } from "../lib/cloud"
+import { matchingCloudTeam } from "../lib/cloudDestination"
 
 import { detectPlatform } from "../lib/platform"
 import { restoreFocusAfterFolderControlRemoval } from "./cloudFolderFocus"
 
 const chooseWorkspace = ":choose-workspace"
-
-/** Find the one Team workspace that matches the GitHub organization. */
-export function matchingCloudTeam(
-  githubOrganization: string | undefined,
-  workspaces: readonly CloudWorkspace[] | undefined,
-): CloudWorkspace | undefined {
-  if (!githubOrganization) return
-  const organization = githubOrganization.toLowerCase()
-  const matches = workspaces?.filter(
-    (workspace) =>
-      workspace.kind === "team" && workspace.githubOrganization?.toLowerCase() === organization,
-  )
-  return matches?.length === 1 ? matches[0] : undefined
-}
 
 const folderNames = new Intl.Collator(undefined, { sensitivity: "base" })
 
@@ -380,7 +367,9 @@ export function SessionFolderIdentity({
 }) {
   const ProjectIcon = group.isRepository || group.githubOrganization ? FolderGit2 : Folder
   const projectType = ProjectIcon === FolderGit2 ? "Git repository" : "Folder with sessions"
-  const matchingTeam = matchingCloudTeam(group.githubOrganization, workspaces)
+  const matchingTeam = group.discoveryStale
+    ? undefined
+    : matchingCloudTeam(group.githubOrganization, workspaces)
   return (
     <>
       <Tooltip label={projectType}>
@@ -409,7 +398,7 @@ export function SessionFolderIdentity({
           {matchingTeam && (
             <Tooltip
               label={
-                `This repository is in ${matchingTeam.name}’s GitHub organization.` +
+                `This repository’s GitHub origin matches ${matchingTeam.name}’s organization.` +
                 (autoSelected
                   ? ` We selected ${cloudFolderDestinationLabel(matchingTeam)} for this repository. You can change it before syncing.`
                   : "")

@@ -330,7 +330,7 @@ fn cloud_account_approval_requires_one_personal_anchor_and_rotation_cannot_chang
                 kind: WorkspaceKind::Personal,
             },
             membership_generation: None,
-            github_organization: None,
+            identities: Vec::new(),
         }
     }
     let config = Config::parse("https://api.example", "https://api.example").unwrap();
