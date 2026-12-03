@@ -660,13 +660,17 @@ fn shared_skill_conflict_allows_claude_install_when_the_config_is_ready() {
     let fixture = Fixture::new();
     let installation = &fixture.installation;
     let skill = installation.skill(&fixture.runtime).unwrap();
-    installation
-        .reconcile_shared(
-            &installation.tools().join("config.json"),
-            &installation.config().unwrap(),
-            &skill,
-        )
-        .unwrap();
+    let tools = installation.tools();
+    {
+        let _lock = transaction::Lock::acquire(&tools).unwrap();
+        installation
+            .reconcile_shared(
+                &tools.join("config.json"),
+                &installation.config().unwrap(),
+                &skill,
+            )
+            .unwrap();
+    }
     let shared = installation.skill_directory().join("SKILL.md");
     fs::write(&shared, b"user edit").unwrap();
     assert_eq!(
