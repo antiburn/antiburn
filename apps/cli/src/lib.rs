@@ -155,23 +155,25 @@ async fn run_command(
             }));
         }
         Command::Search(args) => {
-            #[cfg(feature = "cloud")]
-            let config_path = config.clone();
-            return sessions::search(
+            let profile = load_config(config.as_deref(), debug_terminal).await?;
+            let limit = args.limit.unwrap_or(profile.search_limit);
+            let response = sessions::search(&args, limit, profile)
+                .await
+                .map_err(CliError::runtime)?;
+            return Ok(Response::Sessions(sessions::SessionOutput::from_search(
                 args,
-                load_config(config, debug_terminal).await?,
+                response,
                 #[cfg(feature = "cloud")]
-                config_path.as_deref(),
+                limit,
+                #[cfg(feature = "cloud")]
+                config,
                 #[cfg(feature = "cloud")]
                 debug_terminal,
-            )
-            .await
-            .map(Response::Sessions)
-            .map_err(CliError::runtime);
+            )));
         }
         #[cfg(feature = "cloud")]
         Command::Workspaces(args) => {
-            let config = load_config(config, debug_terminal).await?;
+            let config = load_config(config.as_deref(), debug_terminal).await?;
             return cloud::workspaces::list(args, &config)
                 .await
                 .map(Response::Workspaces)
@@ -190,7 +192,7 @@ async fn run_command(
                 }
             }
             validate_id(&args.session_id).map_err(CliError::usage)?;
-            return sessions::get(args, load_config(config, debug_terminal).await?)
+            return sessions::get(args, load_config(config.as_deref(), debug_terminal).await?)
                 .await
                 .map(Response::Sessions)
                 .map_err(CliError::runtime);
@@ -203,7 +205,7 @@ async fn run_command(
         } => (session_id, delivery_v1, consumer, ack),
     };
     validate_id(&session_id).map_err(CliError::usage)?;
-    let config = load_config(config, debug_terminal).await?;
+    let config = load_config(config.as_deref(), debug_terminal).await?;
 
     if tracing {
         let tracing = config
@@ -237,7 +239,7 @@ async fn run_command(
 }
 
 async fn load_config(
-    path: Option<std::path::PathBuf>,
+    path: Option<&std::path::Path>,
     debug_terminal: bool,
 ) -> Result<config::Config, CliError> {
     if debug_terminal && path.is_none() {

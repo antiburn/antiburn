@@ -1269,7 +1269,7 @@ fn team_search_keeps_the_author_id_when_the_display_name_is_null() {
 }
 
 #[test]
-fn cloud_text_hint_continues_the_same_search_with_the_configured_page_size() {
+fn cloud_text_hint_keeps_the_page_size_after_the_config_changes() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
     std::fs::write(
@@ -1294,6 +1294,11 @@ fn cloud_text_hint_continues_the_same_search_with_the_configured_page_size() {
             .args(["search", "sample", "--source", "cloud"]),
     );
     server.join().unwrap();
+    std::fs::write(
+        &fixture.config,
+        json!({"data_root": fixture.root.path(), "search_limit": 13}).to_string(),
+    )
+    .unwrap();
     let server = serve_search_page(
         &listener,
         json!({"q":"sample", "page":{"size":7,"after":"-next"}}),
