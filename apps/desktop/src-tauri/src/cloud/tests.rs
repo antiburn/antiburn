@@ -167,7 +167,7 @@ pub(super) fn session() -> Session {
         user: auth::User {
             id: "synthetic-user".into(),
             display_name: "Example".into(),
-            github_avatar_id: None,
+            avatar_url: None,
         },
         grant_id: "synthetic-grant".into(),
         device_name: "Example desktop".into(),

@@ -259,7 +259,7 @@ fn cloud_account_approval_requires_one_personal_anchor_and_rotation_cannot_chang
             Ok(AccountSession {
                 user_id: "synthetic-user".into(),
                 display_name: None,
-                github_avatar_id: None,
+                avatar_url: None,
                 grant_id: "synthetic-grant".into(),
                 device_name: "Example desktop".into(),
                 scope: CAPTURE_SCOPE.into(),
@@ -609,7 +609,7 @@ mod debug_http {
             user: User {
                 id: "synthetic-user".into(),
                 display_name: "Example user".into(),
-                github_avatar_id: None,
+                avatar_url: None,
             },
             grant_id: "synthetic-grant".into(),
             device_name: "Example desktop".into(),

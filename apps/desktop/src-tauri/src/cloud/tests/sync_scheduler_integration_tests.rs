@@ -639,7 +639,7 @@ impl Authority {
             user: auth::User {
                 id: "account".into(),
                 display_name: "Example".into(),
-                github_avatar_id: None,
+                avatar_url: None,
             },
             grant_id: format!("grant-{}", self.grant.load(Ordering::Acquire)),
             device_name: "Example desktop".into(),

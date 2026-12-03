@@ -41,7 +41,7 @@ export function createCloudDevPort(scenario: CloudDevScenario): CloudPort {
   const completion = scenario.startsWith("complete-")
   const signedIn =
     completion || ["identity", "folders", "empty", "unavailable"].includes(scenario)
-  const identity = { id: "cloud-dev-account", login: "example", avatar }
+  const identity = { id: "cloud-dev-account", login: "example", avatarUrl: avatar }
   let value: CloudSnapshot = {
     ...emptyCloudSnapshot,
     authEnabled: scenario !== "marketing",

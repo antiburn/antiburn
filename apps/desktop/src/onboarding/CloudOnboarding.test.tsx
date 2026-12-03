@@ -38,6 +38,27 @@ it("offers folder selection or local completion after sign-in without another br
   expect(ongoing.enable).not.toHaveBeenCalled()
 })
 
+it("shows the signed-in avatar and keeps the verified mark and focus on image failure", async () => {
+  const avatarUrl = "https://avatars.githubusercontent.com/u/42?v=4"
+  const { port } = fixture({
+    identity: { id: "account", login: "Example", avatarUrl },
+    draft: { screen: "identity", folders: [] },
+  })
+  const { container } = render(
+    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+  )
+  const heading = await screen.findByRole("heading", { name: "You’re signed in to antiburn" })
+  const avatar = container.querySelector(".cloud-identity-icon img")!
+  expect(avatar).toHaveAttribute("src", avatarUrl)
+  fireEvent.load(avatar)
+  expect(avatar).toBeVisible()
+  fireEvent.error(avatar)
+  expect(avatar).not.toBeInTheDocument()
+  expect(container.querySelector(".cloud-identity-icon > svg")).toBeVisible()
+  expect(container.querySelector(".cloud-verified")).toBeVisible()
+  expect(heading).toHaveFocus()
+})
+
 it("explains why folders are unavailable without a verified Personal workspace", async () => {
   const { port, ongoing } = fixture({
     destination: null,

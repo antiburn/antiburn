@@ -123,8 +123,12 @@ scope covers the first-party device connection only. It does not grant general
 API-client or third-party authorization.
 Token responses bind opaque credentials to an account grant, user,
 fixed grant deadline, scope, resource, and issuer. The session
-response supplies those same bindings, a nullable display name,
-the device label, and the access deadline. Deadlines use RFC 3339 strings.
+response supplies those same bindings, a nullable display name, a nullable
+`avatar_url`, the device label, and the access deadline. Deadlines use RFC 3339
+strings. Desktop uses the avatar only for display in onboarding and
+**Settings > Sessions**. It accepts HTTPS images on `avatars.githubusercontent.com`
+under `/u/`. If the field is absent, invalid, or the image fails to load, Desktop
+shows the default account icon. The avatar does not affect grant checks.
 Desktop checks each action in the space-delimited `scope` field:
 
 - `capture:write` permits session uploads to workspaces that allow uploads.

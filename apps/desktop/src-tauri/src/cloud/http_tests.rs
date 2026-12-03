@@ -294,10 +294,7 @@ fn cloud_http_session_sends_only_the_access_bearer() {
     let request = worker.join().unwrap();
     assert_eq!(request.line, "GET /v1/devices/grants/current HTTP/1.1");
     request.native_only();
-    assert_eq!(
-        request.header("antiburn-device-metadata"),
-        Some("github-avatar")
-    );
+    assert!(request.header("antiburn-device-metadata").is_none());
     assert_eq!(
         request.header("authorization"),
         Some("Bearer synthetic-access")
@@ -349,6 +346,64 @@ fn session_json() -> serde_json::Value {
         "access_expires_at": "1970-01-01T00:03:00Z",
         "iss": "https://api.example"
     })
+}
+
+#[test]
+fn cloud_http_session_accepts_only_csp_avatar_urls_without_changing_grant_binding() {
+    let tokens: super::auth::Tokens = serde_json::from_value(token_json()).unwrap();
+    let valid = "https://avatars.githubusercontent.com/u/42?v=4";
+    for (avatar, expected) in [
+        (None, None),
+        (Some(serde_json::Value::Null), None),
+        (Some(42.into()), None),
+        (Some(valid.into()), Some(valid)),
+        (
+            Some("http://avatars.githubusercontent.com/u/42".into()),
+            None,
+        ),
+        (
+            Some("https://avatars.githubusercontent.com.example/u/42".into()),
+            None,
+        ),
+        (
+            Some("https://user@avatars.githubusercontent.com/u/42".into()),
+            None,
+        ),
+        (
+            Some("https://avatars.githubusercontent.com:8443/u/42".into()),
+            None,
+        ),
+        (
+            Some("https://avatars.githubusercontent.com/u/../42".into()),
+            None,
+        ),
+        (
+            Some("https://avatars.githubusercontent.com/42".into()),
+            None,
+        ),
+    ] {
+        let mut body = session_json();
+        if let Some(avatar) = avatar {
+            body["avatar_url"] = avatar;
+        }
+        let (config, worker) = server(200, &body.to_string());
+        let session = HttpTransport.session(&config, "synthetic-access").unwrap();
+        assert!(tokens.matches_session(&session));
+        let session = session
+            .with_personal(super::auth::Workspace {
+                id: "personal".into(),
+                name: "Personal".into(),
+                kind: super::auth::WorkspaceKind::Personal,
+            })
+            .unwrap();
+        let identity = super::auth::Identity::from(&session);
+        assert_eq!(
+            serde_json::to_value(identity).unwrap()["avatarUrl"],
+            serde_json::json!(expected),
+            "{body}",
+        );
+        worker.join().unwrap();
+    }
 }
 
 #[test]

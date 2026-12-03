@@ -479,7 +479,7 @@ export interface CloudSnapshot {
   syncEnabled: boolean
   captureEnabled?: boolean
   status: CloudStatus
-  identity: { id: string; login: string; avatar?: string } | null
+  identity: { id: string; login: string; avatarUrl?: string | null } | null
   expiresAt?: number | null
   grantExpiresAt?: number | null
   destination?: CloudWorkspace | null

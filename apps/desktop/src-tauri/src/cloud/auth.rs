@@ -207,7 +207,7 @@ pub struct User {
     pub id: String,
     pub display_name: String,
     #[serde(skip)]
-    pub github_avatar_id: Option<u64>,
+    pub avatar_url: Option<String>,
 }
 
 /// The kind of a verified workspace or an available destination in its list.
@@ -326,8 +326,7 @@ impl Session {
 pub struct Identity {
     pub id: String,
     pub login: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub avatar: Option<String>,
+    pub avatar_url: Option<String>,
 }
 
 impl From<&Session> for Identity {
@@ -335,10 +334,7 @@ impl From<&Session> for Identity {
         Self {
             id: value.user.id.clone(),
             login: value.user.display_name.clone(),
-            avatar: value
-                .user
-                .github_avatar_id
-                .map(|id| format!("https://avatars.githubusercontent.com/u/{id}?s=128")),
+            avatar_url: value.user.avatar_url.clone(),
         }
     }
 }
@@ -346,6 +342,31 @@ impl From<&Session> for Identity {
 /// Reject empty, oversized, or control-bearing wire strings without logging their values.
 fn bounded(value: &str, maximum: usize) -> bool {
     !value.is_empty() && value.len() <= maximum && !value.chars().any(char::is_control)
+}
+
+/// Ignore unusable display metadata. Keep this origin and path in sync with the desktop CSP.
+fn deserialize_avatar_url<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let avatar_url = value
+        .as_str()
+        .filter(|value| bounded(value, 2048))
+        .and_then(|value| url::Url::parse(value).ok())
+        .filter(|url| {
+            url.scheme() == "https"
+                && url.host_str() == Some("avatars.githubusercontent.com")
+                && url.port().is_none()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none()
+                && url
+                    .path()
+                    .strip_prefix("/u/")
+                    .is_some_and(|path| !path.is_empty())
+        })
+        .map(Into::into);
+    Ok(avatar_url)
 }
 
 /// Parse the wire deadline to UTC seconds; malformed input cannot restore access.
@@ -429,8 +450,8 @@ impl Tokens {
 pub struct AccountSession {
     pub user_id: String,
     pub display_name: Option<String>,
-    #[serde(skip)]
-    pub github_avatar_id: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_avatar_url")]
+    pub avatar_url: Option<String>,
     pub grant_id: String,
     pub device_name: String,
     pub scope: String,
@@ -447,7 +468,7 @@ impl AccountSession {
             user: User {
                 id: self.user_id,
                 display_name: self.display_name.unwrap_or_else(|| "Cloud account".into()),
-                github_avatar_id: self.github_avatar_id,
+                avatar_url: self.avatar_url,
             },
             grant_id: self.grant_id,
             device_name: self.device_name,
@@ -473,7 +494,7 @@ impl From<Session> for AccountSession {
         Self {
             user_id: session.user.id,
             display_name: Some(session.user.display_name),
-            github_avatar_id: session.user.github_avatar_id,
+            avatar_url: session.user.avatar_url,
             grant_id: session.grant_id,
             device_name: session.device_name,
             scope: session.scope,
@@ -760,18 +781,10 @@ impl Transport for HttpTransport {
     fn session(&self, config: &Config, access: &str) -> Result<AccountSession, Failure> {
         let response = client(&config.session)?
             .get(config.session.clone())
-            .header("Antiburn-Device-Metadata", "github-avatar")
             .bearer_auth(access)
             .send()
             .map_err(|_| Failure::Offline)?;
-        let avatar = response
-            .headers()
-            .get("Antiburn-GitHub-Avatar-Id")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-            .filter(|id| *id != 0);
-        let mut session: AccountSession = decode(response)?;
-        session.github_avatar_id = avatar;
+        let session: AccountSession = decode(response)?;
         deadline(&session.grant_expires_at)?;
         deadline(&session.access_expires_at)?;
         Ok(session)

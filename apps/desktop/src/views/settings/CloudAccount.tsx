@@ -47,6 +47,7 @@ import {
   uploadPolicy,
 } from "../../onboarding/cloudSessionState"
 import { Skeleton } from "../../components/ui/Skeleton"
+import { CloudAccountAvatar } from "../../components/CloudAccountAvatar"
 import { ToggleSwitch } from "../../components/ui/ToggleSwitch"
 import { SettingsRow } from "./SettingsSearchRows"
 import { writeClipboardText } from "../../lib/clipboard"
@@ -432,7 +433,16 @@ export function CloudAccount({
   return (
     <>
       <div className="flex items-start justify-between gap-3 px-4 py-3">
-        <div className="min-w-0">
+        {value.cloud.identity && (
+          <div className="grid size-8 shrink-0 place-items-center rounded-full bg-surface-secondary text-label-secondary">
+            <CloudAccountAvatar
+              key={value.cloud.identity.avatarUrl}
+              avatarUrl={value.cloud.identity.avatarUrl}
+              fallbackSize={16}
+            />
+          </div>
+        )}
+        <div className="min-w-0 flex-1">
           <p
             className="type-headline text-label wrap-anywhere"
             role={checkingAccount ? "status" : undefined}
