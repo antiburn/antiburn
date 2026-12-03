@@ -289,7 +289,7 @@ pub(crate) struct Discovery {
     next_cursor: Option<Cursor>,
     /// An inspection failed or exceeded a supported source, selection, or origin bound.
     partial: bool,
-    /// A retry of this cursor can continue Git listing work. This is not consent.
+    /// Retry this cursor to continue discovery or to apply a changed folder policy.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     retry_same_page: bool,
     /// This call advanced a scan and saved its next position.
@@ -2534,9 +2534,19 @@ fn discover_projects(
         .repository_policy_is_current(policy.generation)
         .unwrap_or(false)
     {
-        groups.clear();
-        qualified.fill(false);
-    } else if provider_retry {
+        // The policy changed after the scan started. Retry this cursor without its old progress.
+        cache.provider_progress = None;
+        cache.listing_progress = None;
+        return Ok(Discovery {
+            groups: Vec::new(),
+            source_roots: Vec::new(),
+            next_cursor: None,
+            partial: true,
+            retry_same_page: true,
+            scan_advanced: false,
+        });
+    }
+    if provider_retry {
         cache.provider_progress = Some(ProviderProgress {
             headers,
             key: progress_key,

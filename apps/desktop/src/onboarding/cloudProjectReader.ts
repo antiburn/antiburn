@@ -8,6 +8,7 @@ import { traceEvent } from "../lib/perfTrace"
 import {
   mergeProjectPage,
   nextProjectCursor,
+  startProjectScan,
   projectPagesByPort,
   type ProjectPages,
 } from "./cloudProjectPages"
@@ -157,14 +158,15 @@ export class CloudProjectReader {
   /** Keep the last counts while reading. Show available counts when checking pauses. */
   viewProjects(pages: ProjectPages, provisional: boolean, paused: boolean) {
     let groups = projectViewGroups(pages.groups, pages.sources)
-    if (this.hasUnreadAutomaticPages && !paused) {
+    const awaitingFirstPage = pages.pages.size === 0
+    if ((awaitingFirstPage || this.hasUnreadAutomaticPages) && !paused) {
       const counts = new Map(
         this.observer
           .getSnapshot()
           .projects?.groups.map((group) => [group.id, group.sessionCount]),
       )
       groups = groups.map((group) => {
-        if (group.discoveryStale) return group
+        if (group.discoveryStale && !awaitingFirstPage) return group
         const available = !this.observer.automaticPaging && group.sessionCount
         return { ...group, sessionCount: counts.get(group.id) ?? (available || null) }
       })
@@ -351,23 +353,28 @@ export class CloudProjectReader {
     const retrySignal = retryDeadline.signal
     const scopeKey = this.scopeKey(binding)
     const current = () => observer.isActive() && this.read === read && !signal.aborted
-    observer.publishProjects(
-      more && existing
-        ? { ...existing, paging: "loading", refreshError: undefined }
-        : usableChoices && existing
-          ? {
-              ...existing,
-              retrying: true,
-              retryStage: undefined,
-              paging: existing.hasMore ? "pending" : undefined,
-            }
+    const cached = projectPagesByPort.get(this.port)
+    const lastPages = existing?.scopeInvalid
+      ? undefined
+      : this.pageScope === scopeKey
+        ? observer.getPages()
+        : cached?.binding === scopeKey
+          ? cached.pages
+          : undefined
+    const previous = !more && lastPages ? startProjectScan(lastPages) : lastPages
+    if (!more && previous && usableChoices && existing) {
+      observer.publishGroups(previous, existing.workspaces, "refreshing")
+    } else
+      observer.publishProjects(
+        more && existing
+          ? { ...existing, paging: "loading", refreshError: undefined }
           : {
               ...cloudFoldersLoading(existing, observer.needsChoiceReview()),
               scopeInvalid: !!existing?.scopeInvalid,
               error: existing?.scopeInvalid ? existing.error : null,
               refreshError: undefined,
             },
-    )
+      )
     const onExtendedRetry = retryInBackground
       ? (stage: "setup" | "workspaces" | "folders") => {
           const projects = observer.getSnapshot().projects
@@ -381,14 +388,6 @@ export class CloudProjectReader {
       : undefined
     let scopeVerified = more
     let workspaces = existing?.workspaces
-    const cached = projectPagesByPort.get(this.port)
-    const previous = existing?.scopeInvalid
-      ? undefined
-      : this.pageScope === scopeKey
-        ? observer.getPages()
-        : cached?.binding === scopeKey
-          ? cached.pages
-          : undefined
     const cursor = more ? (next ?? null) : null
     let latest: ProjectPages | undefined
     let retrySamePage = false

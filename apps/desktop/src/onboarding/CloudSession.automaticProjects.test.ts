@@ -174,16 +174,23 @@ it.each(["same", "changed"] as const)(
           { id: "studio", sessionCount: 7 },
           {
             id: "later",
-            discoveryStale: boundary === "changed",
-            captureSupported: boundary === "same",
+            discoveryStale: true,
+            captureSupported: false,
           },
         ],
       })
       expect(
         session.getSnapshot().projects?.groups[0]?.memberPaths?.includes(oldWorktree),
-      ).toBe(boundary === "same")
-      if (boundary === "changed")
-        expect(session.getSnapshot().contextRevision).toBeGreaterThan(previousRevision)
+      ).toBe(false)
+      expect(session.getSnapshot().contextRevision).toBeGreaterThan(previousRevision)
+      expect(
+        await session.changeSettingsFolder(
+          session.getSnapshot(),
+          "later",
+          "synthetic-personal",
+        ),
+      ).toBe(false)
+      expect(ongoing.enable).not.toHaveBeenCalled()
       finish(projectPage([{ ...first, sessionCount: 6 }, later]))
       await refresh
       expect(ongoing.groups).toHaveBeenCalledTimes(4)

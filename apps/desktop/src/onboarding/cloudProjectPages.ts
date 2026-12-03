@@ -58,6 +58,22 @@ export function mergeProjectPage(
   return { pages: connected, groups, sources, next, deferred, partial }
 }
 
+/** Keep saved row identities for display. Only replies to the new scan can supply bindings. */
+export function startProjectScan(previous: ProjectPages): ProjectPages {
+  return {
+    pages: new Map(),
+    groups: previous.groups.map((group) => ({
+      ...group,
+      discoveryStale: true,
+      captureSupported: false,
+    })),
+    sources: [],
+    next: null,
+    deferred: undefined,
+    partial: true,
+  }
+}
+
 /** Resume deferred work on a visible page before requesting a new page. */
 export function nextProjectCursor(pages: ProjectPages | undefined) {
   return pages?.deferred === undefined ? (pages?.next ?? undefined) : pages.deferred

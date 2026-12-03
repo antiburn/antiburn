@@ -358,7 +358,7 @@ it("keeps later folder rows and their staged choices when the first page refresh
     expect(session.getSnapshot().projects).toMatchObject({
       groups: [{ id: "studio", sessionCount: 12 }, { id: "later" }],
       choices: { studio: true, later: false },
-      hasMore: false,
+      hasMore: true,
     })
     expect(ongoing.enable).not.toHaveBeenCalled()
   } finally {

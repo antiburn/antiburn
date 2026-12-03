@@ -105,6 +105,30 @@ test("real Settings keeps its local folder list while Cloud discovery is loading
   await page.keyboard.press("Escape")
 })
 
+test("retry keeps keyboard focus in the folder while checking and after recovery", async ({
+  page,
+}) => {
+  await page.goto("/tests/visual/?surface=settings&unifiedSettings=1&unifiedProjectsLoading=1")
+  await page.getByRole("tab", { name: "Sessions", exact: true }).click()
+  const row = page
+    .getByRole("listitem")
+    .filter({ has: page.getByRole("switch", { name: "Scan research-notes locally" }) })
+  await expect(row.getByText("Checking…")).toBeVisible()
+  await page.evaluate(() =>
+    window.dispatchEvent(
+      new CustomEvent("fixture:release-unified-projects", { detail: "partial" }),
+    ),
+  )
+  const retry = row.getByRole("button", { name: "Retry", exact: true })
+  await retry.focus()
+  await page.keyboard.press("Enter")
+  await expect(row).toBeFocused()
+  await expect(row.getByText("Checking…")).toBeVisible()
+  await page.evaluate(() => window.dispatchEvent(new Event("fixture:release-unified-projects")))
+  await expect(row.getByText("Sync unavailable")).toBeVisible()
+  await expect(row.getByRole("switch")).toBeFocused()
+})
+
 test("unified Settings offers an explicit Personal choice with no other workspace", async ({
   page,
 }, testInfo) => {

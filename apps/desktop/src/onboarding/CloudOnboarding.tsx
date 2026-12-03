@@ -575,9 +575,11 @@ export function CloudOnboarding({
                 ? value.cloud.localResetAvailable
                   ? "Open Cloud in Settings to reset sign-in on this device."
                   : cloudSignOutBeforeSignIn
-                : value.cloud.authEnabled || value.cloud.status === "browser_failed"
-                  ? cloudStatusMessage(value.cloud.status)
-                  : ""
+                : accessUpdateWaiting
+                  ? "Continue locally, then open Settings to cancel the pending device access update before signing in."
+                  : value.cloud.authEnabled || value.cloud.status === "browser_failed"
+                    ? cloudStatusMessage(value.cloud.status)
+                    : ""
               : "Checking sign-in availability…"}
           </p>
         </CloudHandoff>

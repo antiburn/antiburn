@@ -431,7 +431,7 @@ function AccountSessionFolders({
                       "Antiburn found no sessions eligible for Cloud sync in this folder.")
                     : undefined
             return (
-              <li key={key} data-cloud-folder={actionKey} className={rowClass}>
+              <li key={key} data-cloud-folder={actionKey} className={rowClass} tabIndex={-1}>
                 <div className={identityClass}>
                   <SessionFolderIdentity
                     group={group}
@@ -514,9 +514,21 @@ function AccountSessionFolders({
                       ) : (checkFailed || incomplete) && !discoveryChecking ? (
                         <div className="flex flex-wrap items-center justify-end gap-1 type-footnote text-label-secondary">
                           <span role="status">Could not check folder.</span>
-                          <PushButton onClick={() => void cloud.retryFolderScope()}>
+                          <button
+                            type="button"
+                            className="ui-push-button"
+                            data-folder-retry
+                            onClick={(event) =>
+                              void changeFolderWithFocus(
+                                event.currentTarget,
+                                id,
+                                actionKey,
+                                cloud.retryFolderScope,
+                              )
+                            }
+                          >
                             Retry
-                          </PushButton>
+                          </button>
                         </div>
                       ) : (
                         <span role="status" className="type-footnote text-label-secondary">

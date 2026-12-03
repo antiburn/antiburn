@@ -180,6 +180,8 @@ it("leaves access upgrades to Settings for an incomplete grant", async () => {
   )
   expect(screen.getByRole("heading", { name: "Sign in to Antiburn" })).toBeVisible()
   expect(screen.queryByRole("button", { name: "Cancel access update" })).toBeNull()
+  expect(screen.getByRole("status")).toHaveTextContent("open Settings to cancel")
+  expect(screen.getByRole("button", { name: "Continue locally" })).toBeEnabled()
   act(() => emit({ accessUpdate: null }))
   fireEvent.click(screen.getByRole("button", { name: "Sign in with GitHub" }))
   await waitFor(() => expect(begin).toHaveBeenCalledExactlyOnceWith(undefined))

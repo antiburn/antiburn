@@ -1490,6 +1490,37 @@ impl Fixture {
     }
 }
 
+#[test]
+fn project_discovery_retries_when_folder_access_changes_during_the_scan() {
+    let mut fixture = Fixture::new();
+    let authority = fixture.authority();
+    let changed = std::cell::Cell::new(false);
+    let now = || {
+        if !changed.replace(true) {
+            fixture.store.grant_dir("Documents").unwrap();
+        }
+        tokio::time::Instant::now()
+    };
+    let page = discover_projects(
+        &fixture.store,
+        &mut fixture.cache,
+        (&authority, 0),
+        None,
+        (vec![fixture.source.clone()], false),
+        &|| true,
+        ListingWindow {
+            deadline: tokio::time::Instant::now() + Duration::from_secs(60),
+            now: &now,
+        },
+    )
+    .unwrap();
+    assert!(changed.get());
+    assert!(page.partial && page.retry_same_page);
+    assert!(!page.scan_advanced && page.groups.is_empty() && page.source_roots.is_empty());
+    let retry = fixture.discover(vec![fixture.source.clone()]);
+    assert!(retry.groups.iter().any(|group| group.capture_supported));
+}
+
 /// Use the Settings listing and confirmation before the scheduler fixture saves its policy.
 pub(in crate::cloud) fn confirm_late_folder(
     store: &Store,

@@ -155,6 +155,8 @@ export class SourcesSession {
             : (folderError ?? fallback)
       }
     }
+    // A failed write can still have changed part of the repository policy.
+    if (items.length) this.onFoldersRefreshed?.()
     try {
       await this.readFolders(folderError)
     } catch {

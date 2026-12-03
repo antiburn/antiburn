@@ -481,7 +481,12 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
         return new Promise((resolve) => {
           window.addEventListener(
             "fixture:release-unified-projects",
-            () => resolve(discovery),
+            (event) =>
+              resolve(
+                event instanceof CustomEvent && event.detail === "partial"
+                  ? { ...discovery, groups: discovery.groups.slice(0, 1), partial: true }
+                  : discovery,
+              ),
             {
               once: true,
             },
