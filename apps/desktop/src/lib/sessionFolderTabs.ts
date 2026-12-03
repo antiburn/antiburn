@@ -252,9 +252,15 @@ function sumPerRoot(
 function localTab(sources: SessionFolderSources): SessionsTabFolders {
   // Local rows with a group are native. Ignore WSL and SSH groups at the same path.
   // A repository-wide group lists its other clones in memberPaths. An exact path wins.
+  // When two groups list one member path, a repository-wide group wins, then the lower ID,
+  // so the match does not change with the order of discovery pages.
   const nativeGroups = sources.groups.filter(nativeGroup)
+  const memberOrder = [...nativeGroups].sort(
+    (a, b) =>
+      Number(!!b.repositoryWide) - Number(!!a.repositoryWide) || a.id.localeCompare(b.id),
+  )
   const groupByPath = new Map<string, CloudProjectGroup>()
-  for (const group of nativeGroups)
+  for (const group of memberOrder)
     for (const member of group.memberPaths)
       if (!groupByPath.has(member)) groupByPath.set(member, group)
   for (const group of nativeGroups) groupByPath.set(group.path, group)
@@ -400,7 +406,8 @@ function cloudTab(tab: SessionsTab, sources: SessionFolderSources): SessionsTabF
         suggested.push(groupEntry(group, [], false, distroLabel))
     } else if (
       sources.discoveryComplete &&
-      (group.sessionCount ?? 0) > 0 &&
+      // Hide only a known zero. A blocked folder with an unknown count still needs its reason.
+      group.sessionCount !== 0 &&
       ownerFits(tab, group, sources.login)
     ) {
       cantSync.push({
