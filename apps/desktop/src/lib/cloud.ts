@@ -98,10 +98,14 @@ export function cloudFolderLocalOnlyReason(group: CloudProjectGroup) {
     return "Antiburn can scan Antigravity sessions locally. Cloud sync for Antigravity is unavailable."
   }
 }
-/** Explicit local row choices. An absent choice shows a new group as selected;
- * neither that default nor a legacy upload preference grants content consent.
+/** Explicit local row choices. An absent choice means the group is not selected.
+ * A legacy upload preference does not grant content consent.
  */
 export type CloudProjectChoices = Readonly<Record<string, boolean>>
+/** True only when the user selected the group. Undecided groups stay off. */
+export function cloudGroupSelected(choices: CloudProjectChoices, groupId: string): boolean {
+  return choices[groupId] ?? false
+}
 /** Shorten the exact home prefix for display. Keep raw paths for selections and consent. */
 export function cloudDisplayPath(
   path: string,
@@ -125,7 +129,7 @@ export function selectedCloudProjectPaths(
   return [
     ...new Set(
       groups
-        .filter((group) => choices[group.id] ?? false)
+        .filter((group) => cloudGroupSelected(choices, group.id))
         .flatMap((group) => group.memberPaths),
     ),
   ].sort()

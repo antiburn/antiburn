@@ -5,6 +5,7 @@ import {
   type CloudProjectGroup,
   type CloudWorkspace,
   type DesktopCloudProjectGroup,
+  cloudGroupSelected,
 } from "../lib/cloud"
 import { matchingCloudTeam, sortOnboardingProjectGroups } from "./CloudOnboardingFolders"
 import { startProjectScan, type ProjectPages } from "./cloudProjectPages"
@@ -195,7 +196,7 @@ export class CloudProjectDraft {
       if (this.observer.suggestTeams()) this.suggestTeamFolders(groups, workspaces, snapshot)
     }
     const choices = provisional
-      ? Object.fromEntries(groups.map(({ id }) => [id, this.choices[id] ?? false]))
+      ? Object.fromEntries(groups.map(({ id }) => [id, cloudGroupSelected(this.choices, id)]))
       : cloudProjectChoices(groups, this.confirmedChoices, this.choices)
     const selectionKey = provisional ? "" : this.selectionKey(groups, choices, workspaces ?? [])
     this.observer.replaceProjects(

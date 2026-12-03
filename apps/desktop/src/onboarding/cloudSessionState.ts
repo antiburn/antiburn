@@ -13,6 +13,7 @@ import {
   type CloudWorkspace,
   type DesktopCloudProjectGroup,
   type SyncResult,
+  cloudGroupSelected,
 } from "../lib/cloud"
 import { personalCloudDestination } from "../lib/cloudDestination"
 import { NATIVE_ENVIRONMENT_KEY } from "../lib/presentation/localIdentity"
@@ -705,7 +706,7 @@ export function selectedProjects(
   choices: CloudProjectChoices,
 ): CloudProjectSelection[] {
   const selections = groups
-    .filter((group) => choices[group.id] ?? false)
+    .filter((group) => cloudGroupSelected(choices, group.id))
     .flatMap((group) => supportedProjectSelections(group, sources))
   return [
     ...new Map(selections.map((project) => [JSON.stringify(project), project])).values(),
@@ -730,7 +731,7 @@ export function projectSelectionKey(
       groups.filter((group) => !group.repositoryWide),
       choices,
     ),
-    repositoryGroupIds(groups.filter((group) => choices[group.id] ?? false)).sort(),
+    repositoryGroupIds(groups.filter((group) => cloudGroupSelected(choices, group.id))).sort(),
     selections,
     Object.entries(targets).sort(),
     (workspaces ?? []).map((workspace) => [workspace.id, workspace.kind]).sort(),

@@ -18,6 +18,7 @@ import {
   type CloudProjectChoices,
   type CloudProjectGroup,
   type CloudWorkspace,
+  cloudGroupSelected,
 } from "../lib/cloud"
 
 import { detectPlatform } from "../lib/platform"
@@ -522,7 +523,7 @@ export function CloudProjectFolders({
             const showPicker = !!pickerDestinationId
             const selected =
               edit === undefined
-                ? !!savedDestination || (choices[group.id] ?? false)
+                ? !!savedDestination || cloudGroupSelected(choices, group.id)
                 : edit !== null
             return (
               <div

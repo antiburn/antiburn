@@ -54,6 +54,7 @@ import {
   cloudDisplayPath,
   type CloudOngoingStatus,
   type CloudProjectGroup,
+  cloudGroupSelected,
 } from "../../lib/cloud"
 
 const uploadErrors: Partial<Record<CloudOngoingStatus["status"], string>> = {
@@ -802,7 +803,9 @@ function CloudProjectsAccount({
   const selected = (id: string) =>
     savedTeams(id).length > 0 ||
     session.projectHasSavedPermission(id, undefined, true) ||
-    (hasSavedPolicy ? !!projects?.targets?.[id] : (projects?.choices[id] ?? false))
+    (hasSavedPolicy
+      ? !!projects?.targets?.[id]
+      : !!projects && cloudGroupSelected(projects.choices, id))
   const draftFolders = unifiedFolders
     ? []
     : (projects?.groups.filter(

@@ -4,6 +4,7 @@ import {
   cloudProjectChoices,
   cloudDisplayPath,
   mergeCloudProjectGroups,
+  cloudGroupSelected,
   selectedCloudProjectPaths,
   desktopCloudPort,
   type CloudProjectGroup,
@@ -228,6 +229,8 @@ const allSelected = { studio: true, website: true }
 
 it("leaves undecided project groups out of the selected paths", () => {
   expect(selectedCloudProjectPaths(projects, {})).toEqual([])
+  expect(cloudGroupSelected({}, "unknown-group")).toBe(false)
+  expect(cloudGroupSelected({ studio: true }, "studio")).toBe(true)
 })
 
 it("selects chosen project groups in memory without saving or granting consent", () => {
