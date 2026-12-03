@@ -76,6 +76,25 @@ fn a_later_turn_reads_the_pending_header_and_keeps_unrelated_sources() {
 }
 
 #[test]
+fn unrelated_files_do_not_grow_the_retained_inventory() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    for index in 0..512 {
+        fs::write(root.join(format!("other-{index}")), b"").unwrap();
+    }
+    let mut scan = TreeScan::new(SourceKind::PiJsonl, &root).unwrap();
+    loop {
+        let turn = scan.turn(16, &Limits::default());
+        assert!(turn.visited <= 16);
+        assert!(scan.paths.is_empty());
+        assert!(scan.validate.len() <= 1 && scan.directories.len() <= 1);
+        if turn.complete {
+            break;
+        }
+    }
+}
+
+#[test]
 fn a_changed_directory_cannot_authorize_an_upload_from_the_old_inventory() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -86,7 +105,16 @@ fn a_changed_directory_cannot_authorize_an_upload_from_the_old_inventory() {
     assert_eq!(turn.preview.len(), 1);
     assert!(!turn.complete);
     journal(&root, "2026-11-02T00-00-00Z", SESSION);
+    fs::File::open(&root)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
     let turn = scan.turn(1, &limits);
-    assert!(turn.complete && turn.partial);
-    assert!(scan.reopen(SESSION, &limits).is_err());
+    assert!(!turn.complete);
+    assert!(matches!(scan.reopen(SESSION, &limits), Err(Error::Busy)));
+    while !scan.turn(1, &limits).complete {}
+    assert!(matches!(
+        scan.reopen(SESSION, &limits),
+        Err(Error::SourceChanged)
+    ));
 }

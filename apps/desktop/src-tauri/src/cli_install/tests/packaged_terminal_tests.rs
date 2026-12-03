@@ -38,11 +38,12 @@ fn new_terminal_uses_the_installed_command_after_upgrade_and_repair() {
                 .args([
                     "--noprofile",
                     "-ic",
-                    r#"test "$(command -v "$1")" = "$2" && exec "$1" capabilities --json"#,
+                    r#"test "$(command -v "$1")" = "$2" && /usr/bin/cmp -s "$2" "$3" && exec "$1" capabilities --json"#,
                     "fixture",
                     name,
                 ])
                 .arg(&bin)
+                .arg(cli.payload.as_ref().unwrap().join("antiburn-cli"))
                 .env_clear()
                 .env("HOME", &home)
                 .env("PATH", "")
