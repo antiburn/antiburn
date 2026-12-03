@@ -1,4 +1,4 @@
-use std::ffi::{CStr, OsStr};
+use std::ffi::{CStr, CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -49,9 +49,22 @@ pub(super) fn account_shell() -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
-/// Check supported PATH assignments in startup order without running the shell.
-/// An unsafe file or a script that needs execution leaves the files untouched.
-pub(super) fn ensure_path(home: &Path, shell: &Path, config: Option<&Path>) -> Result<()> {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PathStatus {
+    Ready,
+    Missing,
+    Shadowed,
+}
+
+/// Check command resolution against supported PATH assignments in startup order.
+/// Append the bin directory only if requested and it will be used. Never run startup scripts.
+pub(super) fn check_path(
+    home: &Path,
+    shell: &Path,
+    config: Option<&Path>,
+    command: &Path,
+    configure: bool,
+) -> Result<PathStatus> {
     ensure!(
         shell.is_absolute(),
         "The configured shell path is not absolute"
@@ -98,19 +111,41 @@ pub(super) fn ensure_path(home: &Path, shell: &Path, config: Option<&Path>) -> R
         _ => bail!("Desktop cannot verify PATH for this shell"),
     };
 
+    let name = command.file_name().context("The CLI command has no name")?;
+    let expected = command.canonicalize()?;
+    let resolve = |files: &[PathBuf], append: Option<&Path>| {
+        let path = configured_path(files, home, &bin, block, append)?;
+        command_status(&path, name, &expected)
+    };
+    let mut missing = false;
     let mut edits = Vec::new();
     for (files, destination) in &profiles {
-        if configured_path(files, home, &bin, block, None)?.contains(&bin) {
+        match resolve(files, None)? {
+            PathStatus::Ready => continue,
+            PathStatus::Shadowed => return Ok(PathStatus::Shadowed),
+            PathStatus::Missing => missing = true,
+        }
+        if !configure {
             continue;
         }
-        ensure!(
-            configured_path(files, home, &bin, block, Some(destination))?.contains(&bin),
-            "A later startup setting removes ~/.local/bin after {}",
-            destination.display()
-        );
+        match resolve(files, Some(destination))? {
+            PathStatus::Ready => {}
+            PathStatus::Shadowed => return Ok(PathStatus::Shadowed),
+            PathStatus::Missing => bail!(
+                "A later startup setting removes ~/.local/bin after {}",
+                destination.display()
+            ),
+        }
         if !edits.contains(destination) {
             edits.push(destination.clone());
         }
+    }
+    if edits.is_empty() {
+        return Ok(if missing {
+            PathStatus::Missing
+        } else {
+            PathStatus::Ready
+        });
     }
     for path in &edits {
         append_path_config(path, block).with_context(|| {
@@ -118,12 +153,35 @@ pub(super) fn ensure_path(home: &Path, shell: &Path, config: Option<&Path>) -> R
         })?;
     }
     for (files, _) in &profiles {
-        ensure!(
-            configured_path(files, home, &bin, block, None)?.contains(&bin),
-            "The startup files still do not include ~/.local/bin"
-        );
+        let status = resolve(files, None)?;
+        if status != PathStatus::Ready {
+            return Ok(status);
+        }
     }
-    Ok(())
+    Ok(PathStatus::Ready)
+}
+
+/// Find the first executable in PATH order without running it.
+fn command_status(path: &[PathBuf], name: &OsStr, expected: &Path) -> Result<PathStatus> {
+    for directory in path {
+        let candidate = directory.join(name);
+        match std::fs::metadata(&candidate) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        }
+        let native_path = CString::new(candidate.as_os_str().as_bytes())?;
+        // SAFETY: `native_path` contains a NUL-terminated filesystem path.
+        if unsafe { libc::access(native_path.as_ptr(), libc::X_OK) } == 0 {
+            return Ok(if candidate.canonicalize()? == expected {
+                PathStatus::Ready
+            } else {
+                PathStatus::Shadowed
+            });
+        }
+    }
+    Ok(PathStatus::Missing)
 }
 
 fn configured_path(
@@ -285,6 +343,14 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
+    fn executable(directory: &Path) -> PathBuf {
+        fs::create_dir_all(directory).unwrap();
+        let command = directory.join("antiburn-dev");
+        fs::write(&command, b"synthetic command").unwrap();
+        fs::set_permissions(&command, fs::Permissions::from_mode(0o700)).unwrap();
+        command
+    }
+
     #[test]
     fn repairs_zsh_once_without_replacing_existing_profile() {
         let temp = tempfile::tempdir().unwrap();
@@ -295,12 +361,22 @@ mod tests {
             .join("home with 'quotes'");
         fs::create_dir(&home).unwrap();
         let startup = home.join(".zshrc");
+        let command = executable(&home.join(".local/bin"));
+        let shell = Path::new("/bin/zsh");
         let original = "export PATH=/usr/bin:/bin\n# keep this comment";
         fs::write(&startup, original).unwrap();
         fs::set_permissions(&startup, fs::Permissions::from_mode(0o640)).unwrap();
 
+        assert_eq!(
+            check_path(&home, shell, None, &command, false).unwrap(),
+            PathStatus::Missing
+        );
+        assert_eq!(fs::read_to_string(&startup).unwrap(), original);
         for _ in 0..2 {
-            ensure_path(&home, Path::new("/bin/zsh"), None).unwrap();
+            assert_eq!(
+                check_path(&home, shell, None, &command, true).unwrap(),
+                PathStatus::Ready
+            );
         }
         assert_eq!(
             fs::read_to_string(&startup).unwrap(),
@@ -335,7 +411,10 @@ mod tests {
 
         let configured = "export PATH=\"$HOME/.local/bin:/usr/bin:/bin\"\n";
         fs::write(&startup, configured).unwrap();
-        ensure_path(&home, Path::new("/bin/zsh"), None).unwrap();
+        assert_eq!(
+            check_path(&home, shell, None, &command, true).unwrap(),
+            PathStatus::Ready
+        );
         assert_eq!(fs::read_to_string(&startup).unwrap(), configured);
     }
 
@@ -343,11 +422,12 @@ mod tests {
     fn preserves_simple_fish_settings_and_checks_both_bash_startup_modes() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
+        let command = executable(&home.join(".local/bin"));
         let fish_config = home.join(".config/fish/config.fish");
         fs::create_dir_all(fish_config.parent().unwrap()).unwrap();
         let configured = "set -gx PATH \"$HOME/.local/bin\" $PATH\n";
         fs::write(&fish_config, configured).unwrap();
-        ensure_path(&home, Path::new("/bin/fish"), None).unwrap();
+        check_path(&home, Path::new("/bin/fish"), None, &command, true).unwrap();
         assert_eq!(fs::read_to_string(&fish_config).unwrap(), configured);
 
         fs::write(
@@ -355,7 +435,7 @@ mod tests {
             "export PATH=\"$HOME/.local/bin:$PATH\"\n",
         )
         .unwrap();
-        ensure_path(&home, Path::new("/bin/bash"), None).unwrap();
+        check_path(&home, Path::new("/bin/bash"), None, &command, true).unwrap();
         assert!(!home.join(".bash_profile").exists());
         assert_eq!(
             fs::read_to_string(home.join(".bashrc")).unwrap(),
@@ -367,6 +447,7 @@ mod tests {
     fn refuses_scripts_redirected_files_and_later_zsh_resets_without_writes() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
+        let command = executable(&home.join(".local/bin"));
         let shell = Path::new("/bin/zsh");
         let startup = home.join(".zshrc");
         let login = home.join(".zlogin");
@@ -374,7 +455,7 @@ mod tests {
         let script = "touch \"$HOME/executed\"\n";
         fs::write(&login, reset).unwrap();
         assert!(
-            ensure_path(&home, shell, None)
+            check_path(&home, shell, None, &command, true)
                 .unwrap_err()
                 .to_string()
                 .contains(".zshrc")
@@ -383,14 +464,14 @@ mod tests {
         fs::remove_file(&login).unwrap();
 
         fs::write(&startup, script).unwrap();
-        assert!(ensure_path(&home, shell, None).is_err());
+        assert!(check_path(&home, shell, None, &command, true).is_err());
         assert_eq!(fs::read_to_string(&startup).unwrap(), script);
         assert!(!home.join("executed").exists());
         fs::remove_file(&startup).unwrap();
 
         fs::write(&login, script).unwrap();
         symlink(&login, &startup).unwrap();
-        assert!(ensure_path(&home, shell, None).is_err());
+        assert!(check_path(&home, shell, None, &command, true).is_err());
         assert_eq!(fs::read_to_string(&login).unwrap(), script);
         assert!(fs::symlink_metadata(&startup).unwrap().is_symlink());
         assert!(!home.join("executed").exists());
@@ -400,15 +481,37 @@ mod tests {
     fn refuses_crlf_profiles_without_claiming_path_is_configured() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
+        let command = executable(&home.join(".local/bin"));
         let startup = home.join(".zshrc");
         for contents in [
             "export PATH=\"$HOME/.local/bin\"\r\n",
             "export PATH=/usr/bin:/bin\r\n",
         ] {
             fs::write(&startup, contents).unwrap();
-            let error = ensure_path(&home, Path::new("/bin/zsh"), None).unwrap_err();
+            let error = check_path(&home, Path::new("/bin/zsh"), None, &command, true).unwrap_err();
             assert!(format!("{error:#}").contains("unsupported line endings"));
             assert_eq!(fs::read_to_string(&startup).unwrap(), contents);
+        }
+    }
+
+    #[test]
+    fn an_earlier_command_keeps_its_priority_with_or_without_the_managed_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let command = executable(&home.join(".local/bin"));
+        let existing = executable(&home.join("other"));
+        let startup = home.join(".zshrc");
+        for configured in [
+            "export PATH=\"$HOME/other:/usr/bin:/bin\"\n",
+            "export PATH=\"$HOME/other:$HOME/.local/bin:/usr/bin:/bin\"\n",
+        ] {
+            fs::write(&startup, configured).unwrap();
+            assert_eq!(
+                check_path(&home, Path::new("/bin/zsh"), None, &command, true).unwrap(),
+                PathStatus::Shadowed
+            );
+            assert_eq!(fs::read_to_string(&startup).unwrap(), configured);
+            assert_eq!(fs::read(&existing).unwrap(), b"synthetic command");
         }
     }
 }

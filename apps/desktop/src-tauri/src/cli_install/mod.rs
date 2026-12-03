@@ -5,9 +5,59 @@ mod shell_path;
 use crate::analytics::{self, event::CliOperation};
 pub use antiburn_cli_runtime::{CliInstallState, CliRuntime};
 use antiburn_cli_runtime::{Installation, RuntimeDigestCache, file_name};
+use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use tauri::{Emitter, Manager};
+
+/// The terminal command is separate from the private CLI used by Desktop.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TerminalStatus {
+    pub command: &'static str,
+    pub availability: TerminalAvailability,
+}
+
+/// Closed results from link and shell PATH inspection. No shell scripts run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalAvailability {
+    Ready,
+    LinkUnavailable,
+    LinkConflict,
+    PathMissing,
+    PathUnverified,
+    CommandShadowed,
+}
+
+/// Settings reads runtime and terminal status independently.
+#[derive(Serialize)]
+pub struct SettingsStatus {
+    #[serde(flatten)]
+    install: CliInstallState,
+    terminal: Option<TerminalStatus>,
+}
+
+impl SettingsStatus {
+    fn inspect(
+        app: &tauri::AppHandle,
+        installation: &Installation,
+        diagnostic: Option<String>,
+    ) -> Self {
+        let install = installation.state(diagnostic);
+        let terminal = install
+            .runtime
+            .as_ref()
+            .and_then(|_| terminal_status(app, installation, TerminalCheck::Inspect));
+        Self { install, terminal }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TerminalCheck {
+    Inspect,
+    Startup,
+    Repair,
+}
 
 fn installation(app: &tauri::AppHandle) -> Result<Installation, String> {
     let data = app
@@ -82,90 +132,58 @@ pub(crate) fn runtime_for_test(
         .map_err(|e| e.to_string())
 }
 
-/// Run on the CLI worker. Release skill writes hold the same lock as staging.
-fn reconcile(app: &tauri::AppHandle, startup: bool) -> Result<(CliInstallState, bool), String> {
+/// Run on the CLI worker. Terminal and release skill writes hold the runtime lock.
+fn reconcile(app: &tauri::AppHandle, startup: bool) -> Result<SettingsStatus, String> {
     let mut installation = installation(app)?;
     let Some(sealed_digest) = option_env!("ANTIBURN_CLI_PAYLOAD_SHA256") else {
-        return Ok((
-            installation.state(Some("This Desktop build has no bundled CLI payload. Use `pnpm --filter @antiburn/desktop dev` for a development build.".into())),
-            false,
+        return Ok(SettingsStatus::inspect(
+            app,
+            &installation,
+            Some("This Desktop build has no bundled CLI payload. Use `pnpm --filter @antiburn/desktop dev` for a development build.".into()),
         ));
     };
-    installation.payload = match payload_directory(app) {
-        Ok(directory) => Some(directory),
-        Err(error) => return Ok((installation.state(Some(error)), false)),
+    let payload = match payload_directory(app) {
+        Ok(directory) => directory,
+        Err(error) => return Ok(SettingsStatus::inspect(app, &installation, Some(error))),
     };
+    installation.payload = Some(payload);
     let (_lock, runtime) = match installation.reconcile_for_binding(startup, Some(sealed_digest)) {
         Ok(ready) => ready,
-        Err(error) => return Ok((installation.state(Some(format!("{error:#}"))), false)),
+        Err(error) => {
+            return Ok(SettingsStatus::inspect(
+                app,
+                &installation,
+                Some(format!("{error:#}")),
+            ));
+        }
     };
     #[cfg(target_os = "macos")]
     if crate::local_tools::release_skill::enabled(app) {
         crate::local_tools::release_skill::install(app, &runtime);
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let (diagnostic, terminal_created) = match link_terminal(app, &installation) {
-        Ok(created) => (None, created),
-        Err(error) => (Some(error), false),
+    let mode = if startup {
+        TerminalCheck::Startup
+    } else {
+        TerminalCheck::Repair
     };
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let (diagnostic, terminal_created) = (None, false);
-    Ok((
-        CliInstallState {
+    let terminal = terminal_status(app, &installation, mode);
+    Ok(SettingsStatus {
+        install: CliInstallState {
             runtime: Some(runtime),
-            diagnostic,
+            diagnostic: None,
         },
-        terminal_created,
-    ))
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn link_terminal(app: &tauri::AppHandle, installation: &Installation) -> Result<bool, String> {
-    let Some(name) = terminal_command(
-        cfg!(feature = "distribution"),
-        cfg!(debug_assertions),
-        &app.config().identifier,
-    ) else {
-        return Ok(false);
-    };
-    let path = app
-        .path()
-        .home_dir()
-        .map_err(|e| format!("Cannot locate the home directory for the CLI: {e}"))?
-        .join(".local/bin")
-        .join(name);
-    installation
-        .link_terminal(&path)
-        .map_err(|e| format!("{e:#}"))
+        terminal,
+    })
 }
 
 async fn reconcile_in_background(
     app: &tauri::AppHandle,
     startup: bool,
-) -> Result<CliInstallState, String> {
-    let worker_app = app.clone();
-    let (state, _terminal_created) =
-        tauri::async_runtime::spawn_blocking(move || reconcile(&worker_app, startup))
-            .await
-            .map_err(|e| e.to_string())??;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let state = {
-        let mut state = state;
-        if healthy(&state)
-            && (_terminal_created || !startup)
-            && terminal_command(
-                cfg!(feature = "distribution"),
-                cfg!(debug_assertions),
-                &app.config().identifier,
-            )
-            .is_some()
-            && let Err(error) = configure_shell_path(app).await
-        {
-            state.diagnostic = Some(format!("{error:#}"));
-        }
-        state
-    };
-    Ok(state)
+) -> Result<SettingsStatus, String> {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || reconcile(&app, startup))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 pub fn start(app: &tauri::AppHandle) {
@@ -185,10 +203,10 @@ pub fn start(app: &tauri::AppHandle) {
         });
         match result {
             Ok(state) => {
-                if let Some(error) = &state.diagnostic {
+                if let Some(error) = &state.install.diagnostic {
                     tracing::warn!(event = "cli_installation_unavailable", error = %error);
                 }
-                let _ = app.emit_to("settings", "cli-install:state", state);
+                let _ = app.emit_to("settings", "cli-install:state", &state);
                 crate::local_tools::request_setup(&app);
             }
             Err(error) => {
@@ -212,30 +230,89 @@ fn terminal_command(distribution: bool, debug: bool, identifier: &str) -> Option
     })
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-async fn configure_shell_path(app: &tauri::AppHandle) -> anyhow::Result<()> {
-    let home = app.path().home_dir()?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let shell = std::env::var_os("SHELL")
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-            .or_else(shell_path::account_shell)
-            .ok_or_else(|| anyhow::anyhow!("Cannot identify the shell"))?;
-        let config = match shell.file_name().and_then(std::ffi::OsStr::to_str) {
-            Some("zsh") => std::env::var_os("ZDOTDIR"),
-            Some("fish") => std::env::var_os("XDG_CONFIG_HOME"),
-            _ => None,
-        }
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute());
-        shell_path::ensure_path(&home, &shell, config.as_deref())
-    })
-    .await?
-    .map_err(|error| error.context("Check your shell startup files or add ~/.local/bin to PATH"))
+/// Read the terminal status on a worker after validating the private runtime.
+pub(crate) fn inspect_terminal(app: &tauri::AppHandle) -> Option<TerminalStatus> {
+    terminal_status(app, &installation(app).ok()?, TerminalCheck::Inspect)
 }
 
-fn healthy(state: &CliInstallState) -> bool {
-    state.runtime.is_some() && state.diagnostic.is_none()
+fn terminal_status(
+    app: &tauri::AppHandle,
+    installation: &Installation,
+    mode: TerminalCheck,
+) -> Option<TerminalStatus> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let command = terminal_command(
+            cfg!(feature = "distribution"),
+            cfg!(debug_assertions),
+            &app.config().identifier,
+        )?;
+        let availability = match app.path().home_dir() {
+            Ok(home) => check_terminal(&home, command, installation, mode),
+            Err(_) => TerminalAvailability::LinkUnavailable,
+        };
+        Some(TerminalStatus {
+            command,
+            availability,
+        })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (app, installation, mode);
+        None
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn check_terminal(
+    home: &std::path::Path,
+    name: &str,
+    installation: &Installation,
+    mode: TerminalCheck,
+) -> TerminalAvailability {
+    use antiburn_cli_runtime::TerminalLink;
+    use shell_path::PathStatus;
+
+    let command = home.join(".local/bin").join(name);
+    let created = mode != TerminalCheck::Inspect
+        && installation
+            .link_terminal(&command)
+            .is_ok_and(|created| created);
+    match installation.terminal_link(&command) {
+        Ok(TerminalLink::Managed) => {}
+        Ok(TerminalLink::Conflict) => return TerminalAvailability::LinkConflict,
+        Ok(TerminalLink::Missing) | Err(_) => return TerminalAvailability::LinkUnavailable,
+    }
+    let Some(shell) = std::env::var_os("SHELL")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(shell_path::account_shell)
+    else {
+        return TerminalAvailability::PathUnverified;
+    };
+    let config = match shell.file_name().and_then(std::ffi::OsStr::to_str) {
+        Some("zsh") => std::env::var_os("ZDOTDIR"),
+        Some("fish") => std::env::var_os("XDG_CONFIG_HOME"),
+        _ => None,
+    }
+    .map(PathBuf::from)
+    .filter(|path| path.is_absolute());
+    match shell_path::check_path(
+        home,
+        &shell,
+        config.as_deref(),
+        &command,
+        created || mode == TerminalCheck::Repair,
+    ) {
+        Ok(PathStatus::Ready) => TerminalAvailability::Ready,
+        Ok(PathStatus::Missing) => TerminalAvailability::PathMissing,
+        Ok(PathStatus::Shadowed) => TerminalAvailability::CommandShadowed,
+        Err(_) => TerminalAvailability::PathUnverified,
+    }
+}
+
+fn healthy(state: &SettingsStatus) -> bool {
+    state.install.runtime.is_some() && state.install.diagnostic.is_none()
 }
 
 fn complete<T>(
@@ -248,10 +325,12 @@ fn complete<T>(
 }
 
 #[tauri::command]
-pub async fn get_cli_install_state(app: tauri::AppHandle) -> Result<CliInstallState, String> {
-    tauri::async_runtime::spawn_blocking(move || Ok(installation(&app)?.state(None)))
-        .await
-        .map_err(|e| e.to_string())?
+pub async fn get_cli_install_state(app: tauri::AppHandle) -> Result<SettingsStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(SettingsStatus::inspect(&app, &installation(&app)?, None))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -274,7 +353,7 @@ pub async fn test_cli_installation(app: tauri::AppHandle) -> Result<CliRuntime, 
 }
 
 #[tauri::command]
-pub async fn repair_cli_installation(app: tauri::AppHandle) -> Result<CliInstallState, String> {
+pub async fn repair_cli_installation(app: tauri::AppHandle) -> Result<SettingsStatus, String> {
     let result = async {
         let state = reconcile_in_background(&app, false).await?;
         let _ = app.emit_to("settings", "cli-install:state", &state);

@@ -27,14 +27,14 @@ The debug profile uses `~/.local/bin/antiburn-dev`. Windows has no terminal link
 An existing file, directory, or link to another destination stays in place. The
 private runtime remains available when a terminal link cannot be created.
 
-When Desktop first creates the link, and when you select **Repair**, it checks
-simple PATH assignments for Zsh, Bash, and Fish. It starts with a clean PATH and
-reads startup files in shell order without running them. It appends
-`~/.local/bin` only when it can verify the change, so existing commands keep
-their priority. Desktop leaves redirected files, Windows-style line endings,
-and startup scripts it cannot verify untouched. If a later file such as
-`.zlogin` replaces PATH, add `~/.local/bin` there. Open a new terminal after a PATH
-change.
+Desktop reads simple PATH assignments for Zsh, Bash, and Fish in startup order.
+It starts with a clean PATH and checks which executable comes first without
+running startup scripts. When Desktop first creates the link or you select
+**Repair**, it appends `~/.local/bin` only if the command will resolve to the
+installed CLI. Existing commands keep their priority. Desktop leaves redirected
+files, Windows-style line endings, and scripts it cannot verify untouched.
+To check a new terminal, run `command -v antiburn` or `command -v antiburn-dev`
+and check that it shows the link in `~/.local/bin`.
 
 `antiburn-dev` uses the data directory that owns its installed CLI. It reads the
 debug database and, when built with Cloud, uses the debug Cloud broker. This
@@ -147,22 +147,31 @@ shell startup files, the release skill, or vendor hooks. The terminal command
 Setup runs after CLI startup and explicit CLI Repair. It first tests the validated
 runtime with an empty PATH. A private write-ahead receipt in `cli/tools` owns the
 exact config and generated skill bytes. Healthy startup does not rewrite them.
-Interrupted writes can resume only from recorded bytes. Unknown, modified,
-removed, redirected, or differently selected files remain untouched and block
-setup. Keep those files for review; undo a conflicting local edit only if it is
-unwanted, then use CLI Repair or relaunch. Do not delete ownership receipts to
-force installation. Native metadata-preserving publication is currently supported
-only on macOS.
+Interrupted writes can resume from recorded bytes. After a reset removes the
+receipt, Desktop recovers the skill only if the selected profile contains the
+exact generated `SKILL.md` in its own directory. A surviving config must also
+match. Setup recreates the receipt and any missing config under the setup lock.
+It leaves the matching skill file in place and verifies both files before
+reporting the skill installed.
 
-`get_local_tools_status` is a read-only debug-window command.
+Unknown files, edited files, and symlinks block recovery. With a receipt in
+place, setup also preserves removed files and the saved profile selection.
+Review conflicting files before you use **Repair** or relaunch. Do not delete
+ownership receipts to force installation. Publication that preserves file
+metadata is currently supported only on macOS.
+
+`get_local_tools_status` is a read-only command for debug setup.
 `local-tools:changed` carries the same `{revision, phase, cliInstalled, cliTested,
-skillInstalled, reason}` snapshot. `phase` is `pending`, `ready`, `unavailable`,
+skillInstalled, terminal, reason}` snapshot. `phase` is `pending`, `ready`, `unavailable`,
 or `failed`. The additional `revision` is monotonic within the app process. Clients
 discard query responses and events below their latest revision. A query rechecks
 its revision after filesystem inspection; queued setup stays pending until the
-last attempt finishes. `ready` means that the CLI passed its bounded capability test and the
-generated skill is installed. Status reads recheck owned files and the tested
-runtime digest. They do not install, repair, or invoke checks.
+last attempt finishes. `ready` means that the CLI passed its bounded capability
+test and the generated skill is installed. These results are available
+separately. `terminal` contains `{command, availability}` for a supported
+command after the CLI passes its test. It does not change `phase`. Status reads
+recheck the tested runtime digest, terminal command, and files in a ready setup.
+They do not install, repair, or invoke checks.
 
 Installed files do not prove that OpenCode selected or loaded the skill. Skill
 discovery, permissions, conflicting project skill IDs, and a real session call
@@ -213,16 +222,19 @@ background installation is pending. Call it off the UI thread. `CliRuntime` has:
 
 JSON uses camelCase (`deliveryProtocols`). Only the Settings window has these IPC
 permissions: `get_cli_install_state`, `test_cli_installation`, and
-`repair_cli_installation`. The state contains only `runtime` and an actionable
-local `diagnostic`. There is no terminal installation/removal IPC or capability.
+`repair_cli_installation`. State contains `runtime`, its local `diagnostic`, and
+the independent `terminal` status. The terminal status is null when the profile
+has no managed command or the runtime is unavailable. There is no separate
+terminal installation or removal IPC.
 Startup emits `cli-install:state` to Settings after reconciliation.
 
-Settings → CLI is available in release and debug builds. It shows the internal purpose and a green Installed status beside the
-runtime name. Technical details contains Test, Repair, copyable location and
-technical diagnostics. Test results appear separately from Installed. Settings
-contains no terminal setup instructions, export status or Remove action.
-Repair reports success or failure beside the button. If Repair fails, Technical
-details opens to show the diagnostic, even if you closed it during Repair.
+Settings → CLI shows **CLI installed** beside the verified runtime. The managed
+terminal command and the debug OpenCode skill report their own status. An
+unverified PATH, conflicting terminal command, or skill problem does not remove
+the CLI badge. **Technical details** contains **Test**, **Repair**, the copyable
+location, and runtime diagnostics. Test results appear separately from the
+installation badge. If runtime repair fails, **Technical details** opens to show
+the diagnostic.
 
 Test CLI runs only the receipt-validated absolute executable with
 `capabilities --json`, null stdin and an empty PATH. It holds the installation
@@ -343,9 +355,11 @@ After staging the native CLI payload, run the macOS skill test:
 cargo nextest run --manifest-path apps/desktop/src-tauri/Cargo.toml --lib --run-ignored only -E 'test(packaged_debug_skill)'
 ```
 
-The test installs the debug skill in a temporary OpenCode profile. It removes the
-installed CLI entry point, repairs it, then runs the skill's local search and get
-examples with an empty PATH. Both commands use a synthetic session.
+The test stages the packaged runtime and installs the debug skill in a temporary
+OpenCode profile. It removes only the temporary Desktop data and repeats startup
+setup, with the skill and terminal link still present. It checks that the CLI
+runs, the skill file stays in place, and the skill's local search and get
+examples work with an empty PATH. Both commands use a synthetic session.
 
 To test a POSIX terminal upgrade, stage a different native CLI payload in a
 second directory with `node scripts/build-cli-sidecar.mjs --target <triple> --output

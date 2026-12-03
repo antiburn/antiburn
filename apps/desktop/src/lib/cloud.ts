@@ -5,6 +5,7 @@ import { invoke } from "@tauri-apps/api/core"
 import { appInfo, hasShell } from "./ipc"
 import { listen } from "./tauriEvents"
 import type { LocalToolsStatus } from "./ipcPayloads"
+import { desktopLocalTools } from "./localToolsIpc"
 
 /** Closed desktop auth states. A signed-in account still needs content consent. */
 export type CloudStatus =
@@ -614,21 +615,5 @@ export const desktopCloudPort: CloudPort = {
       ...(expectedGrant && { expectedGrant }),
     }),
   signOut: () => cloudCommand("cloud_sign_out"),
-  localTools: {
-    read: async () =>
-      hasShell()
-        ? invoke<LocalToolsStatus>("get_local_tools_status")
-        : {
-            revision: 0,
-            phase: "unavailable",
-            cliInstalled: false,
-            cliTested: false,
-            skillInstalled: false,
-            reason: null,
-          },
-    watch: async (listener) =>
-      hasShell()
-        ? listen<LocalToolsStatus>("local-tools:changed", (event) => listener(event.payload))
-        : () => {},
-  },
+  localTools: desktopLocalTools,
 }

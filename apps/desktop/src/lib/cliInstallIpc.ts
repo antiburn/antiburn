@@ -1,5 +1,6 @@
 import { listen } from "./tauriEvents"
 import { invoke, isTauri } from "@tauri-apps/api/core"
+import type { TerminalStatus } from "./ipcPayloads"
 
 export interface CliRuntime {
   executable: string
@@ -10,7 +11,9 @@ export interface CliRuntime {
 
 export interface CliInstallState {
   runtime: CliRuntime | null
+  /** Diagnostics for the private runtime. */
   diagnostic: string | null
+  terminal: TerminalStatus | null
 }
 
 export function getCliInstallState(): Promise<CliInstallState> {

@@ -160,9 +160,9 @@ impl Installation {
         Ok(())
     }
 
-    /// Publish only absent files or bytes covered by the active/pending receipt.
-    /// Write-ahead bytes permit retry after interruption without taking ownership
-    /// of user edits. Existing unknown skill directories remain untouched.
+    /// Publish absent files and replace only receipt-owned bytes. If reset removed
+    /// the receipt, recover exact generated files for this binding without
+    /// replacing them. The write-ahead receipt permits retry after interruption.
     /// Success requires the published receipt and files to pass status inspection.
     pub(super) fn reconcile(&self, runtime: &CliRuntime) -> Result<()> {
         self.check_binding(runtime)?;
@@ -170,18 +170,32 @@ impl Installation {
         let _lock = transaction::Lock::acquire(&tools).map_err(|_| Reason::SetupUnavailable)?;
         let config_path = tools.join("config.json");
         let skill_path = self.skill_directory().join("SKILL.md");
+        let skills = self.profile.join("skills");
+        if present(&skills)? {
+            checked_directory(&skills)?;
+        }
         let config = self.config()?;
         let skill = self.skill(runtime)?;
         let current_config = read_optional(&config_path)?;
         let current_skill = read_optional(&skill_path)?;
-        if present(&self.profile.join("skills/antiburn-debug.md"))? {
+        if present(&skills.join("antiburn-debug.md"))? {
             return Err(Reason::OwnershipConflict);
         }
         let saved = self.receipt()?;
         let (mut receipt, mut receipt_bytes) = if let Some((receipt, bytes)) = saved {
             (receipt, Some(bytes))
         } else {
-            if current_config.is_some() || present(&self.skill_directory())? {
+            if current_skill.as_deref() == Some(skill.as_slice()) {
+                if current_config
+                    .as_ref()
+                    .is_some_and(|current| current != &config)
+                    || fs::read_dir(self.skill_directory())
+                        .map_err(|_| Reason::ProfileUnavailable)?
+                        .any(|entry| !entry.is_ok_and(|entry| entry.file_name() == "SKILL.md"))
+                {
+                    return Err(Reason::OwnershipConflict);
+                }
+            } else if current_config.is_some() || present(&self.skill_directory())? {
                 return Err(Reason::OwnershipConflict);
             }
             (
@@ -191,11 +205,11 @@ impl Installation {
                     profile: self.profile.clone(),
                     config: FileReceipt {
                         active: None,
-                        pending: None,
+                        pending: current_config.clone(),
                     },
                     skill: FileReceipt {
                         active: None,
-                        pending: None,
+                        pending: current_skill.clone(),
                     },
                 },
                 None,
@@ -217,7 +231,7 @@ impl Installation {
             .skill
             .prepare_replacement(current_skill.as_deref(), skill.clone());
         save(&tools.join("receipt.json"), &receipt, &mut receipt_bytes)?;
-        ensure_directory(&self.profile.join("skills"))?;
+        ensure_directory(&skills)?;
         ensure_directory(&self.skill_directory())?;
         for (path, current, proposed) in [
             (&config_path, current_config.as_deref(), config.as_slice()),
@@ -225,6 +239,9 @@ impl Installation {
         ] {
             if current != Some(proposed) {
                 publish(path, current, proposed)?;
+            }
+            if read_optional(path)?.as_deref() != Some(proposed) {
+                return Err(Reason::OwnedFileChanged);
             }
         }
         receipt.config = FileReceipt {

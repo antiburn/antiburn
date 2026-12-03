@@ -6,6 +6,8 @@ mod shell_profile;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(unix)]
+pub use lifecycle::TerminalLink;
 pub use lifecycle::{
     CliInstallState, CliRuntime, Installation, Manifest, RuntimeDigestCache, file_name,
     validate_directory_ancestors, validate_owned_file,

@@ -803,7 +803,7 @@ Saved bytes and operator recovery remain governed by the [capture contract](capt
 ### Local tools status
 
 Completion reads `get_local_tools_status` and observes `local-tools:changed`.
-Both carry `{revision, phase, cliInstalled, cliTested, skillInstalled, reason}`. The phases
+Both carry `{revision, phase, cliInstalled, cliTested, skillInstalled, terminal, reason}`. The phases
 are `pending`, `ready`, `unavailable`, and `failed`. Tool status is separate from
 Cloud authentication, folder discovery, and upload consent. Pending or failed tool
 setup does not block these paths or **Done**.
@@ -817,9 +817,10 @@ and removes its listener. Tool setup can settle from events without a refresh
 control or polling.
 
 **Local tools ready** means the CLI passed its capability test and the generated
-skill and bound config match their ownership receipts. It does not prove host
-skill discovery, vendor callbacks, or native integration delivery. Failed setup
-points to **Repair** in Settings → CLI. That existing action retries debug tool
+skill and bound config match their ownership receipts. The CLI and skill
+results can differ. Terminal availability is separate from both. These results
+do not prove host skill discovery, vendor callbacks, or integration delivery.
+Settings → CLI shows the next step for each issue. **Repair** retries debug
 setup while preserving ownership checks. Read-only status calls do not install
 or repair tools. See the [CLI contract](../cli-installation.md#debug-cli-and-skill)
 for profile and platform limits.

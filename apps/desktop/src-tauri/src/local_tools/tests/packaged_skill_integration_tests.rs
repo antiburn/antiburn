@@ -1,11 +1,15 @@
 use super::*;
 use rusqlite::Connection;
 use serde_json::Value;
-use std::{fs, os::unix::fs::DirBuilderExt, process::Command};
+use std::{
+    fs,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
+    process::Command,
+};
 
-#[test]
+#[tokio::test]
 #[ignore = "Stage a native CLI with scripts/build-cli-sidecar.mjs first"]
-fn packaged_debug_skill_finds_and_reads_a_local_session_after_repair() {
+async fn packaged_debug_skill_finds_and_reads_a_local_session_after_reset() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().canonicalize().unwrap();
     let data = home.join(DEBUG_IDENTIFIER);
@@ -20,14 +24,56 @@ fn packaged_debug_skill_finds_and_reads_a_local_session_after_repair() {
         target: antiburn_cli_runtime::TARGET.into(),
     };
     let tools = Installation { data, profile };
-    cli.reconcile_at_startup().unwrap();
-    tools.reconcile(&cli.resolve().unwrap()).unwrap();
+    let payload = cli.payload.as_ref().unwrap();
+    let manifest: antiburn_cli_runtime::Manifest =
+        serde_json::from_slice(&fs::read(payload.join("manifest.json")).unwrap()).unwrap();
+    let terminal = home.join(".local/bin/antiburn-dev");
+    let launch = || async {
+        let (_lock, runtime) = cli
+            .reconcile_for_binding(true, Some(&manifest.sha256))
+            .unwrap();
+        cli.link_terminal(&terminal).unwrap();
+        crate::cli_install::probe::test(&runtime).await.unwrap();
+        tools.reconcile(&runtime).unwrap();
+        tools.inspect(&runtime).unwrap();
+    };
+    launch().await;
     let path = tools.skill_directory().join("SKILL.md");
+    let original = fs::metadata(&path).unwrap();
     let skill = fs::read_to_string(&path).unwrap();
-    fs::remove_file(cli.resolve().unwrap().executable).unwrap();
-    cli.reconcile().unwrap();
-    tools.reconcile(&cli.resolve().unwrap()).unwrap();
-    assert_eq!(fs::read_to_string(path).unwrap(), skill);
+
+    // Model Desktop reset in this temporary home. The OpenCode profile and
+    // terminal link are outside app data and survive.
+    fs::remove_dir_all(&tools.data).unwrap();
+    assert!(!terminal.exists());
+    assert!(fs::symlink_metadata(&terminal).unwrap().is_symlink());
+    launch().await;
+    assert_eq!(fs::read_to_string(&path).unwrap(), skill);
+    assert_eq!(fs::metadata(&path).unwrap().ino(), original.ino());
+    assert_eq!(
+        fs::metadata(&path).unwrap().modified().unwrap(),
+        original.modified().unwrap()
+    );
+    let output = Command::new("/bin/zsh")
+        .args([
+            "-fc",
+            r#"test "$(command -v antiburn-dev)" = "$1" && exec antiburn-dev capabilities --json"#,
+            "fixture",
+        ])
+        .arg(&terminal)
+        .env_clear()
+        .env("HOME", &home)
+        .env("ZDOTDIR", &home)
+        .env("PATH", terminal.parent().unwrap())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let capabilities: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(capabilities["version"], manifest.version);
+    assert_eq!(
+        capabilities["delivery_protocols"],
+        serde_json::json!(manifest.delivery_protocols)
+    );
 
     let source = home.join("example-session.jsonl");
     fs::write(&source, concat!(

@@ -15,6 +15,8 @@ import { PushButton } from "../../components/ui/PushButton"
 import { Pane } from "../../components/ui/Pane"
 import { writeClipboardText } from "../../lib/clipboard"
 import { createExternalStore } from "../../lib/externalStore"
+import type { LocalToolsStatus, TerminalStatus } from "../../lib/ipcPayloads"
+import { desktopLocalTools } from "../../lib/localToolsIpc"
 import {
   getCliInstallState,
   onCliInstallState,
@@ -37,6 +39,54 @@ const cliStore = createExternalStore<{ state: CliInstallState | null; error: str
   },
 })
 
+const skillStore = createExternalStore<{ status: LocalToolsStatus | null; error: boolean }>({
+  initial: { status: null, error: false },
+  resetOnStop: true,
+  subscribe: (set) => desktopLocalTools.watch((status) => set({ status, error: false })),
+  load: async () => {
+    try {
+      return { status: await desktopLocalTools.read(), error: false }
+    } catch {
+      return { status: null, error: true }
+    }
+  },
+})
+
+function skillMessage(status: LocalToolsStatus | null) {
+  if (!status || status.phase === "unavailable") return null
+  if (status.skillInstalled) return "OpenCode skill installed"
+  if (status.phase === "pending") return "Checking OpenCode skill…"
+  if (!status.cliTested) return "OpenCode skill setup needs a working CLI. Select Repair."
+  switch (status.reason) {
+    case "profile_unavailable":
+      return "OpenCode profile unavailable. Check that the selected profile exists and can be read, then select Repair."
+    case "profile_changed":
+      return "The skill is bound to another OpenCode profile. Switch back to that profile, then select Repair."
+    case "ownership_conflict":
+    case "owned_file_changed":
+      return "OpenCode skill setup found a conflict. Review the debug skill and CLI config files before using Repair."
+    default:
+      return "Couldn’t set up the OpenCode skill. Select Repair to retry."
+  }
+}
+
+function terminalMessage({ command, availability }: TerminalStatus) {
+  switch (availability) {
+    case "ready":
+      return `Terminal command configured: ${command}`
+    case "link_unavailable":
+      return "Terminal link unavailable. Select Repair to retry."
+    case "link_conflict":
+      return `Another command uses ~/.local/bin/${command}. Resolve that conflict before using Repair.`
+    case "path_missing":
+      return "Terminal PATH is missing ~/.local/bin. Select Repair, then open a new terminal."
+    case "path_unverified":
+      return `Open a new terminal and run command -v ${command}. Look for ~/.local/bin/${command}.`
+    case "command_shadowed":
+      return `Another ${command} command comes first in PATH. Use ~/.local/bin/${command} to run this one.`
+  }
+}
+
 type TestResult = { key: string; sha256: string; error: string | null }
 type Completion = { key: string; message: string; failed?: boolean }
 
@@ -46,6 +96,10 @@ function statusKey(state: CliInstallState | null, error: string | null) {
 
 export function CliSection() {
   const { state, error } = useSyncExternalStore(cliStore.subscribe, cliStore.getSnapshot)
+  const { status: skill, error: skillError } = useSyncExternalStore(
+    skillStore.subscribe,
+    skillStore.getSnapshot,
+  )
   const [busy, setBusy] = useState<"test" | "repair" | "copy" | null>(null)
   const technicalDetails = useRef<HTMLDivElement>(null)
   const operationPending = useRef(false)
@@ -77,6 +131,15 @@ export function CliSection() {
     testResult?.key === key && testResult.sha256 === state?.runtime?.sha256 ? testResult : null
   const detail = error || state?.diagnostic || result?.error
   const needsRepair = Boolean(error || state?.diagnostic || (state && !state.runtime))
+  const terminal = state?.terminal
+  const skillStatus = skillError
+    ? "Couldn’t check the OpenCode skill. Reopen CLI settings to try again."
+    : skillMessage(skill)
+  const showRepair =
+    needsRepair ||
+    skill?.phase === "failed" ||
+    terminal?.availability === "link_unavailable" ||
+    terminal?.availability === "path_missing"
   const StatusIcon = needsRepair ? TriangleAlert : Circle
   const status =
     busy === "test"
@@ -209,22 +272,34 @@ export function CliSection() {
                   className="inline-flex items-center rounded-control border border-system-green/25 bg-system-green/10 px-2 type-caption font-medium! text-system-green"
                   role="status"
                 >
-                  Installed
+                  CLI installed
                 </span>
               )}
             </span>
           }
           description="Managed automatically by antiburn."
         >
-          {(needsRepair || !state) && (
+          {skillStatus && (
+            <p role="status" className="mt-2 type-footnote text-label-secondary">
+              {skillStatus}
+            </p>
+          )}
+          {terminal && (
+            <p role="status" className="mt-2 type-footnote text-label-secondary">
+              {terminalMessage(terminal)}
+            </p>
+          )}
+          {(needsRepair || !state || (showRepair && !detailsOpen)) && (
             <div className="mt-2 flex flex-wrap items-center gap-2">
-              <p role="status" className={`type-body flex items-center gap-2 ${statusTone}`}>
-                <StatusIcon size={14} className="shrink-0" aria-hidden="true" />
-                {result && !result.error && state?.diagnostic
-                  ? "Installation needs attention. Open technical details for troubleshooting."
-                  : status}
-              </p>
-              {needsRepair && !detailsOpen && (
+              {(needsRepair || !state) && (
+                <p role="status" className={`type-body flex items-center gap-2 ${statusTone}`}>
+                  <StatusIcon size={14} className="shrink-0" aria-hidden="true" />
+                  {result && !result.error && state?.diagnostic
+                    ? "Installation needs attention. Open technical details for troubleshooting."
+                    : status}
+                </p>
+              )}
+              {showRepair && !detailsOpen && (
                 <PushButton
                   className="min-w-28"
                   disabled={busy !== null}
