@@ -52,7 +52,7 @@ pub enum Command {
 /// Search terms, optional filters, paging, and result limit supplied on the command line.
 #[derive(Debug, Args)]
 pub struct SearchArgs {
-    /// Optional literal substring to match, ignoring ASCII case. Empty matches any session.
+    /// Optional literal substring to match, ignoring ASCII case. Omit the query to match any session.
     #[arg(value_parser = parse_search_query)]
     pub(crate) query: Option<String>,
     /// Maximum results (1 to 100).
