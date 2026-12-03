@@ -822,9 +822,11 @@ fn reads_a_document_at_the_wire_size_limit() {
 
 #[test]
 fn displays_document_status_and_escapes_text() {
-    let mut body = document(SESSION, "Synthetic reply.\x1b[2J");
+    let title = "Cafe\u{301} ❤️ 👩‍💻 'reply' \"quoted\" \\n\nnext";
+    let escaped = r#"Café ❤️ 👩‍💻 'reply' \"quoted\" \\n\nnext"#;
+    let mut body = document(SESSION, &format!("{title}\x1b[2J"));
     body["environment_key"] = json!("synthetic-cloud-environment");
-    body["title"] = json!("Synthetic title\nsecond line");
+    body["title"] = json!(title);
     body["document"]["header"]["title"] = json!("Recorded title");
     body["document"]["coverage"]["source"] = json!("partial");
     let (origin, server) = serve(http("200 OK", &body.to_string()));
@@ -836,7 +838,7 @@ fn displays_document_status_and_escapes_text() {
     );
     assert!(output.status.success(), "{:?}", output.stderr);
     let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.starts_with("Synthetic title\\nsecond line\n"));
+    assert!(text.starts_with(&format!("{escaped}\n")));
     assert!(text.contains(&format!("Session {SESSION} (cloud)")));
     assert!(text.contains("Agent: claude-code"));
     assert!(!text.contains("Environment:"));
@@ -844,7 +846,7 @@ fn displays_document_status_and_escapes_text() {
     assert!(text.contains("Cloud returned an older publication."));
     assert!(text.contains("Source coverage: partial"));
     assert!(text.contains("Document projection is partial."));
-    assert!(text.contains("Assistant: \"Synthetic reply.\\u{1b}[2J\""));
+    assert!(text.contains(&format!("Assistant: \"{escaped}\\u{{1b}}[2J\"")));
     assert!(!text.contains('\x1b'));
     assert_cloud_request(
         server,
@@ -1105,6 +1107,37 @@ fn readable_workspaces_uses_the_broker_and_preserves_paging_metadata() {
         ),
         first
     );
+}
+
+#[test]
+fn empty_workspace_summary_distinguishes_an_empty_page_from_an_empty_list() {
+    for (previous, total, after, expected) in [
+        (None, "0", false, "No readable workspaces."),
+        (Some("prev"), "7", true, "No workspaces on this page."),
+        (None, "7", false, "No workspaces on this page."),
+        (None, "0", true, "No workspaces on this page."),
+    ] {
+        let page = json!({"items": [], "page": {"size":10,"next_cursor":null,"previous_cursor":previous,"total_count":total}});
+        let (origin, server) = serve(http("200 OK", &page.to_string()));
+        let fixture = Fixture::new(&origin);
+        let mut command = fixture.command();
+        command.args(["workspaces", "--include-total"]);
+        let target = if after {
+            command.args(["--after", "last"]);
+            "/v1/me/workspaces?page%5Bsize%5D=10&page%5Bafter%5D=last&include_total=true"
+        } else {
+            "/v1/me/workspaces?page%5Bsize%5D=10&include_total=true"
+        };
+        let output = fixture.run_connected(&mut command);
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(text.lines().next(), Some(expected));
+        assert!(text.contains(&format!("Total: {total}")));
+        if let Some(cursor) = previous {
+            assert!(text.contains(&format!("Previous cursor: {cursor}")));
+        }
+        assert_cloud_request(server, target);
+    }
 }
 
 #[test]

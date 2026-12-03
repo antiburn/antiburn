@@ -11,6 +11,7 @@ use crate::{
     config::Config,
     document::SessionDocument,
     search::{self, SearchSession},
+    terminal::safe_text,
 };
 
 /// A result carries each source identity separately. Only a confirmed match has both.
@@ -39,7 +40,7 @@ impl SessionMatch {
         let _ = writeln!(
             text,
             "{}",
-            terminal.title(safe_text(local_title.unwrap_or("Untitled session")))
+            terminal.title(local_title.unwrap_or("Untitled session"))
         );
         if let Some(local) = &self.local {
             let id = &local.identity;
@@ -329,17 +330,4 @@ async fn cloud_client(config: &Config) -> Result<cloud::CloudClient, String> {
     cloud::CloudClient::connect(config)
         .await?
         .ok_or_else(|| cloud::SIGNED_OUT.to_string())
-}
-
-/// Render untrusted metadata on one terminal line without control codes.
-pub(super) fn safe_text(value: &str) -> String {
-    let mut text = String::with_capacity(value.len());
-    for character in value.chars() {
-        if super::document::terminal_control(character) {
-            text.extend(character.escape_debug());
-        } else {
-            text.push(character);
-        }
-    }
-    text
 }

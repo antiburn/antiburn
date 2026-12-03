@@ -1,5 +1,6 @@
 //! Versioned session document shared by local reads and the Cloud client.
 
+use crate::terminal::{safe_text, terminal_control};
 use std::io::{self, Write};
 
 #[cfg(feature = "cloud")]
@@ -415,25 +416,21 @@ impl SessionDocument {
             .as_ref()
             .map_or(header.title.as_deref(), Option::as_deref)
             .unwrap_or("Untitled session");
-        writeln!(
-            output,
-            "{}",
-            terminal.title(crate::sessions::safe_text(title))
-        )?;
+        writeln!(output, "{}", terminal.title(title))?;
         write!(output, "{} ", terminal.label("Session"))?;
-        write_escaped_text(output, &self.session_id)?;
+        write!(output, "{}", safe_text(&self.session_id))?;
         writeln!(output, " ({})", self.source.label())?;
         output.write_all(b"Agent: ")?;
-        write_escaped_text(output, &header.agent.name)?;
+        write!(output, "{}", safe_text(&header.agent.name))?;
         output.write_all(b"\n")?;
         if let Some(workspace) = &self.workspace_id {
             write!(output, "Workspace: ")?;
-            write_escaped_text(output, workspace)?;
+            write!(output, "{}", safe_text(workspace))?;
             writeln!(output)?;
         }
         if let Some(environment) = &self.environment_key {
             output.write_all(b"Environment: ")?;
-            write_escaped_text(output, environment)?;
+            write!(output, "{}", safe_text(environment))?;
             output.write_all(b"\n")?;
         }
         if self.stale == Some(true) {
@@ -466,12 +463,12 @@ impl SessionDocument {
                 if matches!(part.kind.as_str(), "text" | "refusal")
                     && let Some(text) = &part.text
                 {
-                    write_escaped_text(output, &message.id)?;
+                    write!(output, "{}", safe_text(&message.id))?;
                     output.write_all(b" / ")?;
-                    write_escaped_text(output, &part.id)?;
+                    write!(output, "{}", safe_text(&part.id))?;
                     writeln!(output)?;
                     write!(output, "{role}: \"")?;
-                    write_escaped_text(output, text)?;
+                    write!(output, "{}", safe_text(text))?;
                     output.write_all(b"\"\n")?;
                 } else {
                     omitted_parts = true;
@@ -483,17 +480,6 @@ impl SessionDocument {
         }
         Ok(())
     }
-}
-
-/// Keep debug escaping for terminal safety, but leave apostrophes literal.
-fn write_escaped_text(output: &mut impl Write, text: &str) -> io::Result<()> {
-    for (index, segment) in text.split('\'').enumerate() {
-        if index != 0 {
-            output.write_all(b"'")?;
-        }
-        write!(output, "{}", segment.escape_debug())?;
-    }
-    Ok(())
 }
 
 struct DocumentBytes(Vec<u8>);
@@ -513,14 +499,6 @@ impl Write for DocumentBytes {
 }
 
 struct SafeJson;
-
-pub(super) fn terminal_control(character: char) -> bool {
-    character.is_control()
-        || matches!(
-            character,
-            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-        )
-}
 
 impl serde_json::ser::Formatter for SafeJson {
     fn write_string_fragment<W: Write + ?Sized>(
