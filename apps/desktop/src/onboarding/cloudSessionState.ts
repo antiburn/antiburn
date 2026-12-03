@@ -39,6 +39,8 @@ export interface CloudViewSnapshot {
   busy: boolean
   /** Pause is the only Cloud change allowed while the backfill request waits. */
   canPauseBackfill?: boolean
+  /** Workspace and account for the pending manual upload retry. */
+  retryingUpload?: CloudDestinationBinding | null
   error: string | null
   /** The current error came from an account read or watch, not a user action. */
   accountReadFailed?: boolean

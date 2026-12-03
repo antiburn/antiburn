@@ -274,32 +274,25 @@ function CloudSettingsLoading({
 function RetryUploadButton({
   label,
   busy,
+  retrying,
   foldersId,
   retry,
 }: {
   label: string
   busy: boolean
+  retrying: boolean
   foldersId: string
   retry: () => Promise<void>
 }) {
-  const [retrying, setRetrying] = useState(false)
   return (
     <button
       type="button"
       className="ui-push-button min-h-8 aria-disabled:opacity-50"
       aria-label={label}
-      aria-disabled={busy || retrying || undefined}
+      aria-disabled={busy || undefined}
       aria-busy={retrying || undefined}
       onClick={(event) => {
-        if (busy || retrying) return
-        void changeFolderWithFocus(event.currentTarget, foldersId, undefined, async () => {
-          setRetrying(true)
-          try {
-            await retry()
-          } finally {
-            setRetrying(false)
-          }
-        })
+        if (!busy) void changeFolderWithFocus(event.currentTarget, foldersId, undefined, retry)
       }}
     >
       {retrying ? "Retrying uploads…" : "Retry saved uploads"}
@@ -617,7 +610,7 @@ function CloudProjectsAccount({
   const storageUnknown = cloudUploadStatusUnknown(policy)
   const starting = value.sync.status === "starting"
   const syncPending = starting || !!syncPhase
-  const syncActionBusy = value.busy || syncPending
+  const syncActionBusy = value.busy || syncPending || !!value.retryingUpload
   if (!identity || value.cloud.status !== "signed_in") return null
   const accountId = identity.id
   if (!personalCloudDestination(value.cloud.destination ?? null)) {
@@ -871,34 +864,37 @@ function CloudProjectsAccount({
       destinationPolicy.storageKnown &&
       !destinationPolicy.paused,
   )
-  const activePolicies = progressPolicies.filter(
-    (policy) =>
-      value.deviceUploadEnabled === true &&
-      policy.status !== "offline" &&
-      syncActivityReported(policy),
+  const workingPolicies = progressPolicies.filter(
+    (policy) => value.deviceUploadEnabled === true && syncActivityReported(policy),
   )
+  const activePolicies = workingPolicies.filter(({ status }) => status !== "offline")
   const foundForSavedRule = (destinationId: string | undefined, groupId: string) => {
     if (!destinationId || projects?.scopeInvalid) return undefined
     const snapshot = progressPolicies.find((policy) => policy.destinationId === destinationId)
     return snapshot && currentFolderFound(snapshot)?.[groupId]
   }
-  const unverifiedTeamWorking =
+  const unverifiedTeamActivity =
     value.deviceUploadEnabled === true &&
     !projects?.workspaces &&
     !projects?.error &&
-    !projects?.refreshError &&
-    savedTeamPolicies.some(
-      ([, policy]) =>
-        policy.storageKnown &&
-        !policy.paused &&
-        policy.status !== "offline" &&
-        (policy.fullSyncInProgress ||
-          policy.backgroundSyncInProgress ||
-          policy.backfillInProgress),
-    )
+    !projects?.refreshError
+      ? savedTeamPolicies.filter(
+          ([, policy]) =>
+            policy.storageKnown &&
+            !policy.paused &&
+            (policy.fullSyncInProgress ||
+              policy.backgroundSyncInProgress ||
+              policy.backfillInProgress),
+        )
+      : []
+  const unverifiedTeamWorking = unverifiedTeamActivity.length > 0
+  const unverifiedTeamOnline = unverifiedTeamActivity.some(
+    ([, { status }]) => status !== "offline",
+  )
   const scanning = activePolicies.some((policy) => policy.backfillInProgress)
   const hasStagedChoices = !!move || draftFolders.length > 0 || confirmableTeams.length > 0
-  const syncWorking = syncPending || unverifiedTeamWorking || activePolicies.length > 0
+  const syncWorking = syncPending || unverifiedTeamWorking || workingPolicies.length > 0
+  const showSyncActivity = syncPending || unverifiedTeamOnline || activePolicies.length > 0
   const folderControlsBusy = value.busy || syncPhase === "saving"
   const syncActivity =
     syncPhase === "saving"
@@ -909,12 +905,12 @@ function CloudProjectsAccount({
           ? "Checking folders"
           : syncingSessionsMessage
   const measuredProgress =
-    syncWorking && !unverifiedTeamWorking && (scanning || !syncPending)
+    showSyncActivity && !unverifiedTeamOnline && (scanning || !syncPending)
       ? currentUploadProgressMessage(activePolicies)
       : null
-  const syncProgressMessage = syncWorking
+  const syncProgressMessage = showSyncActivity
     ? (measuredProgress ??
-      ((syncActivity === syncingSessionsMessage && !unverifiedTeamWorking
+      ((syncActivity === syncingSessionsMessage && !unverifiedTeamOnline
         ? savedUploadProgressMessage(activePolicies).join(" • ")
         : "") ||
         syncActivity))
@@ -969,7 +965,12 @@ function CloudProjectsAccount({
     workspaceUnavailable,
   })
   const footerStatus =
-    syncProgressMessage ?? (confirmableTeams.length ? "Review saved folders" : idleStatus)
+    syncProgressMessage ??
+    (syncWorking
+      ? "Cloud offline"
+      : confirmableTeams.length
+        ? "Review saved folders"
+        : idleStatus)
   const paging = projects?.paging
   const canCheckFolders = !!folderError && value.cloud.setupError !== cloudCaptureUnsupported
 
@@ -1007,6 +1008,10 @@ function CloudProjectsAccount({
         <RetryUploadButton
           label={workspace ? `Retry saved uploads to ${workspace}` : "Retry saved uploads"}
           busy={syncActionBusy}
+          retrying={
+            value.retryingUpload?.accountId === accountId &&
+            value.retryingUpload.destinationId === policy.destinationId
+          }
           foldersId={foldersId}
           retry={() =>
             teamId ? session.retryTeamSync(value, teamId) : session.retrySync(value)
@@ -1680,7 +1685,7 @@ function CloudProjectsAccount({
           )}
       </div>
       <footer className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-4 border-t border-separator px-4 py-2 type-footnote text-label-secondary">
-        <CloudSyncActivity message={footerStatus} active={syncWorking} />
+        <CloudSyncActivity message={footerStatus} active={showSyncActivity} />
         {(!unifiedFolders || hasSavedPolicy || checkFoldersInPrimary || saveRecovery) && (
           <button
             type="button"

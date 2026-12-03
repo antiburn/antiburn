@@ -368,7 +368,7 @@ it("keeps verified progress when another workspace's upload status is unavailabl
   expect(activity).toHaveTextContent(/^Syncing 6 of 96 sessions$/)
 })
 
-it.each(["paused", "consent_required"] as const)(
+it.each(["paused", "consent_required", "offline"] as const)(
   "excludes %s workspace counters while another workspace uploads",
   async (status) => {
     const { port, ongoing, emitSync } = cloudProjectFixture()
@@ -395,6 +395,7 @@ it.each(["paused", "consent_required"] as const)(
       status,
       paused: status === "paused",
       consentVersion: status === "consent_required" ? null : personal.consentVersion,
+      automaticRecoveryCount: status === "offline" ? 1 : 0,
       uploadProgress: {
         uploaded: 20,
         total: 30,
@@ -409,7 +410,9 @@ it.each(["paused", "consent_required"] as const)(
       emitSync({ ...personal, status: "ready", queuedCount: 0, fullSyncInProgress: false }),
     )
     expect(footerStatus()).toHaveTextContent(
-      /^Last full scan • 1 of 5 sessions uploaded • 12 MB of 85 MB transferred$/,
+      status === "offline"
+        ? /^Cloud offline$/
+        : /^Last full scan • 1 of 5 sessions uploaded • 12 MB of 85 MB transferred$/,
     )
   },
 )
@@ -534,16 +537,20 @@ it("keeps indexed folder counts and the sync label stable during background reco
   expect(screen.getByRole("button", { name: "Syncing" })).toBeDisabled()
 })
 
-it.each(["Personal", "Team"])(
+it.each([
+  ["Personal", true],
+  ["Team", false],
+] as const)(
   "shows quiet status while %s uploads wait for the connection",
-  async (workspace) => {
+  async (workspace, fullSync) => {
     const { port, ongoing, emitSync } = cloudProjectFixture()
     const policy = ongoingStatus({
       status: "offline",
       consentVersion: "desktop-project-sync-v1",
       projects: projectGroup().projects,
       deviceUploadEnabled: true,
-      backgroundSyncInProgress: true,
+      fullSyncInProgress: fullSync,
+      backgroundSyncInProgress: !fullSync,
       automaticRecoveryCount: 1,
       queuedCount: 1,
     })
@@ -565,19 +572,19 @@ it.each(["Personal", "Team"])(
     expect(
       screen.queryByRole("button", { name: /Retry saved uploads/ }),
     ).not.toBeInTheDocument()
-    const sync = screen.getByRole("button", { name: "Sync now" })
+    const sync = screen.getByRole("button", { name: "Syncing" })
     expect(sync).toBeDisabled()
+    expect(footerStatus().querySelector("svg")).toBeNull()
     fireEvent.click(sync)
     expect(ongoing.backfill).not.toHaveBeenCalled()
     act(() =>
       emitSync({
         ...policy,
-        status: "ready",
+        fullSyncInProgress: false,
         backgroundSyncInProgress: false,
-        automaticRecoveryCount: 0,
-        queuedCount: 0,
       }),
     )
+    expect(footerStatus()).toHaveTextContent(/^Cloud offline$/)
     expect(screen.getByRole("button", { name: "Sync now" })).toBe(sync)
     expect(sync).toBeEnabled()
   },
