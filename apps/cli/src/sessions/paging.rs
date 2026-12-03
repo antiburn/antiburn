@@ -143,7 +143,7 @@ mod tests {
 
         let mut output = Vec::new();
         SessionOutput::from_search(args, response, 7, cli.config, false)
-            .write(&mut output)
+            .write(&mut output, crate::terminal::Terminal::default())
             .await
             .unwrap();
         assert_eq!(
