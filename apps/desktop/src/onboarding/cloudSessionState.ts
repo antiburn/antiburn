@@ -890,12 +890,17 @@ export function projectViewGroups(
   })
 }
 
-/** Leave saved grants unchanged and require explicit choices for an existing policy. */
+/**
+ * Leave saved grants unchanged and require explicit choices for an existing policy.
+ * Keep only selected groups and groups that the user decided on. Callers save these
+ * choices, so an undecided group must not become an opt-out.
+ */
 export function projectSyncChoices(
   snapshot: CloudViewSnapshot,
   targets: Record<string, string>,
   pendingOnly: boolean,
   hasSavedProject: (id: string) => boolean,
+  decided: (id: string) => boolean,
   requireExplicitTargets = false,
 ) {
   const explicitOnly =
@@ -903,8 +908,13 @@ export function projectSyncChoices(
     pendingOnly ||
     snapshot.ongoing?.consentVersion === "desktop-project-sync-v1" ||
     Object.keys(snapshot.teamStatuses ?? {}).length > 0
-  const choicesForStart = { ...snapshot.projects?.choices }
+  const choicesForStart = Object.fromEntries(
+    Object.entries(snapshot.projects?.choices ?? {}).filter(
+      ([id, selected]) => selected || decided(id),
+    ),
+  )
   for (const group of snapshot.projects?.groups ?? []) {
+    if (!Object.hasOwn(choicesForStart, group.id)) continue
     if (group.discoveryStale) choicesForStart[group.id] = false
     else if (hasSavedProject(group.id) || (explicitOnly && !targets[group.id]))
       choicesForStart[group.id] = false

@@ -1245,6 +1245,7 @@ export class CloudSession {
       targets,
       pendingOnly,
       (id) => this.hasSavedProject(id, settings),
+      (id) => Object.hasOwn(this.projectDraft.confirmedChoices, id) || Object.hasOwn(draft, id),
       !settings && (this.requireOnboardingDestination || this.waitingForFolderInventory),
     )
     if (onlyId)

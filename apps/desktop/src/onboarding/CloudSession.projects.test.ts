@@ -473,7 +473,7 @@ it("starts desktop ongoing sync with exact current members and matching folders 
         { sourceKind: "claude_jsonl", path: "/Example/claude/projects/studio" },
       ],
       projects: projectGroup().projects,
-      projectChoices: { studio: true, suggestion: false },
+      projectChoices: { studio: true },
       fullContent: true,
       ongoing: true,
       attachments: false,

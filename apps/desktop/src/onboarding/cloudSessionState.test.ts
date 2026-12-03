@@ -6,6 +6,7 @@ import {
   hasSavedProjectPermission,
   projectConfirmationKey,
   projectSelectionKey,
+  projectSyncChoices,
   projectViewGroups,
 } from "./cloudSessionState"
 import { ongoingStatus, projectGroup } from "./__tests__/cloudProjectFixtures"
@@ -151,4 +152,26 @@ it("keeps a WSL environment on the view group and drops the native one", () => {
   )
   expect(native).not.toHaveProperty("environment")
   expect(wsl?.environment).toBe("wsl:ubuntu")
+})
+
+it("does not turn an undecided group into a saved opt-out when sync starts", () => {
+  const snapshot = {
+    projects: {
+      choices: { chosen: true, declined: false, undecided: false, stale: true },
+      groups: [
+        { id: "chosen" },
+        { id: "declined" },
+        { id: "undecided" },
+        { id: "stale", discoveryStale: true },
+      ],
+    },
+  } as unknown as Parameters<typeof projectSyncChoices>[0]
+  const { choicesForStart } = projectSyncChoices(
+    snapshot,
+    {},
+    false,
+    () => false,
+    (id) => id === "declined",
+  )
+  expect(choicesForStart).toEqual({ chosen: true, declined: false, stale: false })
 })
