@@ -194,6 +194,11 @@ test("real Settings keeps the folder picker and scan switch during discovery and
   })
   const scan = row.getByRole("switch")
   const picker = row.getByRole("combobox", { name: /Sync destination for antiburn:/ })
+  const notesRow = section.getByRole("listitem").filter({
+    has: page.getByRole("switch", { name: "Scan research-notes locally" }),
+  })
+  const notesPicker = notesRow.getByRole("combobox")
+  const notes = folder("research-notes", "/Users/fixture/research-notes")
   const repo = folder("antiburn", "/Users/fixture/antiburn", {
     id: "fixture-repo",
     worktreeCount: 1,
@@ -210,10 +215,22 @@ test("real Settings keeps the folder picker and scan switch during discovery and
   })
   await pageRequested(page, 1)
   await expect(picker).toHaveValue("fixture-personal")
+  const checking = notesRow.getByText("Checking…", { exact: true })
+  await expect(checking).toBeVisible()
+  await expect(notesPicker).toHaveCount(0)
+  const column = (control: Locator) =>
+    control.evaluate((element) => {
+      const { x, width } = element.parentElement!.getBoundingClientRect()
+      return { x, width }
+    })
+  const notesColumn = await column(checking)
   await openPicker(page, picker)
-  await reply(page, listing([repo], { partial: true }))
+  await reply(page, listing([repo, notes], { partial: true }))
   await expect(row.getByText("1 worktree")).toBeVisible()
   await expect(picker.and(page.locator("select:open"))).toHaveCount(1)
+  await expect(notesPicker).toHaveValue("")
+  await expect(checking).toHaveCount(0)
+  expect(await column(notesPicker)).toEqual(notesColumn)
   const position = () =>
     row.evaluate((el) => ({
       top: el.getBoundingClientRect().top,
@@ -238,6 +255,8 @@ test("real Settings keeps the folder picker and scan switch during discovery and
   await expect(picker).toHaveValue("fixture-personal")
   await expect(picker).toBeFocused()
   await expect(picker.and(page.locator("select:open"))).toHaveCount(1)
+  await expect(notesPicker).toHaveValue("")
+  await expect(checking).toHaveCount(0)
   expect(await position()).toEqual(beforeRefresh)
   await expect(section.getByText("Obsolete")).toHaveCount(0)
   await reply(page, null)
@@ -258,7 +277,10 @@ test("real Settings keeps the folder picker and scan switch during discovery and
     window.dispatchEvent(new Event("fixture:folder-workspaces"))
   })
   await expect(picker.getByRole("option", { name: /unavailable/ })).toBeDisabled()
-  await reply(page, listing([repo, folder("A new folder")], { policyGeneration: "refresh" }))
+  await reply(
+    page,
+    listing([repo, notes, folder("A new folder")], { policyGeneration: "refresh" }),
+  )
   await expect(row.getByRole("alert")).toContainText("This workspace can’t receive uploads.")
   await expect(picker).toHaveValue("fixture-personal")
   await expect(picker).toBeFocused()
