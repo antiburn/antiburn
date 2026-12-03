@@ -355,7 +355,8 @@ function cloudTab(tab: SessionsTab, sources: SessionFolderSources): SessionsTabF
     // A staged move away hides the row here. A staged add or move to here shows it.
     const movingAway = stagedTo !== undefined && stagedTo !== destination
     if ((savedHere && !movingAway) || stagedTo === destination) {
-      const others = saved.filter((id) => id !== destination)
+      // After Sync now, a staged folder syncs only to its staged destination.
+      const others = stagedTo === undefined ? saved.filter((id) => id !== destination) : []
       chosen.push(
         groupEntry(group, others, stagedTo === destination && !savedHere, distroLabel),
       )
