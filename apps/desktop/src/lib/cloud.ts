@@ -122,6 +122,13 @@ export type CloudProjectChoices = Readonly<Record<string, boolean>>
 export function cloudGroupSelected(choices: CloudProjectChoices, groupId: string): boolean {
   return Object.hasOwn(choices, groupId) && choices[groupId] === true
 }
+/** True when any of the choice sets records a decision, on or off, for the group. */
+export function cloudGroupDecided(
+  groupId: string,
+  ...choices: readonly CloudProjectChoices[]
+): boolean {
+  return choices.some((choice) => Object.hasOwn(choice, groupId))
+}
 /** Shorten the exact home prefix for display. Keep raw paths for selections and consent. */
 export function cloudDisplayPath(
   path: string,

@@ -5,6 +5,7 @@ import {
   type CloudProjectGroup,
   type CloudWorkspace,
   type DesktopCloudProjectGroup,
+  cloudGroupDecided,
   cloudGroupSelected,
 } from "../lib/cloud"
 import { matchingCloudTeam, sortOnboardingProjectGroups } from "./CloudOnboardingFolders"
@@ -247,12 +248,8 @@ export class CloudProjectDraft {
         this.needsChoiceReview ||
         cloudUploadStatusUnknown(snapshot.ongoing) ||
         this.observer.hasSavedProject(group.id) ||
-        Object.hasOwn(this.choices, group.id) ||
-        savedChoices.some(
-          (saved) =>
-            Object.hasOwn(saved, group.id) ||
-            (!!group.legacyOptOutId && Object.hasOwn(saved, group.legacyOptOutId)),
-        ) ||
+        cloudGroupDecided(group.id, this.choices, ...savedChoices) ||
+        (!!group.legacyOptOutId && cloudGroupDecided(group.legacyOptOutId, ...savedChoices)) ||
         !!teamFoldersToConfirm(snapshot, team.id)
       )
         continue

@@ -6,6 +6,7 @@ import {
   cloudFolderLocalOnlyReason,
   cloudUncapturedAgents,
   mergeCloudProjectGroups,
+  cloudGroupDecided,
   cloudGroupSelected,
   selectedCloudProjectPaths,
   desktopCloudPort,
@@ -264,11 +265,20 @@ it("leaves undecided groups off and keeps saved choices", () => {
   expect(cloudProjectChoices(projects, { website: true }, {}).website).toBe(true)
 })
 
-it("carries an old group opt-out without carrying an old opt-in", () => {
+it("ignores an old group ID for selection and keeps the current choice", () => {
   const updated = projects.map((project) => ({ ...project, legacyOptOutId: "old-id" }))
-  expect(cloudProjectChoices(updated, { "old-id": false }, {}).studio).toBe(false)
-  expect(cloudProjectChoices(updated, { "old-id": true }, {}).studio).toBe(false)
+  // Undecided groups stay off, so an old opt-in does not select the group.
+  expect(cloudProjectChoices(updated, { "old-id": true }, {})).toEqual({
+    website: false,
+    studio: false,
+  })
   expect(cloudProjectChoices(updated, { "old-id": false, studio: true }, {}).studio).toBe(true)
+})
+
+it("counts a group as decided when any choice set records it", () => {
+  expect(cloudGroupDecided("studio", { studio: false }, {})).toBe(true)
+  expect(cloudGroupDecided("studio", {}, { studio: true })).toBe(true)
+  expect(cloudGroupDecided("studio", {}, { website: true })).toBe(false)
 })
 
 it("freezes only current member paths and requires a new key for an external worktree", () => {

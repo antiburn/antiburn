@@ -10,6 +10,7 @@ import {
   type CloudOngoingStatus,
   type CloudDestinationBinding,
   type CloudProjectGroup,
+  cloudGroupDecided,
 } from "../lib/cloud"
 import { noteCloudAction, noteCloudScreenViewed } from "../lib/onboardingAnalytics"
 import { advanceFolderMoveScope, createFolderMove } from "./cloudFolderMove"
@@ -1245,7 +1246,7 @@ export class CloudSession {
       targets,
       pendingOnly,
       (id) => this.hasSavedProject(id, settings),
-      (id) => Object.hasOwn(this.projectDraft.confirmedChoices, id) || Object.hasOwn(draft, id),
+      (id) => cloudGroupDecided(id, this.projectDraft.confirmedChoices, draft),
       !settings && (this.requireOnboardingDestination || this.waitingForFolderInventory),
     )
     if (onlyId)
