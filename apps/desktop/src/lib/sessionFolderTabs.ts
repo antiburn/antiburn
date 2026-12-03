@@ -273,7 +273,10 @@ function cloudTab(tab: SessionsTab, sources: SessionFolderSources): SessionsTabF
       continue
     }
     if (saved.length || stagedTo !== undefined) continue
-    if (!sources.includeNonRepoFolders && group.isRepository === false) continue
+    // Keep WSL and unchecked groups. Their Git check can fail, and they need a can't-sync reason.
+    const needsReason =
+      !!group.environment || !!group.discoveryStale || group.groupingComplete === false
+    if (!sources.includeNonRepoFolders && group.isRepository === false && !needsReason) continue
     if (cloudGroupEligible(group)) {
       if (suggests(tab, group, sources.login)) suggested.push(groupEntry(group, [], false))
     } else if (sources.discoveryComplete && (group.sessionCount ?? 0) > 0) {

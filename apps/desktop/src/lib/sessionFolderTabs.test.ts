@@ -243,6 +243,23 @@ describe("Team tab", () => {
     ])
   })
 
+  it("gives WSL and unchecked non-repository folders a reason when non-repository folders are hidden", () => {
+    const groups = [
+      group("wsl", { captureSupported: false, isRepository: false, environment: "wsl:ubuntu" }),
+      group("stale", { captureSupported: false, isRepository: false, discoveryStale: true }),
+      group("notes", { captureSupported: false, isRepository: false }),
+    ]
+    expect(
+      sessionsTabFolders(team, sources({ groups })).cantSync.map(({ entry, reason }) => [
+        entry.name,
+        reason.kind,
+      ]),
+    ).toEqual([
+      ["stale", "check_failed"],
+      ["wsl", "wsl"],
+    ])
+  })
+
   it("leaves folders with no sessions out of the can't-sync list", () => {
     const groups = [group("empty", { captureSupported: false, sessionCount: 0 })]
     expect(sessionsTabFolders(team, sources({ groups })).cantSync).toEqual([])
