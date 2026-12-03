@@ -13,6 +13,7 @@ use crate::{
 
 mod device;
 mod search;
+pub(crate) mod workspaces;
 pub(crate) use search::{CloudSession, search};
 
 /// Restrict Cloud requests to the service and workspace from the device connection.
@@ -75,6 +76,10 @@ impl CloudClient {
         if let Some(session_id) = session_id {
             url.set_path(&format!("{}/{session_id}/document", url.path()));
         }
+        self.get(url)
+    }
+
+    fn get(&self, url: Url) -> RequestBuilder {
         self.http
             .get(url)
             .header(reqwest::header::AUTHORIZATION, self.authorization.clone())
@@ -129,16 +134,7 @@ async fn read_json<T: DeserializeOwned>(
 
 /// Read only the expected success body. Never put transport or response details in diagnostics.
 async fn read_body(request: RequestBuilder, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let timeout = "Cloud request timed out; check cloud.request_timeout_secs";
-    let mut response = request.send().await.map_err(|error| {
-        if !error.is_timeout() {
-            "Cloud request failed"
-        } else if error.is_connect() {
-            "Cloud connection timed out; check cloud.connect_timeout_secs and cloud.request_timeout_secs"
-        } else {
-            timeout
-        }
-    })?;
+    let response = send(request).await?;
     match response.status() {
         StatusCode::OK => {}
         StatusCode::BAD_REQUEST => return Err("Cloud rejected the request".into()),
@@ -152,6 +148,26 @@ async fn read_body(request: RequestBuilder, max_bytes: usize) -> Result<Vec<u8>,
         StatusCode::SERVICE_UNAVAILABLE => return Err("Cloud is unavailable; try again".into()),
         _ => return Err("Cloud request failed".into()),
     }
+    bounded_body(response, max_bytes).await
+}
+
+async fn send(request: RequestBuilder) -> Result<reqwest::Response, String> {
+    let timeout = "Cloud request timed out; check cloud.request_timeout_secs";
+    request.send().await.map_err(|error| {
+        if !error.is_timeout() {
+            "Cloud request failed"
+        } else if error.is_connect() {
+            "Cloud connection timed out; check cloud.connect_timeout_secs and cloud.request_timeout_secs"
+        } else {
+            timeout
+        }
+    }).map_err(String::from)
+}
+
+async fn bounded_body(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
     if response
         .content_length()
         .is_some_and(|length| length > max_bytes as u64)
@@ -161,7 +177,7 @@ async fn read_body(request: RequestBuilder, max_bytes: usize) -> Result<Vec<u8>,
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|error| {
         if error.is_timeout() {
-            timeout
+            "Cloud request timed out; check cloud.request_timeout_secs"
         } else {
             "Cloud response could not be read"
         }

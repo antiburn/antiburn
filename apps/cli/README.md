@@ -188,6 +188,28 @@ The local connection trusts the current OS user. It is not an isolation
 boundary against other processes that run as that user. The app owns the
 refresh credential and sends only short-lived access proof to the CLI.
 
+List the workspaces you can read with `antiburn workspaces --limit 1 --json`. The CLI uses
+`GET /v1/me/workspaces?page%5Bsize%5D=1` with no body. It obtains its bearer
+token from Desktop. The token needs both `sessions:list` and `sessions:read`.
+The command does not accept an API key.
+
+Example response:
+
+```json
+{
+  "items": [{"workspace_id":"82000000-0000-4000-8000-000000000001","display_label":"Synthetic team","kind":"team"}],
+  "page": {"size":1,"next_cursor":null,"previous_cursor":null,"total_count":null}
+}
+```
+
+Without `--limit`, the page size is 10. Each item has a `workspace_id`, `display_label`, and `kind` (`personal` or
+`team`). Results use ascending workspace ID order by default. Use
+`--sort=-workspace_id` for descending order and `--limit 1` through
+`--limit 100` to set the page size. Pass `page.next_cursor` to `--after` or
+`page.previous_cursor` to `--before`. Copy the cursor unchanged and use only
+one direction per request. `--include-total` requests `page.total_count` as a
+decimal string. A failed request writes an error to stderr and no page to stdout.
+
 Cloud reads default to the account's Personal workspace. To select another
 workspace you can access, set `cloud.workspace_id` in the CLI configuration:
 

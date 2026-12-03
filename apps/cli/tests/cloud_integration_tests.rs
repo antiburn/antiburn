@@ -283,6 +283,12 @@ fn http(status: &str, body: &str) -> String {
 fn assert_cloud_request(server: JoinHandle<Vec<String>>, target: &str) {
     let lines = server.join().unwrap();
     assert_eq!(lines[0], format!("GET {target} HTTP/1.1"));
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.starts_with("transfer-encoding:")
+                || (line.starts_with("content-length:") && line != "content-length: 0"))
+    );
     assert!(lines.contains(&format!("authorization: Bearer {KEY}")));
     assert!(!lines.iter().any(|line| line.starts_with("cookie:")));
     assert!(!lines.iter().any(|line| line.starts_with("origin:")));
@@ -1012,4 +1018,110 @@ fn rejects_a_malformed_success_body_without_showing_it() {
         server,
         &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document"),
     );
+}
+
+fn workspace_request(args: &[&str], body: &Value, target: &str) -> Value {
+    let (origin, server) = serve(http("200 OK", &body.to_string()));
+    let output = Fixture::new(&origin).run(args);
+    assert_cloud_request(server, target);
+    read_success(output)
+}
+
+#[test]
+fn readable_workspaces_uses_the_broker_and_preserves_paging_metadata() {
+    let example: Value =
+        serde_json::from_str(include_str!("fixtures/readable-workspaces.json")).unwrap();
+    assert_eq!(
+        workspace_request(
+            &["workspaces", "--limit", "1"],
+            &example,
+            "/v1/me/workspaces?page%5Bsize%5D=1"
+        ),
+        example
+    );
+    let mut default = example;
+    default["page"]["size"] = json!(10);
+    let path = "/v1/me/workspaces?page%5Bsize%5D=10";
+    assert_eq!(workspace_request(&["workspaces"], &default, path), default);
+    let mut first = default.clone();
+    first["page"] = json!({"size":1,"next_cursor":"a+/=","previous_cursor":null,"total_count":"2"});
+    let options = [
+        "workspaces",
+        "--limit",
+        "1",
+        "--include-total",
+        "--sort",
+        "-workspace_id",
+    ];
+    let first = workspace_request(
+        &options,
+        &first,
+        "/v1/me/workspaces?page%5Bsize%5D=1&sort=-workspace_id&include_total=true",
+    );
+    let mut next = default;
+    next["items"][0] = json!({"workspace_id":"81000000-0000-4000-8000-000000000001","display_label":"Synthetic personal","kind":"personal"});
+    next["page"] = json!({"size":1,"next_cursor":null,"previous_cursor":"b&c","total_count":"2"});
+    let mut args = options.to_vec();
+    args.extend(["--after", first["page"]["next_cursor"].as_str().unwrap()]);
+    assert_eq!(
+        workspace_request(
+            &args,
+            &next,
+            "/v1/me/workspaces?page%5Bsize%5D=1&page%5Bafter%5D=a%2B%2F%3D&sort=-workspace_id&include_total=true"
+        ),
+        next
+    );
+    let mut args = options.to_vec();
+    args.extend([
+        "--before",
+        next["page"]["previous_cursor"].as_str().unwrap(),
+    ]);
+    assert_eq!(
+        workspace_request(
+            &args,
+            &first,
+            "/v1/me/workspaces?page%5Bsize%5D=1&page%5Bbefore%5D=b%26c&sort=-workspace_id&include_total=true"
+        ),
+        first
+    );
+}
+
+#[test]
+fn readable_workspaces_reports_each_error_without_printing_a_partial_page() {
+    for (status, code) in [
+        ("400 Bad Request", "invalid_query"),
+        ("401 Unauthorized", "unauthenticated"),
+        ("403 Forbidden", "forbidden"),
+        ("404 Not Found", "not_found"),
+        ("503 Service Unavailable", "service_unavailable"),
+    ] {
+        let (origin, server) = serve(http(status, "private-synthetic-body"));
+        assert_private_error(Fixture::new(&origin).run(&["workspaces"]), code);
+        assert_cloud_request(server, "/v1/me/workspaces?page%5Bsize%5D=10");
+    }
+}
+
+#[test]
+fn readable_workspaces_rejects_invalid_options_before_connecting() {
+    let fixture = Fixture::new("http://127.0.0.1");
+    for flags in [
+        &["--after", "a", "--before", "b"][..],
+        &["--limit", "0"],
+        &["--limit", "101"],
+        &["--author", "someone"],
+        &["--sort", "display_label"],
+        &["--api-key", "synthetic"],
+    ] {
+        assert_eq!(
+            fixture
+                .command()
+                .arg("workspaces")
+                .args(flags)
+                .output()
+                .unwrap()
+                .status
+                .code(),
+            Some(2)
+        );
+    }
 }

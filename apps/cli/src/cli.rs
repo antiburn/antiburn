@@ -44,6 +44,32 @@ pub enum Command {
     Search(SearchArgs),
     /// Read one session document. Use --json for the versioned response.
     Get(GetArgs),
+    /// List one page of readable Cloud workspaces using the Desktop connection.
+    #[cfg(feature = "cloud")]
+    Workspaces(WorkspacesArgs),
+}
+
+#[cfg(feature = "cloud")]
+#[derive(Debug, Args)]
+pub struct WorkspacesArgs {
+    /// Number of workspaces per page.
+    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u16).range(1..=100))]
+    pub(crate) limit: u16,
+    /// Request the page after this cursor.
+    #[arg(long, conflicts_with = "before", allow_hyphen_values = true)]
+    pub(crate) after: Option<String>,
+    /// Request the page before this cursor.
+    #[arg(long, allow_hyphen_values = true)]
+    pub(crate) before: Option<String>,
+    /// Include the total count.
+    #[arg(long)]
+    pub(crate) include_total: bool,
+    /// Sort by workspace ID. The default order is ascending.
+    #[arg(long, value_parser = ["workspace_id", "-workspace_id"], allow_hyphen_values = true)]
+    pub(crate) sort: Option<String>,
+    /// Print the items and page metadata as JSON.
+    #[arg(long)]
+    pub(crate) json: bool,
 }
 
 /// Search terms and optional result limit supplied on the command line.
