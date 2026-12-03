@@ -20,6 +20,7 @@ import {
   type CloudViewSnapshot,
 } from "./CloudSession"
 import { CloudProjectFolders } from "./CloudOnboardingFolders"
+import { CloudOnboardingLocalTools } from "./CloudOnboardingLocalTools"
 import { changeFolderWithFocus } from "./cloudFolderFocus"
 import { cloudCaptureUnsupported, cloudDiscoveryRetryMessage } from "./cloudProjectScope"
 import "./onboarding.css"
@@ -379,28 +380,6 @@ export function CloudOnboarding({
         (value.cloud.captureEnabled &&
           !projects?.needsChoiceReview &&
           folderUploadCheckFailed)))
-  const toolsPhase = value.localTools?.phase ?? "pending"
-  const toolsReady = !value.localToolsError && toolsPhase === "ready"
-  const toolsFailed = !!value.localToolsError || toolsPhase === "failed"
-  const toolsTitle = value.localToolsError
-    ? "Local tools status unavailable"
-    : {
-        ready: "Local tools ready",
-        pending: "Setting up local tools",
-        unavailable: "Local tools unavailable",
-        failed: "Local tools setup failed",
-      }[toolsPhase]
-  const toolsDetail = value.localToolsError
-    ? "Check Settings → CLI."
-    : toolsPhase === "ready"
-      ? "CLI installed · Skill installed"
-      : toolsPhase === "failed"
-        ? value.localTools?.reason === "cli_unavailable"
-          ? "CLI unavailable. Try Repair in Settings → CLI."
-          : "Try Repair in Settings → CLI."
-        : toolsPhase === "unavailable"
-          ? "Unavailable for this setup."
-          : "CLI and skill"
   const finish = async () => {
     if (busy || savingFolderEdits || (value.screen !== "complete" && value.busy)) return
     if (analytics)
@@ -847,21 +826,10 @@ export function CloudOnboarding({
                   Manage uploads in Settings
                 </span>
               </div>
-              <div>
-                {toolsReady ? (
-                  <Check className="cloud-agent-tick" size={12} aria-hidden />
-                ) : (
-                  <span aria-hidden />
-                )}
-                <strong
-                  className={
-                    toolsFailed ? "type-headline text-system-red-text" : "type-headline"
-                  }
-                >
-                  {toolsTitle}
-                </strong>
-                <span className="type-callout text-onboarding-muted">{toolsDetail}</span>
-              </div>
+              <CloudOnboardingLocalTools
+                status={value.localTools}
+                error={value.localToolsError}
+              />
             </div>
           ) : (
             <button

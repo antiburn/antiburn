@@ -739,5 +739,10 @@ fn inherited_read_only_file_acl_blocks_success_until_the_owner_corrects_it() {
     i.reconcile(&fixture.runtime).unwrap();
     i.inspect(&fixture.runtime).unwrap();
     assert_eq!(fs::read(skill).unwrap(), skill_bytes);
-    assert_eq!(fs::read(receipt_path).unwrap(), receipt_bytes);
+    let pending: Receipt = serde_json::from_slice(&receipt_bytes).unwrap();
+    let (finished, _) = i.receipt().unwrap().unwrap();
+    assert_eq!(finished.config.active, pending.config.pending);
+    assert_eq!(finished.skill.active, pending.skill.pending);
+    assert!(finished.config.pending.is_none());
+    assert!(finished.skill.pending.is_none());
 }
