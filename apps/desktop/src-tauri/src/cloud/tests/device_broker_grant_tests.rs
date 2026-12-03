@@ -9,10 +9,16 @@ use crate::cloud::{
     state::{Phase, StateStore},
     tests::{MemoryVault, session},
 };
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
-/// The exact explicit CLI scope requested from the token endpoint.
+#[cfg(debug_assertions)]
+#[path = "device_broker_grant_integration_tests.rs"]
+mod integration_tests;
+
+#[cfg(debug_assertions)]
 const CLI_SCOPE: &str = "sessions:list sessions:read";
+#[cfg(debug_assertions)]
+const AUTHOR_SCOPE: &str = "members:read sessions:list sessions:read";
 
 struct NoRequests;
 
@@ -34,150 +40,34 @@ impl crate::cloud::auth::Transport for NoRequests {
     }
 }
 
-fn engine(directory: &std::path::Path, scope: &str) -> Engine {
-    let mut session = session();
-    session.scope = scope.into();
-    let config = Config::parse(&session.iss, &session.resource).unwrap();
-    let state = StateStore::new(directory);
-    let record = state.lock().unwrap().replace(Phase::Active).unwrap();
-    let mut engine = Engine::new(
-        Some(config),
-        Box::new(Arc::new(MemoryVault::default())),
-        Box::new(NoRequests),
-        state,
-    )
-    .with_clock(|| 1);
-    engine.access = Some(Arc::new(Access {
-        token: "synthetic-access".into(),
-        expires_at: session.access_expires_at,
-        epoch: record.epoch,
-        session,
-    }));
-    engine
+impl Engine {
+    /// Supply a cached synthetic grant to broker tests without sign-in or a keyring.
+    pub(in crate::cloud) fn with_test_cli_grant(directory: &Path, scope: &str) -> Self {
+        let mut session = session();
+        session.scope = scope.into();
+        let config = Config::parse(&session.iss, &session.resource).unwrap();
+        let state = StateStore::new(directory);
+        let record = state.lock().unwrap().replace(Phase::Active).unwrap();
+        let mut engine = Self::new(
+            Some(config),
+            Box::new(Arc::new(MemoryVault::default())),
+            Box::new(NoRequests),
+            state,
+        )
+        .with_clock(|| 1);
+        engine.access = Some(Arc::new(Access {
+            token: "synthetic-access".into(),
+            expires_at: session.access_expires_at,
+            epoch: record.epoch,
+            session,
+        }));
+        engine
+    }
 }
 
+#[cfg(debug_assertions)]
 fn token_response(scope: &str, token: &str) -> String {
     serde_json::json!({ "access_token": token, "scope": scope }).to_string()
-}
-
-/// Exercise the CLI process, local socket, grant engine and HTTP requests together.
-/// The HTTP peer simulates workspace permission; this is not a Cloud service test.
-#[cfg(all(unix, debug_assertions))]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "Set ANTIBURN_TEST_CLI to the Cloud-enabled debug executable"]
-async fn cli_search_uses_only_the_requested_child_and_fails_closed_on_bad_echo() {
-    use crate::cloud::{device_broker::serve_test_engine, http_tests::serve_one};
-    use serde_json::{Value, json};
-    use std::{net::TcpListener, process::Command};
-
-    let binary = std::env::var_os("ANTIBURN_TEST_CLI").expect("set ANTIBURN_TEST_CLI");
-    const PERSONAL: &str = "81000000-0000-4000-8000-000000000001";
-    const TEAM: &str = "81000000-0000-4000-8000-000000000002";
-    const AUTHOR_SCOPE: &str = "members:read sessions:list sessions:read";
-    for (parent, directory_allowed, bad_echo) in [
-        (CAPTURE_SESSION_AND_MEMBERS_SCOPE, true, false),
-        (CAPTURE_SESSION_AND_MEMBERS_SCOPE, false, false),
-        (CAPTURE_AND_SESSION_SCOPE, true, false),
-        (CAPTURE_SESSION_AND_MEMBERS_SCOPE, true, true),
-    ] {
-        let root = tempfile::tempdir_in(std::fs::canonicalize("/tmp").unwrap()).unwrap();
-        let data = root.path().join("ai.antiburn.desktop");
-        std::fs::create_dir(&data).unwrap();
-        let store = crate::store::Store::open(&data).unwrap();
-        store.lock().execute("INSERT INTO session(environment_key,agent,session_id,source_kind,source_label,first_seen_at,last_seen_at,updated_at_epoch) VALUES ('native','claude-code','needle','file','/synthetic/needle','synthetic','synthetic',1)", []).unwrap();
-        let config = root.path().join("cli.json");
-        std::fs::write(&config, json!({"data_root":root.path(), "database_filename":crate::store::database_path(&data).file_name().unwrap().to_str().unwrap()}).to_string()).unwrap();
-        let command = |args: &[&str]| {
-            Command::new(&binary)
-                .arg("--config")
-                .arg(&config)
-                .args(args)
-                .output()
-                .unwrap()
-        };
-        let local = command(&["search", "needle", "--source", "local", "--json"]);
-        assert!(
-            local.status.success(),
-            "{}",
-            String::from_utf8_lossy(&local.stderr)
-        );
-        assert_eq!(
-            serde_json::from_slice::<Value>(&local.stdout).unwrap()["sessions"][0]["local"]["identity"]
-                ["session_id"],
-            "needle"
-        );
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let mut engine = engine(root.path(), parent);
-        let access = Arc::get_mut(engine.access.as_mut().unwrap()).unwrap();
-        access.session.resource = origin.clone();
-        access.session.iss = origin.clone();
-        access.session.workspace.id = PERSONAL.into();
-        engine.config = Config::parse(&origin, &origin);
-        let broker = serve_test_engine(&data, engine);
-        let http = std::thread::spawn(move || {
-            let child = if !bad_echo && parent == CAPTURE_SESSION_AND_MEMBERS_SCOPE {
-                AUTHOR_SCOPE
-            } else {
-                CLI_SCOPE
-            };
-            let echo = if bad_echo { "capture:write" } else { child };
-            let mint = serve_one(
-                &listener,
-                Some((200, token_response(echo, "synthetic-child"))),
-            );
-            assert_eq!(mint.line, "POST /v1/devices/grants/current/token HTTP/1.1");
-            assert_eq!(
-                mint.header("authorization"),
-                Some("Bearer synthetic-access")
-            );
-            let requested: Value = serde_json::from_slice(&mint.body).unwrap();
-            assert_eq!(requested, json!({"scope":child}));
-            if !bad_echo {
-                let applied = directory_allowed && requested["scope"] == AUTHOR_SCOPE;
-                let page = json!({"items":[],"page":{"size":20,"next_cursor":null,"previous_cursor":null,"total_count":null},"author_filter_applied":applied,"rank_version":1});
-                let search = serve_one(&listener, Some((200, page.to_string())));
-                assert_eq!(
-                    search.line,
-                    format!("POST /v1/workspaces/{TEAM}/sessions/search HTTP/1.1")
-                );
-                assert_eq!(
-                    search.header("authorization"),
-                    Some("Bearer synthetic-child")
-                );
-                let search_body: Value = serde_json::from_slice(&search.body).unwrap();
-                assert_eq!(search_body["page"]["size"], 20);
-                assert_eq!(search_body["filter"]["author"], json!({"name":"Alex"}));
-            }
-        });
-        if bad_echo {
-            let result = command(&["search", "needle", "--json"]);
-            assert!(!result.status.success());
-            assert!(result.stdout.is_empty());
-            assert!(
-                String::from_utf8(result.stderr)
-                    .unwrap()
-                    .contains("temporarily_unavailable")
-            );
-        } else {
-            let result = command(&[
-                "search",
-                "--workspace",
-                TEAM,
-                "--author-name",
-                "Alex",
-                "--json",
-            ]);
-            assert!(result.status.success(), "{:?}", result.stderr);
-            assert_eq!(
-                serde_json::from_slice::<Value>(&result.stdout).unwrap()["author_filter_applied"],
-                directory_allowed && parent == CAPTURE_SESSION_AND_MEMBERS_SCOPE
-            );
-        }
-        http.join().unwrap();
-        broker.abort();
-    }
 }
 
 #[test]
@@ -195,7 +85,7 @@ fn returns_only_the_derived_token_for_old_and_expanded_grants() {
         let response = token_response(CLI_SCOPE, &token);
         let (config, worker) = server(200, &response);
         let directory = tempfile::tempdir().unwrap();
-        let mut engine = engine(directory.path(), scope);
+        let mut engine = Engine::with_test_cli_grant(directory.path(), scope);
         engine.config = Some(config);
         let (origin, bearer, personal) = engine
             .cli_device_session(ReadScope::Sessions, &|| true)
@@ -230,7 +120,7 @@ fn echo_order_does_not_matter() {
     let response = token_response("sessions:read sessions:list", "x".repeat(180).as_str());
     let (config, worker) = server(200, &response);
     let directory = tempfile::tempdir().unwrap();
-    let mut engine = engine(directory.path(), CAPTURE_AND_SESSION_SCOPE);
+    let mut engine = Engine::with_test_cli_grant(directory.path(), CAPTURE_AND_SESSION_SCOPE);
     engine.config = Some(config);
     assert!(
         engine
@@ -282,7 +172,8 @@ fn never_falls_back_to_device_proof_when_token_is_unavailable() {
     ] {
         let (config, worker) = server(status, reply);
         let directory = tempfile::tempdir().unwrap();
-        let mut engine = engine(directory.path(), CAPTURE_SESSION_AND_TEAM_JOIN_SCOPE);
+        let mut engine =
+            Engine::with_test_cli_grant(directory.path(), CAPTURE_SESSION_AND_TEAM_JOIN_SCOPE);
         engine.config = Some(config);
         assert!(matches!(
             engine.cli_device_session(ReadScope::Sessions, &|| true),
@@ -303,7 +194,7 @@ fn never_falls_back_to_device_proof_when_token_is_unavailable() {
 #[test]
 fn sign_out_rejects_new_mints_and_tokens_that_return_after_sign_out() {
     let directory = tempfile::tempdir().unwrap();
-    let mut engine = engine(directory.path(), CAPTURE_AND_SESSION_SCOPE);
+    let mut engine = Engine::with_test_cli_grant(directory.path(), CAPTURE_AND_SESSION_SCOPE);
     let old_request = engine.cli_access(ReadScope::Sessions, &|| true).unwrap();
     engine.sign_out().unwrap();
     assert_eq!(
@@ -328,7 +219,7 @@ fn rejects_capture_only_grants_and_cancelled_reads() {
         ),
     ] {
         let directory = tempfile::tempdir().unwrap();
-        let mut engine = engine(directory.path(), scope);
+        let mut engine = Engine::with_test_cli_grant(directory.path(), scope);
         assert!(matches!(
             engine.cli_device_session(ReadScope::Sessions, &|| current),
             Err(error) if error == expected
@@ -340,7 +231,7 @@ fn rejects_capture_only_grants_and_cancelled_reads() {
 #[cfg(debug_assertions)]
 fn member_lookup_requires_the_parent_action_and_mints_only_member_read() {
     let dir = tempfile::tempdir().unwrap();
-    let mut sessions = engine(dir.path(), CAPTURE_AND_SESSION_SCOPE);
+    let mut sessions = Engine::with_test_cli_grant(dir.path(), CAPTURE_AND_SESSION_SCOPE);
     assert!(matches!(
         sessions.cli_device_session(ReadScope::Members, &|| true),
         Err(Failure::Unavailable)
@@ -348,7 +239,8 @@ fn member_lookup_requires_the_parent_action_and_mints_only_member_read() {
     let response = token_response("members:read", "synthetic-member-child");
     let (config, worker) = crate::cloud::http_tests::server(200, &response);
     let member_dir = tempfile::tempdir().unwrap();
-    let mut member = engine(member_dir.path(), CAPTURE_SESSION_AND_MEMBERS_SCOPE);
+    let mut member =
+        Engine::with_test_cli_grant(member_dir.path(), CAPTURE_SESSION_AND_MEMBERS_SCOPE);
     member.config = Some(config);
     assert_eq!(
         member
@@ -363,4 +255,45 @@ fn member_lookup_requires_the_parent_action_and_mints_only_member_read() {
         serde_json::from_slice::<serde_json::Value>(&req.body).unwrap(),
         serde_json::json!({"scope":"members:read"})
     );
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn author_search_delegates_member_read_only_when_the_parent_allows_it() {
+    use crate::cloud::http_tests::server;
+
+    let token = "synthetic-author-search-child";
+    for (parent, requested, echoed, expected) in [
+        (
+            CAPTURE_SESSION_AND_MEMBERS_SCOPE,
+            AUTHOR_SCOPE,
+            AUTHOR_SCOPE,
+            Ok(token.to_owned()),
+        ),
+        (CLI_SCOPE, CLI_SCOPE, CLI_SCOPE, Ok(token.to_owned())),
+        (
+            CLI_SCOPE,
+            CLI_SCOPE,
+            AUTHOR_SCOPE,
+            Err(Failure::InvalidResponse),
+        ),
+    ] {
+        let response = token_response(echoed, token);
+        let (config, worker) = server(200, &response);
+        let directory = tempfile::tempdir().unwrap();
+        let mut engine = Engine::with_test_cli_grant(directory.path(), parent);
+        engine.config = Some(config);
+
+        assert_eq!(
+            engine
+                .cli_device_session(ReadScope::AuthorSearch, &|| true)
+                .map(|(_, token, _)| token),
+            expected
+        );
+        let request = worker.join().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
+            serde_json::json!({ "scope": requested })
+        );
+    }
 }

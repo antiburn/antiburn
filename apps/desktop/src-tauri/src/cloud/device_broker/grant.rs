@@ -44,9 +44,10 @@ impl Engine {
         }
         let request = self.access_request()?;
         let session = &request.access.session;
-        // Least privilege: the shared grant must already carry exactly the
-        // minimum CLI read scope. A broader grant is not required, extra scope
-        // is not forwarded, and no missing scope is requested automatically.
+        // The shared grant must already include every action this read scope requires.
+        // `delegated_token` adds the optional `members:read` action only for
+        // `ReadScope::AuthorSearch` when the parent grant allows it.
+        // Desktop never requests missing actions automatically.
         if !cli_scope_present(session, scope.actions())
             || session.workspace.kind != WorkspaceKind::Personal
         {

@@ -162,20 +162,68 @@ fn rejects_shared_directories_and_symlinked_entries() {
 
 #[tokio::test]
 async fn member_request_selects_only_the_member_read_scope() {
+    assert_request_scope(MEMBER_REQUEST, ReadScope::Members).await;
+}
+
+#[tokio::test]
+async fn author_request_selects_the_author_search_scope() {
+    assert_request_scope(AUTHOR_REQUEST, ReadScope::AuthorSearch).await;
+}
+
+async fn assert_request_scope(request: &[u8], expected: ReadScope) {
     let directory = directory();
     let (path, task) = start(
         directory.path(),
-        |scope| {
-            assert_eq!(scope, ReadScope::Members);
+        move |scope| {
+            assert_eq!(scope, expected);
             std::future::ready(Some((7, BrokerReply::Connected(claim()))))
         },
         |_| true,
     )
     .await;
-    let response = exchange(&path, MEMBER_REQUEST).await;
+    let response = exchange(&path, request).await;
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&response).unwrap()["read_token"],
         "synthetic-read-token"
     );
     task.abort();
+}
+
+#[tokio::test]
+async fn sends_the_exact_wire_line_for_non_connected_replies() {
+    type MakeReply = fn() -> Option<BrokerReply>;
+    let cases: [(MakeReply, &[u8]); 6] = [
+        (
+            || Some(BrokerReply::UpdateRequired),
+            b"{\"status\":\"update_required\"}\n",
+        ),
+        (
+            || Some(BrokerReply::ReauthRequired),
+            b"{\"status\":\"reauth_required\"}\n",
+        ),
+        (
+            || Some(BrokerReply::SignedOut),
+            b"{\"status\":\"not_connected\"}\n",
+        ),
+        (
+            || Some(BrokerReply::AccessDenied),
+            b"{\"status\":\"access_denied\"}\n",
+        ),
+        (
+            || Some(BrokerReply::TemporarilyUnavailable),
+            b"{\"status\":\"unavailable\"}\n",
+        ),
+        (|| None, b"{\"status\":\"unavailable\"}\n"),
+    ];
+    for (reply, expected) in cases {
+        let directory = directory();
+        let (path, task) = start(
+            directory.path(),
+            move |_| std::future::ready(reply().map(|reply| (7, reply))),
+            |generation| generation == 7,
+        )
+        .await;
+        assert_eq!(exchange(&path, REQUEST).await, expected);
+        task.abort();
+    }
 }
