@@ -110,7 +110,7 @@ describe("Local tab", () => {
       sources({
         local: [
           repo("app", { key: "a", sessionCount: 4 }),
-          repo("app", { key: "b", sessionCount: 1, enabled: false }),
+          repo("app", { key: "b", repoRoot: "/other/app", sessionCount: 1, enabled: false }),
         ],
       }),
     )
@@ -220,6 +220,7 @@ describe("Local tab", () => {
     expect(result.chosen[0]?.groupId).toBeUndefined()
     expect(result.chosen[0]).toMatchObject({
       path: "/code/app",
+      sessionCount: 4,
       worktreeCount: 2,
       worktreePaths: ["/other/app", "/wt/other"],
     })

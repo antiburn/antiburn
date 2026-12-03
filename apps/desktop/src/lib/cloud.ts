@@ -82,8 +82,8 @@ export interface CloudProjectGroup {
   canOpen?: boolean
   githubOrganization?: string
   /**
-   * The environment key of a non-native group, such as `wsl:<distro>` or `ssh:<host>`.
-   * Absent for native folders. Cloud captures only native folders.
+   * The environment key, as Desktop gives it: `native`, `wsl:<distro>` or `ssh:<host>`.
+   * View groups always set it. Cloud captures only native folders.
    */
   environment?: string
   isRepository?: boolean
