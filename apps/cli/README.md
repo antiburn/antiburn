@@ -236,9 +236,11 @@ Cloud search uses `POST /v1/workspaces/{workspace_id}/sessions/search`. It accep
 up to 200 UTF-8 bytes of search text and page sizes of 1 to 100. Without
 `--limit`, the CLI uses `search_limit` from the config, which defaults to 20.
 Text output shows a shell command for the next page when one is available.
-Run it from the same directory to keep any relative `--config` path. With
-`--json`, repeat the same query, workspace, limit, filters, and source when
-passing `next_cursor` to `--after`. Cloud-only searches also accept `--before`.
+Run it from the same directory to keep any relative `--config` path. If the
+CLI cannot print a safe command, add `--json` to the original search. Keep the
+same config, query, workspace, limit, filters, and source when passing
+`next_cursor` to `--after`. For Cloud-only searches, pass `previous_cursor` to
+`--before` to go back.
 Combined search returns Cloud hits in server order, then local hits in local
 index order. A search hit contains no receipt that links it to a local session.
 The CLI keeps the two identities separate.

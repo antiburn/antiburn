@@ -8,9 +8,12 @@ use serde::Serialize;
 mod paging;
 
 #[cfg(feature = "cloud")]
-use crate::cloud::{self, CloudSession};
 use crate::{
-    cli::{GetArgs, GetSource, SearchArgs, SearchMode},
+    cli::SearchMode,
+    cloud::{self, CloudSession},
+};
+use crate::{
+    cli::{GetArgs, GetSource, SearchArgs},
     config::Config,
     document::SessionDocument,
     search::{self, SearchSession},
@@ -113,12 +116,40 @@ enum SessionResult {
     Search {
         response: SearchResponse,
         #[cfg(feature = "cloud")]
-        continuations: String,
+        paging: Option<Box<paging::Context>>,
     },
     Get(Box<SessionDocument>),
 }
 
 impl SessionOutput {
+    /// Keep the original invocation for text pages that have cursors.
+    pub(crate) fn from_search(
+        args: SearchArgs,
+        response: SearchResponse,
+        #[cfg(feature = "cloud")] limit: u16,
+        #[cfg(feature = "cloud")] config_path: Option<std::path::PathBuf>,
+        #[cfg(feature = "cloud")] debug_terminal: bool,
+    ) -> Self {
+        let json = args.json;
+        Self {
+            json,
+            result: SessionResult::Search {
+                #[cfg(feature = "cloud")]
+                paging: (!json
+                    && (response.next_cursor.is_some() || response.previous_cursor.is_some()))
+                .then(|| {
+                    Box::new(paging::Context {
+                        args,
+                        limit,
+                        config_path,
+                        debug_terminal,
+                    })
+                }),
+                response,
+            },
+        }
+    }
+
     pub(crate) async fn write(
         self,
         writer: &mut (impl tokio::io::AsyncWrite + Unpin),
@@ -138,7 +169,7 @@ impl SessionOutput {
             SessionResult::Search {
                 response,
                 #[cfg(feature = "cloud")]
-                continuations,
+                paging,
             } => {
                 let count = response.sessions.len();
                 let _ = writeln!(
@@ -154,7 +185,9 @@ impl SessionOutput {
                     text.push_str("More matches may exist. Narrow the query or raise --limit.\n");
                 }
                 #[cfg(feature = "cloud")]
-                text.push_str(&continuations);
+                if let Some(paging) = paging {
+                    paging.write(&mut text, &response);
+                }
                 if response.author_filter_applied == Some(false) {
                     text.push_str(
                         "The service did not apply the author filter; results are not attributed to that author.\n",
@@ -169,116 +202,70 @@ impl SessionOutput {
     }
 }
 
-/// Search local metadata by default. Cloud requires the feature and read setup.
+/// Search with the resolved limit. Cloud requires the feature and read setup.
 pub(crate) async fn search(
-    args: SearchArgs,
+    args: &SearchArgs,
+    limit: u16,
     config: Config,
-    #[cfg(feature = "cloud")] config_path: Option<&std::path::Path>,
-    #[cfg(feature = "cloud")] debug_terminal: bool,
-) -> Result<SessionOutput, String> {
+) -> Result<SearchResponse, String> {
+    let query = args.query.as_deref().unwrap_or_default();
     #[cfg(feature = "cloud")]
-    let filters = cloud::SessionFilters {
-        active_from: args.active_from.clone(),
-        active_before: args.active_before.clone(),
-        author_id: args.author_id.clone(),
-        author_name: args.author_name.clone(),
-        author_email: args.author_email.clone(),
-    };
-    #[cfg(feature = "cloud")]
-    let cloud_only = args.workspace.is_some()
-        || filters.has_author()
-        || filters.active_from.is_some()
-        || filters.active_before.is_some()
-        || args.before.is_some();
-    #[cfg(feature = "cloud")]
-    let mut args = {
-        let mut args = args;
+    {
+        let filters = cloud::SessionFilters {
+            active_from: args.active_from.as_deref(),
+            active_before: args.active_before.as_deref(),
+            author_id: args.author_id.as_deref(),
+            author_name: args.author_name.as_deref(),
+            author_email: args.author_email.as_deref(),
+        };
+        let cloud_only = args.workspace.is_some()
+            || filters.has_author()
+            || filters.active_from.is_some()
+            || filters.active_before.is_some()
+            || args.before.is_some();
+        let mut source = args.source;
         if cloud_only {
-            if matches!(args.source, Some(SearchMode::Local | SearchMode::All)) {
+            if matches!(source, Some(SearchMode::Local | SearchMode::All)) {
                 return Err(
                     "workspace, time, author and backward paging require Cloud search".into(),
                 );
             }
-            args.source = Some(SearchMode::Cloud);
+            source = Some(SearchMode::Cloud);
         }
-        if args.after.is_some() && args.source.is_none() {
-            args.source = Some(SearchMode::All);
+        if args.after.is_some() && source.is_none() {
+            source = Some(SearchMode::All);
         }
-        if args.after.is_some() && matches!(args.source, Some(SearchMode::Local)) {
+        if args.after.is_some() && matches!(source, Some(SearchMode::Local)) {
             return Err("--after requires Cloud or combined search".into());
         }
-        args
-    };
-    #[cfg(feature = "cloud")]
-    let limit = args.limit.unwrap_or(config.search_limit);
-    let query = args.query.clone().unwrap_or_default();
-    let response = match args.source {
-        Some(SearchMode::Local) => local_search(query, args.limit, config).await?,
-        #[cfg(feature = "cloud")]
-        Some(mode) => {
-            let client = cloud_client(&config).await?;
+        let client = match source {
+            Some(SearchMode::Local) => None,
+            Some(_) => Some(cloud_client(&config).await?),
+            None => cloud::CloudClient::connect(&config).await?,
+        };
+        if let Some(client) = client {
             let workspace_id = args.workspace.unwrap_or_else(|| client.workspace_id());
-            cloud::search(
-                mode,
+            return cloud::search(
+                source.unwrap_or(SearchMode::All),
                 cloud::SearchRequest {
                     query,
-                    limit: args.limit,
+                    limit,
                     filters,
-                    after: args.after.take(),
-                    before: args.before.take(),
+                    after: args.after.as_deref(),
+                    before: args.before.as_deref(),
                     workspace_id,
                 },
                 config,
                 client,
             )
-            .await?
+            .await;
         }
-        #[cfg(feature = "cloud")]
-        None => match cloud::CloudClient::connect(&config).await? {
-            Some(client) => {
-                let workspace_id = args.workspace.unwrap_or_else(|| client.workspace_id());
-                cloud::search(
-                    SearchMode::All,
-                    cloud::SearchRequest {
-                        query,
-                        limit: args.limit,
-                        filters,
-                        after: args.after.take(),
-                        before: args.before.take(),
-                        workspace_id,
-                    },
-                    config,
-                    client,
-                )
-                .await?
-            }
-            None => local_search(query, args.limit, config).await?,
-        },
-        #[cfg(not(feature = "cloud"))]
-        None => local_search(query, args.limit, config).await?,
-    };
-    Ok(SessionOutput {
-        json: args.json,
-        result: SessionResult::Search {
-            #[cfg(feature = "cloud")]
-            continuations: paging::continuations(
-                &args,
-                &response,
-                limit,
-                config_path,
-                debug_terminal,
-            ),
-            response,
-        },
-    })
+    }
+    local_search(query, limit, config).await
 }
 
-async fn local_search(
-    query: String,
-    limit: Option<u16>,
-    config: Config,
-) -> Result<SearchResponse, String> {
-    let result = search::lookup(query, limit, config).await?;
+async fn local_search(query: &str, limit: u16, config: Config) -> Result<SearchResponse, String> {
+    let result = search::lookup_page(query.to_owned(), limit, config, None).await?;
     Ok(SearchResponse {
         source: "local",
         sources: SearchSources {
