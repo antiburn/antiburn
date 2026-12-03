@@ -41,6 +41,16 @@ export type CloudSourceKind =
   | "pi_jsonl"
   | "cursor_cli_agent_jsonl"
   | "cursor_ide_composer"
+export interface CloudProjectConfirmation {
+  id: string
+  environment: string
+  path: string | null
+  groupingComplete: boolean
+  repositoryWide: boolean
+  folderPaths: readonly string[] | null
+  selections: readonly string[]
+}
+
 /** Renderer display data from desktop project/CWD evidence, not a provider source.
  * Desktop code owns grouping, path identity, distinct-session counts, and worktree
  * membership. Include all current path members, including external worktrees and
@@ -73,8 +83,9 @@ export interface CloudProjectGroup {
   indexedAgents?: readonly string[]
   /** The previous read verified capture for this group. */
   previouslyEligible?: boolean
-  /** Bind a local destination draft while the current read checks this row. */
-  pendingConfirmationKey?: string
+  /** Keep this destination staged until discovery verifies the previous folder scope. */
+  confirmationPending?: boolean
+  confirmation?: CloudProjectConfirmation
   destinationNeedsReview?: boolean
   /** Freeze this group's exact paths and source bindings, including when unchecked. */
   confirmationKey?: string

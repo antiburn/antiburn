@@ -535,9 +535,8 @@ export function CloudProjectFolders({
                 ? !!savedDestination || (choices[group.id] ?? !showPicker)
                 : edit !== null
             const unverified = group.discoveryStale || group.groupingComplete === false
-            const pending = !!group.pendingConfirmationKey
             const destinationStatus =
-              pending && !savedDestination
+              group.confirmationPending && !savedDestination
                 ? checkingMore
                   ? "Checking folder details…"
                   : "Folder details need refresh"

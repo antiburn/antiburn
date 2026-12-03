@@ -152,24 +152,28 @@ export class CloudProjectDraft {
     const snapshot = this.observer.getSnapshot()
     const incompleteRead = state !== undefined || hasMore || pages.partial
     const prior = snapshot.projects
+    const canKeepOnboardingChoice =
+      this.observer.sortNewGroups && !provisional && !prior?.scopeInvalid
     const current = new Map(discovered.map((group) => [group.id, group]))
+    const discoveredPaths = new Set(discovered.flatMap((group) => group.memberPaths))
     const retained = (prior?.groups ?? []).flatMap((previous) => {
       if (!previous.captureSupported && !previous.previouslyEligible) return []
       const next = current.get(previous.id)
       const missingMembers = previous.memberPaths.some(
         (path) => !next?.memberPaths.includes(path),
       )
-      const key = previous.pendingConfirmationKey ?? previous.confirmationKey
-      const pending = this.observer.sortNewGroups && !provisional && !prior?.scopeInvalid && key
       const proofIncomplete =
         incompleteRead &&
-        pending &&
-        next?.confirmationKey &&
-        next.confirmationKey !== key &&
-        projectConfirmationMayBeIncomplete(next.confirmationKey, key)
+        canKeepOnboardingChoice &&
+        previous.confirmation &&
+        next?.confirmation &&
+        next.confirmationKey !== previous.confirmationKey &&
+        projectConfirmationMayBeIncomplete(next.confirmation, previous.confirmation)
       // Retained paths and keys describe the row the user saw. They cannot grant sync.
       if (
-        (incompleteRead && (!next?.captureSupported || missingMembers || proofIncomplete)) ||
+        (incompleteRead &&
+          !previous.discoveryMissing &&
+          (!next?.captureSupported || missingMembers || proofIncomplete)) ||
         next?.groupingComplete === false
       ) {
         current.delete(previous.id)
@@ -179,12 +183,17 @@ export class CloudProjectDraft {
             captureSupported: false,
             discoveryStale: true,
             previouslyEligible: true,
-            ...(pending && { pendingConfirmationKey: key }),
+            confirmationPending: canKeepOnboardingChoice && !!previous.confirmationKey,
           },
         ]
       }
       if (!next) {
-        if (!this.observer.sortNewGroups || prior?.scopeInvalid) return []
+        if (
+          !this.observer.sortNewGroups ||
+          prior?.scopeInvalid ||
+          previous.memberPaths.some((path) => discoveredPaths.has(path))
+        )
+          return []
         const missing: CloudProjectGroup = {
           ...previous,
           captureSupported: false,
@@ -192,7 +201,8 @@ export class CloudProjectDraft {
           discoveryMissing: true,
           previouslyEligible: true,
         }
-        delete missing.pendingConfirmationKey
+        delete missing.confirmationPending
+        delete missing.confirmation
         delete missing.confirmationKey
         return [missing]
       }
@@ -330,6 +340,7 @@ export class CloudProjectDraft {
       return (
         !group?.captureSupported ||
         group.discoveryStale ||
+        group.confirmationPending ||
         !staged ||
         group.confirmationKey !== staged
       )
@@ -340,7 +351,7 @@ export class CloudProjectDraft {
   select(projects: Projects, id: string, selected: boolean, target?: string, settings = false) {
     const group = projects.groups.find((item) => item.id === id)
     if (!settings) {
-      const key = group?.pendingConfirmationKey ?? group?.confirmationKey
+      const key = group?.confirmationKey
       if (selected && target && key) this.discoveryChoices.set(id, key)
       else this.discoveryChoices.delete(id)
     }

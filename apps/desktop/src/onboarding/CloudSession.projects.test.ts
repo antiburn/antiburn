@@ -394,13 +394,13 @@ it.each([true, false])(
       const pending = session.getSnapshot()
       expect(pending.projects?.hasMore).toBe(true)
       expect(pending.projects?.targets?.[full.id]).toBe("synthetic-personal")
-      expect(pending.projects?.groups[0]?.pendingConfirmationKey).toBeDefined()
+      expect(pending.projects?.groups[0]?.confirmationPending).toBe(true)
       expect(await session.startSync(pending)).toBeFalsy()
       expect(ongoing.enable).not.toHaveBeenCalled()
 
       await session.loadMoreProjects()
       const done = session.getSnapshot()
-      expect(done.projects?.groups[0]?.pendingConfirmationKey).toBeUndefined()
+      expect(done.projects?.groups[0]?.confirmationPending).toBeUndefined()
       expect(done.projects?.choices[full.id]).toBe(restored)
       expect(done.projects?.targets?.[full.id]).toBe(
         restored ? "synthetic-personal" : undefined,

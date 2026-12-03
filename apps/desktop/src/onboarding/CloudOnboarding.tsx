@@ -245,7 +245,7 @@ export function CloudOnboarding({
     ) ?? []
   const selectedProjects = visibleGroups.filter(
     (group) =>
-      (group.captureSupported || group.pendingConfirmationKey) &&
+      (group.captureSupported || group.confirmationPending) &&
       !savedDestinations.has(group.id) &&
       !editedDestinations.has(group.id) &&
       projects?.choices[group.id] === true,
@@ -257,9 +257,7 @@ export function CloudOnboarding({
         ? editedDestinations.get(id) !== null
         : savedDestinations.has(id),
     ).length
-  const selectedFoldersNeedCheck = selectedProjects.some(
-    (group) => group.pendingConfirmationKey,
-  )
+  const selectedFoldersNeedCheck = selectedProjects.some((group) => group.confirmationPending)
   const savedOnly = !hasFolderEdits && selectedProjects.length === 0 && selectedFolders > 0
   const selectionNeedsReview = session.onboardingSelectionNeedsReview
   const needsWorkspaceChoice = selectedProjects.some((group) => !projects?.targets?.[group.id])
@@ -371,7 +369,9 @@ export function CloudOnboarding({
   const workspaceNote =
     syncBlocker ??
     (hasWorkspaceChoice ? "Each folder uploads only to its selected workspace." : null)
-  const selectableFolders = visibleGroups.length
+  const selectableFolders = visibleGroups.filter(
+    (group) => !group.discoveryMissing || savedDestinations.has(group.id),
+  ).length
   const folderStatus = useRef<HTMLSpanElement>(null)
   const [inlineStatusVisible, setInlineStatusVisible] = useState(true)
   const initialCheck = checkingFolders && !visibleGroups.length
