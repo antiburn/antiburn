@@ -817,15 +817,15 @@ fn preserves_projected_sections_and_semantic_numbers() {
 #[test]
 fn reads_a_document_at_the_wire_size_limit() {
     let mut content = "\u{7f}".repeat(14 * 1024 * 1024);
-    content.push('\u{2028}');
+    content.push_str("\u{2028}\u{e0061}");
     let padding = DOCUMENT_BYTES - document(SESSION, "").to_string().len() - content.len();
     content.push_str(&"x".repeat(padding));
     let body = document(SESSION, &content).to_string();
     assert_eq!(body.len(), DOCUMENT_BYTES);
     let args = ["get", SESSION, "--source", "cloud"];
-    for (json, escaped_del, escaped_separator) in [
-        (true, "\\u007f", "\\u2028"),
-        (false, "\\u{7f}", "\\u{2028}"),
+    for (json, escaped_del, escaped_separator, escaped_tag) in [
+        (true, r"\u007f", r"\u2028", r"\udb40\udc61"),
+        (false, r"\u{7f}", r"\u{2028}", r"\u{e0061}"),
     ] {
         let (origin, server) = serve(http("200 OK", &body));
         let fixture = Fixture::new(&origin);
@@ -844,7 +844,8 @@ fn reads_a_document_at_the_wire_size_limit() {
         let stdout = std::str::from_utf8(&output.stdout).unwrap();
         assert!(stdout.contains(escaped_del));
         assert!(stdout.contains(escaped_separator));
-        assert!(!stdout.contains(['\u{7f}', '\u{2028}']));
+        assert!(stdout.contains(escaped_tag));
+        assert!(!stdout.contains(['\u{7f}', '\u{2028}', '\u{e0061}']));
         if json {
             let decoded = read_success(output);
             assert_eq!(
@@ -1303,7 +1304,7 @@ fn team_search_keeps_the_author_id_when_the_display_name_is_null() {
 }
 
 #[test]
-fn cloud_text_hint_continues_the_same_search_with_the_configured_page_size() {
+fn cloud_text_hint_keeps_the_page_size_after_the_config_changes() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
     std::fs::write(
@@ -1328,6 +1329,11 @@ fn cloud_text_hint_continues_the_same_search_with_the_configured_page_size() {
             .args(["search", "sample", "--source", "cloud"]),
     );
     server.join().unwrap();
+    std::fs::write(
+        &fixture.config,
+        json!({"data_root": fixture.root.path(), "search_limit": 13}).to_string(),
+    )
+    .unwrap();
     let server = serve_search_page(
         &listener,
         json!({"q":"sample", "page":{"size":7,"after":"-next"}}),

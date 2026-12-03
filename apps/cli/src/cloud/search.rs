@@ -23,31 +23,29 @@ use sha2::{Digest, Sha256};
 
 const MAX_QUERY_BYTES: usize = 200;
 
-/// One Cloud session search. `query` optional text; filters and paging applied by the service.
-#[derive(Clone, Default)]
-pub(crate) struct SearchRequest {
-    pub query: String,
-    pub limit: Option<u16>,
-    pub filters: SessionFilters,
-    pub after: Option<String>,
-    pub before: Option<String>,
+/// One Cloud session search. The limit is the resolved page size for both sources.
+pub(crate) struct SearchRequest<'a> {
+    pub query: &'a str,
+    pub limit: u16,
+    pub filters: SessionFilters<'a>,
+    pub after: Option<&'a str>,
+    pub before: Option<&'a str>,
     pub workspace_id: uuid::Uuid,
 }
 
 /// Session filters passed through to `POST .../sessions/search`. Author selectors are exclusive.
-#[derive(Clone, Default)]
-pub(crate) struct SessionFilters {
+pub(crate) struct SessionFilters<'a> {
     /// Keep sessions active at or after this RFC 3339 time. Overlap, not session start.
-    pub active_from: Option<String>,
+    pub active_from: Option<&'a str>,
     /// Keep sessions whose first activity is before this RFC 3339 time. Overlap, not session start.
-    pub active_before: Option<String>,
+    pub active_before: Option<&'a str>,
     /// Exclusive author selector.
-    pub author_id: Option<String>,
-    pub author_name: Option<String>,
-    pub author_email: Option<String>,
+    pub author_id: Option<&'a str>,
+    pub author_name: Option<&'a str>,
+    pub author_email: Option<&'a str>,
 }
 
-impl SessionFilters {
+impl SessionFilters<'_> {
     /// True when any author selector is set. Requires member reading on the service.
     pub(crate) fn has_author(&self) -> bool {
         self.author_id.is_some() || self.author_name.is_some() || self.author_email.is_some()
@@ -121,24 +119,24 @@ enum Position {
 #[derive(Deserialize, Serialize)]
 struct CombinedCursor(String, Position, Option<MatchedPage>);
 
-fn query_body(request: &SearchRequest) -> Value {
+fn query_body(request: &SearchRequest<'_>) -> Value {
     let mut body = Map::new();
     if !request.query.is_empty() {
         body.insert("q".into(), json!(request.query));
     }
     let mut filter = Map::new();
     for (key, value) in [
-        ("active_from", &request.filters.active_from),
-        ("active_before", &request.filters.active_before),
+        ("active_from", request.filters.active_from),
+        ("active_before", request.filters.active_before),
     ] {
         if let Some(value) = value {
             filter.insert(key.into(), json!(value));
         }
     }
     for (key, value) in [
-        ("id", &request.filters.author_id),
-        ("name", &request.filters.author_name),
-        ("email", &request.filters.author_email),
+        ("id", request.filters.author_id),
+        ("name", request.filters.author_name),
+        ("email", request.filters.author_email),
     ] {
         if let Some(value) = value {
             filter.insert("author".into(), json!({key:value}));
@@ -196,7 +194,7 @@ async fn fetch_page(
 
 pub(crate) async fn search(
     mode: SearchMode,
-    request: SearchRequest,
+    request: SearchRequest<'_>,
     config: Config,
     client: CloudClient,
 ) -> Result<SearchResponse, String> {
@@ -206,7 +204,7 @@ pub(crate) async fn search(
         ));
     }
     let combined = matches!(mode, SearchMode::All);
-    let limit = request.limit.unwrap_or(config.search_limit);
+    let limit = request.limit;
     let mut body = query_body(&request);
     let context = json!([
         client.origin.as_str(),
@@ -219,7 +217,7 @@ pub(crate) async fn search(
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     let mut matched = None;
-    let position = match (combined, request.after.as_deref()) {
+    let position = match (combined, request.after) {
         (true, Some(cursor)) => {
             let CombinedCursor(saved, pos, proof) = serde_json::from_slice(
                 &URL_SAFE_NO_PAD
@@ -252,7 +250,7 @@ pub(crate) async fn search(
     if let Some(Position::Cloud(cursor)) = &position {
         page.insert("after".into(), json!(cursor));
     }
-    if let Some(cursor) = &request.before {
+    if let Some(cursor) = request.before {
         page.insert("before".into(), json!(cursor));
     }
     body["page"] = Value::Object(page);
@@ -278,10 +276,11 @@ pub(crate) async fn search(
             _ => None,
         };
         let origin = client.origin.origin().ascii_serialization();
+        let query = request.query.to_owned();
         let rows = tokio::task::spawn_blocking(move || {
             combined::combine(
                 config,
-                request.query,
+                query,
                 origin,
                 request.workspace_id,
                 combined::Traversal {
