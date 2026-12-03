@@ -153,6 +153,42 @@ it("keeps Settings choices unselected when the port supports onboarding previews
   }
 })
 
+it.each([
+  ["suggests a matching team folder", undefined, true],
+  ["does not suggest a folder with an old group opt-out", "old-id", false],
+])("%s", async (_, legacyOptOutId, suggested) => {
+  const { port, ongoing } = cloudProjectFixture()
+  const group = projectGroup({
+    githubOrganization: "example-org",
+    ...(legacyOptOutId && { legacyOptOutId }),
+  })
+  const page = projectPage([group])
+  port.ongoing!.previewGroups = vi.fn(async () => page)
+  port.workspaces = vi.fn(async () => [
+    { id: "synthetic-personal", name: "Personal", kind: "personal" as const },
+    {
+      id: "example-team",
+      name: "Example Team",
+      kind: "team" as const,
+      githubOrganization: "example-org",
+    },
+  ])
+  ongoing.groups.mockResolvedValue(page)
+  ongoing.status.mockResolvedValue(ongoingStatus({ projectChoices: { "old-id": false } }))
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
+    await vi.waitFor(() =>
+      expect(session.getSnapshot().projects?.suggestedProjectIds?.has("studio") ?? false).toBe(
+        suggested,
+      ),
+    )
+  } finally {
+    stop()
+  }
+})
+
 it("keeps verified Settings choices usable while later folders load", async () => {
   const { port, ongoing } = cloudProjectFixture()
   let finish!: (page: ProjectPage) => void
