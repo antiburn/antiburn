@@ -18,7 +18,9 @@ path = "src/main.rs"
 antiburn-checks-store = { path = "../../crates/antiburn-checks-store" }
 antiburn-local = { path = "../../crates/antiburn-local" }
 base64 = { version = "0.22", optional = true }
-clap = { version = "4.5", features = ["derive"] }
+clap = { version = "4.5", features = ["derive", "wrap_help"] }
+terminal_size = "0.4"
+textwrap = { version = "0.16", default-features = false, features = ["unicode-width"] }
 dirs = "7"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"], optional = true }
 rusqlite = { version = "0.32.1", features = ["bundled", "hooks", "limits"] }
@@ -30,6 +32,7 @@ time = { version = "0.3", features = ["parsing"], optional = true }
 tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "rt"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "fmt", "json"] }
+unicode-general-category = "1.1"
 uuid = { version = "1", features = ["serde"], optional = true }
 
 [features]

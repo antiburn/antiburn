@@ -8,6 +8,7 @@ mod document;
 mod logging;
 pub mod search;
 mod sessions;
+mod terminal;
 
 use crate::cli::Command;
 
@@ -66,6 +67,20 @@ impl Response {
         self,
         writer: &mut W,
     ) -> Result<(), String> {
+        self.write_summary(writer, terminal::Terminal::default())
+            .await
+    }
+
+    pub async fn write_stdout(self) -> Result<(), String> {
+        self.write_summary(&mut tokio::io::stdout(), terminal::Terminal::stdout())
+            .await
+    }
+
+    async fn write_summary<W: tokio::io::AsyncWrite + Unpin>(
+        self,
+        writer: &mut W,
+        terminal: terminal::Terminal,
+    ) -> Result<(), String> {
         use tokio::io::AsyncWriteExt;
 
         match self {
@@ -86,7 +101,7 @@ impl Response {
             }
             #[cfg(feature = "cloud")]
             Self::Workspaces(text) => write_output(writer, text.as_bytes()).await,
-            Self::Sessions(response) => response.write(writer).await,
+            Self::Sessions(response) => response.write(writer, terminal).await,
         }
     }
 }

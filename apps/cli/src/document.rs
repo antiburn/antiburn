@@ -1,5 +1,6 @@
 //! Versioned session document shared by local reads and the Cloud client.
 
+use crate::terminal::{safe_text, terminal_control};
 use std::io::{self, Write};
 
 #[cfg(feature = "cloud")]
@@ -397,9 +398,9 @@ impl SessionDocument {
     }
 
     /// Escape captured text so it cannot control the terminal.
-    pub(crate) fn to_text(&self) -> Result<Vec<u8>, String> {
+    pub(crate) fn to_text(&self, terminal: crate::terminal::Terminal) -> Result<Vec<u8>, String> {
         let mut output = DocumentBytes(Vec::new());
-        self.write_text(&mut output)
+        self.write_text(&mut output, terminal)
             .map_err(|_| DOCUMENT_LIMIT_ERROR)?;
         Ok(output.0)
     }
@@ -413,18 +414,27 @@ impl SessionDocument {
         .unwrap_or("Untitled session")
     }
 
-    fn write_text(&self, output: &mut impl Write) -> io::Result<()> {
+    fn write_text(
+        &self,
+        output: &mut impl Write,
+        terminal: crate::terminal::Terminal,
+    ) -> io::Result<()> {
         let header = &self.document.header;
-        write_escaped_text(output, self.display_title())?;
-        output.write_all(b"\nSession ")?;
-        write_escaped_text(output, &self.session_id)?;
+        writeln!(output, "{}", terminal.title(self.display_title()))?;
+        write!(output, "{} ", terminal.label("Session"))?;
+        write!(output, "{}", safe_text(&self.session_id))?;
         writeln!(output, " ({})", self.source.label())?;
         output.write_all(b"Agent: ")?;
-        write_escaped_text(output, &header.agent.name)?;
+        write!(output, "{}", safe_text(&header.agent.name))?;
         output.write_all(b"\n")?;
+        if let Some(workspace) = &self.workspace_id {
+            write!(output, "Workspace: ")?;
+            write!(output, "{}", safe_text(workspace))?;
+            writeln!(output)?;
+        }
         if let Some(environment) = &self.environment_key {
             output.write_all(b"Environment: ")?;
-            write_escaped_text(output, environment)?;
+            write!(output, "{}", safe_text(environment))?;
             output.write_all(b"\n")?;
         }
         if self.stale == Some(true) {
@@ -442,6 +452,7 @@ impl SessionDocument {
             output.write_all(b"Document projection is partial.\n")?;
         }
         writeln!(output, "Messages: {}", self.document.messages.len())?;
+        let mut omitted_parts = false;
         for message in &self.document.messages {
             let role = match message.role {
                 Role::User => "User",
@@ -456,25 +467,23 @@ impl SessionDocument {
                 if matches!(part.kind.as_str(), "text" | "refusal")
                     && let Some(text) = &part.text
                 {
+                    write!(output, "{}", safe_text(&message.id))?;
+                    output.write_all(b" / ")?;
+                    write!(output, "{}", safe_text(&part.id))?;
+                    writeln!(output)?;
                     write!(output, "{role}: \"")?;
-                    write_escaped_text(output, text)?;
+                    write!(output, "{}", safe_text(text))?;
                     output.write_all(b"\"\n")?;
+                } else {
+                    omitted_parts = true;
                 }
             }
         }
+        if omitted_parts {
+            writeln!(output, "Use --json to read the other message parts.")?;
+        }
         Ok(())
     }
-}
-
-/// Keep debug escaping for terminal safety, but leave apostrophes literal.
-fn write_escaped_text(output: &mut impl Write, text: &str) -> io::Result<()> {
-    for (index, segment) in text.split('\'').enumerate() {
-        if index != 0 {
-            output.write_all(b"'")?;
-        }
-        write!(output, "{}", segment.escape_debug())?;
-    }
-    Ok(())
 }
 
 struct DocumentBytes(Vec<u8>);
@@ -503,14 +512,11 @@ impl serde_json::ser::Formatter for SafeJson {
     ) -> io::Result<()> {
         let mut start = 0;
         for (index, character) in fragment.char_indices() {
-            if character.is_control()
-                || matches!(
-                    character,
-                    '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-                )
-            {
+            if terminal_control(character) {
                 writer.write_all(&fragment.as_bytes()[start..index])?;
-                write!(writer, "\\u{:04x}", character as u32)?;
+                for code_unit in character.encode_utf16(&mut [0; 2]) {
+                    write!(writer, "\\u{code_unit:04x}")?;
+                }
                 start = index + character.len_utf8();
             }
         }

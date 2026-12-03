@@ -724,15 +724,18 @@ fn large_document_body(size: usize) -> (String, String) {
 
 #[test]
 fn reads_one_document_and_drops_unknown_fields() {
-    let mut body = document(SESSION, "Synthetic reply.");
+    let message = "Synthetic\u{2060} reply\u{e0061}.";
+    let mut body = document(SESSION, message);
     body["environment_key"] = json!("synthetic-cloud-environment");
     body["future_envelope_field"] = json!("synthetic");
     body["document"]["messages"][0]["future_message_field"] = json!({"sample": 1});
     body["document"]["messages"][0]["parts"][0]["future_part_field"] = json!("synthetic");
     let (origin, server) = serve(http("200 OK", &body.to_string()));
     let fixture = Fixture::new(&origin);
-    let result = read_success(fixture.run(&["get", SESSION, "--source", "cloud"]));
-    assert_eq!(result, document(SESSION, "Synthetic reply."));
+    let output = fixture.run(&["get", SESSION, "--source", "cloud"]);
+    let text = std::str::from_utf8(&output.stdout).unwrap();
+    assert!(text.contains(r"Synthetic\u2060 reply\udb40\udc61."));
+    assert_eq!(read_success(output), document(SESSION, message));
     assert_cloud_request(
         server,
         &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document"),
@@ -781,15 +784,15 @@ fn preserves_projected_sections_and_semantic_numbers() {
 #[test]
 fn reads_a_document_at_the_wire_size_limit() {
     let mut content = "\u{7f}".repeat(14 * 1024 * 1024);
-    content.push('\u{2028}');
+    content.push_str("\u{2028}\u{e0061}");
     let padding = DOCUMENT_BYTES - document(SESSION, "").to_string().len() - content.len();
     content.push_str(&"x".repeat(padding));
     let body = document(SESSION, &content).to_string();
     assert_eq!(body.len(), DOCUMENT_BYTES);
     let args = ["get", SESSION, "--source", "cloud"];
-    for (json, escaped_del, escaped_separator) in [
-        (true, "\\u007f", "\\u2028"),
-        (false, "\\u{7f}", "\\u{2028}"),
+    for (json, escaped_del, escaped_separator, escaped_tag) in [
+        (true, r"\u007f", r"\u2028", r"\udb40\udc61"),
+        (false, r"\u{7f}", r"\u{2028}", r"\u{e0061}"),
     ] {
         let (origin, server) = serve(http("200 OK", &body));
         let fixture = Fixture::new(&origin);
@@ -808,7 +811,8 @@ fn reads_a_document_at_the_wire_size_limit() {
         let stdout = std::str::from_utf8(&output.stdout).unwrap();
         assert!(stdout.contains(escaped_del));
         assert!(stdout.contains(escaped_separator));
-        assert!(!stdout.contains(['\u{7f}', '\u{2028}']));
+        assert!(stdout.contains(escaped_tag));
+        assert!(!stdout.contains(['\u{7f}', '\u{2028}', '\u{e0061}']));
         if json {
             let decoded = read_success(output);
             assert_eq!(
@@ -825,9 +829,11 @@ fn reads_a_document_at_the_wire_size_limit() {
 
 #[test]
 fn displays_document_status_and_escapes_text() {
-    let mut body = document(SESSION, "Synthetic reply.\x1b[2J");
+    let title = "Cafe\u{301} ❤️ 👩‍💻 'reply' \"quoted\" \\n\nnext\u{00ad}\u{2064}\u{e0061}";
+    let escaped = r#"Café ❤️ 👩‍💻 'reply' \"quoted\" \\n\nnext\u{ad}\u{2064}\u{e0061}"#;
+    let mut body = document(SESSION, &format!("{title}\x1b[2J"));
     body["environment_key"] = json!("synthetic-cloud-environment");
-    body["title"] = json!("Synthetic title\nsecond line");
+    body["title"] = json!(title);
     body["document"]["header"]["title"] = json!("Recorded title");
     body["document"]["coverage"]["source"] = json!("partial");
     let (origin, server) = serve(http("200 OK", &body.to_string()));
@@ -839,7 +845,7 @@ fn displays_document_status_and_escapes_text() {
     );
     assert!(output.status.success(), "{:?}", output.stderr);
     let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.starts_with("Synthetic title\\nsecond line\n"));
+    assert!(text.starts_with(&format!("{escaped}\n")));
     assert!(text.contains(&format!("Session {SESSION} (cloud)")));
     assert!(text.contains("Agent: claude-code"));
     assert!(!text.contains("Environment:"));
@@ -847,7 +853,7 @@ fn displays_document_status_and_escapes_text() {
     assert!(text.contains("Cloud returned an older publication."));
     assert!(text.contains("Source coverage: partial"));
     assert!(text.contains("Document projection is partial."));
-    assert!(text.contains("Assistant: \"Synthetic reply.\\u{1b}[2J\""));
+    assert!(text.contains(&format!("Assistant: \"{escaped}\\u{{1b}}[2J\"")));
     assert!(!text.contains('\x1b'));
     assert_cloud_request(
         server,
@@ -1108,6 +1114,47 @@ fn readable_workspaces_uses_the_broker_and_preserves_paging_metadata() {
         ),
         first
     );
+}
+
+#[test]
+fn empty_workspace_summary_distinguishes_an_empty_page_from_an_empty_list() {
+    for (previous, total, after, expected) in [
+        (
+            None,
+            "0000000000000000000000000000000000",
+            false,
+            "No readable workspaces.",
+        ),
+        (Some("prev"), "7", true, "No workspaces on this page."),
+        (
+            None,
+            "7000000000000000000000000000000000",
+            false,
+            "No workspaces on this page.",
+        ),
+        (None, "0", true, "No workspaces on this page."),
+    ] {
+        let page = json!({"items": [], "page": {"size":10,"next_cursor":null,"previous_cursor":previous,"total_count":total}});
+        let (origin, server) = serve(http("200 OK", &page.to_string()));
+        let fixture = Fixture::new(&origin);
+        let mut command = fixture.command();
+        command.args(["workspaces", "--include-total"]);
+        let target = if after {
+            command.args(["--after", "last"]);
+            "/v1/me/workspaces?page%5Bsize%5D=10&page%5Bafter%5D=last&include_total=true"
+        } else {
+            "/v1/me/workspaces?page%5Bsize%5D=10&include_total=true"
+        };
+        let output = fixture.run_connected(&mut command);
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(text.lines().next(), Some(expected));
+        assert!(text.contains(&format!("Total: {total}")));
+        if let Some(cursor) = previous {
+            assert!(text.contains(&format!("Previous cursor: {cursor}")));
+        }
+        assert_cloud_request(server, target);
+    }
 }
 
 #[test]
