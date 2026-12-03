@@ -18,7 +18,8 @@ impl LegacyVault {
         }
     }
 
-    fn retire_rows(&self, profile: &Path) -> anyhow::Result<bool> {
+    fn retire_rows(&self, profile: &Path, next_rowid: &mut Option<i64>) -> anyhow::Result<bool> {
+        const BATCH_SIZE: usize = 16;
         let rows = {
             let db = self.store.lock();
             let exists:bool=db.query_row(
@@ -28,22 +29,34 @@ impl LegacyVault {
             if !exists {
                 return Ok(true);
             }
-            let mut query = db.prepare("SELECT rowid, issuer, resource, account_id, workspace_id FROM cloud_workspace_slot LIMIT 16")?;
+            let mut query = db.prepare(
+                "SELECT rowid, issuer, resource, account_id, workspace_id
+                FROM cloud_workspace_slot WHERE rowid >= ?1 ORDER BY rowid LIMIT ?2",
+            )?;
             query
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        [
-                            row.get::<_, String>(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                        ],
-                    ))
-                })?
+                .query_map(
+                    rusqlite::params![next_rowid.unwrap_or(i64::MIN), BATCH_SIZE],
+                    |row| {
+                        let id = row.get::<_, i64>(0)?;
+                        let binding = [1, 2, 3, 4].map(|column| row.get::<_, String>(column));
+                        Ok((id, binding))
+                    },
+                )?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        for (id, binding) in rows {
+        // Wrap after a short batch. Advance past failures so one locked slot cannot
+        // keep later rows out of every batch during this profile owner's lifetime.
+        *next_rowid = if rows.len() == BATCH_SIZE {
+            rows.last().and_then(|(id, _)| id.checked_add(1))
+        } else {
+            None
+        };
+        for (id, columns) in rows {
+            let [Ok(issuer), Ok(resource), Ok(account), Ok(workspace)] = columns else {
+                // Keep unreadable metadata for retry without discarding the rest of the batch.
+                continue;
+            };
+            let binding = [issuer, resource, account, workspace];
             let namespace = URL_SAFE_NO_PAD.encode(Sha256::digest(serde_json::to_vec(&binding)?));
             if (self.erase)(&profile.join(format!("cloud-auth-state-v2-{namespace}"))).is_ok() {
                 self.store
@@ -70,6 +83,7 @@ pub(super) struct Retirement {
     auth: Scan,
     personal_done: bool,
     rows_done: bool,
+    next_rowid: Option<i64>,
 }
 #[derive(Default)]
 struct Scan {
@@ -162,7 +176,9 @@ impl Retirement {
             self.personal_done = (vault.erase)(profile).is_ok();
         }
         if !self.rows_done {
-            self.rows_done = vault.retire_rows(profile).unwrap_or(false);
+            self.rows_done = vault
+                .retire_rows(profile, &mut self.next_rowid)
+                .unwrap_or(false);
         }
         self.profile.advance(profile, |path| {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {

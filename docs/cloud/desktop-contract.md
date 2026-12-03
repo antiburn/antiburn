@@ -287,6 +287,8 @@ The state file contains `version`, `generation` and `state`. Missing state means
 signed out. Desktop rejects an unknown version and keeps its contents intact.
 Desktop binds the versioned OS keyring entry to the profile, issuer and resource.
 Only the credential for the committed active generation can restore access.
+If Desktop stops after saving the first credential but before committing active
+state, restart closes that pending generation and cleans up its proof.
 
 Before sending a refresh, Desktop saves a reauthentication state. A lost reply
 cannot cause a second exchange with the same proof. A connection failure before
@@ -308,7 +310,8 @@ revoke a grant. No remote response or local reset is required to reconnect.
 Desktop holds both the current and prelaunch profile locks. Under those locks it
 retires known private temporary files and prelaunch credentials in batches. It
 removes old workspace slot metadata after deleting its credential. A locked
-keyring leaves cleanup eligible for retry without blocking sign-in.
+keyring leaves cleanup eligible for retry without blocking sign-in. Each batch
+continues past failed slots. Cleanup retries them after it reaches the last slot.
 
 Callback URLs, codes, tokens, PKCE material, and raw provider errors do not enter
 renderer events, logs, or analytics. Identity and folder paths do not enter

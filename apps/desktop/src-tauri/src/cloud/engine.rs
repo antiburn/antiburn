@@ -617,8 +617,7 @@ impl Engine {
         if record.epoch != attempt.epoch || record.phase != Phase::Pending {
             return Ok(());
         }
-        guard.replace(Phase::SignedOut)?;
-        self.attempt = None;
+        self.abandon_pending(&mut guard, &record)?;
         self.status = AuthStatus::BrowserFailed;
         Ok(())
     }
@@ -639,7 +638,7 @@ impl Engine {
             }
             let (mut guard, record) = self.read_state()?;
             if record.epoch == attempt.epoch && record.phase == Phase::Pending {
-                self.abandon_pending(&mut guard)?;
+                self.abandon_pending(&mut guard, &record)?;
                 self.status = AuthStatus::Cancelled;
                 return Ok(());
             }
@@ -650,11 +649,13 @@ impl Engine {
         Ok(())
     }
 
-    /// Lost callback proof cannot establish remote revocation, even before exchange.
-    fn abandon_pending(&mut self, guard: &mut Guard) -> Result<(), Failure> {
+    /// A crash after the vault write can leave a proof for this pending generation.
+    fn abandon_pending(&mut self, guard: &mut Guard, pending: &Record) -> Result<(), Failure> {
         self.access = None;
         self.attempt = None;
-        guard.replace(Phase::SignedOut)?;
+        let closed = pending.closed()?;
+        guard.write(&closed)?;
+        self.reclaim_closed(closed);
         self.status = AuthStatus::SignedOut;
         Ok(())
     }
@@ -685,7 +686,7 @@ impl Engine {
         }
         self.attempt = None;
         let Callback::Code(code) = callback else {
-            guard.replace(Phase::SignedOut)?;
+            self.abandon_pending(&mut guard, &record)?;
             self.status = AuthStatus::Cancelled;
             return Ok(());
         };
@@ -1154,20 +1155,7 @@ impl Engine {
             self.access = None;
             self.status = match record.phase {
                 Phase::SignedOut => {
-                    if record.epoch.starts_with("closed-")
-                        && self.reclaimed_epoch.as_ref() != Some(&record.epoch)
-                    {
-                        let mut logout = None;
-                        if self
-                            .remove_matching_credential(&record, &mut logout)
-                            .is_ok()
-                        {
-                            self.reclaimed_epoch = Some(record.epoch);
-                            if let Some(proof) = logout {
-                                self.revoke_in_background(proof);
-                            }
-                        }
-                    }
+                    self.reclaim_closed(record);
                     AuthStatus::SignedOut
                 }
                 Phase::ReauthRequired => AuthStatus::ReauthRequired,
@@ -1178,7 +1166,7 @@ impl Engine {
                 {
                     AuthStatus::Waiting
                 }
-                Phase::Pending => return self.abandon_pending(&mut guard),
+                Phase::Pending => return self.abandon_pending(&mut guard, &record),
                 Phase::Active => unreachable!(),
             };
             return Ok(());
@@ -1260,6 +1248,24 @@ impl Engine {
             started_at,
             current,
         )
+    }
+
+    fn reclaim_closed(&mut self, closed: Record) {
+        if !closed.epoch.starts_with("closed-")
+            || self.reclaimed_epoch.as_ref() == Some(&closed.epoch)
+        {
+            return;
+        }
+        let mut logout = None;
+        if self
+            .remove_matching_credential(&closed, &mut logout)
+            .is_ok()
+        {
+            self.reclaimed_epoch = Some(closed.epoch);
+            if let Some(proof) = logout {
+                self.revoke_in_background(proof);
+            }
+        }
     }
 
     fn remove_matching_credential(

@@ -2698,3 +2698,100 @@ fn refresh_keeps_the_obsolete_proof_while_its_revocation_is_blocked() {
         assert_eq!(*fixture.transport.revoked.lock().unwrap(), [obsolete]);
     }
 }
+
+#[test]
+fn interrupted_first_sign_in_reclaims_the_pending_proof_after_restart() {
+    for locked_on_restart in [false, true] {
+        for newer in [false, true] {
+            let mut fixture = Fixture::new();
+            fixture.vault = Arc::new(MemoryVault {
+                on_credential_write: Some(Arc::new(|| {
+                    panic!("interrupt after synthetic vault write")
+                })),
+                ..Default::default()
+            });
+            fixture.engine = fixture.reopen();
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fixture.sign_in()))
+                    .is_err()
+            );
+            fixture.restart();
+            let pending = fixture.engine.state.lock().unwrap().read().unwrap();
+            let mut saved = fixture.vault.read().unwrap().unwrap();
+            assert!(pending.phase == state::Phase::Pending);
+            assert_eq!(pending.epoch, saved.epoch);
+            if newer {
+                saved.epoch = "synthetic-newer".into();
+            }
+            let bytes = serde_json::to_vec(&saved).unwrap();
+            *fixture.vault.value.lock().unwrap() = Some(bytes.clone());
+            fixture
+                .vault
+                .fail_read
+                .store(locked_on_restart, Ordering::Release);
+            fixture.engine.refresh(200, || true).unwrap();
+            let closed = fixture.engine.state.lock().unwrap().read().unwrap();
+            assert!(closed.closes(&pending.epoch));
+            assert!(fixture.engine.status == AuthStatus::SignedOut);
+            assert_eq!(
+                *fixture.vault.value.lock().unwrap(),
+                (locked_on_restart || newer).then(|| bytes.clone())
+            );
+            fixture.vault.fail_read.store(false, Ordering::Release);
+            if let Some(proof) = fixture.engine.sign_out().unwrap() {
+                fixture.engine.revoke_in_background(proof);
+            }
+            assert!(fixture.engine.sign_out().unwrap().is_none());
+            fixture.engine.wait_remote_logout();
+            assert_eq!(*fixture.vault.value.lock().unwrap(), newer.then_some(bytes));
+            let expected: Vec<_> = (!newer)
+                .then_some(saved.refresh_token)
+                .into_iter()
+                .collect();
+            assert_eq!(*fixture.transport.revoked.lock().unwrap(), expected);
+            assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 1);
+        }
+    }
+}
+
+#[test]
+fn retirement_passes_failed_slots_and_wraps_to_retry_them() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest, Sha256};
+    let profile = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open_in_memory(profile.path()).unwrap();
+    store.lock().execute_batch("CREATE TABLE cloud_workspace_slot (issuer TEXT, resource TEXT, account_id TEXT, workspace_id TEXT);
+        WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<17)
+        INSERT INTO cloud_workspace_slot SELECT 'i','r','a',CAST(n AS TEXT) FROM ids;").unwrap();
+    let suffix = URL_SAFE_NO_PAD.encode(Sha256::digest(br#"["i","r","a","17"]"#));
+    let last = profile.path().join(format!("cloud-auth-state-v2-{suffix}"));
+    let calls = Arc::new(AtomicU64::default());
+    let state = state::StateStore::new(profile.path()).with_retirement(store.clone(), {
+        let calls = calls.clone();
+        let personal = profile.path().to_owned();
+        move |slot| {
+            if slot == personal {
+                return Ok(());
+            }
+            calls.fetch_add(1, Ordering::AcqRel);
+            if slot == last {
+                Ok(())
+            } else {
+                Err(Failure::CredentialFailed)
+            }
+        }
+    });
+    for expected_calls in [16, 17, 33] {
+        state.lock().unwrap();
+        assert_eq!(calls.load(Ordering::Acquire), expected_calls);
+    }
+    let (remaining, last_row): (usize, i64) = store
+        .lock()
+        .query_row(
+            "SELECT count(*),max(rowid) FROM cloud_workspace_slot",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((remaining, last_row), (16, 16));
+}
