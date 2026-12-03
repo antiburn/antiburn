@@ -301,7 +301,8 @@ test("Cloud Dev walkthrough signs in and syncs simulated folders", async ({ page
   await expect(page.getByRole("heading", { name: "Syncing your sessions" })).toBeVisible()
   await expect(page.getByText("Syncing to Personal", { exact: true })).toBeVisible()
   await expect(page.getByText("Local tools ready", { exact: true })).toBeVisible()
-  await expect(page.getByText("CLI installed · Skill installed", { exact: true })).toBeVisible()
+  await expect(page.getByText("CLI installed", { exact: true })).toBeVisible()
+  await expect(page.getByText("Skill installed", { exact: true })).toBeVisible()
   await expect(page.locator(".cloud-sync-dot.is-syncing")).toHaveCount(0)
   await expect(page.locator(".cloud-agent-tick")).toHaveCount(1)
   await page.getByRole("button", { name: "Done", exact: true }).click()
@@ -1388,13 +1389,20 @@ for (const theme of ["light", "dark"] as const) {
         0,
       )
       await expect(page.getByText("Local agent ready", { exact: true })).toHaveCount(0)
-      if (phase === "ready")
-        await expect(
-          page.getByText("CLI installed · Skill installed", { exact: true }),
-        ).toBeInViewport({ ratio: 1 })
+      if (phase === "ready") {
+        for (const status of [
+          "CLI installed",
+          "Skill installed",
+          "Terminal command ready: antiburn-dev",
+        ]) {
+          await expect(page.getByText(status, { exact: true })).toBeInViewport({ ratio: 1 })
+        }
+      }
       if (phase === "failed")
         await expect(
-          page.getByText("Try Repair in Settings → CLI.", { exact: true }),
+          page.getByText("CLI installed but could not start. Try Repair in Settings → CLI.", {
+            exact: true,
+          }),
         ).toBeInViewport({ ratio: 1 })
       await capture(page, `${theme}-local-tools-${phase}`)
     }

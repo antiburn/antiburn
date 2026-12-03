@@ -346,6 +346,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
     cliInstalled: phase === "ready" || phase === "failed",
     cliTested: phase === "ready",
     skillInstalled: phase === "ready",
+    terminal: phase === "ready" ? { command: "antiburn-dev", availability: "ready" } : null,
     reason: phase === "failed" ? "cli_test_failed" : null,
   })
   let localTools = toolsStatus(
