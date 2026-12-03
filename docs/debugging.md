@@ -239,24 +239,29 @@ sessions, the main window's saved placement, other settings, and credentials.
 
 ## Wipe a local Desktop profile
 
-To erase a local Desktop profile on macOS or Linux, quit both Desktop profiles
-and stop any running `antiburn` CLI commands. Both apps and the CLI share a
-process name. Keep them closed until the script finishes. Run one of these
-commands from the checkout:
+To erase a local Desktop profile on macOS or Linux, note its path in
+**Settings → About → Data folder** if Desktop is open. Quit both Desktop
+profiles and stop any running `antiburn` CLI commands. Both apps and the CLI
+share a process name. Keep them closed until the script finishes. Run one of
+these commands from the checkout:
 
 | Command                                      | Profile to erase |
 | -------------------------------------------- | ---------------- |
 | `scripts/reset.sh` or `scripts/reset.sh dev` | Debug            |
 | `scripts/reset.sh release`                   | Release          |
 
-Type `reset dev` or `reset release` when prompted. This deletes the selected
-profile's database, settings, logs, and caches without a backup. It removes its
-credentials from the macOS Keychain or Linux Secret Service, including old
-workspace grants. Use the same OS login as Desktop. Changing `HOME` does not
-select a different keychain. The reset leaves the other profile, original
-provider transcripts, and Cloud data alone. The separate login registration
-stays in place, including `autostart/antiburn.desktop` on Linux. To remove it,
-turn off **Start at login** in the installed app before quitting.
+Check that the displayed database is in the expected data folder. Type
+`reset dev` or `reset release` when prompted. If the database is already absent,
+the command can still clear the remaining profile data.
+
+The reset deletes the selected profile's database, settings, logs, and caches
+without a backup. It removes its credentials from the macOS Keychain or Linux
+Secret Service, including old workspace grants. Use the same OS login as
+Desktop. Changing `HOME` does not select a different keychain. The reset leaves
+the other profile, original provider transcripts, and Cloud data alone. The
+separate login registration stays in place, including `autostart/antiburn.desktop`
+on Linux. To remove it, turn off **Start at login** in the installed app before
+quitting.
 
 Use a real directory for `HOME`. Its parent can use a symbolic link, such as
 `/home` on some Linux systems. The script rejects symbolic links in the paths
@@ -267,9 +272,9 @@ legacy cookie file if macOS privacy settings block access to it. On Linux,
 unlock a locked keyring in your password manager, then rerun the reset.
 
 The script reports whether it stopped before deletion or after starting it. If
-it stops, fix the reported problem and rerun the same command. On success, the
-script prints the database path and confirms that the database and its SQLite
-sidecars are absent. Start the same build again to run onboarding.
+it stops, fix the reported problem and rerun the same command. Before reporting
+success, the script checks that Desktop is closed and that the database and its
+SQLite sidecars are absent. Start the same build again to run onboarding.
 
 On macOS, `pnpm --filter @antiburn/desktop dev` uses the database at
 `~/Library/Application Support/ai.antiburn.desktop.debug/antiburn-debug.sqlite3`.

@@ -10,15 +10,8 @@ if [[ ! -t 0 ]]; then
   echo 'Run scripts/reset.sh in an interactive terminal.' >&2
   exit 1
 fi
-echo "Quit both Desktop profiles and stop any running antiburn CLI commands."
-echo "This permanently deletes the $profile Desktop data, logs, and credentials."
-printf 'Type "reset %s" to continue: ' "$profile"
-if ! IFS= read -r answer || [[ "$answer" != "reset $profile" ]]; then
-  echo 'Reset cancelled.'
-  exit 0
-fi
-
-python3 - "$profile" "$0" <<'PY'
+# Python reads code from stdin and confirmation from the original terminal.
+python3 - "$profile" "$0" 3<&0 <<'PY'
 import errno
 import os
 import platform
@@ -34,6 +27,11 @@ def fail(message):
     sys.exit(message)
 
 
+def stop_before_deletion(error):
+    message = error.code if isinstance(error, SystemExit) else "Reset interrupted."
+    fail(f"{message}\nReset stopped before deletion. Fix the reported problem, then rerun scripts/reset.sh {profile}.")
+
+
 def error_name(error):
     return errno.errorcode.get(error.errno, "unknown OS error")
 
@@ -44,12 +42,12 @@ profiles = {
 }
 
 
-def root(value):
+def root(name, value):
     parts = value.split("/")
     forbidden = {"", ".", ".."} | {identifier for identifier, _ in profiles.values()}
     if (parts[0] or forbidden.intersection(parts[1:])
             or not value or any(ord(c) < 32 for c in value)):
-        fail("Use absolute HOME and XDG roots outside Desktop profiles, without empty, . or .. components.")
+        fail(f"Set {name} to an absolute directory outside Desktop profiles, without empty, . or .. components.")
     return Path(value)
 
 
@@ -59,7 +57,7 @@ def resolve_home():
     try:
         if configured_home.is_symlink():
             fail("HOME itself must not be a symbolic link.")
-        resolved = root(str(configured_home.resolve(strict=True)))
+        resolved = root("HOME", str(configured_home.resolve(strict=True)))
         if not resolved.is_dir():
             fail("HOME must be an existing directory.")
         return resolved
@@ -80,39 +78,64 @@ def macos_storage(library, identifier, log_directory):
     return dirs, files
 
 
+def confirm_reset(profile, database):
+    print("Quit both Desktop profiles and stop any running antiburn CLI commands.")
+    print(f"This permanently deletes the {profile} Desktop data, logs, and credentials.")
+    print(f"Database: {database}")
+    print("Match its folder with Settings > About > Data folder in Desktop.")
+    try:
+        database.lstat()
+    except FileNotFoundError:
+        print("The database is already absent. You can still reset the remaining profile data.")
+    except OSError as error:
+        fail(f"Could not inspect {database} ({error_name(error)}). Check database permissions.")
+    with os.fdopen(3, "rb") as terminal:
+        print(f'Type "reset {profile}" to continue: ', end="", flush=True)
+        return terminal.readline() == f"reset {profile}\n".encode("ascii")
+
+
 profile = sys.argv[1]
 app_id, log_name = profiles[profile]
 other_app_id, other_log_name = profiles["release" if profile == "dev" else "dev"]
 services = [app_id, app_id + ".typesafe"]
 os_name = platform.system()
-configured_home = root(os.environ.get("HOME", ""))
-home = resolve_home()
-if os_name == "Darwin":
-    library = home / "Library"
-    dirs, files = macos_storage(library, app_id, log_name)
-    legacy_cookie = library / "Cookies" / (app_id + ".binarycookies")
-    other_dirs, other_files = macos_storage(library, other_app_id, other_log_name)
-elif os_name == "Linux":
-    def xdg(name, default):
-        path = root(os.environ.get(name) or str(home / default))
-        if path == configured_home or configured_home in path.parents:
-            return home / path.relative_to(configured_home)
-        return path
+try:
+    configured_home = root("HOME", os.environ.get("HOME", ""))
+    home = resolve_home()
+    if os_name == "Darwin":
+        library = home / "Library"
+        dirs, files = macos_storage(library, app_id, log_name)
+        legacy_cookie = library / "Cookies" / (app_id + ".binarycookies")
+        other_dirs, other_files = macos_storage(library, other_app_id, other_log_name)
+    elif os_name == "Linux":
+        def xdg(name, default):
+            path = root(name, os.environ.get(name) or str(home / default))
+            if path == configured_home or configured_home in path.parents:
+                return home / path.relative_to(configured_home)
+            return path
 
-    xdg_defaults = {
-        "XDG_DATA_HOME": ".local/share",
-        "XDG_CONFIG_HOME": ".config",
-        "XDG_CACHE_HOME": ".cache",
-        "XDG_STATE_HOME": ".local/state",
-    }
-    xdg_roots = {name: xdg(name, default) for name, default in xdg_defaults.items()}
-    dirs = [xdg_roots[name] / app_id for name in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME")]
-    dirs.append(xdg_roots["XDG_STATE_HOME"] / log_name / "logs")
-    files = []
-else:
-    fail("Desktop reset requires macOS or Linux.")
+        xdg_defaults = {
+            "XDG_DATA_HOME": ".local/share",
+            "XDG_CONFIG_HOME": ".config",
+            "XDG_CACHE_HOME": ".cache",
+            "XDG_STATE_HOME": ".local/state",
+        }
+        xdg_roots = {name: xdg(name, default) for name, default in xdg_defaults.items()}
+        dirs = [xdg_roots[name] / app_id for name in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME")]
+        dirs.append(xdg_roots["XDG_STATE_HOME"] / log_name / "logs")
+        files = []
+    else:
+        fail("Desktop reset requires macOS or Linux.")
 
-database = dirs[0] / (log_name + ".sqlite3")
+    data_directory = dirs[0]
+    database = data_directory / (log_name + ".sqlite3")
+    confirmed = confirm_reset(profile, database)
+except (SystemExit, KeyboardInterrupt) as error:
+    stop_before_deletion(error)
+if not confirmed:
+    print("Reset cancelled.")
+    sys.exit(0)
+
 targets = dict.fromkeys(dirs + files)
 dir_flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
 # Ancestors need search access only. macOS can deny read access to Library/Cookies.
@@ -357,9 +380,11 @@ def preflight():
 
 def verify_removed():
     cookie_blocked = False
-    # The data directory contains the onboarding state in the SQLite database.
-    # Its absence also rules out any remaining database sidecars.
-    for path in targets:
+    # A writer could recreate the SQLite database while we check other targets.
+    verify_order = [path for path in targets if path != data_directory] + [data_directory]
+    for path in verify_order:
+        if path == data_directory:
+            check_app_closed()
         present = check_target(path, remove=False)
         if present:
             fail(f"Desktop storage still exists after removal: {target_label(path)}. "
@@ -489,6 +514,10 @@ def remove_profile(existing, macos, owner):
             preferences_started = True
             macos_step(macos, b"clear preferences", b"preferences cleared",
                        "clear Desktop preferences")
+            macos.stdin.close()
+            status = macos.wait()
+            if status:
+                fail(f"The macOS preferences cleanup did not finish. Swift helper exited with status {status}.")
         return verify_removed()
     except (SystemExit, KeyboardInterrupt) as error:
         print(error.code if isinstance(error, SystemExit) else "Reset interrupted.", file=sys.stderr)
@@ -518,8 +547,7 @@ with ExitStack() as stack:
         # and mounts, before allowing either credential or file deletion.
         existing = preflight()
     except (SystemExit, KeyboardInterrupt) as error:
-        print(error.code if isinstance(error, SystemExit) else "Reset interrupted.", file=sys.stderr)
-        fail(f"Reset stopped before deletion. Fix the reported problem, then rerun scripts/reset.sh {profile}.")
+        stop_before_deletion(error)
     cookie_blocked = remove_profile(existing, macos, owner)
 
 if cookie_blocked:

@@ -121,7 +121,8 @@ function setup(t, os) {
   }
   const commands = {
     pgrep: `if [ -n "$TEST_ANTIBURN_RUNNING" ] ||
-  { [ -n "$TEST_ANTIBURN_AFTER_CREDENTIALS" ] && [ -s "$TEST_CREDENTIALS" ]; }; then
+  { [ -n "$TEST_ANTIBURN_AFTER_CREDENTIALS" ] && [ -s "$TEST_CREDENTIALS" ]; } ||
+  { [ -n "$TEST_ANTIBURN_AFTER_PREFERENCES" ] && [ -f "$TMPDIR/preferences-cleared" ]; }; then
   echo 123
   exit 0
 fi
@@ -148,7 +149,10 @@ IFS= read -r step || exit 0
 [ "$step" = 'clear preferences' ] || exit 2
 if [ -n "$TEST_RESTORE_DATA" ]; then mv "$TEST_RESTORE_DATA" "$TEST_DATA_DIRECTORY" || exit 2; fi
 : > "$TMPDIR/preferences-cleared"
-printf 'preferences cleared\\n'`,
+printf 'preferences cleared\\n'
+if [ -n "$TEST_RESTORE_ON_SWIFT_EXIT" ]; then
+  IFS= read -r unused || mv "$TEST_RESTORE_ON_SWIFT_EXIT" "$TEST_DATA_DIRECTORY" || exit 2
+fi`,
     gdbus: `exec python3 - "$@" <<'PY'
 import os, sys
 from pathlib import Path
@@ -191,7 +195,20 @@ PY`,
   // Select the profile layout; use the host kernel for all file operations.
   writeFileSync(
     join(bin, "sitecustomize.py"),
-    'import os, platform\nplatform.system = lambda: os.environ["TEST_OS"]\n',
+    `import os, platform, sys
+platform.system = lambda: os.environ["TEST_OS"]
+
+replacement = os.environ.get("TEST_RESTORE_DURING_VERIFY")
+if replacement:
+    def restore_during_cache_check(event, args):
+        # Open the caches parent to check the selected profile's cache directory.
+        if (event == "open" and args[0] == "Caches"
+                and os.path.isfile(os.path.join(os.environ["TMPDIR"], "preferences-cleared"))
+                and os.path.isdir(replacement)):
+            os.rename(replacement, os.environ["TEST_DATA_DIRECTORY"])
+
+    sys.addaudithook(restore_during_cache_check)
+`,
   );
   const files = Object.fromEntries(
     profiles.map((p) => [p, profileFiles(home, os, p, config).map(seed)]),
@@ -395,23 +412,45 @@ test("macOS debug reset verifies the onboarding database and sidecars are gone",
   preserved(files.release);
 });
 
-test("macOS debug reset fails if the onboarding database returns during cleanup", (t) => {
-  const { files, home, preserved, run } = setup(t, "Darwin");
-  const database = files.dev[0];
-  const replacement = join(dirname(home), "replacement debug data");
-  seedCompletedOnboarding(join(replacement, basename(database)));
-  const result = run(["dev"], "reset dev", {
-    TEST_RESTORE_DATA: replacement,
-    TEST_DATA_DIRECTORY: dirname(database),
+for (const [when, variable] of [
+  ["during preferences cleanup", "TEST_RESTORE_DATA"],
+  ["when the Swift helper exits", "TEST_RESTORE_ON_SWIFT_EXIT"],
+  ["during cache verification", "TEST_RESTORE_DURING_VERIFY"],
+]) {
+  test(`macOS debug reset fails if the onboarding database returns ${when}`, (t) => {
+    const { files, home, preserved, run } = setup(t, "Darwin");
+    const database = files.dev[0];
+    const replacement = join(dirname(home), "replacement debug data");
+    seedCompletedOnboarding(join(replacement, basename(database)));
+    const result = run(["dev"], "reset dev", {
+      [variable]: replacement,
+      TEST_DATA_DIRECTORY: dirname(database),
+    });
+    assert.equal(result.status, 1, result.output);
+    assert.match(
+      result.output,
+      /still exists.*Application Support\/ai\.antiburn\.desktop\.debug/,
+    );
+    assert.match(result.output, /Reset incomplete/);
+    assert.doesNotMatch(result.output, /Start the dev app/);
+    assert.equal(existsSync(database), true);
+    preserved(files.release);
   });
-  assert.equal(result.status, 1, result.output);
+}
+
+test("macOS reset can clean up a profile whose database is already absent", (t) => {
+  const { files, preserved, run } = setup(t, "Darwin");
+  const database = files.dev[0];
+  const sidecar = seed(`${database}-wal`);
+  rmSync(database);
+  const result = run(["dev"]);
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.output, /database is already absent/);
   assert.match(
     result.output,
-    /still exists.*Application Support\/ai\.antiburn\.desktop\.debug/,
+    /Verified that .* and its SQLite sidecars are absent/,
   );
-  assert.match(result.output, /Reset incomplete/);
-  assert.doesNotMatch(result.output, /Start the dev app/);
-  assert.equal(existsSync(database), true);
+  assert.equal([sidecar, ...files.dev].some(existsSync), false);
   preserved(files.release);
 });
 
@@ -440,9 +479,34 @@ test("Linux resolves a linked HOME ancestor and its XDG prefix", (t) => {
     XDG_CONFIG_HOME: join(linkedHome, "xdg config"),
   });
   assert.equal(result.status, 0, result.output);
+  assert.ok(
+    result.output.includes(`Database: ${files.dev[0]}\n`),
+    result.output,
+  );
+  assert.match(result.output, /Settings > About > Data folder/);
+  const confirmation = 'Type "reset dev" to continue:';
+  assert.equal(result.output.split(confirmation).length, 2, result.output);
+  assert.ok(
+    result.output.indexOf(`Database: ${files.dev[0]}`) <
+      result.output.indexOf(confirmation),
+    result.output,
+  );
   assert.equal(files.dev.some(existsSync), false);
   preserved(files.release);
 });
+
+for (const variable of ["HOME", "XDG_DATA_HOME"]) {
+  test(`an invalid ${variable} reports that the reset stopped before deletion`, (t) => {
+    const { credentials, files, preserved, run } = setup(t, "Linux");
+    const result = run(["dev"], "reset dev", { [variable]: "relative" });
+    assert.equal(result.status, 1, result.output);
+    assert.match(result.output, new RegExp(`Set ${variable} to an absolute`));
+    assert.match(result.output, /Reset stopped before deletion/);
+    assert.doesNotMatch(result.output, /to continue:/);
+    preserved([...files.dev, ...files.release]);
+    assert.equal(readFileSync(credentials, "utf8"), "");
+  });
+}
 
 test("a symbolic link at HOME itself stops the reset", (t) => {
   const { credentials, files, home, preserved, run } = setup(t, "Linux");
@@ -451,6 +515,7 @@ test("a symbolic link at HOME itself stops the reset", (t) => {
   const result = run(["dev"], "reset dev", { HOME: alias });
   assert.equal(result.status, 1, result.output);
   assert.match(result.output, /HOME itself must not be a symbolic link/);
+  assert.match(result.output, /Reset stopped before deletion/);
   preserved([...files.dev, ...files.release]);
   assert.equal(readFileSync(credentials, "utf8"), "");
 });
@@ -551,6 +616,19 @@ test("an antiburn process that starts during credential deletion stops file remo
   assert.match(result.output, /No Desktop files were removed/);
   assert.equal(existsSync(preferences), false);
   preserved([...files.dev, ...files.release]);
+});
+
+test("a final process check detects Desktop starting after preferences cleanup", (t) => {
+  const { files, preferences, preserved, run } = setup(t, "Darwin");
+  const result = run(["dev"], "reset dev", {
+    TEST_ANTIBURN_AFTER_PREFERENCES: "1",
+  });
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, /Quit both Antiburn Desktop profiles.*PIDs: 123/);
+  assert.match(result.output, /Reset incomplete/);
+  assert.doesNotMatch(result.output, /Start the dev app/);
+  assert.equal(existsSync(preferences), true);
+  preserved(files.release);
 });
 
 for (const os of ["Darwin", "Linux"]) {
