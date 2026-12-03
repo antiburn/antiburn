@@ -17,10 +17,10 @@ fn owner_refresh_does_not_block_collection_and_later_fetch_observes_completion()
         fn fingerprint(&self, deadline: std::time::Instant) -> Option<Fingerprint> {
             self.inner.fingerprint(deadline)
         }
-        fn spawn(&self) -> Option<Box<dyn TouchChild>> {
+        fn spawn(&self, deadline: std::time::Instant) -> Option<Box<dyn TouchChild>> {
             self.started.send(()).unwrap();
             lock(&self.release).recv().unwrap();
-            self.inner.spawn()
+            self.inner.spawn(deadline)
         }
         fn sleep(&self, _: Duration) {}
     }
@@ -194,8 +194,8 @@ fn replacement_login_does_not_inherit_completed_background_failure_or_cooldown()
         fn fingerprint(&self, deadline: std::time::Instant) -> Option<Fingerprint> {
             self.inner.fingerprint(deadline)
         }
-        fn spawn(&self) -> Option<Box<dyn TouchChild>> {
-            self.inner.spawn()
+        fn spawn(&self, deadline: std::time::Instant) -> Option<Box<dyn TouchChild>> {
+            self.inner.spawn(deadline)
         }
         fn sleep(&self, _: Duration) {}
     }
@@ -332,7 +332,7 @@ fn an_old_worker_cannot_publish_failure_for_a_replacement_login() {
         fn fingerprint(&self, _: std::time::Instant) -> Option<Fingerprint> {
             unreachable!()
         }
-        fn spawn(&self) -> Option<Box<dyn TouchChild>> {
+        fn spawn(&self, _deadline: std::time::Instant) -> Option<Box<dyn TouchChild>> {
             unreachable!()
         }
         fn sleep(&self, _: Duration) {

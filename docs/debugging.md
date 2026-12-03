@@ -175,8 +175,9 @@ files for reproduction and keep private session content out of shared logs.
 Claude usage recovery emits local `claude_credential_reread`,
 `claude_refresh_outcome`, and `claude_refresh_result` debug events. The
 outcome values distinguish changed credentials, cooldown, missing CLI,
-metadata failures, launch failures, verification timeouts, and settled
-refreshes. `claude_refresh_result` adds the trigger (`expired`, `pre_expiry`,
+metadata failures, launch failures, early process exits (`child_exited`),
+verification timeouts, and settled refreshes.
+`claude_refresh_result` adds the trigger (`expired`, `pre_expiry`,
 or `cannot_refresh`), the origin (`user` or `background`), and the result
 (`refreshed`, `pending`, `sign_in_required`, `cli_missing`, `unchanged`,
 `gated`, or `retry_failed`). Background checks run the CLI refresh, too, with a
