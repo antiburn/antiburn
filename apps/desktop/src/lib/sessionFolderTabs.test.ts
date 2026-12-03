@@ -500,6 +500,21 @@ describe("Team tab", () => {
     ])
   })
 
+  it("shows a clone rule when its repository-wide group is saved to another destination", () => {
+    const wide = group("api", {
+      repositoryWide: true,
+      memberPaths: ["/code/api", "/other/api"],
+    })
+    const rules = sources({
+      groups: [wide],
+      destinations: () => ["ws-personal"],
+      savedFolders: [{ path: "/other/api", destination: "ws-acme" }],
+    })
+    expect(sessionsTabFolders(team, rules).chosen).toMatchObject([
+      { path: "/other/api", missing: false },
+    ])
+  })
+
   it("trims the local distribution name in the WSL reason", () => {
     const groups = [group("wsl", { environment: "wsl:ubuntu" })]
     const result = sessionsTabFolders(

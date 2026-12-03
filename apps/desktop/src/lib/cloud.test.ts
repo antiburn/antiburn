@@ -12,6 +12,7 @@ import {
   type DesktopCloudProjectGroup,
 } from "./cloud"
 import type { AppInfo, LocalToolsStatus } from "./ipcPayloads"
+import { cantSyncReason } from "./sessionFolderTabs"
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -312,10 +313,14 @@ it("uses one agent rule for can't-sync reasons and the Antigravity line", () => 
     groupingComplete: true,
     captureSupported: false,
     indexedAgents,
+    environment: "native",
   })
   expect(cloudUncapturedAgents(folder(["gemini"]))).toEqual(["gemini"])
   expect(cloudUncapturedAgents(folder(["gemini", "claude-code"]))).toBeUndefined()
   expect(cloudUncapturedAgents(folder([]))).toBeUndefined()
   expect(cloudFolderLocalOnlyReason(folder(["antigravity"]))).toMatch(/Antigravity/)
   expect(cloudFolderLocalOnlyReason(folder(["antigravity", "claude-code"]))).toBeUndefined()
+  const wsl = { ...folder(["antigravity"]), environment: "wsl:ubuntu" }
+  expect(cloudFolderLocalOnlyReason(wsl)).toBeUndefined()
+  expect(cantSyncReason(wsl).kind).toBe("wsl")
 })
