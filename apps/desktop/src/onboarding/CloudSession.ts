@@ -147,7 +147,6 @@ export class CloudSession {
         if (invalidateConfirmation) this.invalidateContentConfirmation()
         this.publish({ projects })
       },
-      requireDestination: this.requireOnboardingDestination,
       sortNewGroups: projectMode === "onboarding",
       suggestTeams: () => !!port.ongoing?.previewGroups && onboardingProjectPicker,
     })

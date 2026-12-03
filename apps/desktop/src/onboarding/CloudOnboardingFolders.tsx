@@ -390,7 +390,7 @@ export function SessionFolderIdentity({
               label={
                 `This repository is in ${matchingTeam.name}’s GitHub organization.` +
                 (autoSelected
-                  ? ` We selected ${cloudFolderDestinationLabel(matchingTeam)} for this repository. You can change it before syncing.`
+                  ? ` We suggest ${cloudFolderDestinationLabel(matchingTeam)} for this repository. Select it to sync.`
                   : "")
               }
               interactive

@@ -77,6 +77,7 @@ it("keeps confirmed exclusions across reopen while new groups and unconfirmed ed
   let stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
+    session.selectProject("studio", true)
     session.selectProject("website", false)
     expect(saved.projectChoices).toEqual({})
     expect(port.save).not.toHaveBeenCalled()
@@ -92,7 +93,7 @@ it("keeps confirmed exclusions across reopen while new groups and unconfirmed ed
     expect(session.getSnapshot().projects?.choices).toEqual({
       studio: true,
       website: false,
-      "new-project": true,
+      "new-project": false,
     })
     expect(saved.projectChoices).not.toHaveProperty("new-project")
     expect(saved.projects.some((project) => project.projectPath === "/Example/New")).toBe(false)

@@ -18,6 +18,7 @@ it("observes tools before reading without blocking folders on a pending status r
       vi.mocked(port.localTools.read).mock.invocationCallOrder[0]!,
     )
     expect(session.getSnapshot()).toMatchObject({ busy: false, error: null, localTools: null })
+    session.selectProject("studio", true)
     const rendered = session.getSnapshot()
     emitLocalTools(localToolsStatus("pending", 1))
     emitLocalTools(localToolsStatus("unavailable", 2))

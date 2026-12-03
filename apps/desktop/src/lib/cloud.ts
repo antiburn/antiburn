@@ -272,14 +272,13 @@ export function mergeCloudProjectGroups(
   return [...groups.values()]
 }
 /** Keep unconfirmed local edits first, then the account's confirmed group choices.
- * New groups default to ON in memory only. Provider-file preferences and path
+ * New groups stay OFF until the user selects them. Provider-file preferences and path
  * approvals do not substitute for this separate UI choice map.
  */
 export function cloudProjectChoices(
   groups: readonly CloudProjectGroup[],
   saved: CloudProjectChoices,
   current: CloudProjectChoices,
-  defaultSelected = true,
 ): CloudProjectChoices {
   return Object.fromEntries(
     groups.map((group) => {
@@ -287,7 +286,7 @@ export function cloudProjectChoices(
       if (Object.hasOwn(saved, group.id)) return [group.id, saved[group.id]!]
       if (group.legacyOptOutId && saved[group.legacyOptOutId] === false)
         return [group.id, false]
-      return [group.id, defaultSelected]
+      return [group.id, false]
     }),
   )
 }

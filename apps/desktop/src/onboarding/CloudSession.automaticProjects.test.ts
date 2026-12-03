@@ -170,13 +170,13 @@ it("keeps verified Settings choices usable while later folders load", async () =
       paging: "loading",
       groups: [{ id: "studio", sessionCount: null }],
     })
-    session.selectProject("studio", false)
+    session.selectProject("studio", true)
     finish(projectPage([projectGroup({ id: "later" })]))
     await vi.advanceTimersByTimeAsync(0)
     expect(session.getSnapshot().projects).toMatchObject({
       hasMore: false,
       paging: undefined,
-      choices: { studio: false, later: true },
+      choices: { studio: true, later: false },
     })
     expect(ongoing.enable).not.toHaveBeenCalled()
   } finally {
@@ -220,6 +220,7 @@ it.each(["same", "changed"] as const)(
     try {
       await vi.advanceTimersByTimeAsync(0)
       expect(session.getSnapshot().projects?.groups[0]?.sessionCount).toBe(7)
+      session.selectProject("studio", true)
       const previousRevision = session.getSnapshot().contextRevision
       counts.length = 0
       const refresh = session.loadProjects()

@@ -29,7 +29,6 @@ interface ProjectDraftObserver {
     paused: boolean,
   ) => { groups: CloudProjectGroup[]; hasMore: boolean }
   replaceProjects: (projects: Projects, invalidateConfirmation: boolean) => void
-  requireDestination: boolean
   sortNewGroups: boolean
   suggestTeams: () => boolean
 }
@@ -50,17 +49,13 @@ export class CloudProjectDraft {
     this.observer = observer
   }
 
-  /** Drop discovery-bound choices when the source scope or setup changes. */
+  /** Drop discovery-bound choices and suggestions when the source scope or setup changes. */
   clearDiscovery() {
     for (const id of this.discoveryChoices.keys()) {
       delete this.choices[id]
       delete this.targets[id]
     }
     this.discoveryChoices.clear()
-    for (const id of this.suggestedProjectIds) {
-      delete this.choices[id]
-      delete this.targets[id]
-    }
     this.suggestedProjectIds = new Set()
   }
 
@@ -81,7 +76,7 @@ export class CloudProjectDraft {
       Object.keys(this.confirmedChoices).length === 0
     const projects = this.observer.getSnapshot().projects
     if (!projects?.loaded || projects.loading) return
-    const choices = this.viewChoices(projects.groups, projects.workspaces)
+    const choices = this.viewChoices(projects.groups)
     return {
       ...projects,
       choices,
@@ -90,13 +85,9 @@ export class CloudProjectDraft {
     }
   }
 
-  private viewChoices(groups: CloudProjectGroup[], workspaces?: readonly CloudWorkspace[]) {
-    const defaultSelection =
-      !this.observer.requireDestination &&
-      !this.needsChoiceReview &&
-      (workspaces?.length ?? 0) <= 1 &&
-      Object.keys(this.observer.getSnapshot().teamStatuses ?? {}).length === 0
-    return cloudProjectChoices(groups, this.confirmedChoices, this.choices, defaultSelection)
+  /** Folders that nobody chose stay off. A suggestion does not select a folder. */
+  private viewChoices(groups: CloudProjectGroup[]) {
+    return cloudProjectChoices(groups, this.confirmedChoices, this.choices)
   }
 
   /** Resolve a group against the current source evidence. */
@@ -206,11 +197,11 @@ export class CloudProjectDraft {
         if (group) this.choices[id] = false
         else delete this.choices[id]
       }
-      if (this.observer.suggestTeams()) this.suggestTeamChoices(groups, workspaces, snapshot)
+      if (this.observer.suggestTeams()) this.suggestTeamFolders(groups, workspaces, snapshot)
     }
     const choices = provisional
       ? Object.fromEntries(groups.map(({ id }) => [id, this.choices[id] ?? false]))
-      : this.viewChoices(groups, workspaces)
+      : this.viewChoices(groups)
     const selectionKey = provisional ? "" : this.selectionKey(groups, choices, workspaces ?? [])
     this.observer.replaceProjects(
       {
@@ -236,14 +227,16 @@ export class CloudProjectDraft {
     )
   }
 
-  /** Refresh suggestions only after discovery finishes. Preserve explicit and saved choices. */
-  private suggestTeamChoices(
+  /**
+   * Refresh suggestions only after discovery finishes. A suggestion marks an undecided
+   * folder whose GitHub organization matches one team. It does not select the folder.
+   */
+  private suggestTeamFolders(
     groups: CloudProjectGroup[],
     workspaces: readonly CloudWorkspace[] | undefined,
     snapshot: CloudViewSnapshot,
   ) {
     const suggested = new Set<string>()
-    const previousSuggestions = this.suggestedProjectIds
     const savedChoices = [
       this.confirmedChoices,
       ...Object.values(snapshot.teamStatuses ?? {}).map(
@@ -252,11 +245,6 @@ export class CloudProjectDraft {
     ]
     for (const group of groups) {
       const team = matchingCloudTeam(group.githubOrganization, workspaces)
-      if (previousSuggestions.has(group.id)) {
-        delete this.choices[group.id]
-        delete this.targets[group.id]
-        this.discoveryChoices.delete(group.id)
-      }
       if (
         !team ||
         !group.captureSupported ||
@@ -272,17 +260,7 @@ export class CloudProjectDraft {
         !!teamFoldersToConfirm(snapshot, team.id)
       )
         continue
-      this.choices[group.id] = true
-      this.targets[group.id] = team.id
-      if (group.confirmationKey) this.discoveryChoices.set(group.id, group.confirmationKey)
       suggested.add(group.id)
-    }
-    for (const id of previousSuggestions) {
-      if (!suggested.has(id) && !groups.some((group) => group.id === id)) {
-        delete this.choices[id]
-        delete this.targets[id]
-        this.discoveryChoices.delete(id)
-      }
     }
     this.suggestedProjectIds = suggested
   }
@@ -357,7 +335,7 @@ export class CloudProjectDraft {
     if (!changed) return
     this.choices = choicesDraft
     this.targets = targets
-    const choices = this.viewChoices(projects.groups, projects.workspaces)
+    const choices = this.viewChoices(projects.groups)
     this.observer.replaceProjects(
       {
         ...projects,
