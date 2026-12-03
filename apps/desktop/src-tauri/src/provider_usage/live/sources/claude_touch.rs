@@ -510,6 +510,94 @@ pub(super) const CLAUDE_BINARY: &str = "claude";
 /// input handling is up would be lost.
 const STATUS_DELAY: Duration = Duration::from_secs(3);
 
+/// How long the folder-trust dialog gets to finish drawing before it is
+/// answered. Keys sent while it is still drawing reach it as a bare Esc,
+/// which cancels the dialog and exits the CLI.
+const TRUST_SETTLE: Duration = Duration::from_secs(1);
+
+/// The gap between moving the trust dialog's selection and confirming it.
+const TRUST_KEY_GAP: Duration = Duration::from_millis(400);
+
+/// The most recent CLI output kept for spotting the trust dialog.
+const SCREEN_TAIL_BYTES: usize = 8 * 1024;
+
+/// The keys that move a select list down one row and confirm it.
+const DOWN_THEN_ENTER: &[&[u8]] = &[b"\x1b[B", b"\r"];
+
+/// The key that confirms a select list's current row.
+const ENTER: &[&[u8]] = &[b"\r"];
+
+/// The folder the CLI runs in, named for this app so it holds nothing else.
+///
+/// Without an explicit folder, `portable-pty` starts the child in the home
+/// directory, and Claude Code reads its starting folder. Reading the home
+/// directory reaches `~/Music`, `~/Pictures` and cloud-synced folders, and
+/// macOS charges those reads to antiburn as the parent process, raising
+/// Apple Music or Google Drive permission prompts (antiburn/antiburn#930).
+/// An empty folder gives it nothing to read.
+fn touch_working_dir() -> Option<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join("antiburn-claude-touch");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+/// The keys that accept Claude Code's folder-trust dialog, once `screen`
+/// shows it in full.
+///
+/// Claude Code asks before it runs in a folder it has not been told to
+/// trust. Recent versions list "No, exit" first and select it, so typing
+/// `/status` and Enter would exit without refreshing anything. Older ones
+/// list "Yes, proceed" first. Either way the answer is the "Yes" option: the
+/// folder is the empty one from [`touch_working_dir`].
+fn trust_dialog_keys(screen: &[u8]) -> Option<&'static [&'static [u8]]> {
+    let text = screen_text(screen);
+    let no = text.find("no,exit")?;
+    let yes = text
+        .find("yes,itrustthisfolder")
+        .or_else(|| text.find("yes,proceed"))?;
+    Some(if no < yes { DOWN_THEN_ENTER } else { ENTER })
+}
+
+/// PTY output as lowercase text with escape sequences and whitespace
+/// removed, so words split by cursor moves still match.
+fn screen_text(screen: &[u8]) -> String {
+    let text = String::from_utf8_lossy(screen);
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            if !c.is_whitespace() {
+                out.extend(c.to_lowercase());
+            }
+            continue;
+        }
+        match chars.next() {
+            // CSI: parameters, then one final character in `@`..=`~`.
+            Some('[') => {
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            // OSC: ends at BEL, or at the ESC that starts its ST terminator.
+            Some(']') => {
+                while let Some(&c) = chars.peek() {
+                    if c == '\u{1b}' {
+                        break;
+                    }
+                    chars.next();
+                    if c == '\u{7}' {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 impl CliTouchEnvironment {
     pub fn new(credentials_path: Option<std::path::PathBuf>) -> CliTouchEnvironment {
         CliTouchEnvironment { credentials_path }
@@ -555,6 +643,7 @@ impl TouchEnvironment for CliTouchEnvironment {
         let (binary, dirs) = cli_locator::locate(CLAUDE_BINARY)?;
         let pty = native_pty_system().openpty(PtySize::default()).ok()?;
         let mut command = CommandBuilder::new(&binary);
+        command.cwd(touch_working_dir()?);
         command.env("TERM", "xterm-256color");
         // An app started from Finder has a thin `PATH`. The CLI and any
         // `node` it needs must resolve without the reader's shell profile.
@@ -565,21 +654,44 @@ impl TouchEnvironment for CliTouchEnvironment {
         drop(pty.slave);
         let mut reader = pty.master.try_clone_reader().ok()?;
         let mut writer = pty.master.take_writer().ok()?;
-        // Drain the CLI's output so a full PTY buffer cannot stall it. The
-        // thread exits when the PTY closes; the bytes are discarded unread.
+        let (trust_tx, trust_rx) = std::sync::mpsc::channel::<&'static [&'static [u8]]>();
+        // Drain the CLI's output so a full PTY buffer cannot stall it, and
+        // watch it for the folder-trust dialog. The thread exits when the PTY
+        // closes; once the dialog is spotted the bytes are discarded unread.
         std::thread::spawn(move || {
             let mut sink = [0_u8; 4096];
+            let mut tail: Vec<u8> = Vec::new();
+            let mut watching = true;
             loop {
                 match reader.read(&mut sink) {
                     Ok(0) | Err(_) => break,
+                    Ok(read) if watching => {
+                        tail.extend_from_slice(&sink[..read]);
+                        let excess = tail.len().saturating_sub(SCREEN_TAIL_BYTES);
+                        tail.drain(..excess);
+                        if let Some(keys) = trust_dialog_keys(&tail) {
+                            watching = false;
+                            tail = Vec::new();
+                            let _ = trust_tx.send(keys);
+                        }
+                    }
                     Ok(_) => {}
                 }
             }
         });
-        // Type `/status` once the CLI has had time to start. Errors are
-        // ignored: a killed child just closes the writer's other end.
+        // Type `/status` once the CLI has had time to start, answering the
+        // trust dialog first if it appears in that time. Errors are ignored:
+        // a killed child just closes the writer's other end.
         std::thread::spawn(move || {
-            std::thread::sleep(STATUS_DELAY);
+            if let Ok(keys) = trust_rx.recv_timeout(STATUS_DELAY) {
+                std::thread::sleep(TRUST_SETTLE);
+                for key in keys {
+                    let _ = writer.write_all(key);
+                    let _ = writer.flush();
+                    std::thread::sleep(TRUST_KEY_GAP);
+                }
+                std::thread::sleep(STATUS_DELAY);
+            }
             let _ = writer.write_all(b"/status\r");
             let _ = writer.flush();
         });
@@ -810,6 +922,48 @@ mod tests {
 
     fn touch(env: &dyn TouchEnvironment, gate: &TouchGate, request: TouchRequest) -> TouchOutcome {
         super::touch(env, gate, request, &Fingerprint("cached-login".into()))
+    }
+
+    /// Shaped like Claude Code 2.1's dialog: "No, exit" is listed first and
+    /// selected, and cursor moves split the text.
+    const TRUST_DIALOG_NO_FIRST: &[u8] = b"\x1b[?25l\x1b]0;claude\x07Accessing workspace:\r\n\x1b[2C/tmp/antiburn-claude-touch\r\nQuick safety check: Is this a project you created or one you trust?\r\n\x1b[1m\xe2\x9d\xaf No, exit\x1b[22m\r\n  Yes, I \x1b[1Ctrust this folder\r\nEnter to confirm \xc2\xb7 Esc to cancel";
+
+    #[test]
+    fn trust_dialog_with_no_first_moves_down_before_confirming() {
+        assert_eq!(
+            trust_dialog_keys(TRUST_DIALOG_NO_FIRST),
+            Some(DOWN_THEN_ENTER)
+        );
+    }
+
+    #[test]
+    fn trust_dialog_with_yes_first_confirms_in_place() {
+        let screen = b"Do you trust the files in this folder?\r\n\xe2\x9d\xaf 1. Yes, proceed\r\n  2. No, exit";
+        assert_eq!(trust_dialog_keys(screen), Some(ENTER));
+    }
+
+    #[test]
+    fn half_drawn_or_absent_trust_dialog_is_not_answered() {
+        // The heading and first option only: nothing to choose between yet.
+        assert_eq!(
+            trust_dialog_keys(b"Is this a project you trust?\r\n\xe2\x9d\xaf No, exit"),
+            None
+        );
+        // The ordinary prompt of a folder that is already trusted.
+        assert_eq!(
+            trust_dialog_keys(b"\x1b[2K> Try \"/status\"\r\n? for shortcuts"),
+            None
+        );
+    }
+
+    #[test]
+    fn touch_runs_in_its_own_folder_not_home() {
+        let dir = touch_working_dir().expect("the temp folder is writable");
+        assert!(dir.is_dir());
+        assert!(dir.ends_with("antiburn-claude-touch"));
+        if let Some(home) = antiburn_local::paths::home_dir() {
+            assert_ne!(dir, home);
+        }
     }
 
     #[cfg(target_os = "macos")]
