@@ -195,6 +195,7 @@ export function CloudFolderSyncControl({
   selected,
   disabled = false,
   busy = false,
+  choicePending = false,
   workspaces,
   destinationId,
   selectedWorkspace,
@@ -213,6 +214,8 @@ export function CloudFolderSyncControl({
   disabled?: boolean
   /** Disable changes during sync. A switch can keep its current focus. */
   busy?: boolean
+  /** Keep the picker focused and show the current choice while it saves. */
+  choicePending?: boolean
   workspaces?: readonly CloudWorkspace[] | undefined
   destinationId?: string | undefined
   selectedWorkspace?: string | undefined
@@ -245,7 +248,11 @@ export function CloudFolderSyncControl({
         ? (selectedWorkspace ?? destinationId)
         : ""
     const options = [
-      { id: "", label: "Don't sync", disabled: disableOffOption },
+      {
+        id: "",
+        label: "Don't sync",
+        disabled: disableOffOption || (choicePending && value !== ""),
+      },
       ...(needsWorkspaceChoice
         ? [{ id: chooseWorkspace, label: "Choose a workspace", disabled: true }]
         : []),
@@ -261,7 +268,7 @@ export function CloudFolderSyncControl({
       ...(workspaces?.map((workspace) => ({
         id: workspace.id,
         label: cloudFolderDestinationLabel(workspace),
-        disabled: disableWorkspaceOptions,
+        disabled: disableWorkspaceOptions || (choicePending && workspace.id !== value),
       })) ?? []),
     ]
     const selectedLabel = options.find(({ id }) => id === value)?.label
@@ -278,6 +285,7 @@ export function CloudFolderSyncControl({
         value={value}
         disabled={disabled || busy}
         onChange={(event) => {
+          if (choicePending) return
           const target = event.currentTarget.value
           if (target === "") {
             if (!disableOffOption) onSelect(false)

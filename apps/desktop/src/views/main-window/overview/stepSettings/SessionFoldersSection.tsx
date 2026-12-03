@@ -428,6 +428,7 @@ function AccountSessionFolders({
             const action = actions.get(key)
             const saving = action?.phase === "saving"
             const confirming = action?.phase === "confirming"
+            const choicePending = saving || confirming
             const hasError = action?.phase === "failed"
             const target =
               saving || confirming ? (action.destination ?? undefined) : savedTarget
@@ -512,6 +513,7 @@ function AccountSessionFolders({
                               workspace.id === target ||
                               (!!value && !teamFoldersToConfirm(value, workspace.id)),
                           )}
+                          choicePending={choicePending}
                           disableWorkspaceOptions={!canStageDestination}
                           disableOffOption={!!exactSaved && !exactSaved.revision}
                           forceWorkspacePicker
