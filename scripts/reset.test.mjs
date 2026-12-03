@@ -281,6 +281,16 @@ sys.exit(result.returncode)`;
   };
 }
 
+test("a sudo invocation stops before confirmation or deletion", (t) => {
+  const { credentials, files, preserved, run } = setup(t, "Darwin");
+  const result = run(["dev"], "reset dev", { SUDO_UID: "501" });
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, /Reset stopped before deletion.*without sudo/);
+  assert.doesNotMatch(result.output, /to continue/);
+  assert.equal(readFileSync(credentials, "utf8"), "");
+  preserved([...files.dev, ...files.release]);
+});
+
 for (const os of ["Linux", "Darwin"]) {
   for (const [label, args, profile] of [
     ["no argument", [], "dev"],

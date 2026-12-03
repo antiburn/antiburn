@@ -6,6 +6,10 @@ if [[ $# -gt 1 || ( "$profile" != dev && "$profile" != release ) ]]; then
   echo 'Usage: scripts/reset.sh [dev|release]' >&2
   exit 2
 fi
+if [[ $EUID -eq 0 || -n "${SUDO_UID:-}" ]]; then
+  echo 'Reset stopped before deletion. Run scripts/reset.sh without sudo, from the OS login that runs Desktop.' >&2
+  exit 1
+fi
 if [[ ! -t 0 ]]; then
   echo 'Run scripts/reset.sh in an interactive terminal.' >&2
   exit 1

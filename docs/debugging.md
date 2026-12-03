@@ -256,12 +256,12 @@ the command can still clear the remaining profile data.
 
 The reset deletes the selected profile's database, settings, logs, and caches
 without a backup. It removes its credentials from the macOS Keychain or Linux
-Secret Service, including old workspace grants. Use the same OS login as
-Desktop. Changing `HOME` does not select a different keychain. The reset leaves
-the other profile, original provider transcripts, and Cloud data alone. The
-separate login registration stays in place, including `autostart/antiburn.desktop`
-on Linux. To remove it, turn off **Start at login** in the installed app before
-quitting.
+Secret Service, including old workspace grants. Run without `sudo` from the
+same OS login as Desktop. Changing `HOME` does not select a different keychain.
+The reset leaves the other profile, original provider transcripts, and Cloud
+data alone. The separate login registration stays in place, including
+`autostart/antiburn.desktop` on Linux. To remove it, turn off **Start at login**
+in the installed app before quitting.
 
 Use a real directory for `HOME`. Its parent can use a symbolic link, such as
 `/home` on some Linux systems. The script rejects symbolic links in the paths
