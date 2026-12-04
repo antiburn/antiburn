@@ -777,7 +777,7 @@ export class CloudProjectReader {
           ...fallback,
           pages:
             page.indexedCountsComplete !== undefined
-              ? new Map(fallback.pages).set(key, page)
+              ? mergeProjectPage(fallback, cursor, page).pages
               : fallback.pages,
           partial: true,
           deferred: cursor,
