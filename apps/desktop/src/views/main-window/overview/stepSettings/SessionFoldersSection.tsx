@@ -14,6 +14,7 @@ import {
   type CloudProjectGroup,
   type CloudWorkspace,
 } from "../../../../lib/cloud"
+import { environmentKey } from "../../../../lib/presentation/localIdentity"
 import type { LocalRepositoryItem } from "../../../../lib/types/repository"
 import {
   cloudUploadStatusUnknown,
@@ -30,6 +31,9 @@ import { changeFolderWithFocus } from "../../../../onboarding/cloudFolderFocus"
 import { SettingsSectionGroup, SettingsToggleRow } from "../../../settings/SettingsSearchRows"
 import type { SourcesSession, SourcesSnapshot } from "./SourcesSession"
 
+/** The WSL distribution of an item. A blank name means a native item, as in environmentKey. */
+const wslName = (item: LocalRepositoryItem | undefined) => item?.wslDistro?.trim() || undefined
+
 function localGroup(item: LocalRepositoryItem): CloudProjectGroup {
   return {
     id: item.key,
@@ -39,6 +43,7 @@ function localGroup(item: LocalRepositoryItem): CloudProjectGroup {
     sessionCount: item.sessionCount ?? null,
     worktreeCount: item.worktreeCount ?? 0,
     isRepository: item.isRepository !== false,
+    environment: environmentKey(item.wslDistro),
   }
 }
 
@@ -82,7 +87,7 @@ function projectRows(
   }
   const rows = new Map<string, FolderRow>()
   for (const item of local) {
-    const path = !item.wslDistro ? item.repoRoot : undefined
+    const path = !wslName(item) ? item.repoRoot : undefined
     const groupRow = path ? byPath.get(path) : undefined
     if (groupRow) {
       groupRow.items.push(item)
@@ -278,7 +283,7 @@ function AccountSessionFolders({
   }
   const localPaths = new Set(
     rows.flatMap(({ discovered, group, items }) =>
-      !discovered && items.some((item) => !item.wslDistro) ? [group.path] : [],
+      !discovered && items.some((item) => !wslName(item)) ? [group.path] : [],
     ),
   )
   const remaining = unmatchedSaved.filter(
@@ -494,7 +499,7 @@ function AccountSessionFolders({
             const canCheckFolder =
               !unavailableReason &&
               !!value?.cloud.captureEnabled &&
-              (discovered || availableLocal.some((item) => item.repoRoot && !item.wslDistro))
+              (discovered || availableLocal.some((item) => item.repoRoot && !wslName(item)))
             const canEditDestination =
               !!savedTarget ||
               choicePending ||
@@ -507,6 +512,7 @@ function AccountSessionFolders({
               !discoveryChecking
             const unavailableTarget = !!target && !workspaces.some(({ id }) => id === target)
             const savedWorkspaceName = target && value?.teamStatuses?.[target]?.workspaceName
+            const wslDistro = wslName(items.find((item) => wslName(item)))
             return (
               <li key={key} data-cloud-folder={key} className={rowClass} tabIndex={-1}>
                 <div className={identityClass}>
@@ -520,9 +526,7 @@ function AccountSessionFolders({
                   />
                 </div>
                 <div className={actionClass}>
-                  {items.some((item) => item.wslDistro) && (
-                    <WslOriginBadge distro={items[0]?.wslDistro} />
-                  )}
+                  {wslDistro && <WslOriginBadge distro={wslDistro} />}
                   {scanningSome && (
                     <span id={scanStateId} className="type-footnote text-label-secondary">
                       Some folders scanned

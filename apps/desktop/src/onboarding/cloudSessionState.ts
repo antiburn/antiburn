@@ -20,6 +20,7 @@ import {
   personalCloudDestination,
   workspaceGithubBinding,
 } from "../lib/cloudDestination"
+import { NATIVE_ENVIRONMENT_KEY } from "../lib/presentation/localIdentity"
 import type { LocalToolsStatus } from "../lib/ipcPayloads"
 import { canRetryTeamUploads } from "./cloudTeamRetry"
 
@@ -911,7 +912,7 @@ export function hasSavedProjectPermission(
   policy: SavedProjectBindings | null | undefined,
   exact: boolean,
 ) {
-  if (group?.environment !== "native" || !policy) return false
+  if (group?.environment !== NATIVE_ENVIRONMENT_KEY || !policy) return false
   if (group.repositoryWide) return policy.repositoryGroupIds?.includes(group.id) === true
   const members = "memberPaths" in group ? group.memberPaths : group.folderPaths
   return savedExactProjects(policy).some(({ projectPath }) => {
@@ -981,12 +982,12 @@ export function projectViewGroups(
       id: group.id,
       name: group.label,
       path: group.path,
-      environment: group.environment,
       memberPaths: group.folderPaths,
       ...(group.canOpen && { canOpen: true }),
       worktreeCount: group.worktreeCount,
       ...(group.cloneCount !== undefined && { cloneCount: group.cloneCount }),
       ...(group.githubOrganization && { githubOrganization: group.githubOrganization }),
+      environment: group.environment,
       isRepository: group.isRepository ?? !!group.repositoryWide,
       groupingComplete: group.groupingComplete,
       ...(group.repositoryWide && { repositoryWide: true }),
