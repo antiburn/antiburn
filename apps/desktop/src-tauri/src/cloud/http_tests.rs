@@ -351,12 +351,19 @@ fn session_json() -> serde_json::Value {
 #[test]
 fn cloud_http_session_accepts_only_csp_avatar_urls_without_changing_grant_binding() {
     let tokens: super::auth::Tokens = serde_json::from_value(token_json()).unwrap();
-    let valid = "https://avatars.githubusercontent.com/u/42?v=4";
+    let valid = "https://avatars.githubusercontent.com/u/42?v=4&s=128";
     for (avatar, expected) in [
         (None, None),
         (Some(serde_json::Value::Null), None),
         (Some(42.into()), None),
-        (Some(valid.into()), Some(valid)),
+        (
+            Some("https://avatars.githubusercontent.com/u/42?v=4".into()),
+            Some(valid),
+        ),
+        (
+            Some("https://avatars.githubusercontent.com/u/42?s=1024&v=4&%73=256".into()),
+            Some(valid),
+        ),
         (
             Some("http://avatars.githubusercontent.com/u/42".into()),
             None,

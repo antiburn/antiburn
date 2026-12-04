@@ -434,13 +434,7 @@ export function CloudAccount({
     <>
       <div className="flex items-start justify-between gap-3 px-4 py-3">
         {value.cloud.identity && (
-          <div className="grid size-8 shrink-0 place-items-center rounded-full bg-surface-secondary text-label-secondary">
-            <CloudAccountAvatar
-              key={value.cloud.identity.avatarUrl}
-              avatarUrl={value.cloud.identity.avatarUrl}
-              fallbackSize={16}
-            />
-          </div>
+          <CloudAccountAvatar variant="settings" avatarUrl={value.cloud.identity.avatarUrl} />
         )}
         <div className="min-w-0 flex-1">
           <p

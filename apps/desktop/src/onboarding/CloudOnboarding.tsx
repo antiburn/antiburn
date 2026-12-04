@@ -570,16 +570,14 @@ export function CloudOnboarding({
       ) : value.screen === "identity" ? (
         <section className="cloud-setup">
           <div className="cloud-connection cloud-identity">
-            <div className="cloud-identity-icon">
-              <CloudAccountAvatar
-                key={value.cloud.identity?.avatarUrl}
-                avatarUrl={value.cloud.identity?.avatarUrl}
-                fallbackSize={32}
-              />
+            <CloudAccountAvatar
+              variant="onboarding"
+              avatarUrl={value.cloud.identity?.avatarUrl}
+            >
               <span className="cloud-verified">
                 <Check size={16} aria-hidden />
               </span>
-            </div>
+            </CloudAccountAvatar>
             <h1 className="type-onboarding-title" tabIndex={-1} ref={focusHeading}>
               You’re signed in to antiburn
             </h1>

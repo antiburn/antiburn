@@ -127,7 +127,7 @@ response supplies those same bindings, a nullable display name, a nullable
 `avatar_url`, the device label, and the access deadline. Deadlines use RFC 3339
 strings. Desktop uses the avatar only for display in onboarding and
 **Settings > Sessions**. It accepts HTTPS images on `avatars.githubusercontent.com`
-under `/u/`. If the field is absent, invalid, or the image fails to load, Desktop
+under `/u/` and requests a 128-pixel image. If the field is absent, invalid, or the image fails to load, Desktop
 shows the default account icon. The avatar does not affect grant checks.
 Desktop checks each action in the space-delimited `scope` field:
 
@@ -185,6 +185,12 @@ connection. A rename does not change labels on existing connections.
 Token, session, workspace list, and logout requests send no cookies or Origin
 header. Token and logout proof does not use a bearer header. Desktop requests do
 not follow redirects or retry automatically.
+
+Desktop ignores unknown JSON fields in Cloud API responses. New fields must
+be optional for clients that do not know them. Required fields, known values,
+and authority checks still apply. A legacy workspace-scoped grant is not an
+account grant. Older Cloud-enabled builds reject extra fields in some
+responses. Update those builds before sending fields they do not recognize.
 
 The workspace list returns `{workspaces:[{workspace_id,name,type,membership_generation}]}`.
 Each `workspace_id` is a UUID string and `type` is `personal` or `team`.

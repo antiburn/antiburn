@@ -118,7 +118,7 @@ fn cloud_auth_dashboard_uses_only_a_canonical_browser_origin() {
 }
 
 #[test]
-fn cloud_account_wire_rejects_legacy_claims_and_requires_membership_generations() {
+fn cloud_account_wire_accepts_added_fields_but_requires_current_authority() {
     let origin = "https://api.example";
     let config = Config::parse(origin, origin).unwrap();
     let mut token = serde_json::json!({
@@ -127,9 +127,13 @@ fn cloud_account_wire_rejects_legacy_claims_and_requires_membership_generations(
         "grant_id": "synthetic-grant", "user_id": "synthetic-user",
         "grant_expires_at": "1970-01-01T02:46:40Z",
         "scope": "capture:write", "resource": origin, "iss": origin,
+        "future_token_data": {"version": 2},
     });
     let decoded = serde_json::from_value::<Tokens>(token.clone()).unwrap();
     decoded.validate(&config, 100).unwrap();
+    let mut missing_grant = token.clone();
+    missing_grant.as_object_mut().unwrap().remove("grant_id");
+    assert!(serde_json::from_value::<Tokens>(missing_grant).is_err());
     for workspace in [serde_json::json!("legacy"), serde_json::Value::Null] {
         token["workspace_id"] = workspace;
         let decoded = serde_json::from_value::<Tokens>(token.clone()).unwrap();
@@ -146,9 +150,17 @@ fn cloud_account_wire_rejects_legacy_claims_and_requires_membership_generations(
         "grant_expires_at": "1970-01-01T02:46:40Z",
         "access_expires_at": "1970-01-01T00:02:40Z",
         "scope": "capture:write", "resource": origin, "iss": origin,
+        "future_session_data": {"version": 2},
     });
     assert!(serde_json::from_value::<AccountSession>(session.clone()).is_ok());
-    session["workspace_id"] = serde_json::json!("legacy");
+    for key in ["workspace_id", "workspace"] {
+        for claim in [serde_json::json!("legacy"), serde_json::Value::Null] {
+            session[key] = claim;
+            assert!(serde_json::from_value::<AccountSession>(session.clone()).is_err());
+        }
+        session.as_object_mut().unwrap().remove(key);
+    }
+    session.as_object_mut().unwrap().remove("grant_id");
     assert!(serde_json::from_value::<AccountSession>(session).is_err());
 
     fn list(value: serde_json::Value) -> Result<Vec<EligibleWorkspace>, Failure> {
@@ -156,14 +168,15 @@ fn cloud_account_wire_rejects_legacy_claims_and_requires_membership_generations(
             .map_err(|_| Failure::InvalidResponse)?
             .try_into()
     }
-    let mut value = serde_json::json!({"workspaces": [
+    let mut value = serde_json::json!({"future_list_data": {}, "workspaces": [
         {
             "workspace_id": "00000000-0000-0000-0000-000000000001",
             "name": "Personal", "type": "personal", "membership_generation": null
         },
         {
             "workspace_id": "00000000-0000-0000-0000-000000000002",
-            "name": "Team", "type": "team", "membership_generation": "opaque-generation"
+            "name": "Team", "type": "team", "membership_generation": "opaque-generation",
+            "future_workspace_data": {"version": 2}
         }
     ]});
     let eligible = list(value.clone()).unwrap();
@@ -181,6 +194,31 @@ fn cloud_account_wire_rejects_legacy_claims_and_requires_membership_generations(
     value["workspaces"][0]["membership_generation"] = absent;
     value["workspaces"][1]["membership_generation"] = serde_json::Value::Null;
     assert_eq!(list(value), Err(Failure::InvalidResponse));
+}
+
+#[test]
+fn cloud_avatar_origin_and_path_match_desktop_csp() {
+    let config: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tauri.conf.json")).unwrap();
+    let csp = config["app"]["security"]["csp"].as_str().unwrap();
+    let img_src = csp
+        .split(';')
+        .filter_map(|directive| directive.trim().strip_prefix("img-src "))
+        .next()
+        .unwrap();
+    let remote_sources = img_src
+        .split_whitespace()
+        .filter(|source| !matches!(*source, "'self'" | "asset:" | "data:"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        remote_sources,
+        [format!(
+            "{}://{}{}",
+            super::AVATAR_SCHEME,
+            super::AVATAR_HOST,
+            super::AVATAR_PATH_PREFIX,
+        )],
+    );
 }
 
 /// Synthetic proof: a legacy keyring session without any new fields still
@@ -260,6 +298,8 @@ fn cloud_account_approval_requires_one_personal_anchor_and_rotation_cannot_chang
                 user_id: "synthetic-user".into(),
                 display_name: None,
                 avatar_url: None,
+                _legacy_workspace_id: (),
+                _legacy_workspace: (),
                 grant_id: "synthetic-grant".into(),
                 device_name: "Example desktop".into(),
                 scope: CAPTURE_SCOPE.into(),

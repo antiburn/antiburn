@@ -344,7 +344,11 @@ fn bounded(value: &str, maximum: usize) -> bool {
     !value.is_empty() && value.len() <= maximum && !value.chars().any(char::is_control)
 }
 
-/// Ignore unusable display metadata. Keep this origin and path in sync with the desktop CSP.
+const AVATAR_SCHEME: &str = "https";
+const AVATAR_HOST: &str = "avatars.githubusercontent.com";
+const AVATAR_PATH_PREFIX: &str = "/u/";
+
+/// Ignore unusable display metadata and request a small image.
 fn deserialize_avatar_url<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
@@ -354,18 +358,29 @@ fn deserialize_avatar_url<'de, D: serde::Deserializer<'de>>(
         .filter(|value| bounded(value, 2048))
         .and_then(|value| url::Url::parse(value).ok())
         .filter(|url| {
-            url.scheme() == "https"
-                && url.host_str() == Some("avatars.githubusercontent.com")
+            url.scheme() == AVATAR_SCHEME
+                && url.host_str() == Some(AVATAR_HOST)
                 && url.port().is_none()
                 && url.username().is_empty()
                 && url.password().is_none()
                 && url.fragment().is_none()
                 && url
                     .path()
-                    .strip_prefix("/u/")
+                    .strip_prefix(AVATAR_PATH_PREFIX)
                     .is_some_and(|path| !path.is_empty())
         })
-        .map(Into::into);
+        .map(|mut url| {
+            let query = url
+                .query_pairs()
+                .filter(|(name, _)| name != "s")
+                .map(|(name, value)| (name.into_owned(), value.into_owned()))
+                .collect::<Vec<_>>();
+            url.query_pairs_mut()
+                .clear()
+                .extend_pairs(query)
+                .append_pair("s", "128");
+            url.into()
+        });
     Ok(avatar_url)
 }
 
@@ -379,7 +394,6 @@ fn deadline(value: &str) -> Result<i64, Failure> {
 /// Untrusted token response. Decoding is not acceptance; retain bounded refresh
 /// proof for cleanup even when another field fails authority validation.
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Tokens {
     pub access_token: String,
     pub refresh_token: String,
@@ -444,9 +458,8 @@ impl Tokens {
     }
 }
 
-/// Exact account session wire shape. It contains no destination claims.
+/// Account session wire response. Reject legacy workspace authority claims.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AccountSession {
     pub user_id: String,
     pub display_name: Option<String>,
@@ -459,6 +472,22 @@ pub struct AccountSession {
     pub grant_expires_at: String,
     pub access_expires_at: String,
     pub iss: String,
+    #[serde(
+        rename = "workspace_id",
+        default,
+        deserialize_with = "reject_workspace_claim"
+    )]
+    _legacy_workspace_id: (),
+    #[serde(
+        rename = "workspace",
+        default,
+        deserialize_with = "reject_workspace_claim"
+    )]
+    _legacy_workspace: (),
+}
+
+fn reject_workspace_claim<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom("legacy workspace claim"))
 }
 
 impl AccountSession {
@@ -502,6 +531,8 @@ impl From<Session> for AccountSession {
             grant_expires_at: format(session.expires_at),
             access_expires_at: format(session.access_expires_at),
             iss: session.iss,
+            _legacy_workspace_id: (),
+            _legacy_workspace: (),
         }
     }
 }
@@ -819,13 +850,11 @@ impl Transport for HttpTransport {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WorkspaceResponse {
     workspaces: Vec<WorkspaceEntry>,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WorkspaceEntry {
     workspace_id: String,
     name: String,
