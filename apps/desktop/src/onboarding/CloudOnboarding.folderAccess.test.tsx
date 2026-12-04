@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen } from "@testing-library/react"
 import { expect, it, vi } from "vitest"
 import type { CloudOngoingPort } from "../lib/cloud"
 import { CloudOnboarding } from "./CloudOnboarding"
+import { CloudSession } from "./CloudSession"
 import { cloudProjectFixture, projectGroup } from "./__tests__/cloudProjectFixtures"
 
 const emptyPage = { groups: [], sourceRoots: [], nextCursor: null, partial: false }
@@ -98,28 +99,44 @@ it("keeps another location's recovery action after a grant refresh", async () =>
   expect(screen.queryByText("Desktop", { exact: true })).toBeNull()
 })
 
-it("rechecks folders without asking when a local scan reports a changed grant", async () => {
-  const { port, ongoing } = cloudProjectFixture()
-  let grantsChanged!: () => void
-  const request = vi.fn()
-  ongoing.folderAccess = {
-    request,
-    openSettings: vi.fn(),
-    watchGrants: async (listener) => {
-      grantsChanged = listener
-      return vi.fn<() => void>()
-    },
-  }
-  ongoing.groups.mockResolvedValue(emptyPage)
-  render(
-    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
-  )
-  await screen.findByText("No selectable folders found in your available sessions.")
-  ongoing.groups.mockResolvedValue({ ...emptyPage, deferredDirs: ["Downloads"] })
-  await act(async () => grantsChanged())
-  expect(await screen.findByRole("button", { name: "Allow Downloads access" })).toBeVisible()
-  expect(request).not.toHaveBeenCalled()
-})
+it.each([true, false])(
+  "rechecks folders after a grant change when visible (%s)",
+  async (visible) => {
+    const { port, ongoing } = cloudProjectFixture()
+    let grantsChanged!: () => void
+    const request = vi.fn()
+    ongoing.folderAccess = {
+      request,
+      openSettings: vi.fn(),
+      watchGrants: async (listener) => {
+        grantsChanged = listener
+        return vi.fn<() => void>()
+      },
+    }
+    ongoing.groups.mockResolvedValue(emptyPage)
+    const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+    const view = (show: boolean) => (
+      <CloudOnboarding
+        session={session}
+        visible={show}
+        analytics={false}
+        onBack={vi.fn()}
+        onComplete={vi.fn()}
+      />
+    )
+    const page = render(view(true))
+    await screen.findByText("No selectable folders found in your available sessions.")
+    if (!visible) page.rerender(view(false))
+    ongoing.groups.mockResolvedValue({ ...emptyPage, deferredDirs: ["Downloads"] })
+    await act(async () => grantsChanged())
+    if (!visible) {
+      expect(ongoing.groups).toHaveBeenCalledOnce()
+      page.rerender(view(true))
+    }
+    expect(await screen.findByRole("button", { name: "Allow Downloads access" })).toBeVisible()
+    expect(request).not.toHaveBeenCalled()
+  },
+)
 
 it("replaces the native onboarding shimmer while the first page is still pending", async () => {
   const { port, ongoing } = cloudProjectFixture()
@@ -163,6 +180,32 @@ it("does not dispatch a retry that crosses the native onboarding foreground limi
     await act(() => vi.advanceTimersByTimeAsync(6_950))
     await act(async () => failPage(new Error("Temporary folder error")))
     await act(() => vi.advanceTimersByTimeAsync(200))
+    expect(screen.getByRole("button", { name: "Retry folder check" })).toBeVisible()
+    expect(ongoing.groups).toHaveBeenCalledOnce()
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it("does not reopen an invalidated page after the foreground limit", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  let finishPage!: (page: Awaited<ReturnType<CloudOngoingPort["groups"]>>) => void
+  ongoing.previewGroups = vi.fn(async () => emptyPage)
+  ongoing.groups.mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        finishPage = resolve
+      }),
+  )
+  vi.useFakeTimers()
+  try {
+    await act(async () => {
+      render(
+        <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+      )
+    })
+    await act(() => vi.advanceTimersByTimeAsync(7_100))
+    await act(async () => finishPage({ ...emptyPage, policyGeneration: null }))
     expect(screen.getByRole("button", { name: "Retry folder check" })).toBeVisible()
     expect(ongoing.groups).toHaveBeenCalledOnce()
   } finally {

@@ -607,16 +607,21 @@ export const desktopCloudPort: CloudPort = {
       watchGrants: async (onChange) => {
         let previous: string | undefined
         let revision = 0
+        let scanFinished = false
         const check = async () => {
           const current = ++revision
           const permissions = await getFolderPermissions().catch(() => undefined)
           if (!permissions || current !== revision) return
           const grants = JSON.stringify([...permissions.granted].sort())
-          const changed = previous !== undefined && previous !== grants
+          const changed = previous === undefined ? scanFinished : previous !== grants
           previous = grants
+          scanFinished = false
           if (changed) onChange()
         }
-        const stop = await listen(SCAN_EVENTS.finished, () => void check())
+        const stop = await listen(SCAN_EVENTS.finished, () => {
+          scanFinished = true
+          void check()
+        })
         void check()
         return () => {
           revision++

@@ -25,14 +25,29 @@ const SUGGESTION_PAGE: &str =
     ORDER BY environment_key, cwd
     LIMIT ?3";
 // Limit the index read before grouping paths or filtering by environment.
-const RECENT_WORKTREE_CWDS: &str = "WITH recent_sessions AS MATERIALIZED (
+const RECENT_SESSIONS: &str = "WITH recent_sessions AS MATERIALIZED (
         SELECT environment_key, cwd, updated_at_epoch
         FROM session INDEXED BY session_recency_keyset
         WHERE COALESCE(updated_at_epoch, 0) > 0
         ORDER BY COALESCE(updated_at_epoch, 0) DESC
         LIMIT 4096
+    )";
+const RECENT_PROJECTS: &str = ", recent_folders AS MATERIALIZED (
+        SELECT environment_key, cwd, MAX(updated_at_epoch) AS activity
+        FROM recent_sessions
+        WHERE cwd IS NOT NULL AND cwd <> '' AND length(CAST(cwd AS BLOB)) <= 4096
+        GROUP BY environment_key, cwd
+        ORDER BY activity DESC, environment_key, cwd
+        LIMIT ?1
     )
-    SELECT cwd FROM recent_sessions
+    SELECT f.environment_key, f.cwd, json_group_array(DISTINCT s.agent),
+           count(*), f.activity
+    FROM recent_folders f CROSS JOIN session s
+    WHERE s.environment_key=f.environment_key AND s.cwd=f.cwd
+      AND s.cwd IS NOT NULL AND s.cwd <> '' AND length(CAST(s.cwd AS BLOB)) <= 4096
+    GROUP BY f.environment_key, f.cwd
+    ORDER BY f.activity DESC, f.environment_key, f.cwd";
+const RECENT_WORKTREE_CWDS: &str = "SELECT cwd FROM recent_sessions
     WHERE environment_key='native'
       AND cwd IS NOT NULL AND cwd <> '' AND length(CAST(cwd AS BLOB)) <= 4096
     GROUP BY cwd
@@ -50,6 +65,9 @@ const CLAUDE_SOURCE_PAGE: &str = "SELECT DISTINCT source_label FROM session
 pub(crate) struct Cursor {
     pub environment: String,
     pub cwd: String,
+    /// Identifies the listing that supplied the recent page.
+    #[serde(default)]
+    pub scan_id: String,
 }
 
 /// One cached folder suggestion across all agents. Its environment namespace
@@ -106,9 +124,27 @@ impl Store {
         let (environment, cwd) = after.map_or(("", ""), |cursor| {
             (cursor.environment.as_str(), cursor.cwd.as_str())
         });
+        self.cloud_project_suggestions(SUGGESTION_PAGE, params![environment, cwd, limit])
+    }
+
+    /// Find the latest distinct folders in a bounded activity window. Return
+    /// their full indexed counts so later pages can skip these same folders.
+    pub(crate) fn cloud_recent_project_suggestions(&self, limit: usize) -> Result<Vec<Suggestion>> {
+        ensure!(limit > 0 && limit <= 256, "Choose a bounded project page");
+        self.cloud_project_suggestions(
+            &format!("{RECENT_SESSIONS}{RECENT_PROJECTS}"),
+            params![limit],
+        )
+    }
+
+    fn cloud_project_suggestions(
+        &self,
+        query: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Vec<Suggestion>> {
         let connection = self.lock();
-        let mut statement = connection.prepare(SUGGESTION_PAGE)?;
-        let rows = statement.query_map(params![environment, cwd, limit as u32], |row| {
+        let mut statement = connection.prepare(query)?;
+        let rows = statement.query_map(params, |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -141,7 +177,8 @@ impl Store {
     /// the full history. These paths do not prove checkout membership or access.
     pub(crate) fn cloud_recent_worktree_cwds(&self) -> Result<Vec<String>> {
         let connection = self.lock();
-        let mut statement = connection.prepare(RECENT_WORKTREE_CWDS)?;
+        let mut statement =
+            connection.prepare(&format!("{RECENT_SESSIONS} {RECENT_WORKTREE_CWDS}"))?;
         let rows = statement.query_map([], |row| row.get(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
     }

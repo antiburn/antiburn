@@ -509,7 +509,8 @@ export class CloudProjectReader {
         this.automaticCursor = undefined
         latest = startProjectScan(latest ?? previous)
         if (current()) publish(latest, "refreshing")
-        if (attempt > 0) throw new Error(folderReadError)
+        if (attempt > 0 || observer.getSnapshot().projects?.foregroundElapsed)
+          throw new Error(folderReadError)
       }
     }
     const requestPage = async (admissionSignal: AbortSignal) => {

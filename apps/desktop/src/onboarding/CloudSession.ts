@@ -102,6 +102,7 @@ export class CloudSession {
   private stopOngoing: (() => void) | undefined
   private stopLocalTools: (() => void) | undefined
   private stopFolderGrants: (() => void) | undefined
+  private folderGrantsChanged = false
   private localToolsLoading = false
   private localToolsEventGeneration = 0
   private localToolsStatusRevision = -1
@@ -215,7 +216,9 @@ export class CloudSession {
         const generation = this.generation
         const current = () => this.active && this.generation === generation
         void watchGrants(() => {
-          if (current() && this.snapshot.screen === "folders") this.recheckLocalFolders()
+          if (!current() || this.snapshot.screen !== "folders") return
+          this.folderGrantsChanged = true
+          this.refreshIncompleteProjects()
         })
           .then((stop) => {
             if (current()) this.stopFolderGrants = stop
@@ -240,6 +243,7 @@ export class CloudSession {
         this.stopLocalTools = undefined
         this.stopFolderGrants?.()
         this.stopFolderGrants = undefined
+        this.folderGrantsChanged = false
         this.localToolsLoading = false
         this.accountActionPending = false
         this.closingGrant = undefined
@@ -276,6 +280,13 @@ export class CloudSession {
   private refreshIncompleteProjects = () => {
     const { projects } = this.snapshot
     if (!this.active || !this.visible) return
+    if (this.folderGrantsChanged) {
+      this.folderGrantsChanged = false
+      if (this.snapshot.screen === "folders") {
+        void this.recheckLocalFolders()
+        return
+      }
+    }
     if (this.projectReader.queueFailedPageRecheck()) return
     if (
       !this.projectReader.hasRead &&

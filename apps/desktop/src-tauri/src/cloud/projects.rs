@@ -22,14 +22,18 @@ use antiburn_local::platform::process::{
     bounded_headless_output_with_stdin_and_policy,
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
 use std::{
     borrow::Cow,
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tauri::Manager;
 use tauri_plugin_opener::OpenerExt;
@@ -59,6 +63,7 @@ const PROJECT_SCAN_CANDIDATES: usize = 4096;
 const PROJECT_SCAN_PAGE_CANDIDATES: usize = 512;
 const CLAUDE_SCAN_BYTES: u64 = 64 * 1024 * 1024;
 const CLAUDE_FIRST_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
+static NEXT_PROJECT_SCAN_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Read-only scope copied from the current Cloud snapshot. It cannot grant consent.
 pub(super) struct ListingAuthority {
@@ -101,9 +106,9 @@ struct CachedEvidence {
 #[derive(Default)]
 pub(super) struct Cache {
     evidence: BTreeMap<String, CachedEvidence>,
-    listing_progress: Option<ListingProgress>,
-    provider_progress: Option<ProviderProgress>,
-    root_scan: Option<(ListingAuthority, u64, RootInventory)>,
+    listing: ListingState,
+    settings_listing: ListingState,
+    onboarding_listing: ListingState,
     // Keep the last complete alias inventory while Settings refreshes the same scope.
     claude_aliases: BTreeMap<String, BTreeSet<String>>,
     alias_scope: Option<(ListingAuthority, u64)>,
@@ -114,6 +119,14 @@ pub(super) struct Cache {
     scan_bytes: u64,
 }
 
+#[derive(Default)]
+struct ListingState {
+    listing_progress: Option<ListingProgress>,
+    provider_progress: Option<ProviderProgress>,
+    root_scan: Option<ScopedRootInventory>,
+    recent_projects: Option<RecentProjects>,
+}
+
 pub(super) struct OnboardingLocations {
     authority: ListingAuthority,
     sync_generation: u64,
@@ -121,6 +134,23 @@ pub(super) struct OnboardingLocations {
 }
 
 impl Cache {
+    /// Page state belongs to one reader. Source locators remain available to
+    /// confirmation from each window, where they must pass fresh checks.
+    fn with_listing_reader<T>(&mut self, label: &str, read: impl FnOnce(&mut Self) -> T) -> T {
+        let swap_listing = |cache: &mut Self| {
+            let alternate = match label {
+                "settings" => &mut cache.settings_listing,
+                "onboarding" => &mut cache.onboarding_listing,
+                _ => return,
+            };
+            std::mem::swap(&mut cache.listing, alternate);
+        };
+        swap_listing(self);
+        let result = read(self);
+        swap_listing(self);
+        result
+    }
+
     pub(super) fn begin_scan(&mut self) {
         self.scan_bytes = 0;
     }
@@ -289,6 +319,8 @@ pub(crate) struct Discovery {
     policy_generation: Option<String>,
     groups: Vec<Group>,
     source_roots: Vec<SourceSelection>,
+    /// Protected directory names seen in session evidence under this policy.
+    deferred_dirs: Vec<String>,
     next_cursor: Option<Cursor>,
     /// An inspection failed or exceeded a supported source, selection, or origin bound.
     partial: bool,
@@ -1334,12 +1366,22 @@ pub(super) fn confirm_project_sources(
                     .chain(saved_alias.as_ref())
                     .chain(cache.claude_aliases.get(&root.path).into_iter().flatten())
                     .chain(
-                        cache
-                            .root_scan
-                            .as_ref()
-                            .and_then(|(_, _, inventory)| inventory.claude.aliases.get(&root.path))
-                            .into_iter()
-                            .flatten(),
+                        [
+                            &cache.listing,
+                            &cache.settings_listing,
+                            &cache.onboarding_listing,
+                        ]
+                        .into_iter()
+                        .filter_map(|listing| {
+                            listing
+                                .root_scan
+                                .as_ref()?
+                                .inventory
+                                .claude
+                                .aliases
+                                .get(&root.path)
+                        })
+                        .flatten(),
                     )
                 {
                     if Path::new(recorded).canonicalize().ok().as_deref()
@@ -1756,18 +1798,26 @@ struct PendingHeaders {
     root: usize,
     candidates: VecDeque<antiburn_cloud_capture::Candidate>,
     paths_done: usize,
+    paths_digest: Option<[u8; 32]>,
     matched: BTreeSet<String>,
 }
 
 struct ProviderProgress {
     headers: Option<PendingHeaders>,
     key: [u8; 32],
-    policy_generation: u64,
+    roots: Vec<SourceSelection>,
     first: usize,
     pending: VecDeque<(usize, ProjectRootScan)>,
     groups: BTreeMap<(String, bool, String), Group>,
     qualified: Vec<bool>,
+    deferred_dirs: BTreeSet<String>,
     partial: bool,
+}
+
+impl ProviderProgress {
+    fn has_pending_work(&self) -> bool {
+        self.headers.is_some() || self.first < self.roots.len() || !self.pending.is_empty()
+    }
 }
 
 /// Give each root a first turn
@@ -1975,6 +2025,7 @@ impl ProjectRootScan {
 struct ListingWindow<'a> {
     deadline: tokio::time::Instant,
     now: &'a dyn Fn() -> tokio::time::Instant,
+    more_roots: bool,
 }
 
 impl ListingWindow<'_> {
@@ -1982,7 +2033,115 @@ impl ListingWindow<'_> {
         Self {
             deadline,
             now: &tokio::time::Instant::now,
+            more_roots: false,
         }
+    }
+}
+
+struct RecentProjects {
+    scope: [u8; 32],
+    scan_id: String,
+    suggestions: Vec<Suggestion>,
+    retry_first_page: bool,
+}
+
+impl RecentProjects {
+    /// Freeze the recent page's membership for this listing. Historical pages
+    /// skip its CWDs so an activity change cannot count a session twice.
+    fn page(
+        &self,
+        store: &Store,
+        after: Option<&Cursor>,
+    ) -> Result<(Vec<Suggestion>, Option<Cursor>), String> {
+        let mut history = store
+            .cloud_project_suggestions_page(after, PROJECT_PAGE_SIZE + self.suggestions.len() + 1)
+            .map_err(|_| "Could not read cached project metadata.")?;
+        let recent: BTreeSet<_> = self
+            .suggestions
+            .iter()
+            .map(|row| (row.environment.as_str(), row.cwd.as_str()))
+            .collect();
+        history.retain(|row| !recent.contains(&(row.environment.as_str(), row.cwd.as_str())));
+        if after.is_none() && !recent.is_empty() {
+            // The empty key is the lower bound for the first historical page.
+            let next = (!history.is_empty()).then(|| Cursor {
+                environment: String::new(),
+                cwd: String::new(),
+                scan_id: self.scan_id.clone(),
+            });
+            return Ok((self.suggestions.clone(), next));
+        }
+        let next = (history.len() > PROJECT_PAGE_SIZE).then(|| {
+            let last = &history[PROJECT_PAGE_SIZE - 1];
+            Cursor {
+                environment: last.environment.clone(),
+                cwd: last.cwd.clone(),
+                scan_id: self.scan_id.clone(),
+            }
+        });
+        history.truncate(PROJECT_PAGE_SIZE);
+        history.sort_by_key(|row| Reverse(row.activity_epoch));
+        Ok((history, next))
+    }
+}
+
+/// Add the repository policy to the account, destination, and source scope.
+fn project_listing_key(
+    authority: &ListingAuthority,
+    sync_generation: u64,
+    after: Option<&Cursor>,
+    folders: &[Folder],
+    policy_generation: u64,
+) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(ListingProgress::key(
+        authority,
+        sync_generation,
+        after,
+        folders,
+        &[],
+    ));
+    digest.update(policy_generation.to_le_bytes());
+    digest.finalize().into()
+}
+
+impl Discovery {
+    fn restart() -> Self {
+        Self {
+            policy_generation: None,
+            groups: Vec::new(),
+            source_roots: Vec::new(),
+            deferred_dirs: Vec::new(),
+            next_cursor: None,
+            partial: true,
+            retry_same_page: false,
+            scan_advanced: false,
+        }
+    }
+}
+
+/// Only a session CWD can request a category. The policy check does not
+/// inspect the path or its ancestors.
+fn deferred_session_directory(
+    paths: &SessionFolderPaths<'_>,
+    ignored_paths: &HashSet<String>,
+    granted_dirs: &HashSet<String>,
+    environment: &str,
+    cwd: &str,
+) -> Option<String> {
+    let path = Path::new(cwd);
+    if environment != "native"
+        || !crate::store::cloud_capture::sync::valid_project_path(cwd)
+        || SessionFolderPaths::is_hidden(path)
+        || paths.is_managed(path)
+        || crate::repositories::project_path_is_ignored(ignored_paths, cwd)
+    {
+        return None;
+    }
+    use antiburn_local::paths::protected::{ProjectAccessDecision, project_access_decision};
+    match project_access_decision(path, granted_dirs) {
+        ProjectAccessDecision::DeferredProtected(name) => Some(name),
+        _ => None,
     }
 }
 
@@ -2027,11 +2186,25 @@ fn discover_project_preview(
         policy_generation: Some(policy.generation.to_string()),
         groups: Vec::new(),
         source_roots: Vec::new(),
+        deferred_dirs: Vec::new(),
         next_cursor: None,
         partial: false,
         retry_same_page: false,
         scan_advanced: false,
     };
+    let mut deferred_dirs = BTreeSet::new();
+    for row in store
+        .cloud_recent_project_suggestions(PROJECT_PAGE_SIZE)
+        .map_err(|_| "Could not read recent project metadata.")?
+    {
+        deferred_dirs.extend(deferred_session_directory(
+            &session_paths,
+            &policy.ignored_paths,
+            &policy.granted_dirs,
+            &row.environment,
+            &row.cwd,
+        ));
+    }
     'sources: for root in roots.into_iter().take(2) {
         if !current() {
             break;
@@ -2086,6 +2259,13 @@ fn discover_project_preview(
                         && session_paths.includes_path(Path::new(path))
                 };
                 if !allowed(path_str) {
+                    deferred_dirs.extend(deferred_session_directory(
+                        &session_paths,
+                        &policy.ignored_paths,
+                        &policy.granted_dirs,
+                        "native",
+                        path_str,
+                    ));
                     continue;
                 }
                 let mut context = lookups.context("native", path_str);
@@ -2138,11 +2318,9 @@ fn discover_project_preview(
         .repository_policy_is_current(policy.generation)
         .unwrap_or(false)
     {
-        preview.policy_generation = None;
-        preview.partial = true;
-        preview.groups.clear();
-        preview.source_roots.clear();
+        return Ok(Discovery::restart());
     }
+    preview.deferred_dirs = deferred_dirs.into_iter().collect();
     Ok(preview)
 }
 
@@ -2173,18 +2351,41 @@ fn discover_projects(
     let within_budget = || (window.now)() < window.deadline;
     let scanning = || current() && within_budget();
     let (saved, mut roots, saved_partial) = project_listing_sources(store, binding, known.0)?;
-    let mut partial = known.1 || saved_partial;
-    let mut suggestions = store
-        .cloud_project_suggestions_page(after, PROJECT_PAGE_SIZE)
-        .map_err(|_| "Could not read cached project metadata.")?;
-    let next_cursor = (suggestions.len() == PROJECT_PAGE_SIZE).then(|| {
-        let last = suggestions.last().expect("full project page");
-        Cursor {
-            environment: last.environment.clone(),
-            cwd: last.cwd.clone(),
+    let listing_scope = project_listing_key(
+        authority,
+        sync_generation,
+        None,
+        &saved.folders,
+        policy.generation,
+    );
+    if let Some(after) = after
+        && cache
+            .listing
+            .recent_projects
+            .as_ref()
+            .is_none_or(|plan| plan.scope != listing_scope || plan.scan_id != after.scan_id)
+    {
+        return Ok(Discovery::restart());
+    }
+    let mut recent = match cache.listing.recent_projects.take() {
+        Some(recent)
+            if recent.scope == listing_scope && (after.is_some() || recent.retry_first_page) =>
+        {
+            recent
         }
-    });
-    suggestions.sort_by_key(|suggestion| std::cmp::Reverse(suggestion.activity_epoch));
+        _ => RecentProjects {
+            scope: listing_scope,
+            scan_id: NEXT_PROJECT_SCAN_ID
+                .fetch_add(1, Ordering::Relaxed)
+                .to_string(),
+            suggestions: store
+                .cloud_recent_project_suggestions(PROJECT_PAGE_SIZE)
+                .map_err(|_| "Could not read recent project metadata.")?,
+            retry_first_page: false,
+        },
+    };
+    let mut partial = known.1 || saved_partial;
+    let (suggestions, next_cursor) = recent.page(store, after)?;
     // Activity only sets discovery order. Each checkout still needs Git proof.
     let page_cwds = suggestions
         .iter()
@@ -2207,23 +2408,44 @@ fn discover_projects(
         roots.sort_by_key(|root| root.source_kind != SourceKind::CodexJsonl);
     }
     let mut groups = BTreeMap::new();
-    let progress_key =
-        ListingProgress::key(authority, sync_generation, after, &saved.folders, &roots);
+    let progress_key = project_listing_key(
+        authority,
+        sync_generation,
+        after,
+        &saved.folders,
+        policy.generation,
+    );
+    let previous_providers = cache.listing.provider_progress.take().filter(|previous| {
+        let available: BTreeSet<_> = roots.iter().collect();
+        previous.key == progress_key && previous.roots.iter().all(|root| available.contains(root))
+    });
+    if let Some(previous) = &previous_providers {
+        // Pending candidates and cursors use the previous root indices.
+        let started: BTreeSet<_> = previous.roots.iter().collect();
+        roots.retain(|root| !started.contains(root));
+        roots.splice(..0, previous.roots.iter().cloned());
+    }
     let mut lookups = ListingLookups::new(
-        cache.listing_progress.take(),
+        cache.listing.listing_progress.take(),
         progress_key,
-        window
-            .deadline
-            .min(tokio::time::Instant::now() + PROJECT_ORIGIN_LOOKUP_BUDGET),
+        window.deadline,
     )
     .with_recent_cwds(Arc::clone(&recent_cwds));
     let mut suggested_native_paths = Vec::new();
+    let mut deferred_dirs = BTreeSet::new();
     cache.begin_scan();
     for suggestion in suggestions {
         if !current() {
             return Err("Cloud account changed.".into());
         }
         if suggestion.environment == "native" && !path_allowed("native", &suggestion.cwd) {
+            deferred_dirs.extend(deferred_session_directory(
+                &paths,
+                &policy.ignored_paths,
+                &policy.granted_dirs,
+                &suggestion.environment,
+                &suggestion.cwd,
+            ));
             continue;
         }
         let mut context = lookups.context(&suggestion.environment, &suggestion.cwd);
@@ -2261,15 +2483,12 @@ fn discover_projects(
     let mut scans = ProjectScans::new(roots.iter().collect());
     let mut qualified = vec![false; roots.len()];
     let mut headers = None;
-    let mut resumed = false;
-    if let Some(saved) = cache.provider_progress.take()
-        && saved.key == progress_key
-        && saved.policy_generation == policy.generation
-    {
-        resumed = true;
+    let resumed = previous_providers.is_some();
+    if let Some(saved) = previous_providers {
         headers = saved.headers;
         groups = saved.groups;
-        qualified = saved.qualified;
+        qualified[..saved.qualified.len()].copy_from_slice(&saved.qualified);
+        deferred_dirs.extend(saved.deferred_dirs);
         partial |= saved.partial;
         scans.first = saved.first;
         scans.pending = saved.pending;
@@ -2285,9 +2504,11 @@ fn discover_projects(
     let mut scan_advanced = false;
     'providers: while scanning() {
         let mut paths_done = 0;
+        let mut prior_paths_digest = None;
         let mut prior_matches = BTreeSet::new();
         let (index, candidates, preview) = if let Some(saved) = headers.take() {
             paths_done = saved.paths_done;
+            prior_paths_digest = saved.paths_digest;
             prior_matches = saved.matched;
             (saved.root, saved.candidates, saved.preview)
         } else {
@@ -2347,7 +2568,8 @@ fn discover_projects(
         let mut candidates = candidates;
         while let Some(candidate) = candidates.pop_front() {
             // A saved offset and match set belong only to this candidate.
-            let offset = std::mem::take(&mut paths_done);
+            let mut offset = std::mem::take(&mut paths_done);
+            let saved_digest = prior_paths_digest.take();
             let mut matched = std::mem::take(&mut prior_matches);
             if !current() {
                 break 'providers;
@@ -2359,6 +2581,7 @@ fn discover_projects(
                     root: index,
                     candidates,
                     paths_done: offset,
+                    paths_digest: saved_digest,
                     matched,
                 });
                 lookups.defer_provider_work();
@@ -2384,6 +2607,7 @@ fn discover_projects(
                         root: index,
                         candidates,
                         paths_done: offset,
+                        paths_digest: saved_digest,
                         matched,
                     });
                     break 'providers;
@@ -2399,7 +2623,19 @@ fn discover_projects(
                 .iter()
                 .map(PathBuf::as_path)
                 .filter(|path| !preview || Some(*path) == evidence.initial_project_path());
-            for (offset, path) in project_paths.enumerate().skip(offset) {
+            let digest = || {
+                let mut digest = Sha256::new();
+                for path in project_paths.clone() {
+                    digest.update(path.as_os_str().as_encoded_bytes());
+                    digest.update([0]);
+                }
+                <[u8; 32]>::from(digest.finalize())
+            };
+            if saved_digest.is_some_and(|saved| saved != digest()) {
+                // The same source can change its recorded paths between turns.
+                offset = 0;
+            }
+            for (offset, path) in project_paths.clone().enumerate().skip(offset) {
                 if !current() {
                     break 'providers;
                 }
@@ -2408,6 +2644,13 @@ fn discover_projects(
                     continue;
                 };
                 if !path_allowed("native", project) {
+                    deferred_dirs.extend(deferred_session_directory(
+                        &paths,
+                        &policy.ignored_paths,
+                        &policy.granted_dirs,
+                        "native",
+                        project,
+                    ));
                     continue;
                 }
                 if !within_budget() {
@@ -2417,6 +2660,7 @@ fn discover_projects(
                         root: index,
                         candidates,
                         paths_done: offset,
+                        paths_digest: Some(digest()),
                         matched,
                     });
                     lookups.defer_provider_work();
@@ -2436,9 +2680,6 @@ fn discover_projects(
                 }
                 let key = context.group_key("native");
                 if !groups.contains_key(&key) {
-                    if after.is_some() {
-                        continue;
-                    }
                     if groups.len() >= 256 {
                         partial = true;
                         continue;
@@ -2553,33 +2794,29 @@ fn discover_projects(
         .unwrap_or(false)
     {
         // Earlier pages can also contain paths that the new policy excludes.
-        cache.provider_progress = None;
-        cache.listing_progress = None;
-        return Ok(Discovery {
-            policy_generation: None,
-            groups: Vec::new(),
-            source_roots: Vec::new(),
-            next_cursor: None,
-            partial: true,
-            retry_same_page: false,
-            scan_advanced: false,
-        });
+        cache.listing.provider_progress = None;
+        cache.listing.listing_progress = None;
+        return Ok(Discovery::restart());
     }
-    if provider_retry {
-        cache.provider_progress = Some(ProviderProgress {
+    if provider_retry || window.more_roots {
+        lookups.defer_provider_work();
+        cache.listing.provider_progress = Some(ProviderProgress {
             headers,
             key: progress_key,
-            policy_generation: policy.generation,
+            roots: roots.clone(),
             first: scans.first,
             pending: scans.pending,
             groups: groups.clone(),
             qualified: qualified.clone(),
+            deferred_dirs: deferred_dirs.clone(),
             partial,
         });
     }
     partial |= provider_incomplete || expired;
     let (progress, retry_same_page) = lookups.finish();
-    cache.listing_progress = progress;
+    cache.listing.listing_progress = progress;
+    recent.retry_first_page = after.is_none() && (provider_retry || retry_same_page);
+    cache.listing.recent_projects = Some(recent);
     let mut groups: Vec<_> = groups.into_values().collect();
     groups.sort_by_key(|group| Reverse(group.activity_epoch));
     for group in &mut groups {
@@ -2595,10 +2832,11 @@ fn discover_projects(
             .zip(qualified)
             .filter_map(|(root, qualified)| qualified.then_some(root))
             .collect(),
+        deferred_dirs: deferred_dirs.into_iter().collect(),
         next_cursor,
         partial: partial || deferred_evidence,
-        retry_same_page: cache.provider_progress.is_some() || retry_same_page,
-        scan_advanced: (cache.provider_progress.is_some() && scan_advanced) || retry_same_page,
+        retry_same_page: provider_retry || retry_same_page,
+        scan_advanced: (provider_retry && scan_advanced) || retry_same_page,
     })
 }
 
@@ -2606,6 +2844,13 @@ struct RootInventory {
     claude: ClaudeSourceRoots,
     cursor: super::file_sources::CursorRoots,
     started: bool,
+}
+
+struct ScopedRootInventory {
+    authority: ListingAuthority,
+    sync_generation: u64,
+    policy_generation: u64,
+    inventory: RootInventory,
 }
 
 /// Start full listings with the standard Pi and Codex roots. Later turns page
@@ -2623,17 +2868,40 @@ fn list_project_roots_and_groups(
     opencode: impl IntoIterator<Item = PathBuf>,
     current: &dyn Fn() -> bool,
 ) -> Result<Discovery, String> {
+    if let Some(after) = after
+        && cache
+            .listing
+            .recent_projects
+            .as_ref()
+            .is_none_or(|recent| recent.scan_id != after.scan_id)
+    {
+        return Ok(Discovery::restart());
+    }
     let preview_deadline = tokio::time::Instant::now() + PROJECT_PREVIEW_BUDGET;
     let preview_current = || current() && tokio::time::Instant::now() < preview_deadline;
     let current: &dyn Fn() -> bool = if preview { &preview_current } else { current };
+    let policy_generation = store
+        .repository_policy_snapshot()
+        .map_err(|_| "Could not check folder access.")?
+        .generation;
+    let continue_listing = after.is_some()
+        || cache
+            .listing
+            .recent_projects
+            .as_ref()
+            .is_some_and(|recent| recent.retry_first_page);
     let mut inventory = (!preview)
-        .then(|| cache.root_scan.take())
+        .then(|| cache.listing.root_scan.take())
         .flatten()
-        .filter(|(saved, sync, _)| {
-            saved.matches(&authority.binding, authority.generation, now())
-                && *sync == sync_generation
+        .filter(|saved| {
+            continue_listing
+                && saved
+                    .authority
+                    .matches(&authority.binding, authority.generation, now())
+                && saved.sync_generation == sync_generation
+                && saved.policy_generation == policy_generation
         })
-        .map(|(_, _, scan)| scan)
+        .map(|saved| saved.inventory)
         .unwrap_or_else(|| RootInventory {
             claude: ClaudeSourceRoots::default(),
             cursor: super::file_sources::CursorRoots::new(home),
@@ -2649,7 +2917,12 @@ fn list_project_roots_and_groups(
         cache.alias_scope = Some((authority.clone(), sync_generation));
     }
     let mut advanced = !inventory.started;
-    let resume_provider = cache.provider_progress.is_some();
+    let resume_provider = inventory.started
+        && cache
+            .listing
+            .provider_progress
+            .as_ref()
+            .is_some_and(ProviderProgress::has_pending_work);
     if preview || (inventory.started && !resume_provider) {
         // Leave part of the preview budget for checking candidate folders.
         let slice_budget = if preview {
@@ -2690,6 +2963,7 @@ fn list_project_roots_and_groups(
         );
     }
     let deadline = tokio::time::Instant::now() + PROJECT_LISTING_BUDGET;
+    let more_roots = !inventory.claude.complete || !inventory.cursor.complete();
     let mut page = discover_projects(
         store,
         cache,
@@ -2697,19 +2971,47 @@ fn list_project_roots_and_groups(
         after,
         (known, inventory.cursor.partial),
         current,
-        ListingWindow::new(deadline),
+        ListingWindow {
+            more_roots,
+            ..ListingWindow::new(deadline)
+        },
     )?;
     if page.policy_generation.is_none() {
         return Ok(page);
     }
-    if !inventory.claude.complete || !inventory.cursor.complete() {
-        let continue_roots = advanced || (resume_provider && cache.provider_progress.is_none());
+    if !store
+        .repository_policy_is_current(policy_generation)
+        .unwrap_or(false)
+    {
+        cache.listing = ListingState::default();
+        return Ok(Discovery::restart());
+    }
+    if more_roots {
+        let provider_finished = cache
+            .listing
+            .provider_progress
+            .as_ref()
+            .is_none_or(|progress| !progress.has_pending_work());
+        let continue_roots = advanced || (resume_provider && provider_finished);
         page.partial = true;
         page.retry_same_page |= continue_roots;
         page.scan_advanced |= continue_roots;
     }
+    if after.is_none()
+        && let Some(recent) = cache.listing.recent_projects.as_mut()
+    {
+        recent.retry_first_page = page.retry_same_page;
+    }
     if page.retry_same_page || page.next_cursor.is_some() {
-        cache.root_scan = Some((authority.clone(), sync_generation, inventory));
+        cache.listing.root_scan = Some(ScopedRootInventory {
+            authority: authority.clone(),
+            sync_generation,
+            policy_generation,
+            inventory,
+        });
+    }
+    if !page.retry_same_page {
+        cache.listing.provider_progress = None;
     }
     Ok(page)
 }
@@ -2729,9 +3031,28 @@ pub(crate) async fn cloud_project_groups(
     let generation = controller.account_generation.load(Ordering::Acquire);
     let sync_generation = controller.sync.generation.load(Ordering::Acquire);
     let later_page = after.is_some();
-    let onboarding = window.label() == "onboarding";
+    let window_label = window.label().to_owned();
+    let onboarding = window_label == "onboarding";
     let preview = preview == Some(true) && !later_page;
-    work.run(move || {
+    let page_kind = if preview {
+        "preview"
+    } else if later_page {
+        "next"
+    } else {
+        "first"
+    };
+    macro_rules! log_page {
+        ($($fields:tt)*) => {
+            if onboarding {
+                tracing::info!($($fields)*);
+            } else {
+                tracing::debug!($($fields)*);
+            }
+        };
+    }
+    let queued_at = Instant::now();
+    log_page!(page_kind, "Cloud folder page queued");
+    let read_page = move || {
         let controller = app.state::<Controller>();
         let authority = controller
             .project_listing_authority
@@ -2764,17 +3085,19 @@ pub(crate) async fn cloud_project_groups(
             .project_listing_cache
             .lock()
             .map_err(|_| "Project discovery is unavailable.")?;
-        let discovery = list_project_roots_and_groups(
-            &store,
-            &mut cache,
-            &authority,
-            sync_generation,
-            after.as_ref(),
-            preview,
-            antiburn_local::discovery::home_dir().as_deref(),
-            antiburn_local::discovery::agents::opencode::native_database_paths(),
-            &current,
-        )?;
+        let discovery = cache.with_listing_reader(&window_label, |cache| {
+            list_project_roots_and_groups(
+                &store,
+                cache,
+                &authority,
+                sync_generation,
+                after.as_ref(),
+                preview,
+                antiburn_local::discovery::home_dir().as_deref(),
+                antiburn_local::discovery::agents::opencode::native_database_paths(),
+                &current,
+            )
+        })?;
         let active = controller
             .project_listing_authority
             .lock()
@@ -2825,11 +3148,47 @@ pub(crate) async fn cloud_project_groups(
             }
         }
         Ok(discovery)
-    })
-    .await
-    .inspect_err(|reason| {
-        tracing::debug!(later_page, reason = %reason, "Cloud folder page read failed");
-    })
+    };
+    let started_at = Arc::new(OnceLock::new());
+    let work_start = Arc::clone(&started_at);
+    let run_page = move || {
+        let started_at = Instant::now();
+        let _ = work_start.set(started_at);
+        log_page!(
+            page_kind,
+            queue_ms = started_at.duration_since(queued_at).as_millis() as u64,
+            "Cloud folder page work started"
+        );
+        read_page()
+    };
+    let result = work.run(run_page).await;
+    let elapsed_ms = queued_at.elapsed().as_millis() as u64;
+    let work_ms = started_at
+        .get()
+        .map(|start| start.elapsed().as_millis() as u64);
+    match &result {
+        Ok(page) => log_page!(
+            page_kind,
+            elapsed_ms,
+            work_ms = ?work_ms,
+            groups = page.groups.len(),
+            source_roots = page.source_roots.len(),
+            deferred_dirs = page.deferred_dirs.len(),
+            partial = page.partial,
+            retry_same_page = page.retry_same_page,
+            scan_advanced = page.scan_advanced,
+            has_next_page = page.next_cursor.is_some(),
+            restart_required = page.policy_generation.is_none(),
+            "Cloud folder page returned"
+        ),
+        Err(_) => log_page!(
+            page_kind,
+            elapsed_ms,
+            work_ms = ?work_ms,
+            "Cloud folder page failed"
+        ),
+    }
+    result
 }
 
 #[cfg(all(test, unix))]
