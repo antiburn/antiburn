@@ -73,6 +73,8 @@ export interface CloudProjectGroup {
   environment?: string
   memberPaths: readonly string[]
   sessionCount: number | null
+  /** Onboarding sets this per row when it projects verified counts or retains an earlier row. */
+  sessionCountStatus?: "checking" | "last-checked" | "unavailable" | "verified"
   worktreeCount: number
   cloneCount?: number
   canOpen?: boolean
@@ -215,6 +217,7 @@ export interface DesktopCloudProjectGroup {
 export interface CloudProjectCursor {
   environment: string
   cwd: string
+  scanId?: string
 }
 /** One desktop metadata page, never authority to upload source content. */
 interface CloudProjectDiscovery {
@@ -226,6 +229,8 @@ interface CloudProjectDiscovery {
   sourceRoots: CloudSourceSelection[]
   nextCursor: CloudProjectCursor | null
   partial: boolean
+  /** The native index page is complete even if provider discovery is pending. */
+  indexedCountsComplete?: boolean
   /** Desktop finished some folder lookups and deferred the rest on this page. */
   retrySamePage?: boolean
   /** The native scan saved a later position for the next call. */
@@ -455,6 +460,10 @@ export interface CloudOngoingPort {
     after: CloudProjectCursor | null,
   ): Promise<CloudProjectDiscovery>
   previewGroups?(binding: CloudDestinationBinding): Promise<CloudProjectDiscovery>
+  indexedGroups?(
+    binding: CloudDestinationBinding,
+    after: CloudProjectCursor | null,
+  ): Promise<CloudProjectDiscovery>
   folderAccess?: {
     request: typeof requestFolderAccess
     openSettings: typeof openFolderAccessSettings
@@ -636,6 +645,21 @@ export const desktopCloudPort: CloudPort = {
         binding,
         after: null,
         preview: true,
+      })
+    },
+    indexedGroups: async (binding, after) => {
+      if (!(await cloudBuildEnabled()))
+        return {
+          groups: [],
+          sourceRoots: [],
+          nextCursor: null,
+          partial: false,
+          indexedCountsComplete: false,
+        }
+      return invoke<CloudProjectDiscovery>("cloud_project_groups", {
+        binding,
+        after,
+        indexedOnly: true,
       })
     },
     openProjectFolder: (binding, groupId) =>

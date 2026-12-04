@@ -17,6 +17,19 @@ const group: CloudProjectGroup = {
   captureSupported: true,
 }
 
+it.each([
+  [null, "checking", "Checking sessions…"],
+  [null, "unavailable", "Session count unavailable"],
+  [47, "last-checked", "47 sessions (last checked)"],
+  [0, "verified", "0 sessions"],
+] as const)(
+  "shows the state of an indexed count (%s/%s)",
+  (sessionCount, sessionCountStatus, label) => {
+    render(<CloudProjectFolderSummary group={{ ...group, sessionCount, sessionCountStatus }} />)
+    expect(screen.getByText(label)).toBeVisible()
+  },
+)
+
 it("keeps path and counts below the repository name with exact raw path descriptions", () => {
   const select = vi.fn()
   render(

@@ -109,6 +109,7 @@ pub(super) struct Cache {
     listing: ListingState,
     settings_listing: ListingState,
     onboarding_listing: ListingState,
+    indexed_listing: ListingState,
     // Keep the last complete alias inventory while Settings refreshes the same scope.
     claude_aliases: BTreeMap<String, BTreeSet<String>>,
     alias_scope: Option<(ListingAuthority, u64)>,
@@ -148,6 +149,35 @@ impl Cache {
         swap_listing(self);
         let result = read(self);
         swap_listing(self);
+        result
+    }
+
+    /// Use the active reader's recent membership with separate index-only progress.
+    fn with_indexed_listing(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<Discovery, String>,
+    ) -> Result<Discovery, String> {
+        let Some(recent) = self.listing.recent_projects.as_ref() else {
+            return Ok(Discovery::restart());
+        };
+        if self
+            .indexed_listing
+            .recent_projects
+            .as_ref()
+            .map(|plan| &plan.scan_id)
+            != Some(&recent.scan_id)
+        {
+            self.indexed_listing = ListingState {
+                recent_projects: Some(RecentProjects {
+                    retry_first_page: true,
+                    ..recent.clone()
+                }),
+                ..ListingState::default()
+            };
+        }
+        std::mem::swap(&mut self.listing, &mut self.indexed_listing);
+        let result = read(self);
+        std::mem::swap(&mut self.listing, &mut self.indexed_listing);
         result
     }
 
@@ -322,6 +352,8 @@ pub(crate) struct Discovery {
     /// Protected directory names seen in session evidence under this policy.
     deferred_dirs: Vec<String>,
     next_cursor: Option<Cursor>,
+    /// All indexed folders on this page were grouped or excluded.
+    indexed_counts_complete: bool,
     /// An inspection failed or exceeded a supported source, selection, or origin bound.
     partial: bool,
     /// Retry this cursor to continue discovery under the same folder policy.
@@ -1812,6 +1844,7 @@ struct ProviderProgress {
     headers: Option<PendingHeaders>,
     key: [u8; 32],
     roots: Vec<SourceSelection>,
+    indexed_groups_key: [u8; 32],
     first: usize,
     pending: VecDeque<(usize, ProjectRootScan)>,
     groups: BTreeMap<(String, bool, String), Group>,
@@ -2035,6 +2068,7 @@ impl ProjectRootScan {
 struct ListingWindow<'a> {
     deadline: tokio::time::Instant,
     now: &'a dyn Fn() -> tokio::time::Instant,
+    indexed_only: bool,
     more_roots: bool,
 }
 
@@ -2043,11 +2077,13 @@ impl ListingWindow<'_> {
         Self {
             deadline,
             now: &tokio::time::Instant::now,
+            indexed_only: false,
             more_roots: false,
         }
     }
 }
 
+#[derive(Clone)]
 struct RecentProjects {
     scope: [u8; 32],
     scan_id: String,
@@ -2079,7 +2115,14 @@ impl RecentProjects {
                 cwd: String::new(),
                 scan_id: self.scan_id.clone(),
             });
-            return Ok((self.suggestions.clone(), next));
+            let suggestions = if self.retry_first_page {
+                store
+                    .cloud_refresh_project_suggestions(&self.suggestions)
+                    .map_err(|_| "Could not refresh recent project counts.")?
+            } else {
+                self.suggestions.clone()
+            };
+            return Ok((suggestions, next));
         }
         let next = (history.len() > PROJECT_PAGE_SIZE).then(|| {
             let last = &history[PROJECT_PAGE_SIZE - 1];
@@ -2123,6 +2166,7 @@ impl Discovery {
             source_roots: Vec::new(),
             deferred_dirs: Vec::new(),
             next_cursor: None,
+            indexed_counts_complete: false,
             partial: true,
             retry_same_page: false,
             scan_advanced: false,
@@ -2198,6 +2242,7 @@ fn discover_project_preview(
         source_roots: Vec::new(),
         deferred_dirs: Vec::new(),
         next_cursor: None,
+        indexed_counts_complete: false,
         partial: false,
         retry_same_page: false,
         scan_advanced: false,
@@ -2372,6 +2417,10 @@ fn discover_projects(
     let within_budget = || (window.now)() < window.deadline;
     let scanning = || current() && within_budget();
     let (saved, mut roots, saved_partial) = project_listing_sources(store, binding, known.0)?;
+    if window.indexed_only {
+        roots.clear();
+    }
+    let mut indexed_counts_complete = true;
     let listing_scope = project_listing_key(
         authority,
         sync_generation,
@@ -2405,7 +2454,7 @@ fn discover_projects(
             retry_first_page: false,
         },
     };
-    let mut partial = known.1 || saved_partial;
+    let mut partial = !window.indexed_only && (known.1 || saved_partial);
     let (suggestions, next_cursor) = recent.page(store, after)?;
     // Activity only sets discovery order. Each checkout still needs Git proof.
     let page_cwds = suggestions
@@ -2440,12 +2489,6 @@ fn discover_projects(
         let available: BTreeSet<_> = roots.iter().collect();
         previous.key == progress_key && previous.roots.iter().all(|root| available.contains(root))
     });
-    if let Some(previous) = &previous_providers {
-        // Pending candidates and cursors use the previous root indices.
-        let started: BTreeSet<_> = previous.roots.iter().collect();
-        roots.retain(|root| !started.contains(root));
-        roots.splice(..0, previous.roots.iter().cloned());
-    }
     let mut lookups = ListingLookups::new(
         cache.listing.listing_progress.take(),
         progress_key,
@@ -2475,10 +2518,10 @@ fn discover_projects(
         {
             continue;
         }
+        indexed_counts_complete &= !context.inspection_incomplete;
         if suggestion.environment == "native" {
             suggested_native_paths.push(suggestion.cwd.clone());
         }
-        partial |= context.inspection_incomplete;
         if suggestion.environment == "native"
             && !context.retain_allowed_folders(|folder| path_allowed("native", folder))
         {
@@ -2489,6 +2532,30 @@ fn discover_projects(
             continue;
         }
         add_suggestion(&mut groups, suggestion, &context, &recent_cwds);
+    }
+    partial |= !indexed_counts_complete;
+    let indexed_groups_key: [u8; 32] = Sha256::digest(
+        serde_json::to_vec(&(
+            indexed_counts_complete,
+            groups
+                .iter()
+                .map(|(key, group)| {
+                    let mut paths: Vec<_> = group.folder_paths.iter().collect();
+                    paths.sort_unstable();
+                    (key, paths, &group.checkout_roots, group.grouping_complete)
+                })
+                .collect::<Vec<_>>(),
+        ))
+        .map_err(|_| "Could not check indexed folder groups.")?,
+    )
+    .into();
+    let previous_providers =
+        previous_providers.filter(|saved| saved.indexed_groups_key == indexed_groups_key);
+    if let Some(previous) = &previous_providers {
+        // Pending candidates and cursors use the previous root indices.
+        let started: BTreeSet<_> = previous.roots.iter().collect();
+        roots.retain(|root| !started.contains(root));
+        roots.splice(..0, previous.roots.iter().cloned());
     }
     let cached_opencode_ids = if scanning()
         && roots
@@ -2505,8 +2572,16 @@ fn discover_projects(
     let mut qualified = vec![false; roots.len()];
     let mut headers = None;
     let resumed = previous_providers.is_some();
-    if let Some(saved) = previous_providers {
+    if let Some(mut saved) = previous_providers {
         headers = saved.headers;
+        // Live counts and activity do not invalidate provider work for the same folders.
+        for (key, indexed) in groups {
+            if let Some(group) = saved.groups.get_mut(&key) {
+                group.session_count = indexed.session_count;
+                group.activity_epoch = indexed.activity_epoch;
+                group.agents = indexed.agents;
+            }
+        }
         groups = saved.groups;
         qualified[..saved.qualified.len()].copy_from_slice(&saved.qualified);
         deferred_dirs.extend(saved.deferred_dirs);
@@ -2826,6 +2901,7 @@ fn discover_projects(
             headers,
             key: progress_key,
             roots: roots.clone(),
+            indexed_groups_key,
             first: scans.first,
             pending: scans.pending,
             groups: groups.clone(),
@@ -2837,7 +2913,8 @@ fn discover_projects(
     partial |= provider_incomplete || expired;
     let (progress, retry_same_page) = lookups.finish();
     cache.listing.listing_progress = progress;
-    recent.retry_first_page = after.is_none() && (provider_retry || retry_same_page);
+    recent.retry_first_page =
+        window.indexed_only || (after.is_none() && (provider_retry || retry_same_page));
     cache.listing.recent_projects = Some(recent);
     let mut groups: Vec<_> = groups.into_values().collect();
     groups.sort_by_key(|group| Reverse(group.activity_epoch));
@@ -2856,6 +2933,7 @@ fn discover_projects(
             .collect(),
         deferred_dirs: deferred_dirs.into_iter().collect(),
         next_cursor,
+        indexed_counts_complete,
         partial: partial || deferred_evidence,
         retry_same_page: provider_retry || retry_same_page,
         scan_advanced: (provider_retry && scan_advanced) || retry_same_page,
@@ -3047,6 +3125,7 @@ pub(crate) async fn cloud_project_groups(
     binding: DestinationBinding,
     after: Option<Cursor>,
     preview: Option<bool>,
+    indexed_only: Option<bool>,
 ) -> Result<Discovery, String> {
     let controller = app.state::<Controller>();
     let work = controller.project_listing.clone();
@@ -3055,6 +3134,7 @@ pub(crate) async fn cloud_project_groups(
     let later_page = after.is_some();
     let window_label = window.label().to_owned();
     let onboarding = window_label == "onboarding";
+    let indexed_only = onboarding && indexed_only == Some(true);
     let preview = preview == Some(true) && !later_page;
     let page_kind = if preview {
         "preview"
@@ -3108,17 +3188,33 @@ pub(crate) async fn cloud_project_groups(
             .lock()
             .map_err(|_| "Project discovery is unavailable.")?;
         let discovery = cache.with_listing_reader(&window_label, |cache| {
-            list_project_roots_and_groups(
-                &store,
-                cache,
-                &authority,
-                sync_generation,
-                after.as_ref(),
-                preview,
-                antiburn_local::discovery::home_dir().as_deref(),
-                antiburn_local::discovery::agents::opencode::native_database_paths(),
-                &current,
-            )
+            if !indexed_only {
+                return list_project_roots_and_groups(
+                    &store,
+                    cache,
+                    &authority,
+                    sync_generation,
+                    after.as_ref(),
+                    preview,
+                    antiburn_local::discovery::home_dir().as_deref(),
+                    antiburn_local::discovery::agents::opencode::native_database_paths(),
+                    &current,
+                );
+            }
+            cache.with_indexed_listing(|cache| {
+                discover_projects(
+                    &store,
+                    cache,
+                    (&authority, sync_generation),
+                    after.as_ref(),
+                    (Vec::new(), false),
+                    &current,
+                    ListingWindow {
+                        indexed_only: true,
+                        ..ListingWindow::new(tokio::time::Instant::now() + PROJECT_LISTING_BUDGET)
+                    },
+                )
+            })
         })?;
         let active = controller
             .project_listing_authority
@@ -3135,7 +3231,7 @@ pub(crate) async fn cloud_project_groups(
             return Err("Cloud folder settings changed.".into());
         }
         let mut discovery = discovery;
-        if onboarding {
+        if onboarding && !indexed_only {
             let mut locations = controller
                 .onboarding_locations
                 .lock()

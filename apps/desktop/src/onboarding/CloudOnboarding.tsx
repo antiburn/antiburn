@@ -296,9 +296,18 @@ export function CloudOnboarding({
     selectableGroups.every((group) => savedDestinations.has(group.id))
   const folderInventoryPaused = session.folderInventoryPaused
   const canCheckForMoreFolders =
-    folderInventoryPaused && !folderDiscoveryFailed && !projects?.refreshError
+    !folderDiscoveryFailed &&
+    ((folderInventoryPaused && !projects?.refreshError) ||
+      !!projects?.groups.some(
+        (group) =>
+          !group.discoveryMissing &&
+          (group.sessionCountStatus === "unavailable" ||
+            (projects.refreshError && group.sessionCountStatus === "last-checked")),
+      ))
   const canResumeFolderCheck =
     canCheckForMoreFolders &&
+    !projects?.refreshError &&
+    !uploadStatusUnknown &&
     (projects?.folderContinuation
       ? projects.folderContinuation === "resume"
       : projects?.foregroundElapsed)

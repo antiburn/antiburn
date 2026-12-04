@@ -24,6 +24,562 @@ function projectPage(
   return { groups, sourceRoots: [sourceRoot], nextCursor, partial: false }
 }
 
+it("waits for all five onboarding pages before showing repository totals", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  port.ongoing!.indexedGroups = vi.fn()
+  const linked = projectGroup({ sessionCount: 30, repositoryWide: true })
+  const other = projectGroup({ id: "other", sessionCount: 0 })
+  const cursors = Array.from({ length: 4 }, (_, index) => ({
+    environment: "native",
+    cwd: `/Example/Page-${index + 2}`,
+  }))
+  let finish!: (page: ProjectPage) => void
+  port.ongoing!.previewGroups = vi.fn(async () => ({
+    ...projectPage([linked, other]),
+    indexedCountsComplete: false,
+  }))
+  const indexedPage = (page: ProjectPage) => ({ ...page, indexedCountsComplete: true })
+  ongoing.groups
+    .mockResolvedValueOnce(indexedPage(projectPage([linked, other], cursors[0])))
+    .mockResolvedValueOnce(indexedPage(projectPage([], cursors[1])))
+    .mockResolvedValueOnce(indexedPage(projectPage([], cursors[2])))
+    .mockResolvedValueOnce(
+      indexedPage(projectPage([{ ...other, sessionCount: 24 }], cursors[3])),
+    )
+    .mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)))
+
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() => expect(ongoing.groups).toHaveBeenCalledTimes(5))
+    expect(session.getSnapshot().projects?.groups).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: linked.id, sessionCount: null }),
+        expect.objectContaining({ id: other.id, sessionCount: null }),
+      ]),
+    )
+    finish(indexedPage(projectPage([{ ...linked, sessionCount: 75 }])))
+    await vi.waitFor(() => {
+      expect(session.getSnapshot().projects?.groups).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: linked.id, sessionCount: 105 }),
+          expect.objectContaining({ id: other.id, sessionCount: 24 }),
+        ]),
+      )
+    })
+    expect(ongoing.groups.mock.calls.map(([, cursor]) => cursor)).toEqual([null, ...cursors])
+    expect(port.ongoing!.indexedGroups).not.toHaveBeenCalled()
+    expect(ongoing.enable).not.toHaveBeenCalled()
+  } finally {
+    stop()
+  }
+})
+
+it("resumes stalled indexed counts without waiting for provider discovery", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  ongoing.status.mockResolvedValue(
+    ongoingStatus({ storageKnown: false, status: "storage_unavailable" }),
+  )
+  const linked = projectGroup({ sessionCount: 30, repositoryWide: true })
+  const resolved = {
+    ...projectPage([linked], firstCursor),
+    indexedCountsComplete: true,
+    policyGeneration: "1",
+  }
+  const deferred = { ...resolved, partial: true, retrySamePage: true }
+  ongoing.groups.mockResolvedValue(deferred)
+  port.ongoing!.previewGroups = vi.fn(async () => ({
+    ...projectPage([linked]),
+    indexedCountsComplete: false,
+  }))
+  const indexed = vi.fn<NonNullable<CloudOngoingPort["indexedGroups"]>>()
+  indexed
+    .mockResolvedValueOnce({
+      ...projectPage([], secondCursor),
+      indexedCountsComplete: true,
+      policyGeneration: "1",
+    })
+    .mockResolvedValueOnce({ ...deferred, indexedCountsComplete: false })
+    .mockResolvedValueOnce({
+      ...projectPage([{ ...linked, sessionCount: 75 }]),
+      indexedCountsComplete: true,
+      policyGeneration: "1",
+    })
+  port.ongoing!.indexedGroups = indexed
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() =>
+      expect(session.getSnapshot().projects?.groups[0]).toMatchObject({
+        sessionCount: null,
+        sessionCountStatus: "unavailable",
+      }),
+    )
+    expect(session.folderInventoryPaused).toBe(true)
+    expect(session.getSnapshot().ongoing?.storageKnown).toBe(false)
+    session.selectProject(linked.id, false)
+    ongoing.status.mockResolvedValue(ongoingStatus())
+    window.dispatchEvent(new Event("focus"))
+    await vi.waitFor(() =>
+      expect(indexed.mock.calls.map(([, cursor]) => cursor)).toEqual([
+        firstCursor,
+        secondCursor,
+        secondCursor,
+      ]),
+    )
+    expect(ongoing.groups.mock.calls.every(([, cursor]) => cursor === null)).toBe(true)
+    expect(session.getSnapshot().ongoing?.storageKnown).toBe(true)
+    expect(session.getSnapshot().projects).toMatchObject({
+      hasMore: true,
+      choices: { [linked.id]: false },
+      groups: [{ sessionCount: 105, sessionCountStatus: "verified" }],
+    })
+    expect(ongoing.enable).not.toHaveBeenCalled()
+  } finally {
+    stop()
+  }
+})
+
+it.each([true, false])(
+  "rechecks a verified total when an ordinary page changes (complete: %s)",
+  async (indexedCountsComplete) => {
+    const { port, ongoing } = cloudProjectFixture()
+    const group = projectGroup({ sessionCount: 30 })
+    const deferred = {
+      ...projectPage([group], firstCursor),
+      indexedCountsComplete: true,
+      policyGeneration: "1",
+      partial: true,
+      retrySamePage: true,
+    }
+    ongoing.groups.mockResolvedValue(deferred)
+    port.ongoing!.previewGroups = vi.fn(async () => projectPage([group]))
+    const finalIndexPage = {
+      ...projectPage([{ ...group, sessionCount: 75 }]),
+      indexedCountsComplete: true,
+      policyGeneration: "1",
+    }
+    let finish!: (page: ProjectPage) => void
+    const indexed = vi
+      .fn<NonNullable<CloudOngoingPort["indexedGroups"]>>()
+      .mockResolvedValueOnce(finalIndexPage)
+      .mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)))
+      .mockResolvedValueOnce(finalIndexPage)
+    port.ongoing!.indexedGroups = indexed
+    const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+    const stop = session.subscribe(vi.fn())
+    try {
+      await vi.waitFor(() => expect(session.folderInventoryPaused).toBe(true))
+      expect(session.getSnapshot().projects?.groups[0]).toMatchObject({
+        sessionCount: 105,
+        sessionCountStatus: "verified",
+      })
+      ongoing.groups.mockResolvedValue({
+        ...deferred,
+        groups: [{ ...group, captureSessionCount: 99 }],
+      })
+      await session.retryFolderScope()
+      expect(indexed).toHaveBeenCalledTimes(1)
+      ongoing.groups.mockResolvedValue({
+        ...deferred,
+        indexedCountsComplete,
+        groups: [{ ...group, sessionCount: 31 }],
+      })
+      const retry = session.retryFolderScope()
+      await vi.waitFor(() => expect(finish).toBeTypeOf("function"))
+      expect(session.getSnapshot().projects?.groups[0]).toMatchObject({
+        sessionCount: 105,
+        sessionCountStatus: "last-checked",
+      })
+      finish(
+        indexedCountsComplete
+          ? finalIndexPage
+          : { ...deferred, groups: [{ ...group, sessionCount: 31 }] },
+      )
+      await retry
+      expect(session.getSnapshot().projects?.groups[0]).toMatchObject({
+        sessionCount: 106,
+        sessionCountStatus: "verified",
+      })
+    } finally {
+      stop()
+    }
+  },
+)
+
+it("restarts onboarding at page one when the indexed continuation resets its policy", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const group = projectGroup({ sessionCount: 30 })
+  const deferred = {
+    ...projectPage([group], firstCursor),
+    indexedCountsComplete: true,
+    policyGeneration: "1",
+    partial: true,
+    retrySamePage: true,
+  }
+  let policyReset = false
+  ongoing.groups.mockImplementation(async () =>
+    policyReset
+      ? {
+          ...projectPage([{ ...group, sessionCount: 42 }]),
+          indexedCountsComplete: true,
+          policyGeneration: "2",
+        }
+      : deferred,
+  )
+  port.ongoing!.previewGroups = vi.fn(async () => projectPage([group]))
+  const indexed = vi.fn<NonNullable<CloudOngoingPort["indexedGroups"]>>(async () => {
+    policyReset = true
+    return {
+      ...projectPage([]),
+      indexedCountsComplete: false,
+      policyGeneration: null,
+      partial: true,
+    }
+  })
+  port.ongoing!.indexedGroups = indexed
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() =>
+      expect(session.getSnapshot().projects?.groups[0]).toMatchObject({
+        sessionCount: 42,
+        sessionCountStatus: "verified",
+      }),
+    )
+    expect(indexed.mock.calls.map(([, cursor]) => cursor)).toEqual([firstCursor])
+    expect(ongoing.groups.mock.calls.every(([, cursor]) => cursor === null)).toBe(true)
+  } finally {
+    stop()
+  }
+})
+
+it("recounts when a later incomplete provider reply changes a count during the same read", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const group = projectGroup({ sessionCount: 30 })
+  const deferred = {
+    ...projectPage([group], firstCursor),
+    indexedCountsComplete: true,
+    partial: true,
+    retrySamePage: true,
+  }
+  const later = {
+    ...projectPage([{ ...group, sessionCount: 75 }]),
+    indexedCountsComplete: true,
+  }
+  const changed = { ...deferred, groups: [{ ...group, sessionCount: 31 }] }
+  ongoing.groups
+    .mockResolvedValueOnce(deferred)
+    .mockResolvedValueOnce(deferred)
+    .mockResolvedValue({ ...changed, indexedCountsComplete: false })
+  port.ongoing!.previewGroups = vi.fn(async () => projectPage([group]))
+  let finish!: (page: ProjectPage) => void
+  port.ongoing!.indexedGroups = vi
+    .fn<NonNullable<CloudOngoingPort["indexedGroups"]>>()
+    .mockResolvedValueOnce(later)
+    .mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)))
+    .mockResolvedValue(later)
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() => expect(finish).toBeTypeOf("function"))
+    expect(session.getSnapshot().projects?.groups[0]).toMatchObject({
+      sessionCount: 105,
+      sessionCountStatus: "last-checked",
+    })
+    finish(changed)
+    await vi.waitFor(() =>
+      expect(session.getSnapshot().projects?.groups[0]).toMatchObject({
+        sessionCount: 106,
+        sessionCountStatus: "verified",
+      }),
+    )
+  } finally {
+    stop()
+  }
+})
+
+it("retains a folder row while honoring a complete empty count reply", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const group = projectGroup({ sessionCount: 30 })
+  const deferred = {
+    ...projectPage([group]),
+    indexedCountsComplete: true,
+    partial: true,
+    retrySamePage: true,
+  }
+  ongoing.groups.mockResolvedValueOnce(deferred).mockResolvedValue({ ...deferred, groups: [] })
+  port.ongoing!.previewGroups = vi.fn(async () => projectPage([group]))
+  port.ongoing!.indexedGroups = vi.fn()
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() =>
+      expect(session.getSnapshot().projects?.groups[0]).toMatchObject({
+        id: group.id,
+        sessionCount: 0,
+        sessionCountStatus: "verified",
+      }),
+    )
+    expect(port.ongoing!.indexedGroups).not.toHaveBeenCalled()
+  } finally {
+    stop()
+  }
+})
+
+it("invalidates the picker when index-only discovery loses account authority", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const group = projectGroup()
+  ongoing.groups.mockResolvedValue({
+    ...projectPage([group], firstCursor),
+    indexedCountsComplete: true,
+    partial: true,
+    retrySamePage: true,
+  })
+  port.ongoing!.previewGroups = vi.fn(async () => projectPage([group]))
+  port.ongoing!.indexedGroups = vi.fn().mockRejectedValue("Cloud account changed.")
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() =>
+      expect(session.getSnapshot().projects).toMatchObject({
+        scopeInvalid: true,
+        error: "Cloud access changed. Check your sign-in or workspace access.",
+      }),
+    )
+  } finally {
+    stop()
+  }
+})
+
+it("bounds repeated attempts on a single indexed page and resumes it on retry", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const group = projectGroup({ sessionCount: 30 })
+  ongoing.groups.mockResolvedValue({
+    ...projectPage([group], firstCursor),
+    indexedCountsComplete: true,
+    policyGeneration: "1",
+    partial: true,
+    retrySamePage: true,
+  })
+  port.ongoing!.previewGroups = vi.fn(async () => projectPage([group]))
+  let attempts = 0
+  const indexed = vi.fn<NonNullable<CloudOngoingPort["indexedGroups"]>>(async () => {
+    const finished = ++attempts > 32
+    return {
+      ...projectPage(finished ? [{ ...group, sessionCount: 75 }] : []),
+      indexedCountsComplete: finished,
+      policyGeneration: "1",
+      retrySamePage: !finished,
+      scanAdvanced: !finished,
+    }
+  })
+  port.ongoing!.indexedGroups = indexed
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() => expect(session.folderInventoryPaused).toBe(true))
+    expect(indexed).toHaveBeenCalledTimes(32)
+    expect(session.getSnapshot().projects?.groups[0]).toMatchObject({
+      sessionCount: null,
+      sessionCountStatus: "unavailable",
+    })
+    const retry = session.retryFolderScope()
+    expect(session.retryFolderScope()).toBe(retry)
+    await retry
+    expect(indexed).toHaveBeenCalledTimes(33)
+    expect(session.getSnapshot().projects?.groups[0]).toMatchObject({
+      sessionCount: 105,
+      sessionCountStatus: "verified",
+    })
+  } finally {
+    stop()
+  }
+})
+
+it.each(["ordinary", "index-only", "stalled"] as const)(
+  "handles a first-load %s continuation after the foreground timer",
+  async (mode) => {
+    const { port, ongoing } = cloudProjectFixture()
+    const linked = projectGroup({ sessionCount: 30, repositoryWide: true })
+    const main = { ...linked, sessionCount: 75 }
+    const other = projectGroup({ id: "later", sessionCount: 24 })
+    const indexedPage = (page: ProjectPage) => ({ ...page, indexedCountsComplete: true })
+    let finish!: (page: ProjectPage) => void
+    ongoing.groups
+      .mockResolvedValueOnce(indexedPage(projectPage([linked], firstCursor)))
+      .mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)))
+      .mockResolvedValue(indexedPage(projectPage([main])))
+    port.ongoing!.previewGroups = vi.fn(async () => projectPage([linked]))
+    let indexPages = 0
+    const indexed = vi.fn<NonNullable<CloudOngoingPort["indexedGroups"]>>(async () => {
+      if (mode === "stalled") return { ...projectPage([]), indexedCountsComplete: false }
+      if (++indexPages > 33) return indexedPage(projectPage([main]))
+      return indexedPage(
+        projectPage(indexPages === 1 ? [other] : [], {
+          environment: "native",
+          cwd: `/Example/Count-${indexPages}`,
+        }),
+      )
+    })
+    port.ongoing!.indexedGroups = indexed
+    vi.useFakeTimers()
+    const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+    const stop = session.subscribe(vi.fn())
+    try {
+      await vi.advanceTimersByTimeAsync(7_000)
+      expect(session.getSnapshot().projects).toMatchObject({
+        foregroundElapsed: true,
+        groups: [{ id: linked.id, sessionCountStatus: "checking" }],
+      })
+      expect(session.folderInventoryPaused).toBe(false)
+      finish({
+        ...projectPage([other], secondCursor),
+        indexedCountsComplete: mode === "ordinary",
+        partial: mode !== "ordinary",
+        retrySamePage: mode !== "ordinary",
+      })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(session.getSnapshot().projects?.groups).toMatchObject([
+        {
+          id: linked.id,
+          sessionCount: mode === "stalled" ? null : 105,
+          sessionCountStatus: mode === "stalled" ? "unavailable" : "verified",
+        },
+        {
+          id: other.id,
+          sessionCount: mode === "stalled" ? null : 24,
+          sessionCountStatus: mode === "stalled" ? "unavailable" : "verified",
+        },
+      ])
+      expect(indexed).toHaveBeenCalledTimes(
+        mode === "ordinary" ? 0 : mode === "stalled" ? 1 : 34,
+      )
+      expect(session.folderInventoryPaused).toBe(mode !== "ordinary")
+      expect(ongoing.enable).not.toHaveBeenCalled()
+    } finally {
+      stop()
+      vi.useRealTimers()
+    }
+  },
+)
+
+it("finishes the independent count when an incomplete last page has no retry flag", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const group = projectGroup({ sessionCount: 30 })
+  const complete = {
+    ...projectPage([{ ...group, sessionCount: 105 }]),
+    indexedCountsComplete: true,
+  }
+  const indexed = vi.fn(async () => complete)
+  port.ongoing!.indexedGroups = indexed
+  port.ongoing!.previewGroups = vi.fn(async () => projectPage([group]))
+  ongoing.groups.mockResolvedValue({ ...projectPage([group]), indexedCountsComplete: false })
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() =>
+      expect(session.getSnapshot().projects?.groups[0]).toMatchObject({
+        sessionCount: 105,
+        sessionCountStatus: "verified",
+      }),
+    )
+    expect(indexed).toHaveBeenCalledOnce()
+  } finally {
+    stop()
+  }
+})
+
+it("reverifies scope before retrying a speculative onboarding cursor", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const group = projectGroup()
+  const complete = { ...projectPage([group]), indexedCountsComplete: true }
+  port.ongoing!.indexedGroups = vi.fn()
+  port.ongoing!.previewGroups = vi.fn(async () => projectPage([group]))
+  ongoing.groups
+    .mockResolvedValueOnce(complete)
+    .mockResolvedValueOnce({ ...complete, nextCursor: firstCursor })
+    .mockResolvedValueOnce(complete)
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() =>
+      expect(session.getSnapshot().projects?.groups[0]?.sessionCountStatus).toBe("verified"),
+    )
+    vi.mocked(port.workspaces!).mockRejectedValueOnce(new Error("Synthetic workspace outage"))
+    await session.loadProjects(false, false)
+    expect(session.getSnapshot().projects?.refreshError).toBeTruthy()
+    await session.retryFolderScope()
+    expect(port.workspaces).toHaveBeenCalledTimes(3)
+    expect(ongoing.groups.mock.calls.map(([, cursor]) => cursor)).toEqual([null, null, null])
+    expect(session.getSnapshot().projects?.groups[0]?.sessionCountStatus).toBe("verified")
+  } finally {
+    stop()
+  }
+})
+
+it("shows the last verified count during refresh and clears it on a policy change", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  port.ongoing!.indexedGroups = vi.fn()
+  const group = projectGroup({ sessionCount: 105 })
+  const page = (
+    sessionCount: number,
+    policyGeneration: string,
+    cursor = null as ProjectPage["nextCursor"],
+  ) => ({
+    ...projectPage([{ ...group, sessionCount }], cursor),
+    indexedCountsComplete: true,
+    policyGeneration,
+  })
+  let changePolicy!: (page: ProjectPage) => void
+  let finish!: (page: ProjectPage) => void
+  port.ongoing!.previewGroups = vi.fn(async () => ({
+    ...projectPage([group]),
+    indexedCountsComplete: false,
+  }))
+  ongoing.groups
+    .mockResolvedValueOnce(page(105, "1"))
+    .mockResolvedValueOnce(page(30, "1", firstCursor))
+    .mockImplementationOnce(() => new Promise((resolve) => (changePolicy = resolve)))
+    .mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)))
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() =>
+      expect(session.getSnapshot().projects?.groups[0]).toMatchObject({
+        sessionCount: 105,
+        sessionCountStatus: "verified",
+      }),
+    )
+    const refresh = session.loadProjects()
+    await vi.waitFor(() => expect(changePolicy).toBeTypeOf("function"))
+    expect(session.getSnapshot().projects?.groups[0]).toMatchObject({
+      sessionCount: 105,
+      sessionCountStatus: "last-checked",
+    })
+    changePolicy(page(12, "2"))
+    await vi.waitFor(() => expect(finish).toBeTypeOf("function"))
+    expect(session.getSnapshot().projects?.groups[0]).toMatchObject({
+      sessionCount: null,
+      sessionCountStatus: "checking",
+    })
+    finish(page(12, "2"))
+    await refresh
+    expect(session.getSnapshot().projects?.groups[0]).toMatchObject({
+      sessionCount: 12,
+      sessionCountStatus: "verified",
+    })
+    expect(ongoing.groups.mock.calls.map(([, cursor]) => cursor)).toEqual([
+      null,
+      null,
+      firstCursor,
+      null,
+    ])
+  } finally {
+    stop()
+  }
+})
+
 it("loads every Settings page in cursor order without saving folder choices", async () => {
   const { port, ongoing } = cloudProjectFixture()
   const first = projectGroup({ sessionCount: 3, captureSessionCount: 99 })
@@ -386,36 +942,44 @@ it.each(["same", "changed"] as const)(
   },
 )
 
-it("continues through an empty partial Settings page to its next cursor", async () => {
-  const { port, ongoing } = cloudProjectFixture()
-  ongoing.groups
-    .mockResolvedValueOnce(projectPage([projectGroup()], firstCursor))
-    .mockResolvedValueOnce({
-      ...projectPage([], secondCursor),
+it.each([true, false])(
+  "continues through an empty partial Settings page (first: %s)",
+  async (first) => {
+    const { port, ongoing } = cloudProjectFixture()
+    const empty = (next: ProjectPage["nextCursor"]) => ({
+      ...projectPage([], next),
       sourceRoots: [],
       partial: true,
     })
-    .mockResolvedValueOnce(projectPage([projectGroup({ id: "later" })]))
-  vi.useFakeTimers()
-  const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
-  const stop = session.subscribe(vi.fn())
-  try {
-    await vi.advanceTimersByTimeAsync(0)
-    expect(ongoing.groups.mock.calls.map(([, cursor]) => cursor)).toEqual([
-      null,
-      firstCursor,
-      secondCursor,
-    ])
-    expect(session.getSnapshot().projects).toMatchObject({
-      hasMore: false,
-      partial: true,
-      groups: [{ id: "studio" }, { id: "later" }],
-    })
-  } finally {
-    stop()
-    vi.useRealTimers()
-  }
-})
+    ongoing.groups
+      .mockResolvedValueOnce(
+        first ? empty(firstCursor) : projectPage([projectGroup()], firstCursor),
+      )
+      .mockResolvedValueOnce(
+        first ? projectPage([projectGroup()], secondCursor) : empty(secondCursor),
+      )
+      .mockResolvedValueOnce(projectPage([projectGroup({ id: "later" })]))
+    vi.useFakeTimers()
+    const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
+    const stop = session.subscribe(vi.fn())
+    try {
+      await vi.advanceTimersByTimeAsync(0)
+      expect(ongoing.groups.mock.calls.map(([, cursor]) => cursor)).toEqual([
+        null,
+        firstCursor,
+        secondCursor,
+      ])
+      expect(session.getSnapshot().projects).toMatchObject({
+        hasMore: false,
+        partial: true,
+        groups: [{ id: "studio" }, { id: "later" }],
+      })
+    } finally {
+      stop()
+      vi.useRealTimers()
+    }
+  },
+)
 
 it("bounds a listing across different cursors and keeps the unfinished page available", async () => {
   const { port, ongoing } = cloudProjectFixture()

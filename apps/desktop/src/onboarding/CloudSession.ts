@@ -290,9 +290,16 @@ export class CloudSession {
     if (this.projectReader.queueFailedPageRecheck()) return
     if (
       !this.projectReader.hasRead &&
+      (projects?.refreshError ||
+        (this.projectReader.usesIndexedCounts && projects?.folderContinuation))
+    ) {
+      void this.projectReader.retryScope()
+      return
+    }
+    if (
+      !this.projectReader.hasRead &&
       (this.projectReader.hasPendingAutomaticPages ||
         shouldRecheckCloudFolders(this.snapshot) ||
-        !!projects?.refreshError ||
         (!!projects && !projects.loaded && !projects.scopeInvalid))
     )
       void this.loadProjects(this.projectReader.hasPendingAutomaticPages)

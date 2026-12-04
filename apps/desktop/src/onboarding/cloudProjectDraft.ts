@@ -261,12 +261,13 @@ export class CloudProjectDraft {
     const provisional = state === "provisional"
     const preview = state === "preview"
     const unverified = provisional || preview
+    const paused = state === "paused" || state === "paused-after-error"
     if (preview) this.pages = startProjectScan(pages)
     else if (!provisional) this.pages = pages
     const { groups: discovered, hasMore } = this.observer.viewProjects(
       pages,
       provisional,
-      state === "paused" || state === "paused-after-error",
+      paused,
     )
     const snapshot = this.observer.getSnapshot()
     const incompleteRead = state !== undefined || hasMore || pages.partial
@@ -276,7 +277,7 @@ export class CloudProjectDraft {
     const current = new Map(discovered.map((group) => [group.id, group]))
     const discoveredPaths = new Set(discovered.flatMap((group) => group.memberPaths))
     const savedPolicies = savedProjectPolicies(snapshot)
-    const retained = (prior?.groups ?? []).flatMap((previous) => {
+    const retained = (prior?.groups ?? []).flatMap<CloudProjectGroup>((previous) => {
       if (!previous.captureSupported && !previous.previouslyEligible) return []
       const next = current.get(previous.id)
       const missingMembers = previous.memberPaths.some(
@@ -300,6 +301,12 @@ export class CloudProjectDraft {
         return [
           {
             ...retainedRow,
+            ...(next?.sessionCountStatus
+              ? { sessionCount: next.sessionCount, sessionCountStatus: next.sessionCountStatus }
+              : retainedRow.sessionCountStatus && {
+                  sessionCount: null,
+                  sessionCountStatus: paused ? "unavailable" : "checking",
+                }),
             captureSupported: false,
             discoveryStale: true,
             previouslyEligible: true,
@@ -317,6 +324,10 @@ export class CloudProjectDraft {
           return []
         const missing: CloudProjectGroup = {
           ...previous,
+          ...(previous.sessionCountStatus && {
+            sessionCount: null,
+            sessionCountStatus: "unavailable",
+          }),
           captureSupported: false,
           discoveryStale: false,
           discoveryMissing: true,
@@ -332,7 +343,9 @@ export class CloudProjectDraft {
         incompleteRead
           ? {
               ...next,
-              sessionCount: previous.sessionCount ?? next.sessionCount,
+              sessionCount: next.sessionCountStatus
+                ? next.sessionCount
+                : (previous.sessionCount ?? next.sessionCount),
               worktreeCount: Math.max(previous.worktreeCount, next.worktreeCount),
               ...((previous.cloneCount !== undefined || next.cloneCount !== undefined) && {
                 cloneCount: Math.max(previous.cloneCount ?? 0, next.cloneCount ?? 0),

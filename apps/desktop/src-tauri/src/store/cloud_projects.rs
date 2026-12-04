@@ -24,6 +24,15 @@ const SUGGESTION_PAGE: &str =
     GROUP BY environment_key, cwd
     ORDER BY environment_key, cwd
     LIMIT ?3";
+const REFRESH_PROJECTS: &str =
+    "SELECT s.environment_key, s.cwd, json_group_array(DISTINCT s.agent), count(*),
+            MAX(s.updated_at_epoch)
+     FROM json_each(?1) AS folder CROSS JOIN session AS s
+     WHERE s.environment_key=json_extract(folder.value, '$[0]')
+       AND s.cwd=json_extract(folder.value, '$[1]')
+       AND s.cwd IS NOT NULL AND s.cwd <> '' AND length(CAST(s.cwd AS BLOB)) <= 4096
+     GROUP BY s.environment_key, s.cwd
+     ORDER BY MAX(s.updated_at_epoch) DESC, s.environment_key, s.cwd";
 // Limit the index read before grouping paths or filtering by environment.
 const RECENT_SESSIONS: &str = "WITH recent_sessions AS MATERIALIZED (
         SELECT environment_key, cwd, updated_at_epoch
@@ -135,6 +144,19 @@ impl Store {
             &format!("{RECENT_SESSIONS}{RECENT_PROJECTS}"),
             params![limit],
         )
+    }
+
+    /// Refresh indexed metadata for the fixed membership of a recent page.
+    pub(crate) fn cloud_refresh_project_suggestions(
+        &self,
+        previous: &[Suggestion],
+    ) -> Result<Vec<Suggestion>> {
+        ensure!(previous.len() <= 256, "Choose a bounded project page");
+        let keys: Vec<_> = previous
+            .iter()
+            .map(|item| (&item.environment, &item.cwd))
+            .collect();
+        self.cloud_project_suggestions(REFRESH_PROJECTS, params![serde_json::to_string(&keys)?])
     }
 
     fn cloud_project_suggestions(
