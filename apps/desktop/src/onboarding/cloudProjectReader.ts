@@ -318,7 +318,8 @@ export class CloudProjectReader {
 
   /** Retry the folder pane, or share the current scope read. */
   retryScope() {
-    if (this.hasRead && this.scopeRead) return this.scopeRead
+    const activeRetry = this.scopeRead ?? (this.usesIndexedCounts ? this.pagesRead : undefined)
+    if (this.hasRead && activeRetry) return activeRetry
     if (this.hasRead) this.suspend()
     const resume =
       this.usesIndexedCounts &&
@@ -537,7 +538,7 @@ export class CloudProjectReader {
     const remaining = listingDeadline - performance.now()
     if (remaining <= 0) {
       const pages = observer.getPages()
-      if (pages && this.usesIndexedCounts) {
+      if (pages && this.usesIndexedCounts && this.canUseChoices) {
         observer.publishGroups(pages, existing?.workspaces, "paused")
       }
       const projects = observer.getSnapshot().projects
@@ -593,7 +594,9 @@ export class CloudProjectReader {
             )
         }
       : undefined
-    const verifyScope = !more || (this.usesIndexedCounts && cloudUploadStatusUnknown(ongoing))
+    const verifyScope =
+      !more ||
+      (this.usesIndexedCounts && (existing?.refreshError || cloudUploadStatusUnknown(ongoing)))
     let scopeVerified = !verifyScope
     let workspaces = existing?.workspaces
     let cursor = more ? (next ?? null) : null
@@ -719,6 +722,8 @@ export class CloudProjectReader {
       const page = await readPolicyPage(admissionSignal)
       signal.throwIfAborted()
       const key = JSON.stringify(cursor)
+      const fallback = latest ?? previous
+      const fallbackPage = fallback?.pages.get(key)
       if (this.usesIndexedCounts && page.indexedCountsComplete !== undefined) {
         const verified = this.verifiedCounts
         const pending = this.indexedReadProgress
@@ -731,7 +736,9 @@ export class CloudProjectReader {
             : undefined
           if (
             currentContribution === undefined
-              ? !indexedRecheckedInRead
+              ? !indexedRecheckedInRead &&
+                (fallbackPage?.indexedCountsComplete !== false ||
+                  indexedContribution(fallbackPage) !== indexedContribution(page))
               : known.some((counts) => {
                   const contribution = counts?.contributions.get(key)
                   return contribution !== undefined && contribution !== currentContribution
@@ -755,8 +762,6 @@ export class CloudProjectReader {
           (pageContinuations === 1 &&
             [...verifiedGroupIds].some((id) => !checkedGroupIds.has(id))))
       checkedGroupIds = verifiedGroupIds
-      const fallback = latest ?? previous
-      const fallbackPage = fallback?.pages.get(key)
       if (
         page.retrySamePage &&
         page.partial &&
@@ -900,10 +905,12 @@ export class CloudProjectReader {
         for (
           let policyRestart = 0;
           current() &&
-          retrySamePage &&
           !this.indexedCountsFresh &&
           latest &&
-          this.usesIndexedCounts;
+          this.usesIndexedCounts &&
+          (retrySamePage ||
+            (latest.next === null &&
+              [...latest.pages.values()].some((page) => page.indexedCountsComplete === false)));
           policyRestart++
         ) {
           indexedCountsInvalidated = false

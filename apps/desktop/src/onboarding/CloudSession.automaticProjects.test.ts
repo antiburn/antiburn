@@ -267,7 +267,9 @@ it("pauses a large index-only walk after a bounded batch", async () => {
   port.ongoing!.previewGroups = vi.fn(async () => projectPage([group]))
   let pages = 0
   const indexed = vi.fn<NonNullable<CloudOngoingPort["indexedGroups"]>>(async () => ({
-    ...projectPage([], { environment: "native", cwd: `/Example/Index-${++pages}` }),
+    ...(pages === 32
+      ? projectPage([{ ...group, sessionCount: 75 }])
+      : projectPage([], { environment: "native", cwd: `/Example/Index-${++pages}` })),
     indexedCountsComplete: true,
     policyGeneration: "1",
   }))
@@ -281,6 +283,40 @@ it("pauses a large index-only walk after a bounded batch", async () => {
       sessionCount: null,
       sessionCountStatus: "unavailable",
     })
+    const retry = session.retryFolderScope()
+    expect(session.retryFolderScope()).toBe(retry)
+    await retry
+    expect(indexed).toHaveBeenCalledTimes(33)
+    expect(session.getSnapshot().projects?.groups[0]).toMatchObject({
+      sessionCount: 105,
+      sessionCountStatus: "verified",
+    })
+  } finally {
+    stop()
+  }
+})
+
+it("finishes the independent count when an incomplete last page has no retry flag", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const group = projectGroup({ sessionCount: 30 })
+  const complete = {
+    ...projectPage([{ ...group, sessionCount: 105 }]),
+    indexedCountsComplete: true,
+  }
+  const indexed = vi.fn(async () => complete)
+  port.ongoing!.indexedGroups = indexed
+  port.ongoing!.previewGroups = vi.fn(async () => projectPage([group]))
+  ongoing.groups.mockResolvedValue({ ...projectPage([group]), indexedCountsComplete: false })
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() =>
+      expect(session.getSnapshot().projects?.groups[0]).toMatchObject({
+        sessionCount: 105,
+        sessionCountStatus: "verified",
+      }),
+    )
+    expect(indexed).toHaveBeenCalledOnce()
   } finally {
     stop()
   }

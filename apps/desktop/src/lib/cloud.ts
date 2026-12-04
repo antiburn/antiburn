@@ -73,7 +73,7 @@ export interface CloudProjectGroup {
   environment?: string
   memberPaths: readonly string[]
   sessionCount: number | null
-  /** Whether onboarding verified the indexed total for the current scan. */
+  /** Onboarding sets this per row when it projects verified counts or retains an earlier row. */
   sessionCountStatus?: "checking" | "last-checked" | "unavailable" | "verified"
   worktreeCount: number
   cloneCount?: number
@@ -647,12 +647,21 @@ export const desktopCloudPort: CloudPort = {
         preview: true,
       })
     },
-    indexedGroups: (binding, after) =>
-      invoke<CloudProjectDiscovery>("cloud_project_groups", {
+    indexedGroups: async (binding, after) => {
+      if (!(await cloudBuildEnabled()))
+        return {
+          groups: [],
+          sourceRoots: [],
+          nextCursor: null,
+          partial: false,
+          indexedCountsComplete: false,
+        }
+      return invoke<CloudProjectDiscovery>("cloud_project_groups", {
         binding,
         after,
         indexedOnly: true,
-      }),
+      })
+    },
     openProjectFolder: (binding, groupId) =>
       cloudOngoingCommand<void>("cloud_open_project_folder", { binding, groupId }),
     status: async () =>

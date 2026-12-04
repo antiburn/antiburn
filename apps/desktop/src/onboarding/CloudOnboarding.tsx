@@ -305,6 +305,7 @@ export function CloudOnboarding({
       ))
   const canResumeFolderCheck =
     canCheckForMoreFolders &&
+    !projects?.refreshError &&
     !uploadStatusUnknown &&
     (projects?.folderContinuation
       ? projects.folderContinuation === "resume"
