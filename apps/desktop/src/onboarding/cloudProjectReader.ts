@@ -597,6 +597,7 @@ export class CloudProjectReader {
     let latest: ProjectPages | undefined
     let acceptedIndexedPages: ProjectPages | undefined
     let indexedCountsInvalidated = false
+    let indexedRecheckedInRead = false
     let retrySamePage = false
     let scanAdvanced = false
     let remainingEmptyRechecks = 1
@@ -714,20 +715,24 @@ export class CloudProjectReader {
     const requestPage = async (admissionSignal: AbortSignal) => {
       const page = await readPolicyPage(admissionSignal)
       signal.throwIfAborted()
-      if (this.usesIndexedCounts && page.indexedCountsComplete) {
-        const key = JSON.stringify(cursor)
+      const key = JSON.stringify(cursor)
+      if (this.usesIndexedCounts && page.indexedCountsComplete !== undefined) {
         const verified = this.verifiedCounts
         const pending = this.indexedReadProgress
         const known = [verified, pending].filter(
           (counts) => counts?.scope === scopeKey && counts.policy === page.policyGeneration,
         )
         if (known.some((counts) => counts?.contributions.has(key))) {
-          const currentContribution = indexedContribution(page)
+          const currentContribution = page.indexedCountsComplete
+            ? indexedContribution(page)
+            : undefined
           if (
-            known.some((counts) => {
-              const contribution = counts?.contributions.get(key)
-              return contribution !== undefined && contribution !== currentContribution
-            })
+            currentContribution === undefined
+              ? !indexedRecheckedInRead
+              : known.some((counts) => {
+                  const contribution = counts?.contributions.get(key)
+                  return contribution !== undefined && contribution !== currentContribution
+                })
           ) {
             this.indexedCountsFresh = false
             this.indexedReadProgress = undefined
@@ -748,6 +753,7 @@ export class CloudProjectReader {
             [...verifiedGroupIds].some((id) => !checkedGroupIds.has(id))))
       checkedGroupIds = verifiedGroupIds
       const fallback = latest ?? previous
+      const fallbackPage = fallback?.pages.get(key)
       if (
         page.retrySamePage &&
         page.partial &&
@@ -755,11 +761,18 @@ export class CloudProjectReader {
         !page.nextCursor &&
         fallback &&
         !fallback.next &&
-        fallback.pages.get(JSON.stringify(cursor))?.groups.length
+        fallbackPage?.groups.length
       ) {
         // Keep evidence only from a checked page in this scan while the cursor can resume.
         latest = {
           ...fallback,
+          pages:
+            page.indexedCountsComplete === false
+              ? new Map(fallback.pages).set(key, {
+                  ...fallbackPage,
+                  indexedCountsComplete: false,
+                })
+              : fallback.pages,
           partial: true,
           deferred: cursor,
           deferredDirs: [...new Set([...fallback.deferredDirs, ...(page.deferredDirs ?? [])])],
@@ -909,6 +922,7 @@ export class CloudProjectReader {
           }
           if (counts && current()) {
             this.acceptIndexedCounts(counts)
+            indexedRecheckedInRead = true
             publish(latest, "paging")
           }
           break
