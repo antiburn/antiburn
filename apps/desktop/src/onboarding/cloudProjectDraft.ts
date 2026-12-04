@@ -5,8 +5,7 @@ import {
   type CloudProjectGroup,
   type CloudWorkspace,
   type DesktopCloudProjectGroup,
-  cloudGroupDecided,
-  cloudLegacyOptOut,
+  cloudGroupHasDecision,
   cloudGroupSelected,
 } from "../lib/cloud"
 import { matchingCloudTeam, sortOnboardingProjectGroups } from "./CloudOnboardingFolders"
@@ -19,6 +18,7 @@ import {
   projectConfirmationMayBeIncomplete,
   projectSelectionKey,
   savedProjectPolicies,
+  savedCloudChoiceSets,
   selectedProjects,
   supportedProjectSelections,
   teamFoldersToConfirm,
@@ -285,12 +285,7 @@ export class CloudProjectDraft {
   ) {
     const previousSuggestions = this.suggestedProjectIds
     const suggested = new Set<string>()
-    const savedChoices = [
-      this.confirmedChoices,
-      ...Object.values(snapshot.teamStatuses ?? {}).map(
-        (policy) => policy.projectChoices ?? {},
-      ),
-    ]
+    const savedChoices = savedCloudChoiceSets(snapshot, this.confirmedChoices)
     for (const group of groups) {
       // Keep a suggestion while discovery checks the folder again.
       if (group.discoveryStale && previousSuggestions.has(group.id)) {
@@ -304,8 +299,7 @@ export class CloudProjectDraft {
         this.needsChoiceReview ||
         cloudUploadStatusUnknown(snapshot.ongoing) ||
         this.observer.hasSavedProject(group.id) ||
-        cloudGroupDecided(group.id, this.choices, ...savedChoices) ||
-        cloudLegacyOptOut(group, ...savedChoices) ||
+        cloudGroupHasDecision(group, this.choices, ...savedChoices) ||
         !!teamFoldersToConfirm(snapshot, team.id)
       )
         continue

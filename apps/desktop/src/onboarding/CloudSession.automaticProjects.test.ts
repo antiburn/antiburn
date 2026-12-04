@@ -197,6 +197,44 @@ it.each([
   }
 })
 
+it("blocks Start when a selected Team folder needs its check again", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const group = projectGroup({ githubOrganization: "example-org" })
+  const page = projectPage([group])
+  port.ongoing!.previewGroups = vi.fn(async () => page)
+  port.workspaces = vi.fn(async () => [
+    { id: "synthetic-personal", name: "Personal", kind: "personal" as const },
+    {
+      id: "example-team",
+      name: "Example Team",
+      kind: "team" as const,
+      githubOrganization: "example-org",
+    },
+  ])
+  ongoing.groups.mockResolvedValue(page)
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() =>
+      expect(session.getSnapshot().projects?.suggestedProjectIds).toEqual(new Set([group.id])),
+    )
+    session.selectProject(group.id, true, "example-team")
+    expect(session.getSnapshot().projects).toMatchObject({
+      choices: { [group.id]: true },
+      targets: { [group.id]: "example-team" },
+    })
+
+    ongoing.groups.mockResolvedValue(projectPage([{ ...group, groupingComplete: false }]))
+    await session.loadProjects()
+    expect(session.onboardingSelectionNeedsReview).toBe(true)
+    await session.startSync()
+    expect(ongoing.enable).not.toHaveBeenCalled()
+    expect(ongoing.setProject).not.toHaveBeenCalled()
+  } finally {
+    stop()
+  }
+})
+
 it("keeps an unticked Team suggestion until a folder check is complete", async () => {
   const { port, ongoing } = cloudProjectFixture()
   const group = projectGroup({ githubOrganization: "example-org" })

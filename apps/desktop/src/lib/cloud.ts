@@ -146,25 +146,30 @@ export function cloudGroupTarget(
   return targets && Object.hasOwn(targets, groupId) ? targets[groupId] : undefined
 }
 /**
- * True when any saved choice set keeps an opt-out under the group's older ID.
- * An old opt-in does not carry over, so the group then stays undecided.
+ * True when any choice set records a decision, on or off, for the group. An opt-out under
+ * the group's older ID is also a decision. An old opt-in does not carry over, so the group
+ * then stays undecided. Suggestions and Start use this one rule with the same choice sets.
  */
-export function cloudLegacyOptOut(
-  group: CloudProjectGroup | undefined,
-  ...saved: readonly CloudProjectChoices[]
-): boolean {
-  const legacyId = group?.legacyOptOutId
-  return (
-    !!legacyId &&
-    saved.some((choices) => Object.hasOwn(choices, legacyId) && choices[legacyId] === false)
-  )
-}
-/** True when any of the choice sets records a decision, on or off, for the group. */
-export function cloudGroupDecided(
-  groupId: string,
+export function cloudGroupHasDecision(
+  group: Pick<CloudProjectGroup, "id" | "legacyOptOutId">,
   ...choices: readonly CloudProjectChoices[]
 ): boolean {
-  return choices.some((choice) => Object.hasOwn(choice, groupId))
+  const legacyId = group.legacyOptOutId
+  return choices.some(
+    (choice) =>
+      Object.hasOwn(choice, group.id) ||
+      (!!legacyId && Object.hasOwn(choice, legacyId) && choice[legacyId] === false),
+  )
+}
+/**
+ * The opt-outs of one saved choice map. A save replaces the whole map, so callers keep
+ * these exclusions. Saved opt-ins are left out, so a move to another destination does not
+ * keep the folder here.
+ */
+export function cloudSavedOptOuts(
+  choices: CloudProjectChoices | undefined,
+): CloudProjectChoices {
+  return Object.fromEntries(Object.entries(choices ?? {}).filter(([, selected]) => !selected))
 }
 /** Shorten the exact home prefix for display. Keep raw paths for selections and consent. */
 export function cloudDisplayPath(

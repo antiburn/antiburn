@@ -862,6 +862,20 @@ export function savedProjectPolicies(snapshot: CloudViewSnapshot) {
   return [snapshot.ongoing, ...Object.values(snapshot.teamStatuses ?? {})]
 }
 
+/**
+ * The saved choice sets that can hold a decision for a folder: the confirmed Personal
+ * choices and each Team policy's choices. Suggestions and Start read the same sets.
+ */
+export function savedCloudChoiceSets(
+  snapshot: CloudViewSnapshot,
+  confirmed: CloudProjectChoices,
+): CloudProjectChoices[] {
+  return [
+    confirmed,
+    ...Object.values(snapshot.teamStatuses ?? {}).map((policy) => policy.projectChoices ?? {}),
+  ]
+}
+
 /** Compare this folder's saved rules without including unrelated policy revisions. */
 export function savedProjectRoutes(group: DesktopCloudProjectGroup, view: CloudViewSnapshot) {
   const routes = new Map<string, string>()

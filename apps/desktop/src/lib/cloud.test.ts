@@ -6,8 +6,8 @@ import {
   cloudFolderLocalOnlyReason,
   cloudUncapturedAgents,
   mergeCloudProjectGroups,
-  cloudGroupDecided,
-  cloudLegacyOptOut,
+  cloudGroupHasDecision,
+  cloudSavedOptOuts,
   cloudGroupSelected,
   cloudGroupTarget,
   selectedCloudProjectPaths,
@@ -284,16 +284,22 @@ it("ignores an old group ID for selection and keeps the current choice", () => {
 })
 
 it("reads only an opt-out under the group's older ID", () => {
-  const legacy = { ...projects[0]!, legacyOptOutId: "old-id" }
-  expect(cloudLegacyOptOut(legacy, { "old-id": false })).toBe(true)
-  expect(cloudLegacyOptOut(legacy, { "old-id": true })).toBe(false)
-  expect(cloudLegacyOptOut(projects[0]!, { "old-id": false })).toBe(false)
+  const legacy = { id: "studio", legacyOptOutId: "old-id" }
+  expect(cloudGroupHasDecision(legacy, {}, { "old-id": false })).toBe(true)
+  expect(cloudGroupHasDecision(legacy, { "old-id": true })).toBe(false)
+  expect(cloudGroupHasDecision({ id: "studio" }, { "old-id": false })).toBe(false)
 })
 
 it("counts a group as decided when any choice set records it", () => {
-  expect(cloudGroupDecided("studio", { studio: false }, {})).toBe(true)
-  expect(cloudGroupDecided("studio", {}, { studio: true })).toBe(true)
-  expect(cloudGroupDecided("studio", {}, { website: true })).toBe(false)
+  expect(cloudGroupHasDecision({ id: "studio" }, { studio: false }, {})).toBe(true)
+  expect(cloudGroupHasDecision({ id: "studio" }, {}, { studio: true })).toBe(true)
+  expect(cloudGroupHasDecision({ id: "studio" }, {}, { website: true })).toBe(false)
+  expect(cloudGroupHasDecision({ id: "constructor" }, {})).toBe(false)
+})
+
+it("keeps only the opt-outs of a saved choice map", () => {
+  expect(cloudSavedOptOuts({ studio: true, website: false })).toEqual({ website: false })
+  expect(cloudSavedOptOuts(undefined)).toEqual({})
 })
 
 it("freezes only current member paths and requires a new key for an external worktree", () => {

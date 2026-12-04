@@ -1076,7 +1076,9 @@ it("saves an opt-out under an older group ID as an exclusion", async () => {
     session.selectProject("studio", true)
     await session.startSync()
     expect(ongoing.enable).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ projectChoices: { studio: true, legacy: false } }),
+      expect.objectContaining({
+        projectChoices: { "old-id": false, studio: true, legacy: false },
+      }),
     )
   } finally {
     stop()

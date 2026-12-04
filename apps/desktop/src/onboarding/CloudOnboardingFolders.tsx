@@ -19,6 +19,7 @@ import {
   type CloudProjectGroup,
   type CloudWorkspace,
   cloudGroupSelected,
+  cloudGroupTarget,
 } from "../lib/cloud"
 
 import { detectPlatform } from "../lib/platform"
@@ -535,7 +536,7 @@ export function CloudProjectFolders({
             const edit = editedDestinations?.get(group.id)
             const target =
               edit === undefined
-                ? (savedDestination?.id ?? targets?.[group.id])
+                ? (savedDestination?.id ?? cloudGroupTarget(targets, group.id))
                 : (edit ?? undefined)
             const rowWorkspaces = savedDestination?.allowedWorkspaceIds
               ? workspaces?.filter(({ id }) =>

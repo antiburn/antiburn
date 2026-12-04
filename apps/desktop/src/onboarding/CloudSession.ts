@@ -10,8 +10,8 @@ import {
   type CloudOngoingStatus,
   type CloudDestinationBinding,
   type CloudProjectGroup,
-  cloudGroupDecided,
-  cloudLegacyOptOut,
+  cloudGroupHasDecision,
+  cloudSavedOptOuts,
 } from "../lib/cloud"
 import { noteCloudAction, noteCloudScreenViewed } from "../lib/onboardingAnalytics"
 import { advanceFolderMoveScope, createFolderMove } from "./cloudFolderMove"
@@ -45,6 +45,7 @@ import {
   reviewableProjectSelections,
   sameCloudPolicyVersion,
   sameSavedProjectRoutes,
+  savedCloudChoiceSets,
   savedProjectPolicies,
   savedProjectRoutes,
   teamFoldersToConfirm,
@@ -1250,12 +1251,13 @@ export class CloudSession {
     const { choicesForStart, explicitOnly } = projectSyncChoices(this.snapshot, targets, {
       pendingOnly,
       hasSavedProject: (id) => this.hasSavedProject(id, settings),
-      // An opt-out saved under an older group ID is a decision. Keep it as an exclusion.
+      // Read the same saved choices as suggestions. An opt-out under an older group ID is
+      // a decision, so Start keeps it as an exclusion.
       decided: (id) =>
-        cloudGroupDecided(id, confirmed, draft) ||
-        cloudLegacyOptOut(
-          projects?.groups.find((group) => group.id === id),
-          confirmed,
+        cloudGroupHasDecision(
+          projects?.groups.find((group) => group.id === id) ?? { id },
+          draft,
+          ...savedCloudChoiceSets(this.snapshot, confirmed),
         ),
       requireExplicitTargets:
         !settings && (this.requireOnboardingDestination || this.waitingForFolderInventory),
@@ -1377,6 +1379,8 @@ export class CloudSession {
             )
         const status = await port.enable(
           projectSyncConsent(target, this.projectDraft.pages?.sources ?? [], selected, {
+            // A save replaces the whole map. Keep the saved opt-outs of this destination.
+            ...cloudSavedOptOuts(this.projectPolicy(destinationId)?.projectChoices),
             ...(destinationId === binding.destinationId
               ? this.projectDraft.confirmedChoices
               : {}),
