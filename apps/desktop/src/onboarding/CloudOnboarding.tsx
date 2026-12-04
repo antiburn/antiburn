@@ -20,7 +20,7 @@ import {
   cloudUploadStatusUnknown,
   type CloudViewSnapshot,
 } from "./CloudSession"
-import { CloudProjectFolders } from "./CloudOnboardingFolders"
+import { CloudProjectFolders, teamUploadPrivacyNotice } from "./CloudOnboardingFolders"
 import { CloudFolderAccess } from "./CloudFolderAccess"
 import { CloudOnboardingLocalTools } from "./CloudOnboardingLocalTools"
 import { changeFolderWithFocus } from "./cloudFolderFocus"
@@ -656,8 +656,7 @@ export function CloudOnboarding({
               className="type-onboarding-body text-onboarding-muted"
             >
               Sync full sessions from selected folders and their linked worktrees.
-              {hasTeamSelection &&
-                " Team owners and admins can read sessions synced to their workspace."}
+              {hasTeamSelection && ` ${teamUploadPrivacyNotice}`}
             </p>
           </header>
           {showWorkspaceNote && workspaceNote && (

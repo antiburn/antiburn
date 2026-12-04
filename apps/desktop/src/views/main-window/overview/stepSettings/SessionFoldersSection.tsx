@@ -24,6 +24,7 @@ import {
 import {
   CloudFolderSyncControl,
   SessionFolderIdentity,
+  teamUploadPrivacyNotice,
 } from "../../../../onboarding/CloudOnboardingFolders"
 import { cloudCaptureUnsupported } from "../../../../onboarding/cloudProjectScope"
 import { changeFolderWithFocus } from "../../../../onboarding/cloudFolderFocus"
@@ -400,8 +401,7 @@ function AccountSessionFolders({
             const moveNotice = previous
               ? `Sync to ${nameFor(previous)} will stop. Existing uploads stay there.\n\n`
               : ""
-            const teamNotice =
-              destination !== personal.id ? " Team owners and admins can read them." : ""
+            const teamNotice = destination !== personal.id ? ` ${teamUploadPrivacyNotice}` : ""
             return confirm(
               `${moveNotice}Upload full sessions from ${confirmed.group.path} and ${related} to ${target}?${teamNotice}`,
               {
