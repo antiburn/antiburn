@@ -110,6 +110,7 @@ fn listing_scope_fences_progress_and_does_not_extend_expiration() {
             Some(&Cursor {
                 environment: "native".into(),
                 cwd: "/folder".into(),
+                scan_id: "synthetic".into(),
             }),
             &[],
             &[],

@@ -22,27 +22,38 @@ export function cloudReadNeedsVerifiedScope(error: unknown) {
   return message === "Cloud account changed." || message === "Cloud workspace sign-in required."
 }
 
-/** Retry incomplete reads. Folder discovery can also retry temporary read failures. */
+/** Retry incomplete reads. A caller can stop retries without cancelling a read already sent. */
 export async function retryCloudRead<T>(
   read: () => Promise<T>,
   signal: AbortSignal,
   retryResult: (value: T) => boolean = () => false,
   onExtendedRetry?: () => void,
   retryError?: (error: unknown) => boolean,
+  canRetry: () => boolean = () => true,
 ): Promise<T> {
   const delays = onExtendedRetry ? extendedRetryDelays : retryDelays
   for (let attempt = 0; ; attempt++) {
     signal.throwIfAborted()
     const delay = delays[attempt]
+    let result: { value: T } | { error: unknown }
     try {
-      const value = await read()
-      if (delay === undefined || !retryResult(value)) return value
+      result = { value: await read() }
     } catch (error) {
-      if (delay === undefined || !retryError?.(error)) throw error
+      result = { error }
     }
-    signal.throwIfAborted()
-    if (attempt === retryDelays.length) onExtendedRetry?.()
-    await waitForReadRetry(delay, signal)
+    if (
+      delay !== undefined &&
+      canRetry() &&
+      ("error" in result ? retryError?.(result.error) : retryResult(result.value))
+    ) {
+      signal.throwIfAborted()
+      if (attempt === retryDelays.length) onExtendedRetry?.()
+      await waitForReadRetry(delay, signal)
+      signal.throwIfAborted()
+      if (canRetry()) continue
+    }
+    if ("error" in result) throw result.error
+    return result.value
   }
 }
 

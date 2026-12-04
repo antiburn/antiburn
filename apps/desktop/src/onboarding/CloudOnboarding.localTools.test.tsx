@@ -123,6 +123,23 @@ it("reports terminal readiness independently of installed tools", async () => {
   expect(screen.getByText("Terminal command ready: antiburn-dev")).toBeVisible()
 })
 
+it("shows installed tools as ready when Desktop cannot verify the shell profile", async () => {
+  const { port, emit } = cloudProjectFixture()
+  emit({ syncEnabled: true, draft: { screen: "complete", folders: [] } })
+  vi.mocked(port.localTools.read).mockResolvedValue({
+    ...localToolsStatus("ready"),
+    terminal: { command: "antiburn-dev", availability: "path_unverified" },
+  })
+  render(
+    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+  )
+
+  expect(await screen.findByText("Local tools ready")).toBeVisible()
+  expect(screen.getByText("CLI installed")).toBeVisible()
+  expect(screen.getByText("Skill installed")).toBeVisible()
+  expect(screen.queryByText(/command -v|Local tools need attention/)).not.toBeInTheDocument()
+})
+
 it("does not restore ready from a lower-revision query after a failed tool event", async () => {
   const { port, emit, emitLocalTools } = cloudProjectFixture()
   emit({ syncEnabled: true, draft: { screen: "complete", folders: [] } })

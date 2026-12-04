@@ -196,12 +196,35 @@ from the eligible workspace list.
 Older Cloud-enabled builds reject extra fields in some responses. Update those
 builds before sending fields they do not recognize.
 
-The workspace list returns `{workspaces:[{workspace_id,name,type,membership_generation}]}`.
+The workspace list returns `{workspaces:[{workspace_id,name,type,membership_generation,identities}]}`.
+Desktop does not send a metadata request header.
 Each `workspace_id` is a UUID string and `type` is `personal` or `team`.
 `membership_generation` is an opaque string for Team and `null` for Personal.
+`identities` lists verified identities. Each entry has `provider`, `authority`,
+a stable string `subject`, and provider-specific `metadata`. A GitHub
+organization has this shape:
+
+```json
+{
+  "provider": "github",
+  "authority": "https://github.com",
+  "subject": "42",
+  "metadata": { "kind": "organization", "login": "example-org" }
+}
+```
+
+Desktop ignores unknown providers and GitHub kinds. It uses the organization
+only when a Team lists exactly one GitHub organization entry and that entry is
+valid. Missing, invalid, or ambiguous organization metadata leaves the
+workspace available without a suggestion. Personal has an empty array.
+The identities do not affect workspace access or folder consent.
+Desktop ignores the older `github_organization` field. Update Cloud-enabled
+builds that reject unknown workspace fields before Cloud sends `identities`,
+including empty arrays on Personal workspaces.
 Desktop verifies that the list includes the signed-in account's Personal
-workspace. With multiple eligible workspaces, the user chooses a destination
-for each folder. With only Personal available, Desktop shows a folder switch.
+workspace. In onboarding, new folders start with **Don't sync** unless Desktop
+suggests a Team. Choose a destination for each folder you want to sync, even
+when Personal is the only eligible workspace.
 If workspace discovery is temporarily unavailable, Desktop retries while the
 folder pane is open. In Settings, choose **Check again** if Desktop could not
 read the account or verify its Personal workspace. This does not enable upload.
@@ -427,12 +450,27 @@ Only qualified Claude, OpenCode V2, Codex, Pi,
 and [Cursor](cursor.md) sources can produce upload jobs.
 A suggested project or checked row does not add support for another provider.
 
-With one eligible workspace, new onboarding choices start selected. With
-multiple workspaces, new choices start off. Loading the page or changing an
-onboarding row does not save consent or turn on uploads. Existing choices and
-saved opt-outs take precedence.
+Onboarding matches a repository's GitHub origin owner to the eligible Teams'
+GitHub organization logins. The match ignores letter case and must identify
+exactly one Team. Desktop shows that Team's badge and can preselect it for a
+verified folder when a scan finishes or pauses with more folders to check.
+After a scan error, Desktop restores a prior suggestion only if the current
+scan verified the same folder and linked organization. It makes no new
+suggestions after an error. Rows seen only in the cache cannot get a
+suggestion. If the folder proof or linked organization changes,
+Desktop clears the suggestion and asks the user to choose a destination.
+Manual choices, saved destinations, and saved opt-outs take precedence.
+Loading the page or changing an onboarding row does not save consent or
+turn on uploads.
 **Start syncing** approves only the selected groups. **Load more folders**
 does not approve unseen groups.
+Before each workspace write, Desktop checks that its suggestions still match
+the current folder and organization and that no saved choice replaced them.
+The organization check applies before Desktop submits a folder choice.
+Consent names the selected workspace ID. If the linked organization changes
+after Desktop submits that choice, the change does not grant access or change
+the destination. Native writes still check workspace eligibility and membership.
+If a check fails, earlier confirmed writes stay saved.
 Until confirmation, an existing saved policy stays unchanged.
 
 Settings reads more folder pages in the background. In onboarding and

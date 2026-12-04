@@ -15,7 +15,11 @@ import {
   type DesktopCloudProjectGroup,
   type SyncResult,
 } from "../lib/cloud"
-import { personalCloudDestination } from "../lib/cloudDestination"
+import {
+  matchingCloudTeamForFolder,
+  personalCloudDestination,
+  workspaceGithubBinding,
+} from "../lib/cloudDestination"
 import type { LocalToolsStatus } from "../lib/ipcPayloads"
 import { canRetryTeamUploads } from "./cloudTeamRetry"
 
@@ -57,6 +61,11 @@ export interface CloudViewSnapshot {
     targets?: Readonly<Record<string, string>> | undefined
     loading: boolean
     preview?: boolean
+    deferredDirs?: readonly string[] | undefined
+    /** The check continues after the initial wait indicator ends. */
+    foregroundElapsed?: boolean | undefined
+    /** The action required to continue a bounded scan. */
+    folderContinuation?: "resume" | "recheck" | undefined
     suggestedProjectIds?: ReadonlySet<string>
     /** Discovery is still running after the initial quick attempts. */
     retrying?: boolean
@@ -733,7 +742,9 @@ export function projectSelectionKey(
     repositoryGroupIds(groups.filter((group) => choices[group.id] ?? true)).sort(),
     selections,
     Object.entries(targets).sort(),
-    (workspaces ?? []).map((workspace) => [workspace.id, workspace.kind]).sort(),
+    (workspaces ?? [])
+      .map((workspace) => [workspace.id, workspace.kind, workspaceGithubBinding(workspace)])
+      .sort(),
   ])
 }
 
@@ -807,6 +818,64 @@ export function projectProofMatches(
         !group.confirmationPending &&
         displayedProjectConfirmationKey(group) === key,
     )
+  )
+}
+
+/** A saved choice blocks a new suggestion, including an opt-out under an older group ID. */
+export function hasRecordedFolderChoice(
+  choices: CloudProjectChoices | undefined,
+  { id, legacyOptOutId }: CloudProjectGroup,
+) {
+  return (
+    !!choices &&
+    (Object.hasOwn(choices, id) || (!!legacyOptOutId && Object.hasOwn(choices, legacyOptOutId)))
+  )
+}
+
+/** A recorded choice in any workspace supersedes an automatic Team suggestion. */
+export function hasRecordedChoiceForFolder(
+  snapshot: CloudViewSnapshot,
+  group: CloudProjectGroup,
+) {
+  return [snapshot.ongoing, ...Object.values(snapshot.teamStatuses ?? {})].some((policy) =>
+    hasRecordedFolderChoice(policy?.projectChoices, group),
+  )
+}
+
+/** Bind an automatic suggestion to both the verified folder and the matched organization. */
+export function teamSuggestionProof(
+  group: CloudProjectGroup,
+  workspaces: readonly CloudWorkspace[] | undefined,
+) {
+  const binding = verifiedFolderBinding(group)
+  if (!binding) return
+  const team = matchingCloudTeamForFolder(group, workspaces)
+  const workspaceBinding = team && workspaceGithubBinding(team)
+  if (team && workspaceBinding) return { team, binding, workspaceBinding }
+}
+
+/** Read the binding only while the current scan proves the folder's members. */
+export function verifiedFolderBinding(group: CloudProjectGroup) {
+  if (
+    group.captureSupported &&
+    group.groupingComplete &&
+    !group.discoveryStale &&
+    !group.confirmationPending
+  )
+    return displayedProjectConfirmationKey(group)
+}
+
+/** Folder and organization evidence saved with an active or suspended suggestion. */
+export type TeamSuggestionBinding = { binding: string; workspaceBinding: string }
+
+/** Compare the exact folder and organization that produced a suggestion. */
+export function sameTeamSuggestion(
+  previous: TeamSuggestionBinding,
+  current: TeamSuggestionBinding | undefined,
+) {
+  return (
+    previous.binding === current?.binding &&
+    previous.workspaceBinding === current.workspaceBinding
   )
 }
 

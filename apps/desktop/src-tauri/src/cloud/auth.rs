@@ -2,6 +2,7 @@
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, ffi::OsStr, io::Read, time::Duration};
 use url::Url;
@@ -243,9 +244,16 @@ pub struct EligibleWorkspace {
     /// Opaque membership fence for Team; Personal has no membership generation.
     #[serde(skip_serializing)]
     pub membership_generation: Option<String>,
-    /// Verified GitHub organization for destination suggestions, when supplied.
+    /// The Team's verified GitHub organization, if the list has exactly one.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub github_organization: Option<String>,
+    pub(super) github_organization: Option<GithubOrganization>,
+}
+
+/// Verified display identity. It does not prove membership or grant consent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(super) struct GithubOrganization {
+    subject: String,
+    login: String,
 }
 
 /// Account session plus the local Personal anchor used by older desktop adapters.
@@ -352,7 +360,7 @@ const AVATAR_PATH_PREFIX: &str = "/u/";
 fn deserialize_avatar_url<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
-    let value = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+    let value = Box::<RawValue>::deserialize(deserializer)?;
     let avatar_url = serde_json::from_str::<String>(value.get())
         .ok()
         .filter(|value| bounded(value, 2048))
@@ -826,7 +834,6 @@ impl Transport for HttpTransport {
     fn workspaces(&self, config: &Config, access: &str) -> Result<Vec<EligibleWorkspace>, Failure> {
         let response = client(&config.workspaces)?
             .get(config.workspaces.clone())
-            .header("Antiburn-Workspace-Metadata", "github-organization")
             .bearer_auth(access)
             .send()
             .map_err(|_| Failure::Offline)?;
@@ -866,7 +873,7 @@ struct WorkspaceEntry {
     // This field is required, including when its value is null.
     #[serde(deserialize_with = "Option::deserialize")]
     membership_generation: Option<String>,
-    github_organization: Option<serde_json::Value>,
+    identities: Option<Box<RawValue>>,
 }
 
 /// Accept a single GitHub account slug without aliases or path components.
@@ -880,6 +887,61 @@ pub(super) fn github_organization_slug(value: &str) -> Option<String> {
             .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
         && !value.contains("--"))
     .then(|| value.to_ascii_lowercase())
+}
+
+/// Retain one verified GitHub organization on a Team. Other identity kinds do not affect the match.
+fn workspace_github_organization(
+    kind: &WorkspaceKind,
+    value: Option<Box<RawValue>>,
+) -> Option<GithubOrganization> {
+    if *kind != WorkspaceKind::Team {
+        return None;
+    }
+    #[derive(Deserialize)]
+    struct IdentityEntry<'a> {
+        provider: String,
+        #[serde(borrow)]
+        metadata: &'a RawValue,
+        #[serde(borrow)]
+        authority: Option<&'a RawValue>,
+        #[serde(borrow)]
+        subject: Option<&'a RawValue>,
+    }
+    #[derive(Deserialize)]
+    struct OrganizationMetadata<'a> {
+        kind: String,
+        #[serde(borrow)]
+        login: Option<&'a RawValue>,
+    }
+    let value = value?;
+    let identities = serde_json::from_str::<Vec<&RawValue>>(value.get()).ok()?;
+    let mut organizations = identities.into_iter().filter_map(|identity| {
+        // Serde accepts arrays for structs. The API requires objects.
+        if !identity.get().starts_with('{') {
+            return None;
+        }
+        let entry: IdentityEntry<'_> = serde_json::from_str(identity.get()).ok()?;
+        if entry.provider != "github" || !entry.metadata.get().starts_with('{') {
+            return None;
+        }
+        let metadata: OrganizationMetadata<'_> = serde_json::from_str(entry.metadata.get()).ok()?;
+        (metadata.kind == "organization").then_some((entry, metadata))
+    });
+    // Count candidates before validating their display fields.
+    let (entry, metadata) = organizations.next()?;
+    if organizations.next().is_some() {
+        return None;
+    }
+    let authority: String = serde_json::from_str(entry.authority?.get()).ok()?;
+    let subject: String = serde_json::from_str(entry.subject?.get()).ok()?;
+    let login: String = serde_json::from_str(metadata.login?.get()).ok()?;
+    if authority != "https://github.com" || !bounded(&subject, 256) || subject.trim() != subject {
+        return None;
+    }
+    Some(GithubOrganization {
+        subject,
+        login: github_organization_slug(&login)?,
+    })
 }
 
 impl TryFrom<WorkspaceResponse> for Vec<EligibleWorkspace> {
@@ -917,12 +979,8 @@ impl TryFrom<WorkspaceResponse> for Vec<EligibleWorkspace> {
                 {
                     return Err(Failure::InvalidResponse);
                 }
-                let github_organization = entry
-                    .github_organization
-                    .as_ref()
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|_| workspace.kind == WorkspaceKind::Team)
-                    .and_then(github_organization_slug);
+                let github_organization =
+                    workspace_github_organization(&workspace.kind, entry.identities);
                 Ok(EligibleWorkspace {
                     workspace,
                     membership_generation: entry.membership_generation,

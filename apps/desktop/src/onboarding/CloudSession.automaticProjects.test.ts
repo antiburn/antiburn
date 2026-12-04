@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vitest"
 import type { CloudOngoingPort, DesktopCloudProjectGroup } from "../lib/cloud"
 import { CloudSession } from "./CloudSession"
+import { projectPagesByPort } from "./cloudProjectPages"
 import {
   cloudProjectFixture,
   ongoingStatus,
@@ -119,6 +120,48 @@ it.each([null, "2"])(
   },
 )
 
+it("records the empty first page's policy and restarts when the retry changes policy", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const cached = projectGroup()
+  const replacement = projectGroup({ id: "replacement" })
+  ongoing.groups.mockResolvedValue({ ...projectPage([cached]), policyGeneration: "1" })
+  const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() =>
+      expect(session.getSnapshot().projects?.groups).toMatchObject([
+        { id: cached.id, captureSupported: true },
+      ]),
+    )
+    ongoing.groups.mockClear()
+    let recordedGeneration: string | null | undefined
+    ongoing.groups
+      .mockResolvedValueOnce({
+        ...projectPage([]),
+        partial: true,
+        retrySamePage: true,
+        policyGeneration: "2",
+      })
+      .mockImplementationOnce(async () => {
+        recordedGeneration = projectPagesByPort
+          .get(port)
+          ?.pages.pages.get("null")?.policyGeneration
+        return { ...projectPage([cached]), policyGeneration: "3" }
+      })
+      .mockResolvedValue({ ...projectPage([replacement]), policyGeneration: "3" })
+
+    await session.loadProjects()
+    expect(recordedGeneration).toBe("2")
+    expect(ongoing.groups.mock.calls.map(([, cursor]) => cursor)).toEqual([null, null, null])
+    expect(session.getSnapshot().projects?.groups).toMatchObject([
+      { id: replacement.id, captureSupported: true },
+    ])
+    expect(ongoing.enable).not.toHaveBeenCalled()
+  } finally {
+    stop()
+  }
+})
+
 it("keeps Settings choices unselected when the port supports onboarding previews", async () => {
   const { port, ongoing } = cloudProjectFixture()
   const group = projectGroup({ githubOrganization: "example-org" })
@@ -131,7 +174,7 @@ it("keeps Settings choices unselected when the port supports onboarding previews
       id: "example-team",
       name: "Example Team",
       kind: "team" as const,
-      githubOrganization: "example-org",
+      githubOrganization: { subject: "42", login: "example-org" },
     },
   ])
   ongoing.groups.mockResolvedValue(page)
@@ -156,6 +199,14 @@ it("keeps Settings choices unselected when the port supports onboarding previews
 it("keeps Team suggestions until a folder check is complete", async () => {
   const { port, ongoing } = cloudProjectFixture()
   const group = projectGroup({ githubOrganization: "example-org" })
+  const otherPath = "/Example/Other"
+  const other = projectGroup({
+    id: "other",
+    label: "Other",
+    path: otherPath,
+    folderPaths: [otherPath],
+    projects: [{ ...group.projects[0]!, projectPath: otherPath }],
+  })
   const page = projectPage([group])
   port.ongoing!.previewGroups = vi.fn(async () => page)
   port.workspaces = vi.fn(async () => [
@@ -164,7 +215,7 @@ it("keeps Team suggestions until a folder check is complete", async () => {
       id: "example-team",
       name: "Example Team",
       kind: "team" as const,
-      githubOrganization: "example-org",
+      githubOrganization: { subject: "42", login: "example-org" },
     },
   ])
   ongoing.groups.mockResolvedValue(page)
@@ -175,7 +226,7 @@ it("keeps Team suggestions until a folder check is complete", async () => {
       expect(session.getSnapshot().projects?.suggestedProjectIds).toEqual(new Set([group.id])),
     )
     const missing = projectPage([])
-    ongoing.groups.mockResolvedValue({ ...missing, partial: true })
+    ongoing.groups.mockResolvedValue({ ...projectPage([other]), partial: true })
     await session.loadProjects()
     expect(session.getSnapshot().projects).toMatchObject({
       partial: true,
@@ -183,13 +234,24 @@ it("keeps Team suggestions until a folder check is complete", async () => {
       choices: { [group.id]: true },
       targets: { [group.id]: "example-team" },
     })
+    session.selectProject(other.id, true, "synthetic-personal")
+    expect(session.getSnapshot().projects?.targets?.[group.id]).toBe("example-team")
+    await session.startSync()
+    expect(ongoing.enable).not.toHaveBeenCalled()
+    session.selectProject(other.id, false)
 
     ongoing.groups.mockResolvedValue(projectPage([{ ...group, groupingComplete: false }]))
     await session.loadProjects()
     expect(session.getSnapshot().projects).toMatchObject({
       partial: false,
       hasMore: false,
-      groups: [{ id: group.id, discoveryStale: true, confirmationPending: true }],
+      groups: expect.arrayContaining([
+        expect.objectContaining({
+          id: group.id,
+          discoveryStale: true,
+          confirmationPending: true,
+        }),
+      ]),
       suggestedProjectIds: new Set([group.id]),
       choices: { [group.id]: true },
       targets: { [group.id]: "example-team" },
