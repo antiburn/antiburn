@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, expect, it } from "vitest"
-import { changeFolderWithFocus, restoreFocusAfterFolderActionRemoval } from "./cloudFolderFocus"
+import {
+  changeFolderWithFocus,
+  restoreFocusAfterFolderControlRemoval,
+} from "./cloudFolderFocus"
 
 let root: HTMLDivElement
 let trigger: HTMLButtonElement
@@ -87,7 +90,7 @@ it("prefers the destination picker over earlier retry and switch controls", asyn
   folders.append(row)
   trigger.focus()
 
-  restoreFocusAfterFolderActionRemoval(trigger)?.()
+  restoreFocusAfterFolderControlRemoval(trigger)?.()
   trigger.remove()
   await Promise.resolve()
 

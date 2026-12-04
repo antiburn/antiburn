@@ -1611,11 +1611,27 @@ it.each([
   expect(start).toBeEnabled()
 })
 
-it("leaves a missing row visible without counting it as found", async () => {
-  const { archive, destination, finishRecheck, listing, openStudio, recheck, start } =
-    await prepareFolderRecheck()
+it.each([
+  ["moves focus to another destination", false],
+  ["keeps focus on the active footer button", true],
+] as const)("leaves a missing row visible and %s", async (_, focusFooter) => {
+  const {
+    archive,
+    archiveDestination,
+    destination,
+    finishRecheck,
+    listing,
+    openStudio,
+    recheck,
+    start,
+  } = await prepareFolderRecheck()
   await recheck()
+  expect(destination).toHaveFocus()
+  const footer = screen.getByRole("button", { name: "Continue locally" })
+  if (focusFooter) footer.focus()
   await finishRecheck({ ...listing, groups: [archive] })
+
+  expect(focusFooter ? footer : archiveDestination).toHaveFocus()
 
   expect(screen.getByText("Folder unavailable for sync")).toBeVisible()
   expect(screen.getByText("1 found", { exact: true })).toBeVisible()

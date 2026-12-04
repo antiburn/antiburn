@@ -1406,6 +1406,28 @@ test("folder recheck keeps the destination usable with a mouse and keyboard", as
   await expect(start).toBeEnabled()
 })
 
+test("folder recheck moves focus when its destination picker disappears", async ({ page }) => {
+  await openCloud(
+    page,
+    "native-preview&pausedFolderCheck=1&recheckFolderId=Studio&reverseFolderFocus=1",
+  )
+  const recheck = page.getByRole("button", { name: "Check more folders" })
+  await expect(recheck).toBeEnabled()
+  const destination = page.getByRole("combobox", { name: /Sync destination for Studio/ })
+  const fallback = page.getByRole("combobox", { name: /Sync destination for Website/ })
+  await destination.selectOption({ label: "Personal" })
+  await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:recheck-folders")))
+  await recheck.click()
+  await expect(page.getByText("Checking folder details…")).toBeVisible()
+  await destination.focus()
+  await expect(destination).toBeFocused()
+
+  await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:finish-folders")))
+  await expect(page.getByText("Folder unavailable for sync")).toBeVisible()
+  await expect(destination).toHaveCount(0)
+  await expect(fallback).toBeFocused()
+})
+
 for (const theme of ["light", "dark"] as const) {
   test(`local tool setup settles live without claiming vendor readiness in ${theme}`, async ({
     page,

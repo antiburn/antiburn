@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react"
+import { useCallback, useState, type Ref } from "react"
 import {
   Check,
   ChevronDown,
@@ -21,7 +21,7 @@ import {
 } from "../lib/cloud"
 
 import { detectPlatform } from "../lib/platform"
-import { restoreFocusAfterFolderActionRemoval } from "./cloudFolderFocus"
+import { restoreFocusAfterFolderControlRemoval } from "./cloudFolderFocus"
 
 const chooseWorkspace = ":choose-workspace"
 
@@ -213,6 +213,7 @@ export function CloudFolderSyncControl({
   disableWorkspaceOptions = false,
   disableOffOption = false,
   selectedWorkspaceLabel,
+  pickerRef,
   onSelect,
 }: {
   label: string
@@ -238,6 +239,7 @@ export function CloudFolderSyncControl({
   /** A staged removal also needs a verified folder before it can be saved. */
   disableOffOption?: boolean
   selectedWorkspaceLabel?: string | undefined
+  pickerRef?: Ref<HTMLSelectElement>
   onSelect: (selected: boolean, destination?: string) => void
 }) {
   const unavailableChoice =
@@ -281,6 +283,7 @@ export function CloudFolderSyncControl({
     const selectedLabel = options.find(({ id }) => id === value)?.label
     const picker = (
       <select
+        ref={pickerRef}
         aria-label={label}
         aria-describedby={descriptionId}
         title={selectedLabel}
@@ -509,7 +512,7 @@ export function CloudProjectFolders({
     >
       <div
         id={id}
-        tabIndex={id ? -1 : undefined}
+        tabIndex={-1}
         role="group"
         aria-label="Cloud project folders"
         data-cloud-folder-rows
@@ -591,6 +594,7 @@ export function CloudProjectFolders({
                       }
                       showSelectedWorkspaceLabel
                       forceWorkspacePicker
+                      pickerRef={restoreFocusAfterFolderControlRemoval}
                       needsWorkspaceChoice={showPicker && selected && !target}
                       onSelect={(enabled, workspace) => onSelect(group.id, enabled, workspace)}
                     />
@@ -642,7 +646,7 @@ function CloudFolderPath({
     <span className="min-w-0">
       <button
         type="button"
-        ref={restoreFocusAfterFolderActionRemoval}
+        ref={restoreFocusAfterFolderControlRemoval}
         aria-label={`${label} – ${displayPath}`}
         title={`${label} · ${path}`}
         className="cloud-folder-path block! min-h-0! max-w-full truncate rounded-control! p-0! text-left hover:text-onboarding-ink focus-visible:text-onboarding-ink"

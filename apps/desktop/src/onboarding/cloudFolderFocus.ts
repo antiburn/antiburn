@@ -13,8 +13,8 @@ function folderFocusTarget(row: Element | null | undefined, fallback: HTMLElemen
   )
 }
 
-/** Restore focus after a recheck removes the focused folder path button. */
-export function restoreFocusAfterFolderActionRemoval(trigger: HTMLButtonElement | null) {
+/** Restore focus after a recheck removes the focused folder control. */
+export function restoreFocusAfterFolderControlRemoval(trigger: HTMLElement | null) {
   if (!trigger) return
   return () => {
     const doc = trigger.ownerDocument
@@ -24,7 +24,8 @@ export function restoreFocusAfterFolderActionRemoval(trigger: HTMLButtonElement 
     if (!list) return
     queueMicrotask(() => {
       if (trigger.isConnected || !list.isConnected || doc.activeElement !== doc.body) return
-      folderFocusTarget(row, list)?.focus({ preventScroll: true })
+      const fallback = list.querySelector<HTMLElement>(destinationPicker) ?? list
+      folderFocusTarget(row, fallback)?.focus({ preventScroll: true })
     })
   }
 }
