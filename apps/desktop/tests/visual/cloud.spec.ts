@@ -1332,6 +1332,7 @@ test("onboarding keeps a known folder destination visible during continuation", 
   })
   await destination.selectOption({ label: "Personal" })
   await expect(destination.locator("option:checked")).toHaveText("Personal")
+  await expect(page.getByRole("button", { name: "Start syncing" })).toBeEnabled()
   await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:finish-folders")))
   await expect(destination).toBeEnabled()
   await expect(destination.locator("option:checked")).toHaveText("Personal")
@@ -1363,6 +1364,113 @@ for (const theme of ["light", "dark"] as const) {
       path: testInfo.outputPath(`onboarding-folder-check-paused-${theme}.png`),
       animations: "disabled",
     })
+  })
+}
+
+test("folder recheck keeps the destination usable with a mouse and keyboard", async ({
+  page,
+}) => {
+  const folder = "Studio"
+  await openCloud(page, `native-preview&pausedFolderCheck=1&recheckFolderId=${folder}`, "dark")
+  const checkMore = page.getByRole("button", { name: "Check more folders" })
+  await expect(checkMore).toBeEnabled()
+  const destinations = page.getByRole("combobox", { name: /Sync destination for/ })
+  await expect(destinations.first()).toHaveAccessibleName(/Sync destination for Studio/)
+  const row = page.locator(`[data-cloud-folder="${folder}"]`)
+  const destination = row.getByRole("combobox")
+  await destination.selectOption({ label: "Personal" })
+  await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:recheck-folders")))
+  const openFolder = row.getByRole("button", { name: /^Show in / })
+  await expect(openFolder).toBeVisible()
+  await checkMore.click()
+  await expect(page.getByText("Checking folder details…")).toBeVisible()
+  await expect(openFolder).toHaveCount(0)
+  await destination.click()
+  await expect(destination).toBeFocused()
+  await page.keyboard.press("Escape")
+  await page.keyboard.press("Tab")
+  await expect(destination).not.toBeFocused()
+  await page.keyboard.press("Shift+Tab")
+  await expect(destination).toBeFocused()
+  await destination.selectOption({ label: "Design Studio" })
+  await expect(destination.locator("option:checked")).toHaveText("Design Studio")
+  const start = page.getByRole("button", { name: "Start syncing" })
+  await expect(start).toBeDisabled()
+  const otherDestination = page.getByRole("combobox", { name: /Sync destination for Website/ })
+  await otherDestination.focus()
+  await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:finish-folders")))
+  await expect(page.getByText("Checking folder details…")).toHaveCount(0)
+  await expect(destinations.first()).toHaveAccessibleName(/Sync destination for Studio/)
+  await expect(otherDestination).toBeFocused()
+  await expect(destination.locator("option:checked")).toHaveText("Design Studio")
+  await expect(start).toBeEnabled()
+})
+
+for (const control of ["destination picker", "worktree count"] as const) {
+  test(`folder recheck moves focus when its ${control} disappears`, async ({ page }) => {
+    await openCloud(
+      page,
+      "native-preview&pausedFolderCheck=1&recheckFolderId=Studio&reverseFolderFocus=1",
+    )
+    const recheck = page.getByRole("button", { name: "Check more folders" })
+    await expect(recheck).toBeEnabled()
+    const destination = page.getByRole("combobox", { name: /Sync destination for Studio/ })
+    const fallback = page.getByRole("combobox", { name: /Sync destination for Website/ })
+    await destination.selectOption({ label: "Personal" })
+    await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:recheck-folders")))
+    await recheck.click()
+    await expect(page.getByText("Checking folder details…")).toBeVisible()
+    const trigger =
+      control === "destination picker"
+        ? destination
+        : page.locator('[data-cloud-folder="Studio"]').getByText("1 worktree", { exact: true })
+    await trigger.focus()
+    await expect(trigger).toBeFocused()
+
+    await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:finish-folders")))
+    await expect(page.getByText("Folder unavailable for sync")).toBeVisible()
+    await expect(trigger).toHaveCount(0)
+    await expect(fallback).toBeFocused()
+  })
+}
+
+for (const [width, scale] of [
+  [480, 100],
+  [480, 150],
+] as const) {
+  test(`folder recheck status wraps beside the destination at ${width}px and ${scale}% scale`, async ({
+    page,
+  }) => {
+    await openCloud(
+      page,
+      "native-preview&pausedFolderCheck=1&recheckFolderId=Studio&recheckAddsWorktree=1",
+      "light",
+      scale,
+    )
+    await page.setViewportSize({ width, height: 780 })
+    const recheck = page.getByRole("button", { name: "Check more folders" })
+    await expect(recheck).toBeEnabled()
+    const destination = page.getByRole("combobox", { name: /Sync destination for Studio/ })
+    await destination.selectOption({ label: "Personal" })
+    await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:recheck-folders")))
+    await recheck.click()
+    await expect(page.getByText("Checking folder details…")).toBeVisible()
+    await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:finish-folders")))
+    const status = page.getByText("Folder changed. Choose a destination again.", {
+      exact: true,
+    })
+    await expect(status).toBeVisible()
+    await expect(destination).toBeEnabled()
+    await expect(destination).toHaveValue("")
+
+    const lines = await status.evaluate((element) => {
+      const range = document.createRange()
+      range.selectNodeContents(element)
+      return Array.from(range.getClientRects(), ({ right }) => right)
+    })
+    const picker = (await destination.boundingBox())!
+    expect(lines.length).toBeGreaterThan(1)
+    expect(Math.max(...lines)).toBeLessThanOrEqual(picker.x)
   })
 }
 

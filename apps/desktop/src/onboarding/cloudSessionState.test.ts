@@ -4,11 +4,19 @@ import {
   expectedFolderRoute,
   folderRouteConfirmed,
   hasSavedProjectPermission,
+  projectConfirmationFields,
   projectConfirmationKey,
+  projectConfirmationMayBeIncomplete,
   projectSelectionKey,
+  projectSyncChoices,
   projectViewGroups,
 } from "./cloudSessionState"
-import { ongoingStatus, projectGroup } from "./__tests__/cloudProjectFixtures"
+import { CloudSession } from "./CloudSession"
+import {
+  cloudProjectFixture,
+  ongoingStatus,
+  projectGroup,
+} from "./__tests__/cloudProjectFixtures"
 
 it("keeps repository approval valid when only displayed worktrees change", () => {
   const group = projectGroup({ repositoryWide: true })
@@ -33,6 +41,63 @@ it("keeps repository approval valid when only displayed worktrees change", () =>
   expect(
     projectSelectionKey(projectViewGroups([refreshed], []), {}, newAnchor, {}, []),
   ).not.toBe(startKey)
+})
+
+it("compares partial folder proof without treating a new primary path as a broader scope", () => {
+  const group = projectGroup()
+  const worktree = group.projects[1]!
+  const previous = projectConfirmationFields(group, group.projects)
+  const partial = projectConfirmationFields(
+    { ...group, path: worktree.projectPath, folderPaths: [worktree.projectPath] },
+    [worktree],
+  )
+
+  expect(projectConfirmationMayBeIncomplete(partial, previous)).toBe(true)
+  expect(
+    projectConfirmationMayBeIncomplete({ ...previous, path: worktree.projectPath }, previous),
+  ).toBe(false)
+})
+
+it.each([
+  ["fewer selections", { selections: ["initial"] }, true],
+  ["a new selection", { selections: ["initial", "added"] }, false],
+  ["an extra folder", { folderPaths: ["/Example/Studio", "/Example/Other"] }, false],
+  ["a different project", { id: "different" }, false],
+] as const)("checks partial proof with %s", (_, patch, expected) => {
+  const previous = {
+    ...projectConfirmationFields(projectGroup(), []),
+    folderPaths: ["/Example/Studio"],
+    selections: ["initial", "worktree"],
+  }
+  expect(projectConfirmationMayBeIncomplete({ ...previous, ...patch }, previous)).toBe(expected)
+})
+
+it("excludes a pending confirmation from Start even if the row is otherwise verified", () => {
+  const { port } = cloudProjectFixture()
+  const snapshot = new CloudSession(port).getSnapshot()
+  const group = projectGroup()
+  const selection = group.projects[0]!
+  const [view] = projectViewGroups(
+    [group],
+    [{ sourceKind: selection.sourceKind, path: selection.sourcePath }],
+  )
+  const verified = { ...view!, id: "verified" }
+  const projects = {
+    groups: [{ ...view!, confirmationPending: true }, verified],
+    choices: { [group.id]: true, [verified.id]: true },
+    loaded: true,
+    loading: false,
+    partial: false,
+    hasMore: false,
+    needsChoiceReview: false,
+    error: null,
+    selectionKey: "",
+  }
+
+  expect(view).toMatchObject({ captureSupported: true, discoveryStale: false })
+  expect(
+    projectSyncChoices({ ...snapshot, projects }, {}, false, () => false).choicesForStart,
+  ).toEqual({ [group.id]: false, [verified.id]: true })
 })
 
 it("does not treat a matching checkout path as approved repository scope", () => {
