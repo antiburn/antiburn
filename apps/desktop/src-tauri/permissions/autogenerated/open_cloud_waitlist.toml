@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-open-cloud-waitlist"
+description = "Enables the open_cloud_waitlist command without any pre-configured scope."
+commands.allow = ["open_cloud_waitlist"]
+
+[[permission]]
+identifier = "deny-open-cloud-waitlist"
+description = "Denies the open_cloud_waitlist command without any pre-configured scope."
+commands.deny = ["open_cloud_waitlist"]

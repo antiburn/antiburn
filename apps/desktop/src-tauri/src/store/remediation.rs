@@ -8,8 +8,6 @@ use super::{
     Store, check_preferences_snapshot_in, enabled_checks_in,
 };
 
-mod history_progress;
-
 const MAX_JSON_BYTES: usize = 32_768;
 const MAX_AGGREGATE_WINS: usize = 1_000;
 const MAX_PASSIVE_ENROLLMENTS_PER_PUBLICATION: usize = 100;

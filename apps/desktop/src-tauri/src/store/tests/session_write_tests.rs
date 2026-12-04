@@ -145,12 +145,19 @@ fn retention_preserves_physical_bindings_for_surviving_sessions() {
         ));
     }
     let pending = source_guard(&store, &recent, "sqlite:/one/opencode.db");
+    let pending_expired = source_guard(&store, &expired, "sqlite:/one/opencode.db");
     let epoch = store.capture_destructive_write_epoch();
 
     assert_eq!(store.apply_session_retention(NOW).unwrap().0, 1);
     assert_ne!(store.capture_destructive_write_epoch(), epoch);
     assert_eq!(
         store.delete_session_if_current(&pending).unwrap(),
+        SessionCommitOutcome::Rejected(SessionCommitRejection::GlobalFenceChanged)
+    );
+    assert_eq!(
+        store
+            .upsert_session_if_current(&pending_expired, &expired, &[])
+            .unwrap(),
         SessionCommitOutcome::Rejected(SessionCommitRejection::GlobalFenceChanged)
     );
     assert!(store.session(&expired.key).unwrap().is_none());

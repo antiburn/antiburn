@@ -688,11 +688,6 @@ pub(crate) fn apply_session_retention_in(
     retention_days: i32,
     now_epoch: i64,
 ) -> Result<usize> {
-    if retention_days == RETAIN_SESSION_DATA_FOREVER {
-        Store::apply_provider_usage_retention_in(connection, retention_days, now_epoch)?;
-        return Ok(0);
-    }
-
     let cutoff = now_epoch.saturating_sub(i64::from(retention_days).saturating_mul(86_400));
     let mut statement = connection.prepare(
         "SELECT environment_key, agent, session_id
@@ -725,7 +720,6 @@ pub(crate) fn apply_session_retention_in(
         reconcile_project_deferrals(connection)?;
     }
     Store::prune_burn_check_candidate_payloads_in(connection, cutoff)?;
-    Store::apply_provider_usage_retention_in(connection, retention_days, now_epoch)?;
     Ok(removed)
 }
 

@@ -77,6 +77,8 @@ pub enum EventName {
     /// A Settings pane became visible.
     #[cfg(feature = "analytics")]
     SettingsPaneViewed,
+    /// The Settings action handed off the public Cloud waitlist to the browser.
+    CloudWaitlistOpened,
     /// A visible surface presented a terminal or timed-out data state.
     #[cfg(feature = "analytics")]
     SurfaceStateObserved,
@@ -216,6 +218,7 @@ pub const EVERY_EVENT: &[EventName] = &[
     EventName::ClaudeLoginObserved,
     EventName::SurfaceViewed,
     EventName::SettingsPaneViewed,
+    EventName::CloudWaitlistOpened,
     EventName::SurfaceStateObserved,
     EventName::LiveUsageStateObserved,
     EventName::UsageObserved,
@@ -279,6 +282,7 @@ impl EventName {
             EventName::ClaudeLoginObserved => "antiburn.claude_login_observed",
             EventName::SurfaceViewed => "antiburn.surface_viewed",
             EventName::SettingsPaneViewed => "antiburn.settings_pane_viewed",
+            EventName::CloudWaitlistOpened => "antiburn.cloud_waitlist_opened",
             EventName::SurfaceStateObserved => "antiburn.surface_state_observed",
             EventName::LiveUsageStateObserved => "antiburn.live_usage_state_observed",
             EventName::UsageObserved => "antiburn.usage_observed",
@@ -336,6 +340,7 @@ impl EventName {
             | EventName::SessionMetricSelected
             | EventName::BurnCheckReminderCompleted
             | EventName::SettingsPaneViewed
+            | EventName::CloudWaitlistOpened
             | EventName::BurnCheckAutoFixReviewed
             | EventName::BurnCheckAutoFixConfirmed
             | EventName::BurnCheckPromptPrepared

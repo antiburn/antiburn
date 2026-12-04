@@ -62,7 +62,7 @@ export function PrivacyPane({ settings, update, loaded, info }: PrivacyPaneProps
    */
   const handleClear = useCallback(async () => {
     const proceed = await confirm(
-      "This removes all sessions, analysis, evidence, and scan records saved on this computer. Original transcript files are unchanged. Available local transcripts can be rediscovered on a later scan.",
+      "This removes all sessions, analysis, evidence, and scan records saved on this computer. Original transcript files are unchanged. A later scan can rediscover sessions active in the last 30 days if their transcripts are available.",
       { title: "Clear the local index?", kind: "warning", okLabel: "Clear index" },
     )
     if (!proceed) return
@@ -145,11 +145,9 @@ export function PrivacyPane({ settings, update, loaded, info }: PrivacyPaneProps
             inputs contain descriptions, not full bodies; selected tool results can still
             contain file text.
           </Disclosure>
-          <Disclosure label="You control how long history stays">
-            antiburn keeps indexed session data for the period you select below. The default is
-            forever, which can preserve history after a provider&rsquo;s 30-day retention
-            window. Shorter periods keep the local index lighter. The agents&rsquo; own source
-            files are left exactly where they are.
+          <Disclosure label="Session data stays for 30 days">
+            antiburn keeps saved sessions and analysis for 30 days after their last activity.
+            Your agents&rsquo; original transcripts stay on disk.
           </Disclosure>
           <Disclosure label="When your work can leave this machine">
             There is no antiburn account, and nothing of ours you have to reach for the app to
@@ -387,7 +385,7 @@ export function PrivacyPane({ settings, update, loaded, info }: PrivacyPaneProps
         <Card>
           <SettingsRow
             searchId="clearIndex"
-            description="Remove all saved sessions, analysis, evidence, and scan records from this computer. Original transcripts are unchanged. Available local transcripts can be rediscovered. Preferences, scan folders, and repository choices are kept."
+            description="Remove all saved sessions, analysis, evidence, and scan records from this computer. Original transcripts stay on disk. A later scan can rediscover sessions active in the last 30 days if their transcripts are available. Preferences, scan folders, and repository choices are kept."
             trailing={
               <PushButton
                 onClick={() => void handleClear()}

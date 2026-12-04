@@ -336,10 +336,8 @@ pub struct ScanStatus {
     /// The read stage's repository gate outcome. `None` until a pass has
     /// completed that stage at least once.
     pub gate: Option<ReadGateCounts>,
-    /// Progress of the dedicated historical pass, under the current
-    /// retention. `None` only before the first status computation; once set,
-    /// it stays `Some` for the rest of the run.
-    pub history: Option<ScanHistoryProgress>,
+    /// The retired historical scan always reports null for older callers.
+    pub history: Option<()>,
 }
 
 /// The stage a pass has reached. [`Self::Idle`] is the state before any pass
@@ -426,42 +424,6 @@ pub struct ReadGateCounts {
     pub excluded: usize,
     /// The working directory is missing, or could not be read.
     pub unreadable: usize,
-}
-
-/// Progress of the dedicated historical pass, which widens discovery past
-/// [`crate::store::model::CURRENT_WINDOW_DAYS`] up to the retention limit.
-///
-/// `total` and `completed` count indexed sessions whose last activity is
-/// older than the current window: `total` is how many the historical pass
-/// has found so far, `completed` is how many of those have settled evidence
-/// (ready, failed, or unsupported).
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ScanHistoryProgress {
-    pub state: ScanHistoryState,
-    pub completed: usize,
-    pub total: usize,
-    /// True while the historical pass itself runs its discovery or describe
-    /// phase. False while only the worker reads the sessions it found.
-    pub pass_running: bool,
-}
-
-/// One state in [`ScanHistoryProgress`]. See each variant for what a reader
-/// should take it to mean.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ScanHistoryState {
-    /// The current retention keeps only the current window: there is no
-    /// older history to find.
-    None,
-    /// History is not done yet, and the pass has not started — it is
-    /// waiting for the current work to finish first.
-    Pending,
-    /// The historical pass is discovering or reading, or its sessions still
-    /// wait for analysis.
-    Running,
-    /// Complete for the current retention.
-    Done,
 }
 
 /* -------------------------------------------------------------------------

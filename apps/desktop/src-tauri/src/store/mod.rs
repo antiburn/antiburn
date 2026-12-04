@@ -109,21 +109,20 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, named_params, params, p
 
 use crate::dto::{BurnCheckSnoozePayload, DeferredPermissionDir};
 pub use onboarding::{OnboardingState, PromotionReadiness};
+#[cfg(test)]
 pub(crate) use session_persistence::apply_session_retention_in;
 use session_persistence::*;
 pub use session_persistence::{FencedTurnRowStore, HygieneSummaryRow, iso_from_epoch, now_rfc3339};
-use settings::read_settings;
 
 pub use model::{
     ActiveCursor, AnalysisRecord, AppSettings, DisabledAgents, DiskSpaceDisplay, EvidenceClaim,
     EvidenceCompletion, EvidenceFailure, EvidenceRow, EvidenceStatus, HiddenMeters, Incarnation,
     MAX_ACTIVITY_DAYS, MILESTONE_OPTIONS, MIN_ACTIVITY_DAYS, Milestones, NudgePlacement,
-    OwningSession, Presence, ProjectionRevisions, PublishedEvidence, PublishedModel,
-    RETAIN_SESSION_DATA_FOREVER, RelationKind, RelationRecord, Remediation,
-    RemediationEvidenceGuard, RemediationRecord, RemediationResult, RemediationState,
-    RepositoryRecord, Revision, SessionActivityKey, SessionBadgeMetric, SessionKey, SessionRecord,
-    SidebarUsagePatch, SourcePublishMode, SourcePublishOutcome, SourceVersionState,
-    ThemePreference, UsageEvidenceRecord, WorkingWeek,
+    OwningSession, Presence, ProjectionRevisions, PublishedEvidence, PublishedModel, RelationKind,
+    RelationRecord, Remediation, RemediationEvidenceGuard, RemediationRecord, RemediationResult,
+    RemediationState, RepositoryRecord, Revision, SessionActivityKey, SessionBadgeMetric,
+    SessionKey, SessionRecord, SidebarUsagePatch, SourcePublishMode, SourcePublishOutcome,
+    SourceVersionState, ThemePreference, UsageEvidenceRecord, WorkingWeek,
 };
 pub(crate) use remediation::{
     PassiveRemediation, RemediationContribution, RemediationDisplaySnapshot,
@@ -1056,16 +1055,17 @@ impl Store {
         Ok(secret)
     }
 
-    /// Apply the stored session-data retention policy.
+    /// Expire local sessions and apply the separate provider usage policy.
     ///
     /// Returns how many sessions it removed and the revision after the
     /// commit. Every removed row is absent at that revision.
     pub fn apply_session_retention(&self, now_epoch: i64) -> Result<(usize, Revision)> {
         let mut connection = self.lock();
         let tx = connection.transaction()?;
-        let settings = read_settings(&tx)?;
         let removed =
-            apply_session_retention_in(&tx, settings.session_data_retention_days, now_epoch)?;
+            apply_session_retention_in(&tx, model::SESSION_DATA_RETENTION_DAYS_30, now_epoch)?;
+        let usage_retention = provider_usage_history::provider_usage_retention_days(&tx)?;
+        Self::apply_provider_usage_retention_in(&tx, usage_retention, now_epoch)?;
         let surviving_keys = if removed > 0 {
             let mut statement =
                 tx.prepare("SELECT environment_key, agent, session_id FROM session")?;

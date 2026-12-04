@@ -57,7 +57,7 @@ function emit(name: string, payload: unknown) {
 const SETTINGS = {
   theme: "system" as const,
   activityWindowDays: 7,
-  sessionDataRetentionDays: -1,
+  sessionDataRetentionDays: 30,
   launchAtLogin: false,
   trayIconVisible: true,
   dockIconVisible: true,
@@ -669,7 +669,7 @@ describe("SettingsView", () => {
     await waitFor(() => expect(confirmDialog).toHaveBeenCalledTimes(1))
     const [message] = confirmDialog.mock.calls[0] as [string]
     expect(message).toMatch(/original transcript files are unchanged/i)
-    expect(message).toMatch(/local transcripts can be rediscovered/i)
+    expect(message).toMatch(/rediscover sessions active in the last 30 days/i)
     expect(message).not.toMatch(/SSH/i)
 
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("clear_local_index"))

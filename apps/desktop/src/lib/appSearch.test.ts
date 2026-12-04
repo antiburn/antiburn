@@ -23,6 +23,16 @@ import {
 } from "./settingsSearchTargets"
 
 describe("static app search", () => {
+  it.each(["retention", "keep session data", "older sessions", "historical scan"])(
+    "routes %s to the Sessions retention row",
+    (query) => {
+      expect(searchApp(query)[0]).toMatchObject({
+        label: "Session retention",
+        target: { kind: "setting", control: "retention" },
+      })
+    },
+  )
+
   it.each([
     "sessionsOverDepth",
     "unusedSkills",

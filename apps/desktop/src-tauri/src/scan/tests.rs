@@ -2188,25 +2188,7 @@ async fn a_second_request_before_the_scheduler_wakes_is_coalesced() {
     assert!(second.is_err(), "only one notify should have been queued");
 }
 
-#[test]
-fn a_historical_scan_replaces_a_pending_automatic_trigger() {
-    let controller = ScanController::default();
-    controller.request(ScanTrigger::SettingsTransition);
-    controller.request(ScanTrigger::HistoricalScan);
-
-    let pending = controller
-        .pending_trigger
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    assert!(
-        matches!(pending.as_ref(), Some(ScanTrigger::HistoricalScan)),
-        "the historical scan must survive, because it is the only trigger that widens discovery \
-         past the current window"
-    );
-}
-
-/// A manual rescan used to have the same priority as a historical scan; now
-/// it coalesces like any other explicit, current-window trigger.
+/// A manual rescan coalesces like any other explicit trigger.
 #[test]
 fn a_manual_rescan_coalesces_like_any_other_trigger() {
     let controller = ScanController::default();
@@ -2256,7 +2238,7 @@ fn source_refreshes_merge_separately_from_one_shot_triggers() {
     controller.request_source_refresh(AgentKind::OpenCode);
     controller.request(ScanTrigger::ManualRescan);
     assert!(matches!(
-        controller.take_pending_trigger().0,
+        controller.take_pending_trigger(),
         Some(ScanTrigger::ManualRescan)
     ));
     assert_eq!(
@@ -2352,7 +2334,7 @@ fn incomplete_source_refresh_requeues_replay_keys_at_the_agent_deadline() {
             &outcome,
             cancelled,
         ));
-        assert!(controller.take_pending_trigger().0.is_none());
+        assert!(controller.take_pending_trigger().is_none());
         let mut queue = controller.source_refreshes();
         assert!(queue.take_due(now).is_empty());
         let expected_keys = if expected {
@@ -2375,13 +2357,6 @@ fn source_refresh_runs_only_the_requested_agent_scope() {
         source_refresh_scope(&BTreeSet::new()),
         PassScope::Agents(agents) if agents.is_empty()
     ));
-    assert!(uses_history_window(&ScanTrigger::SourceRefresh {
-        agents: vec!["opencode"],
-        project_deferral_replays: Arc::default(),
-    }));
-    assert!(!uses_history_window(&ScanTrigger::WatcherAgents {
-        agents: vec!["opencode"],
-    }));
 }
 
 #[test]
@@ -2443,7 +2418,6 @@ fn refreshes_repositories_is_false_only_for_the_tick_and_the_watcher_triggers() 
         ScanTrigger::FolderAccessGranted,
         ScanTrigger::IndexCleared,
         ScanTrigger::ManualRescan,
-        ScanTrigger::HistoricalScan,
     ];
     for trigger in &refreshing {
         assert!(
@@ -3048,7 +3022,7 @@ fn assert_scheduler_source_contract(source: &str) {
         .find("ledger.capture(&scope)")
         .expect("captures at start");
     let run = covered
-        .find("try_run_pass(app, None, trigger, scope, history_dispatch).await?")
+        .find("try_run_pass(app, None, trigger, scope).await?")
         .expect("runs the pass");
     let gate = covered
         .find("if pass_covers(&status) {")
@@ -3066,7 +3040,7 @@ fn assert_scheduler_source_contract(source: &str) {
         .split_once("if !source_refreshes.is_empty() {")
         .unwrap()
         .1
-        .split_once("let (full_trigger, history_dispatch)")
+        .split_once("let full_trigger = controller.take_pending_trigger()")
         .unwrap()
         .0;
     assert!(retry_dispatch.contains("if try_run_pass("));

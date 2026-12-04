@@ -60,7 +60,7 @@ const settings = {
   interfaceScalePercent: 100,
   theme: "system",
   activityWindowDays: 7,
-  sessionDataRetentionDays: -1,
+  sessionDataRetentionDays: 30,
   launchAtLogin: true,
   trayIconVisible: true,
   dockIconVisible: true,

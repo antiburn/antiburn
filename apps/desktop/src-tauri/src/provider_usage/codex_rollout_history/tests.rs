@@ -5,7 +5,7 @@ use rusqlite::params;
 use serde_json::json;
 
 use super::*;
-use crate::store::{AppSettings, RETAIN_SESSION_DATA_FOREVER, SessionKey, SessionRecord};
+use crate::store::{SessionKey, SessionRecord};
 
 const AGENT: &str = "codex";
 
@@ -375,12 +375,7 @@ fn readings_older_than_the_retention_cutoff_are_not_imported() {
     );
     fs::write(&source, format!("{old}\n{recent}\n")).expect("rollout");
     let store = candidate_store(&store_dir, &source, "aged", &account);
-    store
-        .save_settings(&AppSettings {
-            session_data_retention_days: 90,
-            ..AppSettings::default()
-        })
-        .expect("saves a finite retention setting");
+    store.set_internal_value("internal:providerUsageRetentionDays", "90");
 
     let batch = import_rollout_batch(&store, 1_800_000_001).expect("import");
     assert_eq!(
@@ -405,12 +400,6 @@ fn the_forever_setting_imports_a_reading_older_than_90_days() {
     );
     fs::write(&source, format!("{old}\n{recent}\n")).expect("rollout");
     let store = candidate_store(&store_dir, &source, "aged", &account);
-    store
-        .save_settings(&AppSettings {
-            session_data_retention_days: RETAIN_SESSION_DATA_FOREVER,
-            ..AppSettings::default()
-        })
-        .expect("saves the forever setting");
 
     let batch = import_rollout_batch(&store, 1_800_000_001).expect("import");
     assert_eq!(

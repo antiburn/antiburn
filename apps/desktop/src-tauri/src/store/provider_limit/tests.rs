@@ -3,7 +3,7 @@ use std::path::Path;
 use rusqlite::params;
 
 use super::*;
-use crate::store::{RETAIN_SESSION_DATA_FOREVER, SessionRecord};
+use crate::store::{SessionRecord, model::RETAIN_SESSION_DATA_FOREVER};
 
 const PROVIDER: &str = "anthropic";
 const AGENT: &str = "claude-code";

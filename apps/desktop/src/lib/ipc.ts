@@ -67,7 +67,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   interfaceScalePercent: DEFAULT_INTERFACE_SCALE_PERCENT,
   theme: "system",
   activityWindowDays: 7,
-  sessionDataRetentionDays: -1,
+  sessionDataRetentionDays: 30,
   launchAtLogin: true,
   trayIconVisible: true,
   dockIconVisible: true,
@@ -351,6 +351,11 @@ export async function setInterfaceScale(
 export async function openClaudeDesktopLimitsDocs(): Promise<void> {
   if (!hasShell()) return
   await invoke("open_claude_desktop_limits_docs")
+}
+
+/** Open the Antiburn Cloud waitlist in the system browser. */
+export async function openCloudWaitlist(): Promise<void> {
+  await invoke("open_cloud_waitlist")
 }
 
 /** Open the public analytics documentation in the system browser. */
@@ -789,16 +794,6 @@ export async function scanNow(activityWindowDays?: number): Promise<ScanStatus |
   return activityWindowDays === undefined
     ? invoke<ScanStatus>("scan_now")
     : invoke<ScanStatus>("scan_now", { activityWindowDays })
-}
-
-/**
- * Run the dedicated historical pass now (Sessions step > Scanning > Older
- * sessions). Widens discovery past the current window, up to the retention
- * limit, instead of {@link scanNow}'s current-window-only rescan.
- */
-export async function scanHistory(): Promise<ScanStatus | null> {
-  if (!hasShell()) return null
-  return invoke<ScanStatus>("scan_history")
 }
 
 /** What the current or last scan is doing. */

@@ -263,7 +263,7 @@ pub fn run() {
         // never chooses this location; the shell does, and hands it to the
         // engine's state helpers as an explicit argument.
         let data_dir = app.path().app_data_dir()?;
-        let store = tauri::async_runtime::block_on(ssh_cleanup::open_store(data_dir.clone()))?;
+        let store = tauri::async_runtime::block_on(retention::open_store(data_dir.clone()))?;
         app.manage(store);
         app.manage(remediation::RemediationController::new(data_dir.clone()));
         let main_window_state = main_window::MainWindowState::load(&app.state::<store::Store>());

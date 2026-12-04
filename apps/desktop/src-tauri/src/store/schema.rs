@@ -113,7 +113,17 @@ pub const MIGRATIONS: &[&str] = &[
     V95,
     V96,
     V97,
+    V98,
 ];
+
+/// Preserve the legacy provider usage policy before fixing session retention.
+const V98: &str = r#"
+INSERT OR IGNORE INTO setting (key, value)
+SELECT 'internal:providerUsageRetentionDays', value
+FROM setting WHERE key = 'sessionDataRetentionDays';
+
+UPDATE setting SET value = '30' WHERE key = 'sessionDataRetentionDays';
+"#;
 
 const V97: &str = r#"
 ALTER TABLE scan_root ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1));
@@ -2248,8 +2258,7 @@ UPDATE setting
 ///
 /// Routine scans read only the current window. Older rows change only in the
 /// historical pass, so v75 also clears the historical pass's completion
-/// marker, as `scan::history::reset_done` does. The automatic historical pass
-/// then runs again once.
+/// marker. This made the automatic historical pass run again once.
 const V75: &str = r#"
 UPDATE session SET activity_cursor = ''
 WHERE agent = 'claude-code' AND surface = 'cli';

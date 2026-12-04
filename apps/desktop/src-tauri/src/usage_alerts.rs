@@ -345,7 +345,6 @@ fn evidence_ready_for_learning(
     store: &Store,
 ) -> bool {
     scan.first_current_pass_done()
-        && crate::scan::history::discovery_complete(store, scan)
         && !worker.backlog_active()
         && store
             .pending_evidence_count(&crate::agents::evidence_cohort())
@@ -771,9 +770,6 @@ mod tests {
         let worker = crate::insights_worker::WorkerHandle::default();
         assert!(!super::evidence_ready_for_learning(&scan, &worker, &store));
         scan.mark_current_pass_done();
-        assert!(!super::evidence_ready_for_learning(&scan, &worker, &store));
-        let retention_days = store.settings_snapshot().session_data_retention_days;
-        crate::scan::history::mark_done(&store, retention_days);
         assert!(super::evidence_ready_for_learning(&scan, &worker, &store));
         let busy = crate::insights_worker::WorkerHandle::with_active_backlog_for_test(&store);
         assert!(!super::evidence_ready_for_learning(&scan, &busy, &store));
@@ -783,10 +779,6 @@ mod tests {
         assert_ne!(generation, worker.index_generation());
         assert!(!super::evidence_ready_for_learning(&scan, &worker, &store));
 
-        crate::scan::history::reset_done(&store);
-        let mut settings = store.settings().unwrap();
-        settings.session_data_retention_days = crate::store::model::CURRENT_WINDOW_DAYS as i32;
-        store.save_settings(&settings).unwrap();
         scan.mark_current_pass_done();
         assert!(super::evidence_ready_for_learning(&scan, &worker, &store));
     }
