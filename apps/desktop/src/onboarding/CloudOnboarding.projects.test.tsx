@@ -1642,6 +1642,31 @@ it.each([
   expect(start).toBeEnabled()
 })
 
+it("restores focus to the destination when the recheck replaces the session count", async () => {
+  const { destination, finishRecheck, recheck } = await prepareFolderRecheck()
+  const row = destination.closest<HTMLElement>("[data-cloud-folder]")!
+  const sessions = within(row).getByText("12 sessions").closest<HTMLElement>("[tabindex]")!
+  await recheck(sessions)
+
+  expect(sessions).not.toBeInTheDocument()
+  expect(destination).toHaveFocus()
+  await finishRecheck()
+})
+
+it("moves focus to another destination when the completed recheck removes worktree details", async () => {
+  const { archive, archiveDestination, destination, finishRecheck, listing, recheck } =
+    await prepareFolderRecheck()
+  await recheck()
+  const row = destination.closest<HTMLElement>("[data-cloud-folder]")!
+  const worktrees = within(row).getByText("1 worktree")
+  worktrees.focus()
+  expect(worktrees).toHaveFocus()
+  await finishRecheck({ ...listing, groups: [archive] })
+
+  expect(worktrees).not.toBeInTheDocument()
+  expect(archiveDestination).toHaveFocus()
+})
+
 it("drops the old row when a complete read regroups one of its folder paths", async () => {
   const { archive, destination, finishRecheck, listing, recheck, studio } =
     await prepareFolderRecheck()

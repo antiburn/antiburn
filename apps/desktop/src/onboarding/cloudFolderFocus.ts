@@ -1,4 +1,4 @@
-const destinationPicker = 'select:not(:disabled, [aria-disabled="true"])'
+const destinationPicker = 'select:not(:disabled, [aria-disabled="true"]):has(option:enabled)'
 const retryButton = 'button[data-folder-retry]:not(:disabled, [aria-disabled="true"])'
 
 function folderFocusTarget(row: Element | null | undefined, fallback: HTMLElement | null) {
@@ -25,7 +25,8 @@ export function restoreFocusAfterFolderControlRemoval(trigger: HTMLElement | nul
     queueMicrotask(() => {
       if (trigger.isConnected || !list.isConnected || doc.activeElement !== doc.body) return
       const fallback = list.querySelector<HTMLElement>(destinationPicker) ?? list
-      folderFocusTarget(row, fallback)?.focus({ preventScroll: true })
+      const target = folderFocusTarget(row, fallback)
+      target?.focus({ preventScroll: row?.contains(target) ?? false })
     })
   }
 }

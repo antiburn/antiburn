@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it } from "vitest"
+import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import {
   changeFolderWithFocus,
   restoreFocusAfterFolderControlRemoval,
@@ -86,6 +86,7 @@ it("prefers the destination picker over earlier retry and switch controls", asyn
   const toggle = document.createElement("button")
   toggle.setAttribute("role", "switch")
   const picker = document.createElement("select")
+  picker.add(new Option("Personal", "personal"))
   row.append(trigger, retry, toggle, picker)
   folders.append(row)
   trigger.focus()
@@ -95,4 +96,28 @@ it("prefers the destination picker over earlier retry and switch controls", asyn
   await Promise.resolve()
 
   expect(picker).toHaveFocus()
+})
+
+it("skips read-only pickers and scrolls to an editable picker in another row", async () => {
+  folders.dataset.cloudFolderRows = ""
+  const row = document.createElement("div")
+  row.dataset.cloudFolder = "studio"
+  row.append(trigger)
+  const readOnly = document.createElement("select")
+  const saved = new Option("Personal", "personal")
+  saved.disabled = true
+  readOnly.add(saved)
+  const editable = document.createElement("select")
+  editable.add(new Option("Don't sync", ""))
+  const focus = vi.spyOn(editable, "focus")
+  folders.append(row, readOnly, editable)
+  trigger.focus()
+
+  restoreFocusAfterFolderControlRemoval(trigger)?.()
+  trigger.remove()
+  await Promise.resolve()
+
+  expect(readOnly).not.toHaveFocus()
+  expect(editable).toHaveFocus()
+  expect(focus).toHaveBeenCalledWith({ preventScroll: false })
 })

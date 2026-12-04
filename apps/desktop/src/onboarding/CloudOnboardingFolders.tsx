@@ -107,6 +107,7 @@ export function CloudProjectFolderSummary({
   const sessions = (
     <span
       className="cloud-folder-count inline-flex shrink-0 items-center gap-1"
+      ref={restoreFocusAfterFolderControlRemoval}
       tabIndex={showCountTooltips && !destinationStatus ? 0 : undefined}
     >
       <MessageSquare size={12} aria-hidden />
@@ -116,6 +117,7 @@ export function CloudProjectFolderSummary({
   const linked = (
     <span
       className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap"
+      ref={restoreFocusAfterFolderControlRemoval}
       tabIndex={showCountTooltips ? 0 : undefined}
     >
       <GitBranch size={12} aria-hidden />
@@ -379,6 +381,7 @@ export function SessionFolderIdentity({
         <span
           className="inline-flex shrink-0 text-label-secondary"
           role="img"
+          ref={restoreFocusAfterFolderControlRemoval}
           aria-label={projectType}
           tabIndex={0}
         >
@@ -409,6 +412,7 @@ export function SessionFolderIdentity({
             >
               <button
                 type="button"
+                ref={restoreFocusAfterFolderControlRemoval}
                 aria-label={`${matchingTeam.name} GitHub organization for ${group.name}`}
                 className="inline-flex h-4.5 min-h-0! max-w-[50%] min-w-0 items-center gap-1! rounded-full! bg-surface-card px-1.5! py-0! type-footnote text-label-secondary hover:text-label focus-visible:text-label"
               >
