@@ -809,21 +809,10 @@ export async function getInsightsBacklog(): Promise<InsightsBacklog | null> {
 }
 
 /**
- * Ask the scan in flight to stop at its next phase boundary.
- *
- * Everything it already found stays indexed: a cancelled pass is a shorter
- * pass, not an undone one.
- */
-export async function cancelScan(): Promise<ScanStatus | null> {
-  if (!hasShell()) return null
-  return invoke<ScanStatus>("cancel_scan")
-}
-
-/**
  * Forget all session data in antiburn's local store, returning how many sessions went.
  *
- * antiburn's own records only. The agents' transcripts are never touched, and a
- * later scan finds all of this again.
+ * Original agent transcripts stay on disk. A later scan can rediscover sessions
+ * active within the retention window.
  */
 export async function clearLocalIndex(): Promise<number> {
   if (!hasShell()) return 0
