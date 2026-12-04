@@ -1,4 +1,4 @@
-import { useCallback, useState, type Ref } from "react"
+import { useCallback, useState, type ReactNode, type Ref } from "react"
 import {
   Check,
   ChevronDown,
@@ -19,25 +19,12 @@ import {
   type CloudProjectGroup,
   type CloudWorkspace,
 } from "../lib/cloud"
+import { matchingCloudTeamForFolder } from "../lib/cloudDestination"
 
 import { detectPlatform } from "../lib/platform"
 import { restoreFocusAfterFolderControlRemoval } from "./cloudFolderFocus"
 
 const chooseWorkspace = ":choose-workspace"
-
-/** Find the one Team workspace that matches the GitHub organization. */
-export function matchingCloudTeam(
-  githubOrganization: string | undefined,
-  workspaces: readonly CloudWorkspace[] | undefined,
-): CloudWorkspace | undefined {
-  if (!githubOrganization) return
-  const organization = githubOrganization.toLowerCase()
-  const matches = workspaces?.filter(
-    (workspace) =>
-      workspace.kind === "team" && workspace.githubOrganization?.toLowerCase() === organization,
-  )
-  return matches?.length === 1 ? matches[0] : undefined
-}
 
 const folderNames = new Intl.Collator(undefined, { sensitivity: "base" })
 
@@ -382,7 +369,7 @@ export function SessionFolderIdentity({
 }) {
   const ProjectIcon = group.isRepository || group.githubOrganization ? FolderGit2 : Folder
   const projectType = ProjectIcon === FolderGit2 ? "Git repository" : "Folder with sessions"
-  const matchingTeam = matchingCloudTeam(group.githubOrganization, workspaces)
+  const matchingTeam = matchingCloudTeamForFolder(group, workspaces)
   return (
     <>
       <Tooltip label={projectType}>
@@ -411,7 +398,7 @@ export function SessionFolderIdentity({
           {matchingTeam && (
             <Tooltip
               label={
-                `This repository is in ${matchingTeam.name}’s GitHub organization.` +
+                `This repository’s GitHub origin matches ${matchingTeam.name}’s organization.` +
                 (autoSelected
                   ? ` We selected ${cloudFolderDestinationLabel(matchingTeam)} for this repository. You can change it before syncing.`
                   : "")
@@ -466,6 +453,8 @@ export function CloudProjectFolders({
   editedDestinations,
   suggestedProjectIds,
   checkingMore = false,
+  folderAccess,
+  emptyState,
   onCheckingMoreVisibility,
   id,
   onOpenFolder,
@@ -486,6 +475,9 @@ export function CloudProjectFolders({
   editedDestinations?: ReadonlyMap<string, string | null>
   suggestedProjectIds?: ReadonlySet<string> | undefined
   checkingMore?: boolean
+  folderAccess?: ReactNode
+  /** Override the completed-empty copy while the first check is pending. */
+  emptyState?: ReactNode
   onCheckingMoreVisibility?: (visible: boolean) => void
   /** Focus this list when the last page removes its Load more button. */
   id?: string
@@ -615,11 +607,14 @@ export function CloudProjectFolders({
               </div>
             )
           })
-        ) : (
+        ) : emptyState === undefined ? (
           <p className="cloud-empty type-body text-onboarding-muted">
             No selectable folders found in your available sessions.
           </p>
+        ) : (
+          emptyState
         )}
+        {folderAccess}
       </div>
       {checkingMore && (
         <div className="cloud-folder-loading-row px-4 py-2 type-callout text-onboarding-muted">

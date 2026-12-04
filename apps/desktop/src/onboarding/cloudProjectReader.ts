@@ -6,6 +6,7 @@ import type {
   CloudWorkspace,
 } from "../lib/cloud"
 import { traceEvent } from "../lib/perfTrace"
+import type { ProjectPublishState } from "./cloudProjectDraft"
 import {
   mergeProjectPage,
   nextProjectCursor,
@@ -51,6 +52,7 @@ function waitForRequest<T>(request: Promise<T>, signal: AbortSignal): Promise<T>
 
 interface ProjectReaderObserver extends ProjectScopeObserver {
   readonly automaticPaging: boolean
+  readonly onboarding: boolean
   isActive: () => boolean
   isVisible: () => boolean
   getPages: () => ProjectPages | undefined
@@ -60,13 +62,14 @@ interface ProjectReaderObserver extends ProjectScopeObserver {
   publishGroups: (
     pages: ProjectPages,
     workspaces: readonly CloudWorkspace[] | undefined,
-    state?: "provisional" | "preview" | "refreshing" | "paging" | "paused",
+    state?: ProjectPublishState,
   ) => void
 }
 
 interface IndexedReadProgress {
   scope: string
   policy: string | undefined
+  scanId: string | undefined
   cursor: CloudProjectCursor | null
   counts: Map<string, number>
   contributions: Map<string, string>
@@ -182,10 +185,12 @@ export class CloudProjectReader {
 
   /** Resume unread Settings pages without replacing the first page on return. */
   get hasPendingAutomaticPages() {
+    const { projects } = this.observer.getSnapshot()
     return (
       this.hasUnreadAutomaticPages &&
       this.canUseChoices &&
-      !this.observer.getSnapshot().projects?.refreshError
+      !projects?.refreshError &&
+      !projects?.folderContinuation
     )
   }
 
@@ -373,21 +378,45 @@ export class CloudProjectReader {
     generation: number,
   ) {
     const listingDeadline = performance.now() + folderListingTimeout
-    let loaded = await this.readProjects(more, retryInBackground, listingDeadline)
-    while (
-      loaded &&
-      generation === this.generation &&
-      this.hasPendingAutomaticPages &&
-      this.observer.isActive() &&
-      this.observer.isVisible()
-    ) {
-      if (loaded.retrySamePage) {
-        traceEvent("cloud.folder_page_deferred")
-        const projects = this.observer.getSnapshot().projects!
-        this.observer.publishProjects({ ...projects, refreshError: folderReadError })
-        return
+    const nativeOnboarding = this.observer.onboarding && !!this.port.ongoing?.previewGroups
+    const previous = this.observer.getSnapshot().projects
+    if (nativeOnboarding && (previous?.foregroundElapsed || previous?.folderContinuation))
+      this.observer.publishProjects({
+        ...previous,
+        foregroundElapsed: undefined,
+        folderContinuation: undefined,
+      })
+    const foreground = nativeOnboarding
+      ? setTimeout(() => {
+          const projects = this.observer.getSnapshot().projects
+          if (generation === this.generation && this.observer.isActive() && projects)
+            this.observer.publishProjects({ ...projects, foregroundElapsed: true })
+        }, folderForegroundTimeout)
+      : undefined
+    try {
+      let loaded = await this.readProjects(more, retryInBackground, listingDeadline)
+      while (
+        loaded &&
+        generation === this.generation &&
+        this.hasPendingAutomaticPages &&
+        this.observer.isActive() &&
+        this.observer.isVisible() &&
+        !this.observer.getSnapshot().projects?.foregroundElapsed
+      ) {
+        if (loaded.retrySamePage) {
+          traceEvent("cloud.folder_page_deferred")
+          const projects = this.observer.getSnapshot().projects!
+          this.observer.publishProjects(
+            nativeOnboarding
+              ? { ...projects, folderContinuation: this.nextCursor ? "resume" : "recheck" }
+              : { ...projects, refreshError: folderReadError },
+          )
+          return
+        }
+        loaded = await this.readProjects(true, retryInBackground, listingDeadline)
       }
-      loaded = await this.readProjects(true, retryInBackground, listingDeadline)
+    } finally {
+      clearTimeout(foreground)
     }
   }
 
@@ -402,20 +431,25 @@ export class CloudProjectReader {
     const read = this.port.ongoing?.indexedGroups
     if (!read || this.observer.automaticPaging) return
     const policy = pages.pages.values().next().value?.policyGeneration ?? undefined
+    const scanId = pages.pages.get(JSON.stringify(null))?.nextCursor?.scanId
     const previous = this.indexedReadProgress
     const progress =
-      previous?.scope === scope && previous.policy === policy
+      previous?.scope === scope && previous.policy === policy && previous.scanId === scanId
         ? previous
         : {
             scope,
             policy,
+            scanId,
             cursor: null,
             counts: new Map<string, number>(),
             contributions: new Map<string, string>(),
           }
     this.indexedReadProgress = progress
     let calls = 0
-    while (calls < indexedPageLimit) {
+    while (
+      calls < indexedPageLimit &&
+      !this.observer.getSnapshot().projects?.foregroundElapsed
+    ) {
       const cursor = progress.cursor
       const key = JSON.stringify(cursor)
       const existing = pages.pages.get(key)
@@ -556,9 +590,7 @@ export class CloudProjectReader {
             )
         }
       : undefined
-    const verifyScope =
-      !more ||
-      (this.usesIndexedCounts && !!existing?.refreshError && cloudUploadStatusUnknown(ongoing))
+    const verifyScope = !more || (this.usesIndexedCounts && cloudUploadStatusUnknown(ongoing))
     let scopeVerified = !verifyScope
     let workspaces = existing?.workspaces
     let cursor = more ? (next ?? null) : null
@@ -572,14 +604,18 @@ export class CloudProjectReader {
     let checkedGroupIds = new Set<string>()
     let continueSamePage = false
     const nativeCanContinue = () =>
-      !!port.previewGroups && retrySamePage && observer.isVisible()
+      !!port.previewGroups &&
+      retrySamePage &&
+      observer.isVisible() &&
+      !observer.getSnapshot().projects?.foregroundElapsed
     const foreground = setTimeout(() => {
       if (port.previewGroups) return
       retryDeadline.abort(timeoutError)
       if (!current()) return
       const keepChoices = this.canUseChoices
       const checkedPages = latest ?? previous
-      if (scopeVerified && keepChoices && checkedPages) publish(checkedPages, "paused")
+      if (scopeVerified && keepChoices && checkedPages)
+        publish(checkedPages, "paused-after-error")
       const projects = observer.getSnapshot().projects!
       const message = scopeVerified ? folderReadError : scopeReadError
       const pendingPage = this.folderLane.pending
@@ -597,7 +633,7 @@ export class CloudProjectReader {
     }, folderForegroundTimeout)
     const publish = (
       pages: ProjectPages,
-      phase?: "settled" | "paused" | "paging" | "refreshing",
+      phase?: "settled" | Exclude<ProjectPublishState, "provisional" | "preview">,
     ) => {
       const foregroundExpired = retryDeadline.signal.aborted
       if (scopeVerified) {
@@ -628,7 +664,7 @@ export class CloudProjectReader {
         projectPagesByPort.set(this.port, { binding: scopeKey, pages })
         this.pageScope = scopeKey
         const state =
-          phase === "paused" || phase === "paging" || phase === "refreshing"
+          phase && phase !== "settled"
             ? phase
             : phase === "settled" || foregroundExpired
               ? undefined
@@ -671,7 +707,8 @@ export class CloudProjectReader {
 
         // A new policy can exclude a folder on any earlier page, even when its cursor still matches.
         restartPolicyScan()
-        if (attempt > 0) throw new Error(folderReadError)
+        if (attempt > 0 || observer.getSnapshot().projects?.foregroundElapsed)
+          throw new Error(folderReadError)
       }
     }
     const requestPage = async (admissionSignal: AbortSignal) => {
@@ -710,9 +747,31 @@ export class CloudProjectReader {
           (pageContinuations === 1 &&
             [...verifiedGroupIds].some((id) => !checkedGroupIds.has(id))))
       checkedGroupIds = verifiedGroupIds
-      latest = mergeProjectPage(latest ?? previous, cursor, page)
+      const fallback = latest ?? previous
+      if (
+        page.retrySamePage &&
+        page.partial &&
+        !page.groups.length &&
+        !page.nextCursor &&
+        fallback &&
+        !fallback.next &&
+        fallback.pages.get(JSON.stringify(cursor))?.groups.length
+      ) {
+        // Keep evidence only from a checked page in this scan while the cursor can resume.
+        latest = {
+          ...fallback,
+          partial: true,
+          deferred: cursor,
+          deferredDirs: [...new Set([...fallback.deferredDirs, ...(page.deferredDirs ?? [])])],
+        }
+      } else {
+        latest = mergeProjectPage(fallback, cursor, page)
+      }
       const continuing = continueSamePage && !retrySignal.aborted
-      if (current() && (!more ? latest.groups.length : continuing))
+      if (
+        current() &&
+        (!more ? latest.groups.length || latest.deferredDirs.length : continuing)
+      )
         publish(latest, scopeVerified && retrySamePage ? "paging" : undefined)
       return page
     }
@@ -737,6 +796,7 @@ export class CloudProjectReader {
             },
             onExtendedRetry && (() => onExtendedRetry("folders")),
             (error) => cloudReadScopeMessage(error) === undefined,
+            () => !observer.getSnapshot().projects?.foregroundElapsed,
           )
       ).then(
         () => ({ ok: true as const }),
@@ -752,6 +812,13 @@ export class CloudProjectReader {
         ? this.folderLane.request(() => previewGroups(binding), signal).catch(() => undefined)
         : undefined
       if (verifyScope) {
+        if (observer.onboarding && port.previewGroups) {
+          const projects = observer.getSnapshot().projects!
+          observer.publishProjects({
+            ...projects,
+            retryStage: observer.getSnapshot().cloud.setupError ? "setup" : "workspaces",
+          })
+        }
         const verified = await readCloudProjectScope(
           this.port,
           port,
@@ -782,12 +849,19 @@ export class CloudProjectReader {
         }
         scopeVerified = true
         workspaces = verified
+        const projects = observer.getSnapshot().projects!
+        if (projects.retryStage)
+          observer.publishProjects({ ...projects, retryStage: undefined })
         const display = latest ?? (!existing?.scopeInvalid ? previous : undefined)
         if (display?.groups.length) publish(display)
         if (preview) {
           const early = await preview
           if (!current()) return
-          if (!retrySignal.aborted && early?.groups.length) {
+          if (
+            !retrySignal.aborted &&
+            early &&
+            (early.groups.length || early.deferredDirs?.length)
+          ) {
             const previewPage = mergeProjectPage(undefined, null, early)
             observer.publishGroups(previewPage, workspaces, "preview")
             latest = startProjectScan(previewPage)
@@ -797,7 +871,12 @@ export class CloudProjectReader {
       page ??= readPage()
       const result = await page
       if (!result.ok) {
-        if (!speculative || !cloudReadNeedsVerifiedScope(result.error) || !current())
+        if (
+          !speculative ||
+          !cloudReadNeedsVerifiedScope(result.error) ||
+          !current() ||
+          observer.getSnapshot().projects?.foregroundElapsed
+        )
           throw result.error
         await requestPage(signal)
       }
@@ -852,7 +931,12 @@ export class CloudProjectReader {
           [...latest.pages.values()].some((page) => !page.indexedCountsComplete)
         publish(
           latest,
-          (this.automaticPaging && retrySamePage) || indexIncomplete ? "paused" : "settled",
+          (this.automaticPaging &&
+            (retrySamePage ||
+              (latest.next !== null && observer.getSnapshot().projects?.foregroundElapsed))) ||
+            indexIncomplete
+            ? "paused"
+            : "settled",
         )
         if (indexIncomplete && !retrySamePage) {
           const projects = observer.getSnapshot().projects!
@@ -872,7 +956,7 @@ export class CloudProjectReader {
         const keepChoices = this.canUseChoices && !scopeInvalid
         const checkedPages = latest ?? previous
         if (scopeVerified && keepChoices && checkedPages) {
-          publish(checkedPages, "paused")
+          publish(checkedPages, "paused-after-error")
           projects = observer.getSnapshot().projects!
         }
         if (more && observer.automaticPaging && keepChoices)

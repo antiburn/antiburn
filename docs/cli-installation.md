@@ -31,7 +31,8 @@ Desktop reads simple PATH assignments for Zsh, Bash, and Fish in startup order.
 It starts with a clean PATH and checks which executable comes first without
 running startup scripts. For standard macOS Zsh and Bash login profiles, Desktop
 includes the PATH order from Apple's `path_helper`. If Desktop cannot verify a
-profile, it asks you to check the command in a new terminal.
+profile, Settings → CLI shows how to check the command in a new terminal.
+An unverified PATH does not change successful CLI or skill installation status.
 
 When Desktop first creates the link or you select **Repair**, it appends
 `~/.local/bin` only if the command will resolve to the installed CLI. Existing

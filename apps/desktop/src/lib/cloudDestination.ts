@@ -1,5 +1,24 @@
 /** Pure destination checks. This policy cannot create grants or authorize content reads. */
-import type { CloudWorkspace } from "./cloud"
+import type { CloudProjectGroup, CloudWorkspace } from "./cloud"
+
+/** Compare organizations with the login that Rust verifies and normalizes. */
+export function workspaceGithubBinding(workspace: CloudWorkspace): string | undefined {
+  const organization = workspace.githubOrganization
+  if (organization)
+    return JSON.stringify([workspace.id, organization.subject, organization.login])
+}
+
+/** Match a freshly checked folder to exactly one Team using normalized GitHub logins. */
+export function matchingCloudTeamForFolder(
+  group: CloudProjectGroup,
+  workspaces: readonly CloudWorkspace[] | undefined,
+) {
+  if (group.discoveryStale || !group.githubOrganization) return
+  const matches = workspaces?.filter(
+    (workspace) => workspace.githubOrganization?.login === group.githubOrganization,
+  )
+  return matches?.length === 1 ? matches[0] : undefined
+}
 
 /** A deliberate team default belongs to one internal account, never the installation. */
 export interface SavedTeamDefault {

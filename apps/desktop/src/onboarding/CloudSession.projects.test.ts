@@ -418,9 +418,9 @@ it("requires a new choice when a Team suggestion gains worktrees", async () => {
     id: "suggested-team",
     name: "Example Team",
     kind: "team",
-    githubOrganization: "example",
+    githubOrganization: { subject: "42", login: "example" },
   } as const
-  const studio = projectGroup({ githubOrganization: team.githubOrganization })
+  const studio = projectGroup({ githubOrganization: team.githubOrganization.login })
   const anchor = studio.projects[0]!
   const page = {
     groups: [studio],

@@ -156,6 +156,7 @@ fn project_discovery_checks_indexed_codex_ids_before_other_provider_work() {
             deadline,
             now: &now,
             indexed_only: false,
+            more_roots: false,
         },
     )
     .unwrap();
@@ -1497,6 +1498,14 @@ fn project_discovery_restarts_at_the_first_page_when_folder_access_changes_durin
     let authority = fixture.authority();
     let before = fixture.discover(vec![fixture.source.clone()]);
     assert!(before.policy_generation.is_some());
+    let scan_id = fixture
+        .cache
+        .listing
+        .recent_projects
+        .as_ref()
+        .unwrap()
+        .scan_id
+        .clone();
     let changed = std::cell::Cell::new(false);
     let now = || {
         if !changed.replace(true) {
@@ -1511,6 +1520,7 @@ fn project_discovery_restarts_at_the_first_page_when_folder_access_changes_durin
         Some(&Cursor {
             environment: "native".into(),
             cwd: fixture.project.clone(),
+            scan_id,
         }),
         (vec![fixture.source.clone()], false),
         &|| true,
@@ -1518,6 +1528,7 @@ fn project_discovery_restarts_at_the_first_page_when_folder_access_changes_durin
             deadline: tokio::time::Instant::now() + Duration::from_secs(60),
             now: &now,
             indexed_only: false,
+            more_roots: false,
         },
     )
     .unwrap();
@@ -1529,6 +1540,240 @@ fn project_discovery_restarts_at_the_first_page_when_folder_access_changes_durin
     assert!(retry.policy_generation.is_some());
     assert_ne!(before.policy_generation, retry.policy_generation);
     assert!(retry.groups.iter().any(|group| group.capture_supported));
+}
+
+#[test]
+fn later_settings_page_keeps_its_recent_scope_when_other_windows_scan() {
+    let mut fixture = Fixture::new();
+    let base = fixture.directory.path().canonicalize().unwrap();
+    let recent = base.join("z-recent");
+    let old = base.join("a-old");
+    for (cwd, activity) in [(&recent, 10), (&old, 0)] {
+        fs::create_dir(cwd).unwrap();
+        fixture
+            .store
+            .lock()
+            .execute(
+                "INSERT INTO session(environment_key,agent,session_id,source_kind,source_label,cwd,
+                first_seen_at,last_seen_at,updated_at_epoch)
+             VALUES('native','pi',?1,'file','synthetic',?1,'synthetic','synthetic',?2)",
+                rusqlite::params![cwd.to_str().unwrap(), activity],
+            )
+            .unwrap();
+    }
+    let authority = fixture.authority();
+    let read_first_page = |cache: &mut Cache| {
+        discover_projects(
+            &fixture.store,
+            cache,
+            (&authority, 0),
+            None,
+            (Vec::new(), false),
+            &|| true,
+            ListingWindow::new(tokio::time::Instant::now() + Duration::from_secs(60)),
+        )
+        .unwrap()
+    };
+    let first = fixture
+        .cache
+        .with_listing_reader("settings", &read_first_page);
+    assert_eq!(first.groups.len(), 1);
+    assert_eq!(Path::new(&first.groups[0].path), recent);
+    let cursor = first.next_cursor.unwrap();
+    fixture
+        .store
+        .lock()
+        .execute(
+            "UPDATE session SET updated_at_epoch=20 WHERE cwd=?1",
+            [old.to_str().unwrap()],
+        )
+        .unwrap();
+    for label in ["main", "onboarding"] {
+        let newer = fixture.cache.with_listing_reader(label, &read_first_page);
+        assert_eq!(Path::new(&newer.groups[0].path), old);
+    }
+
+    let read_next_page = |cache: &mut Cache| {
+        discover_projects(
+            &fixture.store,
+            cache,
+            (&authority, 0),
+            Some(&cursor),
+            (vec![fixture.source.clone()], false),
+            &|| true,
+            ListingWindow::new(tokio::time::Instant::now() + Duration::from_secs(60)),
+        )
+        .unwrap()
+    };
+    assert!(
+        fixture
+            .cache
+            .with_listing_reader("main", &read_next_page)
+            .policy_generation
+            .is_none()
+    );
+    let page = fixture
+        .cache
+        .with_listing_reader("settings", read_next_page);
+    assert!(page.policy_generation.is_some());
+    assert!(page.next_cursor.is_none());
+    assert!(
+        page.groups
+            .iter()
+            .any(|group| Path::new(&group.path) == old)
+    );
+    assert!(
+        !page
+            .groups
+            .iter()
+            .any(|group| Path::new(&group.path) == recent)
+    );
+    assert!(page.groups.iter().any(|group| {
+        group.path == fixture.project && group.capture_supported && group.session_count == 0
+    }));
+}
+
+#[test]
+fn index_only_pages_keep_onboardings_recent_membership_after_activity_changes() {
+    let mut fixture = Fixture::new();
+    let base = fixture.directory.path().canonicalize().unwrap();
+    let recent = base.join("recent");
+    let old = base.join("old");
+    for (cwd, activity) in [(&recent, 10), (&old, 0)] {
+        fs::create_dir(cwd).unwrap();
+        fixture
+            .store
+            .lock()
+            .execute(
+                "INSERT INTO session(environment_key,agent,session_id,source_kind,source_label,cwd,
+                first_seen_at,last_seen_at,updated_at_epoch)
+             VALUES('native','pi',?1,'file','synthetic',?1,'synthetic','synthetic',?2)",
+                rusqlite::params![cwd.to_str().unwrap(), activity],
+            )
+            .unwrap();
+    }
+    let authority = fixture.authority();
+    let read = |cache: &mut Cache, cursor: Option<&Cursor>, indexed_only| {
+        discover_projects(
+            &fixture.store,
+            cache,
+            (&authority, 0),
+            cursor,
+            (Vec::new(), false),
+            &|| true,
+            ListingWindow {
+                indexed_only,
+                ..ListingWindow::new(tokio::time::Instant::now() + Duration::from_secs(60))
+            },
+        )
+    };
+    let first = read(&mut fixture.cache, None, false).unwrap();
+    assert_eq!(Path::new(&first.groups[0].path), recent);
+    let cursor = first.next_cursor.unwrap();
+    fixture
+        .store
+        .lock()
+        .execute(
+            "UPDATE session SET updated_at_epoch=20 WHERE cwd=?1",
+            [old.to_str().unwrap()],
+        )
+        .unwrap();
+    let historical = fixture
+        .cache
+        .with_indexed_listing(|cache| read(cache, Some(&cursor), true))
+        .unwrap();
+    assert!(historical.indexed_counts_complete);
+    assert_eq!(historical.groups.len(), 1);
+    assert_eq!(Path::new(&historical.groups[0].path), old);
+    let reread = fixture
+        .cache
+        .with_indexed_listing(|cache| read(cache, None, true))
+        .unwrap();
+    assert_eq!(reread.groups.len(), 1);
+    assert_eq!(Path::new(&reread.groups[0].path), recent);
+    assert_eq!(reread.next_cursor.unwrap().scan_id, cursor.scan_id);
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn discovery_reports_only_ungranted_protected_names_from_sessions() {
+    let mut fixture = Fixture::new();
+    let home = antiburn_local::paths::home_dir().unwrap();
+    let documents = home.join("Documents/synthetic-project");
+    let downloads = home.join("Downloads/ignored-project");
+    let managed = home.join("Documents/Codex/2026-12-04/synthetic-project");
+    let desktop = home.join("Desktop/synthetic-project");
+    for (environment, cwd, activity) in [
+        ("native", &documents, 10),
+        ("native", &downloads, 0),
+        ("native", &managed, 0),
+        ("wsl:synthetic", &desktop, 0),
+    ] {
+        fixture
+            .store
+            .lock()
+            .execute(
+                "INSERT INTO session(environment_key,agent,session_id,source_kind,source_label,cwd,
+                first_seen_at,last_seen_at,updated_at_epoch)
+             VALUES(?1,'pi',?2,'file','synthetic',?2,'synthetic','synthetic',?3)",
+                rusqlite::params![environment, cwd.to_str().unwrap(), activity],
+            )
+            .unwrap();
+    }
+    fixture
+        .store
+        .lock()
+        .execute(
+            "INSERT INTO excluded_session_folder (path) VALUES (?1)",
+            [downloads.to_str().unwrap()],
+        )
+        .unwrap();
+    rusqlite::Connection::open(&fixture.source.path)
+        .unwrap()
+        .execute(
+            "UPDATE session_v2 SET directory=?1",
+            [desktop.to_str().unwrap()],
+        )
+        .unwrap();
+    let first = fixture.discover(Vec::new());
+    assert_eq!(first.deferred_dirs, ["Documents"]);
+    assert_eq!(
+        serde_json::to_value(&first).unwrap()["deferredDirs"],
+        serde_json::json!(["Documents"])
+    );
+    let cursor = first.next_cursor.unwrap();
+    let authority = fixture.authority();
+    let later = |fixture: &mut Fixture, roots| {
+        discover_projects(
+            &fixture.store,
+            &mut fixture.cache,
+            (&authority, 0),
+            Some(&cursor),
+            (roots, false),
+            &|| true,
+            ListingWindow::new(tokio::time::Instant::now() + Duration::from_secs(60)),
+        )
+        .unwrap()
+    };
+    assert!(later(&mut fixture, Vec::new()).deferred_dirs.is_empty());
+    let source = fixture.source.clone();
+    assert_eq!(later(&mut fixture, vec![source]).deferred_dirs, ["Desktop"]);
+    fixture.store.grant_dir("Documents").unwrap();
+    let reset = later(&mut fixture, Vec::new());
+    assert!(reset.policy_generation.is_none());
+    assert!(reset.deferred_dirs.is_empty());
+    let policy = fixture.store.repository_policy_snapshot().unwrap();
+    let paths = SessionFolderPaths::new(&policy.granted_dirs);
+    assert_eq!(
+        deferred_session_directory(
+            &paths,
+            &policy.ignored_paths,
+            &policy.granted_dirs,
+            "native",
+            documents.to_str().unwrap()
+        ),
+        None
+    );
 }
 
 /// Use the Settings listing and confirmation before the scheduler fixture saves its policy.
@@ -1633,18 +1878,20 @@ fn pi_folder_can_be_confirmed_and_saved_before_the_next_listing_turn() {
     let mut authority = fixture.authority();
     authority.expires_at = i64::MAX;
     let listing = |fixture: &mut Fixture| {
-        list_project_roots_and_groups(
-            &fixture.store,
-            &mut fixture.cache,
-            &authority,
-            0,
-            None,
-            false,
-            Some(&base),
-            Vec::new(),
-            &|| true,
-        )
-        .unwrap()
+        fixture.cache.with_listing_reader("onboarding", |cache| {
+            list_project_roots_and_groups(
+                &fixture.store,
+                cache,
+                &authority,
+                0,
+                None,
+                false,
+                Some(&base),
+                Vec::new(),
+                &|| true,
+            )
+            .unwrap()
+        })
     };
     use file_sources::tree_scan::{ENTRY_READS, HEADER_READS};
     ENTRY_READS.set(0);
@@ -2278,12 +2525,22 @@ fn an_empty_first_root_consumed_at_the_deadline_continues_to_a_healthy_root() {
             deadline,
             now: &now,
             indexed_only: false,
+            more_roots: false,
         },
     )
     .unwrap();
     assert!(first.partial && first.retry_same_page && first.scan_advanced);
     assert!(first.indexed_counts_complete);
-    assert_eq!(fixture.cache.provider_progress.as_ref().unwrap().first, 1);
+    assert_eq!(
+        fixture
+            .cache
+            .listing
+            .provider_progress
+            .as_ref()
+            .unwrap()
+            .first,
+        1
+    );
     write_session("synthetic-second", 2);
     let indexed = discover_projects(
         &fixture.store,
@@ -2315,6 +2572,7 @@ fn an_empty_first_root_consumed_at_the_deadline_continues_to_a_healthy_root() {
             deadline,
             now: &now,
             indexed_only: false,
+            more_roots: false,
         },
     )
     .unwrap();
@@ -2368,6 +2626,7 @@ fn provider_deadline_retains_git_progress_for_the_same_listing_page() {
                 deadline,
                 now: &now,
                 indexed_only: false,
+                more_roots: false,
             },
         )
         .unwrap()
@@ -2600,7 +2859,7 @@ fn confirm_claude_root_accepts_the_recorded_alias_until_it_is_retargeted() {
     )
     .unwrap();
     assert!(preview.groups.iter().any(|group| group.capture_supported));
-    let (_, _, inventory) = fixture.cache.root_scan.as_ref().unwrap();
+    let inventory = &fixture.cache.listing.root_scan.as_ref().unwrap().inventory;
     assert!(inventory.started);
     assert!(inventory.claude.after.is_empty());
     assert!(!inventory.claude.complete);
@@ -2676,6 +2935,7 @@ fn deferred_claude_evidence_advances_and_a_missing_candidate_cannot_skip_the_nex
     assert!(first.retry_same_page && first.scan_advanced);
     let pending = fixture
         .cache
+        .listing
         .provider_progress
         .as_mut()
         .unwrap()

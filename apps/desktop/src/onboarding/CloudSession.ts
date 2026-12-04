@@ -101,6 +101,8 @@ export class CloudSession {
   private stop: (() => void) | undefined
   private stopOngoing: (() => void) | undefined
   private stopLocalTools: (() => void) | undefined
+  private stopFolderGrants: (() => void) | undefined
+  private folderGrantsChanged = false
   private localToolsLoading = false
   private localToolsEventGeneration = 0
   private localToolsStatusRevision = -1
@@ -126,6 +128,7 @@ export class CloudSession {
   private folderMoveScope = { authority: 0, account: 0 }
   private readonly port: CloudPort
   private readonly analytics: boolean
+  private readonly onboarding: boolean
   private readonly requireOnboardingDestination: boolean
   /** Set folder paging and consent defaults for the caller. */
   constructor(
@@ -137,6 +140,7 @@ export class CloudSession {
   ) {
     this.port = port
     this.analytics = analytics
+    this.onboarding = projectMode === "onboarding"
     const onboardingProjectPicker = projectMode !== "automatic"
     this.requireOnboardingDestination =
       projectMode === "onboarding" || (onboardingProjectPicker && !!port.ongoing?.previewGroups)
@@ -155,6 +159,7 @@ export class CloudSession {
     })
     this.projectReader = new CloudProjectReader(port, {
       automaticPaging: projectMode === "automatic",
+      onboarding: this.onboarding,
       getSnapshot: this.getSnapshot,
       accountRevision: () => this.revision,
       policyRevision: () => this.ongoingRevision,
@@ -206,6 +211,23 @@ export class CloudSession {
       this.active = true
       document.addEventListener("visibilitychange", this.visibility)
       window.addEventListener("focus", this.refreshIncompleteProjects)
+      const watchGrants = this.port.ongoing?.folderAccess?.watchGrants
+      if (this.onboarding && watchGrants) {
+        const generation = this.generation
+        const current = () => this.active && this.generation === generation
+        void watchGrants(() => {
+          if (!current() || this.snapshot.screen !== "folders") return
+          this.folderGrantsChanged = true
+          this.refreshIncompleteProjects()
+        })
+          .then((stop) => {
+            if (current()) this.stopFolderGrants = stop
+            else stop()
+          })
+          .catch(() => {
+            // The user can still recheck access from the folder list.
+          })
+      }
       void this.load()
     }
     return () => {
@@ -219,6 +241,9 @@ export class CloudSession {
         this.stopOngoing = undefined
         this.stopLocalTools?.()
         this.stopLocalTools = undefined
+        this.stopFolderGrants?.()
+        this.stopFolderGrants = undefined
+        this.folderGrantsChanged = false
         this.localToolsLoading = false
         this.accountActionPending = false
         this.closingGrant = undefined
@@ -255,8 +280,19 @@ export class CloudSession {
   private refreshIncompleteProjects = () => {
     const { projects } = this.snapshot
     if (!this.active || !this.visible) return
+    if (this.folderGrantsChanged) {
+      this.folderGrantsChanged = false
+      if (this.snapshot.screen === "folders") {
+        void this.recheckLocalFolders()
+        return
+      }
+    }
     if (this.projectReader.queueFailedPageRecheck()) return
-    if (!this.projectReader.hasRead && projects?.refreshError) {
+    if (
+      !this.projectReader.hasRead &&
+      (projects?.refreshError ||
+        (this.port.ongoing?.indexedGroups && projects?.folderContinuation))
+    ) {
       void this.projectReader.retryScope()
       return
     }
@@ -558,9 +594,16 @@ export class CloudSession {
       !this.syncInFlight &&
       savedUploadStatusBecameUnavailable(this.snapshot, status)
     if (destination === "team" && status.destinationId) {
+      const team = teamStatusPatch(this.snapshot, status.destinationId, status)
+      const projects = this.projectDraft.receivePolicy(status, false, {
+        ...this.snapshot,
+        ...team,
+      })
+      if (projects) this.invalidateContentConfirmation()
       this.publish({
         ...device,
-        ...teamStatusPatch(this.snapshot, status.destinationId, status),
+        ...team,
+        ...(projects && { projects }),
       })
       if (recheck) void this.loadProjects()
       return
@@ -576,7 +619,7 @@ export class CloudSession {
       if (recheck) void this.loadProjects()
       return
     }
-    const projects = this.projectDraft.receivePolicy(status)
+    const projects = this.projectDraft.receivePolicy(status, true, this.snapshot)
     if (projects && projects.selectionKey !== this.snapshot.projects?.selectionKey)
       this.invalidateContentConfirmation()
     this.publish({ ...device, ongoing: status, ...(projects && { projects }) })
@@ -616,11 +659,42 @@ export class CloudSession {
     this.projectReader.load(more, retryInBackground)
   /** Check folder access without blocking the rest of the account pane. */
   retryFolderScope = () => this.projectReader.retryScope()
+  /** Expose per-location permission actions only when the desktop adapter supports them. */
+  get canRequestFolderAccess() {
+    return !!this.port.ongoing?.folderAccess
+  }
+  /** Request one location named by the current listing and refresh after a grant. */
+  requestFolderAccess = async (dir: string) => {
+    const access = this.port.ongoing?.folderAccess
+    const { cloud, projects, screen } = this.snapshot
+    if (
+      !access ||
+      !this.active ||
+      screen !== "folders" ||
+      projects?.scopeInvalid ||
+      !projects?.deferredDirs?.includes(dir)
+    )
+      throw new Error("This folder no longer needs access.")
+    const { outcome } = await access.request(dir)
+    const refresh =
+      outcome === "granted" &&
+      this.active &&
+      this.snapshot.screen === "folders" &&
+      this.snapshot.cloud.identity?.id === cloud.identity?.id &&
+      this.snapshot.cloud.grantId === cloud.grantId
+        ? this.recheckLocalFolders()
+        : undefined
+    return { outcome, refresh }
+  }
+  /** Open the macOS Files and Folders settings. */
+  openFolderAccessSettings = () =>
+    this.port.ongoing?.folderAccess?.openSettings() ??
+    Promise.reject(new Error("Folder access settings are unavailable."))
   /** A local folder or its access changed. Replace any read started before that change. */
   recheckLocalFolders = () => {
     if (!this.snapshot.cloud.captureEnabled || !this.projectBinding()) return
     this.projectReader.suspend()
-    void this.loadProjects()
+    return this.loadProjects()
   }
   /** Extend the visible draft only after an explicit page request. */
   loadMoreProjects = () => this.loadProjects(true)

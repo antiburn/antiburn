@@ -2,7 +2,14 @@
  * this renderer boundary; saved requests are not capture or upload acceptance.
  */
 import { invoke } from "@tauri-apps/api/core"
-import { appInfo, hasShell } from "./ipc"
+import {
+  appInfo,
+  getFolderPermissions,
+  hasShell,
+  openFolderAccessSettings,
+  requestFolderAccess,
+  SCAN_EVENTS,
+} from "./ipc"
 import { listen } from "./tauriEvents"
 import type { LocalToolsStatus } from "./ipcPayloads"
 import { desktopLocalTools } from "./localToolsIpc"
@@ -24,12 +31,12 @@ export type CloudStatus =
   | "credential_failed"
   | "unavailable"
   | "reauth_required"
-/** Verified destination display data. Only a granted personal workspace is usable. */
+/** Workspace display data. Rust verifies the organization on eligible Teams. */
 export interface CloudWorkspace {
   id: string
   name: string
   kind: "personal" | "team"
-  githubOrganization?: string
+  githubOrganization?: { subject: string; login: string }
 }
 /** Nested setup view, separate from the host's persisted onboarding step. */
 export type CloudScreen = "handoff" | "identity" | "folders" | "complete"
@@ -210,11 +217,14 @@ export interface DesktopCloudProjectGroup {
 export interface CloudProjectCursor {
   environment: string
   cwd: string
+  scanId?: string
 }
 /** One desktop metadata page, never authority to upload source content. */
 interface CloudProjectDiscovery {
   /** Native pages share one folder policy. Null means discard every page and restart at the first. */
   policyGeneration?: string | null
+  /** Protected locations skipped because a local session folder needs access. */
+  deferredDirs?: string[]
   groups: DesktopCloudProjectGroup[]
   sourceRoots: CloudSourceSelection[]
   nextCursor: CloudProjectCursor | null
@@ -454,6 +464,11 @@ export interface CloudOngoingPort {
     binding: CloudDestinationBinding,
     after: CloudProjectCursor | null,
   ): Promise<CloudProjectDiscovery>
+  folderAccess?: {
+    request: typeof requestFolderAccess
+    openSettings: typeof openFolderAccessSettings
+    watchGrants?(onChange: () => void): Promise<() => void>
+  }
   openProjectFolder?(binding: CloudDestinationBinding, groupId: string): Promise<void>
   status(): Promise<CloudOngoingStatus | null>
   watch(listener: (value: CloudOngoingStatus) => void): Promise<() => void>
@@ -487,7 +502,7 @@ export interface CloudSnapshot {
   syncEnabled: boolean
   captureEnabled?: boolean
   status: CloudStatus
-  identity: { id: string; login: string; avatar?: string } | null
+  identity: { id: string; login: string; avatarUrl?: string | null } | null
   expiresAt?: number | null
   grantExpiresAt?: number | null
   destination?: CloudWorkspace | null
@@ -594,6 +609,34 @@ export const desktopCloudPort: CloudPort = {
       if (!(await cloudBuildEnabled()))
         return { groups: [], sourceRoots: [], nextCursor: null, partial: false }
       return invoke<CloudProjectDiscovery>("cloud_project_groups", { binding, after })
+    },
+    folderAccess: {
+      request: (dir) => requestFolderAccess(dir),
+      openSettings: () => openFolderAccessSettings(),
+      watchGrants: async (onChange) => {
+        let previous: string | undefined
+        let revision = 0
+        let scanFinished = false
+        const check = async () => {
+          const current = ++revision
+          const permissions = await getFolderPermissions().catch(() => undefined)
+          if (!permissions || current !== revision) return
+          const grants = JSON.stringify([...permissions.granted].sort())
+          const changed = previous === undefined ? scanFinished : previous !== grants
+          previous = grants
+          scanFinished = false
+          if (changed) onChange()
+        }
+        const stop = await listen(SCAN_EVENTS.finished, () => {
+          scanFinished = true
+          void check()
+        })
+        void check()
+        return () => {
+          revision++
+          stop()
+        }
+      },
     },
     previewGroups: async (binding) => {
       if (!(await cloudBuildEnabled()))
