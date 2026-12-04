@@ -25,7 +25,7 @@ export type CloudStatus =
   | "unavailable"
   | "reauth_required"
 /** Verified display identity from the eligible workspace list. It does not grant access. */
-export interface CloudWorkspaceIdentity {
+interface CloudWorkspaceIdentity {
   provider: "github"
   authority: "https://github.com"
   subject: string
