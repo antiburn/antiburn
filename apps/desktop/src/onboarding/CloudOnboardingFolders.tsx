@@ -1,4 +1,4 @@
-import { useCallback, useState, type Ref } from "react"
+import { useCallback, useState, type ReactNode, type Ref } from "react"
 import {
   Check,
   ChevronDown,
@@ -451,6 +451,8 @@ export function CloudProjectFolders({
   editedDestinations,
   suggestedProjectIds,
   checkingMore = false,
+  folderAccess,
+  emptyState,
   onCheckingMoreVisibility,
   id,
   onOpenFolder,
@@ -471,6 +473,9 @@ export function CloudProjectFolders({
   editedDestinations?: ReadonlyMap<string, string | null>
   suggestedProjectIds?: ReadonlySet<string> | undefined
   checkingMore?: boolean
+  folderAccess?: ReactNode
+  /** Override the completed-empty copy while the first check is pending. */
+  emptyState?: ReactNode
   onCheckingMoreVisibility?: (visible: boolean) => void
   /** Focus this list when the last page removes its Load more button. */
   id?: string
@@ -600,11 +605,14 @@ export function CloudProjectFolders({
               </div>
             )
           })
-        ) : (
+        ) : emptyState === undefined ? (
           <p className="cloud-empty type-body text-onboarding-muted">
             No selectable folders found in your available sessions.
           </p>
+        ) : (
+          emptyState
         )}
+        {folderAccess}
       </div>
       {checkingMore && (
         <div className="cloud-folder-loading-row px-4 py-2 type-callout text-onboarding-muted">

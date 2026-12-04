@@ -2,7 +2,7 @@
  * this renderer boundary; saved requests are not capture or upload acceptance.
  */
 import { invoke } from "@tauri-apps/api/core"
-import { appInfo, hasShell } from "./ipc"
+import { appInfo, hasShell, openFolderAccessSettings, requestFolderAccess } from "./ipc"
 import { listen } from "./tauriEvents"
 import type { LocalToolsStatus } from "./ipcPayloads"
 import { desktopLocalTools } from "./localToolsIpc"
@@ -213,6 +213,8 @@ export interface CloudProjectCursor {
 interface CloudProjectDiscovery {
   /** Native pages share one folder policy. Null means discard every page and restart at the first. */
   policyGeneration?: string | null
+  /** Protected locations skipped because a local session folder needs access. */
+  deferredDirs?: string[]
   groups: DesktopCloudProjectGroup[]
   sourceRoots: CloudSourceSelection[]
   nextCursor: CloudProjectCursor | null
@@ -446,6 +448,10 @@ export interface CloudOngoingPort {
     after: CloudProjectCursor | null,
   ): Promise<CloudProjectDiscovery>
   previewGroups?(binding: CloudDestinationBinding): Promise<CloudProjectDiscovery>
+  folderAccess?: {
+    request: typeof requestFolderAccess
+    openSettings: typeof openFolderAccessSettings
+  }
   openProjectFolder?(binding: CloudDestinationBinding, groupId: string): Promise<void>
   status(): Promise<CloudOngoingStatus | null>
   watch(listener: (value: CloudOngoingStatus) => void): Promise<() => void>
@@ -586,6 +592,10 @@ export const desktopCloudPort: CloudPort = {
       if (!(await cloudBuildEnabled()))
         return { groups: [], sourceRoots: [], nextCursor: null, partial: false }
       return invoke<CloudProjectDiscovery>("cloud_project_groups", { binding, after })
+    },
+    folderAccess: {
+      request: (dir) => requestFolderAccess(dir),
+      openSettings: () => openFolderAccessSettings(),
     },
     previewGroups: async (binding) => {
       if (!(await cloudBuildEnabled()))

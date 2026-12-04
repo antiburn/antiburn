@@ -36,6 +36,15 @@ to check. If the scan stops after an error, Desktop can restore a suggestion
 that it verified again. Select **Check more folders** to continue the scan.
 Review the suggestions and leave the folders you want to keep local set to
 **Don't sync**.
+
+On macOS, **More folders need access** appears when local sessions point to a
+folder Desktop could not read. Select **Allow access** beside Documents,
+Desktop, or Downloads. If macOS has already declined access, select **Open
+System Settings**, allow the location in **Privacy & Security > Files and
+Folders**, then select **Check access again**. Desktop checks for the missing
+folders after a grant. This does not approve uploads. You can continue locally
+or sync other folders without granting access.
+
 Onboarding shows saved destinations next to new choices. To change a saved
 destination or turn it off, choose the new value and select **Save folder
 changes**. A folder with rules in multiple workspaces can keep one of its

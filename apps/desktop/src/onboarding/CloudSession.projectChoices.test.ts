@@ -1,11 +1,71 @@
 import { expect, it, vi } from "vitest"
-import type { CloudOngoingConsent, CloudOngoingPort } from "../lib/cloud"
+import type { CloudOngoingConsent, CloudOngoingPort, CloudWorkspace } from "../lib/cloud"
 import { CloudSession } from "./CloudSession"
+import { CloudProjectDraft } from "./cloudProjectDraft"
+import { mergeProjectPage } from "./cloudProjectPages"
+import { projectViewGroups, type CloudViewSnapshot } from "./cloudSessionState"
 import {
   cloudProjectFixture,
   ongoingStatus,
   projectGroup,
 } from "./__tests__/cloudProjectFixtures"
+
+it("keeps an unverified Team choice visible without adding it to the upload draft", () => {
+  const { port } = cloudProjectFixture()
+  let snapshot: CloudViewSnapshot = {
+    ...new CloudSession(port, { analytics: false }).getSnapshot(),
+    ongoing: ongoingStatus(),
+  }
+  const draft = new CloudProjectDraft({
+    getSnapshot: () => snapshot,
+    hasSavedProject: () => false,
+    viewProjects: ({ groups, sources }) => ({
+      groups: projectViewGroups(groups, sources),
+      hasMore: false,
+    }),
+    replaceProjects: (projects) => {
+      snapshot = { ...snapshot, projects }
+    },
+    requireDestination: true,
+    sortNewGroups: false,
+    suggestTeams: () => true,
+  })
+  const workspace: CloudWorkspace = {
+    id: "synthetic-team",
+    name: "Example Team",
+    kind: "team",
+    githubOrganization: { subject: "42", login: "example-org" },
+  }
+  const group = projectGroup({ githubOrganization: "example-org" })
+  const { sourceKind, sourcePath } = group.projects[0]!
+  const pages = mergeProjectPage(undefined, null, {
+    groups: [group],
+    sourceRoots: [{ sourceKind, path: sourcePath }],
+    nextCursor: null,
+    partial: false,
+  })
+  draft.publishGroups(pages, [workspace])
+  const initial = snapshot.projects
+  expect(initial?.targets?.[group.id]).toBe(workspace.id)
+  expect(initial?.suggestedProjectIds?.has(group.id)).toBe(true)
+
+  draft.publishGroups(pages, [workspace], "provisional")
+  expect(snapshot.projects).toMatchObject({
+    choices: { [group.id]: true },
+    targets: { [group.id]: workspace.id },
+    loaded: false,
+    selectionKey: "",
+  })
+  expect(snapshot.projects?.groups[0]?.githubOrganization).toBeUndefined()
+  expect(snapshot.projects?.suggestedProjectIds?.size).toBe(0)
+  expect(draft.choices[group.id]).toBeUndefined()
+  expect(draft.targets[group.id]).toBeUndefined()
+  expect(initial?.targets?.[group.id]).toBe(workspace.id)
+
+  draft.publishGroups(pages, [workspace], "paging")
+  expect(draft.targets[group.id]).toBe(workspace.id)
+  expect(snapshot.projects?.suggestedProjectIds?.has(group.id)).toBe(true)
+})
 
 it("applies the first Team policy before choosing defaults without a workspace list", async () => {
   const { port, ongoing, emitSync } = cloudProjectFixture()

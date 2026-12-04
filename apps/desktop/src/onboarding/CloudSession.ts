@@ -155,6 +155,7 @@ export class CloudSession {
     })
     this.projectReader = new CloudProjectReader(port, {
       automaticPaging: projectMode === "automatic",
+      onboarding: projectMode === "onboarding",
       getSnapshot: this.getSnapshot,
       accountRevision: () => this.revision,
       policyRevision: () => this.ongoingRevision,
@@ -620,11 +621,42 @@ export class CloudSession {
     this.projectReader.load(more, retryInBackground)
   /** Check folder access without blocking the rest of the account pane. */
   retryFolderScope = () => this.projectReader.retryScope()
+  /** Expose per-location permission actions only when the desktop adapter supports them. */
+  get canRequestFolderAccess() {
+    return !!this.port.ongoing?.folderAccess
+  }
+  /** Request one location named by the current listing and refresh after a grant. */
+  requestFolderAccess = async (dir: string) => {
+    const access = this.port.ongoing?.folderAccess
+    const { cloud, projects, screen } = this.snapshot
+    if (
+      !access ||
+      !this.active ||
+      screen !== "folders" ||
+      projects?.scopeInvalid ||
+      !projects?.deferredDirs?.includes(dir)
+    )
+      throw new Error("This folder no longer needs access.")
+    const { outcome } = await access.request(dir)
+    const refresh =
+      outcome === "granted" &&
+      this.active &&
+      this.snapshot.screen === "folders" &&
+      this.snapshot.cloud.identity?.id === cloud.identity?.id &&
+      this.snapshot.cloud.grantId === cloud.grantId
+        ? this.recheckLocalFolders()
+        : undefined
+    return { outcome, refresh }
+  }
+  /** Open the macOS Files and Folders settings. */
+  openFolderAccessSettings = () =>
+    this.port.ongoing?.folderAccess?.openSettings() ??
+    Promise.reject(new Error("Folder access settings are unavailable."))
   /** A local folder or its access changed. Replace any read started before that change. */
   recheckLocalFolders = () => {
     if (!this.snapshot.cloud.captureEnabled || !this.projectBinding()) return
     this.projectReader.suspend()
-    void this.loadProjects()
+    return this.loadProjects()
   }
   /** Extend the visible draft only after an explicit page request. */
   loadMoreProjects = () => this.loadProjects(true)

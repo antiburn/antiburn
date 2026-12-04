@@ -21,6 +21,7 @@ import {
   type CloudViewSnapshot,
 } from "./CloudSession"
 import { CloudProjectFolders } from "./CloudOnboardingFolders"
+import { CloudFolderAccess } from "./CloudFolderAccess"
 import { CloudOnboardingLocalTools } from "./CloudOnboardingLocalTools"
 import { changeFolderWithFocus } from "./cloudFolderFocus"
 import { cloudCaptureUnsupported, cloudDiscoveryRetryMessage } from "./cloudProjectScope"
@@ -181,11 +182,7 @@ export function CloudOnboarding({
       const exact = session.settingsFolderDestinations(group.id)
       const savedPolicy = {
         editable: saved.every(({ id }) => exact.includes(id)),
-        hasTeam: saved.some(
-          (saved) =>
-            saved.kind === "team" &&
-            workspaces.some(({ id, kind }) => id === saved.id && kind === "team"),
-        ),
+        hasTeam: saved.some(({ kind }) => kind === "team"),
       }
       savedDestinations.set(
         group.id,
@@ -260,27 +257,28 @@ export function CloudOnboarding({
   const selectedFoldersNeedCheck = selectedProjects.some((group) => group.confirmationPending)
   const savedOnly = !hasFolderEdits && selectedProjects.length === 0 && selectedFolders > 0
   const selectionNeedsReview = session.onboardingSelectionNeedsReview
-  const needsWorkspaceChoice = selectedProjects.some((group) => !projects?.targets?.[group.id])
-  const selectedWorkspaceIds = [
-    ...new Set(
-      selectedProjects.flatMap((group) => {
-        const target = projects?.targets?.[group.id]
-        return target ? [target] : []
-      }),
-    ),
-  ]
-  const workspaceUnavailable = selectedWorkspaceIds.some(
-    (id) => !workspaces.some((workspace) => workspace.id === id),
+  const selectedDestinations = new Map(
+    selectedProjects.map(({ id }) => [id, projects?.targets?.[id] ?? null] as const),
   )
-  const workspaceNeedsReview = selectedWorkspaceIds.some((id) =>
-    teamFoldersToConfirm(value, id),
+  const selectedWorkspaceIds = [...selectedDestinations.values()]
+  const needsWorkspaceChoice = selectedWorkspaceIds.includes(null)
+  const workspaceUnavailable = selectedWorkspaceIds.some(
+    (id) => id !== null && !workspaces.some((workspace) => workspace.id === id),
+  )
+  const teamWorkspaceIds = new Set(
+    workspaces.filter(({ kind }) => kind === "team").map(({ id }) => id),
+  )
+  const submittedWorkspaceIds = hasFolderEdits
+    ? [...editedDestinations.values()]
+    : selectedWorkspaceIds
+  const workspaceNeedsReview = selectedWorkspaceIds.some(
+    (id) => id !== null && teamFoldersToConfirm(value, id),
   )
   const uploadStatusUnknown = cloudUploadStatusUnknown(value.ongoing)
-  const chosenWorkspaceIds = new Set([...selectedWorkspaceIds, ...editedDestinations.values()])
   const hasTeamSelection =
     [...savedDestinations].some(
       ([id, saved]) => saved.hasTeam && !editedDestinations.has(id),
-    ) || workspaces.some(({ id, kind }) => kind === "team" && chosenWorkspaceIds.has(id))
+    ) || submittedWorkspaceIds.some((id) => id !== null && teamWorkspaceIds.has(id))
   const editsNeedProof = [...editedDestinations].some(
     ([id, target]) =>
       !!target && !selectableGroups.some((group) => group.id === id && !group.discoveryStale),
@@ -377,26 +375,38 @@ export function CloudOnboarding({
   const selectableFolders = visibleGroups.filter(
     (group) => !group.discoveryMissing || savedDestinations.has(group.id),
   ).length
+  const deferredDirs =
+    session.canRequestFolderAccess && !projects?.scopeInvalid
+      ? projects?.deferredDirs
+      : undefined
+  const showFolderAccess = !!deferredDirs?.length
   const folderStatus = useRef<HTMLSpanElement>(null)
   const [inlineStatusVisible, setInlineStatusVisible] = useState(true)
-  const initialCheck = checkingFolders && !visibleGroups.length
+  const initialCheck =
+    checkingFolders &&
+    !projects?.foregroundElapsed &&
+    !visibleGroups.length &&
+    !showFolderAccess
   const startingSync = value.sync.status === "starting"
   const retryStage = projects?.retryStage
   const retryMessage =
-    projects?.retrying &&
+    (projects?.retrying || projects?.foregroundElapsed) &&
     projects.loading &&
     (retryStage === "setup" || retryStage === "workspaces")
       ? cloudDiscoveryRetryMessage(retryStage)
       : undefined
   const initialCheckMessage = retryMessage ?? "Checking folders…"
-  const hideFooterLoading = checkingFolders && inlineStatusVisible && !retryMessage
+  const hideFooterLoading =
+    checkingFolders && !projects?.foregroundElapsed && inlineStatusVisible && !retryMessage
   const folderStatusMessage =
     folderMessage ||
     (initialCheck
       ? ""
       : checkingFolders
-        ? (retryMessage ??
-          (hideFooterLoading ? "Checking more folders" : "Checking more folders…"))
+        ? projects?.foregroundElapsed
+          ? (retryMessage ?? "Folder checks are taking longer than usual.")
+          : (retryMessage ??
+            (hideFooterLoading ? "Checking more folders" : "Checking more folders…"))
         : projectListComplete && !selectableFolders
           ? "No folders available to sync"
           : "")
@@ -488,9 +498,9 @@ export function CloudOnboarding({
     if (!hasFolderEdits) {
       const confirmedRevision = choiceRevision.current
       const submitted = new Map(
-        selectedProjects.map(({ id }) => [
+        [...selectedDestinations].map(([id, destinationId]) => [
           id,
-          { context: value, destinationId: projects?.targets?.[id] ?? null },
+          { context: value, destinationId },
         ]),
       )
       submittedEdits.current = submitted
@@ -653,33 +663,26 @@ export function CloudOnboarding({
               {workspaceNote}
             </p>
           )}
-          {projects && (visibleGroups.length > 0 || projectListComplete) ? (
-            <CloudProjectFolders
-              id={foldersId}
-              groups={visibleGroups}
-              suggestedProjectIds={projects.suggestedProjectIds}
-              checkingMore={checkingFolders && !retryMessage}
-              onCheckingMoreVisibility={setInlineStatusVisible}
-              choices={projects.choices}
-              disabled={
-                busy ||
-                !!projects.scopeInvalid ||
-                !!value.cloud.setupError ||
-                !personalDestination
-              }
-              homeDirectory={value.homeDirectory}
-              onOpenFolder={session.openProjectFolder}
-              workspaces={workspaces}
-              destinationId={personalDestination?.id}
-              targets={projects.targets}
-              savedDestinations={savedDestinations}
-              editedDestinations={editedDestinations}
-              onSelect={chooseFolderDestination}
-            />
-          ) : (
-            <div id={foldersId} tabIndex={-1} className="cloud-folder-list flex-1">
-              <div role="status">
-                {initialCheck && (
+          <CloudProjectFolders
+            id={foldersId}
+            groups={visibleGroups}
+            suggestedProjectIds={projects?.suggestedProjectIds}
+            checkingMore={
+              checkingFolders && !initialCheck && !projects?.foregroundElapsed && !retryMessage
+            }
+            folderAccess={
+              session.canRequestFolderAccess && (
+                <CloudFolderAccess
+                  key={value.cloud.grantId}
+                  dirs={deferredDirs ?? []}
+                  foldersId={foldersId}
+                  session={session}
+                />
+              )
+            }
+            emptyState={
+              projectListComplete && !showFolderAccess ? undefined : initialCheck ? (
+                <div role="status">
                   <div className="px-4 py-2 type-callout text-onboarding-muted">
                     <span
                       className={
@@ -692,10 +695,26 @@ export function CloudOnboarding({
                       {initialCheckMessage}
                     </span>
                   </div>
-                )}
-              </div>
-            </div>
-          )}
+                </div>
+              ) : null
+            }
+            onCheckingMoreVisibility={setInlineStatusVisible}
+            choices={projects?.choices ?? {}}
+            disabled={
+              busy ||
+              !!projects?.scopeInvalid ||
+              !!value.cloud.setupError ||
+              !personalDestination
+            }
+            homeDirectory={value.homeDirectory}
+            onOpenFolder={session.openProjectFolder}
+            workspaces={workspaces}
+            destinationId={personalDestination?.id}
+            targets={projects?.targets}
+            savedDestinations={savedDestinations}
+            editedDestinations={editedDestinations}
+            onSelect={chooseFolderDestination}
+          />
           <div className="cloud-folder-footer type-callout">
             <div id="cloud-folder-status" className="flex min-w-0 items-center gap-2">
               <span
@@ -735,7 +754,11 @@ export function CloudOnboarding({
                   onClick={(event) => {
                     if (busy || value.accountLoading || projects?.loading) return
                     if (event.detail === 0) folderStatus.current?.focus({ preventScroll: true })
-                    void (value.cloud.setupError ? session.load() : session.retryFolderScope())
+                    void (value.cloud.setupError
+                      ? session.load()
+                      : canCheckForMoreFolders && projects?.foregroundElapsed
+                        ? session.loadMoreProjects()
+                        : session.retryFolderScope())
                   }}
                 >
                   {canCheckForMoreFolders ? "Check more folders" : "Retry folder check"}

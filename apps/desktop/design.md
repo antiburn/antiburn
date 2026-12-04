@@ -2133,6 +2133,13 @@ to choose again. Show a status in place of the picker when a folder is unavailab
 The folder footer has no separator. Hidden windows pause Cloud entrances;
 reduced motion shows all text immediately.
 
+When local sessions point to folders that need macOS access, show “More folders
+need access” after the project rows in the same scroll area. Group actions by
+protected location. Use a small lock icon, muted copy, and text buttons. Hide
+the section when no session folder needs access. A saved denial shows a
+System Settings link and an explicit access recheck for that location.
+Keep the footer in place during permission requests and folder rechecks.
+
 Cloud completion uses a 6px green dot in a 10px icon column and an 8px text gap.
 Active background sync pulses opacity from 1 to 0.4 with
 `--cloud-sync-pulse-duration`; hidden windows pause it and reduced motion disables

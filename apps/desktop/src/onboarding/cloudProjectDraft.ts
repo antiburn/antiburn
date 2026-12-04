@@ -32,9 +32,19 @@ type Projects = NonNullable<CloudViewSnapshot["projects"]>
 
 type TeamSuggestion = TeamSuggestionBinding & {
   kind: "suggested" | "suspended"
+  destinationId: string
 }
 
 type DiscoveryChoice = { kind: "manual"; binding: string } | TeamSuggestion
+
+function sameProjectChoices(left?: CloudProjectChoices, right?: CloudProjectChoices) {
+  if (left === right) return true
+  const entries = Object.entries(left ?? {})
+  return (
+    entries.length === Object.keys(right ?? {}).length &&
+    entries.every(([id, selected]) => right?.[id] === selected)
+  )
+}
 
 export type ProjectPublishState =
   "provisional" | "preview" | "refreshing" | "paging" | "paused" | "paused-after-error"
@@ -70,7 +80,10 @@ export class CloudProjectDraft {
 
   /** Drop discovery-bound choices when the source scope or setup changes. */
   clearDiscovery() {
+    const copyChoices = this.copyChoicesBeforeEdit()
     for (const id of this.discoveryChoices.keys()) {
+      if (!(Object.hasOwn(this.choices, id) || Object.hasOwn(this.targets, id))) continue
+      copyChoices()
       delete this.choices[id]
       delete this.targets[id]
     }
@@ -88,57 +101,125 @@ export class CloudProjectDraft {
 
   /** Remove suggestions covered by a saved choice. The session publishes both updates together. */
   receivePolicy(status: CloudOngoingStatus, personal: boolean, snapshot: CloudViewSnapshot) {
+    const previous = this.observer.getSnapshot()
+    const policyChoices = personal
+      ? this.confirmedChoices
+      : previous.teamStatuses?.[status.destinationId ?? ""]?.projectChoices
+    const policyChanged = !sameProjectChoices(policyChoices, status.projectChoices)
+    const projects = snapshot.projects
+    const usedDefaultSelection = this.usesDefaultSelection(
+      projects?.workspaces,
+      previous.teamStatuses,
+    )
     if (personal) {
       this.confirmedChoices = status.projectChoices ?? {}
       this.needsChoiceReview =
         status.consentVersion === "desktop-project-sync-v1" &&
         Object.keys(this.confirmedChoices).length === 0
     }
-    const projects = snapshot.projects
     if (!projects) return
-    const superseded = projects.groups.filter((group) =>
-      hasRecordedFolderChoice(status.projectChoices, group),
-    )
-    let cleared = false
-    for (const { id } of superseded) {
-      const suggestion = this.discoveryChoices.get(id)
-      if (!suggestion || suggestion.kind === "manual") continue
-      if (!cleared) {
-        this.choices = { ...this.choices }
-        this.targets = { ...this.targets }
-      }
-      this.clearSuggestion(id, suggestion, false)
-      cleared = true
-    }
-    if (!cleared && (!projects.loaded || projects.loading)) return
-    const choices = this.viewChoices(
-      projects.groups,
+    const reviewChanged = projects.needsChoiceReview !== this.needsChoiceReview
+    const defaultSelection = this.usesDefaultSelection(
       projects.workspaces,
       snapshot.teamStatuses,
     )
-    const selectionKey = this.selectionKey(projects.groups, choices)
-    if (!personal && !cleared && selectionKey === projects.selectionKey) return
+    let cleared = false
+    if (policyChanged && status.projectChoices && this.discoveryChoices.size) {
+      const copyChoices = this.copyChoicesBeforeEdit()
+      for (const group of projects.groups) {
+        const suggestion = this.discoveryChoices.get(group.id)
+        if (
+          !suggestion ||
+          suggestion.kind === "manual" ||
+          !hasRecordedFolderChoice(status.projectChoices, group)
+        )
+          continue
+        this.clearSuggestion(group.id, suggestion, false, copyChoices)
+        cleared = true
+      }
+    }
+    const unverified = !projects.loaded || projects.loading
+    if (
+      !cleared &&
+      (unverified ||
+        (!reviewChanged &&
+          usedDefaultSelection === defaultSelection &&
+          !(personal && policyChanged)))
+    )
+      return
+    const { choices, targets } = this.viewSelection(
+      projects.groups,
+      defaultSelection,
+      unverified,
+    )
+    const selectionKey = unverified
+      ? projects.selectionKey
+      : this.selectionKey(projects.groups, choices)
+    if (
+      !cleared &&
+      !reviewChanged &&
+      selectionKey === projects.selectionKey &&
+      sameProjectChoices(projects.choices, choices)
+    )
+      return
     return {
       ...projects,
       choices,
-      targets: this.targets,
+      targets,
       ...(cleared && { suggestedProjectIds: this.collectSuggestedProjectIds() }),
       selectionKey,
       needsChoiceReview: this.needsChoiceReview,
     }
   }
 
-  private viewChoices(
-    groups: CloudProjectGroup[],
-    workspaces?: readonly CloudWorkspace[],
-    teamStatuses = this.observer.getSnapshot().teamStatuses,
+  private usesDefaultSelection(
+    workspaces: readonly CloudWorkspace[] | undefined,
+    teamStatuses: CloudViewSnapshot["teamStatuses"],
   ) {
-    const defaultSelection =
+    return (
       !this.observer.requireDestination &&
       !this.needsChoiceReview &&
       (workspaces?.length ?? 0) <= 1 &&
       Object.keys(teamStatuses ?? {}).length === 0
-    return cloudProjectChoices(groups, this.confirmedChoices, this.choices, defaultSelection)
+    )
+  }
+
+  /** Show previous suggestions during an unverified read. Keep them out of the upload draft. */
+  private viewSelection(
+    groups: CloudProjectGroup[],
+    defaultSelection: boolean,
+    unverified = false,
+  ) {
+    if (!unverified)
+      return {
+        choices: cloudProjectChoices(
+          groups,
+          this.confirmedChoices,
+          this.choices,
+          defaultSelection,
+        ),
+        targets: this.targets,
+      }
+    const choices = Object.fromEntries(groups.map(({ id }) => [id, this.choices[id] ?? false]))
+    let targets = this.targets
+    for (const { id } of groups) {
+      const suggestion = this.discoveryChoices.get(id)
+      if (suggestion?.kind !== "suspended") continue
+      if (targets === this.targets) targets = { ...this.targets }
+      choices[id] = true
+      targets[id] = suggestion.destinationId
+    }
+    return { choices, targets }
+  }
+
+  /** Copy the draft on its first edit so published snapshots keep their original choices. */
+  private copyChoicesBeforeEdit() {
+    const previous = this.choices
+    return () => {
+      if (this.choices !== previous) return
+      this.choices = { ...this.choices }
+      this.targets = { ...this.targets }
+    }
   }
 
   /** Resolve a group against the current source evidence. */
@@ -183,6 +264,7 @@ export class CloudProjectDraft {
   ) {
     const provisional = state === "provisional"
     const preview = state === "preview"
+    const unverified = provisional || preview
     if (preview) this.pages = startProjectScan(pages)
     else if (!provisional) this.pages = pages
     const { groups: discovered, hasMore } = this.observer.viewProjects(
@@ -269,13 +351,15 @@ export class CloudProjectDraft {
     const newGroups = [...current.values()].filter(
       (group) => !group.memberPaths.some((path) => retainedPaths.has(path)),
     )
-    const groups = [
+    const displayed = [
       ...retained,
       ...(this.observer.sortNewGroups ? sortOnboardingProjectGroups(newGroups) : newGroups),
     ]
-    this.choices = { ...this.choices }
-    this.targets = { ...this.targets }
-    if (!provisional && !preview) {
+    const groups = unverified
+      ? displayed.map(({ githubOrganization: _organization, ...group }) => group)
+      : displayed
+    const copyChoices = this.copyChoicesBeforeEdit()
+    if (!unverified) {
       const groupsById = new Map(groups.map((group) => [group.id, group]))
       for (const [id, choice] of this.discoveryChoices) {
         if (choice.kind !== "manual") continue
@@ -284,6 +368,7 @@ export class CloudProjectDraft {
         if (group?.captureSupported && displayedProjectConfirmationKey(group) === choice.binding)
           continue
         this.discoveryChoices.delete(id)
+        copyChoices()
         delete this.targets[id]
         if (group) {
           this.choices[id] = false
@@ -292,25 +377,32 @@ export class CloudProjectDraft {
       }
     }
     if (this.observer.suggestTeams())
-      this.updateTeamSuggestions(groups, workspaces, snapshot, {
+      this.updateTeamSuggestions(groups, workspaces, snapshot, copyChoices, {
+        scopeVerified: !unverified,
         canSuggest: state === "paused" || !incompleteRead,
-        canRestore: state === "paused-after-error",
-        scopeVerified: !provisional && !preview,
         incompleteRead,
       })
-    const choices = provisional
-      ? Object.fromEntries(groups.map(({ id }) => [id, this.choices[id] ?? false]))
-      : this.viewChoices(groups, workspaces)
-    const selectionKey = provisional ? "" : this.selectionKey(groups, choices, workspaces ?? [])
+    const { choices, targets } = this.viewSelection(
+      groups,
+      this.usesDefaultSelection(workspaces, snapshot.teamStatuses),
+      unverified,
+    )
+    const selectionKey = unverified ? "" : this.selectionKey(groups, choices, workspaces ?? [])
     this.observer.replaceProjects(
       {
         groups,
         choices,
         workspaces,
-        targets: this.targets,
-        loaded: !provisional && !preview,
-        loading: provisional || preview,
+        targets,
+        loaded: !unverified,
+        loading: unverified,
         preview,
+        deferredDirs: provisional
+          ? undefined
+          : state === "refreshing" && pages.pages.size === 0
+            ? snapshot.projects?.deferredDirs
+            : pages.deferredDirs,
+        foregroundElapsed: snapshot.projects?.foregroundElapsed,
         suggestedProjectIds: this.collectSuggestedProjectIds(),
         retrying: state === "refreshing",
         paging:
@@ -335,29 +427,33 @@ export class CloudProjectDraft {
   }
 
   /** Remove an active suggestion from the upload draft. Keep its proof if the scan is incomplete. */
-  private clearSuggestion(id: string, choice: TeamSuggestion, suspend: boolean) {
-    delete this.choices[id]
-    delete this.targets[id]
-    if (suspend) this.discoveryChoices.set(id, { ...choice, kind: "suspended" })
-    else this.discoveryChoices.delete(id)
+  private clearSuggestion(
+    id: string,
+    choice: TeamSuggestion,
+    suspend: boolean,
+    copyChoices: () => void,
+  ) {
+    if (choice.kind === "suggested") {
+      copyChoices()
+      delete this.choices[id]
+      delete this.targets[id]
+    }
+    if (!suspend) this.discoveryChoices.delete(id)
+    else if (choice.kind === "suggested")
+      this.discoveryChoices.set(id, { ...choice, kind: "suspended" })
   }
 
-  /** Check active suggestions on every read. After an error, restore only previous suggestions. */
+  /** Keep or restore a suggestion only when the read proves the same folder and Team. */
   private updateTeamSuggestions(
     groups: CloudProjectGroup[],
     workspaces: readonly CloudWorkspace[] | undefined,
     snapshot: CloudViewSnapshot,
+    copyChoices: () => void,
     {
-      canSuggest,
-      canRestore,
       scopeVerified,
+      canSuggest,
       incompleteRead,
-    }: {
-      canSuggest: boolean
-      canRestore: boolean
-      scopeVerified: boolean
-      incompleteRead: boolean
-    },
+    }: { scopeVerified: boolean; canSuggest: boolean; incompleteRead: boolean },
   ) {
     const previousSuggestions = new Map<string, TeamSuggestion>()
     for (const [id, choice] of this.discoveryChoices) {
@@ -369,14 +465,14 @@ export class CloudProjectDraft {
       const previous = previousSuggestions.get(group.id)
       if (previous) {
         previousSuggestions.delete(group.id)
-        this.clearSuggestion(group.id, previous, !binding)
-        if (!binding) continue
-        if (!sameTeamSuggestion(previous, proof)) {
-          this.choices[group.id] = false
+        if (!binding) {
+          this.clearSuggestion(group.id, previous, true, copyChoices)
           continue
         }
-        if (!canSuggest && !canRestore && previous.kind === "suspended") {
-          this.discoveryChoices.set(group.id, previous)
+        if (!sameTeamSuggestion(previous, proof)) {
+          this.clearSuggestion(group.id, previous, false, copyChoices)
+          copyChoices()
+          this.choices[group.id] = false
           continue
         }
       }
@@ -386,21 +482,26 @@ export class CloudProjectDraft {
         this.needsChoiceReview ||
         cloudUploadStatusUnknown(snapshot.ongoing) ||
         this.observer.hasSavedProject(group.id) ||
-        Object.hasOwn(this.choices, group.id) ||
+        (!previous && Object.hasOwn(this.choices, group.id)) ||
         hasRecordedChoiceForFolder(snapshot, group) ||
         !!teamFoldersToConfirm(snapshot, proof.team.id)
-      )
+      ) {
+        if (previous) this.clearSuggestion(group.id, previous, false, copyChoices)
         continue
+      }
+      if (previous?.kind === "suggested") continue
+      copyChoices()
       this.choices[group.id] = true
       this.targets[group.id] = proof.team.id
       this.discoveryChoices.set(group.id, {
         kind: "suggested",
         binding: proof.binding,
         workspaceBinding: proof.workspaceBinding,
+        destinationId: proof.team.id,
       })
     }
     for (const [id, previous] of previousSuggestions)
-      this.clearSuggestion(id, previous, incompleteRead)
+      this.clearSuggestion(id, previous, incompleteRead, copyChoices)
   }
 
   /** Require review when a staged folder no longer matches the displayed evidence. */
@@ -483,7 +584,10 @@ export class CloudProjectDraft {
     if (!changed) return
     this.choices = choicesDraft
     this.targets = targets
-    const choices = this.viewChoices(projects.groups, projects.workspaces)
+    const { choices } = this.viewSelection(
+      projects.groups,
+      this.usesDefaultSelection(projects.workspaces, this.observer.getSnapshot().teamStatuses),
+    )
     this.observer.replaceProjects(
       {
         ...projects,

@@ -38,6 +38,7 @@ export function mergeProjectPage(
   } while (next)
 
   const verified = [...connected.values()]
+  const deferredDirs = [...new Set(verified.flatMap((item) => item.deferredDirs ?? []))]
   const partial = verified.some((item) => item.partial)
   const groups = verified.reduce<DesktopCloudProjectGroup[]>(
     (groups, { groups: pageGroups }) => mergeCloudProjectGroups(groups, pageGroups),
@@ -55,7 +56,7 @@ export function mergeProjectPage(
     (sources, { sourceRoots }) => mergeProjectSources(sources, sourceRoots),
     [],
   )
-  return { pages: connected, groups, sources, next, deferred, partial }
+  return { pages: connected, groups, sources, next, deferred, partial, deferredDirs }
 }
 
 /** Keep row identity and metadata. Only replies to the new scan can supply bindings. */
@@ -71,6 +72,7 @@ export function startProjectScan(previous?: ProjectPages): ProjectPages {
     sources: [],
     next: null,
     deferred: undefined,
+    deferredDirs: [],
     partial: true,
   }
 }
@@ -88,4 +90,5 @@ export type ProjectPages = {
   next: CloudProjectCursor | null
   deferred: CloudProjectCursor | null | undefined
   partial: boolean
+  deferredDirs: readonly string[]
 }

@@ -197,6 +197,7 @@ Older Cloud-enabled builds reject extra fields in some responses. Update those
 builds before sending fields they do not recognize.
 
 The workspace list returns `{workspaces:[{workspace_id,name,type,membership_generation,identities}]}`.
+Desktop does not send a metadata request header.
 Each `workspace_id` is a UUID string and `type` is `personal` or `team`.
 `membership_generation` is an opaque string for Team and `null` for Personal.
 `identities` lists verified identities. Each entry has `provider`, `authority`,

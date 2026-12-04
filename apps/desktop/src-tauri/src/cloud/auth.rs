@@ -898,51 +898,49 @@ fn workspace_github_organization(
         return None;
     }
     #[derive(Deserialize)]
-    struct IdentityKind<'a> {
+    struct IdentityEntry<'a> {
         provider: String,
         #[serde(borrow)]
         metadata: &'a RawValue,
+        #[serde(borrow)]
+        authority: Option<&'a RawValue>,
+        #[serde(borrow)]
+        subject: Option<&'a RawValue>,
     }
     #[derive(Deserialize)]
-    struct MetadataKind {
+    struct OrganizationMetadata<'a> {
         kind: String,
+        #[serde(borrow)]
+        login: Option<&'a RawValue>,
     }
     let value = value?;
     let identities = serde_json::from_str::<Vec<&RawValue>>(value.get()).ok()?;
-    let mut organizations = identities.into_iter().filter(|identity| {
+    let mut organizations = identities.into_iter().filter_map(|identity| {
         // Serde accepts arrays for structs. The API requires objects.
-        identity.get().starts_with('{')
-            && serde_json::from_str::<IdentityKind>(identity.get()).is_ok_and(|entry| {
-                entry.provider == "github"
-                    && entry.metadata.get().starts_with('{')
-                    && serde_json::from_str::<MetadataKind>(entry.metadata.get())
-                        .is_ok_and(|metadata| metadata.kind == "organization")
-            })
+        if !identity.get().starts_with('{') {
+            return None;
+        }
+        let entry: IdentityEntry<'_> = serde_json::from_str(identity.get()).ok()?;
+        if entry.provider != "github" || !entry.metadata.get().starts_with('{') {
+            return None;
+        }
+        let metadata: OrganizationMetadata<'_> = serde_json::from_str(entry.metadata.get()).ok()?;
+        (metadata.kind == "organization").then_some((entry, metadata))
     });
-    let organization = organizations.next()?;
+    // Count candidates before validating their display fields.
+    let (entry, metadata) = organizations.next()?;
     if organizations.next().is_some() {
         return None;
     }
-    #[derive(Deserialize)]
-    struct OrganizationEntry {
-        authority: String,
-        subject: String,
-        metadata: OrganizationMetadata,
-    }
-    #[derive(Deserialize)]
-    struct OrganizationMetadata {
-        login: String,
-    }
-    let entry = serde_json::from_str::<OrganizationEntry>(organization.get()).ok()?;
-    if entry.authority != "https://github.com"
-        || !bounded(&entry.subject, 256)
-        || entry.subject.trim() != entry.subject
-    {
+    let authority: String = serde_json::from_str(entry.authority?.get()).ok()?;
+    let subject: String = serde_json::from_str(entry.subject?.get()).ok()?;
+    let login: String = serde_json::from_str(metadata.login?.get()).ok()?;
+    if authority != "https://github.com" || !bounded(&subject, 256) || subject.trim() != subject {
         return None;
     }
     Some(GithubOrganization {
-        subject: entry.subject,
-        login: github_organization_slug(&entry.metadata.login)?,
+        subject,
+        login: github_organization_slug(&login)?,
     })
 }
 

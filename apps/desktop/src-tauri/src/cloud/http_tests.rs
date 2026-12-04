@@ -147,6 +147,11 @@ fn cloud_http_workspace_list_projects_only_one_verified_github_organization_per_
         ),
         ("team", json!([invalid_login]), false),
         ("team", json!([identity, invalid_login]), false),
+        (
+            "team",
+            json!([identity, changed_field("/subject", json!(12345))]),
+            false,
+        ),
         ("team", json!([other_provider, identity, other_kind]), true),
         (
             "team",
@@ -163,12 +168,20 @@ fn cloud_http_workspace_list_projects_only_one_verified_github_organization_per_
         ),
         (
             "team",
-            json!([changed_field("/metadata", json!(["organization"]))]),
+            json!([changed_field(
+                "/metadata",
+                json!(["organization", "example-org"])
+            )]),
             false,
         ),
         (
             "team",
-            json!([["github", {"kind": "organization", "login": "example-org"}]]),
+            json!([[
+                "github",
+                {"kind": "organization", "login": "example-org"},
+                "https://github.com",
+                "12345"
+            ]]),
             false,
         ),
         (
@@ -215,7 +228,13 @@ fn cloud_http_workspace_list_projects_only_one_verified_github_organization_per_
         assert!(dto.get("identities").is_none());
         assert!(dto.get("membershipGeneration").is_none());
     }
-    worker.join().unwrap();
+    let request = worker.join().unwrap();
+    assert_eq!(request.line, "GET /v1/captures/destinations HTTP/1.1");
+    assert_eq!(
+        request.header("authorization"),
+        Some("Bearer synthetic-access")
+    );
+    assert!(request.header("antiburn-workspace-metadata").is_none());
 }
 
 #[test]
@@ -226,7 +245,7 @@ fn cloud_http_skips_deep_malformed_identity_metadata_without_losing_workspaces()
             {{"workspace_id":"12345678-1234-1234-1234-123456789abc","name":"Team","type":"team",
               "membership_generation":"opaque","identities":[{nested},
                 {{"provider":"github","authority":"https://github.com","subject":"42",
-                  "metadata":{{"kind":"organization","login":"example-org"}}}}
+                   "metadata":{{"kind":"organization","login":"example-org","future":{nested}}}}}
               ]}},
             {{"workspace_id":"12345678-1234-1234-1234-123456789abd","name":"Other","type":"team",
               "membership_generation":"opaque","identities":{nested}}}

@@ -61,6 +61,9 @@ export interface CloudViewSnapshot {
     targets?: Readonly<Record<string, string>> | undefined
     loading: boolean
     preview?: boolean
+    deferredDirs?: readonly string[] | undefined
+    /** The check continues after the initial wait indicator ends. */
+    foregroundElapsed?: boolean | undefined
     suggestedProjectIds?: ReadonlySet<string>
     /** Discovery is still running after the initial quick attempts. */
     retrying?: boolean

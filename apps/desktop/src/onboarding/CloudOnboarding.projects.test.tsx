@@ -1025,9 +1025,9 @@ it("keeps one saved destination of a folder with rules in several workspaces", a
   expect(ongoing.enable).not.toHaveBeenCalled()
 })
 
-it.each([true, false])(
-  "keeps a saved Team when starting another folder in Personal (Team available: %s)",
-  async (available) => {
+it.each(["listed", "unlisted", "no workspace endpoint"] as const)(
+  "keeps a saved Team when starting another folder in Personal (%s)",
+  async (workspaceList) => {
     const { port, ongoing } = cloudProjectFixture()
     const saved = projectGroup()
     const folder = projectGroup({
@@ -1045,7 +1045,11 @@ it.each([true, false])(
       nextCursor: null,
       partial: false,
     })
-    port.workspaces = vi.fn(async () => (available ? [personal, team] : [personal]))
+    if (workspaceList === "no workspace endpoint") delete port.workspaces
+    else
+      port.workspaces = vi.fn(async () =>
+        workspaceList === "listed" ? [personal, team] : [personal],
+      )
     ongoing.status.mockResolvedValue(
       ongoingStatus({
         teamStatuses: [
@@ -1067,14 +1071,16 @@ it.each([true, false])(
     })
     await waitFor(() => expect(savedPicker).toHaveValue(team.id))
     expect(savedPicker).toBeEnabled()
-    expect(savedPicker).toHaveDisplayValue(available ? team.name : `${team.name} (unavailable)`)
+    expect(savedPicker).toHaveDisplayValue(
+      workspaceList === "unlisted" ? `${team.name} (unavailable)` : team.name,
+    )
     expect(screen.getByText("1 folder selected")).toBeVisible()
     const next = screen.getByRole("combobox", { name: /Sync destination for Local/ })
     fireEvent.change(next, { target: { value: personal.id } })
     expect(screen.getByText("2 folders selected")).toBeVisible()
     const disclosure = "Team owners and admins can read sessions synced to their workspace."
     expect(screen.getByRole("button", { name: "Start syncing" })).toHaveAccessibleDescription(
-      available ? expect.stringContaining(disclosure) : expect.not.stringContaining(disclosure),
+      expect.stringContaining(disclosure),
     )
     fireEvent.click(screen.getByRole("button", { name: "Start syncing" }))
     await waitFor(() => expect(ongoing.enable).toHaveBeenCalledOnce())
@@ -1303,7 +1309,7 @@ it("keeps verified folders selectable without a partial discovery warning", asyn
   expect(ongoing.enable).not.toHaveBeenCalled()
 })
 
-it("automatically finishes additional native discovery batches", async () => {
+it("pauses additional native discovery after the foreground wait and resumes on request", async () => {
   const { port, ongoing } = cloudProjectFixture()
   const group = projectGroup({ sessionCount: 7 })
   const { sourceKind, sourcePath } = group.projects[0]!
@@ -1327,7 +1333,7 @@ it("automatically finishes additional native discovery batches", async () => {
       <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
     )
     await act(() => vi.advanceTimersByTimeAsync(7_100))
-    expect(screen.getByText("Checking more folders…", { exact: true })).toBeVisible()
+    expect(screen.getByText("Folder checks are taking longer than usual.")).toBeVisible()
     expect(screen.getByText("7 sessions")).toBeVisible()
     expect(screen.getByText("1 found")).toBeVisible()
     expect(screen.queryByRole("button", { name: "Check more folders" })).not.toBeInTheDocument()
@@ -1344,6 +1350,9 @@ it("automatically finishes additional native discovery batches", async () => {
     expect(screen.getByText("1 folder selected")).toBeVisible()
     expect(screen.queryByText("Checking more folders…")).not.toBeInTheDocument()
     expect(screen.queryByText("More folders may be available.")).not.toBeInTheDocument()
+    const more = screen.getByRole("button", { name: "Check more folders" })
+    expect(ongoing.groups).toHaveBeenCalledTimes(3)
+    await act(async () => fireEvent.click(more))
     expect(screen.queryByRole("button", { name: "Check more folders" })).not.toBeInTheDocument()
     expect(destination).toHaveValue(personal.id)
     expect(ongoing.groups.mock.calls.map(([, cursor]) => cursor)).toEqual([
@@ -1406,14 +1415,14 @@ it.each([
       )
       await act(() => vi.advanceTimersByTimeAsync(7_100))
       expect(finishBatch).toBeTypeOf("function")
-      expect(screen.getByText("Checking more folders…")).toBeVisible()
+      expect(screen.getByText("Folder checks are taking longer than usual.")).toBeVisible()
       const destination = screen.getByRole("combobox", { name: /Sync destination for Studio/ })
       const start = screen.getByRole("button", { name: "Start syncing" })
       fireEvent.change(destination, { target: { value: workspace.id } })
       expect(start).toBeEnabled()
       if (changed) {
         await act(async () => finishBatch({ ...listing, groups: [updated, other] }))
-        expect(screen.getByText("Checking more folders…")).toBeVisible()
+        expect(screen.getByRole("button", { name: "Check more folders" })).toBeVisible()
         expect(start).toBeDisabled()
         fireEvent.click(start)
         expect(ongoing.enable).not.toHaveBeenCalled()
