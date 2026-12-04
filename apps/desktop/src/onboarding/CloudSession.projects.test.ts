@@ -358,7 +358,7 @@ it("keeps later folder rows and their staged choices when the first page refresh
     expect(session.getSnapshot().projects).toMatchObject({
       groups: [{ id: "studio", sessionCount: 12 }, { id: "later" }],
       choices: { studio: true, later: false },
-      hasMore: false,
+      hasMore: true,
     })
     expect(ongoing.enable).not.toHaveBeenCalled()
   } finally {
@@ -366,7 +366,107 @@ it("keeps later folder rows and their staged choices when the first page refresh
   }
 })
 
-it("keeps disconnected rows visible without counting or approving cached members", async () => {
+it.each([true, false])(
+  "waits for the full folder scope before clearing a destination (restored: %s)",
+  async (restored) => {
+    const { port, ongoing } = cloudProjectFixture()
+    const full = projectGroup()
+    const anchor = full.projects[0]!
+    const narrower = { ...full, folderPaths: [full.path], worktreeCount: 0, projects: [anchor] }
+    const cursor = { environment: "native", cwd: "/Example/Next" }
+    const firstPage = {
+      groups: [full],
+      nextCursor: null,
+      partial: false,
+      sourceRoots: [{ sourceKind: anchor.sourceKind, path: anchor.sourcePath }],
+    }
+    ongoing.groups
+      .mockResolvedValueOnce(firstPage)
+      .mockResolvedValueOnce({ ...firstPage, groups: [narrower], nextCursor: cursor })
+      .mockResolvedValueOnce({ ...firstPage, groups: [restored ? full : narrower] })
+
+    const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+    const stop = session.subscribe(vi.fn())
+    try {
+      await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
+      session.selectProject(full.id, true, "synthetic-personal")
+      await session.loadProjects()
+      const pending = session.getSnapshot()
+      expect(pending.projects?.hasMore).toBe(true)
+      expect(pending.projects?.targets?.[full.id]).toBe("synthetic-personal")
+      expect(pending.projects?.groups[0]?.confirmationPending).toBe(true)
+      expect(await session.startSync(pending)).toBeFalsy()
+      expect(ongoing.enable).not.toHaveBeenCalled()
+
+      await session.loadMoreProjects()
+      const done = session.getSnapshot()
+      expect(done.projects?.groups[0]?.confirmationPending).toBeUndefined()
+      expect(done.projects?.choices[full.id]).toBe(restored)
+      expect(done.projects?.targets?.[full.id]).toBe(
+        restored ? "synthetic-personal" : undefined,
+      )
+      expect(!!done.projects?.groups[0]?.destinationNeedsReview).toBe(!restored)
+    } finally {
+      stop()
+    }
+  },
+)
+
+it("requires a new choice when a Team suggestion gains worktrees", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const team = {
+    id: "suggested-team",
+    name: "Example Team",
+    kind: "team",
+    githubOrganization: { subject: "42", login: "example" },
+  } as const
+  const studio = projectGroup({ githubOrganization: team.githubOrganization.login })
+  const anchor = studio.projects[0]!
+  const page = {
+    groups: [studio],
+    nextCursor: null,
+    partial: false,
+    sourceRoots: [{ sourceKind: anchor.sourceKind, path: anchor.sourcePath }],
+  }
+  port.workspaces = vi.fn(async () => [
+    { id: "synthetic-personal", name: "Personal", kind: "personal" as const },
+    team,
+  ])
+  ongoing.previewGroups = vi.fn(async () => ({ ...page, groups: [] }))
+  ongoing.groups.mockResolvedValue(page)
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() =>
+      expect(session.getSnapshot().projects?.suggestedProjectIds?.has(studio.id)).toBe(true),
+    )
+    const path = "/Example/New Worktree"
+    const changed = {
+      ...studio,
+      folderPaths: [...studio.folderPaths, path],
+      projects: [...studio.projects, { ...anchor, projectPath: path }],
+    }
+    ongoing.groups.mockResolvedValue({ ...page, groups: [changed], partial: true })
+    await session.loadProjects()
+    const review = session.getSnapshot().projects
+    expect(review?.choices[studio.id]).toBe(false)
+    expect(review?.targets?.[studio.id]).toBeUndefined()
+    expect(review?.suggestedProjectIds?.has(studio.id)).toBe(false)
+    expect(review?.groups[0]?.destinationNeedsReview).toBe(true)
+
+    ongoing.groups.mockResolvedValue({ ...page, groups: [changed] })
+    await session.loadProjects()
+    expect(session.getSnapshot().projects?.choices[studio.id]).toBe(false)
+    session.selectProject(studio.id, true, team.id)
+    expect(session.getSnapshot().projects?.targets?.[studio.id]).toBe(team.id)
+    expect(session.onboardingSelectionNeedsReview).toBe(false)
+    expect(ongoing.enable).not.toHaveBeenCalled()
+  } finally {
+    stop()
+  }
+})
+
+it("keeps disconnected rows and counts without approving cached members", async () => {
   const { port, ongoing } = cloudProjectFixture()
   const studio = projectGroup()
   const staleWorktree = "/Example/worktrees/older"
@@ -398,6 +498,7 @@ it("keeps disconnected rows visible without counting or approving cached members
       ...first,
       nextCursor: { ...first.nextCursor, cwd: "/Example/NewBoundary" },
     })
+    .mockResolvedValueOnce({ ...first, groups: [], nextCursor: null })
   const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   try {
@@ -408,10 +509,24 @@ it("keeps disconnected rows visible without counting or approving cached members
     expect(session.getSnapshot().projects).toMatchObject({
       hasMore: true,
       groups: [
-        { id: "studio", sessionCount: 12, memberPaths: studio.folderPaths },
-        { id: "later", sessionCount: null, discoveryStale: true, captureSupported: false },
+        {
+          id: "studio",
+          sessionCount: 27,
+          memberPaths: [...oldStudio.folderPaths].sort(),
+          discoveryStale: true,
+        },
+        {
+          id: "later",
+          sessionCount: later.sessionCount,
+          discoveryStale: true,
+          captureSupported: false,
+        },
       ],
     })
+    await session.startSync()
+    expect(ongoing.enable).not.toHaveBeenCalled()
+    await session.loadMoreProjects()
+    expect(session.getSnapshot().projects?.groups.map(({ id }) => id)).toEqual(["studio"])
     await session.startSync()
     expect(ongoing.enable).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ projects: studio.projects }),

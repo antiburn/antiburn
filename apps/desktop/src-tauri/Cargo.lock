@@ -94,7 +94,7 @@ dependencies = [
 
 [[package]]
 name = "antiburn"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "antiburn-anchored-window",
  "antiburn-checks",
@@ -117,6 +117,7 @@ dependencies = [
  "jiff",
  "keyring",
  "libc",
+ "md-5",
  "notify",
  "objc2",
  "objc2-app-kit",
@@ -238,7 +239,7 @@ dependencies = [
 
 [[package]]
 name = "antiburn-local"
-version = "0.15.3"
+version = "0.15.4"
 dependencies = [
  "anyhow",
  "async-trait",

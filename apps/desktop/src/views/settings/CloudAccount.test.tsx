@@ -1,11 +1,7 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { useSyncExternalStore } from "react"
 import { expect, it, vi } from "vitest"
-import {
-  emptyCloudSnapshot,
-  type CloudSnapshot,
-  type CloudWorkspaceRecovery,
-} from "../../lib/cloud"
+import { emptyCloudSnapshot, type CloudSnapshot } from "../../lib/cloud"
 import { CloudSession } from "../../onboarding/CloudSession"
 import { cloudCaptureUnsupported } from "../../onboarding/cloudProjectScope"
 import { CloudAccount } from "./CloudAccount"
@@ -13,28 +9,20 @@ import {
   cloudProjectFixture,
   localToolsFixture,
   ongoingStatus,
+  projectGroup,
 } from "../../onboarding/__tests__/cloudProjectFixtures"
 
 function fixture(initial?: CloudSnapshot) {
   let value: CloudSnapshot = initial ?? {
     ...emptyCloudSnapshot,
     authEnabled: true,
-    status: "revocation_unconfirmed",
-    revocationPending: true,
-    localResetAvailable: true,
+    status: "signed_out",
   }
   let publish: (value: CloudSnapshot) => void = () => {}
-  let publishWorkspace: (value: CloudWorkspaceRecovery) => void = () => {}
-  const resetLocal = vi.fn(async () => {
-    value = {
-      ...emptyCloudSnapshot,
-      authEnabled: true,
-      status: "signed_out",
-      remoteRevocationUnconfirmed: true,
-    }
+  const signOut = vi.fn(async () => {
+    value = { ...emptyCloudSnapshot, authEnabled: true, status: "signed_out" }
     return value
   })
-  const signOut = vi.fn(async () => value)
   const cancel = vi.fn(async () => {
     value = { ...value, status: "cancelled" }
     return value
@@ -52,12 +40,7 @@ function fixture(initial?: CloudSnapshot) {
         publish = listener
         return () => {}
       },
-      watchWorkspace: async (listener) => {
-        publishWorkspace = listener
-        return () => {}
-      },
       localTools: localToolsFixture().port,
-      resetLocal,
       signOut,
       cancel,
       save,
@@ -66,13 +49,11 @@ function fixture(initial?: CloudSnapshot) {
   )
   return {
     session,
-    resetLocal,
     signOut,
     cancel,
     save,
     ongoing,
     emit: (next: CloudSnapshot) => publish(next),
-    emitWorkspace: (next: CloudWorkspaceRecovery) => publishWorkspace(next),
   }
 }
 
@@ -84,6 +65,27 @@ function Account({ session }: { session: CloudSession }) {
   )
   return <CloudAccount session={session} value={value} />
 }
+
+it("shows the signed-in avatar in Settings without moving focus from Sign out", async () => {
+  const avatarUrl = "https://avatars.githubusercontent.com/u/42?v=4"
+  const { session } = fixture({
+    ...emptyCloudSnapshot,
+    authEnabled: true,
+    status: "signed_in",
+    identity: { id: "synthetic-account", login: "Example", avatarUrl },
+  })
+  const { container } = render(<Account session={session} />)
+  await screen.findByText("Signed in as Example")
+  const signOut = screen.getByRole("button", { name: "Sign out" })
+  signOut.focus()
+  const avatar = container.querySelector(`img[src="${avatarUrl}"]`)!
+  expect(avatar).toHaveAttribute("referrerpolicy", "no-referrer")
+  fireEvent.load(avatar)
+  expect(avatar).toBeVisible()
+  fireEvent.error(avatar)
+  expect(avatar).not.toBeInTheDocument()
+  expect(signOut).toHaveFocus()
+})
 
 it("lets the user cancel a pending browser approval from Settings", async () => {
   const { session, cancel, signOut } = fixture({
@@ -103,49 +105,31 @@ it("lets the user cancel a pending browser approval from Settings", async () => 
   expect(signOut).not.toHaveBeenCalled()
 })
 
-it("requires an explicit local reset without warning about an earlier Cloud connection", async () => {
-  const { session, resetLocal, emit } = fixture()
-  render(<Account session={session} />)
-  fireEvent.click(await screen.findByRole("button", { name: "Reset sign-in on this device" }))
-  expect(resetLocal).not.toHaveBeenCalled()
-  expect(screen.getByText(/This clears local sign-in only/)).toBeVisible()
-  fireEvent.click(screen.getByRole("button", { name: "Reset sign-in" }))
-  await waitFor(() => expect(resetLocal).toHaveBeenCalledOnce())
-  expect(await screen.findByRole("button", { name: "Sign in with GitHub" })).toBeEnabled()
-  expect(screen.queryByText(/Cloud has not confirmed an earlier sign-out/)).toBeNull()
-  act(() =>
-    emit({
-      ...emptyCloudSnapshot,
-      authEnabled: true,
-      status: "signed_in",
-      identity: { id: "synthetic-account", login: "Example" },
-      destination: { id: "personal", name: "Personal", kind: "personal" },
-      remoteRevocationUnconfirmed: true,
-    }),
-  )
-  expect(screen.getByText("Signed in as Example")).toBeVisible()
-  expect(screen.queryByText(/Cloud has not confirmed an earlier sign-out/)).toBeNull()
-})
-
-it("requires cleanup before signing in again when the connection requires it", async () => {
-  const { session, emit } = fixture({
+it("offers fresh sign-in as soon as local sign-out finishes", async () => {
+  const { session, signOut } = fixture({
     ...emptyCloudSnapshot,
     authEnabled: true,
     status: "signed_in",
     identity: { id: "synthetic-account", login: "Example" },
   })
   render(<Account session={session} />)
-  await screen.findByText("Signed in as Example")
-  act(() =>
-    emit({
-      ...emptyCloudSnapshot,
-      authEnabled: true,
-      status: "reauth_required",
-      revocationPending: true,
-    }),
-  )
-  expect(screen.getByText("Sign out on this device before you sign in again.")).toBeVisible()
-  expect(screen.queryByRole("button", { name: "Sign in with GitHub" })).toBeNull()
+  fireEvent.click(await screen.findByRole("button", { name: "Sign out" }))
+  expect(await screen.findByRole("button", { name: "Sign in with GitHub" })).toBeEnabled()
+  expect(signOut).toHaveBeenCalledOnce()
+  expect(screen.queryByText("Signed in as Example")).toBeNull()
+})
+
+it("can start sign-in again after the password store becomes available", async () => {
+  const { session, signOut } = fixture({
+    ...emptyCloudSnapshot,
+    authEnabled: true,
+    status: "credential_failed",
+  })
+  const begin = vi.spyOn(session, "begin")
+  render(<Account session={session} />)
+  fireEvent.click(await screen.findByRole("button", { name: "Sign in with GitHub" }))
+  expect(begin).toHaveBeenCalledOnce()
+  expect(signOut).not.toHaveBeenCalled()
 })
 
 it("refreshes eligible workspaces without signing in again or changing a saved Team policy", async () => {
@@ -276,9 +260,9 @@ it("clears the dashboard error when the shortcut disappears", async () => {
   expect(port.openDashboard).toHaveBeenCalledOnce()
 })
 
-it("keeps session access updates cancellable in Settings after sign-in is lost", async () => {
+it("keeps access updates cancellable in Settings after sign-in is lost", async () => {
   const { port, emit, ongoing } = cloudProjectFixture()
-  emit({ sessionReadsAllowed: false, sessionReadUpdateAvailable: true })
+  emit({ accessUpdateAvailable: true })
   const signOut = vi.spyOn(port, "signOut")
   const current = await port.read()
   const disconnected: CloudSnapshot = {
@@ -293,13 +277,13 @@ it("keeps session access updates cancellable in Settings after sign-in is lost",
   const cancel = vi.spyOn(port, "cancel").mockResolvedValue(disconnected)
   render(<Account session={new CloudSession(port, { analytics: false })} />)
   const updateAccess = await screen.findByRole("button", {
-    name: "Update device access to search and read Cloud sessions",
+    name: "Update device access",
   })
-  expect(screen.getByText(/approve this device to search and read/i)).toBeVisible()
+  expect(screen.getByText(/sign in again to approve access/i)).toBeVisible()
   expect(begin).not.toHaveBeenCalled()
   fireEvent.click(updateAccess)
   expect(await screen.findByRole("button", { name: "Cancel access update" })).toBeVisible()
-  expect(begin).toHaveBeenCalledExactlyOnceWith("session_reads")
+  expect(begin).toHaveBeenCalledExactlyOnceWith("required")
   expect(screen.getByText("Signed in as Example")).toBeVisible()
   expect(screen.getByText(/your current connection stays active/i)).toBeVisible()
 
@@ -319,105 +303,6 @@ it("keeps session access updates cancellable in Settings after sign-in is lost",
   expect(signOut).not.toHaveBeenCalled()
   expect(port.save).not.toHaveBeenCalled()
   expect(ongoing.enable).not.toHaveBeenCalled()
-})
-
-it("canceling the reset confirmation does not call a native cleanup action", async () => {
-  const { session, resetLocal, signOut } = fixture()
-  render(<Account session={session} />)
-  fireEvent.click(await screen.findByRole("button", { name: "Reset sign-in on this device" }))
-  fireEvent.click(screen.getByRole("button", { name: "Cancel" }))
-  expect(resetLocal).not.toHaveBeenCalled()
-  expect(signOut).not.toHaveBeenCalled()
-  expect(screen.getByRole("button", { name: "Reset sign-in on this device" })).toBeVisible()
-})
-
-it("resets only the team that needs local recovery without leaving a remote warning", async () => {
-  const accountId = "synthetic-account"
-  const team = ongoingStatus({
-    accountId,
-    destinationId: "synthetic-team",
-    workspaceName: "Example Team",
-    status: "reauth_required",
-    localResetAvailable: true,
-    remoteRevocationUnconfirmed: true,
-  })
-  const otherTeam = ongoingStatus({
-    ...team,
-    destinationId: "other-team",
-    workspaceName: "Other Team",
-    localResetAvailable: false,
-  })
-  const { port, ongoing } = cloudProjectFixture()
-  ongoing.status.mockResolvedValue(ongoingStatus({ teamStatuses: [team, otherTeam] }))
-  const resetWorkspace = vi.fn(async () => "signed_out" as const)
-  port.resetWorkspace = resetWorkspace
-  const resetLocal = vi.spyOn(port, "resetLocal")
-  const signOut = vi.spyOn(port, "signOut")
-  const session = new CloudSession(port, { analytics: false })
-  render(<Account session={session} />)
-  fireEvent.click(
-    await screen.findByRole("button", { name: "Clear old connection for Example Team" }),
-  )
-  expect(
-    screen.queryByRole("button", { name: "Clear old connection for Other Team" }),
-  ).toBeNull()
-  expect(resetWorkspace).not.toHaveBeenCalled()
-  expect(
-    screen.getByText(/does not close it in Cloud or change which folders sync/),
-  ).toBeVisible()
-  resetWorkspace.mockRejectedValueOnce(new Error("Synthetic keyring failure"))
-  const confirm = screen.getByRole("button", { name: "Confirm cleanup for Example Team" })
-  fireEvent.click(confirm)
-  expect(await screen.findByRole("alert")).toHaveTextContent(
-    "Could not clear the old Team connection",
-  )
-  await waitFor(() => expect(confirm).toBeEnabled())
-  fireEvent.click(confirm)
-  await waitFor(() =>
-    expect(resetWorkspace).toHaveBeenLastCalledWith(
-      { accountId, destinationId: "synthetic-personal" },
-      "synthetic-team",
-    ),
-  )
-  await waitFor(() =>
-    expect(screen.queryByRole("button", { name: /clear.*Example Team/i })).toBeNull(),
-  )
-  expect(screen.queryByText(/earlier connection for Example Team/)).toBeNull()
-  expect(screen.getByText("Signed in as Example")).toBeVisible()
-  expect(session.getSnapshot().workspaceConnections?.["other-team"]).toMatchObject({
-    localResetAvailable: false,
-    remoteRevocationUnconfirmed: true,
-  })
-  expect(resetLocal).not.toHaveBeenCalled()
-  expect(signOut).not.toHaveBeenCalled()
-})
-
-it("uses legacy cleanup events only for the signed-in account", async () => {
-  const accountId = "synthetic-account"
-  const { session, emitWorkspace } = fixture({
-    ...emptyCloudSnapshot,
-    authEnabled: true,
-    status: "signed_in",
-    identity: { id: accountId, login: "Example" },
-    destination: { id: "synthetic-personal", name: "Personal", kind: "personal" },
-  })
-  render(<Account session={session} />)
-  await screen.findByText("Signed in as Example")
-  const team: CloudWorkspaceRecovery = {
-    accountId,
-    workspaceId: "synthetic-team",
-    workspaceName: "Example Team",
-    remoteRevocationUnconfirmed: true,
-  }
-  act(() => emitWorkspace(team))
-  act(() => emitWorkspace({ ...team, accountId: "other-account", localResetAvailable: true }))
-  expect(
-    screen.queryByRole("button", { name: "Clear old connection for Example Team" }),
-  ).toBeNull()
-  act(() => emitWorkspace({ ...team, localResetAvailable: true }))
-  expect(
-    screen.getByRole("button", { name: "Clear old connection for Example Team" }),
-  ).toBeEnabled()
 })
 
 it("keeps revocation available when folder setup cannot load", async () => {
@@ -458,5 +343,38 @@ it.each([
   }
   await act(async () => session.startPendingProjects(session.getSnapshot(), false))
   expect(ongoing.enable).not.toHaveBeenCalled()
+  expect(ongoing.setProject).not.toHaveBeenCalled()
+})
+
+it("shows an exact grant on its saved folder when discovery regroups the path", async () => {
+  const studio = projectGroup()
+  const { port, ongoing } = cloudProjectFixture()
+  ongoing.status.mockResolvedValue(
+    ongoingStatus({
+      status: "ready",
+      consentVersion: "desktop-project-sync-v1",
+      projects: studio.projects,
+      exactProjects: studio.projects,
+      projectChoices: { [studio.id]: true },
+    }),
+  )
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+  render(<Account session={session} />)
+  await screen.findByText("Studio", { exact: true })
+
+  const listing = await ongoing.groups.getMockImplementation()!(
+    ...ongoing.groups.mock.lastCall!,
+  )
+  const replacement = projectGroup({
+    id: "studio-repository",
+    label: "Studio repository",
+    repositoryWide: true,
+  })
+  ongoing.groups.mockResolvedValue({ ...listing, groups: [replacement] })
+  await act(async () => session.loadProjects())
+
+  const row = screen.getByText("Studio", { exact: true }).closest("[data-cloud-folder]")!
+  expect(within(row as HTMLElement).getByRole("switch")).toBeChecked()
+  expect(session.projectHasSavedPermission(replacement.id, undefined, true)).toBe(false)
   expect(ongoing.setProject).not.toHaveBeenCalled()
 })

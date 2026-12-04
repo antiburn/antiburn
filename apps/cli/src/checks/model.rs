@@ -11,7 +11,7 @@ pub struct ChecksResponse {
     pub checks: Vec<CheckAssessment>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize)]
 pub struct SessionIdentity {
     pub environment_key: String,
     pub agent: String,

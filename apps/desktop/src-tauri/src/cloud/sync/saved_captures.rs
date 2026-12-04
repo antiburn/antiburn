@@ -1,7 +1,6 @@
 //! Recover saved uploads and verify Codex eligibility before dispatch.
 
 use super::super::{file_sources, upload};
-use super::discovery::reopen_waiting_source;
 use super::project_directories::exact_project_directories;
 use super::{RESERVATION_RETRY_DELAY, Runner, State, backfill_progress::SourceProblem};
 use crate::{
@@ -19,7 +18,6 @@ use antiburn_local::discovery::agents::codex::{
     CodexState, CodexThreadState, codex_thread_state_for_root,
 };
 use std::{
-    collections::BTreeSet,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -131,7 +129,10 @@ pub(super) fn restore_jobs(
     entries: &[QueueEntry],
 ) -> Result<(), String> {
     for job in jobs {
-        if job.state.codex_held() || matches!(job.state, JobState::Fenced | JobState::Recovering) {
+        if job.state.codex_held()
+            || job.state == JobState::Fenced
+            || job.state.recovering_preparation()
+        {
             continue;
         }
         if let Some(entry) = entries.iter().find(|entry| entry.identity == job.identity) {
@@ -241,194 +242,23 @@ pub(super) fn check_job_codex_state(
     }
 }
 
-#[derive(Debug, Default)]
-pub(super) struct SavedRetries {
-    pub(super) capture_ids: BTreeSet<String>,
-    pub(super) excluded_sources: Vec<String>,
-}
-
-/// Apply an explicit Retry without changing saved upload bytes. A record without
-/// a reservation is before payload capture. Keep every later interrupted record.
-/// Recovery intent survives a crash between spool cancellation and the terminal
-/// host write; the old capture ID can never be reused.
-pub(super) fn retry_saved_jobs(
-    store: &Store,
-    spool: &mut Spool,
-    policy: &Policy,
-    current: &dyn Fn() -> bool,
-) -> Result<SavedRetries, String> {
-    if policy.paused {
-        return Err("Confirm the changed Cloud folders before retrying saved work.".into());
+pub(super) fn verify_codex_source(policy: &Policy, job: &Job) -> Result<(), CaptureError> {
+    let root = policy
+        .roots
+        .iter()
+        .find(|root| root.source_scope_id == job.source_scope_id)
+        .ok_or(CaptureError::InvalidIdentity)?;
+    let (scope, key) = job
+        .identity
+        .source_id
+        .split_once('/')
+        .ok_or(CaptureError::InvalidIdentity)?;
+    if scope != root.source_scope_id || root.source_kind != SourceKind::CodexJsonl {
+        return Err(CaptureError::InvalidIdentity);
     }
-    let origin = policy
-        .resource_origin
-        .as_deref()
-        .ok_or("Confirm Cloud sync for this service.")?;
-    let entries = spool
-        .entries()
-        .map_err(|_| "Could not read saved captures.")?;
-    let mut retried = SavedRetries::default();
-    let mut codex_problem = None;
-    for mut job in store
-        .cloud_sync_jobs(&policy.account_id, &policy.destination_id, origin)
-        .map_err(|_| "Could not read saved capture jobs.")?
-    {
-        if !current() {
-            return Err("Cloud upload controls changed. Saved captures are kept.".into());
-        }
-        if !job.allowed(policy) {
-            continue;
-        }
-        let entry = entries.iter().find(|entry| entry.identity == job.identity);
-        let action = saved_retry(&job, entry);
-        if action == Some(SavedRetry::VerifyCodex) {
-            let empty = entry.is_some_and(empty_preparation);
-            let local = job.state == JobState::CodexLocalEligibilityUnverified;
-            let result = if empty || local {
-                check_job_codex_state(store, policy, &job)
-                    .and_then(|()| reopen_waiting_source(policy, &job).map(|_| ()))
-            } else {
-                check_saved_codex_eligibility(store, spool, policy, &job)
-            };
-            if !current() {
-                return Err("Cloud upload controls changed. Saved captures are kept.".into());
-            }
-            match result {
-                Ok(()) if local => {
-                    store
-                        .defer_cloud_sync_local_capture(&job, super::now())
-                        .map_err(|_| "Could not save verified Codex capture eligibility.")?;
-                    retried.capture_ids.insert(job.identity.capture_id);
-                }
-                Ok(()) if empty => {
-                    store
-                        .set_cloud_sync_job_state(&job, JobState::Recovering)
-                        .map_err(|_| "Could not save capture recovery intent.")?;
-                    job.state = JobState::Recovering;
-                    finish_empty_recovery(store, spool, &job, entry)?;
-                    retried.capture_ids.insert(job.identity.capture_id);
-                }
-                Ok(()) => {
-                    store
-                        .set_cloud_sync_job_state(&job, JobState::Queued)
-                        .map_err(|_| "Could not save verified Codex capture eligibility.")?;
-                    retried.capture_ids.insert(job.identity.capture_id);
-                }
-                Err(CaptureError::SourceExcluded) => {
-                    store
-                        .set_cloud_sync_job_state(&job, JobState::CodexExcluded)
-                        .map_err(|_| "Could not save Codex capture eligibility.")?;
-                    retried.excluded_sources.push(job.identity.source_id);
-                    retried.capture_ids.insert(job.identity.capture_id);
-                }
-                Err(error) => {
-                    codex_problem.get_or_insert(match error {
-                        CaptureError::Busy => "Codex state is busy. Try again in a moment.",
-                        CaptureError::CodexStatePending => {
-                            "Codex state is unavailable or has not recorded this session yet. Try again when it is available."
-                        }
-                        _ => "Could not verify Codex capture eligibility. Saved captures are kept.",
-                    });
-                }
-            }
-        } else if action == Some(SavedRetry::RecoverEmpty) {
-            if job.state != JobState::Recovering {
-                store
-                    .set_cloud_sync_job_state(&job, JobState::Recovering)
-                    .map_err(|_| "Could not save capture recovery intent.")?;
-                job.state = JobState::Recovering;
-            }
-            finish_empty_recovery(store, spool, &job, entry)?;
-            retried.capture_ids.insert(job.identity.capture_id);
-        } else if action == Some(SavedRetry::Requeue) {
-            store
-                .set_cloud_sync_job_state(&job, JobState::Queued)
-                .map_err(|_| "Could not retry saved capture state.")?;
-            retried.capture_ids.insert(job.identity.capture_id);
-        } else if action == Some(SavedRetry::ClearDelay) {
-            retried.capture_ids.insert(job.identity.capture_id);
-        }
-    }
-    if retried.capture_ids.is_empty()
-        && let Some(problem) = codex_problem
-    {
-        return Err(problem.into());
-    }
-    Ok(retried)
-}
-
-/// Finish an already persisted decision using only the spool record, never source.
-pub(super) fn finish_empty_recovery(
-    store: &Store,
-    spool: &mut antiburn_cloud_capture::Spool,
-    job: &Job,
-    entry: Option<&QueueEntry>,
-) -> Result<(), String> {
-    if entry.is_some() {
-        spool
-            .cancel(&job.identity)
-            .map_err(|_| "Could not finish empty capture recovery. Saved captures are kept.")?;
-    }
-    store
-        .abandon_cloud_sync_preparing(job)
-        .map_err(|_| "Could not finish capture recovery. Retry again.".into())
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum SavedRetry {
-    VerifyCodex,
-    RecoverEmpty,
-    Requeue,
-    ClearDelay,
-}
-
-/// Use the same saved evidence to offer Retry and to apply it.
-pub(super) fn saved_retry(job: &Job, entry: Option<&QueueEntry>) -> Option<SavedRetry> {
-    match (job.state, entry) {
-        (JobState::CodexLocalEligibilityUnverified, None) => Some(SavedRetry::VerifyCodex),
-        (JobState::CodexEligibilityUnverified, Some(entry))
-            if matches!(
-                entry.state,
-                CaptureState::Queued | CaptureState::AwaitingIntegrity
-            ) =>
-        {
-            Some(SavedRetry::VerifyCodex)
-        }
-        (JobState::Recovering, None) => Some(SavedRetry::RecoverEmpty),
-        (JobState::CodexEligibilityUnverified, Some(entry)) if empty_preparation(entry) => {
-            Some(SavedRetry::VerifyCodex)
-        }
-        (
-            JobState::Interrupted | JobState::Pending | JobState::Recovering | JobState::Fenced,
-            Some(entry),
-        ) if empty_preparation(entry) => Some(SavedRetry::RecoverEmpty),
-        (JobState::Fenced | JobState::Interrupted | JobState::Queued, Some(entry))
-            if matches!(
-                entry.state,
-                CaptureState::Queued | CaptureState::AwaitingIntegrity
-            ) =>
-        {
-            Some(if job.state == JobState::Queued {
-                SavedRetry::ClearDelay
-            } else {
-                SavedRetry::Requeue
-            })
-        }
-        _ => None,
-    }
-}
-
-/// Only this saved shape permits explicit retry to replace an empty preparation.
-/// It never authorizes automatic rereading of source.
-pub(super) fn empty_preparation(entry: &QueueEntry) -> bool {
-    matches!(
-        entry.state,
-        CaptureState::Preparing | CaptureState::Cancelled
-    ) && entry.reservation_id.is_none()
-        && entry.manifest.is_none()
-        && entry.upload_plan.is_none()
-        && entry.server_status.is_none()
-        && !entry.completion_submitted
+    let limits = file_sources::root_limits(root.source_kind, super::metadata_limits());
+    file_sources::reopen(root.source_kind, Path::new(&root.path), key, &limits)?;
+    Ok(())
 }
 
 /// Retry a waiting capture with the same project directory binding.

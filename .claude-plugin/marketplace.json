@@ -14,7 +14,7 @@
         "source": "git-subdir",
         "url": "https://github.com/antiburn/antiburn.git",
         "path": "plugins/antiburn",
-        "sha": "8b2e7fd22c40e69021088fe079d2bf50c472c312"
+        "sha": "0c8495b031b3cbff1ce2baf46f872cc29fe1c365"
       },
       "author": {
         "name": "Antiburn"

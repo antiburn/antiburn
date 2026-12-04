@@ -190,11 +190,7 @@ impl Spool {
         }
         if entry.state != CaptureState::Preparing
             || entry.reservation_id.is_some()
-            || entry.manifest.is_some()
-            || entry.upload_plan.is_some()
-            || entry.server_status.is_some()
-            || entry.completion_submitted
-            || directory.names(2)? != ["record.json"]
+            || !Self::preparation_is_empty(&entry, &directory)?
         {
             return Err(Error::InterruptedCapture);
         }
@@ -581,6 +577,45 @@ impl Spool {
             self.release_accepted_bytes(&entry.identity.capture_id)?;
         }
         Ok(confirmed)
+    }
+
+    /// Check that the same preparation still has only its queue record.
+    ///
+    /// The host uses this check before saving recovery intent or cancelling a
+    /// reservation. The check reads no source or saved bodies. A temporary
+    /// record, staged chunk, or any saved upload state prevents recovery.
+    pub fn is_empty_preparation(&self, entry: &QueueEntry) -> Result<bool> {
+        if !matches!(
+            entry.state,
+            CaptureState::Preparing | CaptureState::Cancelled
+        ) {
+            return Ok(false);
+        }
+        entry.identity.validate()?;
+        let name = &entry.identity.capture_id;
+        let directory = self.root.open_dir(name)?;
+        Ok(self.read_directory_entry(&directory, name)? == *entry
+            && Self::preparation_is_empty(entry, &directory)?)
+    }
+
+    /// Release an exact empty preparation after the host saves recovery intent.
+    ///
+    /// For a reserved entry the host must also save confirmation of remote
+    /// cancellation first. Recheck the record and directory before the atomic
+    /// rename that starts local deletion. Preserve accepted and staged bytes.
+    pub fn cancel_empty_preparation(&mut self, entry: &QueueEntry) -> Result<()> {
+        if !self.is_empty_preparation(entry)? {
+            return Err(Error::InterruptedCapture);
+        }
+        self.release_entry(&entry.identity.capture_id)
+    }
+
+    fn preparation_is_empty(entry: &QueueEntry, directory: &Directory) -> Result<bool> {
+        Ok(entry.manifest.is_none()
+            && entry.upload_plan.is_none()
+            && entry.server_status.is_none()
+            && !entry.completion_submitted
+            && directory.names(MAX_DIRECTORY_FILES)? == ["record.json"])
     }
 
     /// Cancel an explicit capture or discard one after the host records its exclusion.

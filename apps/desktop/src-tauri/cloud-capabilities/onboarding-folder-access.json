@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "cloud-onboarding-folder-access",
+  "description": "Allow the live onboarding window to request one protected location and open its system settings.",
+  "windows": ["onboarding"],
+  "permissions": [
+    "allow-get-folder-permissions",
+    "allow-request-folder-access",
+    "allow-open-folder-access-settings"
+  ]
+}

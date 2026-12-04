@@ -38,6 +38,7 @@ export function mergeProjectPage(
   } while (next)
 
   const verified = [...connected.values()]
+  const deferredDirs = [...new Set(verified.flatMap((item) => item.deferredDirs ?? []))]
   const partial = verified.some((item) => item.partial)
   const groups = verified.reduce<DesktopCloudProjectGroup[]>(
     (groups, { groups: pageGroups }) => mergeCloudProjectGroups(groups, pageGroups),
@@ -47,7 +48,7 @@ export function mergeProjectPage(
   if (next || partial) {
     for (const group of previous?.groups ?? [])
       if (!groupIds.has(group.id))
-        groups.push({ ...group, captureSupported: false, discoveryStale: true })
+        groups.push({ ...group, projects: [], captureSupported: false, discoveryStale: true })
   }
   const order = new Map(previous?.groups.map(({ id }, index) => [id, index]))
   groups.sort((a, b) => (order.get(a.id) ?? order.size) - (order.get(b.id) ?? order.size))
@@ -55,7 +56,25 @@ export function mergeProjectPage(
     (sources, { sourceRoots }) => mergeProjectSources(sources, sourceRoots),
     [],
   )
-  return { pages: connected, groups, sources, next, deferred, partial }
+  return { pages: connected, groups, sources, next, deferred, partial, deferredDirs }
+}
+
+/** Keep row identity and metadata. Only replies to the new scan can supply bindings. */
+export function startProjectScan(previous?: ProjectPages): ProjectPages {
+  return {
+    pages: new Map(),
+    groups: (previous?.groups ?? []).map((group) => ({
+      ...group,
+      projects: [],
+      discoveryStale: true,
+      captureSupported: false,
+    })),
+    sources: [],
+    next: null,
+    deferred: undefined,
+    deferredDirs: [],
+    partial: true,
+  }
 }
 
 /** Resume deferred work on a visible page before requesting a new page. */
@@ -71,4 +90,5 @@ export type ProjectPages = {
   next: CloudProjectCursor | null
   deferred: CloudProjectCursor | null | undefined
   partial: boolean
+  deferredDirs: readonly string[]
 }

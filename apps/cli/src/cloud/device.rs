@@ -5,19 +5,29 @@ use uuid::Uuid;
 
 use crate::config::Config;
 
+pub(super) enum ReadScope {
+    Sessions,
+    AuthorSearch,
+    Members,
+}
+
 #[cfg(unix)]
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum DeviceReply {
     Connected(Connection),
-    Unavailable { status: Unavailable },
+    Unavailable { status: BrokerStatus },
 }
 
 #[cfg(unix)]
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Unavailable {
+enum BrokerStatus {
     Unavailable,
+    UpdateRequired,
+    NotConnected,
+    ReauthRequired,
+    AccessDenied,
 }
 
 /// Read-only proof. The app alone owns the full connection and token rotation.
@@ -29,7 +39,10 @@ pub(super) struct Connection {
 }
 
 #[cfg(unix)]
-pub(super) async fn current(config: &Config) -> Result<Option<Connection>, String> {
+pub(super) async fn current(
+    config: &Config,
+    scope: ReadScope,
+) -> Result<Option<Connection>, String> {
     use std::io::ErrorKind;
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     use std::time::Duration;
@@ -77,7 +90,11 @@ pub(super) async fn current(config: &Config) -> Result<Option<Connection>, Strin
             return Err(unavailable.into());
         }
         stream
-            .write_all(b"device-read-session-v1\n")
+            .write_all(match scope {
+                ReadScope::Sessions => b"device-read-session-v1\n",
+                ReadScope::AuthorSearch => b"device-read-authors-v1\n",
+                ReadScope::Members => b"device-read-members-v1\n",
+            })
             .await
             .map_err(|_| unavailable)?;
         let mut reply = Vec::new();
@@ -92,8 +109,22 @@ pub(super) async fn current(config: &Config) -> Result<Option<Connection>, Strin
         match serde_json::from_slice(&reply).map_err(|_| unavailable)? {
             DeviceReply::Connected(connection) => Ok(Some(connection)),
             DeviceReply::Unavailable {
-                status: Unavailable::Unavailable,
+                status: BrokerStatus::UpdateRequired,
+            } => Err(super::UPDATE_REQUIRED.into()),
+            DeviceReply::Unavailable {
+                status: BrokerStatus::ReauthRequired,
+            } => Err(format!("reauth_required: {}", super::SIGN_IN_GUIDANCE)),
+            DeviceReply::Unavailable {
+                status: BrokerStatus::NotConnected,
             } => Ok(None),
+            DeviceReply::Unavailable {
+                status: BrokerStatus::Unavailable,
+            } => Err(
+                "temporarily_unavailable: Desktop could not verify Cloud access; try again".into(),
+            ),
+            DeviceReply::Unavailable {
+                status: BrokerStatus::AccessDenied,
+            } => Err("access_denied: Cloud access denied".into()),
         }
     })
     .await
@@ -101,6 +132,9 @@ pub(super) async fn current(config: &Config) -> Result<Option<Connection>, Strin
 }
 
 #[cfg(not(unix))]
-pub(super) async fn current(_config: &Config) -> Result<Option<Connection>, String> {
+pub(super) async fn current(
+    _config: &Config,
+    _scope: ReadScope,
+) -> Result<Option<Connection>, String> {
     Ok(None)
 }

@@ -96,6 +96,7 @@ pub(in crate::cloud) fn metadata_limits() -> Limits {
 /// Use provider source keys, not file age or the desktop activity date range.
 /// Keep bad sessions visible without discarding healthy selections or the cursor.
 /// Yield between OpenCode exports so other Cloud work can use the worker.
+#[cfg(all(test, unix))]
 pub(super) fn discover_policy_page(
     policy: &Policy,
     current: &dyn Fn() -> bool,
@@ -106,12 +107,26 @@ pub(super) fn discover_policy_page(
 }
 
 /// Read a sweep page. The clock measures the OpenCode digest budget for the turn.
+#[cfg(all(test, unix))]
 pub(super) fn discover_policy_page_with_clock(
     policy: &Policy,
     current: &dyn Fn() -> bool,
     cache: &mut projects::Cache,
     cursor: &DiscoveryCursor,
     now: impl Fn() -> Instant,
+) -> Result<(Vec<Selection>, Option<DiscoveryCursor>, DiscoveryCoverage), String> {
+    scan_policy_page(policy, current, cache, cursor, now, &mut None)
+}
+
+/// Each runner owns one directory inventory. The next turn first finishes the
+/// inventory, then reads pages of unique IDs. A fresh sweep starts over.
+pub(super) fn scan_policy_page(
+    policy: &Policy,
+    current: &dyn Fn() -> bool,
+    cache: &mut projects::Cache,
+    cursor: &DiscoveryCursor,
+    now: impl Fn() -> Instant,
+    inventory: &mut Option<(usize, file_sources::TreeScan)>,
 ) -> Result<(Vec<Selection>, Option<DiscoveryCursor>, DiscoveryCoverage), String> {
     cache.begin_scan();
     let mut repository_lookups = RepositoryLookups::default();
@@ -154,12 +169,43 @@ pub(super) fn discover_policy_page_with_clock(
         let pending_lookup = (index == cursor.root)
             .then_some(cursor.repository_lookup.as_ref())
             .flatten();
-        let page = discover_root_page(
-            root.source_kind,
-            &root.path,
-            last_visited_key.as_deref(),
-            512usize.saturating_sub(discovered),
-        );
+        let budget = 512 - discovered;
+        let page = if root.source_kind.is_codex_or_pi() {
+            if inventory.as_ref().is_none_or(|(owner, _)| *owner != index) {
+                let scan = file_sources::TreeScan::new(root.source_kind, Path::new(&root.path))
+                    .map_err(|_| "Invalid session root.")?;
+                *inventory = Some((index, scan));
+            }
+            let (_, scan) = inventory.as_mut().expect("initialized above");
+            let limits = metadata_limits();
+            let Ok(turn) = scan.turn(budget, &limits) else {
+                coverage.blocked = true;
+                *inventory = None;
+                continue;
+            };
+            discovered += turn.visited;
+            if !turn.complete || discovered == 512 {
+                coverage.tree_slice_yielded = true;
+                return Ok((
+                    selected,
+                    Some(DiscoveryCursor {
+                        root: index,
+                        after: last_visited_key,
+                        repository_lookup: pending_lookup.cloned(),
+                    }),
+                    coverage,
+                ));
+            }
+            scan.unique_page(last_visited_key.as_deref(), 512 - discovered, &limits)
+                .map_err(|_| "Could not verify session identities.".to_owned())
+        } else {
+            discover_root_page(
+                root.source_kind,
+                &root.path,
+                last_visited_key.as_deref(),
+                budget,
+            )
+        };
         let page = match page {
             Ok(page) => page,
             Err(_) => {
@@ -438,6 +484,7 @@ pub(super) struct DiscoveryCoverage {
     pub(super) blocked: bool,
     pub(super) partial: bool,
     pub(super) opencode_slice_yielded: bool,
+    pub(super) tree_slice_yielded: bool,
 }
 
 /// Compare a fresh source generation and bounded metadata digest with the fixed
@@ -700,7 +747,8 @@ fn source_file_metadata(candidate: &Candidate) -> Result<Vec<Option<std::fs::Met
 pub(super) fn reopen_waiting_source(
     policy: &Policy,
     job: &Job,
-) -> antiburn_cloud_capture::Result<Candidate> {
+    inventory: &mut Option<(String, file_sources::TreeScan)>,
+) -> antiburn_cloud_capture::Result<Option<Candidate>> {
     use antiburn_cloud_capture::{Error, reopen_claude, reopen_opencode};
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
@@ -738,10 +786,27 @@ pub(super) fn reopen_waiting_source(
             let id = std::str::from_utf8(&id).map_err(|_| Error::InvalidIdentity)?;
             reopen_opencode(path, id, &limits)?
         }
-        SourceKind::CodexJsonl
-        | SourceKind::PiJsonl
-        | SourceKind::CursorIdeComposer
-        | SourceKind::CursorCliAgentJsonl => {
+        SourceKind::CodexJsonl | SourceKind::PiJsonl => {
+            let (provider, id) = key.split_once('/').ok_or(Error::InvalidIdentity)?;
+            if provider != root.source_kind.upload_names().0 {
+                return Err(Error::InvalidIdentity);
+            }
+            if inventory
+                .as_ref()
+                .is_none_or(|(owner, _)| owner != &job.identity.capture_id)
+            {
+                *inventory = Some((
+                    job.identity.capture_id.clone(),
+                    file_sources::TreeScan::new(root.source_kind, path)?,
+                ));
+            }
+            let (_, scan) = inventory.as_mut().expect("initialized above");
+            if !scan.turn(512, &limits)?.complete {
+                return Ok(None);
+            }
+            scan.reopen(id, &limits)?
+        }
+        SourceKind::CursorIdeComposer | SourceKind::CursorCliAgentJsonl => {
             file_sources::reopen(root.source_kind, path, key, &limits)?
         }
     }
@@ -749,5 +814,5 @@ pub(super) fn reopen_waiting_source(
     if candidate.source_id() != job.identity.source_id {
         return Err(Error::SourceChanged);
     }
-    Ok(candidate)
+    Ok(Some(candidate))
 }

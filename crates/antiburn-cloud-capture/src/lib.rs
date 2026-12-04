@@ -55,6 +55,10 @@ pub use cursor::{
     discover_cursor_ide_page, reopen_cursor_cli, reopen_cursor_ide,
 };
 #[cfg(feature = "cloud")]
+pub use directory::{
+    EntryKind, SourceDirectoryEntries, SourceDirectoryEntry, SourceDirectoryGeneration,
+};
+#[cfg(feature = "cloud")]
 pub use discovery::{Candidate, CaptureSourceKind, discover_claude, discover_opencode};
 #[cfg(feature = "cloud")]
 pub use discovery::{ClaudeDiscoveryPage, discover_claude_page, preview_claude};

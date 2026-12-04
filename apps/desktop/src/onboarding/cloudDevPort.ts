@@ -41,7 +41,7 @@ export function createCloudDevPort(scenario: CloudDevScenario): CloudPort {
   const completion = scenario.startsWith("complete-")
   const signedIn =
     completion || ["identity", "folders", "empty", "unavailable"].includes(scenario)
-  const identity = { id: "cloud-dev-account", login: "example", avatar }
+  const identity = { id: "cloud-dev-account", login: "example", avatarUrl: avatar }
   let value: CloudSnapshot = {
     ...emptyCloudSnapshot,
     authEnabled: scenario !== "marketing",
@@ -276,18 +276,6 @@ export function createCloudDevPort(scenario: CloudDevScenario): CloudPort {
       value = { ...value, status: "signed_out", identity: null }
       return value
     },
-    resetLocal: async () => {
-      clear()
-      value = {
-        ...value,
-        status: "signed_out",
-        identity: null,
-        revocationPending: false,
-        localResetAvailable: false,
-        remoteRevocationUnconfirmed: true,
-      }
-      return value
-    },
     localTools: {
       read: async () => {
         const phase =
@@ -304,6 +292,8 @@ export function createCloudDevPort(scenario: CloudDevScenario): CloudPort {
           cliInstalled: phase === "ready",
           cliTested: phase === "ready",
           skillInstalled: phase === "ready",
+          terminal:
+            phase === "ready" ? { command: "antiburn-dev", availability: "ready" } : null,
           reason: phase === "failed" ? "setup_unavailable" : null,
         }
       },

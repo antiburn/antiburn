@@ -5,17 +5,21 @@ import {
   type CloudDraftGrantBinding,
   type CloudOngoingStatus,
   type CloudProjectChoices,
+  type CloudProjectConfirmation,
   type CloudProjectGroup,
   type CloudProjectSelection,
   type CloudScreen,
   type CloudSnapshot,
   type CloudSourceSelection,
   type CloudWorkspace,
-  type CloudWorkspaceRecovery,
   type DesktopCloudProjectGroup,
   type SyncResult,
 } from "../lib/cloud"
-import { personalCloudDestination } from "../lib/cloudDestination"
+import {
+  matchingCloudTeamForFolder,
+  personalCloudDestination,
+  workspaceGithubBinding,
+} from "../lib/cloudDestination"
 import type { LocalToolsStatus } from "../lib/ipcPayloads"
 import { canRetryTeamUploads } from "./cloudTeamRetry"
 
@@ -40,6 +44,8 @@ export interface CloudViewSnapshot {
   busy: boolean
   /** Pause is the only Cloud change allowed while the backfill request waits. */
   canPauseBackfill?: boolean
+  /** Workspace and account for the pending manual upload retry. */
+  retryingUpload?: CloudDestinationBinding | null
   error: string | null
   /** The current error came from an account read or watch, not a user action. */
   accountReadFailed?: boolean
@@ -55,6 +61,11 @@ export interface CloudViewSnapshot {
     targets?: Readonly<Record<string, string>> | undefined
     loading: boolean
     preview?: boolean
+    deferredDirs?: readonly string[] | undefined
+    /** The check continues after the initial wait indicator ends. */
+    foregroundElapsed?: boolean | undefined
+    /** The action required to continue a bounded scan. */
+    folderContinuation?: "resume" | "recheck" | undefined
     suggestedProjectIds?: ReadonlySet<string>
     /** Discovery is still running after the initial quick attempts. */
     retrying?: boolean
@@ -77,7 +88,6 @@ export interface CloudViewSnapshot {
   deviceUploadEnabled?: boolean
   lastTeamSync?: CloudOngoingStatus | null
   teamStatuses?: Readonly<Record<string, CloudOngoingStatus>> | undefined
-  workspaceConnections?: Readonly<Record<string, CloudWorkspaceRecovery>>
 }
 
 /** Compare consent-relevant roots without treating display-count changes as edits. */
@@ -316,21 +326,13 @@ const messages = {
   rejected: "Cloud could not verify this connection. Sign in again to continue.",
   invalid_response: "Cloud returned an unexpected response. Try again later.",
   credential_failed:
-    "Antiburn could not open your saved sign-in. Unlock your device's password storage, or sign out and sign in again.",
+    "Antiburn could not read or save sign-in on this device. Unlock your device's password storage and try again.",
   unavailable: "Cloud is not available in this build. You can continue locally.",
   reauth_required: "Sign in again to use Antiburn Cloud.",
-  revocation_unconfirmed:
-    "Signed out on this device. Cloud has not confirmed that the connection is closed. Open Cloud settings to finish.",
 } as const
 
 /** Map closed desktop states to safe copy without exposing provider errors. */
 export const cloudStatusMessage = (status: CloudSnapshot["status"]) => messages[status]
-
-/** A closed account grant can retain proof that must be cleaned up before reconnecting. */
-export const cloudAccountCleanupPending = (value: CloudSnapshot) =>
-  !!(value.revocationPending || value.localCleanupPending)
-
-export const cloudSignOutBeforeSignIn = "Sign out on this device before you sign in again."
 
 /** Distinguish fresh setup from an unreadable saved-upload state. */
 export const cloudUploadStatusUnknown = (value: CloudOngoingStatus | null | undefined) =>
@@ -607,7 +609,6 @@ export function accountViewPatch(
           ongoing: null,
           lastTeamSync: null,
           teamStatuses: {},
-          workspaceConnections: {},
           uploadActionError: null,
         }
       : value.setupError && !previous.cloud.setupError && previous.projects
@@ -666,29 +667,6 @@ export function matchesFolderGrant(
   )
 }
 
-/** Merge new workspace recovery facts without clearing a known display name. */
-export function workspaceRecoveryPatch(
-  snapshot: CloudViewSnapshot,
-  recovery: CloudWorkspaceRecovery,
-): Partial<CloudViewSnapshot> | null {
-  if (
-    recovery.localResetAvailable === undefined &&
-    recovery.remoteRevocationUnconfirmed === undefined
-  )
-    return null
-  const id = recovery.workspaceId
-  return {
-    workspaceConnections: {
-      ...snapshot.workspaceConnections,
-      [id]: {
-        ...recovery,
-        workspaceName:
-          recovery.workspaceName ?? snapshot.workspaceConnections?.[id]?.workspaceName,
-      },
-    },
-  }
-}
-
 /** Keep saved Team labels and known folders when an older event omits display metadata. */
 export function teamStatusPatch(
   snapshot: CloudViewSnapshot,
@@ -717,7 +695,7 @@ export function supportedProjectSelections(
   group: DesktopCloudProjectGroup,
   sources: CloudSourceSelection[],
 ): CloudProjectSelection[] {
-  return group.captureSupported && group.groupingComplete
+  return !group.discoveryStale && group.captureSupported && group.groupingComplete
     ? group.projects.filter(
         (project) =>
           group.folderPaths.includes(project.projectPath) &&
@@ -764,7 +742,9 @@ export function projectSelectionKey(
     repositoryGroupIds(groups.filter((group) => choices[group.id] ?? true)).sort(),
     selections,
     Object.entries(targets).sort(),
-    (workspaces ?? []).map((workspace) => [workspace.id, workspace.kind]).sort(),
+    (workspaces ?? [])
+      .map((workspace) => [workspace.id, workspace.kind, workspaceGithubBinding(workspace)])
+      .sort(),
   ])
 }
 
@@ -773,20 +753,130 @@ function repositoryGroupIds(groups: readonly CloudProjectGroup[]) {
   return groups.filter((group) => group.repositoryWide).map(({ id }) => id)
 }
 
+export function projectConfirmationFields(
+  group: DesktopCloudProjectGroup,
+  selections: CloudProjectSelection[],
+): CloudProjectConfirmation {
+  return {
+    id: group.id,
+    environment: group.environment,
+    path: group.repositoryWide ? null : group.path,
+    groupingComplete: group.groupingComplete,
+    repositoryWide: group.repositoryWide === true,
+    folderPaths: group.repositoryWide ? null : [...group.folderPaths].sort(),
+    selections: selections.map(exactProjectKey).sort(),
+  }
+}
+
 /** Fence exact paths and source bindings. Repository display paths do not grant access. */
 export function projectConfirmationKey(
   group: DesktopCloudProjectGroup,
   selections: CloudProjectSelection[],
 ) {
-  return JSON.stringify([
-    group.id,
-    group.environment,
-    group.repositoryWide ? null : group.path,
-    group.groupingComplete,
-    group.repositoryWide === true,
-    group.repositoryWide ? null : [...group.folderPaths].sort(),
-    selections.map(exactProjectKey).sort(),
-  ])
+  return JSON.stringify(projectConfirmationFields(group, selections))
+}
+
+/** Derive a key from the scope stored on the displayed row. */
+export function displayedProjectConfirmationKey(group: CloudProjectGroup | undefined) {
+  return group?.confirmation ? JSON.stringify(group.confirmation) : undefined
+}
+
+/** Check whether unread pages can still restore the previous folder scope. */
+export function projectConfirmationMayBeIncomplete(
+  current: CloudProjectConfirmation,
+  previous: CloudProjectConfirmation,
+) {
+  const previousFolders = previous.folderPaths
+  return (
+    current.id === previous.id &&
+    current.environment === previous.environment &&
+    current.groupingComplete === previous.groupingComplete &&
+    current.repositoryWide === previous.repositoryWide &&
+    (current.path === previous.path ||
+      (previous.path !== null && current.folderPaths?.includes(previous.path) === false)) &&
+    (current.folderPaths === null
+      ? previousFolders === null
+      : previousFolders !== null &&
+        current.folderPaths.every((folder) => previousFolders.includes(folder))) &&
+    current.selections.every((selection) => previous.selections.includes(selection))
+  )
+}
+
+/** A cached display key does not prove the folder is ready for a write. */
+export function projectProofMatches(
+  projects: CloudViewSnapshot["projects"],
+  id: string,
+  key: string | undefined,
+) {
+  return (
+    !!key &&
+    !!projects?.groups.some(
+      (group) =>
+        group.id === id &&
+        group.captureSupported &&
+        !group.discoveryStale &&
+        !group.confirmationPending &&
+        displayedProjectConfirmationKey(group) === key,
+    )
+  )
+}
+
+/** A saved choice blocks a new suggestion, including an opt-out under an older group ID. */
+export function hasRecordedFolderChoice(
+  choices: CloudProjectChoices | undefined,
+  { id, legacyOptOutId }: CloudProjectGroup,
+) {
+  return (
+    !!choices &&
+    (Object.hasOwn(choices, id) || (!!legacyOptOutId && Object.hasOwn(choices, legacyOptOutId)))
+  )
+}
+
+/** A recorded choice in any workspace supersedes an automatic Team suggestion. */
+export function hasRecordedChoiceForFolder(
+  snapshot: CloudViewSnapshot,
+  group: CloudProjectGroup,
+) {
+  return [snapshot.ongoing, ...Object.values(snapshot.teamStatuses ?? {})].some((policy) =>
+    hasRecordedFolderChoice(policy?.projectChoices, group),
+  )
+}
+
+/** Bind an automatic suggestion to both the verified folder and the matched organization. */
+export function teamSuggestionProof(
+  group: CloudProjectGroup,
+  workspaces: readonly CloudWorkspace[] | undefined,
+) {
+  const binding = verifiedFolderBinding(group)
+  if (!binding) return
+  const team = matchingCloudTeamForFolder(group, workspaces)
+  const workspaceBinding = team && workspaceGithubBinding(team)
+  if (team && workspaceBinding) return { team, binding, workspaceBinding }
+}
+
+/** Read the binding only while the current scan proves the folder's members. */
+export function verifiedFolderBinding(group: CloudProjectGroup) {
+  if (
+    group.captureSupported &&
+    group.groupingComplete &&
+    !group.discoveryStale &&
+    !group.confirmationPending
+  )
+    return displayedProjectConfirmationKey(group)
+}
+
+/** Folder and organization evidence saved with an active or suspended suggestion. */
+export type TeamSuggestionBinding = { binding: string; workspaceBinding: string }
+
+/** Compare the exact folder and organization that produced a suggestion. */
+export function sameTeamSuggestion(
+  previous: TeamSuggestionBinding,
+  current: TeamSuggestionBinding | undefined,
+) {
+  return (
+    previous.binding === current?.binding &&
+    previous.workspaceBinding === current.workspaceBinding
+  )
 }
 
 /** Keep only saved Personal bindings eligible for source recovery. */
@@ -809,29 +899,40 @@ export function reviewableProjectSelections(
   )
 }
 
+type SavedPermissionGroup = Pick<
+  CloudProjectGroup,
+  "id" | "environment" | "path" | "repositoryWide"
+> &
+  ({ folderPaths: readonly string[] } | { memberPaths: readonly string[] })
+
 /** Match repository grants by ID and exact folder grants by directory boundary. */
 export function hasSavedProjectPermission(
-  group: DesktopCloudProjectGroup | undefined,
+  group: SavedPermissionGroup | undefined,
   policy: SavedProjectBindings | null | undefined,
   exact: boolean,
 ) {
   if (group?.environment !== "native" || !policy) return false
   if (group.repositoryWide) return policy.repositoryGroupIds?.includes(group.id) === true
-  return savedExactProjects(policy).some((project) =>
-    [group.path, ...group.folderPaths].some(
-      (path) =>
-        path === project.projectPath ||
-        (!exact &&
-          (path.startsWith(`${project.projectPath.replace(/\/+$/, "")}/`) ||
-            project.projectPath.startsWith(`${path.replace(/\/+$/, "")}/`))),
-    ),
-  )
+  const members = "memberPaths" in group ? group.memberPaths : group.folderPaths
+  return savedExactProjects(policy).some(({ projectPath }) => {
+    const matches = (path: string) =>
+      path === projectPath ||
+      (!exact &&
+        (path.startsWith(`${projectPath.replace(/\/+$/, "")}/`) ||
+          projectPath.startsWith(`${path.replace(/\/+$/, "")}/`)))
+    return matches(group.path) || members.some(matches)
+  })
+}
+
+/** Get the current Personal and Team policies that can hold folder grants. */
+export function savedProjectPolicies(snapshot: CloudViewSnapshot) {
+  return [snapshot.ongoing, ...Object.values(snapshot.teamStatuses ?? {})]
 }
 
 /** Compare this folder's saved rules without including unrelated policy revisions. */
 export function savedProjectRoutes(group: DesktopCloudProjectGroup, view: CloudViewSnapshot) {
   const routes = new Map<string, string>()
-  for (const policy of [view.ongoing, ...Object.values(view.teamStatuses ?? {})]) {
+  for (const policy of savedProjectPolicies(view)) {
     if (!policy?.destinationId || !hasSavedProjectPermission(group, policy, true)) continue
     const bindings = group.repositoryWide
       ? savedRepositoryProjects(policy, group.id)
@@ -880,6 +981,7 @@ export function projectViewGroups(
       id: group.id,
       name: group.label,
       path: group.path,
+      environment: group.environment,
       memberPaths: group.folderPaths,
       ...(group.canOpen && { canOpen: true }),
       worktreeCount: group.worktreeCount,
@@ -890,10 +992,10 @@ export function projectViewGroups(
       ...(group.repositoryWide && { repositoryWide: true }),
       ...(group.legacyOptOutId && { legacyOptOutId: group.legacyOptOutId }),
       discoveryStale: group.discoveryStale ?? false,
-      sessionCount: group.discoveryStale ? null : group.sessionCount,
+      sessionCount: group.sessionCount,
       captureSupported: selections.length > 0,
       indexedAgents: group.agents,
-      confirmationKey: projectConfirmationKey(group, selections),
+      confirmation: projectConfirmationFields(group, selections),
     }
   })
 }
@@ -913,7 +1015,7 @@ export function projectSyncChoices(
     Object.keys(snapshot.teamStatuses ?? {}).length > 0
   const choicesForStart = { ...snapshot.projects?.choices }
   for (const group of snapshot.projects?.groups ?? []) {
-    if (group.discoveryStale) delete choicesForStart[group.id]
+    if (group.discoveryStale || group.confirmationPending) choicesForStart[group.id] = false
     else if (hasSavedProject(group.id) || (explicitOnly && !targets[group.id]))
       choicesForStart[group.id] = false
   }

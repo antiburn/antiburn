@@ -27,6 +27,7 @@ pub(super) enum Route {
     Parts,
     Finalize,
     Renew,
+    Cancel,
 }
 
 impl Route {
@@ -39,6 +40,7 @@ impl Route {
             Self::Parts => format!("/v1/captures/{capture}/part-urls"),
             Self::Finalize => format!("/v1/captures/{capture}/finalize"),
             Self::Renew => format!("/v1/captures/{capture}/renew-lease"),
+            Self::Cancel => format!("/v1/captures/{capture}/cancel"),
         }
     }
 }
@@ -160,7 +162,6 @@ pub(super) enum Failure {
 /// Verified upload bounds. Missing or disabled service support never selects a
 /// local default. The profile leaves room for both native companion and metadata.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Capabilities {
     enabled: bool,
     max_expanded_bytes: u64,
@@ -480,7 +481,7 @@ impl<'a, A: RequestAuthority> HttpTransport<'a, A> {
         match self.request(identity, route, body) {
             Err(_) if self.failure == Some(Failure::Conflict) => {
                 tracing::info!(event = "cloud_capture_renewal_started", route = ?route);
-                if let Err(error) = self.renew(identity, binding) {
+                if let Err(error) = self.request_no_content(identity, Route::Renew, binding) {
                     self.status_renewal_conflict =
                         matches!(route, Route::Status) && self.failure == Some(Failure::Conflict);
                     tracing::warn!(
@@ -497,13 +498,33 @@ impl<'a, A: RequestAuthority> HttpTransport<'a, A> {
         }
     }
 
-    /// Renew only the given reservation and immutable registered plan.
-    fn renew(
+    /// Cancel only an empty preparation under its exact saved reservation.
+    /// The caller saves intent before this call and checks current authority
+    /// again before releasing the local entry. A conflict does not renew or
+    /// confirm the cancellation.
+    pub(super) fn cancel_preparation(
         &mut self,
         identity: &CaptureIdentity,
+        reservation_id: &str,
+    ) -> Result<(), TransportError> {
+        self.request_no_content(
+            identity,
+            Route::Cancel,
+            &serde_json::json!({
+                "reservation_id": reservation_id,
+                "manifest_sha256": null,
+                "plan_id": null,
+            }),
+        )
+    }
+
+    fn request_no_content(
+        &mut self,
+        identity: &CaptureIdentity,
+        route: Route,
         binding: &impl Serialize,
     ) -> Result<(), TransportError> {
-        let response = self.request(identity, Route::Renew, binding)?;
+        let response = self.request(identity, route, binding)?;
         if response.status != 204 || !response.body.is_empty() {
             self.failure = Some(Failure::Rejected);
             return Err(TransportError::Rejected);
@@ -565,7 +586,6 @@ fn capacity_refused(body: &[u8]) -> bool {
 /// Check only a closed API error, not message text from a server or proxy.
 fn api_error_is(body: &[u8], code: &str, retryable: bool) -> bool {
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
     struct ApiError {
         code: String,
         retryable: bool,
@@ -601,7 +621,6 @@ impl<'a> Context<'a> {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Part {
     url: String,
     headers: BTreeMap<String, String>,
@@ -742,7 +761,6 @@ impl<A: RequestAuthority> Transport for HttpTransport<'_, A> {
             "membership_generation": self.membership_generation,
         });
         #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
         struct Reservation {
             reservation_id: String,
         }

@@ -309,7 +309,7 @@ it.each(["add", "move", "remove", "stop", "legacy stop"] as const)(
 )
 
 it("signs out during a confirmed folder write and ignores its late receipt", async () => {
-  const { session, port, ongoing, stop } = await savedProjectFixture()
+  const { session, port, ongoing, emit, stop } = await savedProjectFixture()
   try {
     let finishRemoval!: (status: ReturnType<typeof policy>) => void
     let finishSignOut!: (status: CloudSnapshot) => void
@@ -325,7 +325,14 @@ it("signs out during a confirmed folder write and ignores its late receipt", asy
 
     const signOut = session.signOut()
     expect(port.signOut).toHaveBeenCalledOnce()
-    expect(session.getSnapshot()).toMatchObject({ accountBusy: true, busy: true })
+    emit(context.cloud)
+    expect(session.getSnapshot()).toMatchObject({
+      accountBusy: true,
+      busy: true,
+      cloud: { identity: null },
+      projects: null,
+      ongoing: null,
+    })
     finishRemoval(policy(personal, "late-removal", false))
     await expect(moving).resolves.toBe(false)
     await expect(queued).resolves.toBe(false)

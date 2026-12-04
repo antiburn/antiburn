@@ -21,6 +21,7 @@ import {
 import { CloudFolderList } from "./CloudFolderList"
 import {
   currentFolderFound,
+  failedUploadsReported,
   folderSyncFoundCount,
   idleSyncMessage,
   onlyAutomaticRecovery,
@@ -39,22 +40,22 @@ import {
   folderSessionsFoundLabel,
 } from "../../onboarding/CloudOnboardingFolders"
 import {
-  cloudAccountCleanupPending,
-  cloudSignOutBeforeSignIn,
   confirmationContextKey,
+  displayedProjectConfirmationKey,
   folderSaveRecovery,
   matchesUploadPolicy,
   uploadPolicy,
 } from "../../onboarding/cloudSessionState"
 import { Skeleton } from "../../components/ui/Skeleton"
+import { CloudAccountAvatar } from "../../components/CloudAccountAvatar"
 import { ToggleSwitch } from "../../components/ui/ToggleSwitch"
 import { SettingsRow } from "./SettingsSearchRows"
+import { writeClipboardText } from "../../lib/clipboard"
 import { personalCloudDestination } from "../../lib/cloudDestination"
 import {
   cloudDisplayPath,
   type CloudOngoingStatus,
   type CloudProjectGroup,
-  type CloudWorkspaceRecovery,
 } from "../../lib/cloud"
 
 const uploadErrors: Partial<Record<CloudOngoingStatus["status"], string>> = {
@@ -66,17 +67,46 @@ const uploadErrors: Partial<Record<CloudOngoingStatus["status"], string>> = {
   interrupted: "Some sessions could not be prepared.",
   storage_unavailable: "Could not read saved uploads.",
 }
-const localRecoveryError = "Some sessions need local recovery. Saved data is kept."
+const uploadCount = new Intl.NumberFormat()
 
-/** Leave automatic offline recovery in the footer status. */
+/** Describe current failures, including any uploads that cannot resume from saved files. */
 function savedUploadError(policy: CloudOngoingStatus) {
   if (policy.status === "offline" && onlyAutomaticRecovery(policy)) return undefined
-  return uploadErrors[savedUploadDisplayState(policy)]
+  const status = savedUploadDisplayState(policy)
+  const error = uploadErrors[status]
+  const incomplete = policy.recoveryRequiredCount ?? 0
+  const interrupted = policy.interruptedCount
+  const interruptedMessage =
+    interrupted === 1
+      ? "1 upload was interrupted."
+      : interrupted > 1
+        ? `${uploadCount.format(interrupted)} uploads were interrupted.`
+        : undefined
+  const recoveryMessage =
+    incomplete > 0
+      ? `Desktop can’t retry ${uploadCount.format(incomplete)} ${incomplete === 1 ? "upload" : "uploads"} because the saved files are missing or incomplete.`
+      : undefined
+  return (
+    [
+      status === "interrupted" && (interruptedMessage || recoveryMessage) ? undefined : error,
+      interruptedMessage,
+      recoveryMessage,
+    ]
+      .filter(Boolean)
+      .join(" ") || (policy.fencedCount > 0 ? uploadErrors.fenced : undefined)
+  )
 }
 
 /** Manual retry must not interrupt scheduled recovery or substitute for a connection. */
 function showSavedUploadRetry(policy: CloudOngoingStatus) {
-  return policy.status !== "offline" && !onlyAutomaticRecovery(policy)
+  return (
+    policy.storageKnown &&
+    policy.status !== "offline" &&
+    policy.status !== "reauth_required" &&
+    !policy.folderConfirmationRequired &&
+    !policy.sourceConfirmationRequired &&
+    !onlyAutomaticRecovery(policy)
+  )
 }
 
 /** A manual sync only scans saved folders in eligible workspaces. */
@@ -246,11 +276,13 @@ function CloudSettingsLoading({
 function RetryUploadButton({
   label,
   busy,
+  retrying,
   foldersId,
   retry,
 }: {
   label: string
   busy: boolean
+  retrying: boolean
   foldersId: string
   retry: () => Promise<void>
 }) {
@@ -260,12 +292,42 @@ function RetryUploadButton({
       className="ui-push-button min-h-8 aria-disabled:opacity-50"
       aria-label={label}
       aria-disabled={busy || undefined}
+      aria-busy={retrying || undefined}
       onClick={(event) => {
         if (!busy) void changeFolderWithFocus(event.currentTarget, foldersId, undefined, retry)
       }}
     >
-      Retry uploads
+      {retrying ? "Retrying uploads…" : "Retry saved uploads"}
     </button>
+  )
+}
+
+/** Copy the visible, safe failure summary without including session or account data. */
+function CopyUploadDetailsButton({ message }: { message: string }) {
+  const [state, setState] = useState<"copying" | "copied" | "failed">()
+  return (
+    <>
+      <button
+        type="button"
+        className="ui-push-button min-h-8 aria-disabled:opacity-50"
+        aria-disabled={state === "copying" || undefined}
+        onClick={() => {
+          if (state === "copying") return
+          setState("copying")
+          void writeClipboardText(`Antiburn Cloud\n${message}`).then(
+            () => setState("copied"),
+            () => setState("failed"),
+          )
+        }}
+      >
+        {state === "copied" ? "Upload details copied" : "Copy upload details"}
+      </button>
+      {state === "failed" && (
+        <p role="alert" className="basis-full text-system-red-text">
+          Could not copy upload details. Try again.
+        </p>
+      )}
+    </>
   )
 }
 
@@ -299,9 +361,7 @@ function CloudDashboardShortcut({ open }: { open: () => Promise<void> }) {
   )
 }
 
-/** Render one observed account. Setup errors block source actions, not revocation.
- * Local reset needs a separate confirmation and cannot claim remote deletion.
- */
+/** Keep sign-out available when folder setup fails. */
 export function CloudAccount({
   session,
   value,
@@ -320,7 +380,6 @@ export function CloudAccount({
   /** The row ID when the caller renders an upload switch. */
   uploadSwitchRowId?: string | undefined
 }) {
-  const [confirmReset, setConfirmReset] = useState(false)
   const [retryingSignInRead, setRetryingSignInRead] = useState(false)
   const [refreshingWorkspaces, setRefreshingWorkspaces] = useState(false)
   const accessUpdateWaiting = value.cloud.accessUpdate === "waiting"
@@ -330,11 +389,8 @@ export function CloudAccount({
     value.loaded && value.accountReadFailed && !value.cloud.identity && !waitingForBrowser
   const checkingAgain = retryingSignInRead && !value.cloud.identity
   const checkingAccount = !value.loaded || checkingAgain
-  const cleanupPending = cloudAccountCleanupPending(value.cloud)
-  const requiresAccountCleanup = cleanupPending && value.cloud.status === "reauth_required"
   const needsSignOut =
     !!value.cloud.identity ||
-    cleanupPending ||
     value.cloud.status === "reauth_required" ||
     value.cloud.status === "credential_failed"
   const workspaceCount =
@@ -351,11 +407,9 @@ export function CloudAccount({
     : (value.error ??
       (waitingForBrowser
         ? cloudStatusMessage("waiting")
-        : requiresAccountCleanup
-          ? cloudSignOutBeforeSignIn
-          : !["idle", "signed_in", "signed_out"].includes(value.cloud.status)
-            ? cloudStatusMessage(value.cloud.status)
-            : null))
+        : !["idle", "signed_in", "signed_out"].includes(value.cloud.status)
+          ? cloudStatusMessage(value.cloud.status)
+          : null))
   if (!value.loaded)
     return (
       <>
@@ -379,7 +433,10 @@ export function CloudAccount({
   return (
     <>
       <div className="flex items-start justify-between gap-3 px-4 py-3">
-        <div className="min-w-0">
+        {value.cloud.identity && (
+          <CloudAccountAvatar variant="settings" avatarUrl={value.cloud.identity.avatarUrl} />
+        )}
+        <div className="min-w-0 flex-1">
           <p
             className="type-headline text-label wrap-anywhere"
             role={checkingAccount ? "status" : undefined}
@@ -460,9 +517,6 @@ export function CloudAccount({
           value.cloud.authEnabled &&
           !readFailed &&
           !value.cloud.identity &&
-          !requiresAccountCleanup &&
-          !value.cloud.localCleanupPending &&
-          value.cloud.status !== "credential_failed" &&
           !accessUpdateWaiting &&
           !checkingSignIn && (
             <button
@@ -482,11 +536,7 @@ export function CloudAccount({
             disabled={value.accountBusy}
             onClick={() => void session.signOut()}
           >
-            {value.cloud.localCleanupPending
-              ? "Finish signing out"
-              : value.cloud.revocationPending && value.cloud.status !== "reauth_required"
-                ? "Retry sign-out"
-                : "Sign out"}
+            Sign out
           </button>
         )}
       </div>
@@ -498,59 +548,6 @@ export function CloudAccount({
           cancel={session.cancel}
         />
       )}
-      {value.cloud.localResetAvailable && (
-        <div className="flex flex-col gap-3 px-4 py-3 type-callout text-label">
-          {confirmReset ? (
-            <>
-              <p>Reset sign-in on this device? This clears local sign-in only.</p>
-              <div className="flex gap-2">
-                <button
-                  className="ui-push-button"
-                  disabled={value.busy}
-                  onClick={() => {
-                    setConfirmReset(false)
-                    void session.resetLocal()
-                  }}
-                >
-                  Reset sign-in
-                </button>
-                <button
-                  className="ui-push-button"
-                  disabled={value.busy}
-                  onClick={() => setConfirmReset(false)}
-                >
-                  Cancel
-                </button>
-              </div>
-            </>
-          ) : (
-            <button
-              className="ui-push-button"
-              disabled={value.busy}
-              onClick={() => setConfirmReset(true)}
-            >
-              Reset sign-in on this device
-            </button>
-          )}
-        </div>
-      )}
-      {Object.values(value.workspaceConnections ?? {})
-        .filter((connection) => connection.localResetAvailable)
-        .map((connection) => (
-          <TeamConnectionRecovery
-            key={`${connection.accountId}:${connection.workspaceId}`}
-            connection={connection}
-            name={
-              value.projects?.workspaces?.find(
-                (workspace) => workspace.id === connection.workspaceId,
-              )?.name ??
-              connection.workspaceName ??
-              `team workspace (${connection.workspaceId})`
-            }
-            busy={value.busy}
-            reset={session.resetWorkspace}
-          />
-        ))}
       {!loadingSyncStatus && children && (
         <div className="border-t border-separator">{children}</div>
       )}
@@ -573,55 +570,6 @@ export function CloudAccount({
         />
       )}
     </>
-  )
-}
-
-/** Clear the named legacy connection when it still needs local cleanup. */
-function TeamConnectionRecovery({
-  connection,
-  name,
-  busy,
-  reset,
-}: {
-  connection: CloudWorkspaceRecovery
-  name: string
-  busy: boolean
-  reset: (workspaceId: string) => Promise<boolean>
-}) {
-  const [confirm, setConfirm] = useState(false)
-  return (
-    <div className="flex flex-col items-start gap-2 px-4 py-3">
-      {confirm ? (
-        <>
-          <p className="type-callout text-label">
-            Clear the old connection for {name} from this device? This does not close it in
-            Cloud or change which folders sync.
-          </p>
-          <div className="flex gap-2">
-            <button
-              className="ui-push-button"
-              disabled={busy}
-              onClick={async () => {
-                if (await reset(connection.workspaceId)) setConfirm(false)
-              }}
-            >
-              Confirm cleanup for {name}
-            </button>
-            <button
-              className="ui-push-button"
-              disabled={busy}
-              onClick={() => setConfirm(false)}
-            >
-              Cancel
-            </button>
-          </div>
-        </>
-      ) : (
-        <button className="ui-push-button" disabled={busy} onClick={() => setConfirm(true)}>
-          Clear old connection for {name}
-        </button>
-      )}
-    </div>
   )
 }
 
@@ -655,7 +603,7 @@ function CloudProjectsAccount({
   const [folderMove, setFolderMove] = useState<{
     accountId: string
     groupId: string
-    confirmationKey: CloudProjectGroup["confirmationKey"]
+    confirmationKey: string | undefined
     from: string
     to: string | undefined
     sourceRevision: string
@@ -667,7 +615,7 @@ function CloudProjectsAccount({
   const storageUnknown = cloudUploadStatusUnknown(policy)
   const starting = value.sync.status === "starting"
   const syncPending = starting || !!syncPhase
-  const syncActionBusy = value.busy || syncPending
+  const syncActionBusy = value.busy || syncPending || !!value.retryingUpload
   if (!identity || value.cloud.status !== "signed_in") return null
   const accountId = identity.id
   if (!personalCloudDestination(value.cloud.destination ?? null)) {
@@ -700,10 +648,6 @@ function CloudProjectsAccount({
       </>
     )
   }
-  const recoveryRequiredCount = policy?.recoveryRequiredCount ?? 0
-  const interruptedError =
-    recoveryRequiredCount > 0 ? localRecoveryError : uploadErrors.interrupted
-  const uploadState = policy && savedUploadDisplayState(policy)
   const checkingUploadStatus =
     projects?.loading ||
     (projects?.retrying && (!projects.retryStage || projects.retryStage === "setup"))
@@ -712,32 +656,8 @@ function CloudProjectsAccount({
       ? null
       : "Could not read saved uploads. Saved files are kept."
     : policy
-      ? ((uploadState === "interrupted" ? interruptedError : savedUploadError(policy)) ??
-        (policy.fencedCount > 0
-          ? uploadErrors.fenced
-          : policy.interruptedCount > 0
-            ? interruptedError
-            : null))
+      ? savedUploadError(policy)
       : null
-  const canRetryPersonal =
-    hasConsent &&
-    !!policy.policyRevision &&
-    canRetryPersonalUploads(value) &&
-    showSavedUploadRetry(policy)
-  const needDeviceSwitch =
-    !!uploadSwitchRowId &&
-    !syncActionBusy &&
-    !storageUnknown &&
-    value.deviceUploadEnabled === false &&
-    ((uploadError &&
-      policy &&
-      !policy.sourceConfirmationRequired &&
-      (policy.fencedCount > 0 || policy.interruptedCount > recoveryRequiredCount)) ||
-      Object.values(value.teamStatuses ?? {}).some(
-        (team) =>
-          !team.sourceConfirmationRequired &&
-          (team.fencedCount > 0 || team.interruptedCount > (team.recoveryRequiredCount ?? 0)),
-      ))
   const visibleGroups = projects?.groups.filter((group) => group.memberPaths.length > 0)
   const empty =
     projects?.loaded &&
@@ -775,8 +695,9 @@ function CloudProjectsAccount({
     (group) =>
       folderMove?.accountId === identity.id &&
       folderMove.groupId === group.id &&
-      folderMove.confirmationKey === group.confirmationKey &&
+      folderMove.confirmationKey === displayedProjectConfirmationKey(group) &&
       !group.discoveryStale &&
+      !group.discoveryMissing &&
       group.groupingComplete !== false &&
       projects.workspaces?.some(({ id }) => id === folderMove.from),
   )
@@ -786,6 +707,14 @@ function CloudProjectsAccount({
     (folderMove.from === personalId
       ? session.projectHasSavedPermission(moveGroup.id, undefined, true)
       : savedTeams(moveGroup.id).some(([id]) => id === folderMove.from))
+      ? folderMove
+      : undefined
+  const cachedMove =
+    folderMove?.accountId === identity.id &&
+    projects?.groups.some(
+      (group) =>
+        group.id === folderMove.groupId && group.discoveryStale && group.previouslyEligible,
+    )
       ? folderMove
       : undefined
   const moveTargetUnavailable =
@@ -941,30 +870,37 @@ function CloudProjectsAccount({
       destinationPolicy.storageKnown &&
       !destinationPolicy.paused,
   )
-  const activePolicies = progressPolicies.filter(
+  const workingPolicies = progressPolicies.filter(
     (policy) => value.deviceUploadEnabled === true && syncActivityReported(policy),
   )
+  const activePolicies = workingPolicies.filter(({ status }) => status !== "offline")
   const foundForSavedRule = (destinationId: string | undefined, groupId: string) => {
     if (!destinationId || projects?.scopeInvalid) return undefined
     const snapshot = progressPolicies.find((policy) => policy.destinationId === destinationId)
     return snapshot && currentFolderFound(snapshot)?.[groupId]
   }
-  const unverifiedTeamWorking =
+  const unverifiedTeamActivity =
     value.deviceUploadEnabled === true &&
     !projects?.workspaces &&
     !projects?.error &&
-    !projects?.refreshError &&
-    savedTeamPolicies.some(
-      ([, policy]) =>
-        policy.storageKnown &&
-        !policy.paused &&
-        (policy.fullSyncInProgress ||
-          policy.backgroundSyncInProgress ||
-          policy.backfillInProgress),
-    )
+    !projects?.refreshError
+      ? savedTeamPolicies.filter(
+          ([, policy]) =>
+            policy.storageKnown &&
+            !policy.paused &&
+            (policy.fullSyncInProgress ||
+              policy.backgroundSyncInProgress ||
+              policy.backfillInProgress),
+        )
+      : []
+  const unverifiedTeamWorking = unverifiedTeamActivity.length > 0
+  const unverifiedTeamOnline = unverifiedTeamActivity.some(
+    ([, { status }]) => status !== "offline",
+  )
   const scanning = activePolicies.some((policy) => policy.backfillInProgress)
   const hasStagedChoices = !!move || draftFolders.length > 0 || confirmableTeams.length > 0
-  const syncWorking = syncPending || unverifiedTeamWorking || activePolicies.length > 0
+  const syncWorking = syncPending || unverifiedTeamWorking || workingPolicies.length > 0
+  const showSyncActivity = syncPending || unverifiedTeamOnline || activePolicies.length > 0
   const folderControlsBusy = value.busy || syncPhase === "saving"
   const syncActivity =
     syncPhase === "saving"
@@ -975,18 +911,20 @@ function CloudProjectsAccount({
           ? "Checking folders"
           : syncingSessionsMessage
   const measuredProgress =
-    syncWorking && !unverifiedTeamWorking && (scanning || !syncPending)
+    showSyncActivity && !unverifiedTeamOnline && (scanning || !syncPending)
       ? currentUploadProgressMessage(activePolicies)
       : null
-  const syncProgressMessage = syncWorking
+  const syncProgressMessage = showSyncActivity
     ? (measuredProgress ??
-      ((syncActivity === syncingSessionsMessage && !unverifiedTeamWorking
+      ((syncActivity === syncingSessionsMessage && !unverifiedTeamOnline
         ? savedUploadProgressMessage(activePolicies).join(" • ")
         : "") ||
         syncActivity))
     : null
   const canSubmit =
-    !syncPending && (canSave || (!hasStagedChoices && canSyncSavedFolders(value)))
+    !syncPending &&
+    !cachedMove &&
+    (canSave || (!hasStagedChoices && canSyncSavedFolders(value)))
   const hasUsableFolder =
     canSubmit ||
     (!storageUnknown &&
@@ -1027,42 +965,121 @@ function CloudProjectsAccount({
     savedTeamPolicies.some(
       ([id]) => !projects.workspaces?.some((workspace) => workspace.id === id),
     )
-  const uploadNeedsAttention = syncPolicies.some(
-    (policy) =>
-      policy.fencedCount > 0 ||
-      policy.interruptedCount > 0 ||
-      (policy.recoveryRequiredCount ?? 0) > 0,
-  )
-  const showIdleSyncStatus =
-    !!hasError ||
-    uploadNeedsAttention ||
-    workspaceUnavailable ||
-    syncPolicies.some(
-      (policy) =>
-        !policy.folderConfirmationRequired && !!uploadErrors[savedUploadDisplayState(policy)],
-    )
   const idleStatus = idleSyncMessage({
     policies: syncPolicies,
     deviceEnabled: value.deviceUploadEnabled,
     workspaceUnavailable,
-    hasError:
-      !!value.uploadActionError ||
-      !!folderError ||
-      (!storageUnknown && !!uploadError) ||
-      uploadNeedsAttention,
   })
-  const footerStatus = showIdleSyncStatus
-    ? idleStatus
-    : (syncProgressMessage ?? (confirmableTeams.length ? "Review saved folders" : idleStatus))
+  const footerStatus =
+    syncProgressMessage ??
+    (syncWorking
+      ? "Cloud offline"
+      : confirmableTeams.length
+        ? "Review saved folders"
+        : idleStatus)
   const paging = projects?.paging
   const canCheckFolders = !!folderError && value.cloud.setupError !== cloudCaptureUnsupported
-  const focusUploadSwitch = () => {
-    if (!uploadSwitchRowId) return
-    document
-      .getElementById(uploadSwitchRowId)
-      ?.querySelector<HTMLElement>('[role="switch"]')
-      ?.focus()
+
+  function uploadWarning(
+    policy: CloudOngoingStatus,
+    error: string | null | undefined,
+    teamId?: string,
+  ) {
+    const canRetry =
+      value.cloud.captureEnabled &&
+      !value.cloud.setupError &&
+      policy.consentVersion === "desktop-project-sync-v1" &&
+      showSavedUploadRetry(policy) &&
+      (teamId
+        ? canRetryTeamUploads(value, teamId)
+        : !!policy.policyRevision && canRetryPersonalUploads(value))
+    if (!error && !canRetry) return null
+    const workspace = teamId ? teamName(teamId, policy) : hasTeamFolders ? "Personal" : null
+    let message = error ?? "Saved uploads are ready to retry."
+    let action: ReactNode
+    const incomplete = policy.recoveryRequiredCount ?? 0
+    const failed =
+      failedUploadsReported(policy) || (policy.storageKnown && policy.status === "interrupted")
+    const mayRetry =
+      failed &&
+      (incomplete === 0 || policy.fencedCount > 0 || policy.interruptedCount > incomplete)
+    const needsFolderReview =
+      policy.sourceConfirmationRequired ||
+      policy.folderConfirmationRequired ||
+      (policy.paused && value.deviceUploadEnabled === true)
+    const needsWorkspaceCheck =
+      !!teamId && !projects?.workspaces?.some(({ id }) => id === teamId)
+    if (canRetry) {
+      action = (
+        <RetryUploadButton
+          label={workspace ? `Retry saved uploads to ${workspace}` : "Retry saved uploads"}
+          busy={syncActionBusy}
+          retrying={
+            value.retryingUpload?.accountId === accountId &&
+            value.retryingUpload.destinationId === policy.destinationId
+          }
+          foldersId={foldersId}
+          retry={() =>
+            teamId ? session.retryTeamSync(value, teamId) : session.retrySync(value)
+          }
+        />
+      )
+    } else if (mayRetry && needsFolderReview) {
+      message += " Review the saved folders before retrying."
+      action = (
+        <button
+          type="button"
+          className="ui-push-button min-h-8"
+          onClick={() => document.getElementById(foldersId)?.focus()}
+        >
+          Review folders
+        </button>
+      )
+    } else if (mayRetry && value.deviceUploadEnabled === false && uploadSwitchRowId) {
+      message += " Uploads are paused on this device."
+      action = (
+        <button
+          type="button"
+          className="ui-push-button min-h-8"
+          onClick={() =>
+            document
+              .getElementById(uploadSwitchRowId)
+              ?.querySelector<HTMLElement>('[role="switch"]')
+              ?.focus()
+          }
+        >
+          Go to upload switch
+        </button>
+      )
+    } else if (
+      mayRetry &&
+      (policy.status === "offline" ||
+        policy.status === "reauth_required" ||
+        !policy.policyRevision ||
+        needsWorkspaceCheck)
+    ) {
+      if (needsWorkspaceCheck) message += " Check access to this workspace before retrying."
+      else if (!policy.policyRevision) message += " Check the saved folders before retrying."
+      action = (
+        <button
+          type="button"
+          className="ui-push-button min-h-8"
+          onClick={() => void session.retryFolderScope()}
+        >
+          Check Cloud
+        </button>
+      )
+    } else if (failed) {
+      if (incomplete === 0) message += " Desktop can’t retry these uploads."
+      action = <CopyUploadDetailsButton key={message} message={message} />
+    }
+    return (
+      <CloudFolderWarning key={teamId} action={action}>
+        {workspace ? `${workspace}: ${message}` : message}
+      </CloudFolderWarning>
+    )
   }
+
   const runSavedSync = async () => {
     setSyncPhase("starting")
     try {
@@ -1176,7 +1193,7 @@ function CloudProjectsAccount({
           !current.projects?.groups.some(
             (group) =>
               group.id === move.groupId &&
-              group.confirmationKey === move.confirmationKey &&
+              displayedProjectConfirmationKey(group) === move.confirmationKey &&
               !group.discoveryStale,
           ) ||
           !savedMoveChange(move.groupId, move.from, false) ||
@@ -1256,7 +1273,9 @@ function CloudProjectsAccount({
                     true,
                   )
                   const unverifiedGroup =
-                    group.discoveryStale || group.groupingComplete === false
+                    group.discoveryStale ||
+                    group.discoveryMissing ||
+                    group.groupingComplete === false
                   const savedDestination =
                     teams.length === 0 && savedPersonal
                       ? personalId
@@ -1271,39 +1290,52 @@ function CloudProjectsAccount({
                       : undefined
                   const syncFound =
                     folderProgress && folderSyncFoundCount(group, folderProgress)
-                  const pendingMove = move?.groupId === group.id ? move : undefined
+                  const cachedChoice = !!(
+                    group.discoveryStale &&
+                    group.previouslyEligible &&
+                    !storageUnknown &&
+                    !projects.scopeInvalid &&
+                    !projects.error &&
+                    !value.cloud.setupError
+                  )
+                  const displayedMove =
+                    cachedChoice && cachedMove && cachedMove.from === savedDestination
+                      ? cachedMove
+                      : move
+                  const pendingMove =
+                    displayedMove?.groupId === group.id ? displayedMove : undefined
                   const sourceRevision =
                     savedDestination &&
                     moveSourcePolicy(value, savedDestination)?.policyRevision
-                  const canMove =
+                  const showMovePicker =
                     !value.cloud.setupError &&
                     !projects.scopeInvalid &&
                     (multipleWorkspaces || !!pendingMove) &&
                     !!savedDestination &&
                     !!sourceRevision &&
                     projects.workspaces?.some(({ id }) => id === savedDestination) &&
-                    !unverifiedGroup &&
-                    group.captureSupported
-                  const showChoice = canMove || teams.length === 0 || savedPersonal
+                    ((!unverifiedGroup && group.captureSupported) || cachedChoice)
+                  const showChoice = showMovePicker || teams.length === 0 || savedPersonal
                   const descriptionId = `cloud-settings-folder-${encodeURIComponent(group.id)}`
                   if (!showChoice && displayedTeams.length === 0) return null
                   const showPersonal =
-                    !canMove && savedPersonal && (teams.length > 0 || multipleWorkspaces)
+                    !showMovePicker && savedPersonal && (teams.length > 0 || multipleWorkspaces)
                   const draftTarget = projects.targets?.[group.id]
                   const pickWorkspace =
-                    canMove ||
+                    showMovePicker ||
                     (!savedPersonal &&
                       (multipleWorkspaces || (!!draftTarget && draftTarget !== personalId)))
                   const label = `Sync ${group.name}: ${group.path}`
                   const controlLabel = showPersonal ? `${label} to Personal` : label
                   const hasSavedControl = !!savedDestination || savedPersonal
-                  const unavailable = hasSavedControl ? null : folderUploadUnavailable(group)
+                  const unavailable =
+                    hasSavedControl || cachedChoice ? null : folderUploadUnavailable(group)
                   const controlMessage =
                     unavailable ??
                     (storageUnknown
                       ? "Sync status unavailable"
                       : (savedPersonal && !policy?.policyRevision) ||
-                          (canMove && move && !pendingMove)
+                          (showMovePicker && move && !pendingMove)
                         ? "Saved"
                         : !hasSavedControl && projects.loading
                           ? "Not ready"
@@ -1335,14 +1367,14 @@ function CloudProjectsAccount({
                         />
                       </div>
                       <div className="col-start-2 flex min-w-0 max-w-full flex-col items-start gap-2 @min-[30rem]:col-start-3 @min-[30rem]:items-end">
-                        {!canMove &&
+                        {!showMovePicker &&
                           displayedTeams.map(([team, teamPolicy]) =>
                             savedTeamControl(group.id, label, team, teamPolicy, descriptionId),
                           )}
                         {showChoice && (
                           <div
                             data-cloud-workspace={
-                              canMove
+                              showMovePicker
                                 ? savedDestination
                                 : savedPersonal
                                   ? personalId
@@ -1364,24 +1396,36 @@ function CloudProjectsAccount({
                                 selected={
                                   pendingMove
                                     ? !!pendingMove.to
-                                    : savedPersonal || (!unverifiedGroup && selected(group.id))
+                                    : savedPersonal ||
+                                      ((!unverifiedGroup || cachedChoice) && selected(group.id))
                                 }
                                 showSelectedWorkspaceLabel
                                 keepWorkspacePicker={!!pendingMove}
                                 workspaces={pickWorkspace ? projects.workspaces : undefined}
                                 destinationId={personalId}
                                 selectedWorkspace={
-                                  canMove
+                                  showMovePicker
                                     ? (pendingMove?.to ?? savedDestination)
                                     : pickWorkspace
                                       ? draftTarget
                                       : undefined
                                 }
-                                disabled={!!controlMessage || !!(canMove && projects.loading)}
-                                busy={folderControlsBusy}
+                                disabled={
+                                  !!controlMessage || !!(showMovePicker && projects.loading)
+                                }
+                                disableWorkspaceOptions={cachedChoice}
+                                disableOffOption={cachedChoice && !!showMovePicker}
+                                busy={
+                                  folderControlsBusy ||
+                                  (cachedChoice && !pickWorkspace && !savedPersonal)
+                                }
                                 onSelect={(next, workspace) => {
-                                  if (folderControlsBusy) return
-                                  if (canMove && savedDestination && sourceRevision) {
+                                  if (
+                                    folderControlsBusy ||
+                                    (cachedChoice && (next || showMovePicker))
+                                  )
+                                    return
+                                  if (showMovePicker && savedDestination && sourceRevision) {
                                     const to = next ? workspace : undefined
                                     setFolderMove(
                                       to === savedDestination
@@ -1389,7 +1433,8 @@ function CloudProjectsAccount({
                                         : {
                                             accountId: identity.id,
                                             groupId: group.id,
-                                            confirmationKey: group.confirmationKey,
+                                            confirmationKey:
+                                              displayedProjectConfirmationKey(group),
                                             from: savedDestination,
                                             to,
                                             sourceRevision,
@@ -1561,72 +1606,23 @@ function CloudProjectsAccount({
             {folderError}
           </CloudFolderWarning>
         )}
-        {uploadError && (
-          <CloudFolderWarning
-            action={
-              !storageUnknown && canRetryPersonal ? (
-                <RetryUploadButton
-                  label={
-                    hasTeamFolders ? "Retry saved uploads to Personal" : "Retry saved uploads"
-                  }
-                  busy={syncActionBusy}
-                  foldersId={foldersId}
-                  retry={() => session.retrySync(value)}
-                />
-              ) : null
-            }
-          >
-            {hasTeamFolders ? `Personal: ${uploadError}` : uploadError}
-          </CloudFolderWarning>
-        )}
+        {policy && uploadWarning(policy, uploadError)}
         {teamPolicies.map(([id, team]) => {
           if (!team.projects.length) return null
           if (checkingUploadStatus && team.status === "storage_unavailable") return null
           const unavailable =
             projects?.workspaces &&
             !projects.workspaces.some(({ id: workspaceId }) => workspaceId === id)
-          const failure =
-            team.status === "reauth_required"
+          const error =
+            team.status === "reauth_required" && !team.interruptedCount && !team.fencedCount
               ? unavailable
                 ? "Uploads are unavailable."
                 : null
-              : (team.recoveryRequiredCount ?? 0) > 0
-                ? localRecoveryError
-                : (savedUploadError(team) ??
-                  (team.fencedCount > 0
-                    ? uploadErrors.fenced
-                    : team.interruptedCount > 0
-                      ? uploadErrors.interrupted
-                      : null))
-          const retry = canRetryTeamUploads(value, id) && showSavedUploadRetry(team)
-          if (!failure && !retry) return null
-          return (
-            <CloudFolderWarning
-              key={id}
-              action={
-                retry ? (
-                  <RetryUploadButton
-                    label={`Retry saved uploads to ${teamName(id, team)}`}
-                    busy={syncActionBusy}
-                    foldersId={foldersId}
-                    retry={() => session.retryTeamSync(value, id)}
-                  />
-                ) : undefined
-              }
-            >
-              {teamName(id, team)}: {failure ?? "Some saved uploads need attention."}
-            </CloudFolderWarning>
-          )
+              : cloudUploadStatusUnknown(team)
+                ? uploadErrors.storage_unavailable
+                : savedUploadError(team)
+          return uploadWarning(team, error, id)
         })}
-        {needDeviceSwitch && (
-          <button
-            type="button"
-            className="self-start underline underline-offset-4"
-            onClick={focusUploadSwitch}
-          >
-            Go to upload switch
-          </button>
-        )}
         {!move && !draftFolders.length && showTeamChoice && confirmableTeams.length > 0 && (
           <label className="flex flex-wrap items-center gap-1">
             Save folders for
@@ -1698,7 +1694,7 @@ function CloudProjectsAccount({
           )}
       </div>
       <footer className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-4 border-t border-separator px-4 py-2 type-footnote text-label-secondary">
-        <CloudSyncActivity message={footerStatus} active={syncWorking && !showIdleSyncStatus} />
+        <CloudSyncActivity message={footerStatus} active={showSyncActivity} />
         {(!unifiedFolders || hasSavedPolicy || checkFoldersInPrimary || saveRecovery) && (
           <button
             type="button"

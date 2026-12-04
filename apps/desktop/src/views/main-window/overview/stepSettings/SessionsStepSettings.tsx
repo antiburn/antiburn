@@ -209,7 +209,7 @@ export function SessionsStepSettings({
               ? "Checking whether uploads are on…"
               : undefined
   const info = useSyncExternalStore(appInfoStore.subscribe, appInfoStore.getSnapshot)
-  const [session] = useState(() => new SourcesSession())
+  const [session] = useState(() => new SourcesSession(cloudSession.recheckLocalFolders))
   const local = useSyncExternalStore(session.subscribe, session.getSnapshot)
   const { permissions } = local
   // Granting is the one path that can add repositories the reader is waiting

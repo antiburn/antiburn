@@ -25,6 +25,7 @@ import {
   CloudFolderSyncControl,
   SessionFolderIdentity,
 } from "../../../../onboarding/CloudOnboardingFolders"
+import { cloudCaptureUnsupported } from "../../../../onboarding/cloudProjectScope"
 import { changeFolderWithFocus } from "../../../../onboarding/cloudFolderFocus"
 import { SettingsSectionGroup, SettingsToggleRow } from "../../../settings/SettingsSearchRows"
 import type { SourcesSession, SourcesSnapshot } from "./SourcesSession"
@@ -41,42 +42,66 @@ function localGroup(item: LocalRepositoryItem): CloudProjectGroup {
   }
 }
 
-function projectRows(local: LocalRepositoryItem[], discovered: CloudProjectGroup[]) {
-  const byPath = new Map<string, CloudProjectGroup>()
+const folderRowKey = (path: string) => `folder:${path}`
+const cloudGroupRowKey = (id: string) => `cloud:${id}`
+
+type FolderRow = {
+  key: string
+  group: CloudProjectGroup
+  items: LocalRepositoryItem[]
+  discovered: boolean
+}
+
+function projectRows(
+  local: LocalRepositoryItem[],
+  discovered: CloudProjectGroup[],
+  displayedGroupKeys: ReadonlyMap<string, string>,
+  displayedLocalKeys: ReadonlySet<string>,
+) {
+  const byPath = new Map<string, FolderRow>()
+  const groups: FolderRow[] = []
+  const usedKeys = new Set(
+    discovered.flatMap(({ id }) => {
+      const key = displayedGroupKeys.get(id)
+      return key ? [key] : []
+    }),
+  )
   for (const group of discovered) {
-    for (const path of [group.path, ...group.memberPaths]) {
-      if (!byPath.has(path)) byPath.set(path, group)
+    const paths = [group.path, ...group.memberPaths]
+    // Keep a local row on its first match, then keep that key by Cloud group ID.
+    const localKey = paths
+      .map(folderRowKey)
+      .find((key) => displayedLocalKeys.has(key) && !usedKeys.has(key))
+    const key = displayedGroupKeys.get(group.id) ?? localKey ?? cloudGroupRowKey(group.id)
+    const row: FolderRow = { key, group, items: [], discovered: true }
+    groups.push(row)
+    usedKeys.add(key)
+    for (const path of paths) {
+      if (!byPath.has(path)) byPath.set(path, row)
     }
   }
-  const byId = new Map<
-    string,
-    { key: string; group: CloudProjectGroup; items: LocalRepositoryItem[]; discovered: boolean }
-  >()
+  const rows = new Map<string, FolderRow>()
   for (const item of local) {
-    const group = item.repoRoot && !item.wslDistro ? byPath.get(item.repoRoot) : undefined
-    if (!group) {
-      byId.set(item.key, {
-        key: item.key,
-        group: localGroup(item),
-        items: [item],
-        discovered: false,
-      })
-      continue
+    const path = !item.wslDistro ? item.repoRoot : undefined
+    const groupRow = path ? byPath.get(path) : undefined
+    if (groupRow) {
+      groupRow.items.push(item)
+      rows.set(groupRow.key, groupRow)
+    } else {
+      const localId = `local:${item.key}`
+      const pathKey = path && folderRowKey(path)
+      const key = pathKey && !usedKeys.has(pathKey) ? pathKey : localId
+      usedKeys.add(key)
+      rows.set(key, { key, group: localGroup(item), items: [item], discovered: false })
     }
-    const existing = byId.get(group.id)
-    if (existing) existing.items.push(item)
-    else byId.set(group.id, { key: group.id, group, items: [item], discovered: true })
   }
-  for (const group of discovered) {
-    if (!byId.has(group.id))
-      byId.set(group.id, { key: group.id, group, items: [], discovered: true })
-  }
-  return [...byId.values()]
+  for (const row of groups) rows.set(row.key, row)
+  return [...rows.values()]
 }
 
 const rowClass = "flex flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2"
 const actionClass = "ms-auto flex max-w-full flex-wrap items-center justify-end gap-3"
-const syncColumnClass = "flex w-36 max-w-full shrink-0 justify-end"
+const syncColumnClass = "flex w-36 max-w-full shrink-0 flex-col items-end gap-1"
 const identityClass = "flex min-w-0 grow basis-48 items-start gap-3"
 
 type SessionFoldersProps = {
@@ -94,7 +119,12 @@ function folderAccount(value: CloudViewSnapshot | null) {
   return account?.status === "signed_in" &&
     account.identity &&
     account.destination?.kind === "personal"
-    ? JSON.stringify([account.identity.id, account.destination.id, account.grantId])
+    ? JSON.stringify([
+        account.identity.id,
+        account.destination.id,
+        account.grantId,
+        account.grantExpiresAt,
+      ])
     : ""
 }
 
@@ -132,7 +162,6 @@ export function SessionFoldersSection(props: SessionFoldersProps) {
 type FolderAction = {
   phase: "confirming" | "saving" | "failed"
   destination: string | null
-  group?: CloudProjectGroup
   previous?: string
 }
 
@@ -156,6 +185,7 @@ function AccountSessionFolders({
   const pendingActions = useRef(new Set<string>())
   const folderList = useRef<HTMLUListElement>(null)
   const [actions, setActions] = useState(new Map<string, FolderAction>())
+  const [rowOrder, setRowOrder] = useState<{ key: string; groupId: string | null }[]>([])
   const connection = value?.cloud.destination
   const personal =
     value?.cloud.status === "signed_in" && connection?.kind === "personal"
@@ -167,25 +197,50 @@ function AccountSessionFolders({
     : []
   const projectGroups = projects?.groups ?? []
   const localOnlyPaths = new Map<string, string>()
+  const incompletePaths = new Set<string>()
   for (const group of projectGroups) {
     const reason = cloudFolderLocalOnlyReason(group)
-    if (reason) localOnlyPaths.set(group.path, reason)
+    for (const path of [group.path, ...group.memberPaths]) {
+      if (reason) localOnlyPaths.set(path, reason)
+      if (group.groupingComplete === false) incompletePaths.add(path)
+    }
   }
-  const available = projectGroups.filter(
-    (group) =>
+  const displayedGroupKeys = new Map<string, string>()
+  const displayedLocalKeys = new Set<string>()
+  for (const { key, groupId } of rowOrder) {
+    if (groupId === null) displayedLocalKeys.add(key)
+    else displayedGroupKeys.set(groupId, key)
+  }
+  const available = projectGroups.filter((group) => {
+    const key = displayedGroupKeys.get(group.id)
+    return (
       (group.captureSupported && !group.discoveryStale && group.groupingComplete !== false) ||
       group.previouslyEligible ||
-      actions.has(group.id) ||
-      cloud.settingsFolderDestinations(group.id).length > 0,
-  )
-  for (const { group } of actions.values()) {
-    if (group && !available.some((item) => item.id === group.id))
-      available.push({ ...group, discoveryStale: true })
-  }
+      (key !== undefined && actions.has(key)) ||
+      cloud.settingsFolderDestinations(group.id).length > 0
+    )
+  })
+  const order = new Map(rowOrder.map(({ key }, index) => [key, index]))
   const rows = projectRows(
     local.repositories.filter((item) => includeNonRepoFolders || item.isRepository !== false),
     available,
+    displayedGroupKeys,
+    displayedLocalKeys,
+  ).sort(
+    (left, right) => (order.get(left.key) ?? order.size) - (order.get(right.key) ?? order.size),
   )
+  const nextOrder = rows.map(({ key, group, discovered }) => ({
+    key,
+    groupId: discovered ? group.id : null,
+  }))
+  if (
+    nextOrder.length !== rowOrder.length ||
+    nextOrder.some(
+      ({ key, groupId }, index) =>
+        rowOrder[index]?.key !== key || rowOrder[index]?.groupId !== groupId,
+    )
+  )
+    setRowOrder(nextOrder)
   const policies =
     personal && value
       ? [[personal.id, value.ongoing] as const, ...Object.entries(value.teamStatuses ?? {})]
@@ -246,15 +301,21 @@ function AccountSessionFolders({
     !projects.scopeInvalid &&
     !projects.partial &&
     !projects.hasMore
-  const canGrant =
-    value &&
-    !cloudUploadStatusUnknown(value.ongoing) &&
-    value.cloud.captureEnabled &&
-    !value.cloud.setupError &&
-    !projects?.loading &&
-    !projects?.retrying &&
-    !projects?.scopeInvalid &&
-    !projects?.error
+  const checkFailed = !!(
+    projects?.error ||
+    projects?.refreshError ||
+    value?.cloud.setupError ||
+    (projects?.partial && !projects.hasMore)
+  )
+  const canRetryCheck =
+    personal &&
+    (checkFailed ||
+      (!projects?.hasMore &&
+        (incompletePaths.size > 0 || projectGroups.some((group) => group.discoveryStale)))) &&
+    !discoveryChecking &&
+    value?.cloud.setupError !== cloudCaptureUnsupported
+  const canStageDestination =
+    value?.cloud.captureEnabled && !value.cloud.setupError && !projects?.scopeInvalid
 
   function updateAction(key: string, action?: FolderAction) {
     setActions((current) => {
@@ -294,54 +355,73 @@ function AccountSessionFolders({
     })
   }
 
-  function applySync(group: CloudProjectGroup, eligible: boolean, destination: string | null) {
+  function applySync(
+    key: string,
+    group: CloudProjectGroup,
+    previous: string | undefined,
+    destination: string | null,
+  ) {
     if (!value || !personal) return
-    const saved = cloud.settingsFolderDestinations(group.id)
-    if (saved.length > 1 || (saved[0] ?? null) === destination) return
     if (
       destination &&
-      (!canGrant ||
-        !eligible ||
+      (!canStageDestination ||
         !workspaces.some(({ id }) => id === destination) ||
         teamFoldersToConfirm(value, destination))
     )
       return
-    const previous = saved[0]
+    if ((previous ?? null) === destination) return
+    let confirmed = { group, context: value }
     const target = destination ? nameFor(destination) : ""
-    const related =
-      group.repositoryWide || (group.cloneCount ?? 0) > 1
-        ? "matching clones and worktrees"
-        : "linked worktrees"
-    const moveNotice = previous
-      ? `Sync to ${nameFor(previous)} will stop. Existing uploads stay there.\n\n`
-      : ""
-    const teamNotice =
-      destination && destination !== personal.id ? " Team owners and admins can read them." : ""
     void saveFolderChoice(
-      group.id,
-      { destination, group, ...(previous ? { previous } : {}) },
+      key,
+      { destination, ...(previous ? { previous } : {}) },
       async () => {
-        const [current, ...other] = cloud.settingsFolderDestinations(group.id)
+        if (
+          destination &&
+          !(await cloud.checkSettingsFolder(confirmed.context, confirmed.group, destination))
+        )
+          return false
+        const [current, ...other] = cloud.settingsFolderDestinations(confirmed.group.id)
         if (current !== previous || other.length > 0) return false
-        return cloud.changeSettingsFolder(value, group.id, destination)
+        return cloud.changeSettingsFolder(confirmed.context, confirmed.group.id, destination)
       },
       destination
-        ? () =>
-            confirm(
-              `${moveNotice}Upload full sessions from ${group.path} and ${related} to ${target}?${teamNotice}`,
+        ? async () => {
+            if (!group.confirmation) {
+              const checked = await cloud.checkSettingsFolder(value, group, destination)
+              if (!checked) throw new Error("Could not check folder.")
+              if (!folderList.current) return false
+              confirmed = checked
+            }
+            const related =
+              confirmed.group.repositoryWide || (confirmed.group.cloneCount ?? 0) > 1
+                ? "matching clones and worktrees"
+                : "linked worktrees"
+            const moveNotice = previous
+              ? `Sync to ${nameFor(previous)} will stop. Existing uploads stay there.\n\n`
+              : ""
+            const teamNotice =
+              destination !== personal.id ? " Team owners and admins can read them." : ""
+            return confirm(
+              `${moveNotice}Upload full sessions from ${confirmed.group.path} and ${related} to ${target}?${teamNotice}`,
               {
                 title: previous ? "Change sync destination?" : "Sync this folder?",
                 kind: "warning",
               },
             )
+          }
         : undefined,
     )
   }
 
-  function stopSavedFolder(groupId: string, destination: string) {
+  function stopSavedFolder(
+    groupId: string,
+    destination: string,
+    key = savedFolderKey(destination, groupId),
+  ) {
     if (!value || !personal) return
     const team = destination === personal.id ? undefined : destination
-    void saveFolderChoice(savedFolderKey(destination, groupId), { destination: null }, () =>
+    void saveFolderChoice(key, { destination: null }, () =>
       cloud.stopSavedProject(value, groupId, team),
     )
   }
@@ -367,7 +447,7 @@ function AccountSessionFolders({
       <Card divided={false}>
         <ul ref={folderList} aria-label="Session folders" className="divide-y divide-separator">
           {rows.map(({ key, group, items, discovered }) => {
-            const descriptionId = `${id}-${encodeURIComponent(group.id)}`
+            const descriptionId = `${id}-${encodeURIComponent(key)}`
             const statusId = `${descriptionId}-sync-status`
             const availableLocal = items.filter((item) => item.status !== "not_cloned")
             const scanningAny = availableLocal.some((item) => item.enabled)
@@ -381,13 +461,13 @@ function AccountSessionFolders({
             const savedTarget = discovered
               ? mergedDestinations.get(group.id)
               : exactSaved?.destination
-            const actionKey = exactSaved
-              ? savedFolderKey(exactSaved.destination, exactSaved.groupId)
-              : group.id
-            const action = actions.get(actionKey)
+            const action = actions.get(key)
             const saving = action?.phase === "saving"
+            const confirming = action?.phase === "confirming"
+            const choicePending = saving || confirming
             const hasError = action?.phase === "failed"
-            const target = saving ? (action.destination ?? undefined) : savedTarget
+            const target =
+              saving || confirming ? (action.destination ?? undefined) : savedTarget
             const previousPolicy = action?.previous
               ? action.previous === personal?.id
                 ? value?.ongoing
@@ -397,28 +477,38 @@ function AccountSessionFolders({
               ? cloud.settingsFolderDestinations(group.id)
               : (exact?.map(({ destination }) => destination) ?? [])
             const eligible =
+              !!projects?.loaded &&
               !!group.captureSupported &&
               !group.discoveryStale &&
               group.groupingComplete !== false
-            const canGrantGroup = canGrant && eligible
-            const canEditDestination = exactSaved
-              ? !!exactSaved.revision
-              : canGrantGroup || !!savedTarget
-            const checking =
-              discoveryChecking && (!eligible || projects?.loading || projects?.retrying)
-            const localOnlyReason =
-              !action &&
-              !target &&
+            const incomplete = group.discoveryStale || incompletePaths.has(group.path)
+            const unavailableReason =
+              value?.cloud.setupError === cloudCaptureUnsupported
+                ? cloudCaptureUnsupported
+                : !value?.cloud.captureEnabled && !value?.cloud.setupError
+                  ? "Cloud capture is unavailable on this device."
+                  : discoveryComplete && !incomplete
+                    ? (localOnlyPaths.get(group.path) ??
+                      "Antiburn found no sessions eligible for Cloud sync in this folder.")
+                    : undefined
+            const canCheckFolder =
+              !unavailableReason &&
+              !!value?.cloud.captureEnabled &&
+              (discovered || availableLocal.some((item) => item.repoRoot && !item.wslDistro))
+            const canEditDestination =
+              !!savedTarget ||
+              choicePending ||
+              eligible ||
+              (projects?.loaded && group.previouslyEligible)
+            const folderCheckFailed =
+              canCheckFolder &&
               !eligible &&
-              !group.previouslyEligible &&
-              !savedDestinations.length
-                ? (localOnlyPaths.get(group.path) ??
-                  (discoveryComplete
-                    ? "Antiburn found no sessions eligible for Cloud sync in this folder."
-                    : undefined))
-                : undefined
+              (checkFailed || (incomplete && !projects?.hasMore)) &&
+              !discoveryChecking
+            const unavailableTarget = !!target && !workspaces.some(({ id }) => id === target)
+            const savedWorkspaceName = target && value?.teamStatuses?.[target]?.workspaceName
             return (
-              <li key={key} data-cloud-folder={actionKey} className={rowClass}>
+              <li key={key} data-cloud-folder={key} className={rowClass} tabIndex={-1}>
                 <div className={identityClass}>
                   <SessionFolderIdentity
                     group={group}
@@ -440,68 +530,74 @@ function AccountSessionFolders({
                   )}
                   {personal && (
                     <div className={syncColumnClass}>
-                      {saving || action?.phase === "confirming" ? (
-                        <span
-                          id={statusId}
-                          role="status"
-                          className="flex min-w-0 gap-1 type-footnote text-label-secondary"
-                        >
-                          {saving ? (
-                            <>
-                              <span className="min-w-0 truncate">
-                                {target ? nameFor(target) : "Don't sync"}
-                              </span>
-                              <span className="shrink-0"> · Saving…</span>
-                            </>
-                          ) : (
-                            "Confirming…"
-                          )}
-                        </span>
-                      ) : localOnlyReason && !checking ? (
-                        <Tooltip label={localOnlyReason}>
-                          <span
-                            tabIndex={0}
-                            aria-description={localOnlyReason}
-                            className="type-footnote text-label-secondary"
-                          >
-                            Local only
-                          </span>
-                        </Tooltip>
-                      ) : savedDestinations.length > 1 ? (
+                      {savedDestinations.length > 1 ? (
                         <span className="type-footnote text-label-secondary">Saved sync</span>
                       ) : canEditDestination ? (
                         <CloudFolderSyncControl
                           label={`Sync destination for ${group.name}: ${group.path}`}
                           descriptionId={
-                            hasError ? `${descriptionId} ${statusId}` : descriptionId
+                            hasError || saving || confirming || folderCheckFailed
+                              ? `${descriptionId} ${statusId}`
+                              : descriptionId
                           }
                           selected={!!target}
                           destinationId={personal.id}
                           selectedWorkspace={target}
-                          selectedWorkspaceLabel={target ? nameFor(target) : undefined}
+                          selectedWorkspaceLabel={
+                            unavailableTarget && savedWorkspaceName
+                              ? `${savedWorkspaceName} (unavailable)`
+                              : undefined
+                          }
                           workspaces={workspaces.filter(
                             (workspace) =>
                               workspace.id === target ||
-                              (canGrantGroup &&
-                                !!value &&
-                                !teamFoldersToConfirm(value, workspace.id)),
+                              (!!value && !teamFoldersToConfirm(value, workspace.id)),
                           )}
+                          choicePending={choicePending}
+                          disableWorkspaceOptions={!canStageDestination}
+                          disableOffOption={!!exactSaved && !exactSaved.revision}
                           forceWorkspacePicker
                           onSelect={(selected, workspace) => {
-                            if (exactSaved) {
-                              if (!selected)
-                                stopSavedFolder(exactSaved.groupId, exactSaved.destination)
-                            } else if (!selected || workspace) {
-                              applySync(group, eligible, workspace ?? null)
-                            }
+                            if (exactSaved && !selected)
+                              stopSavedFolder(exactSaved.groupId, exactSaved.destination, key)
+                            else if (!selected || workspace)
+                              applySync(key, group, savedTarget, workspace ?? null)
                           }}
                         />
-                      ) : (
+                      ) : unavailableReason ? (
+                        <Tooltip label={unavailableReason}>
+                          <span
+                            tabIndex={0}
+                            aria-description={unavailableReason}
+                            className="type-footnote text-label-secondary"
+                          >
+                            Sync unavailable
+                          </span>
+                        </Tooltip>
+                      ) : canCheckFolder && !folderCheckFailed ? (
                         <span
-                          role={checking ? "status" : undefined}
+                          role="status"
+                          className="px-2 py-1 type-footnote text-label-secondary"
+                        >
+                          Checking…
+                        </span>
+                      ) : null}
+                      {(saving || confirming) && (
+                        <span
+                          id={statusId}
+                          role="status"
                           className="type-footnote text-label-secondary"
                         >
-                          {checking ? "Checking…" : "Sync unavailable"}
+                          {saving ? "Saving…" : "Confirming…"}
+                        </span>
+                      )}
+                      {folderCheckFailed && !choicePending && (
+                        <span
+                          id={hasError ? undefined : statusId}
+                          role="status"
+                          className="type-footnote text-label-secondary"
+                        >
+                          Sync unavailable
                         </span>
                       )}
                     </div>
@@ -548,9 +644,13 @@ function AccountSessionFolders({
                     role="alert"
                     className="basis-full text-right type-footnote text-system-red-text"
                   >
-                    {previousPolicy?.storageKnown && action.destination && !savedTarget
-                      ? "Sync stopped. Choose a destination to restart."
-                      : "Could not save. Try again."}
+                    {action.destination &&
+                    projects?.workspaces &&
+                    !workspaces.some(({ id }) => id === action.destination)
+                      ? "This workspace can’t receive uploads. Choose another destination."
+                      : previousPolicy?.storageKnown && action.destination && !savedTarget
+                        ? "Sync stopped. Choose a destination to restart."
+                        : "Could not save. Try again."}
                   </p>
                 )}
               </li>
@@ -660,39 +760,57 @@ function AccountSessionFolders({
         {rows.length === 0 && local.scanRoots.length === 0 && remaining.length === 0 && (
           <div className="flex flex-wrap items-center gap-2 px-3 py-2">
             <p role="status" className="type-footnote text-label-secondary">
-              {local.scanning || projects?.loading
+              {local.scanning || discoveryChecking
                 ? "Checking folders…"
-                : "No session folders found."}
+                : canRetryCheck
+                  ? "Could not check session folders."
+                  : "No session folders found."}
             </p>
-            {value?.cloud.captureEnabled &&
-              !value.cloud.setupError &&
-              !value.error &&
-              projects?.loaded &&
-              projects.groups.length === 0 &&
-              !projects.error &&
-              !projects.partial &&
-              !projects.hasMore &&
-              !projects.loading &&
-              !local.scanning && (
-                <PushButton onClick={() => void cloud.loadProjects()}>
-                  Check folders again
-                </PushButton>
+            {!local.scanning &&
+              (canRetryCheck ||
+                (discoveryComplete && !value?.error && projects?.groups.length === 0)) && (
+                <button
+                  type="button"
+                  className="ui-push-button"
+                  data-folder-retry
+                  onClick={(event) =>
+                    void changeFolderWithFocus(
+                      event.currentTarget,
+                      id,
+                      undefined,
+                      cloud.retryFolderScope,
+                    )
+                  }
+                >
+                  {canRetryCheck ? "Retry folder check" : "Check folders again"}
+                </button>
               )}
           </div>
         )}
-        {projects?.hasMore && (
+        {(projects?.hasMore ||
+          (canRetryCheck && !!(rows.length || local.scanRoots.length || remaining.length))) && (
           <div className="border-t border-separator px-3 py-2">
-            <PushButton
+            <button
+              className="ui-push-button"
+              type="button"
+              data-folder-retry={canRetryCheck || undefined}
               disabled={
-                projects.loading ||
-                projects.retrying ||
-                projects.paging === "loading" ||
-                projects.paging === "retrying"
+                projects?.loading ||
+                projects?.retrying ||
+                projects?.paging === "loading" ||
+                projects?.paging === "retrying"
               }
-              onClick={() => void cloud.loadMoreProjects()}
+              onClick={(event) =>
+                void changeFolderWithFocus(
+                  event.currentTarget,
+                  id,
+                  undefined,
+                  canRetryCheck ? cloud.retryFolderScope : cloud.loadMoreProjects,
+                )
+              }
             >
-              Load more folders
-            </PushButton>
+              {canRetryCheck ? "Retry folder check" : "Load more folders"}
+            </button>
           </div>
         )}
         {local.folderError && (

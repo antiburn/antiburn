@@ -17,7 +17,8 @@ use std::{
 
 /// Full session content and ongoing capture require a separate explicit confirmation.
 pub(crate) const ONGOING_CONSENT_VERSION: &str = "desktop-project-sync-v1";
-/// Bound active jobs across all accounts, including fenced and interrupted work.
+/// Bound active jobs across accounts, including fenced and interrupted work.
+/// Keep completed jobs, accepted fingerprints, and suppressions after this queue drains.
 pub(crate) const MAX_ACTIVE_JOBS: usize = 128;
 /// Keep frozen routing evidence within the existing job and discovery budgets.
 pub(crate) const MAX_RECORDED_PROJECT_PATH_BYTES: usize = 8192;
@@ -27,8 +28,6 @@ pub(crate) const MAX_SYNC_SOURCE_ROOTS: usize = 100;
 pub(crate) const MAX_SYNC_PROJECT_PATHS: usize = 100;
 /// Bound exact provider-root and project-directory pairs in a saved policy.
 pub(crate) const MAX_SYNC_PROJECT_BINDINGS: usize = 512;
-const MAX_SOURCES: u64 = 16_384;
-const MAX_JOBS: u64 = 32_768;
 
 type PolicyBinding<'a> = (
     &'a str,
@@ -275,7 +274,12 @@ pub(crate) enum JobState {
     CodexLocalEligibilityUnverified,
     Accepted,
     Suppressed,
+    /// An empty local entry can be released without a saved reservation.
     Recovering,
+    /// The user retried an empty preparation with a saved reservation.
+    CancellingPreparation,
+    /// Cloud confirmed cancellation. Finish local release without another request.
+    CancellationConfirmed,
     Abandoned,
 }
 
@@ -294,6 +298,14 @@ impl JobState {
     /// Terminal jobs keep their IDs after the spool releases its receipt.
     pub(crate) fn terminal(self) -> bool {
         matches!(self, Self::Accepted | Self::Suppressed | Self::Abandoned)
+    }
+
+    /// Keep saved recovery intent separate from upload and source-read permission.
+    pub(crate) fn recovering_preparation(self) -> bool {
+        matches!(
+            self,
+            Self::Recovering | Self::CancellingPreparation | Self::CancellationConfirmed
+        )
     }
 }
 
@@ -1924,9 +1936,6 @@ impl Store {
             }
         }
         ensure!(active < MAX_ACTIVE_JOBS, "Cloud queue is full");
-        let count: u64 =
-            transaction.query_row("SELECT count(*) FROM cloud_sync_job", [], |row| row.get(0))?;
-        ensure!(count < MAX_JOBS, "Cloud job storage is full");
         let job = Job {
             identity,
             resource_origin: policy.resource_origin.clone(),
@@ -2037,11 +2046,18 @@ impl Store {
         Ok(())
     }
 
-    /// Finish a saved empty-capture recovery decision. The caller first saves
-    /// `Recovering`, then uses the spool's checked empty cancellation.
-    /// Keep the old ID terminal and leave every accepted fingerprint unchanged.
+    /// Finish recovery after the spool releases an empty preparation. The
+    /// prior job must prove local recovery intent or confirmed remote cancellation.
+    /// Keep the old ID terminal and every accepted fingerprint unchanged.
     pub(crate) fn abandon_cloud_sync_preparing(&self, job: &Job) -> Result<()> {
-        self.abandon_cloud_sync_job(job, JobState::Recovering)
+        ensure!(
+            matches!(
+                job.state,
+                JobState::Recovering | JobState::CancellationConfirmed
+            ),
+            "Cloud recovery proof is required"
+        );
+        self.abandon_cloud_sync_job(job, job.state)
     }
 
     /// Retire a fresh job only after the spool proves a pin mismatch before it
@@ -2098,14 +2114,6 @@ impl Store {
                 .as_ref()
                 .is_none_or(|source| source.resource_origin == job.resource_origin),
             "Cloud source service changed"
-        );
-        let count: u64 =
-            transaction.query_row("SELECT count(*) FROM cloud_sync_source", [], |row| {
-                row.get(0)
-            })?;
-        ensure!(
-            previous.is_some() || count < MAX_SOURCES,
-            "Cloud source storage is full"
         );
         let mut source = previous.unwrap_or(SourceState {
             resource_origin: job.resource_origin.clone(),
@@ -2170,14 +2178,6 @@ impl Store {
                 .as_ref()
                 .is_none_or(|source| source.resource_origin == job.resource_origin),
             "Cloud accepted source service changed"
-        );
-        let count: u64 =
-            transaction.query_row("SELECT count(*) FROM cloud_sync_source", [], |row| {
-                row.get(0)
-            })?;
-        ensure!(
-            previous.is_some() || count < MAX_SOURCES,
-            "Cloud source storage is full"
         );
         let source = SourceState {
             resource_origin: job.resource_origin.clone(),

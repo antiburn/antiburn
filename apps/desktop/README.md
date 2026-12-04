@@ -544,8 +544,8 @@ as its default. Each window owns one surface until the shell releases it.
 
 The `dev` command and the macOS `dev:bundle` command build the host CLI payload.
 Their `:cli` aliases do the same work. The debug app stages it automatically.
-On macOS, it also installs the profile-bound `antiburn-debug` skill into the
-selected existing OpenCode profile. This is separate from vendor callback setup.
+On macOS, it also installs `antiburn-debug` in `~/.agents/skills` and
+`~/.claude/skills`. The macOS release app installs `antiburn` in both locations.
 Settings → CLI → Technical details → Repair retries setup.
 
 Distribution builds package and automatically stage a durable per-user `antiburn-cli`.

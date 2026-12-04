@@ -39,7 +39,8 @@ async function expectWarningAboveFooter(warning: Locator, footer: Locator) {
 test("onboarding refreshes newly eligible workspaces when continuing by keyboard", async ({
   page,
 }) => {
-  await openCloud(page, "identity", "dark")
+  await openCloud(page, "identity&deviceGrant=missing-one", "dark")
+  await expect(page.getByRole("button", { name: "Update device access" })).toHaveCount(0)
   const heading = page.getByRole("heading", { name: "You’re signed in to antiburn" })
   await expect(heading).toBeFocused()
   await expect(page.getByRole("button", { name: /setup in browser/i })).toHaveCount(0)
@@ -300,7 +301,8 @@ test("Cloud Dev walkthrough signs in and syncs simulated folders", async ({ page
   await expect(page.getByRole("heading", { name: "Syncing your sessions" })).toBeVisible()
   await expect(page.getByText("Syncing to Personal", { exact: true })).toBeVisible()
   await expect(page.getByText("Local tools ready", { exact: true })).toBeVisible()
-  await expect(page.getByText("CLI installed · Skill installed", { exact: true })).toBeVisible()
+  await expect(page.getByText("CLI installed", { exact: true })).toBeVisible()
+  await expect(page.getByText("Skill installed", { exact: true })).toBeVisible()
   await expect(page.locator(".cloud-sync-dot.is-syncing")).toHaveCount(0)
   await expect(page.locator(".cloud-agent-tick")).toHaveCount(1)
   await page.getByRole("button", { name: "Done", exact: true }).click()
@@ -890,7 +892,7 @@ for (const theme of ["light", "dark"] as const) {
       await expect(settings.getByRole("alert")).toHaveText(
         "Cloud is offline. Saved uploads are kept.",
       )
-      await expect(status).toHaveText("Folder sync needs attention")
+      await expect(status).toHaveText("Cloud offline")
       await expect(status).not.toContainText("sessions")
       await expect(status).not.toContainText("uploaded")
       await footer.scrollIntoViewIfNeeded()
@@ -1244,10 +1246,10 @@ for (const zoom of [1, 2]) {
     await expect(sync).toBeDisabled()
     await expect(sync).not.toBeFocused()
     const status = footer.getByRole("status")
-    await expect(status).toHaveText("Folder sync needs attention")
-    const text = status.getByText("Folder sync needs attention")
+    await expect(status).toHaveText("Syncing 2 of 436 sessions found")
+    const text = status.getByText("Syncing 2 of 436 sessions found")
     await expect(text).toHaveCSS("white-space", "normal")
-    await expect(text).toHaveAttribute("title", "Folder sync needs attention")
+    await expect(text).toHaveAttribute("title", "Syncing 2 of 436 sessions found")
     expect(await status.evaluate((line) => line.scrollWidth <= line.clientWidth)).toBe(true)
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(672)
   })
@@ -1330,6 +1332,7 @@ test("onboarding keeps a known folder destination visible during continuation", 
   })
   await destination.selectOption({ label: "Personal" })
   await expect(destination.locator("option:checked")).toHaveText("Personal")
+  await expect(page.getByRole("button", { name: "Start syncing" })).toBeEnabled()
   await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:finish-folders")))
   await expect(destination).toBeEnabled()
   await expect(destination.locator("option:checked")).toHaveText("Personal")
@@ -1364,6 +1367,113 @@ for (const theme of ["light", "dark"] as const) {
   })
 }
 
+test("folder recheck keeps the destination usable with a mouse and keyboard", async ({
+  page,
+}) => {
+  const folder = "Studio"
+  await openCloud(page, `native-preview&pausedFolderCheck=1&recheckFolderId=${folder}`, "dark")
+  const checkMore = page.getByRole("button", { name: "Check more folders" })
+  await expect(checkMore).toBeEnabled()
+  const destinations = page.getByRole("combobox", { name: /Sync destination for/ })
+  await expect(destinations.first()).toHaveAccessibleName(/Sync destination for Studio/)
+  const row = page.locator(`[data-cloud-folder="${folder}"]`)
+  const destination = row.getByRole("combobox")
+  await destination.selectOption({ label: "Personal" })
+  await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:recheck-folders")))
+  const openFolder = row.getByRole("button", { name: /^Show in / })
+  await expect(openFolder).toBeVisible()
+  await checkMore.click()
+  await expect(page.getByText("Checking folder details…")).toBeVisible()
+  await expect(openFolder).toHaveCount(0)
+  await destination.click()
+  await expect(destination).toBeFocused()
+  await page.keyboard.press("Escape")
+  await page.keyboard.press("Tab")
+  await expect(destination).not.toBeFocused()
+  await page.keyboard.press("Shift+Tab")
+  await expect(destination).toBeFocused()
+  await destination.selectOption({ label: "Design Studio" })
+  await expect(destination.locator("option:checked")).toHaveText("Design Studio")
+  const start = page.getByRole("button", { name: "Start syncing" })
+  await expect(start).toBeDisabled()
+  const otherDestination = page.getByRole("combobox", { name: /Sync destination for Website/ })
+  await otherDestination.focus()
+  await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:finish-folders")))
+  await expect(page.getByText("Checking folder details…")).toHaveCount(0)
+  await expect(destinations.first()).toHaveAccessibleName(/Sync destination for Studio/)
+  await expect(otherDestination).toBeFocused()
+  await expect(destination.locator("option:checked")).toHaveText("Design Studio")
+  await expect(start).toBeEnabled()
+})
+
+for (const control of ["destination picker", "worktree count"] as const) {
+  test(`folder recheck moves focus when its ${control} disappears`, async ({ page }) => {
+    await openCloud(
+      page,
+      "native-preview&pausedFolderCheck=1&recheckFolderId=Studio&reverseFolderFocus=1",
+    )
+    const recheck = page.getByRole("button", { name: "Check more folders" })
+    await expect(recheck).toBeEnabled()
+    const destination = page.getByRole("combobox", { name: /Sync destination for Studio/ })
+    const fallback = page.getByRole("combobox", { name: /Sync destination for Website/ })
+    await destination.selectOption({ label: "Personal" })
+    await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:recheck-folders")))
+    await recheck.click()
+    await expect(page.getByText("Checking folder details…")).toBeVisible()
+    const trigger =
+      control === "destination picker"
+        ? destination
+        : page.locator('[data-cloud-folder="Studio"]').getByText("1 worktree", { exact: true })
+    await trigger.focus()
+    await expect(trigger).toBeFocused()
+
+    await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:finish-folders")))
+    await expect(page.getByText("Folder unavailable for sync")).toBeVisible()
+    await expect(trigger).toHaveCount(0)
+    await expect(fallback).toBeFocused()
+  })
+}
+
+for (const [width, scale] of [
+  [480, 100],
+  [480, 150],
+] as const) {
+  test(`folder recheck status wraps beside the destination at ${width}px and ${scale}% scale`, async ({
+    page,
+  }) => {
+    await openCloud(
+      page,
+      "native-preview&pausedFolderCheck=1&recheckFolderId=Studio&recheckAddsWorktree=1",
+      "light",
+      scale,
+    )
+    await page.setViewportSize({ width, height: 780 })
+    const recheck = page.getByRole("button", { name: "Check more folders" })
+    await expect(recheck).toBeEnabled()
+    const destination = page.getByRole("combobox", { name: /Sync destination for Studio/ })
+    await destination.selectOption({ label: "Personal" })
+    await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:recheck-folders")))
+    await recheck.click()
+    await expect(page.getByText("Checking folder details…")).toBeVisible()
+    await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:finish-folders")))
+    const status = page.getByText("Folder changed. Choose a destination again.", {
+      exact: true,
+    })
+    await expect(status).toBeVisible()
+    await expect(destination).toBeEnabled()
+    await expect(destination).toHaveValue("")
+
+    const lines = await status.evaluate((element) => {
+      const range = document.createRange()
+      range.selectNodeContents(element)
+      return Array.from(range.getClientRects(), ({ right }) => right)
+    })
+    const picker = (await destination.boundingBox())!
+    expect(lines.length).toBeGreaterThan(1)
+    expect(Math.max(...lines)).toBeLessThanOrEqual(picker.x)
+  })
+}
+
 for (const theme of ["light", "dark"] as const) {
   test(`local tool setup settles live without claiming vendor readiness in ${theme}`, async ({
     page,
@@ -1387,13 +1497,20 @@ for (const theme of ["light", "dark"] as const) {
         0,
       )
       await expect(page.getByText("Local agent ready", { exact: true })).toHaveCount(0)
-      if (phase === "ready")
-        await expect(
-          page.getByText("CLI installed · Skill installed", { exact: true }),
-        ).toBeInViewport({ ratio: 1 })
+      if (phase === "ready") {
+        for (const status of [
+          "CLI installed",
+          "Skill installed",
+          "Terminal command ready: antiburn-dev",
+        ]) {
+          await expect(page.getByText(status, { exact: true })).toBeInViewport({ ratio: 1 })
+        }
+      }
       if (phase === "failed")
         await expect(
-          page.getByText("Try Repair in Settings → CLI.", { exact: true }),
+          page.getByText("CLI installed but could not start. Try Repair in Settings → CLI.", {
+            exact: true,
+          }),
         ).toBeInViewport({ ratio: 1 })
       await capture(page, `${theme}-local-tools-${phase}`)
     }
@@ -1424,7 +1541,9 @@ for (const theme of ["light", "dark"] as const) {
         await expect(page.getByRole("combobox", { name: /Sync destination for/ })).toHaveCount(
           2,
         )
-        await expect(page.getByRole("group", { name: "Cloud project folders" })).toBeFocused()
+        await expect(
+          page.getByRole("combobox", { name: /Sync destination for/ }).first(),
+        ).toBeFocused()
         await expect(page.getByRole("button", { name: "Start syncing" })).toBeDisabled()
         await choosePersonalForAllFolders(page)
         await expect(page.getByRole("button", { name: "Start syncing" })).toBeEnabled()
@@ -1490,7 +1609,7 @@ for (const theme of ["light", "dark"] as const) {
     await expect(sync).not.toBeFocused()
     await expect(sync).toHaveAttribute("aria-busy", "true")
     await expect(sync.locator('span[aria-hidden="true"] svg')).toBeVisible()
-    await expect(status).toHaveText("Folder sync needs attention")
+    await expect(status).toHaveText("Syncing 2 of 436 sessions found")
     await expectWarningAboveFooter(failure, footer)
     await expect(retry).toBeEnabled()
     const busyBounds = await sync.boundingBox()
@@ -1501,11 +1620,11 @@ for (const theme of ["light", "dark"] as const) {
     await expect(page.getByText(/uploaded ·|Transferred/)).toHaveCount(0)
     await capture(page, `cloud-account-${theme}-blocked`, "cloud-sync-status")
     await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:finish-sync")))
-    await expect(status).toHaveText("Folder sync needs attention")
+    await expect(status).toHaveText("Syncing 3 of 8 sessions")
     await expect(sync).toHaveText("Syncing")
     await expect(sync).toBeDisabled()
     await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:update-transfer")))
-    await expect(status).toHaveText("Folder sync needs attention")
+    await expect(status).toHaveText("Syncing 3 of 8 sessions (12 MB transferred)")
     await expect(page.getByRole("progressbar")).toHaveCount(0)
     await capture(page, `cloud-account-${theme}-sync-progress`, "cloud-sync-status")
     await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:finish-transfer")))
@@ -1514,7 +1633,7 @@ for (const theme of ["light", "dark"] as const) {
     const completedBounds = await sync.boundingBox()
     for (const metric of ["x", "y", "width", "height"] as const)
       expect(Math.abs(completedBounds![metric] - idle![metric])).toBeLessThanOrEqual(1)
-    await expect(status).toHaveText("Folder sync needs attention")
+    await expect(status).toBeEmpty()
     await expectWarningAboveFooter(failure, footer)
     await expect(page.getByRole("progressbar")).toHaveCount(0)
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
@@ -1616,3 +1735,54 @@ test("unchecked upload support uses compact generic help, not an unsupported-pro
   await expect(page.locator("footer p")).toHaveCount(0)
   await capture(page, "light-unchecked-help")
 })
+
+for (const [grant, team] of [
+  ["missing-one", false],
+  ["missing-multiple", true],
+  ["complete", false],
+  ["complete", true],
+] as const) {
+  test(`release device access in Settings: ${grant}, team=${team}`, async ({ page }) => {
+    await page.goto(
+      `/tests/visual/?surface=cloud&cloud=settings-folders&deviceGrant=${grant}&joinedTeam=1`,
+    )
+    if (team) {
+      await page.evaluate(() => {
+        document.body.dataset.joinedTeam = "true"
+      })
+      await page.getByRole("button", { name: "Refresh workspaces" }).click()
+    }
+    await expect(
+      page.getByText(team ? "2 workspaces" : "1 workspace", { exact: true }),
+    ).toBeVisible()
+    const update = page.getByRole("button", { name: "Update device access", exact: true })
+    await expect(page.locator("body")).not.toHaveAttribute("data-update-attempts", /.+/)
+    if (grant === "complete") {
+      await expect(update).toHaveCount(0)
+      return
+    }
+    await expect(update).toHaveCount(1)
+    for (
+      let step = 0;
+      step < 80 && !(await update.evaluate((el) => el === document.activeElement));
+      step++
+    )
+      await page.keyboard.press("Tab")
+    await expect(update).toBeFocused()
+    await page.keyboard.press("Enter")
+    const cancel = page.getByRole("button", { name: "Cancel access update" })
+    await expect(cancel).toBeFocused()
+    await page.keyboard.press("Space")
+    await expect(update).toBeFocused()
+    await page.keyboard.press("Enter")
+    await expect(page.getByText(/Could not update device access/)).toBeVisible()
+    await expect(update).toBeFocused()
+    await page.keyboard.press("Space")
+    await expect(cancel).toBeFocused()
+    await page.evaluate(() => window.dispatchEvent(new Event("fixture:approve-device")))
+    await expect(update).toHaveCount(0)
+    await expect(cancel).toHaveCount(0)
+    await expect(page.getByRole("button", { name: "Sign out", exact: true })).toBeEnabled()
+    await expect(page.locator("body")).toHaveAttribute("data-update-attempts", "3")
+  })
+}

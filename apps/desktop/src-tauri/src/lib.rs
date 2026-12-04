@@ -951,8 +951,6 @@ mod tests {
         "cloud_open_project_folder",
         "cloud_project_groups",
         "cloud_reapprove_team_sync",
-        "cloud_reset_local",
-        "cloud_reset_workspace",
         "cloud_retry_sync",
         "cloud_save_draft",
         "cloud_set_sync_enabled",

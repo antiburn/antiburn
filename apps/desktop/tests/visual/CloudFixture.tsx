@@ -15,6 +15,7 @@ import {
   type DesktopCloudProjectGroup,
 } from "../../src/lib/cloud"
 import type { LocalToolsStatus } from "../../src/lib/ipcPayloads"
+import { holdFolderPage } from "./fakes/folderDiscovery"
 
 /** Build preview-only account/request state; simulated success cannot establish product support. */
 export function cloudFixture(name: string, refreshFolders?: () => void): CloudPort {
@@ -24,10 +25,15 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
     : "Design Studio"
   const deferFolders = params.has("deferFolders")
   const pausedFolderCheck = name === "native-preview" && params.has("pausedFolderCheck")
+  const recheckFolderId = pausedFolderCheck ? params.get("recheckFolderId") : null
+  const recheckAddsWorktree = recheckFolderId && params.has("recheckAddsWorktree")
+  const folderStability = params.has("folderStability")
   const rollingProgress = params.has("rollingProgress")
   const backgroundProgress = params.has("backgroundProgress")
   const partialSettingsFolders = params.has("partialSettingsFolders")
   const pagedSettingsFolders = params.has("pagedSettingsFolders")
+  const grantCase = params.get("deviceGrant")
+  let updateAttempts = 0
   const joinedTeam = name === "settings-folders" && params.has("joinedTeam")
   const dashboardAvailable = params.has("dashboard")
   const hideGroupedFolderOnRefresh = params.has("reverseFolderFocus")
@@ -74,6 +80,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
   let value: CloudSnapshot = {
     ...emptyCloudSnapshot,
     dashboardAvailable,
+    accessUpdateAvailable: !!grantCase && grantCase !== "complete",
     authEnabled: !["marketing", "marketing_failed"].includes(name),
     syncEnabled:
       name === "settings-progress" ||
@@ -165,6 +172,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
             path,
             label: displayLabel,
             folderPaths,
+            ...(displayLabel === recheckFolderId && { canOpen: true }),
             worktreeCount: folderPaths.length - 1,
             agents: ["claude"],
             sessionCount: count,
@@ -341,6 +349,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
     cliInstalled: phase === "ready" || phase === "failed",
     cliTested: phase === "ready",
     skillInstalled: phase === "ready",
+    terminal: phase === "ready" ? { command: "antiburn-dev", availability: "ready" } : null,
     reason: phase === "failed" ? "cli_test_failed" : null,
   })
   let localTools = toolsStatus(
@@ -357,6 +366,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
   let projectWrites = 0
   let syncCalls = 0
   let hideStudio = false
+  let folderDetailsCheck: "initial" | "omit" | "waiting" | "complete" = "initial"
   let showQueueProgress = false
   const ongoingStatus = (): CloudOngoingStatus =>
     showQueueProgress
@@ -383,7 +393,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
       ? {
           workspaces: async () => [
             { id: "synthetic-personal", name: "Personal", kind: "personal" as const },
-            ...(pausedFolderCheck
+            ...(pausedFolderCheck || (folderStability && !document.body.dataset.folderTeamLost)
               ? [{ id: "synthetic-team", name: teamName, kind: "team" as const }]
               : []),
           ],
@@ -523,6 +533,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
         }
       },
       groups: async (_binding, after) => {
+        if (folderStability) return holdFolderPage(after)
         folderReadCount++
         if (deferFolders || partialSettingsFolders || pagedSettingsFolders)
           document.body.dataset.folderReadCalls = String(folderReadCount)
@@ -536,6 +547,11 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
           if (folderReleasePending) folderReleasePending = false
           else await new Promise<void>((resolve) => pendingFolderReads.add(resolve))
         }
+        const omittingRecheckedFolder = folderDetailsCheck === "omit"
+        if (folderDetailsCheck === "waiting")
+          await new Promise<void>((resolve) => pendingFolderReads.add(resolve))
+        if (omittingRecheckedFolder) folderDetailsCheck = "waiting"
+        const paused = pausedFolderCheck && folderDetailsCheck !== "complete"
         const emptyPage =
           ["folders-empty-partial", "folders-empty-paged"].includes(name) && !after
         const partialSettingsPage = partialSettingsFolders && folderReadCount === 1
@@ -544,13 +560,27 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
         return {
           groups: emptyPage
             ? []
-            : hideStudio
-              ? groups.filter(({ id }) => id !== "Studio")
+            : hideStudio || omittingRecheckedFolder
+              ? groups.filter(
+                  ({ id }) => id !== (omittingRecheckedFolder ? recheckFolderId : "Studio"),
+                )
               : pagedSettingsFolders
                 ? after
                   ? groups.slice(1)
                   : groups.slice(0, 1)
-                : groups,
+                : recheckAddsWorktree && folderDetailsCheck === "complete"
+                  ? groups.map((group) => {
+                      const source = group.projects[0]
+                      if (group.id !== recheckFolderId || !source) return group
+                      const projectPath = "/Example/worktrees/newly-discovered"
+                      return {
+                        ...group,
+                        folderPaths: [...group.folderPaths, projectPath],
+                        projects: [...group.projects, { ...source, projectPath }],
+                        worktreeCount: group.worktreeCount + 1,
+                      }
+                    })
+                  : groups,
           sourceRoots:
             emptyPage ||
             (name === "settings-missing-sources" &&
@@ -570,8 +600,8 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
             name === "folders-empty-partial" ||
             partialSettingsPage ||
             continueFirstFolderPage ||
-            pausedFolderCheck,
-          retrySamePage: continueFirstFolderPage || pausedFolderCheck,
+            paused,
+          retrySamePage: continueFirstFolderPage || paused,
         }
       },
       ...(name === "native-preview" && {
@@ -646,6 +676,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
         return saved
       },
       enable: async (consent) => {
+        if (folderStability) document.body.dataset.folderPolicyWrites = consent.destinationId
         if (firstPersonalSaveFailure) {
           personalSaveCalls += 1
           document.body.dataset.personalSaveCalls = String(personalSaveCalls)
@@ -741,6 +772,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
         ongoing = {
           ...ongoing,
           backfillInProgress: true,
+          fullSyncInProgress: true,
           uploadProgress: {
             uploaded: 2,
             found: 436,
@@ -760,24 +792,37 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
         )
       return value
     },
-    watch: async () => {
+    watch: async (publish) => {
+      const approve = () => {
+        value = {
+          ...value,
+          accessUpdateAvailable: false,
+          accessUpdate: null,
+          grantId: "synthetic-replacement",
+        }
+        publish(value)
+      }
+      window.addEventListener("fixture:approve-device", approve)
       const releaseFolders = () => {
         // Keep an early release for the next read. A remount can replace this watcher.
         if (folderWatcher !== releaseFolders) return
+        if (recheckFolderId) folderDetailsCheck = "complete"
         if (pendingFolderReads.size === 0) folderReleasePending = true
         releasePendingFolderReads()
       }
       const recheckFolders = () => {
+        if (recheckFolderId) folderDetailsCheck = "omit"
         hideStudio = hideGroupedFolderOnRefresh
         refreshFailures = Number(params.get("refreshFailures") ?? 0)
         refreshFolders?.()
       }
-      if (deferFolders) {
+      if (deferFolders || recheckFolderId) {
         folderWatcher = releaseFolders
         window.addEventListener("cloud-fixture:recheck-folders", recheckFolders)
         window.addEventListener("cloud-fixture:finish-folders", releaseFolders)
       }
       return () => {
+        window.removeEventListener("fixture:approve-device", approve)
         window.removeEventListener("cloud-fixture:recheck-folders", recheckFolders)
         window.removeEventListener("cloud-fixture:finish-folders", releaseFolders)
         if (folderWatcher !== releaseFolders) return
@@ -786,11 +831,21 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
         folderReleasePending = false
       }
     },
-    begin: async () => {
+    begin: async (update) => {
+      if (update === "required") {
+        updateAttempts++
+        document.body.dataset.updateAttempts = String(updateAttempts)
+        value = { ...value, accessUpdate: updateAttempts === 2 ? "failed" : "waiting" }
+        return value
+      }
       value = { ...value, status: value.authEnabled ? "waiting" : "idle" }
       return value
     },
     cancel: async () => {
+      if (value.accessUpdate === "waiting") {
+        value = { ...value, accessUpdate: null }
+        return value
+      }
       value = { ...value, status: "cancelled" }
       return value
     },
@@ -804,10 +859,6 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
     },
     signOut: async () => {
       value = { ...emptyCloudSnapshot, authEnabled: value.authEnabled, status: "signed_out" }
-      return value
-    },
-    resetLocal: async () => {
-      value = { ...emptyCloudSnapshot, status: "signed_out", remoteRevocationUnconfirmed: true }
       return value
     },
     localTools: {

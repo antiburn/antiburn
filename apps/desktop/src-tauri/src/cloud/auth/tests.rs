@@ -1,7 +1,7 @@
 use super::{
-    AccountSession, Config, Credential, EligibleWorkspace, Failure, HttpTransport, TokenRequest,
-    Tokens, Transport, Vault, Workspace, WorkspaceKind, WorkspaceResponse, canonical_origin,
-    short_hostname,
+    AccountSession, Config, Credential, EligibleWorkspace, Failure, HttpTransport, Session,
+    TokenRequest, Tokens, Transport, Vault, Workspace, WorkspaceKind, WorkspaceResponse,
+    canonical_origin, short_hostname,
 };
 use crate::cloud::{engine::Engine, state::StateStore};
 use std::{
@@ -118,7 +118,7 @@ fn cloud_auth_dashboard_uses_only_a_canonical_browser_origin() {
 }
 
 #[test]
-fn cloud_account_wire_rejects_legacy_claims_and_requires_membership_generations() {
+fn cloud_account_wire_accepts_added_fields_but_requires_current_authority() {
     let origin = "https://api.example";
     let config = Config::parse(origin, origin).unwrap();
     let mut token = serde_json::json!({
@@ -127,17 +127,24 @@ fn cloud_account_wire_rejects_legacy_claims_and_requires_membership_generations(
         "grant_id": "synthetic-grant", "user_id": "synthetic-user",
         "grant_expires_at": "1970-01-01T02:46:40Z",
         "scope": "capture:write", "resource": origin, "iss": origin,
+        "future_token_data": {"version": 2},
     });
     let decoded = serde_json::from_value::<Tokens>(token.clone()).unwrap();
     decoded.validate(&config, 100).unwrap();
-    for workspace in [serde_json::json!("legacy"), serde_json::Value::Null] {
-        token["workspace_id"] = workspace;
-        let decoded = serde_json::from_value::<Tokens>(token.clone()).unwrap();
-        assert_eq!(
-            decoded.validate(&config, 100),
-            Err(Failure::InvalidResponse)
-        );
-        assert_eq!(decoded.refresh_token, "synthetic-refresh");
+    let mut missing_grant = token.clone();
+    missing_grant.as_object_mut().unwrap().remove("grant_id");
+    assert!(serde_json::from_value::<Tokens>(missing_grant).is_err());
+    for key in ["workspace_id", "workspace"] {
+        for claim in [serde_json::json!({"id": "legacy"}), serde_json::Value::Null] {
+            token[key] = claim;
+            let decoded = serde_json::from_value::<Tokens>(token.clone()).unwrap();
+            assert_eq!(
+                decoded.validate(&config, 100),
+                Err(Failure::InvalidResponse)
+            );
+            assert_eq!(decoded.refresh_token, "synthetic-refresh");
+        }
+        token.as_object_mut().unwrap().remove(key);
     }
 
     let mut session = serde_json::json!({
@@ -146,9 +153,17 @@ fn cloud_account_wire_rejects_legacy_claims_and_requires_membership_generations(
         "grant_expires_at": "1970-01-01T02:46:40Z",
         "access_expires_at": "1970-01-01T00:02:40Z",
         "scope": "capture:write", "resource": origin, "iss": origin,
+        "future_session_data": {"version": 2},
     });
     assert!(serde_json::from_value::<AccountSession>(session.clone()).is_ok());
-    session["workspace_id"] = serde_json::json!("legacy");
+    for key in ["workspace_id", "workspace"] {
+        for claim in [serde_json::json!("legacy"), serde_json::Value::Null] {
+            session[key] = claim;
+            assert!(serde_json::from_value::<AccountSession>(session.clone()).is_err());
+        }
+        session.as_object_mut().unwrap().remove(key);
+    }
+    session.as_object_mut().unwrap().remove("grant_id");
     assert!(serde_json::from_value::<AccountSession>(session).is_err());
 
     fn list(value: serde_json::Value) -> Result<Vec<EligibleWorkspace>, Failure> {
@@ -156,14 +171,15 @@ fn cloud_account_wire_rejects_legacy_claims_and_requires_membership_generations(
             .map_err(|_| Failure::InvalidResponse)?
             .try_into()
     }
-    let mut value = serde_json::json!({"workspaces": [
+    let mut value = serde_json::json!({"future_list_data": {}, "workspaces": [
         {
             "workspace_id": "00000000-0000-0000-0000-000000000001",
             "name": "Personal", "type": "personal", "membership_generation": null
         },
         {
             "workspace_id": "00000000-0000-0000-0000-000000000002",
-            "name": "Team", "type": "team", "membership_generation": "opaque-generation"
+            "name": "Team", "type": "team", "membership_generation": "opaque-generation",
+            "future_workspace_data": {"version": 2}
         }
     ]});
     let eligible = list(value.clone()).unwrap();
@@ -184,61 +200,73 @@ fn cloud_account_wire_rejects_legacy_claims_and_requires_membership_generations(
 }
 
 #[test]
-fn cloud_legacy_keyring_record_can_revoke_but_never_refresh() {
-    use crate::cloud::state::{Cleanup, Phase};
-
-    struct LogoutOnly(Arc<Mutex<Vec<String>>>);
-    impl Transport for LogoutOnly {
-        fn exchange(&self, _: &Config, _: &TokenRequest<'_>) -> Result<Tokens, Failure> {
-            panic!("legacy proof must not refresh");
-        }
-        fn session(&self, _: &Config, _: &str) -> Result<AccountSession, Failure> {
-            panic!("legacy proof must not restore access");
-        }
-        fn workspaces(&self, _: &Config, _: &str) -> Result<Vec<EligibleWorkspace>, Failure> {
-            panic!("legacy proof must not read workspaces");
-        }
-        fn revoke(&self, _: &Config, refresh: &str) -> Result<(), Failure> {
-            self.0.lock().unwrap().push(refresh.to_owned());
-            Ok(())
-        }
-    }
-
-    let directory = tempfile::tempdir().unwrap();
-    let state = StateStore::new(directory.path());
-    let record = state
-        .lock()
-        .unwrap()
-        .replace(Phase::Active, Cleanup::None)
+fn cloud_avatar_origin_and_path_match_desktop_csp() {
+    let config: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tauri.conf.json")).unwrap();
+    let csp = config["app"]["security"]["csp"].as_str().unwrap();
+    let img_src = csp
+        .split(';')
+        .filter_map(|directive| directive.trim().strip_prefix("img-src "))
+        .next()
         .unwrap();
+    let remote_sources = img_src
+        .split_whitespace()
+        .filter(|source| !matches!(*source, "'self'" | "asset:" | "data:"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        remote_sources,
+        [format!(
+            "{}://{}{}",
+            super::AVATAR_SCHEME,
+            super::AVATAR_HOST,
+            super::AVATAR_PATH_PREFIX,
+        )],
+    );
+}
+
+/// Synthetic proof: a legacy keyring session without any new fields still
+/// parses, no new field is emitted, and unknown scope names on downgrade do
+/// not invalidate an otherwise valid connection. `members:read` is a scope
+/// string, never a strict keyring field, and an unknown scope never enables a
+/// known action. This test checks the stored payload, not legacy keyring names.
+#[test]
+fn cloud_old_shape_keyring_and_unknown_scope_preserve_valid_session() {
     let origin = "https://api.example";
-    let credential = serde_json::from_value::<Credential>(serde_json::json!({
-        "epoch": record.epoch, "issuer": origin, "resource": origin,
-        "refresh_token": "synthetic-legacy-refresh",
-        "session": {
+    let config = Config::parse(origin, origin).unwrap();
+    let session_json = |scope: &str| {
+        serde_json::json!({
             "user": { "id": "synthetic-user", "display_name": "Example account" },
             "grant_id": "synthetic-grant", "device_name": "Example desktop",
             "workspace": { "id": "synthetic-workspace", "name": "Personal", "kind": "personal" },
-            "resource": origin, "scope": "capture:write", "iss": origin,
+            "resource": origin, "scope": scope, "iss": origin,
             "expires_at": 10000, "access_expires_at": 160
-        }
-    }))
-    .unwrap();
-    let revoked = Arc::new(Mutex::new(Vec::new()));
-    let mut engine = Engine::new(
-        Config::parse(origin, origin),
-        Box::new(MemoryVault(Mutex::new(Some(credential)))),
-        Box::new(LogoutOnly(revoked.clone())),
-        state,
-    )
-    .with_clock(|| 100);
-    assert_eq!(engine.refresh(100, || true), Err(Failure::ReauthRequired));
-    assert!(engine.session().is_none());
-    assert!(revoked.lock().unwrap().is_empty());
-    let logout = engine.sign_out().unwrap().unwrap();
-    assert!(logout.send(engine.transport.as_ref()));
-    assert_eq!(*revoked.lock().unwrap(), ["synthetic-legacy-refresh"]);
-    assert!(engine.vault.read().unwrap().is_none());
+        })
+    };
+
+    // Legacy shape with no `members:read`, no `role`, no extra fields.
+    let legacy = serde_json::from_value::<Session>(session_json("capture:write")).unwrap();
+    assert!(legacy.validate_grant(&config, 100).is_ok());
+    let serialized = serde_json::to_value(&legacy).unwrap();
+    assert!(serialized.get("role").is_none());
+    assert!(serialized["workspace"].get("role").is_none());
+    assert!(serialized["workspace"].get("members").is_none());
+    let roundtrip = serde_json::from_value::<Session>(serialized).unwrap();
+    assert!(legacy.same_grant(&roundtrip));
+
+    // Expanded grant plus an unknown scope on downgrade stays valid.
+    let expanded_scope = "capture:write sessions:list sessions:read members:read future:read";
+    let expanded = serde_json::from_value::<Session>(session_json(expanded_scope)).unwrap();
+    assert!(expanded.validate_grant(&config, 100).is_ok());
+    assert!(expanded.allows(crate::cloud::auth::DeviceAction::MembersRead));
+    // An unknown scope never enables a known action and never drops proof.
+    let expanded_roundtrip =
+        serde_json::from_value::<Session>(serde_json::to_value(&expanded).unwrap()).unwrap();
+    assert!(expanded.same_grant(&expanded_roundtrip));
+    // Unknown scope names are preserved, not normalized away.
+    assert!(
+        crate::cloud::auth::scope_names(expanded_scope)
+            .is_some_and(|names| names.contains("future:read") && names.contains("members:read"))
+    );
 }
 
 #[test]
@@ -261,7 +289,8 @@ fn cloud_account_approval_requires_one_personal_anchor_and_rotation_cannot_chang
                 token_type: "Bearer".into(),
                 grant_id: "synthetic-grant".into(),
                 user_id: "synthetic-user".into(),
-                legacy_workspace_claim: false,
+                legacy_workspace_id: false,
+                legacy_workspace: false,
                 grant_expires_at: "1970-01-01T02:46:40Z".into(),
                 scope: CAPTURE_SCOPE.into(),
                 resource: config.resource.clone(),
@@ -272,7 +301,9 @@ fn cloud_account_approval_requires_one_personal_anchor_and_rotation_cannot_chang
             Ok(AccountSession {
                 user_id: "synthetic-user".into(),
                 display_name: None,
-                github_avatar_id: None,
+                avatar_url: None,
+                _legacy_workspace_id: (),
+                _legacy_workspace: (),
                 grant_id: "synthetic-grant".into(),
                 device_name: "Example desktop".into(),
                 scope: CAPTURE_SCOPE.into(),
@@ -348,7 +379,7 @@ fn cloud_account_approval_requires_one_personal_anchor_and_rotation_cannot_chang
         if accepted {
             callback.unwrap();
             assert_eq!(engine.session().unwrap().workspace, initial.workspace);
-            assert!(engine.vault.read().unwrap().unwrap().account_grant);
+            assert_eq!(engine.vault.read().unwrap().unwrap().version, 1);
             *script.eligible.lock().unwrap() = Ok(vec![changed.clone()]);
             assert_eq!(engine.refresh(131, || true), Err(Failure::ReauthRequired));
             engine.wait_remote_logout();
@@ -362,7 +393,7 @@ fn cloud_account_approval_requires_one_personal_anchor_and_rotation_cannot_chang
             assert_eq!(*script.revoked.lock().unwrap(), ["synthetic-refresh-0"]);
         }
         assert!(engine.session().is_none());
-        assert!(engine.vault.read().unwrap().unwrap().session.is_none());
+        assert!(engine.vault.read().unwrap().is_none());
     }
 }
 
@@ -585,7 +616,7 @@ mod debug_http {
         use super::super::{Session, User};
         use crate::cloud::{
             engine::Engine,
-            state::{Cleanup, Phase, StateStore},
+            state::{Phase, StateStore},
         };
 
         struct SavedVault(Credential);
@@ -614,62 +645,53 @@ mod debug_http {
             }
         }
 
-        for cleanup_refresh_tokens in [vec![], vec!["synthetic-cleanup".to_owned()]] {
-            let directory = tempfile::tempdir().unwrap();
-            let state = StateStore::new(directory.path());
-            let record = state
-                .lock()
-                .unwrap()
-                .replace(Phase::Active, Cleanup::None)
-                .unwrap();
-            let old = Config::parse("https://api.example", "https://api.example").unwrap();
-            let session = Session {
-                user: User {
-                    id: "synthetic-user".into(),
-                    display_name: "Example user".into(),
-                    github_avatar_id: None,
-                },
-                grant_id: "synthetic-grant".into(),
-                device_name: "Example desktop".into(),
-                workspace: Workspace {
-                    id: "synthetic-workspace".into(),
-                    name: "Example workspace".into(),
-                    kind: WorkspaceKind::Personal,
-                },
-                resource: old.resource.clone(),
-                scope: super::super::CAPTURE_SCOPE.into(),
-                iss: old.issuer.clone(),
-                expires_at: 10_000,
-                access_expires_at: 160,
-            };
-            session.validate(&old, 100).unwrap();
-            let credential = Credential {
-                epoch: record.epoch,
-                issuer: old.issuer.clone(),
-                resource: old.resource.clone(),
-                refresh_token: "synthetic-refresh".into(),
-                cleanup_refresh_tokens: cleanup_refresh_tokens.clone(),
-                account_grant: true,
-                session: Some(session),
-                replacement: None,
-            };
-            let mut engine = Engine::new(
-                Config::from_origins(None, None),
-                Box::new(SavedVault(credential)),
-                Box::new(NoRequests),
-                state,
-            );
-            if cleanup_refresh_tokens.is_empty() {
-                assert_eq!(engine.refresh(100, || true), Err(Failure::ReauthRequired));
-            }
-            assert_eq!(engine.sign_out().err(), Some(Failure::CredentialFailed));
-            assert!(engine.session().is_none());
-            let retained = engine.vault.read().unwrap().unwrap();
-            assert_eq!(retained.issuer, old.issuer);
-            assert_eq!(retained.resource, old.resource);
-            assert_eq!(retained.refresh_token, "synthetic-refresh");
-            assert_eq!(retained.cleanup_refresh_tokens, cleanup_refresh_tokens);
-        }
+        let directory = tempfile::tempdir().unwrap();
+        let state = StateStore::new(directory.path());
+        let record = state.lock().unwrap().replace(Phase::Active).unwrap();
+        let old = Config::parse("https://api.example", "https://api.example").unwrap();
+        let session = Session {
+            user: User {
+                id: "synthetic-user".into(),
+                display_name: "Example user".into(),
+                avatar_url: None,
+            },
+            grant_id: "synthetic-grant".into(),
+            device_name: "Example desktop".into(),
+            workspace: Workspace {
+                id: "synthetic-workspace".into(),
+                name: "Example workspace".into(),
+                kind: WorkspaceKind::Personal,
+            },
+            resource: old.resource.clone(),
+            scope: super::super::CAPTURE_SCOPE.into(),
+            iss: old.issuer.clone(),
+            expires_at: 10_000,
+            access_expires_at: 160,
+        };
+        session.validate(&old, 100).unwrap();
+        let credential = Credential {
+            version: 1,
+            epoch: record.epoch,
+            issuer: old.issuer.clone(),
+            resource: old.resource.clone(),
+            refresh_token: "synthetic-refresh".into(),
+            session,
+            replacement: None,
+            logout_only: false,
+        };
+        let mut engine = Engine::new(
+            Config::from_origins(None, None),
+            Box::new(SavedVault(credential)),
+            Box::new(NoRequests),
+            state,
+        );
+        assert_eq!(engine.refresh(100, || true), Err(Failure::ReauthRequired));
+        assert!(engine.sign_out().unwrap().is_none());
+        assert!(engine.session().is_none());
+        let retained = engine.vault.read().unwrap().unwrap();
+        assert_eq!(retained.issuer, old.issuer);
+        assert_eq!(retained.resource, old.resource);
+        assert_eq!(retained.refresh_token, "synthetic-refresh");
     }
 
     struct Request {

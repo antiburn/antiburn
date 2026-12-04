@@ -34,14 +34,24 @@ const unavailableSyncStatus: Partial<Record<CloudOngoingStatus["status"], string
   reauth_required: "Sign-in or workspace access required",
   upload_unavailable: "Uploads unavailable",
   storage_unavailable: "Status unavailable",
-  fenced: "Folder sync needs attention",
-  interrupted: "Folder sync needs attention",
+}
+
+/** Use current failure counters only after Desktop reads the saved upload state. */
+export function failedUploadsReported(policy: CloudOngoingStatus) {
+  return (
+    policy.storageKnown &&
+    (policy.fencedCount > 0 ||
+      policy.interruptedCount > 0 ||
+      (policy.recoveryRequiredCount ?? 0) > 0)
+  )
 }
 
 /** Report when every affected upload has automatic recovery and needs no user action. */
 export function onlyAutomaticRecovery(policy: CloudOngoingStatus) {
   return (
-    (policy.automaticRecoveryCount ?? 0) > 0 && !policy.fencedCount && !policy.interruptedCount
+    policy.storageKnown &&
+    (policy.automaticRecoveryCount ?? 0) > 0 &&
+    !failedUploadsReported(policy)
   )
 }
 
@@ -59,26 +69,25 @@ export function syncActivityReported(policy: CloudOngoingStatus) {
     return true
   if (policy.fullSyncInProgress !== undefined || policy.backgroundSyncInProgress !== undefined)
     return false
+  if (policy.status === "syncing" && failedUploadsReported(policy))
+    return policy.queuedCount > 0
   return (
     (policy.status === "ready" && onlyAutomaticRecovery(policy)) ||
     savedUploadDisplayState(policy) === "syncing"
   )
 }
 
-/** Keep measured progress visible without inferring activity from missing counters. */
+/** Show idle status and the last scan. The upload notices own current failures. */
 export function idleSyncMessage({
   policies,
   deviceEnabled,
   workspaceUnavailable,
-  hasError,
 }: {
   policies: readonly CloudOngoingStatus[]
   deviceEnabled: boolean | undefined
   workspaceUnavailable: boolean
-  hasError: boolean
 }) {
   if (workspaceUnavailable) return "Workspace unavailable"
-  if (hasError) return "Folder sync needs attention"
   if (!policies.length) return "Checking folder sync…"
   if (
     policies.some(
@@ -102,6 +111,15 @@ export function idleSyncMessage({
   if (deviceEnabled !== true) return "Checking folder sync…"
   const current = enabled.filter(({ paused }) => !paused)
   if (current.some(({ storageKnown }) => !storageKnown)) return "Status unavailable"
+  if (
+    current.some(
+      (policy) =>
+        failedUploadsReported(policy) ||
+        savedUploadDisplayState(policy) === "fenced" ||
+        savedUploadDisplayState(policy) === "interrupted",
+    )
+  )
+    return null
   const phase = current.some((policy) => policy.uploadProgress?.scanIncomplete)
     ? "Folder scan incomplete"
     : undefined

@@ -25,14 +25,29 @@ const SUGGESTION_PAGE: &str =
     ORDER BY environment_key, cwd
     LIMIT ?3";
 // Limit the index read before grouping paths or filtering by environment.
-const RECENT_WORKTREE_CWDS: &str = "WITH recent_sessions AS MATERIALIZED (
+const RECENT_SESSIONS: &str = "WITH recent_sessions AS MATERIALIZED (
         SELECT environment_key, cwd, updated_at_epoch
         FROM session INDEXED BY session_recency_keyset
         WHERE COALESCE(updated_at_epoch, 0) > 0
         ORDER BY COALESCE(updated_at_epoch, 0) DESC
         LIMIT 4096
+    )";
+const RECENT_PROJECTS: &str = ", recent_folders AS MATERIALIZED (
+        SELECT environment_key, cwd, MAX(updated_at_epoch) AS activity
+        FROM recent_sessions
+        WHERE cwd IS NOT NULL AND cwd <> '' AND length(CAST(cwd AS BLOB)) <= 4096
+        GROUP BY environment_key, cwd
+        ORDER BY activity DESC, environment_key, cwd
+        LIMIT ?1
     )
-    SELECT cwd FROM recent_sessions
+    SELECT f.environment_key, f.cwd, json_group_array(DISTINCT s.agent),
+           count(*), f.activity
+    FROM recent_folders f CROSS JOIN session s
+    WHERE s.environment_key=f.environment_key AND s.cwd=f.cwd
+      AND s.cwd IS NOT NULL AND s.cwd <> '' AND length(CAST(s.cwd AS BLOB)) <= 4096
+    GROUP BY f.environment_key, f.cwd
+    ORDER BY f.activity DESC, f.environment_key, f.cwd";
+const RECENT_WORKTREE_CWDS: &str = "SELECT cwd FROM recent_sessions
     WHERE environment_key='native'
       AND cwd IS NOT NULL AND cwd <> '' AND length(CAST(cwd AS BLOB)) <= 4096
     GROUP BY cwd
@@ -50,6 +65,9 @@ const CLAUDE_SOURCE_PAGE: &str = "SELECT DISTINCT source_label FROM session
 pub(crate) struct Cursor {
     pub environment: String,
     pub cwd: String,
+    /// Identifies the listing that supplied the recent page.
+    #[serde(default)]
+    pub scan_id: String,
 }
 
 /// One cached folder suggestion across all agents. Its environment namespace
@@ -95,26 +113,6 @@ impl Store {
         Ok(ids)
     }
 
-    /// Read up to two native Codex identities per displayed folder.
-    pub(crate) fn cloud_codex_session_ids(&self, cwds: &[String]) -> Result<Vec<String>> {
-        ensure!(cwds.len() <= 32, "Choose a bounded project page");
-        let connection = self.lock();
-        let mut statement = connection.prepare(
-            "SELECT session_id FROM session
-             WHERE environment_key='native' AND wsl_distro IS NULL
-               AND agent='codex' AND source_kind='file'
-               AND cwd=?1 AND cwd <> '' AND length(CAST(cwd AS BLOB)) <= 4096
-               AND length(CAST(session_id AS BLOB))=36
-             ORDER BY session_id DESC LIMIT 2",
-        )?;
-        let mut ids = Vec::with_capacity(cwds.len() * 2);
-        for cwd in cwds {
-            let rows = statement.query_map([cwd], |row| row.get(0))?;
-            ids.extend(rows.collect::<rusqlite::Result<Vec<String>>>()?);
-        }
-        Ok(ids)
-    }
-
     /// Page over every retained CWD. The cursor stays valid as activity changes.
     /// Run in admitted blocking work. At most 256 metadata rows are returned.
     pub(crate) fn cloud_project_suggestions_page(
@@ -126,9 +124,27 @@ impl Store {
         let (environment, cwd) = after.map_or(("", ""), |cursor| {
             (cursor.environment.as_str(), cursor.cwd.as_str())
         });
+        self.cloud_project_suggestions(SUGGESTION_PAGE, params![environment, cwd, limit])
+    }
+
+    /// Find the latest distinct folders in a bounded activity window. Return
+    /// their full indexed counts so later pages can skip these same folders.
+    pub(crate) fn cloud_recent_project_suggestions(&self, limit: usize) -> Result<Vec<Suggestion>> {
+        ensure!(limit > 0 && limit <= 256, "Choose a bounded project page");
+        self.cloud_project_suggestions(
+            &format!("{RECENT_SESSIONS}{RECENT_PROJECTS}"),
+            params![limit],
+        )
+    }
+
+    fn cloud_project_suggestions(
+        &self,
+        query: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Vec<Suggestion>> {
         let connection = self.lock();
-        let mut statement = connection.prepare(SUGGESTION_PAGE)?;
-        let rows = statement.query_map(params![environment, cwd, limit as u32], |row| {
+        let mut statement = connection.prepare(query)?;
+        let rows = statement.query_map(params, |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -161,13 +177,39 @@ impl Store {
     /// the full history. These paths do not prove checkout membership or access.
     pub(crate) fn cloud_recent_worktree_cwds(&self) -> Result<Vec<String>> {
         let connection = self.lock();
-        let mut statement = connection.prepare(RECENT_WORKTREE_CWDS)?;
+        let mut statement =
+            connection.prepare(&format!("{RECENT_SESSIONS} {RECENT_WORKTREE_CWDS}"))?;
         let rows = statement.query_map([], |row| row.get(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
     }
 
-    /// Reuse cached native Claude source paths without enumerating provider
-    /// directories. The capture library must still qualify each source root.
+    /// Confirm an indexed main transcript or a child under `session/subagents`.
+    /// A child does not make its `subagents` directory a selectable root.
+    pub(crate) fn cloud_has_claude_source_root(&self, root: &str) -> Result<bool> {
+        // In binary order, the range [root/, root0) contains exactly this prefix.
+        let prefix = format!("{root}/");
+        self.lock()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM (
+            SELECT substr(source_label, length(?1)+1) AS relative FROM session
+            WHERE environment_key='native' AND wsl_distro IS NULL AND agent='claude-code'
+              AND source_kind='file' AND source_label >= ?1 AND source_label < ?3
+              AND length(CAST(source_label AS BLOB)) <= 4096
+        ) WHERE relative<>'' AND ((?2 AND instr(relative,'/')=0) OR (
+            instr(relative,'/')>1 AND substr(relative,instr(relative,'/')+1,10)='subagents/'
+            AND length(relative)>instr(relative,'/')+10
+            AND instr(substr(relative,instr(relative,'/')+11),'/')=0)))",
+                params![
+                    prefix,
+                    !std::path::Path::new(root).ends_with("subagents"),
+                    format!("{root}0")
+                ],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+    }
+
+    /// Page indexed paths in binary order. The caller advances past examined paths only.
     pub(crate) fn cloud_claude_source_paths_page(
         &self,
         after: &str,

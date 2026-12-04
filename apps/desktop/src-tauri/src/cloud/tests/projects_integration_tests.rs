@@ -120,21 +120,13 @@ fn codex_automatic_discovery_filters_full_pages_hints_and_exact_reopen() {
     assert!(second.partial);
     assert_eq!(ids(second), [fork.as_str(), parent.as_str()]);
 
-    let hints = file_sources::discover_codex_hints(
-        &root,
-        &[
-            internal.clone(),
-            child.clone(),
-            db_only.clone(),
-            parent.clone(),
-        ],
-        limits.clone(),
-        Instant::now() + Duration::from_secs(1),
-        &|| true,
-    )
-    .unwrap();
-    assert!(!hints.partial);
-    assert_eq!(ids(hints), [parent.as_str()]);
+    let mut tree = file_sources::TreeScan::new(kind, &root).unwrap();
+    let turn = tree.turn(512, &limits).unwrap();
+    assert!(turn.complete);
+    assert_eq!(
+        ids(tree.unique_page(None, 12, &limits).unwrap()),
+        [fork.as_str(), parent.as_str()]
+    );
 
     for id in [internal, child, db_only] {
         assert!(matches!(
@@ -268,6 +260,7 @@ fn project_discovery_checks_indexed_codex_ids_before_other_provider_work() {
         ListingWindow {
             deadline,
             now: &now,
+            more_roots: false,
         },
     )
     .unwrap();
@@ -315,7 +308,9 @@ fn project_discovery_follows_an_empty_cursor_cli_page_with_a_shared_budget() {
     };
     let mut scans = ProjectScans::new(vec![&selection]);
     scans.remaining = 16;
-    let (_, limited) = scans.next(&|| true, |_| true, |_| unreachable!()).unwrap();
+    let (_, limited) = scans
+        .next(&|| true, |_| true, |_| unreachable!(), None)
+        .unwrap();
     let limited = limited.unwrap();
     assert_eq!(scans.remaining, 0);
     assert!(scans.root_incomplete(0));
@@ -323,7 +318,9 @@ fn project_discovery_follows_an_empty_cursor_cli_page_with_a_shared_budget() {
 
     let mut scans = ProjectScans::new(vec![&selection]);
     scans.remaining = 17;
-    let (_, complete) = scans.next(&|| true, |_| true, |_| unreachable!()).unwrap();
+    let (_, complete) = scans
+        .next(&|| true, |_| true, |_| unreachable!(), None)
+        .unwrap();
     let complete = complete.unwrap();
     assert_eq!(scans.remaining, 0);
     assert!(!scans.root_incomplete(0));
@@ -1604,6 +1601,462 @@ impl Fixture {
 }
 
 #[test]
+fn project_discovery_restarts_at_the_first_page_when_folder_access_changes_during_a_later_page() {
+    let mut fixture = Fixture::new();
+    let authority = fixture.authority();
+    let before = fixture.discover(vec![fixture.source.clone()]);
+    assert!(before.policy_generation.is_some());
+    let scan_id = fixture
+        .cache
+        .listing
+        .recent_projects
+        .as_ref()
+        .unwrap()
+        .scan_id
+        .clone();
+    let changed = std::cell::Cell::new(false);
+    let now = || {
+        if !changed.replace(true) {
+            fixture.store.grant_dir("Documents").unwrap();
+        }
+        tokio::time::Instant::now()
+    };
+    let page = discover_projects(
+        &fixture.store,
+        &mut fixture.cache,
+        (&authority, 0),
+        Some(&Cursor {
+            environment: "native".into(),
+            cwd: fixture.project.clone(),
+            scan_id,
+        }),
+        (vec![fixture.source.clone()], false),
+        &|| true,
+        ListingWindow {
+            deadline: tokio::time::Instant::now() + Duration::from_secs(60),
+            now: &now,
+            more_roots: false,
+        },
+    )
+    .unwrap();
+    assert!(changed.get());
+    assert!(page.partial && page.policy_generation.is_none());
+    assert!(!page.retry_same_page);
+    assert!(!page.scan_advanced && page.groups.is_empty() && page.source_roots.is_empty());
+    let retry = fixture.discover(vec![fixture.source.clone()]);
+    assert!(retry.policy_generation.is_some());
+    assert_ne!(before.policy_generation, retry.policy_generation);
+    assert!(retry.groups.iter().any(|group| group.capture_supported));
+}
+
+#[test]
+fn later_settings_page_keeps_its_recent_scope_when_other_windows_scan() {
+    let mut fixture = Fixture::new();
+    let base = fixture.directory.path().canonicalize().unwrap();
+    let recent = base.join("z-recent");
+    let old = base.join("a-old");
+    for (cwd, activity) in [(&recent, 10), (&old, 0)] {
+        fs::create_dir(cwd).unwrap();
+        fixture
+            .store
+            .lock()
+            .execute(
+                "INSERT INTO session(environment_key,agent,session_id,source_kind,source_label,cwd,
+                first_seen_at,last_seen_at,updated_at_epoch)
+             VALUES('native','pi',?1,'file','synthetic',?1,'synthetic','synthetic',?2)",
+                rusqlite::params![cwd.to_str().unwrap(), activity],
+            )
+            .unwrap();
+    }
+    let authority = fixture.authority();
+    let read_first_page = |cache: &mut Cache| {
+        discover_projects(
+            &fixture.store,
+            cache,
+            (&authority, 0),
+            None,
+            (Vec::new(), false),
+            &|| true,
+            ListingWindow::new(tokio::time::Instant::now() + Duration::from_secs(60)),
+        )
+        .unwrap()
+    };
+    let first = fixture
+        .cache
+        .with_listing_reader("settings", &read_first_page);
+    assert_eq!(first.groups.len(), 1);
+    assert_eq!(Path::new(&first.groups[0].path), recent);
+    let cursor = first.next_cursor.unwrap();
+    fixture
+        .store
+        .lock()
+        .execute(
+            "UPDATE session SET updated_at_epoch=20 WHERE cwd=?1",
+            [old.to_str().unwrap()],
+        )
+        .unwrap();
+    for label in ["main", "onboarding"] {
+        let newer = fixture.cache.with_listing_reader(label, &read_first_page);
+        assert_eq!(Path::new(&newer.groups[0].path), old);
+    }
+
+    let read_next_page = |cache: &mut Cache| {
+        discover_projects(
+            &fixture.store,
+            cache,
+            (&authority, 0),
+            Some(&cursor),
+            (vec![fixture.source.clone()], false),
+            &|| true,
+            ListingWindow::new(tokio::time::Instant::now() + Duration::from_secs(60)),
+        )
+        .unwrap()
+    };
+    assert!(
+        fixture
+            .cache
+            .with_listing_reader("main", &read_next_page)
+            .policy_generation
+            .is_none()
+    );
+    let page = fixture
+        .cache
+        .with_listing_reader("settings", read_next_page);
+    assert!(page.policy_generation.is_some());
+    assert!(page.next_cursor.is_none());
+    assert!(
+        page.groups
+            .iter()
+            .any(|group| Path::new(&group.path) == old)
+    );
+    assert!(
+        !page
+            .groups
+            .iter()
+            .any(|group| Path::new(&group.path) == recent)
+    );
+    assert!(page.groups.iter().any(|group| {
+        group.path == fixture.project && group.capture_supported && group.session_count == 0
+    }));
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn discovery_reports_only_ungranted_protected_names_from_sessions() {
+    let mut fixture = Fixture::new();
+    let home = antiburn_local::paths::home_dir().unwrap();
+    let documents = home.join("Documents/synthetic-project");
+    let downloads = home.join("Downloads/ignored-project");
+    let managed = home.join("Documents/Codex/2026-12-04/synthetic-project");
+    let desktop = home.join("Desktop/synthetic-project");
+    for (environment, cwd, activity) in [
+        ("native", &documents, 10),
+        ("native", &downloads, 0),
+        ("native", &managed, 0),
+        ("wsl:synthetic", &desktop, 0),
+    ] {
+        fixture
+            .store
+            .lock()
+            .execute(
+                "INSERT INTO session(environment_key,agent,session_id,source_kind,source_label,cwd,
+                first_seen_at,last_seen_at,updated_at_epoch)
+             VALUES(?1,'pi',?2,'file','synthetic',?2,'synthetic','synthetic',?3)",
+                rusqlite::params![environment, cwd.to_str().unwrap(), activity],
+            )
+            .unwrap();
+    }
+    fixture
+        .store
+        .lock()
+        .execute(
+            "INSERT INTO excluded_session_folder (path) VALUES (?1)",
+            [downloads.to_str().unwrap()],
+        )
+        .unwrap();
+    rusqlite::Connection::open(&fixture.source.path)
+        .unwrap()
+        .execute(
+            "UPDATE session_v2 SET directory=?1",
+            [desktop.to_str().unwrap()],
+        )
+        .unwrap();
+    let first = fixture.discover(Vec::new());
+    assert_eq!(first.deferred_dirs, ["Documents"]);
+    assert_eq!(
+        serde_json::to_value(&first).unwrap()["deferredDirs"],
+        serde_json::json!(["Documents"])
+    );
+    let cursor = first.next_cursor.unwrap();
+    let authority = fixture.authority();
+    let later = |fixture: &mut Fixture, roots| {
+        discover_projects(
+            &fixture.store,
+            &mut fixture.cache,
+            (&authority, 0),
+            Some(&cursor),
+            (roots, false),
+            &|| true,
+            ListingWindow::new(tokio::time::Instant::now() + Duration::from_secs(60)),
+        )
+        .unwrap()
+    };
+    assert!(later(&mut fixture, Vec::new()).deferred_dirs.is_empty());
+    let source = fixture.source.clone();
+    assert_eq!(later(&mut fixture, vec![source]).deferred_dirs, ["Desktop"]);
+    fixture.store.grant_dir("Documents").unwrap();
+    let reset = later(&mut fixture, Vec::new());
+    assert!(reset.policy_generation.is_none());
+    assert!(reset.deferred_dirs.is_empty());
+    let policy = fixture.store.repository_policy_snapshot().unwrap();
+    let paths = SessionFolderPaths::new(&policy.granted_dirs);
+    assert_eq!(
+        deferred_session_directory(
+            &paths,
+            &policy.ignored_paths,
+            &policy.granted_dirs,
+            "native",
+            documents.to_str().unwrap()
+        ),
+        None
+    );
+}
+
+/// Use the Settings listing and confirmation before the scheduler fixture saves its policy.
+pub(in crate::cloud) fn confirm_late_folder(
+    store: &Store,
+    roots: &[SourceSelection],
+    path: &Path,
+) -> (Vec<ProjectSelection>, BTreeMap<String, bool>) {
+    let authority = ListingAuthority {
+        binding: DestinationBinding {
+            account_id: "account".into(),
+            destination_id: "personal".into(),
+        },
+        generation: 1,
+        expires_at: 100,
+    };
+    let mut cache = Cache::default();
+    for turn in 0..12 {
+        let page = discover_projects(
+            store,
+            &mut cache,
+            (&authority, 0),
+            None,
+            (roots.to_vec(), false),
+            &|| true,
+            ListingWindow::new(tokio::time::Instant::now() + Duration::from_secs(60)),
+        )
+        .unwrap();
+        if let Some(group) = page.groups.iter().find(|g| {
+            Path::new(&g.path) == path && g.capture_supported && g.projects.len() == roots.len()
+        }) {
+            assert!(turn > 0, "expected the Pi binding on a later turn");
+            let choices = BTreeMap::from([(group.id.clone(), true)]);
+            confirm_project_choices_in_roots(
+                store,
+                &mut cache,
+                &authority.binding,
+                &choices,
+                &group.projects.iter().cloned().collect(),
+                &|| true,
+                roots.to_vec(),
+            )
+            .unwrap();
+            return (group.projects.clone(), choices);
+        }
+        assert!(page.retry_same_page);
+    }
+    panic!("Settings did not qualify the late folder");
+}
+
+#[test]
+fn pi_folder_can_be_confirmed_and_saved_before_the_next_listing_turn() {
+    let mut fixture = Fixture::new();
+    let base = fixture.directory.path().canonicalize().unwrap();
+    let root = base.join(".pi/agent/sessions");
+    fs::create_dir_all(&root).unwrap();
+    // Overwrite two existing files in enumeration order. Creation order and
+    // filename order do not determine which header the filesystem returns first.
+    for n in 0..16_385 {
+        fs::write(root.join(format!("day_{n}.jsonl")), b"").unwrap();
+    }
+    let names: Vec<_> = fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    let late = base.join("late-project");
+    fs::create_dir(&late).unwrap();
+    for (file, cwd) in [
+        (names.first().unwrap(), Path::new(&fixture.project)),
+        (names.last().unwrap(), late.as_path()),
+    ] {
+        let id = file
+            .file_stem()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .strip_prefix("day_")
+            .unwrap();
+        fs::write(
+            file,
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"session","id":id,"cwd":cwd})
+            ),
+        )
+        .unwrap();
+    }
+    fixture.source = SourceSelection {
+        source_kind: SourceKind::PiJsonl,
+        path: root.to_str().unwrap().into(),
+    };
+    let binding = fixture.binding();
+    // The Claude index needs several SQL pages, even though its recorded files are gone.
+    fixture.store.lock().execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1537)
+        INSERT INTO session(environment_key,agent,session_id,source_kind,source_label,first_seen_at,last_seen_at,updated_at_epoch)
+        SELECT 'native','claude-code','old-'||i,'file',?1||'/missing/'||i||'/session.jsonl','synthetic','synthetic',1 FROM n", [base.to_str().unwrap()]).unwrap();
+    let claude_root = base.join("recorded-claude");
+    fs::create_dir(&claude_root).unwrap();
+    let claude_cwd = base.join("claude-project");
+    fs::create_dir(&claude_cwd).unwrap();
+    write_indexed_claude(&fixture.store, &claude_root, &claude_cwd, "real-claude");
+    let mut authority = fixture.authority();
+    authority.expires_at = i64::MAX;
+    let listing = |fixture: &mut Fixture| {
+        fixture.cache.with_listing_reader("onboarding", |cache| {
+            list_project_roots_and_groups(
+                &fixture.store,
+                cache,
+                &authority,
+                0,
+                None,
+                false,
+                Some(&base),
+                Vec::new(),
+                &|| true,
+            )
+            .unwrap()
+        })
+    };
+    use file_sources::tree_scan::{ENTRY_READS, HEADER_READS};
+    ENTRY_READS.set(0);
+    HEADER_READS.set(0);
+    let first = listing(&mut fixture);
+    let (entries, headers) = (ENTRY_READS.get(), HEADER_READS.get());
+    assert!(entries > 0 && headers > 0);
+    assert!(entries + headers <= PROJECT_SCAN_CANDIDATES);
+    assert!(first.retry_same_page);
+    let group = first
+        .groups
+        .iter()
+        .find(|g| g.path == fixture.project)
+        .unwrap();
+    assert!(group.capture_supported);
+    assert!(!first.groups.iter().any(|g| Path::new(&g.path) == late));
+    let choices = BTreeMap::from([(group.id.clone(), true)]);
+    confirm_project_sources(
+        &fixture.store,
+        &mut fixture.cache,
+        &binding,
+        &choices,
+        &group.projects.iter().cloned().collect(),
+        &|| true,
+        Some(&base),
+        &[],
+    )
+    .unwrap();
+    fixture
+        .store
+        .save_cloud_sync_policy(
+            &binding.account_id,
+            &binding.destination_id,
+            ORIGIN,
+            std::slice::from_ref(&fixture.source),
+            &group.projects,
+            &choices,
+        )
+        .unwrap();
+    let reopened = Store::open(&base).unwrap();
+    assert_eq!(
+        reopened
+            .cloud_sync_policy(&binding.account_id, &binding.destination_id, ORIGIN)
+            .unwrap()
+            .unwrap()
+            .projects,
+        group.projects
+    );
+    assert_eq!((ENTRY_READS.get(), HEADER_READS.get()), (entries, headers));
+    fixture.store = reopened;
+    fixture.cache = Cache::default();
+    assert!(listing(&mut fixture).retry_same_page);
+    for _ in 0..48 {
+        let page = listing(&mut fixture);
+        if !page.retry_same_page {
+            assert!(
+                page.groups
+                    .iter()
+                    .any(|group| group.capture_supported && Path::new(&group.path) == claude_cwd)
+            );
+            let late_group = page
+                .groups
+                .iter()
+                .find(|g| g.capture_supported && Path::new(&g.path) == late)
+                .unwrap();
+            let choices = BTreeMap::from([(late_group.id.clone(), true)]);
+            let projects = late_group.projects.iter().cloned().collect();
+            confirm_project_sources(
+                &fixture.store,
+                &mut fixture.cache,
+                &binding,
+                &choices,
+                &projects,
+                &|| true,
+                Some(&base),
+                &[],
+            )
+            .unwrap();
+            fixture
+                .store
+                .save_cloud_sync_policy(
+                    &binding.account_id,
+                    &binding.destination_id,
+                    ORIGIN,
+                    std::slice::from_ref(&fixture.source),
+                    &late_group.projects,
+                    &choices,
+                )
+                .unwrap();
+            assert_eq!(
+                Store::open(&base)
+                    .unwrap()
+                    .cloud_sync_policy(&binding.account_id, &binding.destination_id, ORIGIN)
+                    .unwrap()
+                    .unwrap()
+                    .projects,
+                late_group.projects
+            );
+            fs::remove_file(names.last().unwrap()).unwrap();
+            assert!(
+                confirm_project_sources(
+                    &fixture.store,
+                    &mut fixture.cache,
+                    &binding,
+                    &choices,
+                    &projects,
+                    &|| true,
+                    Some(&base),
+                    &[],
+                )
+                .is_err()
+            );
+            return;
+        }
+    }
+    panic!("Pi listing did not reach the last folder");
+}
+
+#[test]
 fn onboarding_preview_matches_full_bindings_without_saving_choices() {
     let mut fixture = Fixture::new();
     let binding = fixture.binding();
@@ -1689,14 +2142,9 @@ fn onboarding_codex_preview_does_not_wait_for_a_state_lock() {
 
     let start = std::time::Instant::now();
     let deadline = start + Duration::from_millis(250);
-    let hints = file_sources::discover_codex_hints(
-        &sessions,
-        &["12345678-1234-1234-1234-123456789abc".into()],
-        sync::metadata_limits(),
-        deadline,
-        &|| true,
-    );
-    assert!(matches!(hints, Err(antiburn_cloud_capture::Error::Busy)));
+    let mut scan = file_sources::TreeScan::new(SourceKind::CodexJsonl, &sessions).unwrap();
+    let listing = scan.turn_until(512, &sync::metadata_limits(), Some(deadline), &|| true);
+    assert!(matches!(listing, Err(antiburn_cloud_capture::Error::Busy)));
     let result =
         file_sources::preview_codex(&sessions, &sync::metadata_limits(), deadline, &|| true);
     assert!(matches!(result, Err(antiburn_cloud_capture::Error::Busy)));
@@ -2142,6 +2590,67 @@ fn cloud_project_discovery_expired_budget_keeps_suggestions_without_claiming_sou
 }
 
 #[test]
+fn an_empty_first_root_consumed_at_the_deadline_continues_to_a_healthy_root() {
+    let mut fixture = Fixture::new();
+    let empty = fixture
+        .directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("a-empty");
+    fs::create_dir(&empty).unwrap();
+    let roots = vec![
+        SourceSelection {
+            source_kind: SourceKind::ClaudeJsonl,
+            path: empty.to_str().unwrap().into(),
+        },
+        fixture.source.clone(),
+    ];
+    let authority = fixture.authority();
+    let start = tokio::time::Instant::now();
+    let deadline = start + PROJECT_LISTING_BUDGET;
+    let calls = std::cell::Cell::new(0);
+    // Admit the empty root, then expire before the second root starts.
+    let now = || {
+        let n = calls.get();
+        calls.set(n + 1);
+        if n < 3 { start } else { deadline }
+    };
+    let first = discover_projects(
+        &fixture.store,
+        &mut fixture.cache,
+        (&authority, 0),
+        None,
+        (roots.clone(), false),
+        &|| true,
+        ListingWindow {
+            deadline,
+            now: &now,
+            more_roots: false,
+        },
+    )
+    .unwrap();
+    assert!(first.partial && first.retry_same_page && first.scan_advanced);
+    assert_eq!(
+        fixture
+            .cache
+            .listing
+            .provider_progress
+            .as_ref()
+            .unwrap()
+            .first,
+        1
+    );
+    let next = fixture.discover(roots);
+    assert!(!next.retry_same_page);
+    assert!(
+        next.groups
+            .iter()
+            .any(|g| g.capture_supported && g.path == fixture.project)
+    );
+}
+
+#[test]
 fn provider_deadline_retains_git_progress_for_the_same_listing_page() {
     let mut fixture = Fixture::new();
     let later = Path::new(&fixture.project).join("later-recorded-folder");
@@ -2177,6 +2686,7 @@ fn provider_deadline_retains_git_progress_for_the_same_listing_page() {
             ListingWindow {
                 deadline,
                 now: &now,
+                more_roots: false,
             },
         )
         .unwrap()
@@ -2190,10 +2700,13 @@ fn provider_deadline_retains_git_progress_for_the_same_listing_page() {
     assert_eq!(first.groups[0].path, fixture.project);
 
     let repeated = read_cutoff_page(&mut fixture.cache);
-    assert!(repeated.partial);
-    assert_eq!(repeated.groups[0].path, fixture.project);
-    assert!(!repeated.retry_same_page);
-    assert!(fixture.cache.listing_progress.is_some());
+    assert!(
+        repeated
+            .groups
+            .iter()
+            .any(|group| group.path == fixture.project)
+    );
+    assert!(repeated.groups.iter().any(|group| group.path == later) || repeated.retry_same_page);
 
     let finished = fixture.discover(vec![fixture.source.clone()]);
     assert!(!finished.partial);
@@ -2251,11 +2764,11 @@ fn cloud_project_discovery_merges_by_provider_and_canonical_path_with_opt_out_pr
 }
 
 #[test]
-fn cloud_project_discovery_keeps_explicit_custom_access_within_existing_root_bound() {
+fn cloud_project_discovery_keeps_explicit_custom_access_beyond_512_roots() {
     let directory = tempfile::tempdir().unwrap();
     let base = directory.path().canonicalize().unwrap();
     let mut known = Vec::new();
-    for index in 0..PROVIDER_ROOT_LIMIT {
+    for index in 0..512 {
         let path = base.join(format!("default-{index:03}.db"));
         fs::write(&path, b"synthetic path metadata only").unwrap();
         known.push(SourceSelection {
@@ -2272,8 +2785,8 @@ fn cloud_project_discovery_keeps_explicit_custom_access_within_existing_root_bou
         ..Folder::default()
     };
     let (roots, partial) = merge_sources(known, &[folder]).unwrap();
-    assert!(partial);
-    assert_eq!(roots.len(), PROVIDER_ROOT_LIMIT);
+    assert!(!partial);
+    assert_eq!(roots.len(), 513);
     assert!(roots.iter().any(|root| root.path == path.to_str().unwrap()));
 }
 
@@ -2282,7 +2795,7 @@ fn cloud_project_discovery_keeps_codex_when_claude_fills_the_root_budget() {
     let directory = tempfile::tempdir().unwrap();
     let base = directory.path().canonicalize().unwrap();
     let mut known = Vec::new();
-    for index in 0..PROVIDER_ROOT_LIMIT {
+    for index in 0..512 {
         let path = base.join(format!("claude-{index:03}"));
         fs::create_dir(&path).unwrap();
         known.push(SourceSelection {
@@ -2299,8 +2812,8 @@ fn cloud_project_discovery_keeps_codex_when_claude_fills_the_root_budget() {
     known.push(codex.clone());
 
     let (roots, partial) = merge_sources(known.clone(), &[]).unwrap();
-    assert!(partial);
-    assert_eq!(roots.len(), PROVIDER_ROOT_LIMIT);
+    assert!(!partial);
+    assert_eq!(roots.len(), 513);
     assert!(roots.contains(&codex));
 
     let opted_out = Folder {
@@ -2311,7 +2824,7 @@ fn cloud_project_discovery_keeps_codex_when_claude_fills_the_root_budget() {
     };
     let (roots, partial) = merge_sources(known, &[opted_out]).unwrap();
     assert!(!partial);
-    assert_eq!(roots.len(), PROVIDER_ROOT_LIMIT);
+    assert_eq!(roots.len(), 512);
     assert!(!roots.contains(&codex));
 }
 
@@ -2338,11 +2851,168 @@ fn cloud_project_discovery_admits_more_than_100_indexed_provider_roots() {
             )
             .unwrap();
     }
-    let (known, index_partial) = known_sources(&fixture.store, Vec::new(), &|| true).unwrap();
+    let mut scan = ClaudeSourceRoots::default();
+    while !scan.complete {
+        let previous = scan.after.clone();
+        let remaining = std::cell::Cell::new(7_u8);
+        scan.advance(&fixture.store, &|| {
+            let n = remaining.get();
+            remaining.set(n.saturating_sub(1));
+            n > 0
+        })
+        .unwrap();
+        assert!(scan.complete || scan.after > previous);
+    }
+    let (known, index_partial) = known_database_sources(&scan, Vec::new(), &|| true);
     let (roots, discovery_partial) = merge_sources(known, &[]).unwrap();
     assert_eq!(roots.len(), 101);
     assert!(!index_partial);
     assert!(!discovery_partial);
+}
+
+fn write_indexed_claude(store: &Store, root: &Path, cwd: &Path, id: &str) {
+    let transcript = root.join(format!("{id}.jsonl"));
+    fs::write(&transcript, format!("{}\n", serde_json::json!({"type":"user","sessionId":id,"cwd":cwd,"message":{"role":"user","content":"Synthetic fixture"}}))).unwrap();
+    store.lock().execute("INSERT INTO session(environment_key,agent,session_id,source_kind,source_label,cwd,first_seen_at,last_seen_at,updated_at_epoch) VALUES('native','claude-code',?1,'file',?2,?3,'synthetic','synthetic',1)", rusqlite::params![id,transcript.to_str().unwrap(),cwd.to_str().unwrap()]).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn confirm_claude_root_accepts_the_recorded_alias_until_it_is_retargeted() {
+    let mut fixture = Fixture::new();
+    let base = fixture.directory.path().canonicalize().unwrap();
+    let root = base.join("claude");
+    let alias = base.join("recorded");
+    fs::create_dir(&root).unwrap();
+    std::os::unix::fs::symlink(&root, &alias).unwrap();
+    write_indexed_claude(
+        &fixture.store,
+        &alias,
+        Path::new(&fixture.project),
+        "alias-session",
+    );
+    let mut authority = fixture.authority();
+    authority.expires_at = i64::MAX;
+    let first = list_project_roots_and_groups(
+        &fixture.store,
+        &mut fixture.cache,
+        &authority,
+        0,
+        None,
+        false,
+        None,
+        Vec::new(),
+        &|| true,
+    )
+    .unwrap();
+    assert!(first.retry_same_page);
+    let preview = list_project_roots_and_groups(
+        &fixture.store,
+        &mut fixture.cache,
+        &authority,
+        0,
+        None,
+        true,
+        None,
+        Vec::new(),
+        &|| true,
+    )
+    .unwrap();
+    assert!(preview.groups.iter().any(|group| group.capture_supported));
+    let inventory = &fixture.cache.listing.root_scan.as_ref().unwrap().inventory;
+    assert!(inventory.started);
+    assert!(inventory.claude.after.is_empty());
+    assert!(!inventory.claude.complete);
+    let page = loop {
+        let page = list_project_roots_and_groups(
+            &fixture.store,
+            &mut fixture.cache,
+            &authority,
+            0,
+            None,
+            false,
+            None,
+            Vec::new(),
+            &|| true,
+        )
+        .unwrap();
+        if !page.retry_same_page {
+            break page;
+        }
+    };
+    let group = page.groups.iter().find(|g| g.capture_supported).unwrap();
+    let choices = [(group.id.clone(), true)].into();
+    let projects = group.projects.iter().cloned().collect();
+    let refreshing = list_project_roots_and_groups(
+        &fixture.store,
+        &mut fixture.cache,
+        &authority,
+        0,
+        None,
+        false,
+        None,
+        Vec::new(),
+        &|| true,
+    )
+    .unwrap();
+    assert!(refreshing.retry_same_page);
+    let confirm = |cache: &mut Cache| {
+        confirm_project_sources(
+            &fixture.store,
+            cache,
+            &authority.binding,
+            &choices,
+            &projects,
+            &|| true,
+            None,
+            &[],
+        )
+    };
+    assert!(confirm(&mut fixture.cache).is_ok());
+    assert!(confirm(&mut Cache::default()).is_ok());
+    fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&base, &alias).unwrap();
+    assert!(confirm(&mut Cache::default()).is_err());
+}
+
+#[test]
+fn deferred_claude_evidence_advances_and_a_missing_candidate_cannot_skip_the_next_folder() {
+    let mut fixture = Fixture::new();
+    let base = fixture.directory.path().canonicalize().unwrap();
+    let root = base.join("claude");
+    fs::create_dir(&root).unwrap();
+    for id in ["a", "b", "c"] {
+        let cwd = base.join(id);
+        fs::create_dir(&cwd).unwrap();
+        write_indexed_claude(&fixture.store, &root, &cwd, id);
+    }
+    let roots = vec![SourceSelection {
+        source_kind: SourceKind::ClaudeJsonl,
+        path: root.to_str().unwrap().into(),
+    }];
+    fixture.cache.claude_scan_limit = Some(1);
+    let first = fixture.discover(roots.clone());
+    assert!(first.retry_same_page && first.scan_advanced);
+    let pending = fixture
+        .cache
+        .listing
+        .provider_progress
+        .as_mut()
+        .unwrap()
+        .headers
+        .as_mut()
+        .unwrap();
+    assert_eq!(pending.candidates.front().unwrap().native_session_id(), "b");
+    // Simulate a deadline after the first CWD of b. Its offset is invalid for c.
+    pending.paths_done = 1;
+    fs::remove_file(root.join("b.jsonl")).unwrap();
+    let next = fixture.discover(roots);
+    assert!(next.partial && !next.retry_same_page);
+    assert!(
+        next.groups
+            .iter()
+            .any(|g| g.capture_supported && Path::new(&g.path) == base.join("c"))
+    );
 }
 
 #[test]
@@ -2513,7 +3183,7 @@ fn cloud_project_discovery_does_not_report_ordinary_opencode_pages_as_inspection
 }
 
 #[test]
-fn project_scans_reach_a_later_opencode_page_and_stop_at_4096_candidates() {
+fn project_scans_resume_after_4096_candidates_to_find_a_late_folder() {
     let mut fixture = Fixture::new();
     let root = fixture.directory.path().canonicalize().unwrap();
     let unrelated = root.join("unrelated");
@@ -2535,7 +3205,7 @@ fn project_scans_reach_a_later_opencode_page_and_stop_at_4096_candidates() {
     let mut scans = ProjectScans::new(vec![&fixture.source]);
     for page_index in 0..8 {
         let (index, page) = scans
-            .next(&|| true, |_| true, |_| Ok(Cow::Borrowed(&[])))
+            .next(&|| true, |_| true, |_| Ok(Cow::Borrowed(&[])), None)
             .unwrap();
         assert_eq!(index, 0);
         let page = page.unwrap();
@@ -2551,7 +3221,7 @@ fn project_scans_reach_a_later_opencode_page_and_stop_at_4096_candidates() {
     assert!(scans.root_incomplete(0));
     assert!(
         scans
-            .next(&|| true, |_| true, |_| Ok(Cow::Borrowed(&[])))
+            .next(&|| true, |_| true, |_| Ok(Cow::Borrowed(&[])), None)
             .is_none()
     );
 
@@ -2587,6 +3257,15 @@ fn project_scans_reach_a_later_opencode_page_and_stop_at_4096_candidates() {
     assert!(discovery.partial);
     assert!(
         !discovery
+            .groups
+            .iter()
+            .any(|group| group.path == fixture.project && group.capture_supported)
+    );
+    assert!(discovery.retry_same_page);
+    let continued = fixture.discover(Vec::new());
+    assert!(!continued.retry_same_page);
+    assert!(
+        continued
             .groups
             .iter()
             .any(|group| group.path == fixture.project && group.capture_supported)

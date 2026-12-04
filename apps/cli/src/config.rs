@@ -147,14 +147,14 @@ impl Config {
         })
     }
 
-    pub async fn load(config_path: Option<PathBuf>) -> Result<Self, String> {
+    pub async fn load(config_path: Option<&Path>) -> Result<Self, String> {
         let explicit_path = config_path.is_some();
-        let config_path = config_path.or_else(default_config_path);
-        let Some(config_path) = config_path else {
+        let default_path = (!explicit_path).then(default_config_path).flatten();
+        let Some(config_path) = config_path.or(default_path.as_deref()) else {
             return Ok(Self::defaults());
         };
 
-        let contents = match tokio::fs::read_to_string(&config_path).await {
+        let contents = match tokio::fs::read_to_string(config_path).await {
             Ok(contents) => contents,
             Err(error) if !explicit_path && error.kind() == ErrorKind::NotFound => {
                 return Ok(Self::defaults());
@@ -381,7 +381,7 @@ mod tests {
     #[tokio::test]
     async fn missing_explicit_config_is_an_error() {
         let temp = tempdir().unwrap();
-        let config = Config::load(Some(temp.path().join("missing.json"))).await;
+        let config = Config::load(Some(&temp.path().join("missing.json"))).await;
         assert!(config.is_err());
     }
 
@@ -426,7 +426,7 @@ mod tests {
         )
         .unwrap();
 
-        let config = Config::load(Some(path)).await.unwrap();
+        let config = Config::load(Some(&path)).await.unwrap();
         assert_eq!(
             config.log_path().unwrap(),
             PathBuf::from("/tmp/antiburn-calls.log")
@@ -468,7 +468,7 @@ mod tests {
             let temp = tempdir().unwrap();
             let path = temp.path().join("cli.json");
             fs::write(&path, contents).unwrap();
-            assert!(Config::load(Some(path)).await.is_err());
+            assert!(Config::load(Some(&path)).await.is_err());
         }
     }
 

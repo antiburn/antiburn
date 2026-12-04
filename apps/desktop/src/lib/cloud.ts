@@ -2,9 +2,17 @@
  * this renderer boundary; saved requests are not capture or upload acceptance.
  */
 import { invoke } from "@tauri-apps/api/core"
-import { appInfo, hasShell } from "./ipc"
+import {
+  appInfo,
+  getFolderPermissions,
+  hasShell,
+  openFolderAccessSettings,
+  requestFolderAccess,
+  SCAN_EVENTS,
+} from "./ipc"
 import { listen } from "./tauriEvents"
 import type { LocalToolsStatus } from "./ipcPayloads"
+import { desktopLocalTools } from "./localToolsIpc"
 
 /** Closed desktop auth states. A signed-in account still needs content consent. */
 export type CloudStatus =
@@ -23,13 +31,12 @@ export type CloudStatus =
   | "credential_failed"
   | "unavailable"
   | "reauth_required"
-  | "revocation_unconfirmed"
-/** Verified destination display data. Only a granted personal workspace is usable. */
+/** Workspace display data. Rust verifies the organization on eligible Teams. */
 export interface CloudWorkspace {
   id: string
   name: string
   kind: "personal" | "team"
-  githubOrganization?: string
+  githubOrganization?: { subject: string; login: string }
 }
 /** Nested setup view, separate from the host's persisted onboarding step. */
 export type CloudScreen = "handoff" | "identity" | "folders" | "complete"
@@ -41,6 +48,16 @@ export type CloudSourceKind =
   | "pi_jsonl"
   | "cursor_cli_agent_jsonl"
   | "cursor_ide_composer"
+export interface CloudProjectConfirmation {
+  id: string
+  environment: string
+  path: string | null
+  groupingComplete: boolean
+  repositoryWide: boolean
+  folderPaths: readonly string[] | null
+  selections: readonly string[]
+}
+
 /** Renderer display data from desktop project/CWD evidence, not a provider source.
  * Desktop code owns grouping, path identity, distinct-session counts, and worktree
  * membership. Include all current path members, including external worktrees and
@@ -53,6 +70,7 @@ export interface CloudProjectGroup {
   legacyOptOutId?: string
   name: string
   path: string
+  environment?: string
   memberPaths: readonly string[]
   sessionCount: number | null
   worktreeCount: number
@@ -66,13 +84,18 @@ export interface CloudProjectGroup {
   groupingComplete?: boolean
   /** This row was outside the refreshed page chain. It cannot add permission. */
   discoveryStale?: boolean
+  /** The complete result no longer includes this previously visible folder. */
+  discoveryMissing?: boolean
   captureSupported?: boolean
   /** Agents with sessions indexed for this group. */
   indexedAgents?: readonly string[]
   /** The previous read verified capture for this group. */
   previouslyEligible?: boolean
+  /** Keep this destination staged until discovery verifies the previous folder scope. */
+  confirmationPending?: boolean
   /** Freeze this group's exact paths and source bindings, including when unchecked. */
-  confirmationKey?: string
+  confirmation?: CloudProjectConfirmation
+  destinationNeedsReview?: boolean
 }
 export function cloudFolderLocalOnlyReason(group: CloudProjectGroup) {
   if (
@@ -195,12 +218,18 @@ export interface CloudProjectCursor {
 }
 /** One desktop metadata page, never authority to upload source content. */
 interface CloudProjectDiscovery {
+  /** Native pages share one folder policy. Null means discard every page and restart at the first. */
+  policyGeneration?: string | null
+  /** Protected locations skipped because a local session folder needs access. */
+  deferredDirs?: string[]
   groups: DesktopCloudProjectGroup[]
   sourceRoots: CloudSourceSelection[]
   nextCursor: CloudProjectCursor | null
   partial: boolean
   /** Desktop finished some folder lookups and deferred the rest on this page. */
   retrySamePage?: boolean
+  /** The native scan saved a later position for the next call. */
+  scanAdvanced?: boolean
 }
 
 // Match the desktop limit for repository display paths.
@@ -346,7 +375,7 @@ export interface CloudOngoingStatus {
   destinationId: string | null
   consentVersion: string | null
   policyRevision?: string | null
-  /** Saved Team policies and legacy cleanup state, even if uploads are unavailable. */
+  /** Saved Team policies, even if uploads are unavailable. */
   teamStatuses?: CloudOngoingStatus[]
   workspaceName?: string | undefined
   /** Native group IDs for turning off saved folders outside discovery. */
@@ -387,9 +416,6 @@ export interface CloudOngoingStatus {
   }
   /** Confirmed compressed bytes for one queued upload, not the total for all folders. */
   uploadTransfer?: { sentBytes: number; totalBytes: number }
-  /** Local recovery and remote warning are independent of saved upload consent. */
-  localResetAvailable?: boolean
-  remoteRevocationUnconfirmed?: boolean
   paused: boolean
   selectedSources: CloudSourceSelection[]
   projects: CloudProjectSelection[]
@@ -429,6 +455,11 @@ export interface CloudOngoingPort {
     after: CloudProjectCursor | null,
   ): Promise<CloudProjectDiscovery>
   previewGroups?(binding: CloudDestinationBinding): Promise<CloudProjectDiscovery>
+  folderAccess?: {
+    request: typeof requestFolderAccess
+    openSettings: typeof openFolderAccessSettings
+    watchGrants?(onChange: () => void): Promise<() => void>
+  }
   openProjectFolder?(binding: CloudDestinationBinding, groupId: string): Promise<void>
   status(): Promise<CloudOngoingStatus | null>
   watch(listener: (value: CloudOngoingStatus) => void): Promise<() => void>
@@ -455,35 +486,22 @@ export interface CloudSnapshot {
   authEnabled: boolean
   /** A configured system-browser dashboard can open without device approval. */
   dashboardAvailable?: boolean
-  sessionReadsAllowed?: boolean
-  sessionReadUpdateAvailable?: boolean
-  captureUpdateAvailable?: boolean
+  /** The current grant lacks at least one action required by this Desktop release. */
+  accessUpdateAvailable?: boolean
   accessUpdate?: "waiting" | "denied" | "failed" | null
   grantId?: string | null
   syncEnabled: boolean
   captureEnabled?: boolean
   status: CloudStatus
-  identity: { id: string; login: string; avatar?: string } | null
+  identity: { id: string; login: string; avatarUrl?: string | null } | null
   expiresAt?: number | null
   grantExpiresAt?: number | null
   destination?: CloudWorkspace | null
-  revocationPending?: boolean
-  localCleanupPending?: boolean
-  localResetAvailable?: boolean
-  remoteRevocationUnconfirmed?: boolean
   setupError?: string | null
   draft: CloudDraft
 }
 /** Additional actions a signed-in device can request in the browser. */
-export type CloudAccessUpdate = "session_reads" | "capture"
-/** Cleanup state for a legacy Team connection. Upload failure alone does not allow reset. */
-export interface CloudWorkspaceRecovery {
-  accountId: string
-  workspaceId: string
-  workspaceName?: string | undefined
-  localResetAvailable?: boolean | undefined
-  remoteRevocationUnconfirmed?: boolean | undefined
-}
+export type CloudAccessUpdate = "required"
 /** State of one folder confirmation. Transfer status comes from CloudOngoingStatus. */
 export type SyncResult = { status: "unavailable" | "idle" | "starting" | "ambiguous" }
 
@@ -500,10 +518,6 @@ export interface CloudPort {
   openDashboard?(): Promise<void>
   /** List verified destinations for this account. Listing does not grant folder consent. */
   workspaces?(binding: CloudDestinationBinding): Promise<CloudWorkspace[] | null>
-  /** Clear an old Team connection locally. This does not close its remote grant. */
-  resetWorkspace?(binding: CloudDestinationBinding, workspaceId: string): Promise<CloudStatus>
-  /** Observe cleanup for old Team connections only. */
-  watchWorkspace?(listener: (result: CloudWorkspaceRecovery) => void): Promise<() => void>
   /** Read project folders and manage ongoing upload consent. */
   ongoing: CloudOngoingPort
   /** Refresh desktop authority. A state event can precede this reply. */
@@ -521,10 +535,8 @@ export interface CloudPort {
     foldersEdited?: boolean,
     expectedGrant?: CloudDraftGrantBinding,
   ): Promise<CloudSnapshot>
-  /** Close local access first, then revoke this grant and finish secure cleanup. */
+  /** Close local access and attempt revocation without waiting for Cloud. */
   signOut(): Promise<CloudSnapshot>
-  /** Permit reconnect only without saved proof; retain the remote-revocation warning. */
-  resetLocal(): Promise<CloudSnapshot>
   /** Observe CLI and skill setup independently of Cloud and vendor integrations.
    * Attach the listener before reading; neither operation installs or repairs tools.
    */
@@ -583,21 +595,39 @@ export const desktopCloudPort: CloudPort = {
     (await cloudBuildEnabled())
       ? invoke<CloudWorkspace[] | null>("cloud_workspaces", { binding })
       : null,
-  resetWorkspace: async (binding, workspaceId) => {
-    if (!(await cloudBuildEnabled())) return "unavailable"
-    return invoke<CloudStatus>("cloud_reset_workspace", { binding, workspaceId })
-  },
-  watchWorkspace: async (listener) =>
-    (await cloudBuildEnabled())
-      ? listen<CloudWorkspaceRecovery>("cloud:workspace-changed", (event) =>
-          listener(event.payload),
-        )
-      : () => {},
   ongoing: {
     groups: async (binding, after) => {
       if (!(await cloudBuildEnabled()))
         return { groups: [], sourceRoots: [], nextCursor: null, partial: false }
       return invoke<CloudProjectDiscovery>("cloud_project_groups", { binding, after })
+    },
+    folderAccess: {
+      request: (dir) => requestFolderAccess(dir),
+      openSettings: () => openFolderAccessSettings(),
+      watchGrants: async (onChange) => {
+        let previous: string | undefined
+        let revision = 0
+        let scanFinished = false
+        const check = async () => {
+          const current = ++revision
+          const permissions = await getFolderPermissions().catch(() => undefined)
+          if (!permissions || current !== revision) return
+          const grants = JSON.stringify([...permissions.granted].sort())
+          const changed = previous === undefined ? scanFinished : previous !== grants
+          previous = grants
+          scanFinished = false
+          if (changed) onChange()
+        }
+        const stop = await listen(SCAN_EVENTS.finished, () => {
+          scanFinished = true
+          void check()
+        })
+        void check()
+        return () => {
+          revision++
+          stop()
+        }
+      },
     },
     previewGroups: async (binding) => {
       if (!(await cloudBuildEnabled()))
@@ -643,22 +673,5 @@ export const desktopCloudPort: CloudPort = {
       ...(expectedGrant && { expectedGrant }),
     }),
   signOut: () => cloudCommand("cloud_sign_out"),
-  resetLocal: () => cloudCommand("cloud_reset_local"),
-  localTools: {
-    read: async () =>
-      hasShell()
-        ? invoke<LocalToolsStatus>("get_local_tools_status")
-        : {
-            revision: 0,
-            phase: "unavailable",
-            cliInstalled: false,
-            cliTested: false,
-            skillInstalled: false,
-            reason: null,
-          },
-    watch: async (listener) =>
-      hasShell()
-        ? listen<LocalToolsStatus>("local-tools:changed", (event) => listener(event.payload))
-        : () => {},
-  },
+  localTools: desktopLocalTools,
 }
