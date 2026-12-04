@@ -166,6 +166,10 @@ export class CloudProjectDraft {
         return [
           {
             ...previous,
+            ...(next?.sessionCountStatus && {
+              sessionCount: next.sessionCount,
+              sessionCountStatus: next.sessionCountStatus,
+            }),
             captureSupported: false,
             discoveryStale: true,
             previouslyEligible: true,
@@ -178,7 +182,9 @@ export class CloudProjectDraft {
         incompleteRead
           ? {
               ...next,
-              sessionCount: previous.sessionCount ?? next.sessionCount,
+              sessionCount: next.sessionCountStatus
+                ? next.sessionCount
+                : (previous.sessionCount ?? next.sessionCount),
               worktreeCount: Math.max(previous.worktreeCount, next.worktreeCount),
               ...((previous.cloneCount !== undefined || next.cloneCount !== undefined) && {
                 cloneCount: Math.max(previous.cloneCount ?? 0, next.cloneCount ?? 0),

@@ -55,6 +55,8 @@ export interface CloudProjectGroup {
   path: string
   memberPaths: readonly string[]
   sessionCount: number | null
+  /** Whether onboarding verified the indexed total for the current scan. */
+  sessionCountStatus?: "checking" | "last-checked" | "unavailable" | "verified"
   worktreeCount: number
   cloneCount?: number
   canOpen?: boolean
@@ -201,6 +203,8 @@ interface CloudProjectDiscovery {
   sourceRoots: CloudSourceSelection[]
   nextCursor: CloudProjectCursor | null
   partial: boolean
+  /** The native index page is complete even if provider discovery is pending. */
+  indexedCountsComplete?: boolean
   /** Desktop finished some folder lookups and deferred the rest on this page. */
   retrySamePage?: boolean
   /** The native scan saved a later position for the next call. */
@@ -430,6 +434,10 @@ export interface CloudOngoingPort {
     after: CloudProjectCursor | null,
   ): Promise<CloudProjectDiscovery>
   previewGroups?(binding: CloudDestinationBinding): Promise<CloudProjectDiscovery>
+  indexedGroups?(
+    binding: CloudDestinationBinding,
+    after: CloudProjectCursor | null,
+  ): Promise<CloudProjectDiscovery>
   openProjectFolder?(binding: CloudDestinationBinding, groupId: string): Promise<void>
   status(): Promise<CloudOngoingStatus | null>
   watch(listener: (value: CloudOngoingStatus) => void): Promise<() => void>
@@ -580,6 +588,12 @@ export const desktopCloudPort: CloudPort = {
         preview: true,
       })
     },
+    indexedGroups: (binding, after) =>
+      invoke<CloudProjectDiscovery>("cloud_project_groups", {
+        binding,
+        after,
+        indexedOnly: true,
+      }),
     openProjectFolder: (binding, groupId) =>
       cloudOngoingCommand<void>("cloud_open_project_folder", { binding, groupId }),
     status: async () =>

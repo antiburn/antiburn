@@ -22,6 +22,7 @@ use antiburn_local::platform::process::{
     bounded_headless_output_with_stdin_and_policy,
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
 use std::{
     borrow::Cow,
@@ -102,6 +103,7 @@ struct CachedEvidence {
 pub(super) struct Cache {
     evidence: BTreeMap<String, CachedEvidence>,
     listing_progress: Option<ListingProgress>,
+    indexed_listing_progress: Option<ListingProgress>,
     provider_progress: Option<ProviderProgress>,
     root_scan: Option<(ListingAuthority, u64, RootInventory)>,
     // Keep the last complete alias inventory while Settings refreshes the same scope.
@@ -290,6 +292,8 @@ pub(crate) struct Discovery {
     groups: Vec<Group>,
     source_roots: Vec<SourceSelection>,
     next_cursor: Option<Cursor>,
+    /// All indexed folders on this page were grouped or excluded.
+    indexed_counts_complete: bool,
     /// An inspection failed or exceeded a supported source, selection, or origin bound.
     partial: bool,
     /// Retry this cursor to continue discovery under the same folder policy.
@@ -1763,6 +1767,7 @@ struct ProviderProgress {
     headers: Option<PendingHeaders>,
     key: [u8; 32],
     policy_generation: u64,
+    indexed_groups_key: [u8; 32],
     first: usize,
     pending: VecDeque<(usize, ProjectRootScan)>,
     groups: BTreeMap<(String, bool, String), Group>,
@@ -1975,6 +1980,7 @@ impl ProjectRootScan {
 struct ListingWindow<'a> {
     deadline: tokio::time::Instant,
     now: &'a dyn Fn() -> tokio::time::Instant,
+    indexed_only: bool,
 }
 
 impl ListingWindow<'_> {
@@ -1982,6 +1988,7 @@ impl ListingWindow<'_> {
         Self {
             deadline,
             now: &tokio::time::Instant::now,
+            indexed_only: false,
         }
     }
 }
@@ -2028,6 +2035,7 @@ fn discover_project_preview(
         groups: Vec::new(),
         source_roots: Vec::new(),
         next_cursor: None,
+        indexed_counts_complete: false,
         partial: false,
         retry_same_page: false,
         scan_advanced: false,
@@ -2172,8 +2180,13 @@ fn discover_projects(
     };
     let within_budget = || (window.now)() < window.deadline;
     let scanning = || current() && within_budget();
-    let (saved, mut roots, saved_partial) = project_listing_sources(store, binding, known.0)?;
+    let (saved, mut roots, saved_partial) = if window.indexed_only {
+        (Draft::default(), Vec::new(), false)
+    } else {
+        project_listing_sources(store, binding, known.0)?
+    };
     let mut partial = known.1 || saved_partial;
+    let mut indexed_counts_complete = true;
     let mut suggestions = store
         .cloud_project_suggestions_page(after, PROJECT_PAGE_SIZE)
         .map_err(|_| "Could not read cached project metadata.")?;
@@ -2227,6 +2240,7 @@ fn discover_projects(
             continue;
         }
         let mut context = lookups.context(&suggestion.environment, &suggestion.cwd);
+        indexed_counts_complete &= !context.inspection_incomplete;
         if suggestion.environment == "native"
             && SessionFolderPaths::is_hidden(Path::new(&context.main))
         {
@@ -2235,7 +2249,6 @@ fn discover_projects(
         if suggestion.environment == "native" {
             suggested_native_paths.push(suggestion.cwd.clone());
         }
-        partial |= context.inspection_incomplete;
         if suggestion.environment == "native"
             && !context.retain_allowed_folders(|folder| path_allowed("native", folder))
         {
@@ -2247,6 +2260,18 @@ fn discover_projects(
         }
         add_suggestion(&mut groups, suggestion, &context, &recent_cwds);
     }
+    partial |= !indexed_counts_complete;
+    let indexed_groups_key: [u8; 32] = Sha256::digest(
+        serde_json::to_vec(&(
+            indexed_counts_complete,
+            groups
+                .iter()
+                .map(|(key, group)| (key, group, group.activity_epoch, &group.checkout_roots))
+                .collect::<Vec<_>>(),
+        ))
+        .map_err(|_| "Could not check indexed folder groups.")?,
+    )
+    .into();
     let cached_opencode_ids = if scanning()
         && roots
             .iter()
@@ -2265,6 +2290,7 @@ fn discover_projects(
     if let Some(saved) = cache.provider_progress.take()
         && saved.key == progress_key
         && saved.policy_generation == policy.generation
+        && saved.indexed_groups_key == indexed_groups_key
     {
         resumed = true;
         headers = saved.headers;
@@ -2560,6 +2586,7 @@ fn discover_projects(
             groups: Vec::new(),
             source_roots: Vec::new(),
             next_cursor: None,
+            indexed_counts_complete: false,
             partial: true,
             retry_same_page: false,
             scan_advanced: false,
@@ -2570,6 +2597,7 @@ fn discover_projects(
             headers,
             key: progress_key,
             policy_generation: policy.generation,
+            indexed_groups_key,
             first: scans.first,
             pending: scans.pending,
             groups: groups.clone(),
@@ -2596,6 +2624,7 @@ fn discover_projects(
             .filter_map(|(root, qualified)| qualified.then_some(root))
             .collect(),
         next_cursor,
+        indexed_counts_complete,
         partial: partial || deferred_evidence,
         retry_same_page: cache.provider_progress.is_some() || retry_same_page,
         scan_advanced: (cache.provider_progress.is_some() && scan_advanced) || retry_same_page,
@@ -2723,6 +2752,7 @@ pub(crate) async fn cloud_project_groups(
     binding: DestinationBinding,
     after: Option<Cursor>,
     preview: Option<bool>,
+    indexed_only: Option<bool>,
 ) -> Result<Discovery, String> {
     let controller = app.state::<Controller>();
     let work = controller.project_listing.clone();
@@ -2730,6 +2760,7 @@ pub(crate) async fn cloud_project_groups(
     let sync_generation = controller.sync.generation.load(Ordering::Acquire);
     let later_page = after.is_some();
     let onboarding = window.label() == "onboarding";
+    let indexed_only = onboarding && indexed_only == Some(true);
     let preview = preview == Some(true) && !later_page;
     work.run(move || {
         let controller = app.state::<Controller>();
@@ -2764,17 +2795,38 @@ pub(crate) async fn cloud_project_groups(
             .project_listing_cache
             .lock()
             .map_err(|_| "Project discovery is unavailable.")?;
-        let discovery = list_project_roots_and_groups(
-            &store,
-            &mut cache,
-            &authority,
-            sync_generation,
-            after.as_ref(),
-            preview,
-            antiburn_local::discovery::home_dir().as_deref(),
-            antiburn_local::discovery::agents::opencode::native_database_paths(),
-            &current,
-        )?;
+        let discovery = if indexed_only {
+            let mut indexed_cache = Cache {
+                listing_progress: cache.indexed_listing_progress.take(),
+                ..Cache::default()
+            };
+            let result = discover_projects(
+                &store,
+                &mut indexed_cache,
+                (&authority, sync_generation),
+                after.as_ref(),
+                (Vec::new(), false),
+                &current,
+                ListingWindow {
+                    indexed_only: true,
+                    ..ListingWindow::new(tokio::time::Instant::now() + PROJECT_LISTING_BUDGET)
+                },
+            );
+            cache.indexed_listing_progress = indexed_cache.listing_progress;
+            result?
+        } else {
+            list_project_roots_and_groups(
+                &store,
+                &mut cache,
+                &authority,
+                sync_generation,
+                after.as_ref(),
+                preview,
+                antiburn_local::discovery::home_dir().as_deref(),
+                antiburn_local::discovery::agents::opencode::native_database_paths(),
+                &current,
+            )?
+        };
         let active = controller
             .project_listing_authority
             .lock()
@@ -2790,7 +2842,7 @@ pub(crate) async fn cloud_project_groups(
             return Err("Cloud folder settings changed.".into());
         }
         let mut discovery = discovery;
-        if onboarding {
+        if onboarding && !indexed_only {
             let mut locations = controller
                 .onboarding_locations
                 .lock()

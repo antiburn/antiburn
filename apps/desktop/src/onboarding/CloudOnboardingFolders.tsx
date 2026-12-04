@@ -82,8 +82,10 @@ export function CloudProjectFolderSummary({
     syncFound !== undefined
       ? folderSessionsFoundLabel(syncFound)
       : group.sessionCount == null
-        ? "Checking sessions…"
-        : `${group.sessionCount} ${group.sessionCount === 1 ? "session" : "sessions"}`
+        ? group.sessionCountStatus === "unavailable"
+          ? "Session count unavailable"
+          : "Checking sessions…"
+        : `${group.sessionCount} ${group.sessionCount === 1 ? "session" : "sessions"}${group.sessionCountStatus === "last-checked" ? " (last checked)" : ""}`
   const worktreeLabel =
     group.groupingComplete !== false && group.worktreeCount > 0
       ? `${group.worktreeCount} ${group.worktreeCount === 1 ? "worktree" : "worktrees"}`

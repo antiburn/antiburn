@@ -295,7 +295,14 @@ export function CloudOnboarding({
     projects.partial &&
     selectableGroups.every((group) => savedDestinations.has(group.id))
   const folderInventoryPaused = session.folderInventoryPaused
-  const canCheckForMoreFolders = folderInventoryPaused && !folderDiscoveryFailed
+  const canCheckForMoreFolders =
+    !folderDiscoveryFailed &&
+    (folderInventoryPaused ||
+      !!projects?.groups.some(
+        (group) =>
+          group.sessionCountStatus === "unavailable" ||
+          (projects.refreshError && group.sessionCountStatus === "last-checked"),
+      ))
   const folderUploadCheckFailed =
     projects?.loaded &&
     !projects.loading &&

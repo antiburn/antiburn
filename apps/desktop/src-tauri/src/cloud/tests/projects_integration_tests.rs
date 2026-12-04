@@ -155,6 +155,7 @@ fn project_discovery_checks_indexed_codex_ids_before_other_provider_work() {
         ListingWindow {
             deadline,
             now: &now,
+            indexed_only: false,
         },
     )
     .unwrap();
@@ -1516,6 +1517,7 @@ fn project_discovery_restarts_at_the_first_page_when_folder_access_changes_durin
         ListingWindow {
             deadline: tokio::time::Instant::now() + Duration::from_secs(60),
             now: &now,
+            indexed_only: false,
         },
     )
     .unwrap();
@@ -2262,17 +2264,48 @@ fn an_empty_first_root_consumed_at_the_deadline_continues_to_a_healthy_root() {
         ListingWindow {
             deadline,
             now: &now,
+            indexed_only: false,
         },
     )
     .unwrap();
     assert!(first.partial && first.retry_same_page && first.scan_advanced);
+    assert!(first.indexed_counts_complete);
     assert_eq!(fixture.cache.provider_progress.as_ref().unwrap().first, 1);
+    fixture
+        .store
+        .lock()
+        .execute(
+            "INSERT INTO session(environment_key,agent,session_id,source_kind,source_label,cwd,
+              first_seen_at,last_seen_at,updated_at_epoch)
+             VALUES('native','pi','synthetic','file','synthetic',?1,'synthetic','synthetic',1)",
+            [&fixture.project],
+        )
+        .unwrap();
+    let indexed = discover_projects(
+        &fixture.store,
+        &mut Cache::default(),
+        (&authority, 0),
+        None,
+        (roots.clone(), false),
+        &|| true,
+        ListingWindow {
+            indexed_only: true,
+            ..ListingWindow::new(tokio::time::Instant::now() + PROJECT_LISTING_BUDGET)
+        },
+    )
+    .unwrap();
+    assert!(indexed.indexed_counts_complete);
+    assert!(indexed.source_roots.is_empty());
+    assert_eq!(indexed.groups.len(), 1);
+    assert_eq!(indexed.groups[0].session_count, 1);
+    assert!(!indexed.groups[0].capture_supported);
     let next = fixture.discover(roots);
     assert!(!next.retry_same_page);
+    assert!(next.indexed_counts_complete);
     assert!(
         next.groups
             .iter()
-            .any(|g| g.capture_supported && g.path == fixture.project)
+            .any(|g| g.capture_supported && g.path == fixture.project && g.session_count == 1)
     );
 }
 
@@ -2312,6 +2345,7 @@ fn provider_deadline_retains_git_progress_for_the_same_listing_page() {
             ListingWindow {
                 deadline,
                 now: &now,
+                indexed_only: false,
             },
         )
         .unwrap()

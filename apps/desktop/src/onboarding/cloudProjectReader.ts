@@ -2,6 +2,7 @@ import type {
   CloudDestinationBinding,
   CloudPort,
   CloudProjectCursor,
+  CloudProjectGroup,
   CloudWorkspace,
 } from "../lib/cloud"
 import { traceEvent } from "../lib/perfTrace"
@@ -61,6 +62,14 @@ interface ProjectReaderObserver extends ProjectScopeObserver {
   ) => void
 }
 
+interface IndexedReadProgress {
+  scope: string
+  policy: string | undefined
+  cursor: CloudProjectCursor | null
+  counts: Map<string, number>
+  visited: Set<string>
+}
+
 /** Avoid requesting the same folder page twice when a view stops waiting for IPC. */
 class FolderPageRequests {
   pending: Promise<void> | undefined
@@ -96,6 +105,10 @@ export class CloudProjectReader {
   private readonly observer: ProjectReaderObserver
   private automaticCursor: CloudProjectCursor | null | undefined
   private interruptedWriteScope: string | undefined
+  private verifiedCounts:
+    { scope: string; policy: string | undefined; counts: Map<string, number> } | undefined
+  private indexedCountsFresh = false
+  private indexedReadProgress: IndexedReadProgress | undefined
 
   constructor(port: CloudPort, observer: ProjectReaderObserver) {
     this.port = port
@@ -161,9 +174,63 @@ export class CloudProjectReader {
     )
   }
 
-  /** Keep the last counts while reading. Show available counts when checking pauses. */
+  /** The native onboarding port supports verified totals and a count-only continuation. */
+  private get usesIndexedCounts() {
+    return !this.observer.automaticPaging && !!this.port.ongoing?.indexedGroups
+  }
+
+  /** Only a complete, account-bound scan supplies verified onboarding totals. */
   viewProjects(pages: ProjectPages, provisional: boolean, paused: boolean) {
     let groups = projectViewGroups(pages.groups, pages.sources)
+    const hasMore =
+      !provisional && (this.hasUnreadAutomaticPages || nextProjectCursor(pages) !== undefined)
+    if (this.usesIndexedCounts) {
+      const binding = projectBinding(this.observer.getSnapshot().cloud, false)
+      const scope = binding && !provisional ? this.scopeKey(binding) : undefined
+      const policy = pages.pages.values().next().value?.policyGeneration ?? undefined
+      const complete =
+        scope !== undefined &&
+        pages.pages.size > 0 &&
+        pages.next === null &&
+        [...pages.pages.values()].every((page) => page.indexedCountsComplete === true)
+      if (complete) {
+        this.verifiedCounts = {
+          scope,
+          policy,
+          counts: new Map(
+            pages.groups
+              .filter((group) => !group.discoveryStale)
+              .map((group) => [group.id, group.sessionCount]),
+          ),
+        }
+        this.indexedCountsFresh = true
+      }
+      const known = this.verifiedCounts
+      const verified =
+        known && scope === known.scope && (policy === undefined || policy === known.policy)
+          ? known.counts
+          : undefined
+      return {
+        hasMore,
+        groups: groups.map((group): CloudProjectGroup => {
+          const sessionCount =
+            verified?.get(group.id) ??
+            (verified && this.indexedCountsFresh && !group.discoveryStale ? 0 : null)
+          return {
+            ...group,
+            sessionCount,
+            sessionCountStatus:
+              sessionCount !== null
+                ? this.indexedCountsFresh
+                  ? "verified"
+                  : "last-checked"
+                : paused
+                  ? "unavailable"
+                  : "checking",
+          }
+        }),
+      }
+    }
     const awaitingFirstPage = pages.pages.size === 0
     if ((awaitingFirstPage || this.hasUnreadAutomaticPages) && !paused) {
       const counts = new Map(
@@ -177,8 +244,6 @@ export class CloudProjectReader {
         return { ...group, sessionCount: counts.get(group.id) ?? count }
       })
     }
-    const hasMore =
-      !provisional && (this.hasUnreadAutomaticPages || nextProjectCursor(pages) !== undefined)
     return { groups, hasMore }
   }
 
@@ -192,6 +257,9 @@ export class CloudProjectReader {
   /** Drop the former account's cached pages, including for other surfaces. */
   forgetCachedPages() {
     projectPagesByPort.delete(this.port)
+    this.verifiedCounts = undefined
+    this.indexedCountsFresh = false
+    this.indexedReadProgress = undefined
   }
 
   /** Keep displayed pages when a visibility change or sign-out interrupts a read. */
@@ -246,7 +314,8 @@ export class CloudProjectReader {
   retryScope() {
     if (this.hasRead && this.scopeRead) return this.scopeRead
     if (this.hasRead) this.suspend()
-    return this.load(false, true)
+    const resume = this.usesIndexedCounts && this.nextCursor !== undefined && this.canUseChoices
+    return this.load(resume, true)
   }
 
   /** Keep one focus-triggered recheck until the failed page releases the worker. */
@@ -278,7 +347,11 @@ export class CloudProjectReader {
   load(more: boolean, retryInBackground: boolean) {
     if (this.hasRead) return Promise.resolve()
     this.failedPendingPage = undefined
-    if (!more) this.automaticCursor = undefined
+    if (!more) {
+      this.automaticCursor = undefined
+      this.indexedCountsFresh = false
+      this.indexedReadProgress = undefined
+    }
     const read = this.readProjectPages(more, retryInBackground, ++this.generation)
     this.pagesRead = read
     if (!more) this.scopeRead = read
@@ -315,6 +388,63 @@ export class CloudProjectReader {
     }
   }
 
+  /** Read index-only pages when provider work holds the ordinary folder cursor. */
+  private async readIndexedCounts(
+    binding: CloudDestinationBinding,
+    scope: string,
+    policy: string | undefined,
+    signal: AbortSignal,
+    advanced: () => void,
+  ) {
+    const read = this.port.ongoing?.indexedGroups
+    if (!read || this.observer.automaticPaging) return
+    const previous = this.indexedReadProgress
+    const progress =
+      previous?.scope === scope && previous.policy === policy
+        ? previous
+        : {
+            scope,
+            policy,
+            cursor: null,
+            counts: new Map<string, number>(),
+            visited: new Set<string>(),
+          }
+    this.indexedReadProgress = progress
+    for (;;) {
+      const cursor = progress.cursor
+      const key = JSON.stringify(cursor)
+      const page = await this.folderLane.request(() => read(binding, cursor), signal)
+      signal.throwIfAborted()
+      if (page.policyGeneration !== policy) {
+        this.indexedReadProgress = undefined
+        this.verifiedCounts = undefined
+        return
+      }
+      if (!page.indexedCountsComplete) {
+        if (page.retrySamePage && page.scanAdvanced) {
+          advanced()
+          continue
+        }
+        return
+      }
+      const next = page.nextCursor
+      progress.visited.add(key)
+      if (next !== null && progress.visited.has(JSON.stringify(next))) {
+        this.indexedReadProgress = undefined
+        throw new Error(folderReadError)
+      }
+      for (const group of page.groups) {
+        progress.counts.set(group.id, (progress.counts.get(group.id) ?? 0) + group.sessionCount)
+      }
+      progress.cursor = next
+      if (next === null) break
+      advanced()
+    }
+    this.indexedReadProgress = undefined
+    this.verifiedCounts = { scope, policy, counts: progress.counts }
+    this.indexedCountsFresh = true
+  }
+
   /** Keep pagination disabled until a dispatched folder request releases the worker. */
   private pendingPaging(hasMore: boolean) {
     const pending = hasMore ? this.folderLane.pending : undefined
@@ -349,13 +479,21 @@ export class CloudProjectReader {
     if (
       !observer.isActive() ||
       !observer.isVisible() ||
-      (more && (next === undefined || this.folderLane.pending || !this.canUseChoices))
+      (more &&
+        (next === undefined ||
+          (!this.usesIndexedCounts && this.folderLane.pending) ||
+          !this.canUseChoices))
     )
       return
     if (!port || !binding) return
     const remaining = listingDeadline - performance.now()
     if (remaining <= 0) {
-      if (existing) observer.publishProjects({ ...existing, refreshError: folderReadError })
+      const pages = observer.getPages()
+      if (pages && this.usesIndexedCounts) {
+        observer.publishGroups(pages, existing?.workspaces, "paused")
+      }
+      const projects = observer.getSnapshot().projects
+      if (projects) observer.publishProjects({ ...projects, refreshError: folderReadError })
       return
     }
     const usableChoices = this.canUseChoices
@@ -485,6 +623,9 @@ export class CloudProjectReader {
         // A new policy can exclude a folder on any earlier page, even when its cursor still matches.
         cursor = null
         this.automaticCursor = undefined
+        this.verifiedCounts = undefined
+        this.indexedCountsFresh = false
+        this.indexedReadProgress = undefined
         latest = startProjectScan(latest ?? previous)
         if (current()) publish(latest, "refreshing")
         if (attempt > 0) throw new Error(folderReadError)
@@ -598,6 +739,18 @@ export class CloudProjectReader {
           throw result.error
         await requestPage(signal)
       }
+      if (current() && retrySamePage && !this.indexedCountsFresh && latest) {
+        const policy = latest.pages.values().next().value?.policyGeneration ?? undefined
+        try {
+          await this.readIndexedCounts(binding, scopeKey, policy, signal, () => {
+            idleDeadline = performance.now() + folderReadTimeout
+          })
+          if (current() && this.indexedCountsFresh) publish(latest, "paging")
+        } catch {
+          signal.throwIfAborted()
+          traceEvent("cloud.indexed_session_count_failed")
+        }
+      }
       for (
         let batch = 0;
         (batch < nativeContinuationLimit || scanAdvanced) && nativeCanContinue() && current();
@@ -606,7 +759,19 @@ export class CloudProjectReader {
         await requestPage(signal)
       }
       if (current() && latest) {
-        publish(latest, this.automaticPaging && retrySamePage ? "paused" : "settled")
+        const indexIncomplete =
+          this.usesIndexedCounts &&
+          !this.indexedCountsFresh &&
+          latest.next === null &&
+          [...latest.pages.values()].some((page) => !page.indexedCountsComplete)
+        publish(
+          latest,
+          (this.automaticPaging && retrySamePage) || indexIncomplete ? "paused" : "settled",
+        )
+        if (indexIncomplete && !retrySamePage) {
+          const projects = observer.getSnapshot().projects!
+          observer.publishProjects({ ...projects, refreshError: folderReadError })
+        }
         return { retrySamePage }
       }
     } catch (error) {
