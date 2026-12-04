@@ -45,7 +45,8 @@ fn retry_preparation(fixture: &mut Fixture, entry: &QueueEntry) {
             &fixture.policy,
             &|| true,
         )
-        .unwrap(),
+        .unwrap()
+        .capture_ids,
         BTreeSet::from([entry.identity.capture_id.clone()])
     );
     assert_eq!(
@@ -156,7 +157,7 @@ fn reserved_preparation_denial_defers_only_the_denied_destination() {
     )
     .unwrap();
     assert_eq!(
-        scheduled,
+        scheduled.capture_ids,
         BTreeSet::from([
             first.identity.capture_id.clone(),
             second.identity.capture_id.clone()

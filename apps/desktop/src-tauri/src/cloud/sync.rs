@@ -21,13 +21,16 @@ use crate::store::{
         },
     },
 };
-use antiburn_cloud_capture::{CaptureState, QueueEntry, Transport as _};
+use antiburn_cloud_capture::{
+    CaptureSourceKind, CaptureState, Error as CaptureError, QueueEntry, Transport as _,
+};
 #[cfg(all(test, unix))]
 use antiburn_cloud_capture::{Limits, MetadataSections, discover_claude, discover_opencode};
+use antiburn_local::discovery::agents::codex::CodexThreadState;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    path::{Path, PathBuf},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -49,6 +52,7 @@ mod project_directories;
 mod repository_capture;
 mod repository_policy;
 mod runtime_progress;
+mod saved_captures;
 mod scheduler_tick;
 mod status_query;
 mod transfer_progress;
@@ -65,10 +69,14 @@ use discovery::{discover_policy, discover_policy_page, discover_root};
 pub(super) use discovery::{discover_root_page, metadata_limits, source_observation};
 use folder_move::{verify_project_move, verify_project_move_to_new_policy};
 use preparation_recovery::{
-    SavedRetry, empty_preparation, entry_for_job, finish_empty_recovery, retry_saved_jobs,
-    saved_retry,
+    SavedRetries, SavedRetry, empty_preparation, entry_for_job, finish_empty_recovery,
+    retry_saved_jobs, saved_retry,
 };
 use project_directories::{exact_project_directories, validate_project_directories};
+use saved_captures::{
+    check_job_codex_state, check_saved_codex_eligibility, read_upload_codex_thread, restore_jobs,
+    saved_job_paths_allowed, waiting_project_directories,
+};
 pub(super) use scheduler_tick::start;
 use transfer_progress::{Progress, UploadTransfer, saved_transfer_progress};
 
@@ -261,6 +269,8 @@ struct Runner {
     route_denied_until: Option<Instant>,
     /// Bound retries of saved requests without delaying unrelated captures.
     retry_deadlines: BTreeMap<String, (Instant, upload::Failure)>,
+    codex_state_waits: BTreeMap<String, Instant>,
+    codex_discard_retries: BTreeMap<String, Instant>,
     /// A successful capability lookup did not advertise this saved job's format.
     unsupported_saved_uploads: BTreeSet<String>,
     /// Rejections of both the saved request and its recovery. Stop probing a
@@ -868,11 +878,14 @@ impl Runner {
     /// Return the current backfill progress without treating Retry as a new scan.
     fn retry_status(
         &mut self,
-        saved: &BTreeSet<String>,
+        saved: &SavedRetries,
         grant_id: &str,
         read_status: impl FnOnce(State, Option<&mut Self>) -> Result<Status, String>,
     ) -> Result<Status, String> {
-        let state = self.retry(saved);
+        for source in &saved.excluded_sources {
+            self.observe_codex_exclusion(source);
+        }
+        let state = self.retry(&saved.capture_ids);
         let status = read_status(state, Some(self))?;
         Ok(self.backfill_status(status, Some(grant_id)))
     }
@@ -907,6 +920,9 @@ impl Runner {
         is_empty_preparation: bool,
         state: State,
     ) -> bool {
+        if job.state.codex_held() {
+            return false;
+        }
         if job.state.recovering_preparation() {
             return (job.state != JobState::CancellingPreparation || state != State::RouteDenied)
                 && saved_retry(job, entry, is_empty_preparation).is_some();
@@ -1157,7 +1173,7 @@ impl Runner {
             // The saved switch stops the scan before receipt or auth work runs.
             self.release_waiting_inventory();
         }
-        let entries = host
+        let mut entries = host
             .spool()?
             .entries()
             .map_err(|_| "Could not read saved captures.")?;
@@ -1179,6 +1195,10 @@ impl Runner {
                     .acknowledge_accepted(&entry.identity)
                     .map_err(|_| "Could not acknowledge accepted capture state.")?;
             }
+        }
+        // A saved exclusion belongs to the spool, even after an account switch.
+        if self.discard_excluded_codex(store, host.spool()?, &mut entries) {
+            host.close_spool();
         }
         let account_is_current = account_current();
         if !account_is_current || !current() {
@@ -1349,6 +1369,9 @@ impl Runner {
             if !current() {
                 return Ok(());
             }
+            if job.state.codex_held() {
+                continue;
+            }
             let entry = entries.iter().find(|entry| entry.identity == job.identity);
             let next = if entry.is_none()
                 && !job.state.recovering_preparation()
@@ -1394,6 +1417,8 @@ impl Runner {
             );
         }
         self.retry_deadlines
+            .retain(|id, _| jobs.iter().any(|job| &job.identity.capture_id == id));
+        self.codex_state_waits
             .retain(|id, _| jobs.iter().any(|job| &job.identity.capture_id == id));
         self.unsupported_saved_uploads
             .retain(|id| jobs.iter().any(|job| &job.identity.capture_id == id));
@@ -1443,7 +1468,8 @@ impl Runner {
                     )
                     && (entry.state != CaptureState::AwaitingIntegrity || can_poll_integrity)
                     && jobs.iter().any(|job| {
-                        !job.state.recovering_preparation()
+                        !job.state.codex_held()
+                            && !job.state.recovering_preparation()
                             && job.state != JobState::Interrupted
                             && self.can_probe_saved_upload(&job.identity.capture_id, now_instant)
                             && job.identity == entry.identity
@@ -1493,6 +1519,13 @@ impl Runner {
                 );
                 self.state = State::Fenced;
                 return Ok(());
+            }
+            let eligibility = check_saved_codex_eligibility(store, host.spool()?, &policy, job);
+            if !current() {
+                return Ok(());
+            }
+            if let Err(error) = eligibility {
+                return self.hold_saved_codex(store, job, error);
             }
             let origin = job
                 .resource_origin
@@ -1561,9 +1594,11 @@ impl Runner {
                     .remove(&job.identity.capture_id);
             }
             let source_authority = || repository_capture::saved_job_origin_current(job);
+            let codex_state = || check_job_codex_state(store, &policy, job);
             let mut transport =
                 upload::HttpTransport::new(engine, account_current, current, origin, None)
                     .with_source_authority(&source_authority)
+                    .with_codex_state(&codex_state)
                     .with_membership_generation(job.membership_generation.as_deref());
             let started = Instant::now();
             let mut result = host.spool()?.resume_step(&entry.identity, &mut transport);
@@ -1571,6 +1606,9 @@ impl Runner {
                 // Keep the saved job resumable when local admission closes.
                 self.state = State::Paused;
                 return Ok(());
+            }
+            if let Some(error) = transport.codex_failure.take() {
+                return self.hold_saved_codex(store, job, error);
             }
             let saved_replay_attempts = self
                 .conflict_finalization_replays
@@ -1602,6 +1640,12 @@ impl Runner {
                 && replay_attempts < FINALIZATION_PROBE_LIMIT
             {
                 let replay = transport.replay_saved_finalization(reservation, manifest, plan);
+                if let Some(error) = transport.codex_failure.take() {
+                    if current() {
+                        self.hold_saved_codex(store, job, error)?;
+                    }
+                    return Ok(());
+                }
                 if let Some(progress) = &mut self.backfill_progress {
                     progress.record_decision(if replay.is_ok() {
                         "conflict_finalize_replay_submitted"
@@ -1663,6 +1707,14 @@ impl Runner {
                         .map_err(antiburn_cloud_capture::Error::Transport),
                     _ => Err(antiburn_cloud_capture::Error::CorruptSpool),
                 };
+                if let Some(error) = transport.codex_failure.take() {
+                    self.finalization_submissions
+                        .remove(&entry.identity.capture_id);
+                    if current() {
+                        self.hold_saved_codex(store, job, error)?;
+                    }
+                    return Ok(());
+                }
                 tracing::info!(
                     event = "cloud_saved_finalization_replayed",
                     succeeded = replay.is_ok(),
@@ -1713,6 +1765,7 @@ impl Runner {
                 return Ok(());
             }
             if result.is_ok() {
+                self.codex_state_waits.remove(&job.identity.capture_id);
                 self.observe_backfill_problem(&job.identity.source_id, None);
                 self.conflict_attempts.remove(&job.identity.capture_id);
                 self.retry_deadlines.remove(&job.identity.capture_id);
@@ -1829,6 +1882,7 @@ impl Runner {
             if !job.allowed(&policy)
                 && job.state != JobState::Fenced
                 && !job.state.recovering_preparation()
+                && !job.state.codex_held()
             {
                 store
                     .set_cloud_sync_job_state(job, JobState::Fenced)
@@ -1839,26 +1893,24 @@ impl Runner {
         }
         // Reopen one due job directly. A filtered or incomplete discovery page
         // cannot prove that its saved source has moved or disappeared.
-        if let Some(job) = jobs.iter().find(|job| waiting_is_due(job)) {
+        if let Some(job) = jobs.iter().find(|job| {
+            waiting_is_due(job)
+                && self.can_probe_saved_upload(&job.identity.capture_id, Instant::now())
+        }) {
             if !current() {
                 return Ok(());
             }
-            let candidate = reopen_waiting_source(&policy, job, &mut self.waiting_inventory);
+            let candidate = check_job_codex_state(store, &policy, job)
+                .and_then(|()| reopen_waiting_source(&policy, job, &mut self.waiting_inventory));
             if !current() {
                 return Ok(());
             }
+            self.candidates
+                .retain(|selection| selection.candidate.source_id() != job.identity.source_id);
             match candidate {
-                Ok(None) => {
-                    self.candidates.retain(|selection| {
-                        selection.candidate.source_id() != job.identity.source_id
-                    });
-                    self.continue_discovery = true;
-                }
+                Ok(None) => self.continue_discovery = true,
                 Ok(Some(candidate)) => {
                     self.waiting_inventory = None;
-                    self.candidates.retain(|selection| {
-                        selection.candidate.source_id() != candidate.source_id()
-                    });
                     self.candidates.push_front(Selection {
                         candidate,
                         scope: job.source_scope_id.clone(),
@@ -1867,6 +1919,14 @@ impl Runner {
                         observation: job.observation_key.clone(),
                         folder_group_id: None,
                     });
+                }
+                Err(
+                    error @ (CaptureError::SourceExcluded
+                    | CaptureError::Busy
+                    | CaptureError::CodexStatePending
+                    | CaptureError::EligibilityUnverified),
+                ) => {
+                    return self.hold_saved_codex(store, job, error);
                 }
                 Err(_) => {
                     self.waiting_inventory = None;
@@ -1883,6 +1943,7 @@ impl Runner {
             }
         }
         let mut capabilities_for_turn = None;
+        let mut unavailable_codex_roots = HashSet::new();
         let mut file_refresh_due = false;
         while let Some(selection) = self.candidates.pop_front() {
             if !current() {
@@ -1891,6 +1952,14 @@ impl Runner {
             let saved = jobs
                 .iter()
                 .find(|job| job.identity.source_id == selection.candidate.source_id());
+            if selection.candidate.source_kind() == CaptureSourceKind::CodexJsonl
+                && store
+                    .cloud_sync_codex_source_excluded(&policy, selection.candidate.source_id())
+                    .map_err(|_| "Could not check saved Codex exclusions.")?
+            {
+                self.observe_codex_exclusion(selection.candidate.source_id());
+                continue;
+            }
             if let Some(job) = saved
                 && (!job.allowed(&policy)
                     || !matches!(
@@ -1901,7 +1970,8 @@ impl Runner {
                     ))
             {
                 let allowed = job.allowed(&policy);
-                let blocked = job.state.recovering_preparation()
+                let blocked = job.state.codex_held()
+                    || job.state.recovering_preparation()
                     || matches!(job.state, JobState::Interrupted | JobState::Fenced)
                     || self
                         .retry_deadlines
@@ -1973,6 +2043,57 @@ impl Runner {
                 })
             {
                 continue;
+            }
+            if selection.candidate.source_kind() == CaptureSourceKind::CodexJsonl {
+                if waiting.is_some_and(|job| {
+                    !self.can_probe_saved_upload(&job.identity.capture_id, Instant::now())
+                }) {
+                    continue;
+                }
+                let eligibility = if unavailable_codex_roots.contains(&selection.scope) {
+                    Err(CaptureError::Busy)
+                } else {
+                    let state = read_upload_codex_thread(
+                        store,
+                        &policy,
+                        &selection.scope,
+                        selection.candidate.native_session_id(),
+                    );
+                    if state.is_err() {
+                        unavailable_codex_roots.insert(selection.scope.clone());
+                    }
+                    state
+                };
+                match eligibility {
+                    Ok(Some(CodexThreadState::Excluded)) => {
+                        if let Some(job) = saved {
+                            store
+                                .set_cloud_sync_job_state(job, JobState::CodexExcluded)
+                                .map_err(|_| "Could not save Codex capture eligibility.")?;
+                        }
+                        self.observe_codex_exclusion(selection.candidate.source_id());
+                        continue;
+                    }
+                    Err(error) if let Some(job) = waiting => {
+                        self.hold_saved_codex(store, job, error)?;
+                        continue;
+                    }
+                    Ok(Some(CodexThreadState::Unrecorded)) if let Some(job) = waiting => {
+                        self.hold_saved_codex(store, job, CaptureError::CodexStatePending)?;
+                        continue;
+                    }
+                    Err(_) | Ok(Some(CodexThreadState::Unrecorded)) => {
+                        self.observe_backfill_problem(
+                            selection.candidate.source_id(),
+                            Some(SourceProblem::Blocked),
+                        );
+                        continue;
+                    }
+                    Ok(Some(CodexThreadState::Eligible) | None) => {}
+                }
+                if !current() {
+                    return Ok(());
+                }
             }
             let capabilities = match &mut capabilities_for_turn {
                 Some(capabilities) => capabilities,
@@ -2059,20 +2180,25 @@ impl Runner {
                 )
             };
             let project_selection = antiburn_cloud_capture::ProjectSelection::new(folders);
-            let projects = project_selection
-                .as_ref()
-                .map_err(|_| ())
-                .and_then(|projects| {
-                    projects
-                        .admit_for_routing(&selection.candidate, &limits)
-                        .map_err(|_| ())
-                });
+            let projects = match &project_selection {
+                Ok(projects) => projects.admit_for_routing(&selection.candidate, &limits),
+                Err(_) => Err(CaptureError::InvalidSource),
+            };
             if !current() {
                 self.state = State::Paused;
                 return Ok(());
             }
             let (candidate, recorded_paths) = match (projects, waiting) {
                 (Ok(Some(candidate)), _) => candidate,
+                (Err(CaptureError::SourceExcluded), job) => {
+                    if let Some(job) = job {
+                        store
+                            .set_cloud_sync_job_state(job, JobState::CodexExcluded)
+                            .map_err(|_| "Could not save Codex capture eligibility.")?;
+                    }
+                    self.observe_codex_exclusion(selection.candidate.source_id());
+                    continue;
+                }
                 (_, Some(job)) => {
                     store
                         .set_cloud_sync_job_state(job, JobState::Interrupted)
@@ -2314,6 +2440,7 @@ impl Runner {
             }
             let source = upload::Source::from_candidate(&candidate);
             let source_authority = || repository_capture::saved_job_origin_current(&job);
+            let codex_state = || check_job_codex_state(store, &policy, &job);
             let mut transport = upload::HttpTransport::new(
                 engine,
                 account_current,
@@ -2325,6 +2452,7 @@ impl Runner {
             )
             .with_membership_generation(job.membership_generation.as_deref())
             .with_source_authority(&source_authority)
+            .with_codex_state(&codex_state)
             .with_expected_file_generation(&job.observation_key);
             let result = if retry_reservation {
                 host.spool()?.retry_reservation(
@@ -2391,6 +2519,10 @@ impl Runner {
             if transport.failure == Some(upload::Failure::RouteDenied) {
                 self.defer_route_denial(transport.retry_after);
             }
+            if result.is_ok() {
+                self.codex_state_waits.remove(&job.identity.capture_id);
+            }
+            let codex_failure = transport.codex_failure.take();
             let capacity_refused = matches!(
                 result,
                 Err(antiburn_cloud_capture::Error::Transport(
@@ -2401,11 +2533,17 @@ impl Runner {
                 .spool()?
                 .entries()
                 .map_err(|_| "Could not read interrupted capture state.")?;
-            let state = match saved_entries
-                .iter()
-                .find(|entry| entry.identity == job.identity)
-            {
-                Some(entry)
+            let state = match (
+                codex_failure.as_ref().or(result.as_ref().err()),
+                saved_entries
+                    .iter()
+                    .find(|entry| entry.identity == job.identity),
+            ) {
+                (Some(CaptureError::SourceExcluded), _) => JobState::CodexExcluded,
+                (Some(CaptureError::EligibilityUnverified), _) => {
+                    JobState::CodexEligibilityUnverified
+                }
+                (_, Some(entry))
                     if matches!(
                         entry.state,
                         CaptureState::Queued | CaptureState::AwaitingIntegrity
@@ -2413,8 +2551,12 @@ impl Runner {
                 {
                     JobState::Queued
                 }
-                Some(entry)
-                    if capacity_refused
+                (_, Some(entry))
+                    if (capacity_refused
+                        || matches!(
+                            codex_failure,
+                            Some(CaptureError::Busy | CaptureError::CodexStatePending)
+                        ))
                         && entry.state == CaptureState::Preparing
                         && entry.reservation_id.is_none()
                         && entry.manifest.is_none()
@@ -2424,11 +2566,8 @@ impl Runner {
                 {
                     JobState::WaitingForCapacity
                 }
-                Some(_) => JobState::Interrupted,
-                None if matches!(result, Err(antiburn_cloud_capture::Error::SpoolCapacity)) => {
-                    JobState::WaitingForLocalCapacity
-                }
-                None => JobState::Interrupted,
+                (Some(CaptureError::SpoolCapacity), None) => JobState::WaitingForLocalCapacity,
+                _ => JobState::Interrupted,
             };
             if state == JobState::WaitingForCapacity {
                 if let Some(progress) = &mut self.backfill_progress {
@@ -2437,6 +2576,12 @@ impl Runner {
                 let delay = transport.retry_after.unwrap_or(RESERVATION_RETRY_DELAY);
                 self.next_reservation = Some(Instant::now() + delay);
                 self.candidates.push_front(selection);
+                if matches!(
+                    codex_failure,
+                    Some(CaptureError::Busy | CaptureError::CodexStatePending)
+                ) {
+                    self.state = State::Syncing;
+                }
                 // Round up persisted seconds so a restart cannot shorten the delay.
                 let retry_at = now().saturating_add(delay.as_secs() as i64 + 1);
                 store
@@ -2463,14 +2608,23 @@ impl Runner {
             }
             if result.is_err()
                 && transport.failure.is_none()
-                && state != JobState::WaitingForLocalCapacity
+                && !matches!(
+                    state,
+                    JobState::WaitingForCapacity | JobState::WaitingForLocalCapacity
+                )
             {
                 self.state = State::Interrupted;
             }
-            self.observe_backfill_problem(
-                &job.identity.source_id,
-                (state == JobState::Interrupted).then_some(SourceProblem::Blocked),
-            );
+            if state == JobState::CodexExcluded {
+                self.state = State::Ready;
+                self.observe_codex_exclusion(&job.identity.source_id);
+            } else {
+                self.observe_backfill_problem(
+                    &job.identity.source_id,
+                    (state == JobState::Interrupted || state.codex_held())
+                        .then_some(SourceProblem::Blocked),
+                );
+            }
             tracing::debug!(
                 event = "cloud_sync_capture_decision",
                 backfill = self.backfill_page,
@@ -2482,7 +2636,9 @@ impl Runner {
         }
         self.state = if jobs.iter().any(|job| {
             job.allowed(&policy)
-                && (job.state.recovering_preparation() || job.state == JobState::Interrupted)
+                && (job.state.codex_unverified()
+                    || job.state.recovering_preparation()
+                    || job.state == JobState::Interrupted)
         }) {
             State::Interrupted
         } else if self.unsupported_format
@@ -2505,9 +2661,11 @@ impl Runner {
             || !can_poll_integrity
                 && entries.iter().any(|entry| {
                     entry.state == CaptureState::AwaitingIntegrity
-                        && jobs
-                            .iter()
-                            .any(|job| job.identity == entry.identity && job.allowed(&policy))
+                        && jobs.iter().any(|job| {
+                            !job.state.codex_held()
+                                && job.identity == entry.identity
+                                && job.allowed(&policy)
+                        })
                 })
             || jobs.iter().any(|job| {
                 job.allowed(&policy)
@@ -2524,61 +2682,6 @@ impl Runner {
         self.continue_discovery |= matches!(discovery, DiscoveryRefresh::YieldedDiscoverySlice);
         Ok(())
     }
-}
-
-/// Recover a crash between spool publication and host progress. A preparing
-/// entry remains interrupted; repeating `capture` cannot resume its native reads.
-fn restore_jobs(store: &Store, jobs: &mut [Job], entries: &[QueueEntry]) -> Result<(), String> {
-    for job in jobs {
-        if job.state == JobState::Fenced || job.state.recovering_preparation() {
-            continue;
-        }
-        if let Some(entry) = entries.iter().find(|entry| entry.identity == job.identity) {
-            let state = match entry.state {
-                CaptureState::Preparing if job.state == JobState::WaitingForCapacity => {
-                    JobState::WaitingForCapacity
-                }
-                CaptureState::Preparing => JobState::Interrupted,
-                CaptureState::Queued | CaptureState::AwaitingIntegrity
-                    if job.state == JobState::Interrupted =>
-                {
-                    continue;
-                }
-                CaptureState::Queued | CaptureState::AwaitingIntegrity => JobState::Queued,
-                CaptureState::Accepted | CaptureState::Cancelled => continue,
-            };
-            if state != job.state {
-                store
-                    .set_cloud_sync_job_state(job, state)
-                    .map_err(|_| "Could not restore saved capture progress.")?;
-                job.state = state;
-                if state != JobState::WaitingForCapacity {
-                    job.reservation_retry_at = None;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Retry a waiting capture with the same project directory binding.
-fn waiting_project_directories(job: &Job) -> Vec<PathBuf> {
-    if job.repository_origin.is_some() {
-        vec![PathBuf::from(&job.project_path)]
-    } else {
-        exact_project_directories(job.project_folders.iter().map(String::as_str))
-    }
-}
-
-fn saved_job_paths_allowed(job: &Job, paths: &SessionFolderPaths<'_>) -> bool {
-    let Some(recorded) = job.recorded_project_paths.as_ref() else {
-        return false;
-    };
-    let approved = job.project_folders.iter().map(Path::new);
-    recorded.iter().all(|path| {
-        paths.allows_upload(Path::new(path), approved.clone())
-            && paths.includes_path(Path::new(path))
-    })
 }
 
 fn transport_state<T>(
@@ -2677,6 +2780,9 @@ fn status_for_destination(
         if !job.allowed(&policy) {
             continue;
         }
+        if job.state == JobState::CodexExcluded {
+            continue;
+        }
         let entry = entry_for_job(&entries, job);
         if entry.is_some_and(|entry| entry.identity != job.identity) {
             status.interrupted_count += 1;
@@ -2684,6 +2790,13 @@ fn status_for_destination(
             continue;
         }
         let is_empty = empty_preparation(spool, entry)?;
+        if job.state.codex_unverified() {
+            status.interrupted_count += 1;
+            status.recovery_required_count += 1;
+            status.retry_available |=
+                can_offer_retry && saved_retry(job, entry, is_empty).is_some();
+            continue;
+        }
         pending_upload |= recovery_runner
             .is_some_and(|runner| runner.has_scheduled_upload(job, entry, is_empty, state));
         if recovery_runner
@@ -2730,7 +2843,12 @@ fn status_for_destination(
             | JobState::CancellingPreparation
             | JobState::CancellationConfirmed => status.interrupted_count += 1,
             JobState::Fenced => status.fenced_count += 1,
-            JobState::Accepted | JobState::Suppressed | JobState::Abandoned => {}
+            JobState::Accepted
+            | JobState::Suppressed
+            | JobState::Abandoned
+            | JobState::CodexExcluded
+            | JobState::CodexEligibilityUnverified
+            | JobState::CodexLocalEligibilityUnverified => {}
         }
     }
     if team.is_none() {
@@ -3923,7 +4041,10 @@ async fn change_saved_upload_work(
             if !still_authorized() {
                 return Err("Cloud account changed. Saved work is kept.".into());
             }
-            Ok((emit_status(&app, generation, result), !retried.is_empty()))
+            Ok((
+                emit_status(&app, generation, result),
+                !retried.capture_ids.is_empty(),
+            ))
         })
         .await?;
     if retry_scheduled {

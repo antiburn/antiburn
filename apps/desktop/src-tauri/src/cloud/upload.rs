@@ -5,8 +5,8 @@
 use super::{auth, engine::RequestAuthority};
 use crate::store::cloud_capture::SourceKind;
 use antiburn_cloud_capture::{
-    CaptureIdentity, CaptureManifest, Chunk, ChunkKey, Limits, ServerStatus, Transport,
-    TransportError, UploadPlan,
+    CaptureIdentity, CaptureManifest, Chunk, ChunkKey, Error as CaptureError, Limits, ServerStatus,
+    Transport, TransportError, UploadPlan,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -294,6 +294,8 @@ pub(super) struct HttpTransport<'a, A> {
     membership_generation: Option<String>,
     expected_file_generation: Option<&'a str>,
     source_authority: Option<&'a dyn Fn() -> bool>,
+    codex_state: Option<&'a dyn Fn() -> Result<(), CaptureError>>,
+    pub(super) codex_failure: Option<CaptureError>,
     pub failure: Option<Failure>,
     pub retry_after: Option<Duration>,
     /// Status and renewal both refused the exact frozen binding with a conflict.
@@ -320,6 +322,8 @@ impl<'a, A: RequestAuthority> HttpTransport<'a, A> {
             membership_generation: None,
             expected_file_generation: None,
             source_authority: None,
+            codex_state: None,
+            codex_failure: None,
             failure: None,
             retry_after: None,
             status_renewal_conflict: false,
@@ -343,6 +347,15 @@ impl<'a, A: RequestAuthority> HttpTransport<'a, A> {
     /// Recheck a live repository rule before reading content, sending a PUT, or finalizing.
     pub(super) fn with_source_authority(mut self, check: &'a dyn Fn() -> bool) -> Self {
         self.source_authority = Some(check);
+        self
+    }
+
+    /// Check mutable Codex state before requests that create or publish a capture.
+    pub(super) fn with_codex_state(
+        mut self,
+        check: &'a dyn Fn() -> Result<(), CaptureError>,
+    ) -> Self {
+        self.codex_state = Some(check);
         self
     }
 
@@ -378,13 +391,22 @@ impl<'a, A: RequestAuthority> HttpTransport<'a, A> {
             });
             return Err(error);
         }
+        let codex_state = if matches!(
+            route,
+            Route::Reserve | Route::Finalize | Route::Manifest | Route::Parts
+        ) {
+            self.codex_state
+        } else {
+            None
+        };
+        let codex_failure = &mut self.codex_failure;
         match self.engine.capture_request(
             identity,
             (&self.resource_origin, self.membership_generation.as_deref()),
             route,
             body,
-            self.account_current,
-            self.current,
+            (self.account_current, self.current),
+            || check_codex_state(codex_state, codex_failure),
         ) {
             Ok(response) => {
                 self.retry_after = response.retry_after;
@@ -694,6 +716,19 @@ fn signed_request(
     Ok((url, headers))
 }
 
+fn check_codex_state(
+    check: Option<&dyn Fn() -> Result<(), CaptureError>>,
+    failure: &mut Option<CaptureError>,
+) -> Result<(), TransportError> {
+    if let Some(check) = check
+        && let Err(error) = check()
+    {
+        *failure = Some(error);
+        return Err(TransportError::Rejected);
+    }
+    Ok(())
+}
+
 impl<A: RequestAuthority> Transport for HttpTransport<'_, A> {
     fn check_source_authority(&self) -> Result<(), TransportError> {
         self.check_current_authority()?;
@@ -800,6 +835,8 @@ impl<A: RequestAuthority> Transport for HttpTransport<'_, A> {
             .headers(headers)
             .body(bytes);
         self.check_source_authority()?;
+        check_codex_state(self.codex_state, &mut self.codex_failure)?;
+        self.check_current_authority()?;
         let response = request.send().map_err(|_| TransportError::Offline)?;
         self.check_current_authority()?;
         if response.status().is_success() {

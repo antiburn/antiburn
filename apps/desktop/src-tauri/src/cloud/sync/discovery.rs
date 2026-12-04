@@ -178,7 +178,11 @@ pub(super) fn scan_policy_page(
             }
             let (_, scan) = inventory.as_mut().expect("initialized above");
             let limits = metadata_limits();
-            let turn = scan.turn(budget, &limits);
+            let Ok(turn) = scan.turn(budget, &limits) else {
+                coverage.blocked = true;
+                *inventory = None;
+                continue;
+            };
             discovered += turn.visited;
             if !turn.complete || discovered == 512 {
                 coverage.tree_slice_yielded = true;
@@ -797,7 +801,7 @@ pub(super) fn reopen_waiting_source(
                 ));
             }
             let (_, scan) = inventory.as_mut().expect("initialized above");
-            if !scan.turn(512, &limits).complete {
+            if !scan.turn(512, &limits)?.complete {
                 return Ok(None);
             }
             scan.reopen(id, &limits)?

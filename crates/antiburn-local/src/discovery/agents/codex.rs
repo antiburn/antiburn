@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::discovery::scanner::{self, AgentKind, TitleSource};
 use crate::discovery::{
@@ -315,15 +315,7 @@ fn parse_rollout_origin(line: &str, fallback_id: Option<String>) -> RolloutOrigi
         .and_then(Value::as_str)
         .filter(|id| is_valid_thread_id(id))
         .map(str::to_string);
-    let source_text = serde_json::to_string(source)
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let subagent = source.get("subagent").is_some()
-        || source.as_str() == Some("subagent")
-        || parent_thread_id.is_some();
-    let internal = ["guardian", "review", "compact", "compaction"]
-        .iter()
-        .any(|marker| source_text.contains(marker));
+    let kind = classify_rollout_origin(payload);
     let role = spawn
         .and_then(|value| value.get("role").or_else(|| value.get("agent_role")))
         .or_else(|| source.pointer("/subagent/role"))
@@ -346,11 +338,66 @@ fn parse_rollout_origin(line: &str, fallback_id: Option<String>) -> RolloutOrigi
             .map(str::to_string)
             .or(fallback_id),
         parent_thread_id,
-        subagent,
-        internal,
+        subagent: kind == CodexRolloutKind::Subagent
+            || source.get("subagent").is_some()
+            || parent_thread_id_is_present(payload),
+        internal: kind == CodexRolloutKind::Internal,
         role,
         nickname,
     }
+}
+
+/// The origin declared in a Codex session metadata payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodexRolloutKind {
+    TopLevel,
+    Subagent,
+    Internal,
+    Unverified,
+}
+
+/// Classify origin markers without using title, CWD, or later transcript records.
+pub fn classify_rollout_origin(payload: &Value) -> CodexRolloutKind {
+    let source = payload.get("source").unwrap_or(&Value::Null);
+    let thread_source = payload.get("thread_source").and_then(Value::as_str);
+    if source.as_str().is_some_and(is_internal_origin)
+        || thread_source.is_some_and(is_internal_origin)
+        || source
+            .as_object()
+            .is_some_and(|fields| fields.keys().any(|key| is_internal_origin(key)))
+        || source.get("subagent").is_some_and(|subagent| {
+            subagent.as_str().is_some_and(is_internal_origin)
+                || subagent
+                    .as_object()
+                    .is_some_and(|fields| fields.keys().any(|key| is_internal_origin(key)))
+        })
+    {
+        CodexRolloutKind::Internal
+    } else if source.get("subagent").is_some()
+        || source.as_str() == Some("subagent")
+        || thread_source == Some("subagent")
+        || parent_thread_id_is_present(payload)
+    {
+        CodexRolloutKind::Subagent
+    } else if source.is_null() || source.is_string() {
+        CodexRolloutKind::TopLevel
+    } else {
+        CodexRolloutKind::Unverified
+    }
+}
+
+fn is_internal_origin(origin: &str) -> bool {
+    origin.split(['_', '-', '/']).any(|part| {
+        ["guardian", "review", "compact", "compaction"]
+            .iter()
+            .any(|marker| part.eq_ignore_ascii_case(marker))
+    })
+}
+
+fn parent_thread_id_is_present(payload: &Value) -> bool {
+    ["parent_thread_id", "parentThreadId"]
+        .iter()
+        .any(|key| payload.get(key).is_some_and(|id| !id.is_null()))
 }
 
 fn is_valid_thread_id(id: &str) -> bool {
@@ -394,6 +441,45 @@ pub async fn index_title_for_rollout(path: &Path, session_id: &str) -> Option<St
 /// an older version can filter them out after the fact.
 pub async fn top_level_excluded_thread_ids() -> HashSet<String> {
     super::codex_subagents::top_level_excluded_thread_ids().await
+}
+
+/// Keep evidence of an observed database even if its contents cannot be read.
+pub enum CodexState<T> {
+    Missing,
+    Present(std::io::Result<T>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CodexThreadState {
+    Eligible,
+    Excluded,
+    Unrecorded,
+}
+
+/// Read the state exclusions for one native Codex sessions root.
+pub fn codex_state_exclusions_for_root(
+    root: &Path,
+    deadline: Option<Instant>,
+) -> std::io::Result<CodexState<HashSet<String>>> {
+    codex_state_path(root).map_or(Ok(CodexState::Missing), |path| {
+        super::codex_subagents::scoped_codex_state_exclusions(&path, deadline)
+    })
+}
+
+/// Check the thread record and spawn edge in one state snapshot.
+pub fn codex_thread_state_for_root(
+    root: &Path,
+    id: &str,
+) -> std::io::Result<CodexState<CodexThreadState>> {
+    codex_state_path(root).map_or(Ok(CodexState::Missing), |path| {
+        super::codex_subagents::codex_thread_state_in_db(&path, id)
+    })
+}
+
+fn codex_state_path(root: &Path) -> Option<PathBuf> {
+    root.parent()
+        .filter(|_| root.ends_with("sessions"))
+        .map(|home| home.join("state_5.sqlite"))
 }
 
 /// True when `path` is a spawned sub-agent rollout — its thread id appears as a
@@ -1176,6 +1262,44 @@ async fn fast_locate(session_id: &str, excluded: &HashSet<String>, dirs: &[PathB
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn automatic_rollout_kind_uses_origin_and_keeps_forks() {
+        use CodexRolloutKind::*;
+        use serde_json::json;
+
+        for (payload, expected) in [
+            (
+                json!({"source": "cli", "forked_from_id": "parent"}),
+                TopLevel,
+            ),
+            (
+                json!({"source": "vscode", "title": "Review guardian work"}),
+                TopLevel,
+            ),
+            (json!({"source": "exec"}), TopLevel),
+            (json!({"thread_source": "user"}), TopLevel),
+            (json!({"source": {"future": true}}), Unverified),
+            (json!({"source": {"guardian": {}}}), Internal),
+            (json!({"source": {"subagent": "review"}}), Internal),
+            (json!({"source": {"subagent": "compact"}}), Internal),
+            (
+                json!({"source": {"subagent": {"approval_review": {}}}}),
+                Internal,
+            ),
+            (
+                json!({"source": {"subagent": {"thread_spawn": {
+                    "parent_thread_id": "parent", "agent_role": "reviewer"
+                }}}}),
+                Subagent,
+            ),
+            (json!({"source": "subagent"}), Subagent),
+            (json!({"thread_source": "subagent"}), Subagent),
+            (json!({"parentThreadId": "parent"}), Subagent),
+        ] {
+            assert_eq!(classify_rollout_origin(&payload), expected, "{payload}");
+        }
+    }
 
     #[test]
     fn modern_rollout_origin_reads_parent_role_and_nickname() {

@@ -781,6 +781,12 @@ pub enum Error {
     InvalidIdentity,
     /// The source or filesystem admission cannot establish a safe valid input.
     InvalidSource,
+    /// The host excludes this source from automatic capture.
+    SourceExcluded,
+    /// The host cannot establish automatic capture eligibility.
+    EligibilityUnverified,
+    /// Codex has not made the required state available yet.
+    CodexStatePending,
     /// The source database uses unsupported or unsafe schema or ownership rules.
     UnsupportedSource,
     /// A metadata envelope, evidence digest, or source position is invalid.

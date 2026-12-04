@@ -35,6 +35,11 @@ impl Host {
             .ok_or_else(|| "Desktop capture storage is unavailable.".into())
     }
 
+    /// Close storage so the next open can finish an interrupted deletion.
+    pub(super) fn close_spool(&mut self) {
+        self.spool = None;
+    }
+
     /// Apply verified service bounds without deleting, rewriting, or recompressing
     /// saved entries. Restore the old bounds if pending entries need them.
     pub(super) fn configure_limits(&mut self, limits: Limits) -> Result<(), String> {

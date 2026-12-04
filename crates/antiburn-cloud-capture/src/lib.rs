@@ -46,7 +46,7 @@ mod sqlite_native;
 mod stream;
 
 #[cfg(feature = "cloud")]
-pub use codex::reopen_codex;
+pub use codex::{CodexHeaderPolicy, reopen_codex, reopen_codex_with_policy};
 #[cfg(feature = "cloud")]
 pub use contract::*;
 #[cfg(all(feature = "cloud", unix))]

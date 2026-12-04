@@ -9,8 +9,11 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
-use std::fs::File;
+use std::io::Read;
 use std::path::Path;
+
+/// Check the first owned header against a host's automatic capture policy.
+pub type CodexHeaderPolicy = fn(&serde_json::Value) -> Result<()>;
 
 /// Re-admit one authorized Codex rollout by its exact path and expected session ID.
 ///
@@ -20,14 +23,33 @@ use std::path::Path;
 /// permission. Scope and admit the result before capture. Run on a bounded
 /// blocking worker. Non-Unix systems return [`Error::UnsupportedPlatform`].
 pub fn reopen_codex(rollout: &Path, native_session_id: &str, limits: &Limits) -> Result<Candidate> {
+    reopen(rollout, native_session_id, limits, None)
+}
+
+/// Reopen a Codex rollout and apply the host policy on every owned-header read.
+pub fn reopen_codex_with_policy(
+    rollout: &Path,
+    native_session_id: &str,
+    limits: &Limits,
+    policy: CodexHeaderPolicy,
+) -> Result<Candidate> {
+    reopen(rollout, native_session_id, limits, Some(policy))
+}
+
+fn reopen(
+    rollout: &Path,
+    native_session_id: &str,
+    limits: &Limits,
+    policy: Option<CodexHeaderPolicy>,
+) -> Result<Candidate> {
     limits.validate()?;
     let source = HeaderFileSource::new(rollout, native_session_id, |name| {
         name.starts_with("rollout-") && name.ends_with(".jsonl")
     })?;
-    source.project_evidence(limits, project_evidence)?;
+    source.project_evidence(limits, |file, id| project_evidence(file, id, policy))?;
     Ok(Candidate {
         source_id: native_key(native_session_id),
-        source: CandidateSource::Codex(source),
+        source: CandidateSource::Codex(source, policy),
         source_scope: None,
         project_paths: Vec::new(),
         project_selection: None,
@@ -39,26 +61,40 @@ fn native_key(id: &str) -> String {
 }
 
 /// Read only the owned rollout header for project evidence.
-pub(crate) fn project_evidence(file: &mut File, id: &str) -> Result<ProjectEvidence> {
-    Ok(read_header(file, id)?.project_evidence())
+pub(crate) fn project_evidence(
+    reader: &mut impl Read,
+    id: &str,
+    policy: Option<CodexHeaderPolicy>,
+) -> Result<ProjectEvidence> {
+    Ok(read_header(reader, id, policy)?.project_evidence())
 }
 
 /// Prove authority from the first physical line only. Never scan for a match.
-pub(crate) fn read_header(file: &mut File, id: &str) -> Result<CodexHeader> {
-    let line = read_first_line(file)?;
+pub(crate) fn read_header(
+    reader: &mut impl Read,
+    id: &str,
+    policy: Option<CodexHeaderPolicy>,
+) -> Result<CodexHeader> {
+    let line = read_first_line(reader)?;
     let record: HeaderRecord<'_> = parse_object(&line).ok_or(Error::InvalidSource)?;
-    if record.kind != "session_meta" || record.payload.id != id {
+    let payload =
+        parse_object::<HeaderPayload<'_>>(record.payload.get()).ok_or(Error::InvalidSource)?;
+    if record.kind != "session_meta" || payload.id != id {
         return Err(Error::InvalidSource);
     }
-    Ok(record.payload.into())
+    if let Some(policy) = policy {
+        let origin = parse_object(record.payload.get()).ok_or(Error::InvalidSource)?;
+        policy(&origin)?;
+    }
+    Ok(payload.into())
 }
 
 #[derive(Deserialize)]
 struct HeaderRecord<'a> {
     #[serde(rename = "type")]
     kind: String,
-    #[serde(borrow, deserialize_with = "deserialize_object")]
-    payload: HeaderPayload<'a>,
+    #[serde(borrow)]
+    payload: &'a RawValue,
 }
 
 fn deserialize_object<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>

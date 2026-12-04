@@ -6,7 +6,7 @@ pub(super) mod tree_scan;
 pub(super) use tree_scan::TreeScan;
 
 use crate::store::cloud_capture::{SourceKind, SourceSelection};
-use antiburn_cloud_capture::{Candidate, Error, Limits, reopen_codex, reopen_pi};
+use antiburn_cloud_capture::{Candidate, Error, Limits, reopen_codex_with_policy, reopen_pi};
 #[cfg(unix)]
 use antiburn_cloud_capture::{
     discover_cursor_cli_page, discover_cursor_ide_page, reopen_cursor_cli, reopen_cursor_ide,
@@ -15,11 +15,19 @@ use antiburn_cloud_capture::{
 use antiburn_local::discovery::agents::cursor::DISK_CURSOR;
 use antiburn_local::discovery::{
     AgentExplorer,
-    agents::{codex::CodexExplorer, omp::OmpExplorer, pi::PiExplorer},
+    agents::{
+        codex::{
+            CodexExplorer, CodexRolloutKind, CodexState, classify_rollout_origin,
+            codex_state_exclusions_for_root,
+        },
+        omp::OmpExplorer,
+        pi::PiExplorer,
+    },
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 /// Reuse local provider root selection, including supported environment overrides.
@@ -183,6 +191,18 @@ fn paths(
     root: &Path,
     limits: &Limits,
 ) -> Result<BTreeMap<String, Option<PathBuf>>, Error> {
+    paths_while(kind, root, limits, &|| true)
+}
+
+fn paths_while(
+    kind: SourceKind,
+    root: &Path,
+    limits: &Limits,
+    current: &dyn Fn() -> bool,
+) -> Result<BTreeMap<String, Option<PathBuf>>, Error> {
+    if !current() {
+        return Err(Error::Busy);
+    }
     if !root.is_absolute() || root.canonicalize().ok().as_deref() != Some(root) {
         return Err(Error::InvalidSource);
     }
@@ -196,6 +216,9 @@ fn paths(
     let mut files = BTreeMap::new();
     while let Some((directory, depth)) = directories.pop() {
         for entry in std::fs::read_dir(directory).map_err(|_| Error::InvalidSource)? {
+            if !current() {
+                return Err(Error::Busy);
+            }
             if entries >= limits.discovery_entries {
                 return Err(Error::Limit);
             }
@@ -219,14 +242,73 @@ fn paths(
     Ok(files)
 }
 
-pub(super) fn open(
+pub(super) fn check_codex_header(payload: &serde_json::Value) -> Result<(), Error> {
+    match classify_rollout_origin(payload) {
+        CodexRolloutKind::TopLevel => Ok(()),
+        CodexRolloutKind::Subagent | CodexRolloutKind::Internal => Err(Error::SourceExcluded),
+        CodexRolloutKind::Unverified => Err(Error::EligibilityUnverified),
+    }
+}
+
+pub(super) fn codex_exclusions(root: &Path) -> Result<HashSet<String>, Error> {
+    read_codex_exclusions(root, None)
+}
+
+pub(super) fn read_codex_exclusions(
+    root: &Path,
+    deadline: Option<Instant>,
+) -> Result<HashSet<String>, Error> {
+    match codex_state_exclusions_for_root(root, deadline).map_err(codex_state_error)? {
+        CodexState::Missing => Ok(HashSet::new()),
+        CodexState::Present(result) => result.map_err(codex_state_error),
+    }
+}
+
+pub(super) fn codex_state_error(error: std::io::Error) -> Error {
+    match error.kind() {
+        std::io::ErrorKind::WouldBlock
+        | std::io::ErrorKind::Interrupted
+        | std::io::ErrorKind::TimedOut => Error::Busy,
+        _ => Error::EligibilityUnverified,
+    }
+}
+
+fn exclusions(kind: SourceKind, root: &Path) -> Result<HashSet<String>, Error> {
+    if kind == SourceKind::CodexJsonl {
+        codex_exclusions(root)
+    } else {
+        Ok(HashSet::new())
+    }
+}
+
+fn open_listed(
     kind: SourceKind,
+    path: Option<&Path>,
+    id: &str,
+    limits: &Limits,
+    excluded: &HashSet<String>,
+) -> Result<Candidate, Error> {
+    if excluded.contains(id) {
+        return Err(Error::SourceExcluded);
+    }
+    let path = path.ok_or(Error::SourceChanged)?;
+    open(kind, path, id, limits)
+}
+
+pub(super) fn open_in_root(
+    kind: SourceKind,
+    root: &Path,
     path: &Path,
     id: &str,
     limits: &Limits,
 ) -> Result<Candidate, Error> {
+    let excluded = exclusions(kind, root)?;
+    open_listed(kind, Some(path), id, limits, &excluded)
+}
+
+fn open(kind: SourceKind, path: &Path, id: &str, limits: &Limits) -> Result<Candidate, Error> {
     match kind {
-        SourceKind::CodexJsonl => reopen_codex(path, id, limits),
+        SourceKind::CodexJsonl => reopen_codex_with_policy(path, id, limits, check_codex_header),
         SourceKind::PiJsonl => reopen_pi(path, id, limits),
         _ => Err(Error::InvalidSource),
     }
@@ -241,6 +323,31 @@ pub(super) struct Page {
     pub(super) visited: usize,
 }
 
+/// Find eligible preview candidates within one bounded walk.
+pub(super) fn preview_codex(
+    root: &Path,
+    limits: &Limits,
+    deadline: Instant,
+    current: &dyn Fn() -> bool,
+) -> Result<Vec<Candidate>, Error> {
+    let kind = SourceKind::CodexJsonl;
+    let scanning = || current() && Instant::now() < deadline;
+    let files = paths_while(kind, root, limits, &scanning)?;
+    if !scanning() {
+        return Ok(Vec::new());
+    }
+    let excluded = read_codex_exclusions(root, Some(deadline))?;
+    Ok(files
+        .into_iter()
+        .rev()
+        .take_while(|_| scanning())
+        .filter_map(|(id, path)| open_listed(kind, path.as_deref(), &id, limits, &excluded).ok())
+        .take(limits.discovery_sessions)
+        .collect())
+}
+
+/// Keep healthy candidates when another file cannot be opened or has a bad header.
+/// Report the gap because the unreadable session may belong to a saved folder.
 pub(super) fn discover_page(
     kind: SourceKind,
     root: &Path,
@@ -274,7 +381,9 @@ pub(super) fn discover_page(
     let mut cursor = None;
     let mut partial = false;
     let mut visited = 0;
-    for (id, path) in paths(kind, root, limits)?.into_iter().rev() {
+    let files = paths(kind, root, limits)?;
+    let excluded = exclusions(kind, root)?;
+    for (id, path) in files.into_iter().rev() {
         if after.is_some_and(|after| id.as_str() >= after) {
             continue;
         }
@@ -287,12 +396,10 @@ pub(super) fn discover_page(
             });
         }
         visited += 1;
-        if let Some(path) = path
-            && let Ok(candidate) = open(kind, &path, &id, limits)
-        {
-            candidates.push(candidate);
-        } else {
-            partial = true;
+        match open_listed(kind, path.as_deref(), &id, limits, &excluded) {
+            Ok(candidate) => candidates.push(candidate),
+            Err(Error::SourceExcluded) => {}
+            Err(_) => partial = true,
         }
         cursor = Some(id);
     }
@@ -409,9 +516,8 @@ pub(super) fn reopen(
         .strip_prefix(kind.upload_names().0)
         .and_then(|key| key.strip_prefix('/'))
         .ok_or(Error::InvalidIdentity)?;
-    let path = paths(kind, root, limits)?
-        .remove(id)
-        .flatten()
-        .ok_or(Error::SourceChanged)?;
-    open(kind, &path, id, limits)
+    let mut files = paths(kind, root, limits)?;
+    let excluded = exclusions(kind, root)?;
+    let path = files.remove(id).flatten();
+    open_listed(kind, path.as_deref(), id, limits, &excluded)
 }

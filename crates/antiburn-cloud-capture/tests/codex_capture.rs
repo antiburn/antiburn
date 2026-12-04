@@ -205,6 +205,84 @@ fn spawn_is_an_independent_session_without_inherited_project_permission() {
     );
 }
 
+fn reject_synthetic_spawn(payload: &serde_json::Value) -> Result<()> {
+    if payload.pointer("/source/subagent/thread_spawn").is_some() {
+        return Err(Error::SourceExcluded);
+    }
+    Ok(())
+}
+
+#[test]
+fn automatic_policy_checks_admission_and_the_pin_before_reserve() {
+    let (_temporary, root) = temporary();
+    let rollout = root.join("rollout-synthetic-spawn.jsonl");
+    let reopen = || {
+        reopen_codex_with_policy(
+            &rollout,
+            "synthetic-spawn",
+            &Limits::default(),
+            reject_synthetic_spawn,
+        )
+    };
+    fs::write(&rollout, SPAWN).unwrap();
+    assert!(matches!(reopen(), Err(Error::SourceExcluded)));
+
+    fs::write(&rollout, header("synthetic-spawn", &root)).unwrap();
+    let candidate = reopen().unwrap().in_source_scope("synthetic-root").unwrap();
+    fs::write(&rollout, SPAWN).unwrap();
+    let mut spool = Spool::open(&root.join("spool"), Limits::default()).unwrap();
+    assert!(matches!(
+        spool.capture(
+            identity(&candidate, "stale-candidate"),
+            &candidate,
+            MetadataSections::new(),
+            &mut Reservation(|_| panic!("excluded rollout reserved")),
+        ),
+        Err(Error::SourceExcluded)
+    ));
+    assert!(spool.entries().unwrap().is_empty());
+}
+
+#[test]
+fn frozen_codex_policy_uses_the_saved_identity_and_checked_header() {
+    let (_temporary, root) = temporary();
+    let rollout = root.join("rollout-synthetic-spawn.jsonl");
+    fs::write(&rollout, SPAWN).unwrap();
+    let candidate = candidate(&rollout, "synthetic-spawn");
+    let spool_path = root.join("spool");
+    let mut spool = Spool::open(&spool_path, Limits::default()).unwrap();
+    let identity = identity(&candidate, "synthetic-capture");
+    spool
+        .capture(
+            identity.clone(),
+            &candidate,
+            MetadataSections::new(),
+            &mut Reservation(|_| {}),
+        )
+        .unwrap();
+
+    fs::write(&rollout, header("synthetic-spawn", &root)).unwrap();
+    assert!(matches!(
+        spool.check_saved_codex_header(&identity, reject_synthetic_spawn),
+        Err(Error::SourceExcluded)
+    ));
+    let mut wrong = identity.clone();
+    wrong.account_id = "different-account".into();
+    assert!(matches!(
+        spool.check_saved_codex_header(&wrong, reject_synthetic_spawn),
+        Err(Error::IdentityMismatch)
+    ));
+
+    let chunk = spool_path.join("synthetic-capture/chunk-transcript-00000.gz");
+    let mut bytes = fs::read(&chunk).unwrap();
+    bytes[0] ^= 1;
+    fs::write(chunk, bytes).unwrap();
+    assert!(matches!(
+        spool.check_saved_codex_header(&identity, reject_synthetic_spawn),
+        Err(Error::CorruptSpool)
+    ));
+}
+
 #[test]
 fn rejects_unproved_identity_without_searching_a_later_header() {
     let (_temporary, root) = temporary();

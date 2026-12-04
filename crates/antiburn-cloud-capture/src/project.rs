@@ -302,9 +302,10 @@ impl Candidate {
         limits.validate()?;
         match &self.source {
             CandidateSource::Claude(source) => scan_claude(source, limits),
-            CandidateSource::Codex(source) => {
-                source.project_evidence(limits, crate::codex::project_evidence)
-            }
+            CandidateSource::Codex(source, policy) => source
+                .project_evidence(limits, |file, id| {
+                    crate::codex::project_evidence(file, id, *policy)
+                }),
             CandidateSource::Pi(source) => {
                 source.project_evidence(limits, crate::pi::project_evidence)
             }

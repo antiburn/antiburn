@@ -20,7 +20,7 @@ fn a_header_can_prove_a_folder_before_duplicate_ids_are_settled() {
     let limits = Limits::default();
     let mut previews = 0;
     loop {
-        let turn = scan.turn(1, &limits);
+        let turn = scan.turn(1, &limits).unwrap();
         assert_eq!(turn.visited, 1);
         for candidate in turn.preview {
             assert_eq!(candidate.native_session_id(), SESSION);
@@ -52,20 +52,20 @@ fn a_later_turn_reads_the_pending_header_and_keeps_unrelated_sources() {
     let limits = Limits::default();
     let mut scan = TreeScan::new(SourceKind::PiJsonl, &root).unwrap();
     // One directory open and one entry read exhaust this turn before header I/O.
-    let turn = scan.turn(2, &limits);
+    let turn = scan.turn(2, &limits).unwrap();
     assert_eq!(turn.visited, 2);
     assert!(turn.preview.is_empty());
     assert!(!turn.partial && !turn.complete);
     fs::write(file, b"invalid\n").unwrap();
-    let turn = scan.turn(1, &limits);
+    let turn = scan.turn(1, &limits).unwrap();
     assert!(turn.preview.is_empty());
     assert!(turn.partial);
-    assert!(scan.turn(2, &limits).complete);
+    assert!(scan.turn(2, &limits).unwrap().complete);
 
     let other_id = "22345678-1234-1234-1234-123456789abc";
     journal(&root, "2026-11-02T00-00-00Z", other_id);
     let mut next = TreeScan::new(SourceKind::PiJsonl, &root).unwrap();
-    while !next.turn(1, &limits).complete {}
+    while !next.turn(1, &limits).unwrap().complete {}
     let page = next.unique_page(None, 1, &limits).unwrap();
     assert_eq!(page.candidates[0].native_session_id(), other_id);
     assert_eq!(page.next_cursor.as_deref(), Some(other_id));
@@ -84,7 +84,7 @@ fn unrelated_files_do_not_grow_the_retained_inventory() {
     }
     let mut scan = TreeScan::new(SourceKind::PiJsonl, &root).unwrap();
     loop {
-        let turn = scan.turn(16, &Limits::default());
+        let turn = scan.turn(16, &Limits::default()).unwrap();
         assert!(turn.visited <= 16);
         assert!(scan.paths.is_empty());
         assert!(scan.validate.len() <= 1 && scan.directories.len() <= 1);
@@ -101,7 +101,7 @@ fn a_changed_directory_cannot_authorize_an_upload_from_the_old_inventory() {
     journal(&root, "2026-11-01T00-00-00Z", SESSION);
     let limits = Limits::default();
     let mut scan = TreeScan::new(SourceKind::PiJsonl, &root).unwrap();
-    let turn = scan.turn(4, &limits);
+    let turn = scan.turn(4, &limits).unwrap();
     assert_eq!(turn.preview.len(), 1);
     assert!(!turn.complete);
     journal(&root, "2026-11-02T00-00-00Z", SESSION);
@@ -109,10 +109,10 @@ fn a_changed_directory_cannot_authorize_an_upload_from_the_old_inventory() {
         .unwrap()
         .set_modified(std::time::UNIX_EPOCH)
         .unwrap();
-    let turn = scan.turn(1, &limits);
+    let turn = scan.turn(1, &limits).unwrap();
     assert!(!turn.complete);
     assert!(matches!(scan.reopen(SESSION, &limits), Err(Error::Busy)));
-    while !scan.turn(1, &limits).complete {}
+    while !scan.turn(1, &limits).unwrap().complete {}
     assert!(matches!(
         scan.reopen(SESSION, &limits),
         Err(Error::SourceChanged)

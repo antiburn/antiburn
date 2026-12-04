@@ -1532,6 +1532,23 @@ async fn a_sidechain_transcript_is_rejected_not_listed() {
     );
 }
 
+#[test]
+fn a_codex_fork_ignores_replayed_subagent_metadata() {
+    let transcript = concat!(
+        r#"{"type":"session_meta","payload":{"id":"fork","source":"cli","forked_from_id":"parent"}}"#,
+        "\n",
+        r#"{"type":"session_meta","payload":{"id":"parent","source":{"subagent":"review"}}}"#,
+        "\n",
+    );
+    let rollout = log(
+        AgentKind::Codex,
+        PathBuf::from("/synthetic/rollout-fork.jsonl"),
+        1_800_000_000,
+    );
+
+    assert!(!is_subagent_transcript(&rollout, Some(transcript)));
+}
+
 #[tokio::test]
 async fn a_codex_subagent_thread_is_rejected_not_listed() {
     let home = tempfile::TempDir::new().unwrap();

@@ -12,7 +12,16 @@ fn codex_discovery_continues_after_a_page_with_only_a_failed_header() {
     let bad_id = "eeeeeeee-1234-1234-1234-123456789abc";
     let good_id = "12345678-1234-1234-1234-123456789abc";
     let path = |id| root.join(format!("rollout-2026-11-19T12-00-00-{id}.jsonl"));
-    fs::write(path(bad_id), "invalid header\n").unwrap();
+    fs::write(
+        path(bad_id),
+        format!(
+            "invalid header\n{}\n",
+            serde_json::json!({
+                "type": "session_meta", "payload": {"id": bad_id, "cwd": root}
+            })
+        ),
+    )
+    .unwrap();
     fs::write(
         path(good_id),
         format!(
@@ -41,6 +50,102 @@ fn codex_discovery_continues_after_a_page_with_only_a_failed_header() {
     assert!(!next.partial);
     assert!(next.next_cursor.is_none());
     assert_eq!(next.candidates[0].source_id(), format!("codex/{good_id}"));
+}
+
+#[test]
+fn codex_automatic_discovery_filters_full_pages_hints_and_exact_reopen() {
+    let temporary = tempfile::tempdir().unwrap();
+    let home = temporary.path().canonicalize().unwrap();
+    let root = home.join("sessions");
+    fs::create_dir(&root).unwrap();
+    let native_id = |n| format!("{n:08x}-1234-1234-1234-123456789abc");
+    let parent = native_id(1);
+    let fork = native_id(2);
+    let internal = native_id(3);
+    let child = native_id(4);
+    let db_only = native_id(5);
+    let unknown = native_id(0);
+    let write = |id: &str, mut payload: serde_json::Value| {
+        payload["id"] = id.into();
+        payload["cwd"] = serde_json::json!(home);
+        fs::write(
+            root.join(format!("rollout-2026-11-19T12-00-00-{id}.jsonl")),
+            format!(
+                "{}\n",
+                serde_json::json!({"type": "session_meta", "payload": payload})
+            ),
+        )
+        .unwrap();
+    };
+    write(&parent, serde_json::json!({"source": "vscode"}));
+    write(
+        &fork,
+        serde_json::json!({"source": "cli", "forked_from_id": parent}),
+    );
+    write(
+        &internal,
+        serde_json::json!({"source": {"subagent": "guardian"}}),
+    );
+    write(
+        &child,
+        serde_json::json!({"source":{"subagent":{"thread_spawn":{"parent_thread_id": parent}}}}),
+    );
+    write(&db_only, serde_json::json!({"source": "cli"}));
+    write(&unknown, serde_json::json!({"source": {"future": {}}}));
+
+    let conn = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+    conn.execute_batch("CREATE TABLE threads(id TEXT, title TEXT); CREATE TABLE thread_spawn_edges(child_thread_id TEXT)")
+        .unwrap();
+    conn.execute("INSERT INTO thread_spawn_edges VALUES (?1)", [&db_only])
+        .unwrap();
+    drop(conn);
+
+    let kind = SourceKind::CodexJsonl;
+    let mut limits = sync::metadata_limits();
+    limits.discovery_sessions = 3;
+    let first = file_sources::discover_page(kind, &root, None, &limits).unwrap();
+    assert_eq!(first.visited, 3);
+    assert_eq!(first.next_cursor.as_ref(), Some(&internal));
+    assert!(first.candidates.is_empty());
+    assert!(!first.partial);
+
+    let ids = |page: file_sources::Page| {
+        page.candidates
+            .iter()
+            .map(|candidate| candidate.native_session_id().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let second =
+        file_sources::discover_page(kind, &root, first.next_cursor.as_deref(), &limits).unwrap();
+    assert!(second.partial);
+    assert_eq!(ids(second), [fork.as_str(), parent.as_str()]);
+
+    let mut tree = file_sources::TreeScan::new(kind, &root).unwrap();
+    let turn = tree.turn(512, &limits).unwrap();
+    assert!(turn.complete);
+    assert_eq!(
+        ids(tree.unique_page(None, 12, &limits).unwrap()),
+        [fork.as_str(), parent.as_str()]
+    );
+
+    for id in [internal, child, db_only] {
+        assert!(matches!(
+            file_sources::reopen(kind, &root, &format!("codex/{id}"), &limits),
+            Err(antiburn_cloud_capture::Error::SourceExcluded)
+        ));
+    }
+    assert_eq!(
+        file_sources::reopen(kind, &root, &format!("codex/{parent}"), &limits)
+            .unwrap()
+            .native_session_id(),
+        parent
+    );
+
+    fs::write(home.join("state_5.sqlite"), [b'x'; 128]).unwrap();
+    assert!(matches!(
+        file_sources::discover_page(kind, &root, None, &limits),
+        Err(antiburn_cloud_capture::Error::EligibilityUnverified)
+    ));
 }
 
 #[test]
@@ -203,7 +308,9 @@ fn project_discovery_follows_an_empty_cursor_cli_page_with_a_shared_budget() {
     };
     let mut scans = ProjectScans::new(vec![&selection]);
     scans.remaining = 16;
-    let (_, limited) = scans.next(&|| true, |_| true, |_| unreachable!()).unwrap();
+    let (_, limited) = scans
+        .next(&|| true, |_| true, |_| unreachable!(), None)
+        .unwrap();
     let limited = limited.unwrap();
     assert_eq!(scans.remaining, 0);
     assert!(scans.root_incomplete(0));
@@ -211,7 +318,9 @@ fn project_discovery_follows_an_empty_cursor_cli_page_with_a_shared_budget() {
 
     let mut scans = ProjectScans::new(vec![&selection]);
     scans.remaining = 17;
-    let (_, complete) = scans.next(&|| true, |_| true, |_| unreachable!()).unwrap();
+    let (_, complete) = scans
+        .next(&|| true, |_| true, |_| unreachable!(), None)
+        .unwrap();
     let complete = complete.unwrap();
     assert_eq!(scans.remaining, 0);
     assert!(!scans.root_incomplete(0));
@@ -1974,6 +2083,75 @@ fn onboarding_preview_matches_full_bindings_without_saving_choices() {
 }
 
 #[test]
+fn onboarding_preview_scans_past_excluded_codex_rollouts() {
+    let mut fixture = Fixture::new();
+    let sessions = fixture
+        .directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("sessions");
+    fs::create_dir(&sessions).unwrap();
+    for index in 1..=6 {
+        let id = format!("12345678-1234-4234-8234-123456789a{index:02x}");
+        let source = if index == 1 {
+            serde_json::json!("cli")
+        } else {
+            serde_json::json!({"subagent": "guardian"})
+        };
+        fs::write(
+            sessions.join(format!("rollout-2026-11-19T12-00-00-{id}.jsonl")),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "session_meta",
+                    "payload": {"id": id, "cwd": fixture.project, "source": source}
+                })
+            ),
+        )
+        .unwrap();
+    }
+    let sources = vec![SourceSelection {
+        source_kind: SourceKind::CodexJsonl,
+        path: sessions.to_str().unwrap().into(),
+    }];
+    let preview = discover_project_preview(
+        &fixture.store,
+        &fixture.binding(),
+        sources.clone(),
+        tokio::time::Instant::now() + Duration::from_secs(5),
+        &|| true,
+    )
+    .unwrap();
+    let full = fixture.discover(sources);
+    assert_eq!(preview.groups.len(), 1);
+    assert_eq!(full.groups.len(), 1);
+    assert_eq!(preview.groups[0].projects, full.groups[0].projects);
+}
+
+#[test]
+fn onboarding_codex_preview_does_not_wait_for_a_state_lock() {
+    let temporary = tempfile::tempdir().unwrap();
+    let base = temporary.path().canonicalize().unwrap();
+    let sessions = base.join("sessions");
+    fs::create_dir(&sessions).unwrap();
+    let connection = rusqlite::Connection::open(base.join("state_5.sqlite")).unwrap();
+    connection
+        .execute_batch("CREATE TABLE threads(id TEXT, thread_source TEXT); BEGIN EXCLUSIVE;")
+        .unwrap();
+
+    let start = std::time::Instant::now();
+    let deadline = start + Duration::from_millis(250);
+    let mut scan = file_sources::TreeScan::new(SourceKind::CodexJsonl, &sessions).unwrap();
+    let listing = scan.turn_until(512, &sync::metadata_limits(), Some(deadline), &|| true);
+    assert!(matches!(listing, Err(antiburn_cloud_capture::Error::Busy)));
+    let result =
+        file_sources::preview_codex(&sessions, &sync::metadata_limits(), deadline, &|| true);
+    assert!(matches!(result, Err(antiburn_cloud_capture::Error::Busy)));
+    assert!(start.elapsed() < Duration::from_millis(850));
+}
+
+#[test]
 fn discovery_hides_dot_directories_and_keeps_hidden_linked_worktrees() {
     let mut fixture = Fixture::new();
     let base = fixture.directory.path().canonicalize().unwrap();
@@ -3027,7 +3205,7 @@ fn project_scans_resume_after_4096_candidates_to_find_a_late_folder() {
     let mut scans = ProjectScans::new(vec![&fixture.source]);
     for page_index in 0..8 {
         let (index, page) = scans
-            .next(&|| true, |_| true, |_| Ok(Cow::Borrowed(&[])))
+            .next(&|| true, |_| true, |_| Ok(Cow::Borrowed(&[])), None)
             .unwrap();
         assert_eq!(index, 0);
         let page = page.unwrap();
@@ -3043,7 +3221,7 @@ fn project_scans_resume_after_4096_candidates_to_find_a_late_folder() {
     assert!(scans.root_incomplete(0));
     assert!(
         scans
-            .next(&|| true, |_| true, |_| Ok(Cow::Borrowed(&[])))
+            .next(&|| true, |_| true, |_| Ok(Cow::Borrowed(&[])), None)
             .is_none()
     );
 

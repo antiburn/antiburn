@@ -1490,8 +1490,13 @@ fn confirm_project_choices_in_roots(
                 return Err("Cloud account or upload controls changed.".into());
             }
             if let Some((path, id)) = cache.folder_files.get(project)
-                && let Ok(candidate) =
-                    super::file_sources::open(root.source_kind, path, id, &sync::metadata_limits())
+                && let Ok(candidate) = super::file_sources::open_in_root(
+                    root.source_kind,
+                    Path::new(&root.path),
+                    path,
+                    id,
+                    &sync::metadata_limits(),
+                )
             {
                 located.push((
                     index,
@@ -1519,6 +1524,7 @@ fn confirm_project_choices_in_roots(
                         .map(Cow::Owned)
                         .map_err(|_| "Could not read cached session identities.".into())
                 },
+                None,
             )
         }) else {
             break;
@@ -1845,6 +1851,7 @@ impl<'a> ProjectScans<'a> {
         current: &dyn Fn() -> bool,
         needs_more: impl Fn(usize) -> bool,
         hints: impl FnOnce(usize) -> Result<Cow<'h, [String]>, String>,
+        deadline: Option<std::time::Instant>,
     ) -> Option<(usize, Result<super::file_sources::Page, String>)> {
         if self.remaining == 0 {
             return None;
@@ -1881,7 +1888,7 @@ impl<'a> ProjectScans<'a> {
                 } else {
                     Cow::Borrowed(&[])
                 };
-            let page = scan.read(self.roots[index], &ids, &mut share, current)?;
+            let page = scan.read(self.roots[index], &ids, &mut share, current, deadline)?;
             if page.next_cursor.is_some() && (page.visited == 0 || page.next_cursor == scan.after) {
                 return Err("Session discovery did not advance.".into());
             }
@@ -1937,6 +1944,7 @@ impl ProjectRootScan {
         cached_opencode_ids: &[String],
         remaining: &mut usize,
         current: &dyn Fn() -> bool,
+        deadline: Option<std::time::Instant>,
     ) -> Result<super::file_sources::Page, String> {
         if root.source_kind.is_codex_or_pi() {
             if self.tree.is_none() {
@@ -1946,7 +1954,9 @@ impl ProjectRootScan {
                 );
             }
             let scan = self.tree.as_mut().expect("initialized above");
-            let turn = scan.turn(*remaining, &sync::metadata_limits());
+            let turn = scan
+                .turn_until(*remaining, &sync::metadata_limits(), deadline, current)
+                .map_err(|_| "Could not inspect the selected session folder.")?;
             *remaining -= turn.visited;
             self.tree_turn += 1;
             return Ok(super::file_sources::Page {
@@ -2212,12 +2222,23 @@ fn discover_project_preview(
         let source = Path::new(&root.path);
         let candidates = match root.source_kind {
             SourceKind::ClaudeJsonl => antiburn_cloud_capture::preview_claude(source, &limits),
+            SourceKind::CodexJsonl => {
+                super::file_sources::preview_codex(source, &limits, deadline.into_std(), current)
+            }
             SourceKind::OpenCodeSqliteV2 => {
                 antiburn_cloud_capture::discover_opencode_page(source, None, &limits)
                     .map(|page| page.candidates)
             }
             kind if kind.is_codex_or_pi() => super::file_sources::TreeScan::new(kind, source)
-                .map(|mut scan| scan.turn(limits.discovery_entries, &limits).preview),
+                .and_then(|mut scan| {
+                    scan.turn_until(
+                        limits.discovery_entries,
+                        &limits,
+                        Some(deadline.into_std()),
+                        current,
+                    )
+                    .map(|turn| turn.preview)
+                }),
             _ => super::file_sources::discover_page(root.source_kind, source, None, &limits)
                 .map(|page| page.candidates),
         };
@@ -2522,6 +2543,7 @@ fn discover_projects(
                 current,
                 |_| true,
                 |_| Ok(Cow::Borrowed(&cached_opencode_ids)),
+                Some(window.deadline.into_std()),
             ) else {
                 break;
             };

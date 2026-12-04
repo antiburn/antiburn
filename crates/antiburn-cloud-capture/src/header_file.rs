@@ -76,7 +76,7 @@ impl HeaderFileSource {
 }
 
 /// Read only the first physical line for evidence, with a 64 KiB byte limit.
-pub(crate) fn read_first_line(file: &mut File) -> Result<String> {
+pub(crate) fn read_first_line(file: &mut impl Read) -> Result<String> {
     let mut line = Vec::new();
     BufReader::new(file)
         .take(HEADER_BYTES + 1)

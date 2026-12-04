@@ -3824,10 +3824,8 @@ fn apply_indexed_title(
 ///   parses up to [`SUBAGENT_SCAN_LINES`] leading records — the marker is on
 ///   the very first record in every observed format, so the bound is
 ///   generosity, not risk.
-/// - **Codex**: a sub-agent thread's `session_meta` payload names a parent
-///   (`parent_thread_id`), an object `source`, or `thread_source:
-///   "subagent"`. Discovery already excludes the known shapes; this catches
-///   records written by earlier app versions and format drift.
+/// - **Codex**: use the first `session_meta` payload to classify the rollout.
+///   A fork can include replayed metadata after its own header.
 fn is_subagent_transcript(log: &SessionLog, preview: Option<&str>) -> bool {
     let claude = matches!(log.agent_type, AgentKind::Claude);
     let codex = matches!(log.agent_type, AgentKind::Codex);
@@ -3853,14 +3851,11 @@ fn is_subagent_transcript(log: &SessionLog, preview: Option<&str>) -> bool {
         }
         if codex && value.get("type").and_then(|v| v.as_str()) == Some("session_meta") {
             let payload = value.get("payload").unwrap_or(&serde_json::Value::Null);
-            if payload
-                .get("parent_thread_id")
-                .is_some_and(|v| !v.is_null())
-                || payload.get("source").is_some_and(|v| v.is_object())
-                || payload.get("thread_source").and_then(|v| v.as_str()) == Some("subagent")
-            {
-                return true;
-            }
+            use antiburn_local::discovery::agents::codex::{
+                CodexRolloutKind, classify_rollout_origin,
+            };
+
+            return classify_rollout_origin(payload) != CodexRolloutKind::TopLevel;
         }
     }
     false

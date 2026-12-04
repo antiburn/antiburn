@@ -567,6 +567,12 @@ folder choices and starts a fresh scan. Before uploading, the scheduler finishes
 the inventory and withholds conflicting IDs. Accepted receipts prevent a new
 upload of an unchanged source. Cursor IDE uses its assigned share because it
 does not report how many IDs it inspected.
+
+Automatic Codex discovery checks the origin in the first owned rollout header
+and any exclusions from the owning Codex state's supported schema. It skips
+internal and spawned threads without marking the listing partial. Missing
+state and recognized legacy schemas use the available header and state evidence.
+Unreadable or unsupported state defers that root.
 Claude folder checks share a 64 MiB budget for uncached metadata reads. The
 first uncached transcript can use up to 128 MiB on its own. Evidence that does
 not fit the remaining budget makes the result partial.
@@ -830,8 +836,22 @@ the saved job against the files it pins before reservation. A changed file canno
 receipt for the previous version. If the spool proves it stopped before
 reservation, Desktop retires the new job or clears its verified empty
 capacity-retry entry. Desktop offers the new version on a normal scan.
-Saved bytes from older builds can still upload. Their old file observation
-does not prove a match with the current file generation.
+Older queued Codex captures must pass the same origin check on the saved
+transcript header before transfer. Desktop rechecks native Codex state before
+reservation, transfer, and finalization. A temporary state database lock delays
+the upload and schedules another check. Desktop also waits briefly if a
+previously observed database disappears or a thread has no record. If that
+state remains unavailable, Desktop holds the saved capture and offers Retry
+when the saved evidence permits it.
+For a root with no observed state database, Desktop requires access to the
+configured sessions directory and checks the rollout header. After it saves
+a Codex exclusion, Desktop discards the local queued copy and frees its spool
+capacity. It can finish this local work after sign-out. The original Codex
+rollout stays in place. Older exclusion archives stay outside the active queue.
+Excluded jobs prevent duplicate admission without using active job slots.
+Deliberate exclusions do not count as recovery work. Retry can
+recheck an unverifiable saved capture. An eligible saved capture keeps its
+original ID, bytes, and plan across resume.
 Jobs bind the approved tree used for admission, not unrelated folders in the
 same provider store. Removing an unrelated folder does not fence the job.
 Retry can replace a verified empty preparation. It must have only its queue

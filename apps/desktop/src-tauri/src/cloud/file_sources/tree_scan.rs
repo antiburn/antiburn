@@ -1,4 +1,4 @@
-use super::{Page, open};
+use super::{Page, open_listed, read_codex_exclusions};
 use crate::store::cloud_capture::SourceKind;
 use antiburn_cloud_capture::{
     Candidate, EntryKind, Error, Limits, SourceDirectoryEntries, SourceDirectoryGeneration,
@@ -8,9 +8,10 @@ use antiburn_local::discovery::{
     agents::{codex::CodexExplorer, pi::PiExplorer},
 };
 use std::{
-    collections::{BTreeMap, btree_map::Entry},
+    collections::{BTreeMap, HashSet, btree_map::Entry},
     ops::Bound,
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 #[cfg(test)]
@@ -90,16 +91,36 @@ impl TreeScan {
 
     /// Spend at most `budget` units. Keep the next unread directory entry or
     /// pending header in memory, including when this turn proves no folder.
-    pub(in crate::cloud) fn turn(&mut self, budget: usize, limits: &Limits) -> ScanTurn {
+    pub(in crate::cloud) fn turn(
+        &mut self,
+        budget: usize,
+        limits: &Limits,
+    ) -> Result<ScanTurn, Error> {
+        self.turn_until(budget, limits, None, &|| true)
+    }
+
+    pub(in crate::cloud) fn turn_until(
+        &mut self,
+        budget: usize,
+        limits: &Limits,
+        deadline: Option<Instant>,
+        current: &dyn Fn() -> bool,
+    ) -> Result<ScanTurn, Error> {
+        let excluded = self.exclusions(deadline)?;
         let mut preview = Vec::new();
         let mut visited = 0;
-        while visited < budget && !self.complete() {
+        while visited < budget
+            && !self.complete()
+            && current()
+            && deadline.is_none_or(|deadline| Instant::now() < deadline)
+        {
             visited += 1;
             if let Some((id, path)) = self.next_header.take() {
                 #[cfg(test)]
                 HEADER_READS.set(HEADER_READS.get() + 1);
-                match open(self.kind, &path, &id, limits) {
+                match open_listed(self.kind, Some(&path), &id, limits, &excluded) {
                     Ok(candidate) => preview.push(candidate),
+                    Err(Error::SourceExcluded) => (),
                     Err(_) => self.partial = true,
                 }
                 continue;
@@ -158,11 +179,19 @@ impl TreeScan {
                 }
             }
         }
-        ScanTurn {
+        Ok(ScanTurn {
             preview,
             visited,
             complete: self.complete(),
             partial: self.partial || self.missing_names,
+        })
+    }
+
+    fn exclusions(&self, deadline: Option<Instant>) -> Result<HashSet<String>, Error> {
+        if self.kind == SourceKind::CodexJsonl {
+            read_codex_exclusions(&self.root, deadline)
+        } else {
+            Ok(HashSet::new())
         }
     }
 
@@ -200,12 +229,9 @@ impl TreeScan {
     /// Recheck the owned header at the only matching path in the settled inventory.
     pub(in crate::cloud) fn reopen(&self, id: &str, limits: &Limits) -> Result<Candidate, Error> {
         self.check_inventory()?;
-        let path = self
-            .paths
-            .get(id)
-            .and_then(Option::as_ref)
-            .ok_or(Error::SourceChanged)?;
-        open(self.kind, path, id, limits)
+        let excluded = self.exclusions(None)?;
+        let path = self.paths.get(id).and_then(Option::as_deref);
+        open_listed(self.kind, path, id, limits, &excluded)
     }
 
     /// Page in descending native ID order, as the upload cursor requires.
@@ -220,6 +246,7 @@ impl TreeScan {
         if size == 0 {
             return Err(Error::Limit);
         }
+        let excluded = self.exclusions(None)?;
         let upper = after.map_or(Bound::Unbounded, Bound::Excluded);
         let mut items = self
             .paths
@@ -237,8 +264,9 @@ impl TreeScan {
             page.visited += 1;
             last = Some(id);
             if let Some(path) = path {
-                match open(self.kind, path, id, limits) {
+                match open_listed(self.kind, Some(path), id, limits, &excluded) {
                     Ok(candidate) => page.candidates.push(candidate),
+                    Err(Error::SourceExcluded) => (),
                     Err(_) => page.partial = true,
                 }
             }
