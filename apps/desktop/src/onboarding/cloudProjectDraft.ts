@@ -261,12 +261,13 @@ export class CloudProjectDraft {
     const provisional = state === "provisional"
     const preview = state === "preview"
     const unverified = provisional || preview
+    const paused = state === "paused" || state === "paused-after-error"
     if (preview) this.pages = startProjectScan(pages)
     else if (!provisional) this.pages = pages
     const { groups: discovered, hasMore } = this.observer.viewProjects(
       pages,
       provisional,
-      state === "paused" || state === "paused-after-error",
+      paused,
     )
     const snapshot = this.observer.getSnapshot()
     const incompleteRead = state !== undefined || hasMore || pages.partial
@@ -304,7 +305,7 @@ export class CloudProjectDraft {
               ? { sessionCount: next.sessionCount, sessionCountStatus: next.sessionCountStatus }
               : retainedRow.sessionCountStatus && {
                   sessionCount: null,
-                  sessionCountStatus: state === "paused" ? "unavailable" : "checking",
+                  sessionCountStatus: paused ? "unavailable" : "checking",
                 }),
             captureSupported: false,
             discoveryStale: true,

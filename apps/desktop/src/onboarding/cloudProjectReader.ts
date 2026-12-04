@@ -195,7 +195,7 @@ export class CloudProjectReader {
   }
 
   /** The native onboarding port supports verified totals and a count-only continuation. */
-  private get usesIndexedCounts() {
+  get usesIndexedCounts() {
     return !this.observer.automaticPaging && !!this.port.ongoing?.indexedGroups
   }
 
@@ -478,7 +478,10 @@ export class CloudProjectReader {
         progress.counts.set(group.id, (progress.counts.get(group.id) ?? 0) + group.sessionCount)
       }
       progress.cursor = next
-      if (next === null) return progress
+      if (next === null) {
+        this.indexedReadProgress = undefined
+        return progress
+      }
       advanced()
     }
   }

@@ -2433,7 +2433,7 @@ fn discover_projects(
             retry_first_page: false,
         },
     };
-    let mut partial = known.1 || saved_partial;
+    let mut partial = !window.indexed_only && (known.1 || saved_partial);
     let (suggestions, next_cursor) = recent.page(store, after)?;
     // Activity only sets discovery order. Each checkout still needs Git proof.
     let page_cwds = suggestions
@@ -2498,12 +2498,12 @@ fn discover_projects(
             continue;
         }
         let mut context = lookups.context(&suggestion.environment, &suggestion.cwd);
-        indexed_counts_complete &= !context.inspection_incomplete;
         if suggestion.environment == "native"
             && SessionFolderPaths::is_hidden(Path::new(&context.main))
         {
             continue;
         }
+        indexed_counts_complete &= !context.inspection_incomplete;
         if suggestion.environment == "native" {
             suggested_native_paths.push(suggestion.cwd.clone());
         }

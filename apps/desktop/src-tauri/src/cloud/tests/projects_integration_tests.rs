@@ -1634,6 +1634,47 @@ fn later_settings_page_keeps_its_recent_scope_when_other_windows_scan() {
 }
 
 #[test]
+fn incomplete_hidden_folder_does_not_block_index_counts() {
+    let fixture = Fixture::new();
+    let hidden = fixture
+        .directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join(".hidden");
+    fs::create_dir(&hidden).unwrap();
+    fixture
+        .store
+        .lock()
+        .execute(
+            "INSERT INTO session(environment_key,agent,session_id,source_kind,source_label,cwd,
+                first_seen_at,last_seen_at,updated_at_epoch)
+             VALUES('native','pi','hidden','file','synthetic',?1,'synthetic','synthetic',1)",
+            [hidden.to_str().unwrap()],
+        )
+        .unwrap();
+    let deadline = tokio::time::Instant::now();
+    let page = discover_projects(
+        &fixture.store,
+        &mut Cache::default(),
+        (&fixture.authority(), 0),
+        None,
+        (Vec::new(), false),
+        &|| true,
+        ListingWindow {
+            deadline,
+            now: &|| deadline - Duration::from_millis(1),
+            indexed_only: true,
+            more_roots: false,
+        },
+    )
+    .unwrap();
+    assert!(page.groups.is_empty());
+    assert!(page.indexed_counts_complete);
+    assert!(!page.partial);
+}
+
+#[test]
 fn index_only_pages_keep_onboardings_recent_membership_after_activity_changes() {
     let mut fixture = Fixture::new();
     let base = fixture.directory.path().canonicalize().unwrap();
@@ -2547,7 +2588,7 @@ fn an_empty_first_root_consumed_at_the_deadline_continues_to_a_healthy_root() {
         &mut Cache::default(),
         (&authority, 0),
         None,
-        (roots.clone(), false),
+        (roots.clone(), true),
         &|| true,
         ListingWindow {
             indexed_only: true,
@@ -2556,6 +2597,7 @@ fn an_empty_first_root_consumed_at_the_deadline_continues_to_a_healthy_root() {
     )
     .unwrap();
     assert!(indexed.indexed_counts_complete);
+    assert!(!indexed.partial);
     assert!(indexed.source_roots.is_empty());
     assert_eq!(indexed.groups.len(), 1);
     assert_eq!(indexed.groups[0].session_count, 2);
@@ -2669,6 +2711,39 @@ fn cloud_project_discovery_rechecks_scope_before_returning() {
         ListingWindow::new(tokio::time::Instant::now()),
     );
     assert!(matches!(result, Err(error) if error == "Cloud account changed."));
+}
+
+#[test]
+fn index_only_discovery_restarts_if_folder_policy_changes_during_the_read() {
+    let mut fixture = Fixture::new();
+    let authority = fixture.authority();
+    fixture.discover(Vec::new());
+    let change_policy = std::cell::Cell::new(false);
+    let page = fixture
+        .cache
+        .with_indexed_listing(|cache| {
+            discover_projects(
+                &fixture.store,
+                cache,
+                (&authority, 0),
+                None,
+                (Vec::new(), false),
+                &|| {
+                    if change_policy.replace(true) {
+                        fixture.store.add_scan_root(&fixture.project).unwrap();
+                    }
+                    true
+                },
+                ListingWindow {
+                    indexed_only: true,
+                    ..ListingWindow::new(tokio::time::Instant::now() + PROJECT_LISTING_BUDGET)
+                },
+            )
+        })
+        .unwrap();
+    assert!(page.policy_generation.is_none());
+    assert!(!page.indexed_counts_complete);
+    assert!(page.groups.is_empty());
 }
 
 #[test]

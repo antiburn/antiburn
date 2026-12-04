@@ -738,36 +738,44 @@ it.each(["same", "changed"] as const)(
   },
 )
 
-it("continues through an empty partial Settings page to its next cursor", async () => {
-  const { port, ongoing } = cloudProjectFixture()
-  ongoing.groups
-    .mockResolvedValueOnce(projectPage([projectGroup()], firstCursor))
-    .mockResolvedValueOnce({
-      ...projectPage([], secondCursor),
+it.each([true, false])(
+  "continues through an empty partial Settings page (first: %s)",
+  async (first) => {
+    const { port, ongoing } = cloudProjectFixture()
+    const empty = (next: ProjectPage["nextCursor"]) => ({
+      ...projectPage([], next),
       sourceRoots: [],
       partial: true,
     })
-    .mockResolvedValueOnce(projectPage([projectGroup({ id: "later" })]))
-  vi.useFakeTimers()
-  const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
-  const stop = session.subscribe(vi.fn())
-  try {
-    await vi.advanceTimersByTimeAsync(0)
-    expect(ongoing.groups.mock.calls.map(([, cursor]) => cursor)).toEqual([
-      null,
-      firstCursor,
-      secondCursor,
-    ])
-    expect(session.getSnapshot().projects).toMatchObject({
-      hasMore: false,
-      partial: true,
-      groups: [{ id: "studio" }, { id: "later" }],
-    })
-  } finally {
-    stop()
-    vi.useRealTimers()
-  }
-})
+    ongoing.groups
+      .mockResolvedValueOnce(
+        first ? empty(firstCursor) : projectPage([projectGroup()], firstCursor),
+      )
+      .mockResolvedValueOnce(
+        first ? projectPage([projectGroup()], secondCursor) : empty(secondCursor),
+      )
+      .mockResolvedValueOnce(projectPage([projectGroup({ id: "later" })]))
+    vi.useFakeTimers()
+    const session = new CloudSession(port, { analytics: false, projectMode: "automatic" })
+    const stop = session.subscribe(vi.fn())
+    try {
+      await vi.advanceTimersByTimeAsync(0)
+      expect(ongoing.groups.mock.calls.map(([, cursor]) => cursor)).toEqual([
+        null,
+        firstCursor,
+        secondCursor,
+      ])
+      expect(session.getSnapshot().projects).toMatchObject({
+        hasMore: false,
+        partial: true,
+        groups: [{ id: "studio" }, { id: "later" }],
+      })
+    } finally {
+      stop()
+      vi.useRealTimers()
+    }
+  },
+)
 
 it("bounds a listing across different cursors and keeps the unfinished page available", async () => {
   const { port, ongoing } = cloudProjectFixture()

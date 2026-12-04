@@ -291,7 +291,7 @@ export class CloudSession {
     if (
       !this.projectReader.hasRead &&
       (projects?.refreshError ||
-        (this.port.ongoing?.indexedGroups && projects?.folderContinuation))
+        (this.projectReader.usesIndexedCounts && projects?.folderContinuation))
     ) {
       void this.projectReader.retryScope()
       return

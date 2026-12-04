@@ -95,6 +95,52 @@ it("applies the first Team policy before choosing defaults without a workspace l
   }
 })
 
+it("marks the count unavailable for a retained row after a read error", () => {
+  const { port } = cloudProjectFixture()
+  let snapshot = new CloudSession(port, { analytics: false }).getSnapshot()
+  const draft = new CloudProjectDraft({
+    getSnapshot: () => snapshot,
+    hasSavedProject: () => false,
+    viewProjects: ({ groups, sources }) => ({
+      groups: projectViewGroups(groups, sources).map((group) => ({
+        ...group,
+        sessionCountStatus: "verified",
+      })),
+      hasMore: false,
+    }),
+    replaceProjects: (projects) => {
+      snapshot = { ...snapshot, projects }
+    },
+    requireDestination: true,
+    sortNewGroups: true,
+    suggestTeams: () => false,
+  })
+  const group = projectGroup()
+  const { sourceKind, sourcePath } = group.projects[0]!
+  draft.publishGroups(
+    mergeProjectPage(undefined, null, {
+      groups: [group],
+      sourceRoots: [{ sourceKind, path: sourcePath }],
+      nextCursor: null,
+      partial: false,
+    }),
+    [],
+  )
+  draft.publishGroups(
+    mergeProjectPage(undefined, null, {
+      groups: [],
+      sourceRoots: [],
+      nextCursor: null,
+      partial: false,
+    }),
+    [],
+    "paused-after-error",
+  )
+  expect(snapshot.projects?.groups).toMatchObject([
+    { id: group.id, sessionCount: null, sessionCountStatus: "unavailable" },
+  ])
+})
+
 it("keeps confirmed exclusions across reopen while new groups and unconfirmed edits stay local", async () => {
   const { port, ongoing } = cloudProjectFixture()
   const website = projectGroup({
