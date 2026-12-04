@@ -7,6 +7,34 @@ import {
   projectGroup,
 } from "./__tests__/cloudProjectFixtures"
 
+it("applies the first Team policy before choosing defaults without a workspace list", async () => {
+  const { port, ongoing, emitSync } = cloudProjectFixture()
+  delete port.workspaces
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() => expect(session.getSnapshot().projects?.choices.studio).toBe(true))
+    const previous = session.getSnapshot().projects
+    expect(previous?.workspaces).toBeUndefined()
+    expect(session.getSnapshot().teamStatuses).toEqual({})
+
+    const status = ongoingStatus({
+      destinationId: "synthetic-team",
+      consentVersion: "desktop-project-sync-v1",
+    })
+    emitSync(status)
+
+    const current = session.getSnapshot()
+    expect(current.teamStatuses?.["synthetic-team"]).toMatchObject(status)
+    expect(current.projects?.choices).toEqual({ studio: false })
+    expect(current.projects?.selectionKey).not.toBe(previous?.selectionKey)
+    expect(current.projects?.suggestedProjectIds).toBe(previous?.suggestedProjectIds)
+    expect(ongoing.enable).not.toHaveBeenCalled()
+  } finally {
+    stop()
+  }
+})
+
 it("keeps confirmed exclusions across reopen while new groups and unconfirmed edits stay local", async () => {
   const { port, ongoing } = cloudProjectFixture()
   const website = projectGroup({

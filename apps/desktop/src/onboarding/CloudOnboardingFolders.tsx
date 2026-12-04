@@ -19,7 +19,7 @@ import {
   type CloudProjectGroup,
   type CloudWorkspace,
 } from "../lib/cloud"
-import { matchingCloudTeam } from "../lib/cloudDestination"
+import { matchingCloudTeamForFolder } from "../lib/cloudDestination"
 
 import { detectPlatform } from "../lib/platform"
 import { restoreFocusAfterFolderControlRemoval } from "./cloudFolderFocus"
@@ -367,9 +367,7 @@ export function SessionFolderIdentity({
 }) {
   const ProjectIcon = group.isRepository || group.githubOrganization ? FolderGit2 : Folder
   const projectType = ProjectIcon === FolderGit2 ? "Git repository" : "Folder with sessions"
-  const matchingTeam = group.discoveryStale
-    ? undefined
-    : matchingCloudTeam(group.githubOrganization, workspaces)
+  const matchingTeam = matchingCloudTeamForFolder(group, workspaces)
   return (
     <>
       <Tooltip label={projectType}>

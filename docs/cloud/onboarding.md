@@ -31,9 +31,11 @@ After you sign in, continue locally or review the folders you want to sync.
 Choose a destination for each folder you want to sync, even when Personal is
 your only destination. If a repository matches exactly one eligible Team's
 GitHub organization, Desktop shows the Team badge. It can preselect that
-Team for a verified folder even if the scan pauses. Select **Check more
-folders** to continue the scan. Review the suggestions and leave the folders
-you want to keep local set to **Don't sync**.
+Team for a verified folder when the scan finishes or pauses with more folders
+to check. If the scan stops after an error, Desktop can restore a suggestion
+that it verified again. Select **Check more folders** to continue the scan.
+Review the suggestions and leave the folders you want to keep local set to
+**Don't sync**.
 Onboarding shows saved destinations next to new choices. To change a saved
 destination or turn it off, choose the new value and select **Save folder
 changes**. A folder with rules in multiple workspaces can keep one of its

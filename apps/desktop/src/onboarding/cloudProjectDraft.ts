@@ -6,30 +6,32 @@ import {
   type CloudWorkspace,
   type DesktopCloudProjectGroup,
 } from "../lib/cloud"
-import { matchingCloudTeam, workspaceGithubBinding } from "../lib/cloudDestination"
 import { sortOnboardingProjectGroups } from "./CloudOnboardingFolders"
 import { startProjectScan, type ProjectPages } from "./cloudProjectPages"
 import {
   cloudUploadStatusUnknown,
   displayedProjectConfirmationKey,
   hasSavedProjectPermission,
+  hasRecordedChoiceForFolder,
   hasRecordedFolderChoice,
   projectConfirmationKey,
   projectConfirmationMayBeIncomplete,
   projectSelectionKey,
   savedProjectPolicies,
+  sameTeamSuggestion,
   selectedProjects,
   supportedProjectSelections,
   teamFoldersToConfirm,
+  teamSuggestionProof,
+  verifiedFolderBinding,
   type CloudViewSnapshot,
+  type TeamSuggestionBinding,
 } from "./cloudSessionState"
 
 type Projects = NonNullable<CloudViewSnapshot["projects"]>
 
-type TeamSuggestion = {
+type TeamSuggestion = TeamSuggestionBinding & {
   kind: "suggested" | "suspended"
-  binding: string
-  workspaceBinding: string
 }
 
 type DiscoveryChoice = { kind: "manual"; binding: string } | TeamSuggestion
@@ -85,14 +87,14 @@ export class CloudProjectDraft {
   }
 
   /** Remove suggestions covered by a saved choice. The session publishes both updates together. */
-  receivePolicy(status: CloudOngoingStatus, personal: boolean) {
+  receivePolicy(status: CloudOngoingStatus, personal: boolean, snapshot: CloudViewSnapshot) {
     if (personal) {
       this.confirmedChoices = status.projectChoices ?? {}
       this.needsChoiceReview =
         status.consentVersion === "desktop-project-sync-v1" &&
         Object.keys(this.confirmedChoices).length === 0
     }
-    const projects = this.observer.getSnapshot().projects
+    const projects = snapshot.projects
     if (!projects) return
     const superseded = projects.groups.filter((group) =>
       hasRecordedFolderChoice(status.projectChoices, group),
@@ -108,24 +110,34 @@ export class CloudProjectDraft {
       this.clearSuggestion(id, suggestion, false)
       cleared = true
     }
-    if (!cleared && (!personal || !projects.loaded || projects.loading)) return
-    const choices = this.viewChoices(projects.groups, projects.workspaces)
+    if (!cleared && (!projects.loaded || projects.loading)) return
+    const choices = this.viewChoices(
+      projects.groups,
+      projects.workspaces,
+      snapshot.teamStatuses,
+    )
+    const selectionKey = this.selectionKey(projects.groups, choices)
+    if (!personal && !cleared && selectionKey === projects.selectionKey) return
     return {
       ...projects,
       choices,
       targets: this.targets,
-      suggestedProjectIds: this.suggestedProjectIds,
-      selectionKey: this.selectionKey(projects.groups, choices),
+      ...(cleared && { suggestedProjectIds: this.collectSuggestedProjectIds() }),
+      selectionKey,
       needsChoiceReview: this.needsChoiceReview,
     }
   }
 
-  private viewChoices(groups: CloudProjectGroup[], workspaces?: readonly CloudWorkspace[]) {
+  private viewChoices(
+    groups: CloudProjectGroup[],
+    workspaces?: readonly CloudWorkspace[],
+    teamStatuses = this.observer.getSnapshot().teamStatuses,
+  ) {
     const defaultSelection =
       !this.observer.requireDestination &&
       !this.needsChoiceReview &&
       (workspaces?.length ?? 0) <= 1 &&
-      Object.keys(this.observer.getSnapshot().teamStatuses ?? {}).length === 0
+      Object.keys(teamStatuses ?? {}).length === 0
     return cloudProjectChoices(groups, this.confirmedChoices, this.choices, defaultSelection)
   }
 
@@ -282,6 +294,7 @@ export class CloudProjectDraft {
     if (this.observer.suggestTeams())
       this.updateTeamSuggestions(groups, workspaces, snapshot, {
         canSuggest: state === "paused" || !incompleteRead,
+        canRestore: state === "paused-after-error",
         scopeVerified: !provisional && !preview,
         incompleteRead,
       })
@@ -298,7 +311,7 @@ export class CloudProjectDraft {
         loaded: !provisional && !preview,
         loading: provisional || preview,
         preview,
-        suggestedProjectIds: this.suggestedProjectIds,
+        suggestedProjectIds: this.collectSuggestedProjectIds(),
         retrying: state === "refreshing",
         paging:
           state === "paging" || (state === "refreshing" && hasMore) ? "pending" : undefined,
@@ -313,7 +326,7 @@ export class CloudProjectDraft {
     )
   }
 
-  private get suggestedProjectIds() {
+  private collectSuggestedProjectIds() {
     const ids = new Set<string>()
     for (const [id, choice] of this.discoveryChoices) {
       if (choice.kind === "suggested") ids.add(id)
@@ -329,67 +342,62 @@ export class CloudProjectDraft {
     else this.discoveryChoices.delete(id)
   }
 
-  /** Check active suggestions on every read. Add suggestions only after a pause or completion. */
+  /** Check active suggestions on every read. After an error, restore only previous suggestions. */
   private updateTeamSuggestions(
     groups: CloudProjectGroup[],
     workspaces: readonly CloudWorkspace[] | undefined,
     snapshot: CloudViewSnapshot,
     {
       canSuggest,
+      canRestore,
       scopeVerified,
       incompleteRead,
-    }: { canSuggest: boolean; scopeVerified: boolean; incompleteRead: boolean },
+    }: {
+      canSuggest: boolean
+      canRestore: boolean
+      scopeVerified: boolean
+      incompleteRead: boolean
+    },
   ) {
     const previousSuggestions = new Map<string, TeamSuggestion>()
     for (const [id, choice] of this.discoveryChoices) {
       if (choice.kind !== "manual") previousSuggestions.set(id, choice)
     }
-    const savedChoices = [
-      this.confirmedChoices,
-      ...Object.values(snapshot.teamStatuses ?? {}).map(
-        (policy) => policy.projectChoices ?? {},
-      ),
-    ]
     for (const group of groups) {
-      const team = matchingCloudTeam(group.githubOrganization, workspaces)
-      const eligible =
-        scopeVerified &&
-        group.captureSupported &&
-        group.groupingComplete &&
-        !group.discoveryStale &&
-        !group.confirmationPending
-      const binding = eligible ? group.confirmationKey : undefined
-      const workspaceBinding = team && workspaceGithubBinding(team)
+      const binding = scopeVerified ? verifiedFolderBinding(group) : undefined
+      const proof = binding ? teamSuggestionProof(group, workspaces) : undefined
       const previous = previousSuggestions.get(group.id)
       if (previous) {
         previousSuggestions.delete(group.id)
         this.clearSuggestion(group.id, previous, !binding)
         if (!binding) continue
-        if (workspaceBinding !== previous.workspaceBinding || previous.binding !== binding) {
+        if (!sameTeamSuggestion(previous, proof)) {
           this.choices[group.id] = false
           continue
         }
-        if (!canSuggest && previous.kind === "suspended") {
+        if (!canSuggest && !canRestore && previous.kind === "suspended") {
           this.discoveryChoices.set(group.id, previous)
           continue
         }
       }
       if (
         (!canSuggest && !previous) ||
-        !team ||
-        !workspaceBinding ||
-        !binding ||
+        !proof ||
         this.needsChoiceReview ||
         cloudUploadStatusUnknown(snapshot.ongoing) ||
         this.observer.hasSavedProject(group.id) ||
         Object.hasOwn(this.choices, group.id) ||
-        savedChoices.some((saved) => hasRecordedFolderChoice(saved, group)) ||
-        !!teamFoldersToConfirm(snapshot, team.id)
+        hasRecordedChoiceForFolder(snapshot, group) ||
+        !!teamFoldersToConfirm(snapshot, proof.team.id)
       )
         continue
       this.choices[group.id] = true
-      this.targets[group.id] = team.id
-      this.discoveryChoices.set(group.id, { kind: "suggested", binding, workspaceBinding })
+      this.targets[group.id] = proof.team.id
+      this.discoveryChoices.set(group.id, {
+        kind: "suggested",
+        binding: proof.binding,
+        workspaceBinding: proof.workspaceBinding,
+      })
     }
     for (const [id, previous] of previousSuggestions)
       this.clearSuggestion(id, previous, incompleteRead)
@@ -402,7 +410,6 @@ export class CloudProjectDraft {
       if (!projects?.choices[id] || this.observer.hasSavedProject(id)) return false
       const group = projects.groups.find((item) => item.id === id)
       const staged = this.discoveryChoices.get(id)
-      const team = matchingCloudTeam(group?.githubOrganization, projects?.workspaces)
       return (
         !group?.captureSupported ||
         group.discoveryStale ||
@@ -410,7 +417,7 @@ export class CloudProjectDraft {
         !staged ||
         displayedProjectConfirmationKey(group) !== staged.binding ||
         (staged.kind === "suggested" &&
-          (!team || workspaceGithubBinding(team) !== staged.workspaceBinding))
+          !sameTeamSuggestion(staged, teamSuggestionProof(group, projects?.workspaces)))
       )
     })
   }
@@ -443,7 +450,7 @@ export class CloudProjectDraft {
         groups,
         choices,
         targets: this.targets,
-        suggestedProjectIds: this.suggestedProjectIds,
+        suggestedProjectIds: this.collectSuggestedProjectIds(),
         selectionKey: this.selectionKey(groups, choices),
       },
       true,
@@ -482,7 +489,7 @@ export class CloudProjectDraft {
         ...projects,
         choices,
         targets,
-        suggestedProjectIds: this.suggestedProjectIds,
+        suggestedProjectIds: this.collectSuggestedProjectIds(),
         selectionKey: this.selectionKey(projects.groups, choices),
       },
       true,

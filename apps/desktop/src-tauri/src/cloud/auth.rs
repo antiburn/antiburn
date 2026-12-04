@@ -243,16 +243,14 @@ pub struct EligibleWorkspace {
     /// Opaque membership fence for Team; Personal has no membership generation.
     #[serde(skip_serializing)]
     pub membership_generation: Option<String>,
-    /// Verified provider identities for display and destination suggestions only.
-    pub identities: Vec<WorkspaceIdentity>,
+    /// The Team's verified GitHub organization, if the list has exactly one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) github_organization: Option<GithubOrganization>,
 }
 
-/// Display identity for a workspace. It does not prove membership or grant consent.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkspaceIdentity {
-    provider: String,
-    authority: String,
+/// Verified display identity. It does not prove membership or grant consent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(super) struct GithubOrganization {
     subject: String,
     login: String,
 }
@@ -890,29 +888,47 @@ pub(super) fn github_organization_slug(value: &str) -> Option<String> {
     .then(|| value.to_ascii_lowercase())
 }
 
-/// Retain at most one GitHub organization on a Team. Bad metadata leaves the destination usable.
-fn workspace_identities(
+/// Retain one verified GitHub organization on a Team. Other identity kinds do not affect the match.
+fn workspace_github_organization(
     kind: &WorkspaceKind,
     value: Option<serde_json::Value>,
-) -> Vec<WorkspaceIdentity> {
-    let Some(serde_json::Value::Array(mut identities)) = value else {
-        return Vec::new();
+) -> Option<GithubOrganization> {
+    let Some(serde_json::Value::Array(identities)) = value else {
+        return None;
     };
-    if *kind != WorkspaceKind::Team || identities.len() != 1 {
-        return Vec::new();
+    if *kind != WorkspaceKind::Team {
+        return None;
     }
-    let Ok(identity) = serde_json::from_value::<WorkspaceIdentity>(identities.remove(0)) else {
-        return Vec::new();
-    };
-    if identity.provider != "github"
-        || identity.authority != "https://github.com"
-        || !bounded(&identity.subject, 256)
-        || identity.subject.trim() != identity.subject
-        || github_organization_slug(&identity.login).is_none()
+    let mut organizations = identities.into_iter().filter(|identity| {
+        identity["provider"].as_str() == Some("github")
+            && identity["metadata"]["kind"].as_str() == Some("organization")
+    });
+    let organization = organizations.next()?;
+    if organizations.next().is_some() {
+        return None;
+    }
+    #[derive(Deserialize)]
+    struct OrganizationEntry {
+        authority: String,
+        subject: String,
+        metadata: OrganizationMetadata,
+    }
+    #[derive(Deserialize)]
+    struct OrganizationMetadata {
+        login: String,
+    }
+    let entry = serde_json::from_value::<OrganizationEntry>(organization).ok()?;
+    if entry.authority != "https://github.com"
+        || !bounded(&entry.subject, 256)
+        || entry.subject.trim() != entry.subject
+        || github_organization_slug(&entry.metadata.login).is_none()
     {
-        return Vec::new();
+        return None;
     }
-    vec![identity]
+    Some(GithubOrganization {
+        subject: entry.subject,
+        login: entry.metadata.login,
+    })
 }
 
 impl TryFrom<WorkspaceResponse> for Vec<EligibleWorkspace> {
@@ -950,11 +966,12 @@ impl TryFrom<WorkspaceResponse> for Vec<EligibleWorkspace> {
                 {
                     return Err(Failure::InvalidResponse);
                 }
-                let identities = workspace_identities(&workspace.kind, entry.identities);
+                let github_organization =
+                    workspace_github_organization(&workspace.kind, entry.identities);
                 Ok(EligibleWorkspace {
                     workspace,
                     membership_generation: entry.membership_generation,
-                    identities,
+                    github_organization,
                 })
             })
             .collect()

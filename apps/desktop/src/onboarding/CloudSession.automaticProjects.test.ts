@@ -166,14 +166,7 @@ it("keeps Settings choices unselected when the port supports onboarding previews
       id: "example-team",
       name: "Example Team",
       kind: "team" as const,
-      identities: [
-        {
-          provider: "github" as const,
-          authority: "https://github.com" as const,
-          subject: "42",
-          login: "example-org",
-        },
-      ],
+      githubOrganization: { subject: "42", login: "example-org" },
     },
   ])
   ongoing.groups.mockResolvedValue(page)

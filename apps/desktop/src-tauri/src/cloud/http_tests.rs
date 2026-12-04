@@ -106,59 +106,103 @@ pub(super) fn serve_one(listener: &TcpListener, reply: Option<(u16, String)>) ->
 }
 
 #[test]
-fn cloud_http_workspace_list_uses_only_one_valid_github_identity_per_team() {
+fn cloud_http_workspace_list_projects_only_one_verified_github_organization_per_team() {
     use serde_json::json;
 
     let identity = json!({
         "provider":"github", "authority":"https://github.com",
-        "subject":"12345", "login":"Example-Org"
+        "subject":"12345", "metadata": {"kind":"organization", "login":"Example-Org"},
     });
     let single = json!([identity]);
-    let with_field = |field: &str, value| {
+    let changed_field = |field: &str, value| {
         let mut changed = identity.clone();
-        changed[field] = value;
-        json!([changed])
+        *changed.pointer_mut(field).unwrap() = value;
+        changed
     };
+    let other_provider = changed_field("/provider", json!("future-provider"));
+    let other_kind = changed_field("/metadata/kind", json!("future-kind"));
+    let invalid_login = changed_field("/metadata/login", json!("example-org/repo"));
     let entries = [
-        ("team", single.clone()),
-        ("personal", single.clone()),
-        ("team", json!([identity, identity])),
-        ("team", json!(null)),
-        ("team", identity.clone()),
+        ("team", single.clone(), true),
+        ("personal", single, false),
+        ("team", json!([identity, identity]), false),
+        ("team", json!(null), false),
+        ("team", identity.clone(), false),
         (
             "team",
-            with_field("authority", json!("https://other.example")),
+            json!([changed_field("/authority", json!("https://other.example"))]),
+            false,
         ),
-        ("team", with_field("provider", json!("other"))),
-        ("team", with_field("subject", json!(12345))),
-        ("team", with_field("subject", json!(" "))),
-        ("team", with_field("login", json!("example-org/repo"))),
+        ("team", json!([other_provider]), false),
+        ("team", json!([other_kind]), false),
+        (
+            "team",
+            json!([changed_field("/subject", json!(12345))]),
+            false,
+        ),
+        (
+            "team",
+            json!([changed_field("/subject", json!(" "))]),
+            false,
+        ),
+        ("team", json!([invalid_login]), false),
+        ("team", json!([identity, invalid_login]), false),
+        ("team", json!([other_provider, identity, other_kind]), true),
+        (
+            "team",
+            json!([{
+                "provider":"github", "authority":"https://github.com", "subject":"12345",
+                "login":"Example-Org"
+            }]),
+            false,
+        ),
+        (
+            "team",
+            json!([changed_field("/metadata", json!({"kind": "organization"}))]),
+            false,
+        ),
+        (
+            "team",
+            json!([{
+                "provider":"github", "authority":"https://github.com", "subject":"12345",
+                "metadata":{"kind":"organization","login":"Example-Org","future_metadata":true},
+                "future_identity_data":{"version": 2}
+            }]),
+            true,
+        ),
     ];
-    let workspaces: Vec<_> = entries
-        .into_iter()
+    let workspaces = entries
+        .iter()
         .enumerate()
-        .map(|(index, (kind, identities))| {
+        .map(|(index, (kind, identities, _))| {
             json!({
                 "workspace_id": format!("12345678-1234-1234-1234-{index:012x}"),
                 "name": "Workspace",
                 "type": kind,
-                "membership_generation": (kind == "team").then_some("opaque"),
-                "identities": identities
+                "membership_generation": (*kind == "team").then_some("opaque"),
+                "identities": identities,
+                "github_organization": "old-org",
+                "future_workspace_data": {"version": 2}
             })
         })
-        .collect();
-    let (config, worker) = server(200, &json!({ "workspaces": workspaces }).to_string());
+        .collect::<Vec<_>>();
+    let (config, worker) = server(
+        200,
+        &json!({ "workspaces": workspaces, "future_list_data": {} }).to_string(),
+    );
     let workspaces = HttpTransport
         .workspaces(&config, "synthetic-access")
         .unwrap();
-    for (index, workspace) in workspaces.into_iter().enumerate() {
+    assert_eq!(workspaces.len(), entries.len());
+    let expected = json!({"subject": "12345", "login": "Example-Org"});
+    for (index, (workspace, (_, _, verified))) in workspaces.into_iter().zip(entries).enumerate() {
         let dto = serde_json::to_value(workspace).unwrap();
-        let expected = if index == 0 {
-            single.clone()
-        } else {
-            json!([])
-        };
-        assert_eq!(dto["identities"], expected, "workspace {index}");
+        assert_eq!(
+            dto.get("githubOrganization"),
+            verified.then_some(&expected),
+            "workspace {index}"
+        );
+        assert!(dto.get("identities").is_none());
         assert!(dto.get("membershipGeneration").is_none());
     }
     worker.join().unwrap();
@@ -185,11 +229,7 @@ fn cloud_http_workspace_list_uses_only_the_current_bearer() {
         workspaces[0].membership_generation.as_deref(),
         Some("opaque-generation")
     );
-    assert!(workspaces[0].identities.is_empty());
-    assert_eq!(
-        serde_json::to_value(&workspaces[0]).unwrap()["identities"],
-        serde_json::json!([])
-    );
+    assert!(workspaces[0].github_organization.is_none());
     let request = worker.join().unwrap();
     assert_eq!(request.line, "GET /v1/captures/destinations HTTP/1.1");
     assert_eq!(

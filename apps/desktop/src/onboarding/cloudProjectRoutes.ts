@@ -10,7 +10,6 @@ import type {
   CloudWorkspace,
   SyncResult,
 } from "../lib/cloud"
-import { matchingCloudTeam, workspaceGithubBinding } from "../lib/cloudDestination"
 import type { ProjectPages } from "./cloudProjectPages"
 import {
   checkOnboardingFolderRoutes,
@@ -18,14 +17,16 @@ import {
   confirmsSavedWrite,
   displayedProjectConfirmationKey,
   expectedFolderRoute,
-  hasRecordedFolderChoice,
+  hasRecordedChoiceForFolder,
   projectBinding,
   projectConfirmationKey,
   projectProofMatches,
   sameCloudPolicyVersion,
+  sameTeamSuggestion,
   selectedProjects,
   supportedProjectSelections,
   teamFoldersToConfirm,
+  teamSuggestionProof,
   type CloudViewSnapshot,
   type RequestedFolderRoute,
 } from "./cloudSessionState"
@@ -59,29 +60,15 @@ function projectFolderRoutes(
     return routes
 }
 
-/** Recheck the displayed folders and workspace before sending each route. */
-function isCurrentProjectFolderRoute(
+/** Recheck the workspace before sending each route. */
+function isCurrentRouteWorkspace(
   snapshot: CloudViewSnapshot,
-  { id, groups, workspace }: ProjectFolderRoute,
-  destinationFor: (id: string) => string,
-  hasSavedProject: (id: string) => boolean,
+  { id, workspace }: ProjectFolderRoute,
 ) {
-  const projects = snapshot.projects
   return (
-    projects?.loaded &&
-    !projects.loading &&
-    !projects.error &&
-    !cloudUploadStatusUnknown(snapshot.ongoing) &&
     availableWorkspaces(snapshot).some(
       (item) => item.id === id && item.kind === workspace?.kind,
-    ) &&
-    !teamFoldersToConfirm(snapshot, id) &&
-    groups.every(
-      (group) =>
-        destinationFor(group.id) === id &&
-        !hasSavedProject(group.id) &&
-        projectProofMatches(projects, group.id, displayedProjectConfirmationKey(group)),
-    )
+    ) && !teamFoldersToConfirm(snapshot, id)
   )
 }
 
@@ -99,19 +86,15 @@ function isCurrentTeamSuggestion(
     projects.targets?.[group.id] !== destinationId
   )
     return false
-  const previousTeam = matchingCloudTeam(
-    group.githubOrganization,
-    displayed.projects.workspaces,
-  )
   const currentGroup = projects.groups.find(({ id }) => id === group.id)
-  const team = matchingCloudTeam(currentGroup?.githubOrganization, projects.workspaces)
+  if (!currentGroup) return false
+  const previous = teamSuggestionProof(group, displayed.projects.workspaces)
+  const proof = teamSuggestionProof(currentGroup, projects.workspaces)
   return (
-    !!previousTeam &&
-    team?.id === destinationId &&
-    workspaceGithubBinding(previousTeam) === workspaceGithubBinding(team) &&
-    ![current.ongoing, ...Object.values(current.teamStatuses ?? {})].some((policy) =>
-      hasRecordedFolderChoice(policy?.projectChoices, group),
-    )
+    !!previous &&
+    proof?.team.id === destinationId &&
+    sameTeamSuggestion(previous, proof) &&
+    !hasRecordedChoiceForFolder(current, currentGroup)
   )
 }
 
@@ -308,17 +291,9 @@ export function createFolderRouteWriter(session: FolderRouteSession) {
         const expected = expectedFolderRoute(pages?.groups ?? [], selected, groups)
         requested.push({ target, name: workspace?.name ?? "Personal", expected })
         try {
-          if (
-            !session.canUseChoices() ||
-            !groups.every(canWriteGroup) ||
-            !isCurrentProjectFolderRoute(
-              session.getSnapshot(),
-              route,
-              destinationFor,
-              session.hasSavedProject,
-            )
-          )
-            throw new Error("Folder choices or workspace availability changed.")
+          const latest = session.getSnapshot()
+          if (!isCurrentRouteWorkspace(latest, route))
+            throw new Error("Workspace availability changed.")
           const policy = session.policy(id)
           if (policy?.consentVersion === "desktop-project-sync-v1") {
             await addPendingProjects(
@@ -332,6 +307,18 @@ export function createFolderRouteWriter(session: FolderRouteSession) {
               canWriteGroup,
             )
           } else {
+            if (
+              !session.canUseChoices() ||
+              cloudUploadStatusUnknown(latest.ongoing) ||
+              !groups.every(
+                (group) =>
+                  destinationFor(group.id) === id &&
+                  !session.hasSavedProject(group.id) &&
+                  projectProofMatches(latest.projects, group.id, group.confirmationKey) &&
+                  canWriteGroup(group),
+              )
+            )
+              throw new Error("Folder choices changed.")
             const status = await port.enable(
               projectSyncConsent(target, pages?.sources ?? [], selected, {
                 ...singleWorkspaceChoices,

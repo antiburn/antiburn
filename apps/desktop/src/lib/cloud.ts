@@ -24,20 +24,12 @@ export type CloudStatus =
   | "credential_failed"
   | "unavailable"
   | "reauth_required"
-/** Verified display identity from the eligible workspace list. It does not grant access. */
-interface CloudWorkspaceIdentity {
-  provider: "github"
-  authority: "https://github.com"
-  subject: string
-  login: string
-}
-
-/** Workspace display data. Only entries from the eligible list include identities. */
+/** Workspace display data. Rust verifies the organization on eligible Teams. */
 export interface CloudWorkspace {
   id: string
   name: string
   kind: "personal" | "team"
-  identities?: readonly CloudWorkspaceIdentity[]
+  githubOrganization?: { subject: string; login: string }
 }
 /** Nested setup view, separate from the host's persisted onboarding step. */
 export type CloudScreen = "handoff" | "identity" | "folders" | "complete"

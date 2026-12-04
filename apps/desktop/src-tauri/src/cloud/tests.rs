@@ -302,7 +302,7 @@ impl Transport for Arc<FakeTransport> {
                 membership_generation: (workspace.kind == WorkspaceKind::Team)
                     .then(|| "synthetic-membership".into()),
                 workspace,
-                identities: Vec::new(),
+                github_organization: None,
             })
             .collect())
     }

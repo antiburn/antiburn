@@ -509,7 +509,6 @@ export class CloudProjectReader {
       checkedGroupIds = verifiedGroupIds
       const fallback = latest ?? previous
       if (
-        !more &&
         page.retrySamePage &&
         page.partial &&
         !page.groups.length &&

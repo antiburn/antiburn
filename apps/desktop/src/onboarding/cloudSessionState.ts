@@ -15,7 +15,11 @@ import {
   type DesktopCloudProjectGroup,
   type SyncResult,
 } from "../lib/cloud"
-import { personalCloudDestination, workspaceGithubBinding } from "../lib/cloudDestination"
+import {
+  matchingCloudTeamForFolder,
+  personalCloudDestination,
+  workspaceGithubBinding,
+} from "../lib/cloudDestination"
 import type { LocalToolsStatus } from "../lib/ipcPayloads"
 import { canRetryTeamUploads } from "./cloudTeamRetry"
 
@@ -820,6 +824,48 @@ export function hasRecordedFolderChoice(
   return (
     !!choices &&
     (Object.hasOwn(choices, id) || (!!legacyOptOutId && Object.hasOwn(choices, legacyOptOutId)))
+  )
+}
+
+/** A recorded choice in any workspace supersedes an automatic Team suggestion. */
+export function hasRecordedChoiceForFolder(
+  snapshot: CloudViewSnapshot,
+  group: CloudProjectGroup,
+) {
+  return [snapshot.ongoing, ...Object.values(snapshot.teamStatuses ?? {})].some((policy) =>
+    hasRecordedFolderChoice(policy?.projectChoices, group),
+  )
+}
+
+/** Bind an automatic suggestion to both the verified folder and the matched organization. */
+export function teamSuggestionProof(
+  group: CloudProjectGroup,
+  workspaces: readonly CloudWorkspace[] | undefined,
+) {
+  const binding = verifiedFolderBinding(group)
+  if (!binding) return
+  const team = matchingCloudTeamForFolder(group, workspaces)
+  const workspaceBinding = team && workspaceGithubBinding(team)
+  if (team && workspaceBinding) return { team, binding, workspaceBinding }
+}
+
+/** Read the binding only while the current scan proves the folder's members. */
+export function verifiedFolderBinding(group: CloudProjectGroup) {
+  if (group.captureSupported && group.groupingComplete && !group.discoveryStale)
+    return group.confirmationKey
+}
+
+/** Folder and organization evidence saved with an active or suspended suggestion. */
+export type TeamSuggestionBinding = { binding: string; workspaceBinding: string }
+
+/** Compare the exact folder and organization that produced a suggestion. */
+export function sameTeamSuggestion(
+  previous: TeamSuggestionBinding,
+  current: TeamSuggestionBinding | undefined,
+) {
+  return (
+    previous.binding === current?.binding &&
+    previous.workspaceBinding === current.workspaceBinding
   )
 }
 

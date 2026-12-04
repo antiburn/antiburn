@@ -13,7 +13,7 @@ const personal = { id: "synthetic-personal", name: "Personal", kind: "personal" 
 const team = { id: "synthetic-team", name: "Example Team", kind: "team" } as const
 const teamWithOrganization = (login: string, subject = "42"): CloudWorkspace => ({
   ...team,
-  identities: [{ provider: "github", authority: "https://github.com", subject, login }],
+  githubOrganization: { subject, login },
 })
 
 async function choosePersonalDestination() {
@@ -1819,6 +1819,130 @@ it.each([true, false])(
     ])
     if (!retrySamePage)
       expect(screen.getByRole("button", { name: "Start syncing" })).toBeDisabled()
+    expect(ongoing.enable).not.toHaveBeenCalled()
+  },
+)
+
+it.each([true, false])(
+  "retains proof from a later cursor only when its empty reply can resume (%s)",
+  async (retrySamePage) => {
+    const { port, ongoing } = cloudProjectFixture()
+    const group = projectGroup({ githubOrganization: "example-org" })
+    const cursor = { environment: "native", cwd: group.path }
+    const { sourceKind, sourcePath } = group.projects[0]!
+    const first = {
+      groups: [],
+      sourceRoots: [{ sourceKind, path: sourcePath }],
+      nextCursor: cursor,
+      partial: false,
+      policyGeneration: "1",
+    }
+    const second = {
+      ...first,
+      groups: [group],
+      nextCursor: null,
+      partial: true,
+      retrySamePage: true,
+    }
+    port.workspaces = vi.fn(async () => [personal, teamWithOrganization("example-org")])
+    port.ongoing!.previewGroups = vi.fn(async () => first)
+    ongoing.groups
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(second)
+      .mockResolvedValue({ ...second, groups: [], retrySamePage })
+    const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+    render(
+      <CloudOnboarding
+        session={session}
+        analytics={false}
+        onBack={vi.fn()}
+        onComplete={vi.fn()}
+      />,
+    )
+
+    await waitFor(() => {
+      const calls = ongoing.groups.mock.calls.map(([, cursor]) => cursor)
+      expect(calls.slice(0, 3)).toEqual([null, cursor, cursor])
+      expect(calls.slice(1)).toEqual(calls.slice(1).map(() => cursor))
+      expect(session.getSnapshot().projects?.paging).toBeUndefined()
+      if (retrySamePage) expect(session.getSnapshot().projects?.refreshError).toBeTruthy()
+    })
+    const destination = screen.getByRole("combobox", { name: /Sync destination for Studio/ })
+    expect(destination).toHaveValue(retrySamePage ? team.id : "")
+    expect(session.getSnapshot().projects?.groups).toMatchObject([
+      { id: group.id, captureSupported: retrySamePage },
+    ])
+    expect(ongoing.enable).not.toHaveBeenCalled()
+  },
+)
+
+it.each(["unchanged", "relinked", "manual", "saved"] as const)(
+  "restores only the same unsuperseded Team suggestion after a later page fails (%s)",
+  async (outcome) => {
+    const { port, ongoing, emitSync } = cloudProjectFixture()
+    const studio = projectGroup({ githubOrganization: "example-org" })
+    const docs = projectGroup({
+      id: "docs",
+      label: "Docs",
+      githubOrganization: "example-org",
+      path: "/Example/Docs",
+      folderPaths: ["/Example/Docs"],
+      projects: [{ ...studio.projects[0]!, projectPath: "/Example/Docs" }],
+    })
+    const { sourceKind, sourcePath } = studio.projects[0]!
+    const listing = {
+      groups: [studio],
+      sourceRoots: [{ sourceKind, path: sourcePath }],
+      nextCursor: null,
+      partial: false,
+      policyGeneration: "1",
+    }
+    const workspaces = vi.fn(async () => [personal, teamWithOrganization("example-org")])
+    port.workspaces = workspaces
+    port.ongoing!.previewGroups = vi.fn(async () => listing)
+    ongoing.groups.mockResolvedValue(listing)
+    const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+    render(
+      <CloudOnboarding
+        session={session}
+        analytics={false}
+        onBack={vi.fn()}
+        onComplete={vi.fn()}
+      />,
+    )
+
+    const studioDestination = { name: /Sync destination for Studio/ }
+    const destination = await screen.findByRole("combobox", studioDestination)
+    await waitFor(() => expect(destination).toHaveValue(team.id))
+    if (outcome === "manual") fireEvent.change(destination, { target: { value: personal.id } })
+    if (outcome === "saved")
+      act(() =>
+        emitSync(
+          ongoingStatus({
+            destinationId: team.id,
+            consentVersion: "desktop-project-sync-v1",
+            projectChoices: { studio: false },
+          }),
+        ),
+      )
+    if (outcome === "relinked")
+      workspaces.mockResolvedValue([personal, teamWithOrganization("example-org", "43")])
+
+    const nextCursor = { environment: "native", cwd: "/Example/Next" }
+    ongoing.groups.mockImplementation(async (_binding, cursor) => {
+      if (cursor) throw new Error("Temporary folder read failure")
+      return { ...listing, groups: [studio, docs], nextCursor }
+    })
+    await act(async () => session.loadProjects(false, false))
+
+    expect(session.getSnapshot().projects?.refreshError).toBeTruthy()
+    expect(destination).toHaveValue(
+      outcome === "unchanged" ? team.id : outcome === "manual" ? personal.id : "",
+    )
+    expect(screen.getByRole("combobox", { name: /Sync destination for Docs/ })).toHaveValue("")
+    expect(session.getSnapshot().projects?.suggestedProjectIds?.has(studio.id)).toBe(
+      outcome === "unchanged",
+    )
     expect(ongoing.enable).not.toHaveBeenCalled()
   },
 )

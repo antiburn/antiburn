@@ -555,11 +555,15 @@ export class CloudSession {
       !this.syncInFlight &&
       savedUploadStatusBecameUnavailable(this.snapshot, status)
     if (destination === "team" && status.destinationId) {
-      const projects = this.projectDraft.receivePolicy(status, false)
+      const team = teamStatusPatch(this.snapshot, status.destinationId, status)
+      const projects = this.projectDraft.receivePolicy(status, false, {
+        ...this.snapshot,
+        ...team,
+      })
       if (projects) this.invalidateContentConfirmation()
       this.publish({
         ...device,
-        ...teamStatusPatch(this.snapshot, status.destinationId, status),
+        ...team,
         ...(projects && { projects }),
       })
       if (recheck) void this.loadProjects()
@@ -576,7 +580,7 @@ export class CloudSession {
       if (recheck) void this.loadProjects()
       return
     }
-    const projects = this.projectDraft.receivePolicy(status, true)
+    const projects = this.projectDraft.receivePolicy(status, true, this.snapshot)
     if (projects && projects.selectionKey !== this.snapshot.projects?.selectionKey)
       this.invalidateContentConfirmation()
     this.publish({ ...device, ongoing: status, ...(projects && { projects }) })
