@@ -179,7 +179,8 @@ export function createFolderRouteWriter(session: FolderRouteSession) {
   ) {
     for (const group of groups) {
       if (!stillBound()) return
-      const personal = session.getSnapshot().cloud.destination?.id
+      const { cloud, ongoing, projects } = session.getSnapshot()
+      const personal = cloud.destination?.id
       const key = displayedProjectConfirmationKey(group)
       const pages = session.getPages()
       const member = pages?.groups.find(({ id }) => id === group.id)
@@ -187,9 +188,11 @@ export function createFolderRouteWriter(session: FolderRouteSession) {
         member && pages ? supportedProjectSelections(member, pages.sources) : undefined
       const policy = session.policy(binding.destinationId)
       if (
+        !session.canUseChoices() ||
+        cloudUploadStatusUnknown(ongoing) ||
         !member ||
         canWriteGroup?.(group) === false ||
-        !projectProofMatches(session.getSnapshot().projects, group.id, key) ||
+        !projectProofMatches(projects, group.id, key) ||
         !selected ||
         key !== projectConfirmationKey(member, selected) ||
         (targets[group.id] ?? (settings ? undefined : personal)) !== binding.destinationId ||

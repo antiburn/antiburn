@@ -1592,6 +1592,80 @@ it("skips a later Team suggestion if its organization changes during a mixed sav
   expect(ongoing.setProject).not.toHaveBeenCalled()
 })
 
+it("keeps a saved Team folder and skips the next write when Personal status becomes unavailable", async () => {
+  const { port, ongoing, emitSync } = cloudProjectFixture()
+  const studio = projectGroup()
+  const { sourceKind, sourcePath } = studio.projects[0]!
+  const path = "/Example/Docs"
+  const docs = projectGroup({
+    id: "docs",
+    label: "Docs",
+    path,
+    folderPaths: [path],
+    projects: [{ sourceKind, sourcePath, projectPath: path }],
+  })
+  ongoing.groups.mockResolvedValue({
+    groups: [studio, docs],
+    sourceRoots: [{ sourceKind, path: sourcePath }],
+    nextCursor: null,
+    partial: false,
+  })
+  port.workspaces = vi.fn(async () => [personal, team])
+  let teamStatus = ongoingStatus({
+    status: "ready",
+    destinationId: team.id,
+    consentVersion: "desktop-project-sync-v1",
+    policyRevision: "team-before",
+  })
+  ongoing.status.mockImplementation(async () => ongoingStatus({ teamStatuses: [teamStatus] }))
+  let finishFirst!: () => void
+  ongoing.setProject.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finishFirst = () => {
+          teamStatus = {
+            ...teamStatus,
+            policyRevision: "studio-saved",
+            projects: studio.projects,
+            projectChoices: { studio: true },
+          }
+          resolve(teamStatus)
+        }
+      }),
+  )
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+  render(
+    <CloudOnboarding
+      session={session}
+      analytics={false}
+      onBack={vi.fn()}
+      onComplete={vi.fn()}
+    />,
+  )
+
+  const first = await screen.findByRole("combobox", { name: /Sync destination for Studio/ })
+  await waitFor(() => expect(first).toBeEnabled())
+  const second = screen.getByRole("combobox", { name: /Sync destination for Docs/ })
+  fireEvent.change(first, { target: { value: team.id } })
+  fireEvent.change(second, { target: { value: team.id } })
+  fireEvent.click(screen.getByRole("button", { name: "Start syncing" }))
+  await waitFor(() =>
+    expect(ongoing.setProject).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ groupId: studio.id, destinationId: team.id, selected: true }),
+    ),
+  )
+
+  act(() => emitSync(ongoingStatus({ status: "storage_unavailable", storageKnown: false })))
+  await act(async () => finishFirst())
+
+  expect(screen.getByText(/Could not confirm folder sync for Example Team/)).toBeVisible()
+  expect(session.getSnapshot().teamStatuses?.[team.id]?.projects).toEqual(studio.projects)
+  expect(session.projectHasSavedPermission(studio.id, teamStatus)).toBe(true)
+  expect(session.projectHasSavedPermission(docs.id, teamStatus)).toBe(false)
+  expect(ongoing.setProject).toHaveBeenCalledOnce()
+  expect(ongoing.enable).not.toHaveBeenCalled()
+})
+
 it("keeps the folder proof when Settings re-adds a Team suggestion", async () => {
   const { port, ongoing } = cloudProjectFixture()
   const githubOrganization = "example-org"
