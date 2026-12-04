@@ -17,6 +17,7 @@ import {
   openPrivacyPolicy,
   type AppInfo,
 } from "../../lib/ipc"
+import { SESSION_RETENTION_DESCRIPTION } from "../../lib/presentation/sessionRetentionCopy"
 import type { AppSettingsController } from "./useAppSettings"
 
 /**
@@ -25,7 +26,7 @@ import type { AppSettingsController } from "./useAppSettings"
  *
  * This pane is the long form of a promise the rest of the app only has room to
  * gesture at. It is deliberately specific — naming what can be stored, its
- * configurable retention, and exactly what goes online and why — because
+ * retention, and exactly what goes online and why — because
  * a local-first app's privacy page is worth nothing if it is written in the
  * same reassuring generalities as everyone else's. antiburn goes online as
  * the reader's own agent, with the reader's own credentials. What it never
@@ -146,9 +147,8 @@ export function PrivacyPane({ settings, update, loaded, info }: PrivacyPaneProps
             contain file text.
           </Disclosure>
           <Disclosure label="Session data stays for 30 days">
-            antiburn keeps saved sessions and analysis for 30 days after their last activity.
-            Your agents&rsquo; original transcripts stay on disk. Provider usage readings follow
-            a separate retention policy. Clear index removes those readings.
+            {SESSION_RETENTION_DESCRIPTION} Provider usage readings follow a separate retention
+            policy. Clear index removes those readings.
           </Disclosure>
           <Disclosure label="When your work can leave this machine">
             There is no antiburn account, and nothing of ours you have to reach for the app to

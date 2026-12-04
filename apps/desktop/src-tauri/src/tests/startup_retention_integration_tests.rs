@@ -1,5 +1,8 @@
 use super::*;
-use crate::store::{SessionKey, SessionRecord};
+use crate::store::{
+    PROVIDER_USAGE_RETENTION_KEY, SessionKey, SessionRecord,
+    model::{RETAIN_SESSION_DATA_FOREVER, SESSION_DATA_RETENTION_DAYS_30},
+};
 
 #[tokio::test]
 async fn startup_expires_legacy_forever_sessions_and_leaves_transcripts_on_disk() {
@@ -36,8 +39,8 @@ async fn startup_expires_legacy_forever_sessions_and_leaves_transcripts_on_disk(
         connection.pragma_update(None, "user_version", 97).unwrap();
         connection
             .execute(
-                "INSERT OR REPLACE INTO setting (key, value) VALUES ('sessionDataRetentionDays', '-1')",
-                [],
+                "INSERT OR REPLACE INTO setting (key, value) VALUES ('sessionDataRetentionDays', ?1)",
+                [RETAIN_SESSION_DATA_FOREVER.to_string()],
             )
             .unwrap();
     }
@@ -49,7 +52,16 @@ async fn startup_expires_legacy_forever_sessions_and_leaves_transcripts_on_disk(
 
     let store = open_store(data_dir).await.unwrap();
 
-    assert_eq!(store.settings_snapshot().session_data_retention_days, 30);
+    assert_eq!(
+        store.settings_snapshot().session_data_retention_days,
+        SESSION_DATA_RETENTION_DAYS_30
+    );
+    assert_eq!(
+        store
+            .internal_value(PROVIDER_USAGE_RETENTION_KEY)
+            .as_deref(),
+        Some("-1")
+    );
     assert_eq!(
         store.provider_usage_retention_cutoff_epoch(now).unwrap(),
         None

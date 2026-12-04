@@ -17,6 +17,7 @@ import { PushButton } from "../../../../components/ui/PushButton"
 import { appInfoStore } from "../../../../lib/appInfoStore"
 import { openCloudWaitlist, openFolderAccessSettings, type AppInfo } from "../../../../lib/ipc"
 import { byteLabel } from "../../../../lib/presentation/scanStatusCopy"
+import { SESSION_RETENTION_DESCRIPTION } from "../../../../lib/presentation/sessionRetentionCopy"
 import { useFolderPermissionFlow } from "../../../../lib/useFolderPermissionFlow"
 import { SettingsRow, SettingsToggleRow } from "../../../settings/SettingsSearchRows"
 import { useAppSettings, type AppSettingsController } from "../../../settings/useAppSettings"
@@ -113,10 +114,7 @@ function RetentionSection() {
   return (
     <SectionGroup title="Local data">
       <Card>
-        <SettingsRow
-          searchId="retention"
-          description="Antiburn keeps saved sessions and analysis for 30 days after their last activity. Your agents’ original transcripts stay on disk."
-        />
+        <SettingsRow searchId="retention" description={SESSION_RETENTION_DESCRIPTION} />
         <div className="@container px-4 py-2">
           <div className="flex flex-col items-start gap-x-3 gap-y-1 @min-[480px]:flex-row @min-[480px]:items-center @min-[480px]:justify-between">
             <p className="min-w-0 type-footnote text-pretty text-label-secondary">
