@@ -2,6 +2,7 @@
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, ffi::OsStr, io::Read, time::Duration};
 use url::Url;
@@ -359,7 +360,7 @@ const AVATAR_PATH_PREFIX: &str = "/u/";
 fn deserialize_avatar_url<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
-    let value = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+    let value = Box::<RawValue>::deserialize(deserializer)?;
     let avatar_url = serde_json::from_str::<String>(value.get())
         .ok()
         .filter(|value| bounded(value, 2048))
@@ -872,7 +873,7 @@ struct WorkspaceEntry {
     // This field is required, including when its value is null.
     #[serde(deserialize_with = "Option::deserialize")]
     membership_generation: Option<String>,
-    identities: Option<serde_json::Value>,
+    identities: Option<Box<RawValue>>,
 }
 
 /// Accept a single GitHub account slug without aliases or path components.
@@ -891,17 +892,25 @@ pub(super) fn github_organization_slug(value: &str) -> Option<String> {
 /// Retain one verified GitHub organization on a Team. Other identity kinds do not affect the match.
 fn workspace_github_organization(
     kind: &WorkspaceKind,
-    value: Option<serde_json::Value>,
+    value: Option<Box<RawValue>>,
 ) -> Option<GithubOrganization> {
-    let Some(serde_json::Value::Array(identities)) = value else {
-        return None;
-    };
     if *kind != WorkspaceKind::Team {
         return None;
     }
+    #[derive(Deserialize)]
+    struct IdentityKind {
+        provider: String,
+        metadata: MetadataKind,
+    }
+    #[derive(Deserialize)]
+    struct MetadataKind {
+        kind: String,
+    }
+    let value = value?;
+    let identities = serde_json::from_str::<Vec<&RawValue>>(value.get()).ok()?;
     let mut organizations = identities.into_iter().filter(|identity| {
-        identity["provider"].as_str() == Some("github")
-            && identity["metadata"]["kind"].as_str() == Some("organization")
+        serde_json::from_str::<IdentityKind>(identity.get())
+            .is_ok_and(|entry| entry.provider == "github" && entry.metadata.kind == "organization")
     });
     let organization = organizations.next()?;
     if organizations.next().is_some() {
@@ -917,7 +926,7 @@ fn workspace_github_organization(
     struct OrganizationMetadata {
         login: String,
     }
-    let entry = serde_json::from_value::<OrganizationEntry>(organization).ok()?;
+    let entry = serde_json::from_str::<OrganizationEntry>(organization.get()).ok()?;
     if entry.authority != "https://github.com"
         || !bounded(&entry.subject, 256)
         || entry.subject.trim() != entry.subject

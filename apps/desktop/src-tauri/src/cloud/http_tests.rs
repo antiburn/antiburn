@@ -209,6 +209,34 @@ fn cloud_http_workspace_list_projects_only_one_verified_github_organization_per_
 }
 
 #[test]
+fn cloud_http_skips_deep_malformed_identity_metadata_without_losing_workspaces() {
+    let nested = format!("{}null{}", "[".repeat(256), "]".repeat(256));
+    let list = format!(
+        r#"{{"workspaces":[
+            {{"workspace_id":"12345678-1234-1234-1234-123456789abc","name":"Team","type":"team",
+              "membership_generation":"opaque","identities":[{nested},
+                {{"provider":"github","authority":"https://github.com","subject":"42",
+                  "metadata":{{"kind":"organization","login":"example-org"}}}}
+              ]}},
+            {{"workspace_id":"12345678-1234-1234-1234-123456789abd","name":"Other","type":"team",
+              "membership_generation":"opaque","identities":{nested}}}
+        ]}}"#,
+    );
+    let (config, worker) = server(200, &list);
+    let workspaces = HttpTransport
+        .workspaces(&config, "synthetic-access")
+        .unwrap();
+    assert_eq!(workspaces.len(), 2);
+    let team = serde_json::to_value(&workspaces[0]).unwrap();
+    assert_eq!(
+        team["githubOrganization"],
+        serde_json::json!({"subject":"42", "login":"example-org"}),
+    );
+    assert!(workspaces[1].github_organization.is_none());
+    worker.join().unwrap();
+}
+
+#[test]
 fn cloud_http_workspace_list_uses_only_the_current_bearer() {
     let (config, worker) = server(
         200,
