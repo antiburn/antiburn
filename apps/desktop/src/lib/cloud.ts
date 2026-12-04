@@ -138,6 +138,13 @@ export type CloudProjectChoices = Readonly<Record<string, boolean>>
 export function cloudGroupSelected(choices: CloudProjectChoices, groupId: string): boolean {
   return Object.hasOwn(choices, groupId) && choices[groupId] === true
 }
+/** The saved destination of a group, or undefined. A group ID never reads an Object prototype key. */
+export function cloudGroupTarget(
+  targets: Readonly<Record<string, string>> | undefined,
+  groupId: string,
+): string | undefined {
+  return targets && Object.hasOwn(targets, groupId) ? targets[groupId] : undefined
+}
 /**
  * True when any saved choice set keeps an opt-out under the group's older ID.
  * An old opt-in does not carry over, so the group then stays undecided.

@@ -9,6 +9,7 @@ import {
   cloudGroupDecided,
   cloudLegacyOptOut,
   cloudGroupSelected,
+  cloudGroupTarget,
   selectedCloudProjectPaths,
   desktopCloudPort,
   type CloudProjectGroup,
@@ -236,6 +237,12 @@ it("leaves undecided project groups out of the selected paths", () => {
   expect(cloudGroupSelected({}, "unknown-group")).toBe(false)
   expect(cloudGroupSelected({}, "constructor")).toBe(false)
   expect(cloudGroupSelected({ studio: true }, "studio")).toBe(true)
+})
+
+it("reads a saved destination only from the group's own key", () => {
+  expect(cloudGroupTarget({}, "constructor")).toBeUndefined()
+  expect(cloudGroupTarget(undefined, "studio")).toBeUndefined()
+  expect(cloudGroupTarget({ studio: "ws-team" }, "studio")).toBe("ws-team")
 })
 
 it("selects chosen project groups in memory without saving or granting consent", () => {

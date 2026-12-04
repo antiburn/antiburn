@@ -181,11 +181,16 @@ it.each([
   const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
   const stop = session.subscribe(vi.fn())
   try {
-    await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
-    await vi.waitFor(() =>
-      expect(session.getSnapshot().projects?.suggestedProjectIds?.has("studio") ?? false).toBe(
-        suggested,
-      ),
+    // Wait until the groups, workspaces, and saved choices all arrive, then assert once.
+    // A "not suggested" result is otherwise true before the suggestion has its inputs.
+    await vi.waitFor(() => {
+      expect(session.getSnapshot().projects).toMatchObject({ loaded: true })
+      expect(session.getSnapshot().projects?.workspaces).toHaveLength(2)
+      expect(ongoing.status).toHaveBeenCalled()
+    })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(session.getSnapshot().projects?.suggestedProjectIds?.has("studio") ?? false).toBe(
+      suggested,
     )
   } finally {
     stop()
