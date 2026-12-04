@@ -489,9 +489,7 @@ pub struct AccountSession {
     _legacy_workspace: (),
 }
 
-fn reject_workspace_claim<'de, D: serde::Deserializer<'de>>(value: D) -> Result<(), D::Error> {
-    // Unlike the token response, a session response carries no revocation proof.
-    legacy_claim(value)?;
+fn reject_workspace_claim<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
     Err(serde::de::Error::custom("legacy workspace claim"))
 }
 

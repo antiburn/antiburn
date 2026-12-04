@@ -187,9 +187,12 @@ header. Token and logout proof does not use a bearer header. Desktop requests do
 not follow redirects or retry automatically.
 
 Desktop ignores unknown JSON fields in Cloud API responses. It still requires
-and validates the fields it uses. The legacy claims `workspace_id` and `workspace`
-are reserved in token and account session responses. Desktop rejects either claim,
-including a null value. It gets destinations from the eligible workspace list.
+and validates the fields it uses. A legacy workspace-scoped grant is not an
+account grant. Desktop rejects an account session response that contains
+`workspace_id` or `workspace`, including a null value. On token responses,
+Desktop reads these claims so it can revoke a bounded refresh proof, but it
+rejects the grant before using the access token. Desktop gets destinations
+from the eligible workspace list.
 Older Cloud-enabled builds reject extra fields in some responses. Update those
 builds before sending fields they do not recognize.
 
