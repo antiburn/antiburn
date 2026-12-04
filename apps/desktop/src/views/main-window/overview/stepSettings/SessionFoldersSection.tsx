@@ -512,6 +512,7 @@ function AccountSessionFolders({
               !discoveryChecking
             const unavailableTarget = !!target && !workspaces.some(({ id }) => id === target)
             const savedWorkspaceName = target && value?.teamStatuses?.[target]?.workspaceName
+            const wslDistro = wslName(items.find((item) => wslName(item)))
             return (
               <li key={key} data-cloud-folder={key} className={rowClass} tabIndex={-1}>
                 <div className={identityClass}>
@@ -525,9 +526,7 @@ function AccountSessionFolders({
                   />
                 </div>
                 <div className={actionClass}>
-                  {items.some((item) => wslName(item)) && (
-                    <WslOriginBadge distro={wslName(items.find((item) => wslName(item)))} />
-                  )}
+                  {wslDistro && <WslOriginBadge distro={wslDistro} />}
                   {scanningSome && (
                     <span id={scanStateId} className="type-footnote text-label-secondary">
                       Some folders scanned

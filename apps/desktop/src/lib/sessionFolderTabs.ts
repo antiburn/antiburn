@@ -256,18 +256,17 @@ function sumPerRoot(
 /** Merge local clones by repository identity, so one repository is one row. */
 function localTab(sources: SessionFolderSources): SessionsTabFolders {
   // Local rows with a group are native. Ignore WSL and SSH groups at the same path.
+  // Ignore missing groups too: discovery did not find them, so no folder action can use them.
   // A repository-wide group lists its other clones in memberPaths. When groups share a path,
-  // a found group wins over a missing group, then an exact path wins over a member path, then
-  // a repository-wide group, then the lower ID. So the match does not change with the order
-  // of discovery pages, and a row never takes a missing group while a found group covers it.
+  // an exact path wins over a member path, then a repository-wide group, then the lower ID.
+  // So the match does not change with the order of discovery pages.
   const groupOrder = sources.groups
-    .filter(nativeGroup)
+    .filter((group) => nativeGroup(group) && !group.discoveryMissing)
     .sort(
       (a, b) =>
         Number(!!b.repositoryWide) - Number(!!a.repositoryWide) || a.id.localeCompare(b.id),
     )
-  const matchRank = (group: CloudProjectGroup, path: string) =>
-    (group.discoveryMissing ? 2 : 0) + (path === group.path ? 0 : 1)
+  const matchRank = (group: CloudProjectGroup, path: string) => (path === group.path ? 0 : 1)
   const groupByPath = new Map<string, CloudProjectGroup>()
   const rankByPath = new Map<string, number>()
   for (const group of groupOrder)

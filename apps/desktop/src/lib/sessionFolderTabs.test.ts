@@ -597,6 +597,16 @@ describe("Team tab", () => {
     expect(groupIds([wide, gone])).toEqual(["b-wide"])
   })
 
+  it("gives a local row no group ID when only a missing group has its path", () => {
+    const gone = group("a-gone", { path: "/code/app", discoveryMissing: true })
+    const [row] = sessionsTabFolders(
+      tabFor("local"),
+      sources({ groups: [gone], local: [repo("app")] }),
+    ).chosen
+    expect(row).toBeDefined()
+    expect(row!.groupId).toBeUndefined()
+  })
+
   it("trims the local distribution name in the WSL reason", () => {
     const groups = [group("wsl", { environment: "wsl:ubuntu" })]
     const result = sessionsTabFolders(

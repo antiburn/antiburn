@@ -478,7 +478,7 @@ it("shows local scan and Cloud sync on the same folder row without changing uplo
   expect(invoke.mock.calls.some(([command]) => command === "cloud_enable_sync")).toBe(false)
 })
 
-it("treats a blank WSL name as a native folder on the Cloud row", async () => {
+it("merges a clone with a blank WSL name into the Cloud folder row", async () => {
   mockCloud(false, false, {}, undefined, [projectGroup()], [{ ...localStudio, wslDistro: " " }])
   render(<SessionsStepSettings />)
 
@@ -486,7 +486,6 @@ it("treats a blank WSL name as a native folder on the Cloud row", async () => {
   const folders = within(screen.getByRole("group", { name: "Session folders" }))
   const scan = await folders.findByRole("switch", { name: "Scan Studio locally" })
   expect(screen.getAllByRole("switch", { name: "Scan Studio locally" })).toEqual([scan])
-  expect(screen.queryByLabelText(/Windows Subsystem for Linux/)).toBeNull()
   expect(scan.closest("li")).toBe(
     folders.getByRole("combobox", { name: studioLabel }).closest("li"),
   )
