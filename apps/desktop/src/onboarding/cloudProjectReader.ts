@@ -550,6 +550,7 @@ export class CloudProjectReader {
     let workspaces = existing?.workspaces
     let cursor = more ? (next ?? null) : null
     let latest: ProjectPages | undefined
+    let acceptedIndexedPages: ProjectPages | undefined
     let retrySamePage = false
     let scanAdvanced = false
     let remainingEmptyRechecks = 1
@@ -591,10 +592,12 @@ export class CloudProjectReader {
         }
         if (
           this.usesIndexedCounts &&
+          pages !== acceptedIndexedPages &&
           pages.pages.size > 0 &&
           pages.next === null &&
           [...pages.pages.values()].every((page) => page.indexedCountsComplete === true)
         ) {
+          acceptedIndexedPages = pages
           this.acceptIndexedCounts(
             scopeKey,
             pages.pages.values().next().value?.policyGeneration ?? undefined,
