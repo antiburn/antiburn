@@ -162,7 +162,6 @@ pub(super) enum Failure {
 /// Verified upload bounds. Missing or disabled service support never selects a
 /// local default. The profile leaves room for both native companion and metadata.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Capabilities {
     enabled: bool,
     max_expanded_bytes: u64,
@@ -565,7 +564,6 @@ fn capacity_refused(body: &[u8]) -> bool {
 /// Check only a closed API error, not message text from a server or proxy.
 fn api_error_is(body: &[u8], code: &str, retryable: bool) -> bool {
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
     struct ApiError {
         code: String,
         retryable: bool,
@@ -601,7 +599,6 @@ impl<'a> Context<'a> {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Part {
     url: String,
     headers: BTreeMap<String, String>,
@@ -729,7 +726,6 @@ impl<A: RequestAuthority> Transport for HttpTransport<'_, A> {
             "membership_generation": self.membership_generation,
         });
         #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
         struct Reservation {
             reservation_id: String,
         }

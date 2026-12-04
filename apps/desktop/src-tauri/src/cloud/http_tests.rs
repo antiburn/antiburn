@@ -294,10 +294,7 @@ fn cloud_http_session_sends_only_the_access_bearer() {
     let request = worker.join().unwrap();
     assert_eq!(request.line, "GET /v1/devices/grants/current HTTP/1.1");
     request.native_only();
-    assert_eq!(
-        request.header("antiburn-device-metadata"),
-        Some("github-avatar")
-    );
+    assert!(request.header("antiburn-device-metadata").is_none());
     assert_eq!(
         request.header("authorization"),
         Some("Bearer synthetic-access")
@@ -352,6 +349,84 @@ fn session_json() -> serde_json::Value {
 }
 
 #[test]
+fn cloud_http_session_accepts_only_csp_avatar_urls_without_changing_grant_binding() {
+    let tokens: super::auth::Tokens = serde_json::from_value(token_json()).unwrap();
+    let valid = "https://avatars.githubusercontent.com/u/42?v=4&s=128";
+    for (avatar, expected) in [
+        (None, None),
+        (Some(serde_json::Value::Null), None),
+        (Some(42.into()), None),
+        (
+            Some("https://avatars.githubusercontent.com/u/42?v=4".into()),
+            Some(valid),
+        ),
+        (
+            Some("https://avatars.githubusercontent.com/u/42?s=1024&v=4&%73=256".into()),
+            Some(valid),
+        ),
+        (
+            Some("http://avatars.githubusercontent.com/u/42".into()),
+            None,
+        ),
+        (
+            Some("https://avatars.githubusercontent.com.example/u/42".into()),
+            None,
+        ),
+        (
+            Some("https://user@avatars.githubusercontent.com/u/42".into()),
+            None,
+        ),
+        (
+            Some("https://avatars.githubusercontent.com:8443/u/42".into()),
+            None,
+        ),
+        (
+            Some("https://avatars.githubusercontent.com/u/../42".into()),
+            None,
+        ),
+        (
+            Some("https://avatars.githubusercontent.com/42".into()),
+            None,
+        ),
+    ] {
+        let mut body = session_json();
+        if let Some(avatar) = avatar {
+            body["avatar_url"] = avatar;
+        }
+        let (config, worker) = server(200, &body.to_string());
+        let session = HttpTransport.session(&config, "synthetic-access").unwrap();
+        assert!(tokens.matches_session(&session));
+        let session = session
+            .with_personal(super::auth::Workspace {
+                id: "personal".into(),
+                name: "Personal".into(),
+                kind: super::auth::WorkspaceKind::Personal,
+            })
+            .unwrap();
+        let identity = super::auth::Identity::from(&session);
+        assert_eq!(
+            serde_json::to_value(identity).unwrap()["avatarUrl"],
+            serde_json::json!(expected),
+            "{body}",
+        );
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn cloud_http_ignores_deep_malformed_avatar_metadata_without_losing_the_grant() {
+    let nested = format!("{}null{}", "[".repeat(256), "]".repeat(256));
+    let session = session_json().to_string();
+    let body = format!(r#"{{"avatar_url":{nested},{}"#, &session[1..]);
+    let (config, worker) = server(200, &body);
+    let tokens: super::auth::Tokens = serde_json::from_value(token_json()).unwrap();
+    let session = HttpTransport.session(&config, "synthetic-access").unwrap();
+    assert!(tokens.matches_session(&session));
+    assert!(session.avatar_url.is_none());
+    worker.join().unwrap();
+}
+
+#[test]
 fn cloud_http_frozen_token_and_flat_session_responses_bind_exact_authority() {
     let (config, worker) = server(200, &token_json().to_string());
     let tokens = HttpTransport
@@ -394,9 +469,14 @@ fn cloud_http_returns_decoded_logout_proof_before_authority_validation() {
     use super::{engine::Engine, state::StateStore, tests::MemoryVault};
     use std::sync::Arc;
 
-    for expires in [0, 901] {
+    for (field, invalid) in [
+        ("expires_in", serde_json::json!(0)),
+        ("expires_in", serde_json::json!(901)),
+        ("workspace_id", serde_json::json!("legacy")),
+        ("workspace", serde_json::json!({"id":"legacy"})),
+    ] {
         let mut body = token_json();
-        body["expires_in"] = expires.into();
+        body[field] = invalid;
         let proof = body["refresh_token"].clone();
         let (config, listener) = server_listener();
         let worker = std::thread::spawn(move || {

@@ -276,7 +276,11 @@ fn identity() -> CaptureIdentity {
 #[test]
 fn cloud_execution_http_reserve_uses_exact_device_route_and_api_bearer() {
     use super::super::upload::{HttpTransport, Source};
-    let (origin, server) = server(200, r#"{"reservation_id":"reservation"}"#.into(), "");
+    let (origin, server) = server(
+        200,
+        r#"{"reservation_id":"reservation","future_reservation_data":{"version":2}}"#.into(),
+        "",
+    );
     let directory = tempfile::tempdir().unwrap();
     let mut engine = connected(directory.path(), &origin);
     let mut transport = HttpTransport::new(
@@ -319,6 +323,7 @@ fn cloud_execution_http_reserve_capacity_requires_the_flat_typed_error() {
     let valid = serde_json::json!({
         "code": "capture_limit", "message": "Any safe explanation.",
         "retryable": true, "request_id": "synthetic-request",
+        "future_error_data": {"version": 2},
     });
     for (body, expected) in [
         (valid.clone(), TransportError::Backpressure),
@@ -501,6 +506,7 @@ fn cloud_execution_http_capabilities_bound_capture_and_reject_missing_or_changed
         "enabled": true, "max_expanded_bytes": 256 * 1024 * 1024,
         "chunk_expanded_bytes": 8 * 1024 * 1024,
         "source_formats": ["ClaudeJsonl", "OpenCodeSqliteV2"],
+        "future_capabilities": {"version": 2},
     });
     let (origin, worker) = server(200, valid.to_string(), "");
     let directory = tempfile::tempdir().unwrap();
@@ -976,6 +982,7 @@ fn cloud_execution_http_saved_part_has_signed_checksum_length_and_no_api_bearer(
         "url": format!("{object_origin}/object?partNumber=1&uploadId=synthetic"),
         "part_number": 1,
         "headers": {"content-length": bytes.len().to_string(), "x-amz-checksum-sha256": checksum},
+        "future_part_data": {"version": 2},
     }).to_string(), "");
     let directory = tempfile::tempdir().unwrap();
     let mut engine = connected(directory.path(), &origin);

@@ -7,8 +7,9 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react"
-import { ArrowUp, ArrowUpRight, Check, LoaderCircle, Plus, UserRound } from "lucide-react"
+import { ArrowUp, ArrowUpRight, Check, LoaderCircle, Plus } from "lucide-react"
 import appIcon from "../assets/app-icon.png"
+import { CloudAccountAvatar } from "../components/CloudAccountAvatar"
 import { cloudFolderLocalOnlyReason, type CloudPort } from "../lib/cloud"
 import { noteCloudAction } from "../lib/onboardingAnalytics"
 import {
@@ -41,27 +42,6 @@ export interface CloudOnboardingProps {
   analytics?: boolean
   session?: CloudSession
 }
-function CloudIdentityAvatar({ avatar }: { avatar: string | undefined }) {
-  const [loaded, setLoaded] = useState(false)
-  return (
-    <div className="cloud-identity-icon">
-      {!loaded && <UserRound size={32} aria-hidden />}
-      {avatar && (
-        <img
-          src={avatar}
-          alt=""
-          referrerPolicy="no-referrer"
-          hidden={!loaded}
-          onLoad={() => setLoaded(true)}
-        />
-      )}
-      <span className="cloud-verified">
-        <Check size={16} aria-hidden />
-      </span>
-    </div>
-  )
-}
-
 const focusHeading = (node: HTMLHeadingElement | null) => node?.focus()
 
 interface FolderEdit {
@@ -590,10 +570,14 @@ export function CloudOnboarding({
       ) : value.screen === "identity" ? (
         <section className="cloud-setup">
           <div className="cloud-connection cloud-identity">
-            <CloudIdentityAvatar
-              key={value.cloud.identity?.avatar}
-              avatar={value.cloud.identity?.avatar}
-            />
+            <CloudAccountAvatar
+              variant="onboarding"
+              avatarUrl={value.cloud.identity?.avatarUrl}
+            >
+              <span className="cloud-verified">
+                <Check size={16} aria-hidden />
+              </span>
+            </CloudAccountAvatar>
             <h1 className="type-onboarding-title" tabIndex={-1} ref={focusHeading}>
               You’re signed in to antiburn
             </h1>

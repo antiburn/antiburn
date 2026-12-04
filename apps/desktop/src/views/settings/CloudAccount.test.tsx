@@ -66,6 +66,27 @@ function Account({ session }: { session: CloudSession }) {
   return <CloudAccount session={session} value={value} />
 }
 
+it("shows the signed-in avatar in Settings without moving focus from Sign out", async () => {
+  const avatarUrl = "https://avatars.githubusercontent.com/u/42?v=4"
+  const { session } = fixture({
+    ...emptyCloudSnapshot,
+    authEnabled: true,
+    status: "signed_in",
+    identity: { id: "synthetic-account", login: "Example", avatarUrl },
+  })
+  const { container } = render(<Account session={session} />)
+  await screen.findByText("Signed in as Example")
+  const signOut = screen.getByRole("button", { name: "Sign out" })
+  signOut.focus()
+  const avatar = container.querySelector(`img[src="${avatarUrl}"]`)!
+  expect(avatar).toHaveAttribute("referrerpolicy", "no-referrer")
+  fireEvent.load(avatar)
+  expect(avatar).toBeVisible()
+  fireEvent.error(avatar)
+  expect(avatar).not.toBeInTheDocument()
+  expect(signOut).toHaveFocus()
+})
+
 it("lets the user cancel a pending browser approval from Settings", async () => {
   const { session, cancel, signOut } = fixture({
     ...emptyCloudSnapshot,
