@@ -1058,7 +1058,7 @@ it("shows the folder is off when a move stops the old rule but cannot save the n
     expect(picker).toHaveValue(team.id)
     expect(confirm).toHaveBeenCalledWith(
       expect.stringMatching(
-        /Sync to Personal will stop\. Existing uploads stay there\.[\s\S]*Upload full sessions[\s\S]*Team owners and admins can read them\./,
+        /Sync to Personal will stop\. Existing uploads stay there\.[\s\S]*Upload full sessions[\s\S]*Your team's privacy settings control who can read these sessions\./,
       ),
       expect.objectContaining({ title: "Change sync destination?" }),
     )

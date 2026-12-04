@@ -401,7 +401,9 @@ function AccountSessionFolders({
               ? `Sync to ${nameFor(previous)} will stop. Existing uploads stay there.\n\n`
               : ""
             const teamNotice =
-              destination !== personal.id ? " Team owners and admins can read them." : ""
+              destination !== personal.id
+                ? " Your team's privacy settings control who can read these sessions."
+                : ""
             return confirm(
               `${moveNotice}Upload full sessions from ${confirmed.group.path} and ${related} to ${target}?${teamNotice}`,
               {

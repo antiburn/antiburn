@@ -657,7 +657,7 @@ export function CloudOnboarding({
             >
               Sync full sessions from selected folders and their linked worktrees.
               {hasTeamSelection &&
-                " Team owners and admins can read sessions synced to their workspace."}
+                " Your team's privacy settings control who can read these sessions."}
             </p>
           </header>
           {showWorkspaceNote && workspaceNote && (
