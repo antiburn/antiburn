@@ -2,7 +2,14 @@
  * this renderer boundary; saved requests are not capture or upload acceptance.
  */
 import { invoke } from "@tauri-apps/api/core"
-import { appInfo, hasShell, openFolderAccessSettings, requestFolderAccess } from "./ipc"
+import {
+  appInfo,
+  getFolderPermissions,
+  hasShell,
+  openFolderAccessSettings,
+  requestFolderAccess,
+  SCAN_EVENTS,
+} from "./ipc"
 import { listen } from "./tauriEvents"
 import type { LocalToolsStatus } from "./ipcPayloads"
 import { desktopLocalTools } from "./localToolsIpc"
@@ -451,6 +458,7 @@ export interface CloudOngoingPort {
   folderAccess?: {
     request: typeof requestFolderAccess
     openSettings: typeof openFolderAccessSettings
+    watchGrants?(onChange: () => void): Promise<() => void>
   }
   openProjectFolder?(binding: CloudDestinationBinding, groupId: string): Promise<void>
   status(): Promise<CloudOngoingStatus | null>
@@ -596,6 +604,25 @@ export const desktopCloudPort: CloudPort = {
     folderAccess: {
       request: (dir) => requestFolderAccess(dir),
       openSettings: () => openFolderAccessSettings(),
+      watchGrants: async (onChange) => {
+        let previous: string | undefined
+        let revision = 0
+        const check = async () => {
+          const current = ++revision
+          const permissions = await getFolderPermissions().catch(() => undefined)
+          if (!permissions || current !== revision) return
+          const grants = JSON.stringify([...permissions.granted].sort())
+          const changed = previous !== undefined && previous !== grants
+          previous = grants
+          if (changed) onChange()
+        }
+        const stop = await listen(SCAN_EVENTS.finished, () => void check())
+        void check()
+        return () => {
+          revision++
+          stop()
+        }
+      },
     },
     previewGroups: async (binding) => {
       if (!(await cloudBuildEnabled()))

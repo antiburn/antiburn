@@ -101,6 +101,7 @@ export class CloudSession {
   private stop: (() => void) | undefined
   private stopOngoing: (() => void) | undefined
   private stopLocalTools: (() => void) | undefined
+  private stopFolderGrants: (() => void) | undefined
   private localToolsLoading = false
   private localToolsEventGeneration = 0
   private localToolsStatusRevision = -1
@@ -126,6 +127,7 @@ export class CloudSession {
   private folderMoveScope = { authority: 0, account: 0 }
   private readonly port: CloudPort
   private readonly analytics: boolean
+  private readonly onboarding: boolean
   private readonly requireOnboardingDestination: boolean
   /** Set folder paging and consent defaults for the caller. */
   constructor(
@@ -137,6 +139,7 @@ export class CloudSession {
   ) {
     this.port = port
     this.analytics = analytics
+    this.onboarding = projectMode === "onboarding"
     const onboardingProjectPicker = projectMode !== "automatic"
     this.requireOnboardingDestination =
       projectMode === "onboarding" || (onboardingProjectPicker && !!port.ongoing?.previewGroups)
@@ -155,7 +158,7 @@ export class CloudSession {
     })
     this.projectReader = new CloudProjectReader(port, {
       automaticPaging: projectMode === "automatic",
-      onboarding: projectMode === "onboarding",
+      onboarding: this.onboarding,
       getSnapshot: this.getSnapshot,
       accountRevision: () => this.revision,
       policyRevision: () => this.ongoingRevision,
@@ -207,6 +210,21 @@ export class CloudSession {
       this.active = true
       document.addEventListener("visibilitychange", this.visibility)
       window.addEventListener("focus", this.refreshIncompleteProjects)
+      const watchGrants = this.port.ongoing?.folderAccess?.watchGrants
+      if (this.onboarding && watchGrants) {
+        const generation = this.generation
+        const current = () => this.active && this.generation === generation
+        void watchGrants(() => {
+          if (current() && this.snapshot.screen === "folders") this.recheckLocalFolders()
+        })
+          .then((stop) => {
+            if (current()) this.stopFolderGrants = stop
+            else stop()
+          })
+          .catch(() => {
+            // The user can still recheck access from the folder list.
+          })
+      }
       void this.load()
     }
     return () => {
@@ -220,6 +238,8 @@ export class CloudSession {
         this.stopOngoing = undefined
         this.stopLocalTools?.()
         this.stopLocalTools = undefined
+        this.stopFolderGrants?.()
+        this.stopFolderGrants = undefined
         this.localToolsLoading = false
         this.accountActionPending = false
         this.closingGrant = undefined

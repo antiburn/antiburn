@@ -98,6 +98,29 @@ it("keeps another location's recovery action after a grant refresh", async () =>
   expect(screen.queryByText("Desktop", { exact: true })).toBeNull()
 })
 
+it("rechecks folders without asking when a local scan reports a changed grant", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  let grantsChanged!: () => void
+  const request = vi.fn()
+  ongoing.folderAccess = {
+    request,
+    openSettings: vi.fn(),
+    watchGrants: async (listener) => {
+      grantsChanged = listener
+      return vi.fn<() => void>()
+    },
+  }
+  ongoing.groups.mockResolvedValue(emptyPage)
+  render(
+    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+  )
+  await screen.findByText("No selectable folders found in your available sessions.")
+  ongoing.groups.mockResolvedValue({ ...emptyPage, deferredDirs: ["Downloads"] })
+  await act(async () => grantsChanged())
+  expect(await screen.findByRole("button", { name: "Allow Downloads access" })).toBeVisible()
+  expect(request).not.toHaveBeenCalled()
+})
+
 it("replaces the native onboarding shimmer while the first page is still pending", async () => {
   const { port, ongoing } = cloudProjectFixture()
   ongoing.previewGroups = vi.fn(async () => emptyPage)
