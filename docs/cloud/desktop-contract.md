@@ -186,9 +186,9 @@ Token, session, workspace list, and logout requests send no cookies or Origin
 header. Token and logout proof does not use a bearer header. Desktop requests do
 not follow redirects or retry automatically.
 
-Desktop ignores unknown JSON fields in Cloud API responses. New fields must
-be optional for clients that do not know them. Required fields, known values,
-and authority checks still apply. A legacy workspace-scoped grant is not an
+Desktop ignores unknown JSON fields in Cloud API responses. The API can add
+fields without changing the meaning of existing fields. Desktop still requires
+and validates the fields it uses. A legacy workspace-scoped grant is not an
 account grant. Older Cloud-enabled builds reject extra fields in some
 responses. Update those builds before sending fields they do not recognize.
 
