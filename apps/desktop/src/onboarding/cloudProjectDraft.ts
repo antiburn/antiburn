@@ -10,8 +10,12 @@ import { matchingCloudTeam, sortOnboardingProjectGroups } from "./CloudOnboardin
 import { startProjectScan, type ProjectPages } from "./cloudProjectPages"
 import {
   cloudUploadStatusUnknown,
+  displayedProjectConfirmationKey,
+  hasSavedProjectPermission,
   projectConfirmationKey,
+  projectConfirmationMayBeIncomplete,
   projectSelectionKey,
+  savedProjectPolicies,
   selectedProjects,
   supportedProjectSelections,
   teamFoldersToConfirm,
@@ -150,29 +154,63 @@ export class CloudProjectDraft {
     )
     const snapshot = this.observer.getSnapshot()
     const incompleteRead = state !== undefined || hasMore || pages.partial
+    const prior = snapshot.projects
+    const canKeepOnboardingChoice =
+      this.observer.sortNewGroups && !provisional && !prior?.scopeInvalid
     const current = new Map(discovered.map((group) => [group.id, group]))
-    const retained = (snapshot.projects?.groups ?? []).flatMap((previous) => {
+    const discoveredPaths = new Set(discovered.flatMap((group) => group.memberPaths))
+    const savedPolicies = savedProjectPolicies(snapshot)
+    const retained = (prior?.groups ?? []).flatMap((previous) => {
       if (!previous.captureSupported && !previous.previouslyEligible) return []
       const next = current.get(previous.id)
       const missingMembers = previous.memberPaths.some(
         (path) => !next?.memberPaths.includes(path),
       )
+      const proofIncomplete =
+        incompleteRead &&
+        canKeepOnboardingChoice &&
+        previous.confirmation &&
+        next?.confirmation &&
+        displayedProjectConfirmationKey(next) !== displayedProjectConfirmationKey(previous) &&
+        projectConfirmationMayBeIncomplete(next.confirmation, previous.confirmation)
+      const retainedRow = previous.discoveryMissing ? next : previous
       // Retained paths and keys describe the row the user saw. They cannot grant sync.
       if (
-        (incompleteRead && (!next?.captureSupported || missingMembers)) ||
-        next?.groupingComplete === false
+        retainedRow &&
+        ((incompleteRead && (!next?.captureSupported || missingMembers || proofIncomplete)) ||
+          next?.groupingComplete === false)
       ) {
         current.delete(previous.id)
         return [
           {
-            ...previous,
+            ...retainedRow,
             captureSupported: false,
             discoveryStale: true,
             previouslyEligible: true,
+            confirmationPending: canKeepOnboardingChoice && !!retainedRow.confirmation,
           },
         ]
       }
-      if (!next) return []
+      if (!next) {
+        if (!this.observer.sortNewGroups || prior?.scopeInvalid) return []
+        const regrouped = previous.memberPaths.some((path) => discoveredPaths.has(path))
+        if (
+          regrouped &&
+          !savedPolicies.some((policy) => hasSavedProjectPermission(previous, policy, true))
+        )
+          return []
+        const missing: CloudProjectGroup = {
+          ...previous,
+          captureSupported: false,
+          discoveryStale: false,
+          discoveryMissing: true,
+          previouslyEligible: true,
+        }
+        delete missing.confirmationPending
+        delete missing.confirmation
+        return [missing]
+      }
+      if (previous.destinationNeedsReview) next.destinationNeedsReview = true
       current.delete(previous.id)
       return [
         incompleteRead
@@ -197,16 +235,26 @@ export class CloudProjectDraft {
       ...retained,
       ...(this.observer.sortNewGroups ? sortOnboardingProjectGroups(newGroups) : newGroups),
     ]
-    if (!incompleteRead) {
+    if (!provisional && !preview) {
+      const groupsById = new Map(groups.map((group) => [group.id, group]))
       for (const [id, binding] of this.discoveryChoices) {
-        const group = groups.find((item) => item.id === id)
-        if (group?.discoveryStale || group?.confirmationKey === binding) continue
+        const group = groupsById.get(id)
+        if (group?.discoveryStale || (!group && incompleteRead)) continue
+        if (group?.captureSupported && displayedProjectConfirmationKey(group) === binding)
+          continue
         this.discoveryChoices.delete(id)
         delete this.targets[id]
-        if (group) this.choices[id] = false
-        else delete this.choices[id]
+        if (this.suggestedProjectIds.has(id)) {
+          this.suggestedProjectIds = new Set(this.suggestedProjectIds)
+          this.suggestedProjectIds.delete(id)
+        }
+        if (group) {
+          this.choices[id] = false
+          if (group.captureSupported) group.destinationNeedsReview = true
+        } else delete this.choices[id]
       }
-      if (this.observer.suggestTeams()) this.suggestTeamChoices(groups, workspaces, snapshot)
+      if (!incompleteRead && this.observer.suggestTeams())
+        this.suggestTeamChoices(groups, workspaces, snapshot)
     }
     const choices = provisional
       ? Object.fromEntries(groups.map(({ id }) => [id, this.choices[id] ?? false]))
@@ -251,12 +299,16 @@ export class CloudProjectDraft {
       ),
     ]
     for (const group of groups) {
-      const team = matchingCloudTeam(group.githubOrganization, workspaces)
       if (previousSuggestions.has(group.id)) {
+        if (group.discoveryStale) {
+          suggested.add(group.id)
+          continue
+        }
         delete this.choices[group.id]
         delete this.targets[group.id]
         this.discoveryChoices.delete(group.id)
       }
+      const team = matchingCloudTeam(group.githubOrganization, workspaces)
       if (
         !team ||
         !group.captureSupported ||
@@ -274,7 +326,8 @@ export class CloudProjectDraft {
         continue
       this.choices[group.id] = true
       this.targets[group.id] = team.id
-      if (group.confirmationKey) this.discoveryChoices.set(group.id, group.confirmationKey)
+      const key = displayedProjectConfirmationKey(group)
+      if (key) this.discoveryChoices.set(group.id, key)
       suggested.add(group.id)
     }
     for (const id of previousSuggestions) {
@@ -291,25 +344,32 @@ export class CloudProjectDraft {
   get selectionNeedsReview() {
     const projects = this.observer.getSnapshot().projects
     return Object.keys(this.targets).some((id) => {
-      if (this.observer.hasSavedProject(id)) return false
-      const group = projects?.groups.find((item) => item.id === id)
+      if (!projects?.choices[id] || this.observer.hasSavedProject(id)) return false
+      const group = projects.groups.find((item) => item.id === id)
       const staged = this.discoveryChoices.get(id)
       return (
         !group?.captureSupported ||
         group.discoveryStale ||
+        group.confirmationPending ||
         !staged ||
-        group.confirmationKey !== staged
+        displayedProjectConfirmationKey(group) !== staged
       )
     })
   }
 
   /** Stage an allowed choice. The session checks account and destination access first. */
   select(projects: Projects, id: string, selected: boolean, target?: string, settings = false) {
-    if (!settings) this.discoveryChoices.delete(id)
-    if (!settings && selected && target) {
-      const key = projects.groups.find((group) => group.id === id)?.confirmationKey
-      if (key) this.discoveryChoices.set(id, key)
+    const group = projects.groups.find((item) => item.id === id)
+    if (!settings) {
+      const key = displayedProjectConfirmationKey(group)
+      if (selected && target && key) this.discoveryChoices.set(id, key)
+      else this.discoveryChoices.delete(id)
     }
+    const groups = group?.destinationNeedsReview
+      ? projects.groups.map((row) =>
+          row === group ? { ...row, destinationNeedsReview: false } : row,
+        )
+      : projects.groups
     if (this.suggestedProjectIds.has(id)) {
       this.suggestedProjectIds = new Set(this.suggestedProjectIds)
       this.suggestedProjectIds.delete(id)
@@ -322,10 +382,11 @@ export class CloudProjectDraft {
     this.observer.replaceProjects(
       {
         ...projects,
+        groups,
         choices,
         targets: this.targets,
         suggestedProjectIds: this.suggestedProjectIds,
-        selectionKey: this.selectionKey(projects.groups, choices),
+        selectionKey: this.selectionKey(groups, choices),
       },
       true,
     )

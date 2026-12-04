@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react"
+import { useCallback, useState, type Ref } from "react"
 import {
   Check,
   ChevronDown,
@@ -21,6 +21,7 @@ import {
 } from "../lib/cloud"
 
 import { detectPlatform } from "../lib/platform"
+import { restoreFocusAfterFolderControlRemoval } from "./cloudFolderFocus"
 
 const chooseWorkspace = ":choose-workspace"
 
@@ -65,6 +66,7 @@ export function CloudProjectFolderSummary({
   compact = false,
   showCountTooltips = false,
   onOpenFolder,
+  destinationStatus,
 }: {
   group: CloudProjectGroup
   homeDirectory?: string | null | undefined
@@ -77,6 +79,7 @@ export function CloudProjectFolderSummary({
   compact?: boolean
   showCountTooltips?: boolean
   onOpenFolder?: (() => Promise<void>) | undefined
+  destinationStatus?: string | undefined
 }) {
   const sessionLabel =
     syncFound !== undefined
@@ -85,10 +88,11 @@ export function CloudProjectFolderSummary({
         ? "Checking sessions…"
         : `${group.sessionCount} ${group.sessionCount === 1 ? "session" : "sessions"}`
   const worktreeLabel =
-    group.groupingComplete !== false && group.worktreeCount > 0
+    !group.discoveryMissing && group.groupingComplete !== false && group.worktreeCount > 0
       ? `${group.worktreeCount} ${group.worktreeCount === 1 ? "worktree" : "worktrees"}`
       : null
-  const multipleClones = group.groupingComplete !== false && (group.cloneCount ?? 0) > 1
+  const multipleClones =
+    !group.discoveryMissing && group.groupingComplete !== false && (group.cloneCount ?? 0) > 1
   const cloneLabel = multipleClones ? `${group.cloneCount} clones` : null
   const linkedFolders = [cloneLabel, worktreeLabel].filter(Boolean).join(" · ")
   const linkedPaths = showCountTooltips
@@ -102,6 +106,7 @@ export function CloudProjectFolderSummary({
   const sessions = (
     <span
       className="cloud-folder-count inline-flex shrink-0 items-center gap-1"
+      ref={restoreFocusAfterFolderControlRemoval}
       tabIndex={showCountTooltips ? 0 : undefined}
     >
       <MessageSquare size={12} aria-hidden />
@@ -111,6 +116,7 @@ export function CloudProjectFolderSummary({
   const linked = (
     <span
       className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap"
+      ref={restoreFocusAfterFolderControlRemoval}
       tabIndex={showCountTooltips ? 0 : undefined}
     >
       <GitBranch size={12} aria-hidden />
@@ -122,8 +128,14 @@ export function CloudProjectFolderSummary({
   return (
     <div
       id={id}
-      className={`cloud-folder-summary flex min-w-0 items-center gap-1 text-label-secondary${compact ? " flex-wrap type-footnote" : stackPath ? " flex-wrap type-callout" : " type-callout"}`}
-      aria-description={[group.path, sessionLabel, linkedFolders].filter(Boolean).join(" · ")}
+      className={`cloud-folder-summary flex min-w-0 items-center gap-1 text-label-secondary${compact ? " flex-wrap type-footnote" : stackPath || destinationStatus ? " flex-wrap type-callout" : " type-callout"}`}
+      aria-description={[
+        group.path,
+        !group.discoveryMissing && (destinationStatus ?? sessionLabel),
+        linkedFolders,
+      ]
+        .filter(Boolean)
+        .join(" · ")}
     >
       {onOpenFolder ? (
         <CloudFolderPath
@@ -144,8 +156,8 @@ export function CloudProjectFolderSummary({
           {cloudDisplayPath(group.path, homeDirectory)}
         </span>
       )}
-      {!stackPath && separator}
-      {showCountTooltips ? (
+      {!stackPath && !group.discoveryMissing && !destinationStatus && separator}
+      {group.discoveryMissing || destinationStatus ? null : showCountTooltips ? (
         <Tooltip
           label={
             group.sessionCount == null
@@ -184,6 +196,9 @@ export function CloudProjectFolderSummary({
           )}
         </>
       )}
+      {destinationStatus && !group.discoveryMissing && (
+        <span className="min-w-0 basis-full wrap-anywhere">{destinationStatus}</span>
+      )}
     </div>
   )
 }
@@ -206,6 +221,7 @@ export function CloudFolderSyncControl({
   disableWorkspaceOptions = false,
   disableOffOption = false,
   selectedWorkspaceLabel,
+  pickerRef,
   onSelect,
 }: {
   label: string
@@ -231,6 +247,7 @@ export function CloudFolderSyncControl({
   /** A staged removal also needs a verified folder before it can be saved. */
   disableOffOption?: boolean
   selectedWorkspaceLabel?: string | undefined
+  pickerRef?: Ref<HTMLSelectElement>
   onSelect: (selected: boolean, destination?: string) => void
 }) {
   const unavailableChoice =
@@ -274,6 +291,7 @@ export function CloudFolderSyncControl({
     const selectedLabel = options.find(({ id }) => id === value)?.label
     const picker = (
       <select
+        ref={pickerRef}
         aria-label={label}
         aria-describedby={descriptionId}
         title={selectedLabel}
@@ -347,6 +365,7 @@ export function SessionFolderIdentity({
   compact = false,
   showCountTooltips = false,
   onOpenFolder,
+  destinationStatus,
 }: {
   group: CloudProjectGroup
   homeDirectory?: string | null | undefined
@@ -357,6 +376,7 @@ export function SessionFolderIdentity({
   compact?: boolean
   showCountTooltips?: boolean
   onOpenFolder?: (() => Promise<void>) | undefined
+  destinationStatus?: string | undefined
 }) {
   const ProjectIcon = group.isRepository || group.githubOrganization ? FolderGit2 : Folder
   const projectType = ProjectIcon === FolderGit2 ? "Git repository" : "Folder with sessions"
@@ -367,6 +387,7 @@ export function SessionFolderIdentity({
         <span
           className="inline-flex shrink-0 text-label-secondary"
           role="img"
+          ref={restoreFocusAfterFolderControlRemoval}
           aria-label={projectType}
           tabIndex={0}
         >
@@ -397,6 +418,7 @@ export function SessionFolderIdentity({
             >
               <button
                 type="button"
+                ref={restoreFocusAfterFolderControlRemoval}
                 aria-label={`${matchingTeam.name} GitHub organization for ${group.name}`}
                 className="inline-flex h-4.5 min-h-0! max-w-[50%] min-w-0 items-center gap-1! rounded-full! bg-surface-card px-1.5! py-0! type-footnote text-label-secondary hover:text-label focus-visible:text-label"
               >
@@ -420,6 +442,7 @@ export function SessionFolderIdentity({
           compact={compact}
           showCountTooltips={showCountTooltips}
           onOpenFolder={onOpenFolder}
+          destinationStatus={destinationStatus}
         />
       </div>
     </>
@@ -499,7 +522,7 @@ export function CloudProjectFolders({
     >
       <div
         id={id}
-        tabIndex={id ? -1 : undefined}
+        tabIndex={-1}
         role="group"
         aria-label="Cloud project folders"
         data-cloud-folder-rows
@@ -524,6 +547,15 @@ export function CloudProjectFolders({
               edit === undefined
                 ? !!savedDestination || (choices[group.id] ?? !showPicker)
                 : edit !== null
+            const unverified = group.discoveryStale || group.groupingComplete === false
+            const destinationStatus =
+              group.confirmationPending && !savedDestination
+                ? checkingMore
+                  ? "Checking folder details…"
+                  : "Folder details need refresh"
+                : group.destinationNeedsReview && !unverified && group.captureSupported
+                  ? "Folder changed. Choose a destination again."
+                  : undefined
             return (
               <div
                 key={group.id}
@@ -537,37 +569,47 @@ export function CloudProjectFolders({
                   workspaces={workspaces}
                   showCountTooltips
                   onOpenFolder={
-                    group.canOpen && onOpenFolder ? () => onOpenFolder(group.id) : undefined
+                    !unverified && group.captureSupported && group.canOpen && onOpenFolder
+                      ? () => onOpenFolder(group.id)
+                      : undefined
                   }
                   autoSelected={suggestedProjectIds?.has(group.id) ?? false}
+                  destinationStatus={destinationStatus}
                 />
-                <div className="cloud-folder-destination cloud-folder-picker relative">
-                  <span
-                    className="cloud-folder-selection-check pointer-events-none absolute inset-y-0 left-0 grid w-3.5 place-items-center text-brand"
-                    data-selected={selected}
-                    aria-hidden
-                  >
-                    <Check size={14} />
+                {group.discoveryMissing && !savedDestination ? (
+                  <span className="cloud-folder-destination type-callout text-onboarding-muted">
+                    Folder unavailable for sync
                   </span>
-                  <CloudFolderSyncControl
-                    label={`${showPicker ? "Sync destination for" : "Sync"} ${group.name}: ${group.path}`}
-                    descriptionId={descriptionId}
-                    selected={selected}
-                    disabled={disabled}
-                    disableWorkspaceOptions={savedDestination?.editable === false}
-                    disableOffOption={savedDestination?.editable === false}
-                    workspaces={rowWorkspaces}
-                    destinationId={pickerDestinationId}
-                    selectedWorkspace={target}
-                    selectedWorkspaceLabel={
-                      edit === undefined ? savedDestination?.label : undefined
-                    }
-                    showSelectedWorkspaceLabel
-                    forceWorkspacePicker
-                    needsWorkspaceChoice={showPicker && selected && !target}
-                    onSelect={(enabled, workspace) => onSelect(group.id, enabled, workspace)}
-                  />
-                </div>
+                ) : (
+                  <div className="cloud-folder-destination cloud-folder-picker relative">
+                    <span
+                      className="cloud-folder-selection-check pointer-events-none absolute inset-y-0 left-0 grid w-3.5 place-items-center text-brand"
+                      data-selected={selected}
+                      aria-hidden
+                    >
+                      <Check size={14} />
+                    </span>
+                    <CloudFolderSyncControl
+                      label={`${showPicker ? "Sync destination for" : "Sync"} ${group.name}: ${group.path}`}
+                      descriptionId={descriptionId}
+                      selected={selected}
+                      disabled={disabled}
+                      disableWorkspaceOptions={savedDestination?.editable === false}
+                      disableOffOption={savedDestination?.editable === false}
+                      workspaces={rowWorkspaces}
+                      destinationId={pickerDestinationId}
+                      selectedWorkspace={target}
+                      selectedWorkspaceLabel={
+                        edit === undefined ? savedDestination?.label : undefined
+                      }
+                      showSelectedWorkspaceLabel
+                      forceWorkspacePicker
+                      pickerRef={restoreFocusAfterFolderControlRemoval}
+                      needsWorkspaceChoice={showPicker && selected && !target}
+                      onSelect={(enabled, workspace) => onSelect(group.id, enabled, workspace)}
+                    />
+                  </div>
+                )}
               </div>
             )
           })
@@ -614,6 +656,7 @@ function CloudFolderPath({
     <span className="min-w-0">
       <button
         type="button"
+        ref={restoreFocusAfterFolderControlRemoval}
         aria-label={`${label} – ${displayPath}`}
         title={`${label} · ${path}`}
         className="cloud-folder-path block! min-h-0! max-w-full truncate rounded-control! p-0! text-left hover:text-onboarding-ink focus-visible:text-onboarding-ink"

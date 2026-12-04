@@ -41,6 +41,16 @@ export type CloudSourceKind =
   | "pi_jsonl"
   | "cursor_cli_agent_jsonl"
   | "cursor_ide_composer"
+export interface CloudProjectConfirmation {
+  id: string
+  environment: string
+  path: string | null
+  groupingComplete: boolean
+  repositoryWide: boolean
+  folderPaths: readonly string[] | null
+  selections: readonly string[]
+}
+
 /** Renderer display data from desktop project/CWD evidence, not a provider source.
  * Desktop code owns grouping, path identity, distinct-session counts, and worktree
  * membership. Include all current path members, including external worktrees and
@@ -53,6 +63,7 @@ export interface CloudProjectGroup {
   legacyOptOutId?: string
   name: string
   path: string
+  environment?: string
   memberPaths: readonly string[]
   sessionCount: number | null
   worktreeCount: number
@@ -66,13 +77,18 @@ export interface CloudProjectGroup {
   groupingComplete?: boolean
   /** This row was outside the refreshed page chain. It cannot add permission. */
   discoveryStale?: boolean
+  /** The complete result no longer includes this previously visible folder. */
+  discoveryMissing?: boolean
   captureSupported?: boolean
   /** Agents with sessions indexed for this group. */
   indexedAgents?: readonly string[]
   /** The previous read verified capture for this group. */
   previouslyEligible?: boolean
+  /** Keep this destination staged until discovery verifies the previous folder scope. */
+  confirmationPending?: boolean
   /** Freeze this group's exact paths and source bindings, including when unchecked. */
-  confirmationKey?: string
+  confirmation?: CloudProjectConfirmation
+  destinationNeedsReview?: boolean
 }
 export function cloudFolderLocalOnlyReason(group: CloudProjectGroup) {
   if (

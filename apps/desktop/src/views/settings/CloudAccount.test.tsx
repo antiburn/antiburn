@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { useSyncExternalStore } from "react"
 import { expect, it, vi } from "vitest"
 import { emptyCloudSnapshot, type CloudSnapshot } from "../../lib/cloud"
@@ -9,6 +9,7 @@ import {
   cloudProjectFixture,
   localToolsFixture,
   ongoingStatus,
+  projectGroup,
 } from "../../onboarding/__tests__/cloudProjectFixtures"
 
 function fixture(initial?: CloudSnapshot) {
@@ -321,5 +322,38 @@ it.each([
   }
   await act(async () => session.startPendingProjects(session.getSnapshot(), false))
   expect(ongoing.enable).not.toHaveBeenCalled()
+  expect(ongoing.setProject).not.toHaveBeenCalled()
+})
+
+it("shows an exact grant on its saved folder when discovery regroups the path", async () => {
+  const studio = projectGroup()
+  const { port, ongoing } = cloudProjectFixture()
+  ongoing.status.mockResolvedValue(
+    ongoingStatus({
+      status: "ready",
+      consentVersion: "desktop-project-sync-v1",
+      projects: studio.projects,
+      exactProjects: studio.projects,
+      projectChoices: { [studio.id]: true },
+    }),
+  )
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+  render(<Account session={session} />)
+  await screen.findByText("Studio", { exact: true })
+
+  const listing = await ongoing.groups.getMockImplementation()!(
+    ...ongoing.groups.mock.lastCall!,
+  )
+  const replacement = projectGroup({
+    id: "studio-repository",
+    label: "Studio repository",
+    repositoryWide: true,
+  })
+  ongoing.groups.mockResolvedValue({ ...listing, groups: [replacement] })
+  await act(async () => session.loadProjects())
+
+  const row = screen.getByText("Studio", { exact: true }).closest("[data-cloud-folder]")!
+  expect(within(row as HTMLElement).getByRole("switch")).toBeChecked()
+  expect(session.projectHasSavedPermission(replacement.id, undefined, true)).toBe(false)
   expect(ongoing.setProject).not.toHaveBeenCalled()
 })

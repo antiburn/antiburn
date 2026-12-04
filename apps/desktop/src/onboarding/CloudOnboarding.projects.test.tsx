@@ -1451,6 +1451,482 @@ it.each([
   },
 )
 
+async function prepareFolderRecheck(
+  saved?: (studio: ReturnType<typeof projectGroup>) => CloudOngoingStatus,
+) {
+  const { port, ongoing } = cloudProjectFixture()
+  const studio = projectGroup({ canOpen: true })
+  const archive = projectGroup({
+    id: "archive",
+    path: "/Example/Archive",
+    label: "Archive",
+    folderPaths: ["/Example/Archive"],
+    projects: [{ ...studio.projects[0]!, projectPath: "/Example/Archive" }],
+  })
+  const listing = {
+    groups: [studio, archive],
+    sourceRoots: [
+      { sourceKind: studio.projects[0]!.sourceKind, path: studio.projects[0]!.sourcePath },
+    ],
+    nextCursor: null,
+    partial: false,
+  }
+  const paused = { ...listing, partial: true, retrySamePage: true }
+  const incomplete = { ...paused, groups: [archive] }
+  let finish!: (page: typeof listing) => void
+  const delayedListing = new Promise<typeof listing>((resolve) => (finish = resolve))
+  port.ongoing!.previewGroups = vi.fn(async () => listing)
+  const openProjectFolder = vi.fn(async () => {})
+  port.ongoing!.openProjectFolder = openProjectFolder
+  port.workspaces = vi.fn(async () => [personal, team])
+  if (saved) ongoing.status.mockResolvedValue(saved(studio))
+  ongoing.groups.mockResolvedValue(paused)
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+  render(
+    <CloudOnboarding
+      session={session}
+      analytics={false}
+      onBack={vi.fn()}
+      onComplete={vi.fn()}
+    />,
+  )
+
+  const retry = await screen.findByRole("button", { name: "Check more folders" })
+  const openStudio = { name: /Show in .* – \/Example\/Studio/ }
+  const openAction = screen.getByRole("button", openStudio)
+  expect(openAction).toBeEnabled()
+  const destination = screen.getByRole("combobox", { name: /Sync destination for Studio/ })
+  const archiveDestination = screen.getByRole("combobox", {
+    name: /Sync destination for Archive/,
+  })
+  const start = screen.getByRole("button", { name: "Start syncing" })
+
+  fireEvent.change(archiveDestination, { target: { value: personal.id } })
+  async function recheck(focused = destination, initialTarget: string = personal.id) {
+    fireEvent.change(destination, { target: { value: initialTarget } })
+    ongoing.groups.mockResolvedValueOnce(incomplete).mockReturnValue(delayedListing)
+    focused.focus()
+    fireEvent.click(retry, { detail: 1 })
+
+    expect(await screen.findByText("Checking folder details…")).toBeVisible()
+    expect(screen.queryByRole("button", openStudio)).toBeNull()
+    expect(destination).toBeEnabled()
+    expect(destination).toHaveValue(initialTarget)
+    expect(archiveDestination).toBeEnabled()
+    expect(start).toBeDisabled()
+  }
+
+  async function finishRecheck(page = listing) {
+    await act(async () => finish(page))
+    await waitFor(() =>
+      expect(screen.queryByText("Checking folder details…")).not.toBeInTheDocument(),
+    )
+    expect(ongoing.enable).not.toHaveBeenCalled()
+  }
+
+  return {
+    archive,
+    archiveDestination,
+    destination,
+    finishRecheck,
+    listing,
+    ongoing,
+    openAction,
+    openProjectFolder,
+    openStudio,
+    paused,
+    port,
+    recheck,
+    session,
+    start,
+    studio,
+  }
+}
+
+it("moves focus to the editable destination when a recheck removes the folder action", async () => {
+  const {
+    destination,
+    finishRecheck,
+    openAction,
+    openProjectFolder,
+    openStudio,
+    recheck,
+    start,
+    studio,
+  } = await prepareFolderRecheck()
+  await recheck(openAction)
+  expect(destination).toHaveFocus()
+  fireEvent.change(destination, { target: { value: team.id } })
+  expect(destination).toHaveValue(team.id)
+  expect(start).toBeDisabled()
+
+  await finishRecheck()
+  expect(destination).toBeEnabled()
+  expect(destination).toHaveFocus()
+  expect(destination).toHaveValue(team.id)
+  fireEvent.click(screen.getByRole("button", openStudio))
+  expect(openProjectFolder).toHaveBeenCalledWith(expect.anything(), studio.id)
+  expect(start).toBeEnabled()
+})
+
+it("keeps focus on another row and allows opting out before a recheck finishes", async () => {
+  const { archiveDestination, destination, finishRecheck, recheck, start } =
+    await prepareFolderRecheck()
+  await recheck(archiveDestination)
+  expect(archiveDestination).toHaveFocus()
+  destination.focus()
+  fireEvent.change(destination, { target: { value: "" } })
+  expect(destination).toHaveValue("")
+  expect(start).toBeEnabled()
+
+  await finishRecheck()
+  expect(destination).toHaveFocus()
+  expect(destination).toHaveValue("")
+  expect(start).toBeEnabled()
+})
+
+it.each([
+  ["complete read", false],
+  ["partial read", true],
+] as const)("requires a new destination after a %s adds a worktree", async (_, partial) => {
+  const { archive, destination, finishRecheck, listing, paused, recheck, start, studio } =
+    await prepareFolderRecheck()
+  await recheck()
+  fireEvent.change(destination, { target: { value: team.id } })
+  const newWorktree = "/Example/New Worktree"
+  const expanded = {
+    ...studio,
+    folderPaths: [...studio.folderPaths, newWorktree],
+    projects: [...studio.projects, { ...studio.projects[0]!, projectPath: newWorktree }],
+  }
+  await finishRecheck({ ...(partial ? paused : listing), groups: [expanded, archive] })
+
+  expect(destination).toBeEnabled()
+  expect(destination).toHaveFocus()
+  expect(destination).toHaveValue("")
+  expect(screen.getByText("Folder changed. Choose a destination again.")).toBeVisible()
+  fireEvent.change(destination, { target: { value: team.id } })
+  expect(destination).toHaveValue(team.id)
+  expect(screen.queryByText("Folder changed. Choose a destination again.")).toBeNull()
+  expect(start).toBeEnabled()
+})
+
+it.each([
+  ["moves focus to another destination", false],
+  ["keeps focus on the active footer button", true],
+] as const)("leaves a missing row visible and %s", async (_, focusFooter) => {
+  const {
+    archive,
+    archiveDestination,
+    destination,
+    finishRecheck,
+    listing,
+    openStudio,
+    recheck,
+    start,
+  } = await prepareFolderRecheck()
+  await recheck()
+  expect(destination).toHaveFocus()
+  const footer = screen.getByRole("button", { name: "Continue locally" })
+  if (focusFooter) footer.focus()
+  await finishRecheck({ ...listing, groups: [archive] })
+
+  expect(focusFooter ? footer : archiveDestination).toHaveFocus()
+
+  expect(screen.getByText("Folder unavailable for sync")).toBeVisible()
+  expect(screen.getByText("1 found", { exact: true })).toBeVisible()
+  expect(screen.queryByText("Checking sessions…")).toBeNull()
+  expect(screen.queryByText("Could not check uploads for some folders.")).toBeNull()
+  expect(destination).not.toBeInTheDocument()
+  expect(screen.queryByRole("button", openStudio)).toBeNull()
+  expect(start).toBeEnabled()
+})
+
+it("restores focus to the destination when the recheck replaces the session count", async () => {
+  const { destination, finishRecheck, recheck } = await prepareFolderRecheck()
+  const row = destination.closest<HTMLElement>("[data-cloud-folder]")!
+  const sessions = within(row).getByText("12 sessions").closest<HTMLElement>("[tabindex]")!
+  await recheck(sessions)
+
+  expect(sessions).not.toBeInTheDocument()
+  expect(destination).toHaveFocus()
+  await finishRecheck()
+})
+
+it("moves focus to another destination when the completed recheck removes worktree details", async () => {
+  const { archive, archiveDestination, destination, finishRecheck, listing, recheck } =
+    await prepareFolderRecheck()
+  await recheck()
+  const row = destination.closest<HTMLElement>("[data-cloud-folder]")!
+  const worktrees = within(row).getByText("1 worktree")
+  worktrees.focus()
+  expect(worktrees).toHaveFocus()
+  await finishRecheck({ ...listing, groups: [archive] })
+
+  expect(worktrees).not.toBeInTheDocument()
+  expect(archiveDestination).toHaveFocus()
+})
+
+it("drops the old row when a complete read regroups one of its folder paths", async () => {
+  const { archive, destination, finishRecheck, listing, recheck, studio } =
+    await prepareFolderRecheck()
+  await recheck()
+  const repositoryPath = "/Example/Studio Repository"
+  const regrouped = {
+    ...studio,
+    id: "studio-repository",
+    label: "Studio repository",
+    repositoryWide: true,
+    path: repositoryPath,
+    folderPaths: [repositoryPath, studio.path],
+  }
+  await finishRecheck({ ...listing, groups: [archive, regrouped] })
+
+  expect(
+    screen.getByRole("combobox", { name: /Sync destination for Studio repository/ }),
+  ).toHaveValue("")
+  expect(destination).not.toBeInTheDocument()
+  expect(screen.queryByText("Folder unavailable for sync")).toBeNull()
+  expect(screen.getByText("2 found", { exact: true })).toBeVisible()
+})
+
+it("replaces the missing row when its path returns under a new group", async () => {
+  const {
+    archive,
+    destination,
+    finishRecheck,
+    listing,
+    ongoing,
+    paused,
+    recheck,
+    session,
+    studio,
+  } = await prepareFolderRecheck()
+  await recheck()
+  await finishRecheck({ ...listing, groups: [archive] })
+  expect(screen.getByText("Folder unavailable for sync")).toBeVisible()
+
+  const regrouped = {
+    ...studio,
+    id: "studio-repository",
+    label: "Studio repository",
+    repositoryWide: true,
+  }
+  ongoing.groups.mockResolvedValue({ ...paused, groups: [archive, regrouped] })
+  await act(async () => session.loadProjects())
+  const replacement = await screen.findByRole("combobox", {
+    name: /Sync destination for Studio repository/,
+  })
+  expect(replacement).toBeEnabled()
+  expect(replacement).toHaveValue("")
+  expect(destination).not.toBeInTheDocument()
+  expect(screen.queryByText("Folder unavailable for sync")).toBeNull()
+  expect(screen.getByText("2 found", { exact: true })).toBeVisible()
+})
+
+it("lets a missing folder stage a choice when it returns without proof during paging", async () => {
+  const { archive, finishRecheck, listing, ongoing, recheck, session, start, studio } =
+    await prepareFolderRecheck()
+  await recheck()
+  await finishRecheck({ ...listing, groups: [archive] })
+  expect(screen.getByText("Folder unavailable for sync")).toBeVisible()
+
+  ongoing.groups.mockResolvedValue({
+    ...listing,
+    groups: [archive, { ...studio, projects: [] }],
+    partial: true,
+  })
+  await act(async () => session.loadProjects())
+  const picker = await screen.findByRole("combobox", { name: /Sync destination for Studio/ })
+  expect(screen.getByText("Folder details need refresh")).toBeVisible()
+  fireEvent.change(picker, { target: { value: team.id } })
+  expect(picker).toHaveValue(team.id)
+  expect(start).toBeDisabled()
+  expect(ongoing.enable).not.toHaveBeenCalled()
+
+  ongoing.groups.mockResolvedValue(listing)
+  await act(async () => session.loadProjects())
+  expect(picker).toHaveValue("")
+  expect(screen.getByText("Folder changed. Choose a destination again.")).toBeVisible()
+})
+
+it("keeps the saved exact destination when the path is discovered in a new repository group", async () => {
+  const { archive, destination, listing, ongoing, session, studio } =
+    await prepareFolderRecheck((folder) =>
+      ongoingStatus({
+        status: "ready",
+        consentVersion: "desktop-project-sync-v1",
+        projects: folder.projects,
+        exactProjects: folder.projects,
+        projectChoices: { [folder.id]: true },
+      }),
+    )
+  expect(destination).toHaveValue(personal.id)
+  const regrouped = {
+    ...studio,
+    id: "studio-repository",
+    label: "Studio repository",
+    repositoryWide: true,
+  }
+  ongoing.groups.mockResolvedValue({ ...listing, groups: [archive, regrouped] })
+  await act(async () => session.loadProjects())
+
+  expect(destination).toHaveValue(personal.id)
+  expect(within(destination).getByRole("option", { name: "Don't sync" })).toBeDisabled()
+  expect(
+    screen.getByRole("combobox", { name: /Sync destination for Studio repository/ }),
+  ).toHaveValue("")
+  const context = session.getSnapshot()
+  const retired = context.projects!.groups.find(({ id }) => id === studio.id)!
+  expect(retired.discoveryMissing).toBe(true)
+  expect(await session.checkSettingsFolder(context, retired, personal.id)).toBeUndefined()
+  expect(ongoing.enable).not.toHaveBeenCalled()
+  expect(ongoing.setProject).not.toHaveBeenCalled()
+})
+
+it("holds a pending choice across a partial result with no more pages", async () => {
+  const { archive, destination, finishRecheck, listing, ongoing, openStudio, recheck, start } =
+    await prepareFolderRecheck()
+  await recheck()
+  fireEvent.change(destination, { target: { value: team.id } })
+  await finishRecheck({ ...listing, groups: [archive], partial: true })
+
+  expect(destination).toHaveValue(team.id)
+  expect(start).toBeDisabled()
+  expect(screen.getByText("Folder details need refresh")).toBeVisible()
+  expect(screen.getByText(/Selected folders need another check/)).toBeVisible()
+  expect(screen.queryByRole("button", openStudio)).toBeNull()
+  ongoing.groups.mockResolvedValue(listing)
+  fireEvent.click(await screen.findByRole("button", { name: "Retry folder check" }))
+  await waitFor(() => expect(start).toBeEnabled())
+  expect(destination).toHaveValue(team.id)
+  expect(screen.getByRole("button", openStudio)).toBeEnabled()
+})
+
+it("lets a pending folder switch away from an unavailable workspace", async () => {
+  const { destination, finishRecheck, port, recheck, start } = await prepareFolderRecheck()
+  vi.mocked(port.workspaces!).mockResolvedValue([personal])
+  await recheck(destination, team.id)
+  expect(screen.getByRole("option", { name: "Selected workspace unavailable" })).toBeDisabled()
+  expect(screen.getByText(/A selected workspace can’t receive uploads/)).toBeVisible()
+  fireEvent.change(destination, { target: { value: personal.id } })
+  expect(destination).toHaveValue(personal.id)
+  expect(start).toBeDisabled()
+
+  await finishRecheck()
+  expect(destination).toHaveValue(personal.id)
+  expect(start).toBeEnabled()
+})
+
+it("starts verified Team folders while an unselected folder still needs refresh", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const studio = projectGroup()
+  const siblingFolder = (id: string, label: string) => {
+    const path = `/Example/${label}`
+    return projectGroup({
+      id,
+      label,
+      path,
+      folderPaths: [path],
+      projects: [{ ...studio.projects[0]!, projectPath: path }],
+    })
+  }
+  const website = siblingFolder("website", "Website")
+  const archive = siblingFolder("archive", "Archive")
+  const listing = {
+    groups: [studio, website, archive],
+    sourceRoots: [
+      { sourceKind: studio.projects[0]!.sourceKind, path: studio.projects[0]!.sourcePath },
+    ],
+    nextCursor: null,
+    partial: true,
+    retrySamePage: true,
+  }
+  port.ongoing!.previewGroups = vi.fn(async () => listing)
+  port.workspaces = vi.fn(async () => [personal, team])
+  ongoing.groups.mockResolvedValue(listing)
+  render(
+    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+  )
+  const retry = await screen.findByRole("button", { name: "Check more folders" })
+  for (const label of ["Studio", "Website"]) {
+    fireEvent.change(
+      screen.getByRole("combobox", { name: new RegExp(`Sync destination for ${label}`) }),
+      { target: { value: team.id } },
+    )
+  }
+  ongoing.groups.mockResolvedValue({ ...listing, groups: [studio, website] })
+  fireEvent.click(retry)
+  expect(await screen.findByText("Folder details need refresh")).toBeVisible()
+  expect(screen.getByRole("combobox", { name: /Sync destination for Archive/ })).toHaveValue("")
+  expect(screen.getByText("2 folders selected")).toBeVisible()
+  expect(screen.queryByText(/Selected folders need another check/)).toBeNull()
+  const start = screen.getByRole("button", { name: "Start syncing" })
+  expect(start).toBeEnabled()
+  fireEvent.click(start)
+  await waitFor(() =>
+    expect(ongoing.enable).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        destinationId: team.id,
+        projectChoices: { studio: true, website: true },
+        projects: expect.arrayContaining([...studio.projects, ...website.projects]),
+      }),
+    ),
+  )
+  expect(ongoing.enable.mock.calls[0]?.[0].projects).toHaveLength(
+    studio.projects.length + website.projects.length,
+  )
+})
+
+it("explains when the selected Team needs its saved folders confirmed", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  port.workspaces = vi.fn(async () => [personal, team])
+  ongoing.status.mockResolvedValue(
+    ongoingStatus({
+      teamStatuses: [
+        ongoingStatus({
+          status: "ready",
+          destinationId: team.id,
+          consentVersion: "desktop-project-sync-v1",
+          folderConfirmationRequired: true,
+          savedFolders: [{ groupId: "existing", path: "/Example/Existing" }],
+        }),
+      ],
+    }),
+  )
+  render(
+    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+  )
+  const destination = await choosePersonalDestination()
+  const start = screen.getByRole("button", { name: "Start syncing" })
+  expect(start).toBeEnabled()
+  fireEvent.change(destination, { target: { value: team.id } })
+  expect(screen.getByText(/Review saved folders for the selected Team/)).toBeVisible()
+  expect(start).toBeDisabled()
+  fireEvent.change(destination, { target: { value: personal.id } })
+  expect(start).toBeEnabled()
+  expect(ongoing.enable).not.toHaveBeenCalled()
+})
+
+it("explains an unreadable saved upload status and retries before starting", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  ongoing.status.mockResolvedValue(
+    ongoingStatus({ storageKnown: false, status: "route_denied" }),
+  )
+  render(
+    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+  )
+  const destination = await choosePersonalDestination()
+  expect(screen.getByText("Couldn’t check saved uploads.")).toBeVisible()
+  const start = screen.getByRole("button", { name: "Start syncing" })
+  expect(start).toBeDisabled()
+  ongoing.status.mockResolvedValue(ongoingStatus())
+  fireEvent.click(screen.getByRole("button", { name: "Retry folder check" }))
+  await waitFor(() => expect(start).toBeEnabled())
+  expect(destination).toHaveValue(personal.id)
+  expect(ongoing.enable).not.toHaveBeenCalled()
+})
+
 it("shows a complete empty result only after its pending discovery finishes", async () => {
   const { port, ongoing } = cloudProjectFixture()
   let finish!: (page: Awaited<ReturnType<typeof ongoing.groups>>) => void
