@@ -82,12 +82,11 @@ export function CloudProjectFolderSummary({
   destinationStatus?: string | undefined
 }) {
   const sessionLabel =
-    destinationStatus ??
-    (syncFound !== undefined
+    syncFound !== undefined
       ? folderSessionsFoundLabel(syncFound)
       : group.sessionCount == null
         ? "Checking sessions…"
-        : `${group.sessionCount} ${group.sessionCount === 1 ? "session" : "sessions"}`)
+        : `${group.sessionCount} ${group.sessionCount === 1 ? "session" : "sessions"}`
   const worktreeLabel =
     !group.discoveryMissing && group.groupingComplete !== false && group.worktreeCount > 0
       ? `${group.worktreeCount} ${group.worktreeCount === 1 ? "worktree" : "worktrees"}`
@@ -108,7 +107,7 @@ export function CloudProjectFolderSummary({
     <span
       className="cloud-folder-count inline-flex shrink-0 items-center gap-1"
       ref={restoreFocusAfterFolderControlRemoval}
-      tabIndex={showCountTooltips && !destinationStatus ? 0 : undefined}
+      tabIndex={showCountTooltips ? 0 : undefined}
     >
       <MessageSquare size={12} aria-hidden />
       <span className="whitespace-nowrap">{sessionLabel}</span>
@@ -129,8 +128,12 @@ export function CloudProjectFolderSummary({
   return (
     <div
       id={id}
-      className={`cloud-folder-summary flex min-w-0 items-center gap-1 text-label-secondary${compact ? " flex-wrap type-footnote" : stackPath ? " flex-wrap type-callout" : " type-callout"}`}
-      aria-description={[group.path, !group.discoveryMissing && sessionLabel, linkedFolders]
+      className={`cloud-folder-summary flex min-w-0 items-center gap-1 text-label-secondary${compact ? " flex-wrap type-footnote" : stackPath || destinationStatus ? " flex-wrap type-callout" : " type-callout"}`}
+      aria-description={[
+        group.path,
+        !group.discoveryMissing && (destinationStatus ?? sessionLabel),
+        linkedFolders,
+      ]
         .filter(Boolean)
         .join(" · ")}
     >
@@ -153,8 +156,8 @@ export function CloudProjectFolderSummary({
           {cloudDisplayPath(group.path, homeDirectory)}
         </span>
       )}
-      {!stackPath && !group.discoveryMissing && separator}
-      {group.discoveryMissing ? null : showCountTooltips && !destinationStatus ? (
+      {!stackPath && !group.discoveryMissing && !destinationStatus && separator}
+      {group.discoveryMissing || destinationStatus ? null : showCountTooltips ? (
         <Tooltip
           label={
             group.sessionCount == null
@@ -192,6 +195,9 @@ export function CloudProjectFolderSummary({
             linked
           )}
         </>
+      )}
+      {destinationStatus && !group.discoveryMissing && (
+        <span className="min-w-0 basis-full wrap-anywhere">{destinationStatus}</span>
       )}
     </div>
   )

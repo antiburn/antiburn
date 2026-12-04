@@ -184,9 +184,25 @@ it("keeps Team suggestions until a folder check is complete", async () => {
       targets: { [group.id]: "example-team" },
     })
 
-    ongoing.groups.mockResolvedValue(page)
+    ongoing.groups.mockResolvedValue(projectPage([{ ...group, groupingComplete: false }]))
+    await session.loadProjects()
+    expect(session.getSnapshot().projects).toMatchObject({
+      partial: false,
+      hasMore: false,
+      groups: [{ id: group.id, discoveryStale: true, confirmationPending: true }],
+      suggestedProjectIds: new Set([group.id]),
+      choices: { [group.id]: true },
+      targets: { [group.id]: "example-team" },
+    })
+    expect(session.onboardingSelectionNeedsReview).toBe(true)
+    await session.startSync()
+    expect(ongoing.enable).not.toHaveBeenCalled()
+    expect(ongoing.setProject).not.toHaveBeenCalled()
+
+    ongoing.groups.mockResolvedValue({ ...page, partial: true })
     await session.loadProjects()
     expect(session.getSnapshot().projects?.suggestedProjectIds).toEqual(new Set([group.id]))
+    expect(session.onboardingSelectionNeedsReview).toBe(false)
 
     ongoing.groups.mockResolvedValue(missing)
     await session.loadProjects()

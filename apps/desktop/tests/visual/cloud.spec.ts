@@ -1434,6 +1434,46 @@ for (const control of ["destination picker", "worktree count"] as const) {
   })
 }
 
+for (const [width, scale] of [
+  [480, 100],
+  [480, 150],
+] as const) {
+  test(`folder recheck status wraps beside the destination at ${width}px and ${scale}% scale`, async ({
+    page,
+  }) => {
+    await openCloud(
+      page,
+      "native-preview&pausedFolderCheck=1&recheckFolderId=Studio&recheckAddsWorktree=1",
+      "light",
+      scale,
+    )
+    await page.setViewportSize({ width, height: 780 })
+    const recheck = page.getByRole("button", { name: "Check more folders" })
+    await expect(recheck).toBeEnabled()
+    const destination = page.getByRole("combobox", { name: /Sync destination for Studio/ })
+    await destination.selectOption({ label: "Personal" })
+    await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:recheck-folders")))
+    await recheck.click()
+    await expect(page.getByText("Checking folder details…")).toBeVisible()
+    await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:finish-folders")))
+    const status = page.getByText("Folder changed. Choose a destination again.", {
+      exact: true,
+    })
+    await expect(status).toBeVisible()
+    await expect(destination).toBeEnabled()
+    await expect(destination).toHaveValue("")
+
+    const lines = await status.evaluate((element) => {
+      const range = document.createRange()
+      range.selectNodeContents(element)
+      return Array.from(range.getClientRects(), ({ right }) => right)
+    })
+    const picker = (await destination.boundingBox())!
+    expect(lines.length).toBeGreaterThan(1)
+    expect(Math.max(...lines)).toBeLessThanOrEqual(picker.x)
+  })
+}
+
 for (const theme of ["light", "dark"] as const) {
   test(`local tool setup settles live without claiming vendor readiness in ${theme}`, async ({
     page,

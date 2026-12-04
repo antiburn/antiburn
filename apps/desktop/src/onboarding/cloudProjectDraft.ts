@@ -299,12 +299,16 @@ export class CloudProjectDraft {
       ),
     ]
     for (const group of groups) {
-      const team = matchingCloudTeam(group.githubOrganization, workspaces)
       if (previousSuggestions.has(group.id)) {
+        if (group.discoveryStale) {
+          suggested.add(group.id)
+          continue
+        }
         delete this.choices[group.id]
         delete this.targets[group.id]
         this.discoveryChoices.delete(group.id)
       }
+      const team = matchingCloudTeam(group.githubOrganization, workspaces)
       if (
         !team ||
         !group.captureSupported ||

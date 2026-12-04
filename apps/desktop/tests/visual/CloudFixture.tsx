@@ -26,6 +26,7 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
   const deferFolders = params.has("deferFolders")
   const pausedFolderCheck = name === "native-preview" && params.has("pausedFolderCheck")
   const recheckFolderId = pausedFolderCheck ? params.get("recheckFolderId") : null
+  const recheckAddsWorktree = recheckFolderId && params.has("recheckAddsWorktree")
   const folderStability = params.has("folderStability")
   const rollingProgress = params.has("rollingProgress")
   const backgroundProgress = params.has("backgroundProgress")
@@ -567,7 +568,19 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
                 ? after
                   ? groups.slice(1)
                   : groups.slice(0, 1)
-                : groups,
+                : recheckAddsWorktree && folderDetailsCheck === "complete"
+                  ? groups.map((group) => {
+                      const source = group.projects[0]
+                      if (group.id !== recheckFolderId || !source) return group
+                      const projectPath = "/Example/worktrees/newly-discovered"
+                      return {
+                        ...group,
+                        folderPaths: [...group.folderPaths, projectPath],
+                        projects: [...group.projects, { ...source, projectPath }],
+                        worktreeCount: group.worktreeCount + 1,
+                      }
+                    })
+                  : groups,
           sourceRoots:
             emptyPage ||
             (name === "settings-missing-sources" &&
