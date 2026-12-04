@@ -206,6 +206,30 @@ test.describe("interface-scale integrated chrome", () => {
     )
   })
 
+  test("session retention and the Cloud waitlist fit at 150% in a narrow window", async ({
+    page,
+  }, testInfo) => {
+    await page.setViewportSize({ width: 480, height: 640 })
+    await openFixture(page, "settings", { scale: 150, theme: "dark" })
+    await selectNavigationItem(page, "settings", "Sessions")
+
+    const retention = page.locator('[data-settings-control="retention"]')
+    const explanation = page.getByText(
+      "Unlimited session history is planned for Antiburn Cloud.",
+    )
+    const waitlist = page.getByRole("button", { name: "Join the Cloud waitlist" })
+    await expect(retention).toBeVisible()
+    await retention.scrollIntoViewIfNeeded()
+    await expect(waitlist).toBeVisible()
+    await expect(page.getByText("Older sessions", { exact: true })).toHaveCount(0)
+    const copy = await explanation.boundingBox()
+    const action = await waitlist.boundingBox()
+    expect(action!.y).toBeGreaterThanOrEqual(copy!.y + copy!.height)
+    await expectNoHorizontalOverflow(page)
+    await expectControlsReachable(page)
+    await capture(page, "session-retention-150-dark", testInfo)
+  })
+
   for (const theme of ["light", "dark"] as const) {
     for (const scale of [90, 200]) {
       test(`search at ${scale}% constrained in ${theme} restores focus and targets settings`, async ({

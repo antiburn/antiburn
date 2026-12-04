@@ -512,10 +512,6 @@ async fn run_worker(app: tauri::AppHandle) {
             commands::CHECKS_REPORT_CHANGED_EVENT,
             commands::CHECKS_REPORT_SUMMARY_ONLY,
         );
-        // Catches up the history progress indicator while the worker
-        // settles history evidence after the historical pass itself has
-        // already finished. `push_progress` throttles this call.
-        crate::scan::history::push_progress(&report_app, false);
     };
     let backlog_app = app.clone();
     let announce_backlog = move |active: bool| {
@@ -523,11 +519,6 @@ async fn run_worker(app: tauri::AppHandle) {
             commands::INSIGHTS_BACKLOG_CHANGED_EVENT,
             crate::dto::InsightsBacklog { active },
         );
-        // Refresh history progress and retry enrollment when the backlog drains.
-        if !active {
-            crate::scan::history::push_progress(&backlog_app, true);
-            crate::scan::history::maybe_start_automatic_pass(&backlog_app);
-        }
     };
     let publish_app = app.clone();
     let publication_drained =

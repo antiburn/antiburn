@@ -470,7 +470,7 @@ pub async fn set_settings(
     let database_app = app.clone();
     let (previous, saved) = run_blocking(move || {
         let store = database_app.state::<Store>();
-        let (previous, saved, removed) = {
+        let (previous, saved, ()) = {
             let _analytics_transition = crate::analytics::lock_settings_transition();
             let result = store
                 .replace_settings_preserving_interface_scale(&settings, |tx, previous, saved| {
@@ -485,20 +485,12 @@ pub async fn set_settings(
                     if saved.analytics_enabled {
                         analytics_result?;
                     }
-                    crate::store::apply_session_retention_in(
-                        tx,
-                        saved.session_data_retention_days,
-                        crate::retention::unix_now(),
-                    )
+                    Ok(())
                 })
                 .map_err(fail)?;
             crate::analytics::handle_settings_transition(&database_app, &result.0, &result.1);
             result
         };
-        // This revision covers the completed retention commit. No report holds the
-        // Store guard.
-        let revision = store.revision();
-        crate::retention::note_removed(&database_app, removed, revision);
         Ok((previous, saved))
     })
     .await?;
@@ -1322,23 +1314,13 @@ pub async fn scan_now(
     .await)
 }
 
-/// Run the dedicated historical pass now: Settings › General › Historical
-/// scan. Widens discovery past the current window, up to the retention
-/// limit — see `scan::history::window_secs`. Unlike [`scan_now`], a request
-/// dropped because a pass is already running is queued rather than lost,
-/// since no later routine pass would cover the same ground.
+/// Return current scan status for clients that still request a historical scan.
 #[tauri::command]
 pub async fn scan_history(app: tauri::AppHandle) -> CommandResult<ScanStatus> {
-    Ok(scan::run_pass(
-        &app,
-        None,
-        ScanTrigger::HistoricalScan,
-        scan::PassScope::Full,
-    )
-    .await)
+    get_scan_status(app).await
 }
 
-/// Ask the scan in flight to stop at its next phase boundary.
+/// Let older clients stop the in-flight scan at its next phase boundary.
 ///
 /// Everything it already persisted stays: a cancelled pass is a shorter pass,
 /// not an undone one.
@@ -2543,13 +2525,9 @@ async fn wipe_local_session_data(app: &tauri::AppHandle) -> CommandResult<usize>
     let action_app = app.clone();
     let (removed, revision) = run_blocking(move || {
         let store = action_app.state::<Store>();
-        let result = store.clear_local_session_data().map_err(fail)?;
-        // The cleared index needs a new historical pass under the same retention settings.
-        crate::scan::history::reset_done(&store);
-        Ok(result)
+        store.clear_local_session_data().map_err(fail)
     })
     .await?;
-    app.state::<ScanController>().reset_history_auto_request();
     // Report the broad removal and list invalidation before requesting index refill.
     crate::session_lifecycle::report(
         app,
@@ -2726,6 +2704,23 @@ pub fn open_claude_desktop_limits_docs(app: tauri::AppHandle) -> CommandResult<(
     app.opener()
         .open_url("https://antiburn.com/docs/claude-desktop", None::<&str>)
         .map_err(fail)
+}
+
+/// Open the public early-access page. The caller cannot supply a destination.
+#[tauri::command]
+pub async fn open_cloud_waitlist(app: tauri::AppHandle) -> CommandResult<()> {
+    run_blocking(move || {
+        app.opener()
+            .open_url("https://antiburn.com/cloud/", None::<&str>)
+            .map_err(fail)?;
+        crate::analytics::record(
+            &app,
+            crate::analytics::event::EventName::CloudWaitlistOpened,
+            crate::analytics::event::Facts::default(),
+        );
+        Ok(())
+    })
+    .await
 }
 
 fn analytics_documentation_url(version: &str) -> String {

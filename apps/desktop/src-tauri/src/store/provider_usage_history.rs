@@ -16,6 +16,21 @@ use crate::provider_usage::live::model::{
 };
 
 use super::Store;
+use super::model::{
+    RETAIN_SESSION_DATA_FOREVER, SESSION_DATA_RETENTION_DAYS_30, SESSION_DATA_RETENTION_DAYS_90,
+};
+
+/// Internal setting populated by the V98 migration.
+pub(crate) const PROVIDER_USAGE_RETENTION_KEY: &str = "internal:providerUsageRetentionDays";
+
+/// Read the provider usage policy saved during the desktop retention migration.
+pub(super) fn provider_usage_retention_days(connection: &Connection) -> Result<i32> {
+    let value = super::read_internal_value_in(connection, PROVIDER_USAGE_RETENTION_KEY)?;
+    Ok(match value.and_then(|value| value.parse::<i32>().ok()) {
+        Some(days @ (SESSION_DATA_RETENTION_DAYS_30 | SESSION_DATA_RETENTION_DAYS_90)) => days,
+        _ => RETAIN_SESSION_DATA_FOREVER,
+    })
+}
 
 pub(crate) const RESET_JITTER_SECS: i64 = 5;
 
@@ -298,7 +313,7 @@ impl Store {
 
     /// Remove expired readings and orphaned periods.
     ///
-    /// [`RETAIN_SESSION_DATA_FOREVER`](super::RETAIN_SESSION_DATA_FOREVER)
+    /// [`RETAIN_SESSION_DATA_FOREVER`]
     /// keeps every observation, period, factor sample, and rollout
     /// checkpoint: this returns early with 0 removed rather than deleting
     /// anything.
@@ -339,9 +354,8 @@ impl Store {
         Ok(removed)
     }
 
-    /// The oldest observation the durable retention keeps: the session-data
-    /// retention setting, with no cap. `None` means the reader chose to keep
-    /// every observation forever.
+    /// The oldest observation the provider usage policy keeps.
+    /// `None` means the policy keeps observations indefinitely.
     ///
     /// Shared with [`crate::provider_usage::codex_rollout_history`], so a
     /// rollout reading older than what retention would keep is never
@@ -350,7 +364,7 @@ impl Store {
         &self,
         now_epoch: i64,
     ) -> Result<Option<i64>> {
-        let retention_days = self.settings()?.session_data_retention_days;
+        let retention_days = provider_usage_retention_days(&self.lock())?;
         Ok(retention_cutoff(retention_days, now_epoch))
     }
 }

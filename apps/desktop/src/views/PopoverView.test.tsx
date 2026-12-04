@@ -67,7 +67,7 @@ function emit(name: string, payload: unknown) {
 const SETTINGS = {
   theme: "system" as const,
   activityWindowDays: 7,
-  sessionDataRetentionDays: -1,
+  sessionDataRetentionDays: 30,
   launchAtLogin: false,
   autoUpdate: true,
   discoveryPaused: false,

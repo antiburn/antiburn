@@ -74,6 +74,7 @@
     "allow-open-main-window-section",
     "allow-open-settings-window",
     "allow-open-claude-desktop-limits-docs",
+    "allow-open-cloud-waitlist",
     "allow-open-burn-check-sample",
     "allow-prepare-auto-fix-burn-check-target",
     "allow-recheck-folder-permissions",

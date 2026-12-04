@@ -4,8 +4,7 @@ import { useCallback, useSyncExternalStore, type ReactNode } from "react"
 import { Card } from "../../../../components/ui/Card"
 import { PushButton } from "../../../../components/ui/PushButton"
 import { SectionGroup } from "../../../../components/ui/SectionGroup"
-import { cancelScan, scanHistory, scanNow } from "../../../../lib/ipc"
-import { olderSessionsStatus } from "../../../../lib/presentation/scanStatusCopy"
+import { scanNow } from "../../../../lib/ipc"
 import { scanStatusStore, withKnownAgents } from "../../../../lib/scanStatusStore"
 import { scanStatusLabel } from "../../../popover/ScanStatusBar"
 import { SettingsRow, SettingsToggleRow } from "../../../settings/SettingsSearchRows"
@@ -34,40 +33,20 @@ export function MonitoringSection({
   )
 }
 
-/**
- * The two scans: the routine one over the last 30 days, and the historical
- * one over older sessions, as far back as retention allows. Each row says
- * what its own scan did.
- */
+/** Show and refresh the scan over the current session window. */
 export function ScanningSection({ discoveryPaused }: { discoveryPaused: boolean }) {
   const scanStatus = useSyncExternalStore(
     scanStatusStore.subscribe,
     scanStatusStore.getSnapshot,
   )
   const running = scanStatus?.running === true
-  const history = scanStatus?.history
-  const historyPassRunning = running && history?.passRunning === true
 
   const handleRescan = useCallback(async () => {
     const status = await scanNow().catch(() => null)
     if (status) scanStatusStore.set(withKnownAgents(status))
   }, [])
 
-  const handleScanOlder = useCallback(async () => {
-    const status = await scanHistory().catch(() => null)
-    if (status) scanStatusStore.set(withKnownAgents(status))
-  }, [])
-
-  const handleStopOlder = useCallback(async () => {
-    const status = await cancelScan().catch(() => null)
-    if (status) scanStatusStore.set(withKnownAgents(status))
-  }, [])
-
-  // While the historical pass runs, the recent row reports its own last pass.
-  const recentStatus = scanStatusLabel(
-    historyPassRunning && scanStatus ? { ...scanStatus, running: false } : scanStatus,
-    discoveryPaused,
-  )
+  const recentStatus = scanStatusLabel(scanStatus, discoveryPaused)
 
   return (
     <SectionGroup title="Scanning">
@@ -81,33 +60,12 @@ export function ScanningSection({ discoveryPaused }: { discoveryPaused: boolean 
               onClick={() => void handleRescan()}
             >
               <RefreshCw size={12} aria-hidden="true" />
-              {running && !historyPassRunning ? "Scanning…" : "Rescan"}
+              {running ? "Scanning…" : "Rescan"}
             </PushButton>
           }
         >
           <ScanRowText status={recentStatus}>
-            Sessions from the last 30 days. antiburn checks these every 5 minutes and when files
-            change.
-          </ScanRowText>
-        </SettingsRow>
-        <SettingsRow
-          searchId="historicalScan"
-          trailing={
-            historyPassRunning ? (
-              <PushButton onClick={() => void handleStopOlder()}>Stop</PushButton>
-            ) : (
-              <PushButton
-                disabled={history?.state === "none"}
-                onClick={() => void handleScanOlder()}
-              >
-                Scan now
-              </PushButton>
-            )
-          }
-        >
-          <ScanRowText status={olderSessionsStatus(history, discoveryPaused)}>
-            Sessions older than 30 days, as far back as Keep session data allows. Read once
-            after setup.
+            Antiburn scans for sessions active in the last 30 days.
           </ScanRowText>
         </SettingsRow>
       </Card>

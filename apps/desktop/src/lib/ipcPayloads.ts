@@ -343,14 +343,12 @@ export interface ScanStatus {
   /** The read stage's repository gate outcome. `null` until a pass has
    *  completed that stage at least once. */
   gate: ReadGateCounts | null
-  /** Progress of the dedicated historical pass, under the current retention. */
-  history?: ScanHistoryProgress
+  /** Legacy historical-scan progress. Current desktop builds report null. */
+  history?: ScanHistoryProgress | null
 }
 
 /**
- * Progress of the dedicated historical pass, which widens discovery past
- * the current window up to the retention limit. Mirrors Rust
- * `ScanHistoryProgress`.
+ * Progress from older desktop builds that supported historical scans.
  */
 export interface ScanHistoryProgress {
   state: "none" | "pending" | "running" | "done"

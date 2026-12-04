@@ -14,7 +14,6 @@ use crate::store::{
 };
 
 const BATCH_SIZE: usize = 64;
-const HISTORICAL_PREPARATION_LIMIT: usize = 8;
 const TICK_PREPARATION_LIMIT: usize = 2;
 const PASS_PENDING_LIMIT: usize = 1024;
 const LIVE_PENDING_LIMIT: usize = 256;
@@ -46,7 +45,6 @@ pub(super) async fn recover_fingerprints(app: &AppHandle) -> anyhow::Result<bool
 #[derive(Clone, Copy)]
 pub(super) enum PreparationProfile {
     Standard,
-    Historical,
     Periodic,
 }
 
@@ -59,7 +57,6 @@ struct OwnerPolicy {
     refresh_repositories: bool,
     preparation_profile: PreparationProfile,
     source_refresh: Option<Arc<HashSet<SessionKey>>>,
-    historical_missing: Option<(i64, HashSet<SessionKey>)>,
     #[cfg(test)]
     hooks: Option<Arc<prepare::PreparationHooks>>,
 }
@@ -92,7 +89,6 @@ enum TitleInput {
 pub(super) struct PassInputs {
     pub now: i64,
     pub since_secs: i64,
-    pub history: bool,
     pub progress: bool,
     pub home: PathBuf,
     pub repository_policy: RepositoryPolicySnapshot,
@@ -173,7 +169,6 @@ pub(super) async fn refresh_titles(
         refresh_repositories: false,
         preparation_profile: PreparationProfile::Standard,
         source_refresh: None,
-        historical_missing: None,
         #[cfg(test)]
         hooks: None,
     };
@@ -197,7 +192,6 @@ pub(super) async fn discover_and_run(
     let PassInputs {
         now,
         since_secs,
-        history,
         progress,
         home,
         repository_policy,
@@ -237,13 +231,12 @@ pub(super) async fn discover_and_run(
     let policy = OwnerPolicy {
         home,
         repository_policy,
-        cutoff: (!history).then_some(now - CURRENT_WINDOW_SECS),
+        cutoff: Some(current_window_cutoff(now)),
         include_non_repo_folders,
         progress,
         refresh_repositories,
         preparation_profile,
         source_refresh,
-        historical_missing: None,
         #[cfg(test)]
         hooks: None,
     };
@@ -254,63 +247,22 @@ pub(super) async fn discover_and_run(
     Ok(described)
 }
 
-/// Find retained historical rows among the watcher paths. Check only rows
-/// whose evidence failed because the source was missing.
-pub(super) async fn historical_missing_sources(
-    store: &Store,
-    records: &HashMap<SessionActivityKey, SessionRecord>,
-    now: i64,
-    retention_days: i32,
-) -> anyhow::Result<Option<(i64, HashSet<SessionKey>)>> {
-    let Some(window) = history::window_secs(retention_days, now) else {
-        return Ok(None);
-    };
-    let retention_cutoff = now.saturating_sub(window);
-    let current_cutoff = now - CURRENT_WINDOW_SECS;
-    let candidates = records
-        .values()
-        .filter(|record| {
-            record
-                .updated_at_epoch
-                .is_some_and(|at| at >= retention_cutoff && at < current_cutoff)
-        })
-        .map(|record| record.key.clone())
-        .collect::<Vec<_>>();
-    if candidates.is_empty() {
-        return Ok(None);
-    }
-    let store = store.clone();
-    let missing =
-        tokio::task::spawn_blocking(move || store.sessions_with_missing_source_for(&candidates))
-            .await??;
-    Ok(Some((retention_cutoff, missing.into_iter().collect())))
-}
-
 pub(super) async fn refresh_logs(
     app: &AppHandle,
     logs: Vec<SessionLog>,
     writer: &mut IncrementalAdmission<'_>,
 ) -> anyhow::Result<Described> {
     let store = app.state::<Store>();
-    let settings = store.settings_snapshot();
     let now = unix_now();
-    let historical_missing = historical_missing_sources(
-        &store,
-        &writer.previous_records,
-        now,
-        settings.session_data_retention_days,
-    )
-    .await?;
     let policy = OwnerPolicy {
         home: home_dir().unwrap_or_default(),
         repository_policy: store_task(&store, |store| store.repository_policy_snapshot()).await?,
-        cutoff: Some(now - CURRENT_WINDOW_SECS),
-        include_non_repo_folders: settings.include_non_repo_folders,
+        cutoff: Some(current_window_cutoff(now)),
+        include_non_repo_folders: store.settings_snapshot().include_non_repo_folders,
         progress: false,
         refresh_repositories: false,
         preparation_profile: PreparationProfile::Standard,
         source_refresh: None,
-        historical_missing,
         #[cfg(test)]
         hooks: None,
     };
@@ -432,7 +384,6 @@ async fn run_with_titles(
 ) -> Described {
     let mut queue: ScanQueue<SessionLog> = match policy.preparation_profile {
         PreparationProfile::Standard => ScanQueue::new(),
-        PreparationProfile::Historical => ScanQueue::with_pass_limit(HISTORICAL_PREPARATION_LIMIT),
         PreparationProfile::Periodic => ScanQueue::with_pass_limit(TICK_PREPARATION_LIMIT),
     };
     let non_repository_cwds = matches!(policy.preparation_profile, PreparationProfile::Periodic)
@@ -571,16 +522,8 @@ async fn run_with_titles(
                     continue;
                 }
             };
-            let historical_restore = matches!(&work.payload.source, SessionSource::File(_))
-                && previous.as_ref().is_some_and(|record| {
-                    policy
-                        .historical_missing
-                        .as_ref()
-                        .is_some_and(|(_, keys)| keys.contains(&record.key))
-                });
             let previous_map = previous
                 .as_ref()
-                .filter(|_| !historical_restore)
                 .map(|record| (activity_key, record.clone()))
                 .into_iter()
                 .collect();
@@ -690,7 +633,11 @@ async fn run_with_titles(
                             };
                             if !deleted {
                                 deferred_fingerprints.push(pending);
-                                if !writer.io.cancelled() {
+                                // Discovery can admit this source again if its activity changes.
+                                let cutoff = current_window_cutoff(writer.io.now());
+                                if !writer.io.cancelled()
+                                    && log.updated_at.is_none_or(|at| at >= cutoff)
+                                {
                                     enqueue(&mut queue, log, WorkOrigin::Recovery);
                                 }
                             }
@@ -890,13 +837,8 @@ async fn run_with_titles(
                         let repository_policy = repository_policy.clone();
                         let store = writer.store.clone();
                         let cutoff = match owner.origin {
-                            WorkOrigin::Pass => policy
-                                .historical_missing
-                                .as_ref()
-                                .filter(|(_, missing)| missing.contains(&description.key))
-                                .map(|(cutoff, _)| *cutoff)
-                                .or(policy.cutoff),
-                            WorkOrigin::Live => Some(unix_now() - CURRENT_WINDOW_SECS),
+                            WorkOrigin::Pass => policy.cutoff,
+                            WorkOrigin::Live => Some(current_window_cutoff(writer.io.now())),
                             WorkOrigin::Recovery => None,
                         };
                         // A live hint can arrive after Git checks the working directory.

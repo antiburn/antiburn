@@ -5,18 +5,19 @@ import {
 } from "../../../../onboarding/CloudSession"
 import { changeFolderWithFocus } from "../../../../onboarding/cloudFolderFocus"
 import { CloudAccount } from "../../../settings/CloudAccount"
-import { confirm } from "@tauri-apps/plugin-dialog"
-import { useCallback, useId, useState, useSyncExternalStore } from "react"
+import { ArrowUpRight } from "lucide-react"
+import { useCallback, useId, useRef, useState, useSyncExternalStore } from "react"
 
 import { pluralize } from "../../../../lib/presentation/text"
 import { FolderPermissionNotice } from "../../../../components/repositories/FolderPermissionNotice"
 import { Card } from "../../../../components/ui/Card"
 import { RangeSlider } from "../../../../components/ui/RangeSlider"
 import { SectionGroup } from "../../../../components/ui/SectionGroup"
-import { SegmentedControl } from "../../../../components/ui/SegmentedControl"
+import { PushButton } from "../../../../components/ui/PushButton"
 import { appInfoStore } from "../../../../lib/appInfoStore"
-import { openFolderAccessSettings, type AppInfo } from "../../../../lib/ipc"
+import { openCloudWaitlist, openFolderAccessSettings, type AppInfo } from "../../../../lib/ipc"
 import { byteLabel } from "../../../../lib/presentation/scanStatusCopy"
+import { SESSION_RETENTION_DESCRIPTION } from "../../../../lib/presentation/sessionRetentionCopy"
 import { useFolderPermissionFlow } from "../../../../lib/useFolderPermissionFlow"
 import { SettingsRow, SettingsToggleRow } from "../../../settings/SettingsSearchRows"
 import { useAppSettings, type AppSettingsController } from "../../../settings/useAppSettings"
@@ -26,8 +27,7 @@ import { SourcesSession } from "./SourcesSession"
 
 /**
  * The Sessions step's settings: folder access, where antiburn scans,
- * monitoring, the historical scan, the activity window, how
- * much is indexed, and how long session data is kept.
+ * monitoring, the activity window, and local session retention.
  */
 
 /** Narrowest and widest activity-list windows, mirroring the store's clamp. */
@@ -50,7 +50,7 @@ function RecentDaysSection({
           searchId="recentDays"
           description={`Sessions and the popover show activity from the last ${dayLabel(
             settings.activityWindowDays,
-          )}. Active sessions are always included. This changes the list, not storage; indexed sessions outside the window remain on this machine.`}
+          )}. Active sessions are always included. See Session retention for how long Antiburn keeps them.`}
           trailing={
             <span className="type-body tabular-nums text-label-secondary">
               {dayLabel(settings.activityWindowDays)}
@@ -93,59 +93,51 @@ function IndexedSessionsSection({ info }: { info: AppInfo | null }) {
   )
 }
 
-type RetentionValue = "30" | "90" | "-1"
+/** Show the local retention policy and the Cloud early-access action. */
+function RetentionSection() {
+  const [openFailed, setOpenFailed] = useState(false)
+  const openingWaitlist = useRef(false)
 
-const RETENTION_OPTIONS: ReadonlyArray<{ value: RetentionValue; label: string }> = [
-  { value: "30", label: "30 days" },
-  { value: "90", label: "90 days" },
-  { value: "-1", label: "Forever" },
-]
-
-function retentionLength(days: number): number {
-  return days === -1 ? Number.POSITIVE_INFINITY : days
-}
-
-/**
- * The "Keep session data" retention row, bare (no section wrapper): this
- * step's own settings give it a card of its own, next to this step's other
- * local-data rows.
- */
-function RetentionSection({
-  settings,
-  update,
-  loaded,
-}: Pick<AppSettingsController, "settings" | "update" | "loaded">) {
-  async function handleRetentionChange(value: RetentionValue) {
-    const days = Number(value)
-    if (retentionLength(days) < retentionLength(settings.sessionDataRetentionDays)) {
-      const period = days === 30 ? "30 days" : "90 days"
-      const proceed = await confirm(
-        `This immediately removes saved sessions and analysis whose last activity is older than ${period}. Original transcript files are unchanged. If the originals are no longer available, this may remove your only saved history.`,
-        {
-          title: `Keep session data for ${period}?`,
-          kind: "warning",
-          okLabel: "Change retention",
-        },
-      )
-      if (!proceed) return
+  async function handleOpenWaitlist() {
+    if (openingWaitlist.current) return
+    openingWaitlist.current = true
+    setOpenFailed(false)
+    try {
+      await openCloudWaitlist()
+    } catch {
+      setOpenFailed(true)
+    } finally {
+      openingWaitlist.current = false
     }
-    await update({ sessionDataRetentionDays: days })
   }
 
   return (
-    <SettingsRow
-      searchId="retention"
-      description="Choose how long antiburn keeps saved sessions and analysis on this computer. A shorter period removes older history. Original transcript files are unchanged."
-      trailing={
-        <SegmentedControl
-          options={RETENTION_OPTIONS}
-          value={String(settings.sessionDataRetentionDays) as RetentionValue}
-          ariaLabel="Session data retention"
-          onChange={(value) => void handleRetentionChange(value)}
-          disabled={!loaded}
-        />
-      }
-    />
+    <SectionGroup title="Local data">
+      <Card>
+        <SettingsRow searchId="retention" description={SESSION_RETENTION_DESCRIPTION} />
+        <div className="@container px-4 py-2">
+          <div className="flex flex-col items-start gap-x-3 gap-y-1 @min-[480px]:flex-row @min-[480px]:items-center @min-[480px]:justify-between">
+            <p className="min-w-0 type-footnote text-pretty text-label-secondary">
+              Unlimited session history is planned for Antiburn Cloud.
+            </p>
+            <div className="flex min-h-10 shrink-0 items-center">
+              <PushButton
+                className="relative after:absolute after:inset-x-0 after:top-1/2 after:h-10 after:-translate-y-1/2"
+                trailingIcon={ArrowUpRight}
+                onClick={() => void handleOpenWaitlist()}
+              >
+                Join the Cloud waitlist
+              </PushButton>
+            </div>
+          </div>
+          {openFailed && (
+            <p role="alert" className="mt-1 type-footnote text-label-secondary">
+              Couldn’t open your browser. Try again.
+            </p>
+          )}
+        </div>
+      </Card>
+    </SectionGroup>
   )
 }
 
@@ -310,11 +302,7 @@ export function SessionsStepSettings({
       <MonitoringSection settings={settings} update={update} />
       <RecentDaysSection settings={settings} update={update} />
 
-      <SectionGroup title="Local data">
-        <Card>
-          <RetentionSection settings={settings} update={update} loaded={loaded} />
-        </Card>
-      </SectionGroup>
+      <RetentionSection />
 
       <ScanningSection discoveryPaused={settings.discoveryPaused} />
 

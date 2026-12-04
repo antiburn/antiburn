@@ -942,7 +942,7 @@ impl DisabledAgents {
 
 /// Narrowest and widest activity windows the settings pane offers, in days.
 /// These control presentation only: sessions already indexed follow the
-/// separate retention setting.
+/// desktop retention policy.
 pub const MIN_ACTIVITY_DAYS: u32 = 1;
 pub const MAX_ACTIVITY_DAYS: u32 = 14;
 /// Days of activity a fresh install shows.
@@ -953,13 +953,18 @@ pub const DEFAULT_ACTIVITY_DAYS: u32 = 7;
 /// window, so the number of sessions a pass reads equals the number the
 /// report checks. [`MAX_ACTIVITY_DAYS`] is a separate, narrower number: the
 /// display slider's ceiling, not a discovery or report bound.
-pub const CURRENT_WINDOW_DAYS: u32 = 30;
+pub const CURRENT_WINDOW_DAYS: u32 = SESSION_DATA_RETENTION_DAYS_30 as u32;
 
-/// Supported local session-data retention periods, in days.
+/// Fixed desktop policy, also the legacy 30-day value for provider usage.
 pub const SESSION_DATA_RETENTION_DAYS_30: i32 = 30;
+/// Legacy 90-day policy preserved for provider usage history.
 pub const SESSION_DATA_RETENTION_DAYS_90: i32 = 90;
-/// Keep local session data until the reader deletes it.
+/// Keep provider usage history indefinitely.
 pub const RETAIN_SESSION_DATA_FOREVER: i32 = -1;
+
+fn default_session_retention_days() -> i32 {
+    SESSION_DATA_RETENTION_DAYS_30
+}
 
 /// Bounds for how long a nudge stays on screen before it dismisses itself.
 pub const MIN_NUDGE_AUTO_DISMISS_SECS: u32 = 3;
@@ -1019,7 +1024,8 @@ pub struct AppSettings {
     pub interface_scale_percent: u16,
     /// Calendar days of activity the popover list shows.
     pub activity_window_days: u32,
-    /// Days to keep local session data. `-1` keeps it until explicit deletion.
+    /// Fixed local retention in days. Older clients can still send this field.
+    #[serde(default = "default_session_retention_days")]
     pub session_data_retention_days: i32,
     /// Whether the packaged app should register itself to start after sign-in.
     pub launch_at_login: bool,
@@ -1138,7 +1144,7 @@ impl Default for AppSettings {
             theme: ThemePreference::System,
             interface_scale_percent: default_interface_scale_percent(),
             activity_window_days: DEFAULT_ACTIVITY_DAYS,
-            session_data_retention_days: RETAIN_SESSION_DATA_FOREVER,
+            session_data_retention_days: SESSION_DATA_RETENTION_DAYS_30,
             launch_at_login: true,
             tray_icon_visible: true,
             dock_icon_visible: true,
@@ -1229,14 +1235,7 @@ impl AppSettings {
         self.activity_window_days = self
             .activity_window_days
             .clamp(MIN_ACTIVITY_DAYS, MAX_ACTIVITY_DAYS);
-        if !matches!(
-            self.session_data_retention_days,
-            SESSION_DATA_RETENTION_DAYS_30
-                | SESSION_DATA_RETENTION_DAYS_90
-                | RETAIN_SESSION_DATA_FOREVER
-        ) {
-            self.session_data_retention_days = RETAIN_SESSION_DATA_FOREVER;
-        }
+        self.session_data_retention_days = SESSION_DATA_RETENTION_DAYS_30;
         self.nudge_auto_dismiss_secs = self
             .nudge_auto_dismiss_secs
             .clamp(MIN_NUDGE_AUTO_DISMISS_SECS, MAX_NUDGE_AUTO_DISMISS_SECS);

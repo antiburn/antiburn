@@ -1556,18 +1556,19 @@ fn session_retention_removes_all_derived_session_data() {
 }
 
 #[test]
-fn forever_retention_is_a_no_op() {
+fn fresh_store_purges_expired_sessions_once() {
     let store = store();
     store
         .upsert_sessions(&[session("kept", 1)], &crate::agents::evidence_cohort())
         .unwrap();
 
+    assert_eq!(store.apply_session_retention(2_000_000_000).unwrap().0, 1);
     assert_eq!(store.apply_session_retention(2_000_000_000).unwrap().0, 0);
-    assert_eq!(store.session_count().unwrap(), 1);
+    assert_eq!(store.session_count().unwrap(), 0);
 }
 
 #[test]
-fn saving_retention_and_removing_expired_sessions_is_one_store_operation() {
+fn retention_reconciles_expired_project_deferrals() {
     let store = store();
     let (sessions, _) = store
         .upsert_sessions(&[session("expired", 1)], &crate::agents::evidence_cohort())
@@ -1590,31 +1591,14 @@ fn saving_retention_and_removing_expired_sessions_is_one_store_operation() {
         .unwrap();
     assert_eq!(store.deferred_permission_dirs().unwrap().len(), 1);
 
-    let (_, saved, removed) = store
-        .replace_settings_with(
-            &AppSettings {
-                session_data_retention_days: SESSION_DATA_RETENTION_DAYS_30,
-                ..AppSettings::default()
-            },
-            |tx, saved| {
-                apply_session_retention_in(tx, saved.session_data_retention_days, 2_000_000_000)
-            },
-        )
-        .unwrap();
-
-    assert_eq!(removed, 1);
-    assert_eq!(
-        saved.session_data_retention_days,
-        SESSION_DATA_RETENTION_DAYS_30
-    );
-    assert_eq!(store.settings().unwrap(), saved);
+    assert_eq!(store.apply_session_retention(2_000_000_000).unwrap().0, 1);
     assert!(store.deferred_permission_dirs().unwrap().is_empty());
 }
 
 #[test]
-fn unsupported_session_retention_values_normalize_to_forever() {
+fn legacy_and_unsupported_session_retention_values_normalize_to_thirty_days() {
     let store = store();
-    for value in [0, 60, -2] {
+    for value in [-1, 90, 0, 60, -2] {
         let saved = store
             .save_settings(&AppSettings {
                 session_data_retention_days: value,
@@ -1623,20 +1607,21 @@ fn unsupported_session_retention_values_normalize_to_forever() {
             .unwrap();
         assert_eq!(
             saved.session_data_retention_days,
-            RETAIN_SESSION_DATA_FOREVER
+            SESSION_DATA_RETENTION_DAYS_30
         );
     }
 
     store
         .lock()
         .execute(
-            "UPDATE setting SET value = 'not-a-number' WHERE key = 'sessionDataRetentionDays'",
+            "INSERT INTO setting (key, value) VALUES ('sessionDataRetentionDays', 'not-a-number')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             [],
         )
         .unwrap();
     assert_eq!(
         store.settings().unwrap().session_data_retention_days,
-        RETAIN_SESSION_DATA_FOREVER
+        SESSION_DATA_RETENTION_DAYS_30
     );
 }
 
