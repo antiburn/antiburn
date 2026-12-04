@@ -156,10 +156,12 @@ export class CloudProjectReader {
 
   /** Resume unread Settings pages without replacing the first page on return. */
   get hasPendingAutomaticPages() {
+    const { projects } = this.observer.getSnapshot()
     return (
       this.hasUnreadAutomaticPages &&
       this.canUseChoices &&
-      !this.observer.getSnapshot().projects?.refreshError
+      !projects?.refreshError &&
+      !projects?.folderContinuation
     )
   }
 
@@ -301,8 +303,12 @@ export class CloudProjectReader {
     const listingDeadline = performance.now() + folderListingTimeout
     const nativeOnboarding = this.observer.onboarding && !!this.port.ongoing?.previewGroups
     const previous = this.observer.getSnapshot().projects
-    if (nativeOnboarding && previous?.foregroundElapsed)
-      this.observer.publishProjects({ ...previous, foregroundElapsed: undefined })
+    if (nativeOnboarding && (previous?.foregroundElapsed || previous?.folderContinuation))
+      this.observer.publishProjects({
+        ...previous,
+        foregroundElapsed: undefined,
+        folderContinuation: undefined,
+      })
     const foreground = nativeOnboarding
       ? setTimeout(() => {
           const projects = this.observer.getSnapshot().projects
@@ -323,7 +329,11 @@ export class CloudProjectReader {
         if (loaded.retrySamePage) {
           traceEvent("cloud.folder_page_deferred")
           const projects = this.observer.getSnapshot().projects!
-          this.observer.publishProjects({ ...projects, refreshError: folderReadError })
+          this.observer.publishProjects(
+            nativeOnboarding
+              ? { ...projects, folderContinuation: this.nextCursor ? "resume" : "recheck" }
+              : { ...projects, refreshError: folderReadError },
+          )
           return
         }
         loaded = await this.readProjects(true, retryInBackground, listingDeadline)
@@ -539,7 +549,12 @@ export class CloudProjectReader {
         fallback.pages.get(JSON.stringify(cursor))?.groups.length
       ) {
         // Keep evidence only from a checked page in this scan while the cursor can resume.
-        latest = { ...fallback, partial: true, deferred: cursor }
+        latest = {
+          ...fallback,
+          partial: true,
+          deferred: cursor,
+          deferredDirs: [...new Set([...fallback.deferredDirs, ...(page.deferredDirs ?? [])])],
+        }
       } else {
         latest = mergeProjectPage(fallback, cursor, page)
       }

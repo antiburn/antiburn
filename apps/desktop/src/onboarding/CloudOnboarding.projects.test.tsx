@@ -1829,7 +1829,7 @@ it.each([true, false])(
     ongoing.groups
       .mockResolvedValueOnce(first)
       .mockResolvedValueOnce(second)
-      .mockResolvedValue({ ...second, groups: [], retrySamePage })
+      .mockResolvedValue({ ...second, groups: [], retrySamePage, deferredDirs: ["Downloads"] })
     const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
     render(
       <CloudOnboarding
@@ -1845,13 +1845,24 @@ it.each([true, false])(
       expect(calls.slice(0, 3)).toEqual([null, cursor, cursor])
       expect(calls.slice(1)).toEqual(calls.slice(1).map(() => cursor))
       expect(session.getSnapshot().projects?.paging).toBeUndefined()
-      if (retrySamePage) expect(session.getSnapshot().projects?.refreshError).toBeTruthy()
+      if (retrySamePage)
+        expect(session.getSnapshot().projects).toMatchObject({
+          folderContinuation: "resume",
+          deferredDirs: ["Downloads"],
+        })
     })
     const destination = screen.getByRole("combobox", { name: /Sync destination for Studio/ })
     expect(destination).toHaveValue(retrySamePage ? team.id : "")
     expect(session.getSnapshot().projects?.groups).toMatchObject([
       { id: group.id, captureSupported: retrySamePage },
     ])
+    if (retrySamePage) {
+      const callCount = ongoing.groups.mock.calls.length
+      ongoing.groups.mockResolvedValue({ ...second, partial: false, retrySamePage: false })
+      fireEvent.click(screen.getByRole("button", { name: "Check more folders" }))
+      await waitFor(() => expect(ongoing.groups.mock.calls[callCount]?.[1]).toEqual(cursor))
+      await waitFor(() => expect(session.getSnapshot().projects?.hasMore).toBe(false))
+    }
     expect(ongoing.enable).not.toHaveBeenCalled()
   },
 )

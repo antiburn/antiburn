@@ -64,6 +64,8 @@ export interface CloudViewSnapshot {
     deferredDirs?: readonly string[] | undefined
     /** The check continues after the initial wait indicator ends. */
     foregroundElapsed?: boolean | undefined
+    /** The action required to continue a bounded scan. */
+    folderContinuation?: "resume" | "recheck" | undefined
     suggestedProjectIds?: ReadonlySet<string>
     /** Discovery is still running after the initial quick attempts. */
     retrying?: boolean

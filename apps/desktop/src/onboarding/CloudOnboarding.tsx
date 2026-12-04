@@ -295,7 +295,13 @@ export function CloudOnboarding({
     projects.partial &&
     selectableGroups.every((group) => savedDestinations.has(group.id))
   const folderInventoryPaused = session.folderInventoryPaused
-  const canCheckForMoreFolders = folderInventoryPaused && !folderDiscoveryFailed
+  const canCheckForMoreFolders =
+    folderInventoryPaused && !folderDiscoveryFailed && !projects?.refreshError
+  const canResumeFolderCheck =
+    canCheckForMoreFolders &&
+    (projects?.folderContinuation
+      ? projects.folderContinuation === "resume"
+      : projects?.foregroundElapsed)
   const folderUploadCheckFailed =
     projects?.loaded &&
     !projects.loading &&
@@ -756,7 +762,7 @@ export function CloudOnboarding({
                     if (event.detail === 0) folderStatus.current?.focus({ preventScroll: true })
                     void (value.cloud.setupError
                       ? session.load()
-                      : canCheckForMoreFolders && projects?.foregroundElapsed
+                      : canResumeFolderCheck
                         ? session.loadMoreProjects()
                         : session.retryFolderScope())
                   }}
