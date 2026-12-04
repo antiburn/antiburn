@@ -254,6 +254,104 @@ it("restarts onboarding at page one when the indexed continuation resets its pol
   }
 })
 
+it("recounts when a later incomplete provider reply changes a count during the same read", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const group = projectGroup({ sessionCount: 30 })
+  const deferred = {
+    ...projectPage([group], firstCursor),
+    indexedCountsComplete: true,
+    partial: true,
+    retrySamePage: true,
+  }
+  const later = {
+    ...projectPage([{ ...group, sessionCount: 75 }]),
+    indexedCountsComplete: true,
+  }
+  const changed = { ...deferred, groups: [{ ...group, sessionCount: 31 }] }
+  ongoing.groups
+    .mockResolvedValueOnce(deferred)
+    .mockResolvedValueOnce(deferred)
+    .mockResolvedValue({ ...changed, indexedCountsComplete: false })
+  port.ongoing!.previewGroups = vi.fn(async () => projectPage([group]))
+  let finish!: (page: ProjectPage) => void
+  port.ongoing!.indexedGroups = vi
+    .fn<NonNullable<CloudOngoingPort["indexedGroups"]>>()
+    .mockResolvedValueOnce(later)
+    .mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)))
+    .mockResolvedValue(later)
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() => expect(finish).toBeTypeOf("function"))
+    expect(session.getSnapshot().projects?.groups[0]).toMatchObject({
+      sessionCount: 105,
+      sessionCountStatus: "last-checked",
+    })
+    finish(changed)
+    await vi.waitFor(() =>
+      expect(session.getSnapshot().projects?.groups[0]).toMatchObject({
+        sessionCount: 106,
+        sessionCountStatus: "verified",
+      }),
+    )
+  } finally {
+    stop()
+  }
+})
+
+it("retains a folder row while honoring a complete empty count reply", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const group = projectGroup({ sessionCount: 30 })
+  const deferred = {
+    ...projectPage([group]),
+    indexedCountsComplete: true,
+    partial: true,
+    retrySamePage: true,
+  }
+  ongoing.groups.mockResolvedValueOnce(deferred).mockResolvedValue({ ...deferred, groups: [] })
+  port.ongoing!.previewGroups = vi.fn(async () => projectPage([group]))
+  port.ongoing!.indexedGroups = vi.fn()
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() =>
+      expect(session.getSnapshot().projects?.groups[0]).toMatchObject({
+        id: group.id,
+        sessionCount: 0,
+        sessionCountStatus: "verified",
+      }),
+    )
+    expect(port.ongoing!.indexedGroups).not.toHaveBeenCalled()
+  } finally {
+    stop()
+  }
+})
+
+it("invalidates the picker when index-only discovery loses account authority", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const group = projectGroup()
+  ongoing.groups.mockResolvedValue({
+    ...projectPage([group], firstCursor),
+    indexedCountsComplete: true,
+    partial: true,
+    retrySamePage: true,
+  })
+  port.ongoing!.previewGroups = vi.fn(async () => projectPage([group]))
+  port.ongoing!.indexedGroups = vi.fn().mockRejectedValue("Cloud account changed.")
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() =>
+      expect(session.getSnapshot().projects).toMatchObject({
+        scopeInvalid: true,
+        error: "Cloud access changed. Check your sign-in or workspace access.",
+      }),
+    )
+  } finally {
+    stop()
+  }
+})
+
 it("pauses a large index-only walk after a bounded batch", async () => {
   const { port, ongoing } = cloudProjectFixture()
   const group = projectGroup({ sessionCount: 30 })

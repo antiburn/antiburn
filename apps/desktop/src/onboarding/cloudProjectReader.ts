@@ -603,7 +603,6 @@ export class CloudProjectReader {
     let latest: ProjectPages | undefined
     let acceptedIndexedPages: ProjectPages | undefined
     let indexedCountsInvalidated = false
-    let indexedRecheckedInRead = false
     let retrySamePage = false
     let scanAdvanced = false
     let remainingEmptyRechecks = 1
@@ -655,14 +654,16 @@ export class CloudProjectReader {
           [...pages.pages.values()].every((page) => page.indexedCountsComplete === true)
         ) {
           acceptedIndexedPages = pages
+          const counts = new Map<string, number>()
+          for (const page of pages.pages.values()) {
+            for (const group of page.groups) {
+              counts.set(group.id, (counts.get(group.id) ?? 0) + group.sessionCount)
+            }
+          }
           this.acceptIndexedCounts({
             scope: scopeKey,
             policy: pages.pages.values().next().value?.policyGeneration ?? undefined,
-            counts: new Map(
-              pages.groups
-                .filter((group) => !group.discoveryStale)
-                .map((group) => [group.id, group.sessionCount]),
-            ),
+            counts,
             contributions: new Map(
               [...pages.pages].map(([key, page]) => [key, indexedContribution(page)]),
             ),
@@ -736,9 +737,8 @@ export class CloudProjectReader {
             : undefined
           if (
             currentContribution === undefined
-              ? !indexedRecheckedInRead &&
-                (fallbackPage?.indexedCountsComplete !== false ||
-                  indexedContribution(fallbackPage) !== indexedContribution(page))
+              ? fallbackPage?.indexedCountsComplete !== false ||
+                indexedContribution(fallbackPage) !== indexedContribution(page)
               : known.some((counts) => {
                   const contribution = counts?.contributions.get(key)
                   return contribution !== undefined && contribution !== currentContribution
@@ -769,17 +769,15 @@ export class CloudProjectReader {
         !page.nextCursor &&
         fallback &&
         !fallback.next &&
-        fallbackPage?.groups.length
+        fallbackPage &&
+        fallback.groups.length
       ) {
-        // Keep evidence only from a checked page in this scan while the cursor can resume.
+        // Keep checked display evidence. Counts use the new reply.
         latest = {
           ...fallback,
           pages:
-            page.indexedCountsComplete === false
-              ? new Map(fallback.pages).set(key, {
-                  ...fallbackPage,
-                  indexedCountsComplete: false,
-                })
+            page.indexedCountsComplete !== undefined
+              ? new Map(fallback.pages).set(key, page)
               : fallback.pages,
           partial: true,
           deferred: cursor,
@@ -919,8 +917,9 @@ export class CloudProjectReader {
             counts = await this.readIndexedCounts(binding, scopeKey, latest, signal, () => {
               idleDeadline = performance.now() + folderReadTimeout
             })
-          } catch {
+          } catch (error) {
             signal.throwIfAborted()
+            if (cloudReadScopeMessage(error)) throw error
             traceEvent("cloud.indexed_session_count_failed")
             break
           }
@@ -932,7 +931,6 @@ export class CloudProjectReader {
           }
           if (counts && current()) {
             this.acceptIndexedCounts(counts)
-            indexedRecheckedInRead = true
             publish(latest, "paging")
           }
           break

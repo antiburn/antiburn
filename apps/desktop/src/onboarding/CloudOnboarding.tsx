@@ -300,8 +300,9 @@ export function CloudOnboarding({
     ((folderInventoryPaused && !projects?.refreshError) ||
       !!projects?.groups.some(
         (group) =>
-          group.sessionCountStatus === "unavailable" ||
-          (projects.refreshError && group.sessionCountStatus === "last-checked"),
+          !group.discoveryMissing &&
+          (group.sessionCountStatus === "unavailable" ||
+            (projects.refreshError && group.sessionCountStatus === "last-checked")),
       ))
   const canResumeFolderCheck =
     canCheckForMoreFolders &&
