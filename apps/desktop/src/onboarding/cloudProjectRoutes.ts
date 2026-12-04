@@ -314,7 +314,11 @@ export function createFolderRouteWriter(session: FolderRouteSession) {
                 (group) =>
                   destinationFor(group.id) === id &&
                   !session.hasSavedProject(group.id) &&
-                  projectProofMatches(latest.projects, group.id, group.confirmationKey) &&
+                  projectProofMatches(
+                    latest.projects,
+                    group.id,
+                    displayedProjectConfirmationKey(group),
+                  ) &&
                   canWriteGroup(group),
               )
             )

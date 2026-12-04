@@ -166,7 +166,9 @@ export class CloudProjectDraft {
       ...projects,
       choices,
       targets,
-      ...(cleared && { suggestedProjectIds: this.collectSuggestedProjectIds() }),
+      ...(cleared && {
+        suggestedProjectIds: this.collectSuggestedProjectIds(projects.groups, targets),
+      }),
       selectionKey,
       needsChoiceReview: this.needsChoiceReview,
     }
@@ -190,26 +192,20 @@ export class CloudProjectDraft {
     defaultSelection: boolean,
     unverified = false,
   ) {
-    if (!unverified)
-      return {
-        choices: cloudProjectChoices(
-          groups,
-          this.confirmedChoices,
-          this.choices,
-          defaultSelection,
-        ),
-        targets: this.targets,
-      }
-    const choices = Object.fromEntries(groups.map(({ id }) => [id, this.choices[id] ?? false]))
-    let targets = this.targets
-    for (const { id } of groups) {
+    const choices = unverified
+      ? Object.fromEntries(groups.map(({ id }) => [id, this.choices[id] ?? false]))
+      : cloudProjectChoices(groups, this.confirmedChoices, this.choices, defaultSelection)
+    let displayedChoices: Record<string, boolean> | undefined
+    let displayedTargets: Record<string, string> | undefined
+    for (const { id, confirmationPending } of groups) {
       const suggestion = this.discoveryChoices.get(id)
-      if (suggestion?.kind !== "suspended") continue
-      if (targets === this.targets) targets = { ...this.targets }
-      choices[id] = true
-      targets[id] = suggestion.destinationId
+      if (suggestion?.kind !== "suspended" || (!unverified && !confirmationPending)) continue
+      displayedChoices ??= { ...choices }
+      displayedTargets ??= { ...this.targets }
+      displayedChoices[id] = true
+      displayedTargets[id] = suggestion.destinationId
     }
-    return { choices, targets }
+    return { choices: displayedChoices ?? choices, targets: displayedTargets ?? this.targets }
   }
 
   /** Copy the draft on its first edit so published snapshots keep their original choices. */
@@ -365,7 +361,10 @@ export class CloudProjectDraft {
         if (choice.kind !== "manual") continue
         const group = groupsById.get(id)
         if (group?.discoveryStale || (!group && incompleteRead)) continue
-        if (group?.captureSupported && displayedProjectConfirmationKey(group) === choice.binding)
+        if (
+          group?.captureSupported &&
+          displayedProjectConfirmationKey(group) === choice.binding
+        )
           continue
         this.discoveryChoices.delete(id)
         copyChoices()
@@ -403,7 +402,7 @@ export class CloudProjectDraft {
             ? snapshot.projects?.deferredDirs
             : pages.deferredDirs,
         foregroundElapsed: snapshot.projects?.foregroundElapsed,
-        suggestedProjectIds: this.collectSuggestedProjectIds(),
+        suggestedProjectIds: this.collectSuggestedProjectIds(groups, targets),
         retrying: state === "refreshing",
         paging:
           state === "paging" || (state === "refreshing" && hasMore) ? "pending" : undefined,
@@ -418,10 +417,19 @@ export class CloudProjectDraft {
     )
   }
 
-  private collectSuggestedProjectIds() {
+  private collectSuggestedProjectIds(
+    groups: readonly CloudProjectGroup[],
+    targets: Readonly<Record<string, string>>,
+  ) {
     const ids = new Set<string>()
     for (const [id, choice] of this.discoveryChoices) {
-      if (choice.kind === "suggested") ids.add(id)
+      if (
+        choice.kind === "suggested" ||
+        (choice.kind === "suspended" &&
+          targets[id] === choice.destinationId &&
+          groups.some((group) => group.id === id && group.confirmationPending))
+      )
+        ids.add(id)
     }
     return ids
   }
@@ -466,13 +474,15 @@ export class CloudProjectDraft {
       if (previous) {
         previousSuggestions.delete(group.id)
         if (!binding) {
-          this.clearSuggestion(group.id, previous, true, copyChoices)
+          this.clearSuggestion(group.id, previous, !group.discoveryMissing, copyChoices)
           continue
         }
         if (!sameTeamSuggestion(previous, proof)) {
           this.clearSuggestion(group.id, previous, false, copyChoices)
           copyChoices()
           this.choices[group.id] = false
+          if (displayedProjectConfirmationKey(group) !== previous.binding)
+            group.destinationNeedsReview = true
           continue
         }
       }
@@ -507,7 +517,7 @@ export class CloudProjectDraft {
   /** Require review when a staged folder no longer matches the displayed evidence. */
   get selectionNeedsReview() {
     const projects = this.observer.getSnapshot().projects
-    return Object.keys(this.targets).some((id) => {
+    return Object.keys(projects?.targets ?? {}).some((id) => {
       if (!projects?.choices[id] || this.observer.hasSavedProject(id)) return false
       const group = projects.groups.find((item) => item.id === id)
       const staged = this.discoveryChoices.get(id)
@@ -545,13 +555,16 @@ export class CloudProjectDraft {
     if (selected && target) this.targets[id] = target
     this.choices = { ...this.choices, [id]: selected }
     const choices = { ...projects.choices, [id]: selected }
+    const targets = { ...projects.targets }
+    delete targets[id]
+    if (selected && target) targets[id] = target
     this.observer.replaceProjects(
       {
         ...projects,
         groups,
         choices,
-        targets: this.targets,
-        suggestedProjectIds: this.collectSuggestedProjectIds(),
+        targets,
+        suggestedProjectIds: this.collectSuggestedProjectIds(groups, targets),
         selectionKey: this.selectionKey(groups, choices),
       },
       true,
@@ -584,17 +597,19 @@ export class CloudProjectDraft {
     if (!changed) return
     this.choices = choicesDraft
     this.targets = targets
-    const { choices } = this.viewSelection(
+    const selection = this.viewSelection(
       projects.groups,
       this.usesDefaultSelection(projects.workspaces, this.observer.getSnapshot().teamStatuses),
     )
     this.observer.replaceProjects(
       {
         ...projects,
-        choices,
-        targets,
-        suggestedProjectIds: this.collectSuggestedProjectIds(),
-        selectionKey: this.selectionKey(projects.groups, choices),
+        ...selection,
+        suggestedProjectIds: this.collectSuggestedProjectIds(
+          projects.groups,
+          selection.targets,
+        ),
+        selectionKey: this.selectionKey(projects.groups, selection.choices),
       },
       true,
     )

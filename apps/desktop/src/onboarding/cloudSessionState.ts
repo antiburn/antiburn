@@ -854,8 +854,13 @@ export function teamSuggestionProof(
 
 /** Read the binding only while the current scan proves the folder's members. */
 export function verifiedFolderBinding(group: CloudProjectGroup) {
-  if (group.captureSupported && group.groupingComplete && !group.discoveryStale)
-    return group.confirmationKey
+  if (
+    group.captureSupported &&
+    group.groupingComplete &&
+    !group.discoveryStale &&
+    !group.confirmationPending
+  )
+    return displayedProjectConfirmationKey(group)
 }
 
 /** Folder and organization evidence saved with an active or suspended suggestion. */
