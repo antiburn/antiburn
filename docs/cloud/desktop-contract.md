@@ -443,6 +443,9 @@ Loading the page or changing an onboarding row does not save consent or
 turn on uploads.
 **Start syncing** approves only the selected groups. **Load more folders**
 does not approve unseen groups.
+Before each workspace write, Desktop checks that its suggestions still match
+the current folder and organization and that no saved choice replaced them.
+If a check fails, earlier confirmed writes stay saved.
 Until confirmation, an existing saved policy stays unchanged.
 
 Settings reads more folder pages in the background. In onboarding and

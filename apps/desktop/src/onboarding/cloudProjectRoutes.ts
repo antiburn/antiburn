@@ -10,6 +10,7 @@ import type {
   CloudWorkspace,
   SyncResult,
 } from "../lib/cloud"
+import { matchingCloudTeam, workspaceGithubBinding } from "../lib/cloudDestination"
 import type { ProjectPages } from "./cloudProjectPages"
 import {
   checkOnboardingFolderRoutes,
@@ -17,6 +18,7 @@ import {
   confirmsSavedWrite,
   displayedProjectConfirmationKey,
   expectedFolderRoute,
+  hasRecordedFolderChoice,
   projectBinding,
   projectConfirmationKey,
   projectProofMatches,
@@ -83,6 +85,36 @@ function isCurrentProjectFolderRoute(
   )
 }
 
+/** Recheck a suggested route against current folder, organization, and saved-choice evidence. */
+function isCurrentTeamSuggestion(
+  displayed: CloudViewSnapshot,
+  current: CloudViewSnapshot,
+  group: CloudProjectGroup,
+  destinationId: string,
+) {
+  if (!displayed.projects?.suggestedProjectIds?.has(group.id)) return true
+  const projects = current.projects
+  if (
+    !projects?.suggestedProjectIds?.has(group.id) ||
+    projects.targets?.[group.id] !== destinationId
+  )
+    return false
+  const previousTeam = matchingCloudTeam(
+    group.githubOrganization,
+    displayed.projects.workspaces,
+  )
+  const currentGroup = projects.groups.find(({ id }) => id === group.id)
+  const team = matchingCloudTeam(currentGroup?.githubOrganization, projects.workspaces)
+  return (
+    !!previousTeam &&
+    team?.id === destinationId &&
+    workspaceGithubBinding(previousTeam) === workspaceGithubBinding(team) &&
+    ![current.ongoing, ...Object.values(current.teamStatuses ?? {})].some((policy) =>
+      hasRecordedFolderChoice(policy?.projectChoices, group),
+    )
+  )
+}
+
 /** Send source bindings and folder choices for native validation. Exclude attachments. */
 export function projectSyncConsent(
   target: CloudDestinationBinding,
@@ -143,6 +175,7 @@ export function createFolderRouteWriter(session: FolderRouteSession) {
     settings: boolean,
     draft: CloudProjectChoices,
     targets: Readonly<Record<string, string>>,
+    canWriteGroup?: (group: CloudProjectGroup) => boolean,
   ) {
     for (const group of groups) {
       if (!stillBound()) return
@@ -155,6 +188,7 @@ export function createFolderRouteWriter(session: FolderRouteSession) {
       const policy = session.policy(binding.destinationId)
       if (
         !member ||
+        canWriteGroup?.(group) === false ||
         !projectProofMatches(session.getSnapshot().projects, group.id, key) ||
         !selected ||
         key !== projectConfirmationKey(member, selected) ||
@@ -258,6 +292,8 @@ export function createFolderRouteWriter(session: FolderRouteSession) {
       for (const route of routes) {
         if (!current()) return
         const { id, groups, workspace } = route
+        const canWriteGroup = (group: CloudProjectGroup) =>
+          isCurrentTeamSuggestion(snapshot, session.getSnapshot(), group, id)
         const target = { ...binding, destinationId: id }
         const ids = groups.map((group) => group.id)
         const choices = Object.fromEntries(ids.map((id) => [id, true]))
@@ -271,6 +307,7 @@ export function createFolderRouteWriter(session: FolderRouteSession) {
         try {
           if (
             !session.canUseChoices() ||
+            !groups.every(canWriteGroup) ||
             !isCurrentProjectFolderRoute(
               session.getSnapshot(),
               route,
@@ -281,7 +318,16 @@ export function createFolderRouteWriter(session: FolderRouteSession) {
             throw new Error("Folder choices or workspace availability changed.")
           const policy = session.policy(id)
           if (policy?.consentVersion === "desktop-project-sync-v1") {
-            await addPendingProjects(port, target, groups, current, false, draft, targets)
+            await addPendingProjects(
+              port,
+              target,
+              groups,
+              current,
+              false,
+              draft,
+              targets,
+              canWriteGroup,
+            )
           } else {
             const status = await port.enable(
               projectSyncConsent(target, pages?.sources ?? [], selected, {

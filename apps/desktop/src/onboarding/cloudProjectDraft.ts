@@ -13,6 +13,7 @@ import {
   cloudUploadStatusUnknown,
   displayedProjectConfirmationKey,
   hasSavedProjectPermission,
+  hasRecordedFolderChoice,
   projectConfirmationKey,
   projectConfirmationMayBeIncomplete,
   projectSelectionKey,
@@ -83,18 +84,37 @@ export class CloudProjectDraft {
     this.needsChoiceReview = false
   }
 
-  /** Merge the current Personal policy into the local choices. The session publishes the policy. */
-  receivePolicy(status: CloudOngoingStatus) {
-    this.confirmedChoices = status.projectChoices ?? {}
-    this.needsChoiceReview =
-      status.consentVersion === "desktop-project-sync-v1" &&
-      Object.keys(this.confirmedChoices).length === 0
+  /** Remove suggestions covered by a saved choice. The session publishes both updates together. */
+  receivePolicy(status: CloudOngoingStatus, personal: boolean) {
+    if (personal) {
+      this.confirmedChoices = status.projectChoices ?? {}
+      this.needsChoiceReview =
+        status.consentVersion === "desktop-project-sync-v1" &&
+        Object.keys(this.confirmedChoices).length === 0
+    }
     const projects = this.observer.getSnapshot().projects
-    if (!projects?.loaded || projects.loading) return
+    if (!projects) return
+    const superseded = projects.groups.filter((group) =>
+      hasRecordedFolderChoice(status.projectChoices, group),
+    )
+    let cleared = false
+    for (const { id } of superseded) {
+      const suggestion = this.discoveryChoices.get(id)
+      if (!suggestion || suggestion.kind === "manual") continue
+      if (!cleared) {
+        this.choices = { ...this.choices }
+        this.targets = { ...this.targets }
+      }
+      this.clearSuggestion(id, suggestion, false)
+      cleared = true
+    }
+    if (!cleared && (!personal || !projects.loaded || projects.loading)) return
     const choices = this.viewChoices(projects.groups, projects.workspaces)
     return {
       ...projects,
       choices,
+      targets: this.targets,
+      suggestedProjectIds: this.suggestedProjectIds,
       selectionKey: this.selectionKey(projects.groups, choices),
       needsChoiceReview: this.needsChoiceReview,
     }
@@ -363,11 +383,7 @@ export class CloudProjectDraft {
         cloudUploadStatusUnknown(snapshot.ongoing) ||
         this.observer.hasSavedProject(group.id) ||
         Object.hasOwn(this.choices, group.id) ||
-        savedChoices.some(
-          (saved) =>
-            Object.hasOwn(saved, group.id) ||
-            (!!group.legacyOptOutId && Object.hasOwn(saved, group.legacyOptOutId)),
-        ) ||
+        savedChoices.some((saved) => hasRecordedFolderChoice(saved, group)) ||
         !!teamFoldersToConfirm(snapshot, team.id)
       )
         continue

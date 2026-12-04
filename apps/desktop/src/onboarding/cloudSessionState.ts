@@ -812,6 +812,17 @@ export function projectProofMatches(
   )
 }
 
+/** A saved choice blocks a new suggestion, including an opt-out under an older group ID. */
+export function hasRecordedFolderChoice(
+  choices: CloudProjectChoices | undefined,
+  { id, legacyOptOutId }: CloudProjectGroup,
+) {
+  return (
+    !!choices &&
+    (Object.hasOwn(choices, id) || (!!legacyOptOutId && Object.hasOwn(choices, legacyOptOutId)))
+  )
+}
+
 /** Keep only saved Personal bindings eligible for source recovery. */
 export function reviewableProjectSelections(
   selections: CloudProjectSelection[],
