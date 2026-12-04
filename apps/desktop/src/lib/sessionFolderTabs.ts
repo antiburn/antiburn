@@ -252,25 +252,27 @@ function sumPerRoot(
 /** Merge local clones by repository identity, so one repository is one row. */
 function localTab(sources: SessionFolderSources): SessionsTabFolders {
   // Local rows with a group are native. Ignore WSL and SSH groups at the same path.
-  // A repository-wide group lists its other clones in memberPaths. An exact path wins.
-  // When two groups share a path, a found group wins, then a repository-wide group, then
-  // the lower ID, so the match does not change with the order of discovery pages.
+  // A repository-wide group lists its other clones in memberPaths. When groups share a path,
+  // a found group wins over a missing group, then an exact path wins over a member path, then
+  // a repository-wide group, then the lower ID. So the match does not change with the order
+  // of discovery pages, and a row never takes a missing group while a found group covers it.
   const groupOrder = sources.groups
     .filter(nativeGroup)
     .sort(
       (a, b) =>
-        Number(!!a.discoveryMissing) - Number(!!b.discoveryMissing) ||
-        Number(!!b.repositoryWide) - Number(!!a.repositoryWide) ||
-        a.id.localeCompare(b.id),
+        Number(!!b.repositoryWide) - Number(!!a.repositoryWide) || a.id.localeCompare(b.id),
     )
-  const exactPaths = new Map<string, CloudProjectGroup>()
-  const memberPaths = new Map<string, CloudProjectGroup>()
-  for (const group of groupOrder) {
-    if (!exactPaths.has(group.path)) exactPaths.set(group.path, group)
-    for (const member of group.memberPaths)
-      if (!memberPaths.has(member)) memberPaths.set(member, group)
-  }
-  const groupByPath = new Map([...memberPaths, ...exactPaths])
+  const matchRank = (group: CloudProjectGroup, path: string) =>
+    (group.discoveryMissing ? 2 : 0) + (path === group.path ? 0 : 1)
+  const groupByPath = new Map<string, CloudProjectGroup>()
+  const rankByPath = new Map<string, number>()
+  for (const group of groupOrder)
+    for (const path of [group.path, ...group.memberPaths]) {
+      const rank = matchRank(group, path)
+      if (rank >= (rankByPath.get(path) ?? Infinity)) continue
+      rankByPath.set(path, rank)
+      groupByPath.set(path, group)
+    }
   const rows = new Map<string, LocalRepositoryItem[]>()
   for (const item of sources.local) {
     if (!sources.includeNonRepoFolders && item.isRepository === false) continue
