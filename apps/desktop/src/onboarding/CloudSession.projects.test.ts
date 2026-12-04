@@ -369,6 +369,107 @@ it("keeps later folder rows and their staged choices when the first page refresh
   }
 })
 
+it.each([true, false])(
+  "waits for the full folder scope before clearing a destination (restored: %s)",
+  async (restored) => {
+    const { port, ongoing } = cloudProjectFixture()
+    const full = projectGroup()
+    const anchor = full.projects[0]!
+    const narrower = { ...full, folderPaths: [full.path], worktreeCount: 0, projects: [anchor] }
+    const cursor = { environment: "native", cwd: "/Example/Next" }
+    const firstPage = {
+      groups: [full],
+      nextCursor: null,
+      partial: false,
+      sourceRoots: [{ sourceKind: anchor.sourceKind, path: anchor.sourcePath }],
+    }
+    ongoing.groups
+      .mockResolvedValueOnce(firstPage)
+      .mockResolvedValueOnce({ ...firstPage, groups: [narrower], nextCursor: cursor })
+      .mockResolvedValueOnce({ ...firstPage, groups: [restored ? full : narrower] })
+
+    const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+    const stop = session.subscribe(vi.fn())
+    try {
+      await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
+      session.selectProject(full.id, true, "synthetic-personal")
+      await session.loadProjects()
+      const pending = session.getSnapshot()
+      expect(pending.projects?.hasMore).toBe(true)
+      expect(pending.projects?.targets?.[full.id]).toBe("synthetic-personal")
+      expect(pending.projects?.groups[0]?.confirmationPending).toBe(true)
+      expect(await session.startSync(pending)).toBeFalsy()
+      expect(ongoing.enable).not.toHaveBeenCalled()
+
+      await session.loadMoreProjects()
+      const done = session.getSnapshot()
+      expect(done.projects?.groups[0]?.confirmationPending).toBeUndefined()
+      expect(done.projects?.choices[full.id]).toBe(restored)
+      expect(done.projects?.targets?.[full.id]).toBe(
+        restored ? "synthetic-personal" : undefined,
+      )
+      expect(!!done.projects?.groups[0]?.destinationNeedsReview).toBe(!restored)
+    } finally {
+      stop()
+    }
+  },
+)
+
+it("keeps a Team suggestion unticked when it gains worktrees", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const team = {
+    id: "suggested-team",
+    name: "Example Team",
+    kind: "team",
+    githubOrganization: "example",
+  } as const
+  const studio = projectGroup({ githubOrganization: team.githubOrganization })
+  const anchor = studio.projects[0]!
+  const page = {
+    groups: [studio],
+    nextCursor: null,
+    partial: false,
+    sourceRoots: [{ sourceKind: anchor.sourceKind, path: anchor.sourcePath }],
+  }
+  port.workspaces = vi.fn(async () => [
+    { id: "synthetic-personal", name: "Personal", kind: "personal" as const },
+    team,
+  ])
+  ongoing.previewGroups = vi.fn(async () => ({ ...page, groups: [] }))
+  ongoing.groups.mockResolvedValue(page)
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() =>
+      expect(session.getSnapshot().projects?.suggestedProjectIds?.has(studio.id)).toBe(true),
+    )
+    const path = "/Example/New Worktree"
+    const changed = {
+      ...studio,
+      folderPaths: [...studio.folderPaths, path],
+      projects: [...studio.projects, { ...anchor, projectPath: path }],
+    }
+    ongoing.groups.mockResolvedValue({ ...page, groups: [changed], partial: true })
+    await session.loadProjects()
+    const review = session.getSnapshot().projects
+    expect(review?.choices[studio.id]).toBe(false)
+    expect(review?.targets?.[studio.id]).toBeUndefined()
+    expect(review?.suggestedProjectIds?.has(studio.id)).toBe(true)
+    expect(review?.groups[0]?.destinationNeedsReview).toBeFalsy()
+
+    ongoing.groups.mockResolvedValue({ ...page, groups: [changed] })
+    await session.loadProjects()
+    expect(session.getSnapshot().projects?.choices[studio.id]).toBe(false)
+    expect(session.getSnapshot().projects?.suggestedProjectIds?.has(studio.id)).toBe(true)
+    session.selectProject(studio.id, true, team.id)
+    expect(session.getSnapshot().projects?.targets?.[studio.id]).toBe(team.id)
+    expect(session.onboardingSelectionNeedsReview).toBe(false)
+    expect(ongoing.enable).not.toHaveBeenCalled()
+  } finally {
+    stop()
+  }
+})
+
 it("keeps disconnected rows and counts without approving cached members", async () => {
   const { port, ongoing } = cloudProjectFixture()
   const studio = projectGroup()

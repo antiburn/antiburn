@@ -32,6 +32,7 @@ import {
   cloudUploadStatusUnknown,
   confirmationContextKey,
   confirmsSavedWrite,
+  displayedProjectConfirmationKey,
   expectedFolderRoute,
   folderSaveError,
   hasSavedProjectPermission,
@@ -44,6 +45,7 @@ import {
   reviewableProjectSelections,
   sameCloudPolicyVersion,
   sameSavedProjectRoutes,
+  savedProjectPolicies,
   savedProjectRoutes,
   teamFoldersToConfirm,
   teamStatusPatch,
@@ -636,7 +638,7 @@ export class CloudSession {
       !group ||
       this.hasSavedProject(id, settings) ||
       (selected &&
-        ((!group.captureSupported && !group.previouslyEligible) ||
+        ((!group.captureSupported && (!group.previouslyEligible || group.discoveryMissing)) ||
           (target &&
             target !== binding.destinationId &&
             !projects.workspaces?.some(({ id, kind }) => id === target && kind === "team"))))
@@ -651,19 +653,17 @@ export class CloudSession {
     policy: CloudOngoingStatus | null | undefined = this.snapshot.ongoing,
     exact = false,
   ) => {
-    return hasSavedProjectPermission(
-      this.projectDraft.pages?.groups.find((item) => item.id === id),
-      policy,
-      exact,
-    )
+    const current = this.projectDraft.pages?.groups.find((group) => group.id === id)
+    if (current) return hasSavedProjectPermission(current, policy, exact)
+    const projects = this.snapshot.projects
+    if (projects?.scopeInvalid) return false
+    const retained = projects?.groups.find((group) => group.id === id && group.discoveryMissing)
+    return hasSavedProjectPermission(retained, policy, true)
   }
 
   private hasSavedProject(id: string, exact = false) {
-    return (
-      this.projectHasSavedPermission(id, undefined, exact) ||
-      Object.values(this.snapshot.teamStatuses ?? {}).some((policy) =>
-        this.projectHasSavedPermission(id, policy, exact),
-      )
+    return savedProjectPolicies(this.snapshot).some(
+      (policy) => !!policy && this.projectHasSavedPermission(id, policy, exact),
     )
   }
 
@@ -1066,6 +1066,7 @@ export class CloudSession {
     displayed: CloudProjectGroup,
     destination: string,
   ) => {
+    if (displayed.discoveryMissing) return
     const scope = this.folderWriteScope(context, false)
     if (!scope) return
     const sourceKey = cloudProjectSourceKey(context.cloud)
@@ -1084,12 +1085,15 @@ export class CloudSession {
             teamFoldersToConfirm(view, destination)))
       )
         return
+      const confirmationKey = displayedProjectConfirmationKey(displayed)
       const groups = view.projects?.groups.filter(
         (group) =>
           group.captureSupported &&
           !group.discoveryStale &&
-          (displayed.confirmationKey
-            ? group.id === displayed.id && group.confirmationKey === displayed.confirmationKey
+          !group.confirmationPending &&
+          (confirmationKey
+            ? group.id === displayed.id &&
+              displayedProjectConfirmationKey(group) === confirmationKey
             : group.path === displayed.path || group.memberPaths.includes(displayed.path)),
       )
       if (groups?.length === 1 && groups[0]) return { context: view, group: groups[0] }
@@ -1429,8 +1433,6 @@ export class CloudSession {
     generation: () => (this.active ? this.generation : undefined),
     authority: () => this.folderMoveScope.authority,
     hasSavedProject: (id, exact) => this.hasSavedProject(id, exact),
-    confirmationKey: (group) => this.projectDraft.confirmationKey(group),
-    supportedSelections: (group) => this.projectDraft.supportedSelections(group),
     canUseChoices: () => this.projectReader.canUseChoices,
     finishRead: () => this.projectReader.finishRead(),
     readBack: () => this.loadProjects(false, false),

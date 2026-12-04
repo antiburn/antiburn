@@ -5,6 +5,7 @@ import {
   type CloudDraftGrantBinding,
   type CloudOngoingStatus,
   type CloudProjectChoices,
+  type CloudProjectConfirmation,
   type CloudProjectGroup,
   type CloudProjectSelection,
   type CloudScreen,
@@ -743,20 +744,53 @@ function repositoryGroupIds(groups: readonly CloudProjectGroup[]) {
   return groups.filter((group) => group.repositoryWide).map(({ id }) => id)
 }
 
+export function projectConfirmationFields(
+  group: DesktopCloudProjectGroup,
+  selections: CloudProjectSelection[],
+): CloudProjectConfirmation {
+  return {
+    id: group.id,
+    environment: group.environment,
+    path: group.repositoryWide ? null : group.path,
+    groupingComplete: group.groupingComplete,
+    repositoryWide: group.repositoryWide === true,
+    folderPaths: group.repositoryWide ? null : [...group.folderPaths].sort(),
+    selections: selections.map(exactProjectKey).sort(),
+  }
+}
+
 /** Fence exact paths and source bindings. Repository display paths do not grant access. */
 export function projectConfirmationKey(
   group: DesktopCloudProjectGroup,
   selections: CloudProjectSelection[],
 ) {
-  return JSON.stringify([
-    group.id,
-    group.environment,
-    group.repositoryWide ? null : group.path,
-    group.groupingComplete,
-    group.repositoryWide === true,
-    group.repositoryWide ? null : [...group.folderPaths].sort(),
-    selections.map(exactProjectKey).sort(),
-  ])
+  return JSON.stringify(projectConfirmationFields(group, selections))
+}
+
+/** Derive a key from the scope stored on the displayed row. */
+export function displayedProjectConfirmationKey(group: CloudProjectGroup | undefined) {
+  return group?.confirmation ? JSON.stringify(group.confirmation) : undefined
+}
+
+/** Check whether unread pages can still restore the previous folder scope. */
+export function projectConfirmationMayBeIncomplete(
+  current: CloudProjectConfirmation,
+  previous: CloudProjectConfirmation,
+) {
+  const previousFolders = previous.folderPaths
+  return (
+    current.id === previous.id &&
+    current.environment === previous.environment &&
+    current.groupingComplete === previous.groupingComplete &&
+    current.repositoryWide === previous.repositoryWide &&
+    (current.path === previous.path ||
+      (previous.path !== null && current.folderPaths?.includes(previous.path) === false)) &&
+    (current.folderPaths === null
+      ? previousFolders === null
+      : previousFolders !== null &&
+        current.folderPaths.every((folder) => previousFolders.includes(folder))) &&
+    current.selections.every((selection) => previous.selections.includes(selection))
+  )
 }
 
 /** A cached display key does not prove the folder is ready for a write. */
@@ -772,7 +806,8 @@ export function projectProofMatches(
         group.id === id &&
         group.captureSupported &&
         !group.discoveryStale &&
-        group.confirmationKey === key,
+        !group.confirmationPending &&
+        displayedProjectConfirmationKey(group) === key,
     )
   )
 }
@@ -797,29 +832,40 @@ export function reviewableProjectSelections(
   )
 }
 
+type SavedPermissionGroup = Pick<
+  CloudProjectGroup,
+  "id" | "environment" | "path" | "repositoryWide"
+> &
+  ({ folderPaths: readonly string[] } | { memberPaths: readonly string[] })
+
 /** Match repository grants by ID and exact folder grants by directory boundary. */
 export function hasSavedProjectPermission(
-  group: DesktopCloudProjectGroup | undefined,
+  group: SavedPermissionGroup | undefined,
   policy: SavedProjectBindings | null | undefined,
   exact: boolean,
 ) {
   if (group?.environment !== NATIVE_ENVIRONMENT_KEY || !policy) return false
   if (group.repositoryWide) return policy.repositoryGroupIds?.includes(group.id) === true
-  return savedExactProjects(policy).some((project) =>
-    [group.path, ...group.folderPaths].some(
-      (path) =>
-        path === project.projectPath ||
-        (!exact &&
-          (path.startsWith(`${project.projectPath.replace(/\/+$/, "")}/`) ||
-            project.projectPath.startsWith(`${path.replace(/\/+$/, "")}/`))),
-    ),
-  )
+  const members = "memberPaths" in group ? group.memberPaths : group.folderPaths
+  return savedExactProjects(policy).some(({ projectPath }) => {
+    const matches = (path: string) =>
+      path === projectPath ||
+      (!exact &&
+        (path.startsWith(`${projectPath.replace(/\/+$/, "")}/`) ||
+          projectPath.startsWith(`${path.replace(/\/+$/, "")}/`)))
+    return matches(group.path) || members.some(matches)
+  })
+}
+
+/** Get the current Personal and Team policies that can hold folder grants. */
+export function savedProjectPolicies(snapshot: CloudViewSnapshot) {
+  return [snapshot.ongoing, ...Object.values(snapshot.teamStatuses ?? {})]
 }
 
 /** Compare this folder's saved rules without including unrelated policy revisions. */
 export function savedProjectRoutes(group: DesktopCloudProjectGroup, view: CloudViewSnapshot) {
   const routes = new Map<string, string>()
-  for (const policy of [view.ongoing, ...Object.values(view.teamStatuses ?? {})]) {
+  for (const policy of savedProjectPolicies(view)) {
     if (!policy?.destinationId || !hasSavedProjectPermission(group, policy, true)) continue
     const bindings = group.repositoryWide
       ? savedRepositoryProjects(policy, group.id)
@@ -882,7 +928,7 @@ export function projectViewGroups(
       sessionCount: group.sessionCount,
       captureSupported: selections.length > 0,
       indexedAgents: group.agents,
-      confirmationKey: projectConfirmationKey(group, selections),
+      confirmation: projectConfirmationFields(group, selections),
     }
   })
 }
@@ -920,7 +966,7 @@ export function projectSyncChoices(
   )
   for (const group of snapshot.projects?.groups ?? []) {
     if (!Object.hasOwn(choicesForStart, group.id)) continue
-    if (group.discoveryStale) choicesForStart[group.id] = false
+    if (group.discoveryStale || group.confirmationPending) choicesForStart[group.id] = false
     else if (hasSavedProject(group.id) || (explicitOnly && !targets[group.id]))
       choicesForStart[group.id] = false
   }
