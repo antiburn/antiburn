@@ -55,6 +55,8 @@ import {
   cloudDisplayPath,
   type CloudOngoingStatus,
   type CloudProjectGroup,
+  cloudGroupSelected,
+  cloudGroupTarget,
 } from "../../lib/cloud"
 
 const uploadErrors: Partial<Record<CloudOngoingStatus["status"], string>> = {
@@ -804,7 +806,9 @@ function CloudProjectsAccount({
   const selected = (id: string) =>
     savedTeams(id).length > 0 ||
     session.projectHasSavedPermission(id, undefined, true) ||
-    (hasSavedPolicy ? !!projects?.targets?.[id] : (projects?.choices[id] ?? true))
+    (hasSavedPolicy
+      ? !!cloudGroupTarget(projects?.targets, id)
+      : !!projects && cloudGroupSelected(projects.choices, id))
   const draftFolders = unifiedFolders
     ? []
     : (projects?.groups.filter(
@@ -815,7 +819,7 @@ function CloudProjectsAccount({
           !savedTeams(group.id).length,
       ) ?? [])
   const draftTargets = new Set(
-    draftFolders.map(({ id }) => projects?.targets?.[id] ?? personalId),
+    draftFolders.map(({ id }) => cloudGroupTarget(projects?.targets, id) ?? personalId),
   )
   const unavailableTarget = [...draftTargets].some(
     (id) =>
@@ -1316,7 +1320,7 @@ function CloudProjectsAccount({
                   if (!showChoice && displayedTeams.length === 0) return null
                   const showPersonal =
                     !showMovePicker && savedPersonal && (teams.length > 0 || multipleWorkspaces)
-                  const draftTarget = projects.targets?.[group.id]
+                  const draftTarget = cloudGroupTarget(projects.targets, group.id)
                   const pickWorkspace =
                     showMovePicker ||
                     (!savedPersonal &&

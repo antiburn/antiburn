@@ -39,16 +39,16 @@ it("continues the same page once without blocking usable folder choices", async 
     await vi.waitFor(() => expect(finish).toBeTypeOf("function"))
     expect(session.getSnapshot().projects).toMatchObject({
       loading: false,
-      choices: { studio: true },
+      choices: { studio: false },
     })
-    session.selectProject("studio", false)
-    expect(session.getSnapshot().projects?.choices).toEqual({ studio: false })
+    session.selectProject("studio", true)
+    expect(session.getSnapshot().projects?.choices).toEqual({ studio: true })
     finish()
     await vi.waitFor(() => expect(session.getSnapshot().projects?.retrying).toBe(false))
     expect(ongoing.groups).toHaveBeenCalledTimes(2)
     expect(ongoing.groups.mock.calls[1]).toEqual(ongoing.groups.mock.calls[0])
     expect(session.getSnapshot().projects?.groups.map(({ id }) => id)).toContain("later")
-    expect(session.getSnapshot().projects?.choices.studio).toBe(false)
+    expect(session.getSnapshot().projects?.choices.studio).toBe(true)
     expect(ongoing.enable).not.toHaveBeenCalled()
   } finally {
     stop()
@@ -170,7 +170,7 @@ it.each(["status", "groups"] as const)(
       ongoing.status.mockImplementationOnce(
         () =>
           new Promise((resolve) => {
-            finish = () => resolve(ongoingStatus({ projectChoices: { studio: false } }))
+            finish = () => resolve(ongoingStatus({ projectChoices: { studio: true } }))
           }),
       )
     } else {
@@ -196,7 +196,7 @@ it.each(["status", "groups"] as const)(
       expect(session.getSnapshot().projects).toMatchObject({
         loaded: true,
         loading: false,
-        choices: { studio: true },
+        choices: { studio: false },
         groups: [expect.objectContaining({ id: "studio", captureSupported: true })],
       })
       expect(ongoing.groups).toHaveBeenCalledTimes(2)
@@ -604,7 +604,7 @@ it("ends cold folder progress after seven seconds but accepts a late valid page"
       loading: false,
       retrying: false,
       error: null,
-      choices: { studio: true },
+      choices: { studio: false },
     })
   } finally {
     stop()
@@ -727,6 +727,7 @@ it("blocks approval if a new workspace check denies access to cached rows", asyn
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
+    session.selectProject("studio", true)
     const rendered = session.getSnapshot()
     vi.mocked(port.workspaces!).mockRejectedValueOnce("Cloud workspace access denied.")
     await session.loadProjects()
@@ -751,6 +752,7 @@ it("blocks cached approvals after a workspace refresh times out", async () => {
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(0)
+    session.selectProject("studio", true)
     const rendered = session.getSnapshot()
     workspaces.mockImplementationOnce(() => new Promise(() => {}))
     const refresh = session.loadProjects()
@@ -784,6 +786,7 @@ it("blocks cached approvals while a folder refresh hangs", async () => {
   const stop = session.subscribe(vi.fn())
   try {
     await vi.advanceTimersByTimeAsync(0)
+    session.selectProject("studio", true)
     let finish!: (page: typeof discovery) => void
     ongoing.groups.mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)))
     const refresh = session.loadProjects()
@@ -828,6 +831,7 @@ it("requires a new rendered approval after setup fails and recovers", async () =
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
+    session.selectProject("studio", true)
     const rendered = session.getSnapshot()
     emit({ setupError: "Synthetic setup failure" })
     emit({ setupError: null })

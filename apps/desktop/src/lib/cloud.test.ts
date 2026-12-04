@@ -6,6 +6,10 @@ import {
   cloudFolderLocalOnlyReason,
   cloudUncapturedAgents,
   mergeCloudProjectGroups,
+  cloudGroupHasDecision,
+  cloudSavedOptOuts,
+  cloudGroupSelected,
+  cloudGroupTarget,
   selectedCloudProjectPaths,
   desktopCloudPort,
   type CloudProjectGroup,
@@ -226,19 +230,36 @@ it("caps merged repository paths in page order and keeps verified selection anch
   expect(merged?.projects).toEqual([firstAnchor, laterAnchor, unverifiedAnchor])
 })
 
-it("selects new project groups in memory without saving or granting consent", () => {
-  const choices = Object.freeze({})
+const allSelected = { studio: true, website: true }
+
+it("leaves undecided project groups out of the selected paths", () => {
+  expect(selectedCloudProjectPaths(projects, {})).toEqual([])
+  expect(cloudGroupSelected({}, "unknown-group")).toBe(false)
+  expect(cloudGroupSelected({}, "constructor")).toBe(false)
+  expect(cloudGroupSelected({ studio: true }, "studio")).toBe(true)
+})
+
+it("reads a saved destination only from the group's own key", () => {
+  expect(cloudGroupTarget({}, "constructor")).toBeUndefined()
+  expect(cloudGroupTarget(undefined, "studio")).toBeUndefined()
+  expect(cloudGroupTarget({ studio: "ws-team" }, "studio")).toBe("ws-team")
+})
+
+it("selects chosen project groups in memory without saving or granting consent", () => {
+  const choices = Object.freeze({ ...allSelected })
   expect(selectedCloudProjectPaths(projects, choices)).toEqual([
     "/Example/Studio",
     "/Example/Website",
     "/Example/worktrees/studio-fix",
   ])
-  expect(choices).toEqual({})
+  expect(choices).toEqual(allSelected)
   expect(mocks.invoke).not.toHaveBeenCalled()
 })
 
 it("excludes a whole project and its worktrees after an explicit local opt-out", () => {
-  expect(selectedCloudProjectPaths(projects, { studio: false })).toEqual(["/Example/Website"])
+  expect(selectedCloudProjectPaths(projects, { ...allSelected, studio: false })).toEqual([
+    "/Example/Website",
+  ])
 })
 
 it("keeps a confirmed group exclusion ahead of defaults until it is explicitly selected", () => {
@@ -247,16 +268,43 @@ it("keeps a confirmed group exclusion ahead of defaults until it is explicitly s
   expect(cloudProjectChoices(projects, saved, { studio: true }).studio).toBe(true)
 })
 
-it("carries an old group opt-out without carrying an old opt-in", () => {
+it("leaves undecided groups off and keeps saved choices", () => {
+  expect(cloudProjectChoices(projects, {}, {})).toEqual({ website: false, studio: false })
+  expect(cloudProjectChoices(projects, { website: true }, {}).website).toBe(true)
+})
+
+it("ignores an old group ID for selection and keeps the current choice", () => {
   const updated = projects.map((project) => ({ ...project, legacyOptOutId: "old-id" }))
-  expect(cloudProjectChoices(updated, { "old-id": false }, {}).studio).toBe(false)
-  expect(cloudProjectChoices(updated, { "old-id": true }, {}, false).studio).toBe(false)
+  // Undecided groups stay off, so an old opt-in does not select the group.
+  expect(cloudProjectChoices(updated, { "old-id": true }, {})).toEqual({
+    website: false,
+    studio: false,
+  })
   expect(cloudProjectChoices(updated, { "old-id": false, studio: true }, {}).studio).toBe(true)
 })
 
+it("reads only an opt-out under the group's older ID", () => {
+  const legacy = { id: "studio", legacyOptOutId: "old-id" }
+  expect(cloudGroupHasDecision(legacy, {}, { "old-id": false })).toBe(true)
+  expect(cloudGroupHasDecision(legacy, { "old-id": true })).toBe(false)
+  expect(cloudGroupHasDecision({ id: "studio" }, { "old-id": false })).toBe(false)
+})
+
+it("counts a group as decided when any choice set records it", () => {
+  expect(cloudGroupHasDecision({ id: "studio" }, { studio: false }, {})).toBe(true)
+  expect(cloudGroupHasDecision({ id: "studio" }, {}, { studio: true })).toBe(true)
+  expect(cloudGroupHasDecision({ id: "studio" }, {}, { website: true })).toBe(false)
+  expect(cloudGroupHasDecision({ id: "constructor" }, {})).toBe(false)
+})
+
+it("keeps only the opt-outs of a saved choice map", () => {
+  expect(cloudSavedOptOuts({ studio: true, website: false })).toEqual({ website: false })
+  expect(cloudSavedOptOuts(undefined)).toEqual({})
+})
+
 it("freezes only current member paths and requires a new key for an external worktree", () => {
-  const selected = selectedCloudProjectPaths(projects, {})
-  const key = cloudProjectSelectionKey(projects, {})
+  const selected = selectedCloudProjectPaths(projects, allSelected)
+  const key = cloudProjectSelectionKey(projects, allSelected)
   const expanded = projects.map((project) =>
     project.id === "studio"
       ? {
@@ -267,8 +315,10 @@ it("freezes only current member paths and requires a new key for an external wor
       : project,
   )
   expect(selected).not.toContain("/Example/external/studio-review")
-  expect(cloudProjectSelectionKey(expanded, {})).not.toBe(key)
-  expect(selectedCloudProjectPaths(expanded, {})).toContain("/Example/external/studio-review")
+  expect(cloudProjectSelectionKey(expanded, allSelected)).not.toBe(key)
+  expect(selectedCloudProjectPaths(expanded, allSelected)).toContain(
+    "/Example/external/studio-review",
+  )
 })
 
 it("keeps confirmation keys stable when counts or display order change", () => {
@@ -279,7 +329,9 @@ it("keeps confirmation keys stable when counts or display order change", () => {
       memberPaths: [...project.memberPaths].reverse(),
     }))
     .reverse()
-  expect(cloudProjectSelectionKey(reordered, {})).toBe(cloudProjectSelectionKey(projects, {}))
+  expect(cloudProjectSelectionKey(reordered, allSelected)).toBe(
+    cloudProjectSelectionKey(projects, allSelected),
+  )
 })
 
 it("includes multiple source-owned CWD paths without inferring files or sibling folders", () => {
@@ -287,18 +339,19 @@ it("includes multiple source-owned CWD paths without inferring files or sibling 
     ...projects[0]!,
     memberPaths: ["/Example/Studio", "/Example/Studio/packages/web"],
   }
-  const before = cloudProjectSelectionKey([group], {})
+  const studio = { [group.id]: true }
+  const before = cloudProjectSelectionKey([group], studio)
   const changedCwd = {
     ...group,
     memberPaths: [...group.memberPaths, "/Example/another-cwd"],
   }
-  expect(selectedCloudProjectPaths([changedCwd], {})).toEqual([
+  expect(selectedCloudProjectPaths([changedCwd], studio)).toEqual([
     "/Example/Studio",
     "/Example/Studio/packages/web",
     "/Example/another-cwd",
   ])
-  expect(cloudProjectSelectionKey([changedCwd], {})).not.toBe(before)
-  expect(selectedCloudProjectPaths([{ ...group, memberPaths: [] }], {})).toEqual([])
+  expect(cloudProjectSelectionKey([changedCwd], studio)).not.toBe(before)
+  expect(selectedCloudProjectPaths([{ ...group, memberPaths: [] }], studio)).toEqual([])
 })
 
 it("uses one agent rule for can't-sync reasons and the Antigravity line", () => {

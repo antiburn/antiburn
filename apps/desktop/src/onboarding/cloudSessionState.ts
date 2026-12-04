@@ -14,6 +14,7 @@ import {
   type CloudWorkspace,
   type DesktopCloudProjectGroup,
   type SyncResult,
+  cloudGroupSelected,
 } from "../lib/cloud"
 import { personalCloudDestination } from "../lib/cloudDestination"
 import { NATIVE_ENVIRONMENT_KEY } from "../lib/presentation/localIdentity"
@@ -706,7 +707,7 @@ export function selectedProjects(
   choices: CloudProjectChoices,
 ): CloudProjectSelection[] {
   const selections = groups
-    .filter((group) => choices[group.id] ?? true)
+    .filter((group) => cloudGroupSelected(choices, group.id))
     .flatMap((group) => supportedProjectSelections(group, sources))
   return [
     ...new Map(selections.map((project) => [JSON.stringify(project), project])).values(),
@@ -731,7 +732,7 @@ export function projectSelectionKey(
       groups.filter((group) => !group.repositoryWide),
       choices,
     ),
-    repositoryGroupIds(groups.filter((group) => choices[group.id] ?? true)).sort(),
+    repositoryGroupIds(groups.filter((group) => cloudGroupSelected(choices, group.id))).sort(),
     selections,
     Object.entries(targets).sort(),
     (workspaces ?? []).map((workspace) => [workspace.id, workspace.kind]).sort(),
@@ -861,6 +862,20 @@ export function savedProjectPolicies(snapshot: CloudViewSnapshot) {
   return [snapshot.ongoing, ...Object.values(snapshot.teamStatuses ?? {})]
 }
 
+/**
+ * The saved choice sets that can hold a decision for a folder: the confirmed Personal
+ * choices and each Team policy's choices. Suggestions and Start read the same sets.
+ */
+export function savedCloudChoiceSets(
+  snapshot: CloudViewSnapshot,
+  confirmed: CloudProjectChoices,
+): CloudProjectChoices[] {
+  return [
+    confirmed,
+    ...Object.values(snapshot.teamStatuses ?? {}).map((policy) => policy.projectChoices ?? {}),
+  ]
+}
+
 /** Compare this folder's saved rules without including unrelated policy revisions. */
 export function savedProjectRoutes(group: DesktopCloudProjectGroup, view: CloudViewSnapshot) {
   const routes = new Map<string, string>()
@@ -932,21 +947,39 @@ export function projectViewGroups(
   })
 }
 
-/** Leave saved grants unchanged and require explicit choices for an existing policy. */
+/**
+ * Leave saved grants unchanged and require explicit choices for an existing policy.
+ * Keep only selected groups and groups that the user decided on. Callers save these
+ * choices, so an undecided group must not become an opt-out.
+ */
 export function projectSyncChoices(
   snapshot: CloudViewSnapshot,
   targets: Record<string, string>,
-  pendingOnly: boolean,
-  hasSavedProject: (id: string) => boolean,
-  requireExplicitTargets = false,
+  {
+    pendingOnly,
+    hasSavedProject,
+    decided,
+    requireExplicitTargets = false,
+  }: {
+    pendingOnly: boolean
+    hasSavedProject: (id: string) => boolean
+    /** True when the user selected or declined the group. Undecided groups are left out. */
+    decided: (id: string) => boolean
+    requireExplicitTargets?: boolean
+  },
 ) {
   const explicitOnly =
     requireExplicitTargets ||
     pendingOnly ||
     snapshot.ongoing?.consentVersion === "desktop-project-sync-v1" ||
     Object.keys(snapshot.teamStatuses ?? {}).length > 0
-  const choicesForStart = { ...snapshot.projects?.choices }
+  const choicesForStart = Object.fromEntries(
+    Object.entries(snapshot.projects?.choices ?? {}).filter(
+      ([id, selected]) => selected || decided(id),
+    ),
+  )
   for (const group of snapshot.projects?.groups ?? []) {
+    if (!Object.hasOwn(choicesForStart, group.id)) continue
     if (group.discoveryStale || group.confirmationPending) choicesForStart[group.id] = false
     else if (hasSavedProject(group.id) || (explicitOnly && !targets[group.id]))
       choicesForStart[group.id] = false

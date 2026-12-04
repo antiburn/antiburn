@@ -153,7 +153,89 @@ it("keeps Settings choices unselected when the port supports onboarding previews
   }
 })
 
-it("keeps Team suggestions until a folder check is complete", async () => {
+it.each([
+  ["suggests a matching team folder", undefined, true],
+  ["does not suggest a folder with an old group opt-out", "old-id", false],
+  ["suggests a folder with an old group opt-in", "old-in", true],
+])("%s", async (_, legacyOptOutId, suggested) => {
+  const { port, ongoing } = cloudProjectFixture()
+  const group = projectGroup({
+    githubOrganization: "example-org",
+    ...(legacyOptOutId && { legacyOptOutId }),
+  })
+  const page = projectPage([group])
+  port.ongoing!.previewGroups = vi.fn(async () => page)
+  port.workspaces = vi.fn(async () => [
+    { id: "synthetic-personal", name: "Personal", kind: "personal" as const },
+    {
+      id: "example-team",
+      name: "Example Team",
+      kind: "team" as const,
+      githubOrganization: "example-org",
+    },
+  ])
+  ongoing.groups.mockResolvedValue(page)
+  ongoing.status.mockResolvedValue(
+    ongoingStatus({ projectChoices: { "old-id": false, "old-in": true } }),
+  )
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+  const stop = session.subscribe(vi.fn())
+  try {
+    // Wait until the groups, workspaces, and saved choices all arrive, then assert once.
+    // A "not suggested" result is otherwise true before the suggestion has its inputs.
+    await vi.waitFor(() => {
+      expect(session.getSnapshot().projects).toMatchObject({ loaded: true })
+      expect(session.getSnapshot().projects?.workspaces).toHaveLength(2)
+      expect(ongoing.status).toHaveBeenCalled()
+    })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(session.getSnapshot().projects?.suggestedProjectIds?.has("studio") ?? false).toBe(
+      suggested,
+    )
+  } finally {
+    stop()
+  }
+})
+
+it("blocks Start when a selected Team folder needs its check again", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const group = projectGroup({ githubOrganization: "example-org" })
+  const page = projectPage([group])
+  port.ongoing!.previewGroups = vi.fn(async () => page)
+  port.workspaces = vi.fn(async () => [
+    { id: "synthetic-personal", name: "Personal", kind: "personal" as const },
+    {
+      id: "example-team",
+      name: "Example Team",
+      kind: "team" as const,
+      githubOrganization: "example-org",
+    },
+  ])
+  ongoing.groups.mockResolvedValue(page)
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() =>
+      expect(session.getSnapshot().projects?.suggestedProjectIds).toEqual(new Set([group.id])),
+    )
+    session.selectProject(group.id, true, "example-team")
+    expect(session.getSnapshot().projects).toMatchObject({
+      choices: { [group.id]: true },
+      targets: { [group.id]: "example-team" },
+    })
+
+    ongoing.groups.mockResolvedValue(projectPage([{ ...group, groupingComplete: false }]))
+    await session.loadProjects()
+    expect(session.onboardingSelectionNeedsReview).toBe(true)
+    await session.startSync()
+    expect(ongoing.enable).not.toHaveBeenCalled()
+    expect(ongoing.setProject).not.toHaveBeenCalled()
+  } finally {
+    stop()
+  }
+})
+
+it("keeps an unticked Team suggestion until a folder check is complete", async () => {
   const { port, ongoing } = cloudProjectFixture()
   const group = projectGroup({ githubOrganization: "example-org" })
   const page = projectPage([group])
@@ -180,8 +262,8 @@ it("keeps Team suggestions until a folder check is complete", async () => {
     expect(session.getSnapshot().projects).toMatchObject({
       partial: true,
       suggestedProjectIds: new Set([group.id]),
-      choices: { [group.id]: true },
-      targets: { [group.id]: "example-team" },
+      choices: { [group.id]: false },
+      targets: {},
     })
 
     ongoing.groups.mockResolvedValue(projectPage([{ ...group, groupingComplete: false }]))
@@ -191,10 +273,10 @@ it("keeps Team suggestions until a folder check is complete", async () => {
       hasMore: false,
       groups: [{ id: group.id, discoveryStale: true, confirmationPending: true }],
       suggestedProjectIds: new Set([group.id]),
-      choices: { [group.id]: true },
-      targets: { [group.id]: "example-team" },
+      choices: { [group.id]: false },
+      targets: {},
     })
-    expect(session.onboardingSelectionNeedsReview).toBe(true)
+    expect(session.onboardingSelectionNeedsReview).toBe(false)
     await session.startSync()
     expect(ongoing.enable).not.toHaveBeenCalled()
     expect(ongoing.setProject).not.toHaveBeenCalled()
@@ -202,7 +284,6 @@ it("keeps Team suggestions until a folder check is complete", async () => {
     ongoing.groups.mockResolvedValue({ ...page, partial: true })
     await session.loadProjects()
     expect(session.getSnapshot().projects?.suggestedProjectIds).toEqual(new Set([group.id]))
-    expect(session.onboardingSelectionNeedsReview).toBe(false)
 
     ongoing.groups.mockResolvedValue(missing)
     await session.loadProjects()
@@ -229,13 +310,13 @@ it("keeps verified Settings choices usable while later folders load", async () =
       paging: "loading",
       groups: [{ id: "studio", sessionCount: null }],
     })
-    session.selectProject("studio", false)
+    session.selectProject("studio", true)
     finish(projectPage([projectGroup({ id: "later" })]))
     await vi.advanceTimersByTimeAsync(0)
     expect(session.getSnapshot().projects).toMatchObject({
       hasMore: false,
       paging: undefined,
-      choices: { studio: false, later: true },
+      choices: { studio: true, later: false },
     })
     expect(ongoing.enable).not.toHaveBeenCalled()
   } finally {
@@ -279,6 +360,7 @@ it.each(["same", "changed"] as const)(
     try {
       await vi.advanceTimersByTimeAsync(0)
       expect(session.getSnapshot().projects?.groups[0]?.sessionCount).toBe(7)
+      session.selectProject("studio", true)
       const previousRevision = session.getSnapshot().contextRevision
       counts.length = 0
       const refresh = session.loadProjects()

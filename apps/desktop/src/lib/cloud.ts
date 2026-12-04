@@ -130,10 +130,47 @@ export function cloudFolderLocalOnlyReason(group: CloudProjectGroup) {
     return "Antiburn can scan Antigravity sessions locally. Cloud sync for Antigravity is unavailable."
   }
 }
-/** Explicit local row choices. An absent choice shows a new group as selected;
- * neither that default nor a legacy upload preference grants content consent.
+/** Explicit local row choices. An absent choice means the group is not selected.
+ * A legacy upload preference does not grant content consent.
  */
 export type CloudProjectChoices = Readonly<Record<string, boolean>>
+/** True only when the user selected the group. Undecided groups stay off. */
+export function cloudGroupSelected(choices: CloudProjectChoices, groupId: string): boolean {
+  return Object.hasOwn(choices, groupId) && choices[groupId] === true
+}
+/** The saved destination of a group, or undefined. A group ID never reads an Object prototype key. */
+export function cloudGroupTarget(
+  targets: Readonly<Record<string, string>> | undefined,
+  groupId: string,
+): string | undefined {
+  return targets && Object.hasOwn(targets, groupId) ? targets[groupId] : undefined
+}
+/**
+ * True when any choice set records a decision, on or off, for the group. An opt-out under
+ * the group's older ID is also a decision. An old opt-in does not carry over, so the group
+ * then stays undecided. Suggestions and Start use this one rule with the same choice sets.
+ */
+export function cloudGroupHasDecision(
+  group: Pick<CloudProjectGroup, "id" | "legacyOptOutId">,
+  ...choices: readonly CloudProjectChoices[]
+): boolean {
+  const legacyId = group.legacyOptOutId
+  return choices.some(
+    (choice) =>
+      Object.hasOwn(choice, group.id) ||
+      (!!legacyId && Object.hasOwn(choice, legacyId) && choice[legacyId] === false),
+  )
+}
+/**
+ * The opt-outs of one saved choice map. A save replaces the whole map, so callers keep
+ * these exclusions. Saved opt-ins are left out, so a move to another destination does not
+ * keep the folder here.
+ */
+export function cloudSavedOptOuts(
+  choices: CloudProjectChoices | undefined,
+): CloudProjectChoices {
+  return Object.fromEntries(Object.entries(choices ?? {}).filter(([, selected]) => !selected))
+}
 /** Shorten the exact home prefix for display. Keep raw paths for selections and consent. */
 export function cloudDisplayPath(
   path: string,
@@ -156,7 +193,9 @@ export function selectedCloudProjectPaths(
 ): string[] {
   return [
     ...new Set(
-      groups.filter((group) => choices[group.id] ?? true).flatMap((group) => group.memberPaths),
+      groups
+        .filter((group) => cloudGroupSelected(choices, group.id))
+        .flatMap((group) => group.memberPaths),
     ),
   ].sort()
 }
@@ -315,22 +354,19 @@ export function mergeCloudProjectGroups(
   return [...groups.values()]
 }
 /** Keep unconfirmed local edits first, then the account's confirmed group choices.
- * New groups default to ON in memory only. Provider-file preferences and path
+ * New groups stay OFF until the user selects them. Provider-file preferences and path
  * approvals do not substitute for this separate UI choice map.
  */
 export function cloudProjectChoices(
   groups: readonly CloudProjectGroup[],
   saved: CloudProjectChoices,
   current: CloudProjectChoices,
-  defaultSelected = true,
 ): CloudProjectChoices {
   return Object.fromEntries(
     groups.map((group) => {
       if (Object.hasOwn(current, group.id)) return [group.id, current[group.id]!]
-      if (Object.hasOwn(saved, group.id)) return [group.id, saved[group.id]!]
-      if (group.legacyOptOutId && saved[group.legacyOptOutId] === false)
-        return [group.id, false]
-      return [group.id, defaultSelected]
+      // An old group ID's opt-in does not carry over. Undecided groups stay off.
+      return [group.id, Object.hasOwn(saved, group.id) ? saved[group.id]! : false]
     }),
   )
 }

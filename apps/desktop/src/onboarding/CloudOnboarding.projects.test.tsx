@@ -224,7 +224,7 @@ it("orders folders by name and path even when refresh changes their arrival orde
   const picker = await screen.findByRole("combobox", {
     name: "Sync destination for Studio: /Example/Studio",
   })
-  expect(picker).toHaveValue(team.id)
+  expect(picker).toHaveValue("")
   expect(
     screen.getByRole("button", { name: "Example Team GitHub organization for Studio" }),
   ).toBeVisible()

@@ -10,6 +10,8 @@ import {
   type CloudOngoingStatus,
   type CloudDestinationBinding,
   type CloudProjectGroup,
+  cloudGroupHasDecision,
+  cloudSavedOptOuts,
 } from "../lib/cloud"
 import { noteCloudAction, noteCloudScreenViewed } from "../lib/onboardingAnalytics"
 import { advanceFolderMoveScope, createFolderMove } from "./cloudFolderMove"
@@ -43,6 +45,7 @@ import {
   reviewableProjectSelections,
   sameCloudPolicyVersion,
   sameSavedProjectRoutes,
+  savedCloudChoiceSets,
   savedProjectPolicies,
   savedProjectRoutes,
   teamFoldersToConfirm,
@@ -149,7 +152,6 @@ export class CloudSession {
         if (invalidateConfirmation) this.invalidateContentConfirmation()
         this.publish({ projects })
       },
-      requireDestination: this.requireOnboardingDestination,
       sortNewGroups: projectMode === "onboarding",
       suggestTeams: () => !!port.ongoing?.previewGroups && onboardingProjectPicker,
     })
@@ -1245,13 +1247,21 @@ export class CloudSession {
     const projects = this.snapshot.projects
     const draft = this.projectDraft.choices
     const targets = this.projectDraft.targets
-    const { choicesForStart, explicitOnly } = projectSyncChoices(
-      this.snapshot,
-      targets,
+    const confirmed = this.projectDraft.confirmedChoices
+    const { choicesForStart, explicitOnly } = projectSyncChoices(this.snapshot, targets, {
       pendingOnly,
-      (id) => this.hasSavedProject(id, settings),
-      !settings && (this.requireOnboardingDestination || this.waitingForFolderInventory),
-    )
+      hasSavedProject: (id) => this.hasSavedProject(id, settings),
+      // Read the same saved choices as suggestions. An opt-out under an older group ID is
+      // a decision, so Start keeps it as an exclusion.
+      decided: (id) =>
+        cloudGroupHasDecision(
+          projects?.groups.find((group) => group.id === id) ?? { id },
+          draft,
+          ...savedCloudChoiceSets(this.snapshot, confirmed),
+        ),
+      requireExplicitTargets:
+        !settings && (this.requireOnboardingDestination || this.waitingForFolderInventory),
+    })
     if (onlyId)
       for (const id of Object.keys(choicesForStart))
         if (id !== onlyId) choicesForStart[id] = false
@@ -1369,6 +1379,8 @@ export class CloudSession {
             )
         const status = await port.enable(
           projectSyncConsent(target, this.projectDraft.pages?.sources ?? [], selected, {
+            // A save replaces the whole map. Keep the saved opt-outs of this destination.
+            ...cloudSavedOptOuts(this.projectPolicy(destinationId)?.projectChoices),
             ...(destinationId === binding.destinationId
               ? this.projectDraft.confirmedChoices
               : {}),

@@ -143,7 +143,7 @@ it("applies a verified folder save after the workspace list refreshes", async ()
   }
 })
 
-it("attaches both listeners before reads and keeps initial group defaults in memory", async () => {
+it("attaches both listeners before reads and keeps initial groups unselected in memory", async () => {
   const { port, ongoing } = cloudProjectFixture()
   const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
@@ -155,7 +155,7 @@ it("attaches both listeners before reads and keeps initial group defaults in mem
     expect(ongoing.watch.mock.invocationCallOrder[0]).toBeLessThan(
       ongoing.status.mock.invocationCallOrder[0]!,
     )
-    expect(session.getSnapshot().projects?.choices).toEqual({ studio: true })
+    expect(session.getSnapshot().projects?.choices).toEqual({ studio: false })
     expect(port.save).not.toHaveBeenCalled()
     expect(ongoing.enable).not.toHaveBeenCalled()
   } finally {
@@ -176,6 +176,7 @@ it("loads display home without changing upload authority or an existing rendered
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
+    session.selectProject("studio", true)
     const rendered = session.getSnapshot()
     expect(rendered.homeDirectory).toBeNull()
     finish("/Users/avery")
@@ -199,6 +200,7 @@ it("keeps raw paths available when the display-home read fails", async () => {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
     expect(session.getSnapshot().homeDirectory).toBeNull()
     expect(session.getSnapshot().error).toBeNull()
+    session.selectProject("studio", true)
     await session.startSync()
     expect(ongoing.enable).toHaveBeenCalledOnce()
   } finally {
@@ -352,6 +354,7 @@ it("keeps later folder rows and their staged choices when the first page refresh
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
     await session.loadMoreProjects()
+    session.selectProject("studio", true)
     session.selectProject("later", false)
     await session.loadProjects()
 
@@ -412,7 +415,7 @@ it.each([true, false])(
   },
 )
 
-it("requires a new choice when a Team suggestion gains worktrees", async () => {
+it("keeps a Team suggestion unticked when it gains worktrees", async () => {
   const { port, ongoing } = cloudProjectFixture()
   const team = {
     id: "suggested-team",
@@ -451,12 +454,13 @@ it("requires a new choice when a Team suggestion gains worktrees", async () => {
     const review = session.getSnapshot().projects
     expect(review?.choices[studio.id]).toBe(false)
     expect(review?.targets?.[studio.id]).toBeUndefined()
-    expect(review?.suggestedProjectIds?.has(studio.id)).toBe(false)
-    expect(review?.groups[0]?.destinationNeedsReview).toBe(true)
+    expect(review?.suggestedProjectIds?.has(studio.id)).toBe(true)
+    expect(review?.groups[0]?.destinationNeedsReview).toBeFalsy()
 
     ongoing.groups.mockResolvedValue({ ...page, groups: [changed] })
     await session.loadProjects()
     expect(session.getSnapshot().projects?.choices[studio.id]).toBe(false)
+    expect(session.getSnapshot().projects?.suggestedProjectIds?.has(studio.id)).toBe(true)
     session.selectProject(studio.id, true, team.id)
     expect(session.getSnapshot().projects?.targets?.[studio.id]).toBe(team.id)
     expect(session.onboardingSelectionNeedsReview).toBe(false)
@@ -503,6 +507,7 @@ it("keeps disconnected rows and counts without approving cached members", async 
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
+    session.selectProject("studio", true)
     await session.loadMoreProjects()
     expect(session.getSnapshot().projects?.groups[0]?.sessionCount).toBe(27)
     await session.loadProjects()
@@ -559,6 +564,7 @@ it("starts desktop ongoing sync with exact current members and matching folders 
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
     expect(ongoing.enable).not.toHaveBeenCalled()
+    session.selectProject("studio", true)
     await session.startSync()
     expect(ongoing.enable).toHaveBeenCalledExactlyOnceWith({
       version: "desktop-project-sync-v1",
@@ -568,7 +574,7 @@ it("starts desktop ongoing sync with exact current members and matching folders 
         { sourceKind: "claude_jsonl", path: "/Example/claude/projects/studio" },
       ],
       projects: projectGroup().projects,
-      projectChoices: { studio: true, suggestion: true },
+      projectChoices: { studio: true },
       fullContent: true,
       ongoing: true,
       attachments: false,
@@ -598,6 +604,7 @@ it("rejects an older rendered Start after a later page adds a group member", asy
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
     expect(ongoing.groups).toHaveBeenCalledTimes(1)
     expect(session.getSnapshot().projects?.hasMore).toBe(true)
+    session.selectProject("studio", true)
     const rendered = session.getSnapshot()
     ongoing.groups.mockResolvedValueOnce({
       groups: [
@@ -746,7 +753,7 @@ it.each(["onboarding", "settings"] as const)(
     const stop = session.subscribe(vi.fn())
     try {
       await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
-      if (entry === "settings") session.selectProject("studio", true, "synthetic-personal")
+      session.selectProject("studio", true, "synthetic-personal")
       const paging = session.loadMoreProjects()
       expect(session.getSnapshot().projects?.paging).toBe("loading")
 
@@ -786,6 +793,7 @@ it("does not admit a project whose desktop session folder was not returned", asy
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
+    session.selectProject("studio", true)
     await session.startSync()
     expect(ongoing.enable).not.toHaveBeenCalled()
   } finally {
@@ -905,6 +913,7 @@ it("requires a new rendered Start when the provider changes at the same project 
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
+    session.selectProject("studio", true)
     const rendered = session.getSnapshot()
     const selected = projectGroup().folderPaths.map((projectPath) => ({
       sourceKind: "opencode_sqlite_v2" as const,
@@ -952,6 +961,7 @@ it("does not let an unchanged account event replace an active folder confirmatio
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
     expect(session.getSnapshot().screen).toBe("folders")
     expect(ongoing.enable).not.toHaveBeenCalled()
+    session.selectProject("studio", true)
     const pending = session.startSync()
     emit({})
     expect(session.getSnapshot()).toMatchObject({
@@ -978,6 +988,7 @@ it("rejects an older rendered Start even when a folder is deselected and selecte
   const stop = session.subscribe(vi.fn())
   try {
     await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
+    session.selectProject("studio", true)
     const rendered = session.getSnapshot()
     session.selectProject("studio", false)
     session.selectProject("studio", true)
@@ -1005,6 +1016,7 @@ it.each(["account", "source", "selection"] as const)(
     const stop = session.subscribe(vi.fn())
     try {
       await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
+      session.selectProject("studio", true)
       const rendered = session.getSnapshot()
       const pending = session.startSync(rendered)
       if (change === "account") {
@@ -1030,3 +1042,89 @@ it.each(["account", "source", "selection"] as const)(
     }
   },
 )
+
+it("saves an opt-out under an older group ID as an exclusion", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  ongoing.status.mockResolvedValue(ongoingStatus({ projectChoices: { "old-id": false } }))
+  ongoing.groups.mockResolvedValue({
+    groups: [
+      projectGroup(),
+      projectGroup({
+        id: "legacy",
+        label: "Legacy",
+        path: "/Example/Legacy",
+        folderPaths: ["/Example/Legacy"],
+        legacyOptOutId: "old-id",
+        projects: [],
+      }),
+      projectGroup({
+        id: "undecided",
+        label: "Undecided",
+        path: "/Example/Undecided",
+        folderPaths: ["/Example/Undecided"],
+        projects: [],
+      }),
+    ],
+    sourceRoots: [{ sourceKind: "claude_jsonl", path: "/Example/claude/projects/studio" }],
+    nextCursor: null,
+    partial: false,
+  })
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
+    session.selectProject("studio", true)
+    await session.startSync()
+    expect(ongoing.enable).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        projectChoices: { "old-id": false, studio: true, legacy: false },
+      }),
+    )
+  } finally {
+    stop()
+  }
+})
+
+it("leaves a pick undecided when its folder evidence changes before Start", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const docs = projectGroup({
+    id: "docs",
+    label: "Docs",
+    path: "/Example/Docs",
+    folderPaths: ["/Example/Docs"],
+    projects: [{ ...projectGroup().projects[0]!, projectPath: "/Example/Docs" }],
+  })
+  const page = (studio: ReturnType<typeof projectGroup>) => ({
+    groups: [studio, docs],
+    sourceRoots: [
+      { sourceKind: "claude_jsonl" as const, path: "/Example/claude/projects/studio" },
+    ],
+    nextCursor: null,
+    partial: false,
+  })
+  const studio = projectGroup()
+  const grown = projectGroup({
+    folderPaths: [...studio.folderPaths, "/Example/worktrees/studio-new"],
+    projects: [
+      ...studio.projects,
+      { ...studio.projects[0]!, projectPath: "/Example/worktrees/studio-new" },
+    ],
+  })
+  ongoing.groups.mockResolvedValueOnce(page(studio)).mockResolvedValue(page(grown))
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() => expect(session.getSnapshot().projects?.loaded).toBe(true))
+    session.selectProject("studio", true, "synthetic-personal")
+    expect(session.getSnapshot().projects?.targets).toEqual({ studio: "synthetic-personal" })
+    await session.loadProjects()
+    await vi.waitFor(() => expect(session.getSnapshot().projects?.targets).toEqual({}))
+    session.selectProject("docs", true, "synthetic-personal")
+    await session.startSync()
+    expect(ongoing.enable).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ projectChoices: { docs: true } }),
+    )
+  } finally {
+    stop()
+  }
+})

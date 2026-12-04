@@ -96,7 +96,11 @@ it("excludes a pending confirmation from Start even if the row is otherwise veri
 
   expect(view).toMatchObject({ captureSupported: true, discoveryStale: false })
   expect(
-    projectSyncChoices({ ...snapshot, projects }, {}, false, () => false).choicesForStart,
+    projectSyncChoices(
+      { ...snapshot, projects },
+      {},
+      { pendingOnly: false, hasSavedProject: () => false, decided: () => true },
+    ).choicesForStart,
   ).toEqual({ [group.id]: false, [verified.id]: true })
 })
 
@@ -216,4 +220,28 @@ it("keeps the environment key on every view group", () => {
   )
   expect(native?.environment).toBe("native")
   expect(wsl?.environment).toBe("wsl:ubuntu")
+})
+
+it("does not turn an undecided group into a saved opt-out when sync starts", () => {
+  const snapshot = {
+    projects: {
+      choices: { chosen: true, declined: false, undecided: false, stale: true },
+      groups: [
+        { id: "chosen" },
+        { id: "declined" },
+        { id: "undecided" },
+        { id: "stale", discoveryStale: true },
+      ],
+    },
+  } as unknown as Parameters<typeof projectSyncChoices>[0]
+  const { choicesForStart } = projectSyncChoices(
+    snapshot,
+    {},
+    {
+      pendingOnly: false,
+      hasSavedProject: () => false,
+      decided: (id) => id === "declined",
+    },
+  )
+  expect(choicesForStart).toEqual({ chosen: true, declined: false, stale: false })
 })

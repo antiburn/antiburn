@@ -10,6 +10,7 @@ import type {
   CloudWorkspace,
   SyncResult,
 } from "../lib/cloud"
+import { cloudSavedOptOuts } from "../lib/cloud"
 import type { ProjectPages } from "./cloudProjectPages"
 import {
   checkOnboardingFolderRoutes,
@@ -285,6 +286,8 @@ export function createFolderRouteWriter(session: FolderRouteSession) {
           } else {
             const status = await port.enable(
               projectSyncConsent(target, pages?.sources ?? [], selected, {
+                // A save replaces the whole map. Keep the saved opt-outs of this destination.
+                ...cloudSavedOptOuts(policy?.projectChoices),
                 ...singleWorkspaceChoices,
                 ...choices,
               }),

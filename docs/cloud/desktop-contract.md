@@ -413,8 +413,8 @@ Only qualified Claude, OpenCode V2, Codex, Pi,
 and [Cursor](cursor.md) sources can produce upload jobs.
 A suggested project or checked row does not add support for another provider.
 
-With one eligible workspace, new onboarding choices start selected. With
-multiple workspaces, new choices start off. Loading the page or changing an
+New folder choices start off, with one workspace or many. A team suggestion
+marks a folder but does not select it. Loading the page or changing an
 onboarding row does not save consent or turn on uploads. Existing choices and
 saved opt-outs take precedence.
 **Start syncing** approves only the selected groups. **Load more folders**
@@ -447,8 +447,11 @@ Settings lists folders with verified local directories. Use **Manage other
 saved folders** to turn off a saved rule that does not appear in the folder
 list. You do not need access to the original source to turn the rule off.
 
-Confirmation saves the complete `projectChoices` map, including exclusions,
-atomically with the upload policy. Status returns the same map for reopen.
+Confirmation saves the `projectChoices` map atomically with the upload policy.
+The map holds each group that the user selected or decided, including
+exclusions. An opt-out saved under a group's older ID stays an exclusion.
+Desktop leaves out groups that the user never decided. An absent group is not
+selected. Status returns the same map for reopen.
 These group choices are UI preferences, separate from provider-file preferences.
 Only the policy's folder and repository rules grant upload permission. Older policies
 without a choice map load an empty map; the UI requires review before changing

@@ -48,7 +48,7 @@ it("keeps path and counts below the repository name with exact raw path descript
   expect(screen.queryByText("/Users/jordan/shared/studio-review")).not.toBeInTheDocument()
   expect(select).not.toHaveBeenCalled()
   fireEvent.click(screen.getByRole("switch"))
-  expect(select).toHaveBeenCalledExactlyOnceWith("studio", false, undefined)
+  expect(select).toHaveBeenCalledExactlyOnceWith("studio", true, undefined)
 })
 
 it("does not infer the current home from a provider path", () => {

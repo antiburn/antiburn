@@ -9,7 +9,7 @@ import {
 } from "react"
 import { ArrowUp, ArrowUpRight, Check, LoaderCircle, Plus, UserRound } from "lucide-react"
 import appIcon from "../assets/app-icon.png"
-import { cloudFolderLocalOnlyReason, type CloudPort } from "../lib/cloud"
+import { cloudFolderLocalOnlyReason, cloudGroupTarget, type CloudPort } from "../lib/cloud"
 import { noteCloudAction } from "../lib/onboardingAnalytics"
 import {
   CloudSession,
@@ -264,11 +264,13 @@ export function CloudOnboarding({
   const selectedFoldersNeedCheck = selectedProjects.some((group) => group.confirmationPending)
   const savedOnly = !hasFolderEdits && selectedProjects.length === 0 && selectedFolders > 0
   const selectionNeedsReview = session.onboardingSelectionNeedsReview
-  const needsWorkspaceChoice = selectedProjects.some((group) => !projects?.targets?.[group.id])
+  const needsWorkspaceChoice = selectedProjects.some(
+    (group) => !cloudGroupTarget(projects?.targets, group.id),
+  )
   const selectedWorkspaceIds = [
     ...new Set(
       selectedProjects.flatMap((group) => {
-        const target = projects?.targets?.[group.id]
+        const target = cloudGroupTarget(projects?.targets, group.id)
         return target ? [target] : []
       }),
     ),
@@ -489,7 +491,7 @@ export function CloudOnboarding({
       const submitted = new Map(
         selectedProjects.map(({ id }) => [
           id,
-          { context: value, destinationId: projects?.targets?.[id] ?? null },
+          { context: value, destinationId: cloudGroupTarget(projects?.targets, id) ?? null },
         ]),
       )
       submittedEdits.current = submitted

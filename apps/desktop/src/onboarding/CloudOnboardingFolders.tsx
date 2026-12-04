@@ -18,6 +18,8 @@ import {
   type CloudProjectChoices,
   type CloudProjectGroup,
   type CloudWorkspace,
+  cloudGroupSelected,
+  cloudGroupTarget,
 } from "../lib/cloud"
 
 import { detectPlatform } from "../lib/platform"
@@ -411,7 +413,7 @@ export function SessionFolderIdentity({
               label={
                 `This repository is in ${matchingTeam.name}’s GitHub organization.` +
                 (autoSelected
-                  ? ` We selected ${cloudFolderDestinationLabel(matchingTeam)} for this repository. You can change it before syncing.`
+                  ? ` We suggest ${cloudFolderDestinationLabel(matchingTeam)} for this repository. Select it to sync.`
                   : "")
               }
               interactive
@@ -534,7 +536,7 @@ export function CloudProjectFolders({
             const edit = editedDestinations?.get(group.id)
             const target =
               edit === undefined
-                ? (savedDestination?.id ?? targets?.[group.id])
+                ? (savedDestination?.id ?? cloudGroupTarget(targets, group.id))
                 : (edit ?? undefined)
             const rowWorkspaces = savedDestination?.allowedWorkspaceIds
               ? workspaces?.filter(({ id }) =>
@@ -545,7 +547,7 @@ export function CloudProjectFolders({
             const showPicker = !!pickerDestinationId
             const selected =
               edit === undefined
-                ? !!savedDestination || (choices[group.id] ?? !showPicker)
+                ? !!savedDestination || cloudGroupSelected(choices, group.id)
                 : edit !== null
             const unverified = group.discoveryStale || group.groupingComplete === false
             const destinationStatus =

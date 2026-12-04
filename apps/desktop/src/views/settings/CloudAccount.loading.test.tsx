@@ -95,9 +95,11 @@ it("reserves account, upload, and folder rows until the first account read resol
   expect(screen.queryByText("Saved upload settings")).not.toBeInTheDocument()
 
   await act(async () => policy.resolve(ongoingStatus()))
-  expect(await screen.findByRole("switch", { name: /Sync Studio/ })).toBeVisible()
+  const studio = await screen.findByRole("switch", { name: /Sync Studio/ })
+  expect(studio).toBeVisible()
   expect(screen.getByText("Signed in as Example")).toBe(identity)
   expect(screen.getByText("Saved upload settings")).toBeVisible()
+  fireEvent.click(studio)
   expect(screen.getByRole("button", { name: "Start syncing" })).toBeEnabled()
   expect(screen.queryByText("Loading Cloud settings…")).not.toBeInTheDocument()
   expect(container.querySelector('[aria-busy="true"]')).toBeNull()

@@ -178,7 +178,11 @@ it("shows loading settings until the account and saved upload status arrive", as
   expect(screen.queryByText(/Status unavailable|Folder sync enabled/)).not.toBeInTheDocument()
 
   await act(async () => finishStatus(ongoingStatus()))
-  expect(await screen.findByRole("switch", { name: /Sync Studio/ })).toBeChecked()
+  const studio = await screen.findByRole("switch", { name: /Sync Studio/ })
+  expect(studio).not.toBeChecked()
+  expect(screen.getByRole("button", { name: "Start syncing" })).toBeDisabled()
+  fireEvent.click(studio)
+  expect(studio).toBeChecked()
   expect(screen.getByRole("button", { name: "Start syncing" })).toBeEnabled()
   expect(screen.queryByText("Loading Cloud settings…")).not.toBeInTheDocument()
   expect(ongoing.enable).not.toHaveBeenCalled()
@@ -1603,7 +1607,7 @@ it.each([
     const { port, ongoing } = cloudProjectFixture()
     ongoing.enable.mockRejectedValueOnce(failure)
     render(<Account session={new CloudSession(port, { analytics: false })} />)
-    await screen.findByRole("switch", { name: /^Sync Studio:/ })
+    fireEvent.click(await screen.findByRole("switch", { name: /^Sync Studio:/ }))
     const save = screen.getByRole("button", { name: "Start syncing" })
     const footer = within(save.closest("footer")!)
     fireEvent.click(save)
@@ -1643,7 +1647,7 @@ it("saves the first folders before manually syncing their current policy", async
   ongoing.backfill.mockResolvedValueOnce(saved)
   const session = new CloudSession(port, { analytics: false })
   render(<Account session={session} />)
-  await screen.findByRole("switch", { name: "Sync Studio: /Example/Studio" })
+  fireEvent.click(await screen.findByRole("switch", { name: "Sync Studio: /Example/Studio" }))
   const start = screen.getByRole("button", { name: "Start syncing" })
   const footer = within(start.closest("footer")!)
   expect(start).toBeEnabled()
@@ -1749,7 +1753,7 @@ it("refreshes eligible workspaces and signs out while a folder save is pending",
   ongoing.enable.mockImplementationOnce(() => new Promise((resolve) => (finishSave = resolve)))
   const session = new CloudSession(port, { analytics: false })
   render(<Account session={session} />)
-  await screen.findByRole("switch", { name: "Sync Studio: /Example/Studio" })
+  fireEvent.click(await screen.findByRole("switch", { name: "Sync Studio: /Example/Studio" }))
   fireEvent.click(screen.getByRole("button", { name: "Start syncing" }))
   await waitFor(() => expect(ongoing.enable).toHaveBeenCalledOnce())
 
@@ -1777,6 +1781,7 @@ it("keeps the focused choice and requires a fresh folder check after a backgroun
   const session = new CloudSession(port, { analytics: false })
   render(<Account session={session} />)
   const choice = await screen.findByRole("switch", { name: /Sync Studio/ })
+  fireEvent.click(choice)
   choice.focus()
   const discover = ongoing.groups.getMockImplementation()!
   ongoing.groups.mockRejectedValue(new Error("Synthetic discovery failure"))
@@ -1855,6 +1860,7 @@ it.each([false, true])(
       expect(session.getSnapshot().projects?.retrying).toBeFalsy()
     })
     expect(screen.getByRole("switch", { name: /Sync Studio/ })).toBeEnabled()
+    if (!saved) fireEvent.click(screen.getByRole("switch", { name: /Sync Studio/ }))
     expect(
       screen.getByRole("button", { name: saved ? "Sync now" : "Start syncing" }),
     ).toBeEnabled()
@@ -1999,6 +2005,7 @@ it("keeps source access reachable for an unqualified group beside a qualified gr
   render(<Account session={session} />)
   expect(await screen.findByText("No sessions ready to upload")).toBeVisible()
   expect(screen.queryByRole("switch", { name: /Sync Website/ })).toBeNull()
+  fireEvent.click(screen.getByRole("switch", { name: /Sync Studio/ }))
   expect(screen.getByRole("button", { name: "Start syncing" })).toBeEnabled()
   expect(
     screen.queryByRole("button", { name: /Choose Claude|Choose OpenCode/ }),
@@ -2026,6 +2033,7 @@ it("saves the verified folders while a later page is retrying", async () => {
     expect(screen.getByText("Still checking for more folders.")).toBeVisible(),
   )
   expect(screen.queryByRole("button", { name: "Load more folders" })).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole("switch", { name: /Sync Studio/ }))
   const save = screen.getByRole("button", { name: "Start syncing" })
   expect(save).toBeEnabled()
   fireEvent.click(save)
@@ -2055,6 +2063,7 @@ it("saves the verified choices without waiting for a later folder page", async (
   )
   expect(await screen.findByText("Loading more folders…")).toBeVisible()
   await waitFor(() => expect(ongoing.groups).toHaveBeenCalledTimes(2))
+  fireEvent.click(screen.getByRole("switch", { name: /Sync Studio/ }))
   const save = screen.getByRole("button", { name: "Start syncing" })
   expect(save).toBeEnabled()
   fireEvent.click(save)
@@ -2091,6 +2100,7 @@ it("keeps verified choices usable and silently rechecks later pages on focus", a
     expect(ongoing.groups.mock.calls.some(([, cursor]) => !!cursor)).toBe(true)
     expect(screen.queryByRole("alert")).not.toBeInTheDocument()
     expect(screen.getByRole("switch", { name: /Sync Studio/ })).toBeEnabled()
+    fireEvent.click(screen.getByRole("switch", { name: /Sync Studio/ }))
     expect(screen.getByRole("button", { name: "Start syncing" })).toBeEnabled()
 
     const lastPage = {
@@ -2126,7 +2136,7 @@ it("retries only the saved desktop policy when a new external worktree awaits co
   const { port, ongoing, emitSync } = cloudProjectFixture()
   const session = new CloudSession(port, { analytics: false })
   render(<Account session={session} />)
-  await screen.findByRole("switch")
+  fireEvent.click(await screen.findByRole("switch"))
   fireEvent.click(screen.getByRole("button", { name: "Start syncing" }))
   await waitFor(() => expect(ongoing.enable).toHaveBeenCalledOnce())
   act(() =>
@@ -2886,9 +2896,11 @@ it("retries an incomplete empty folder listing without saving upload permission"
       partial: false,
     }),
   )
-  expect(await screen.findByRole("switch", { name: /Sync Studio/ })).toBeChecked()
+  const studio = await screen.findByRole("switch", { name: /Sync Studio/ })
+  expect(studio).not.toBeChecked()
   expect(screen.queryByRole("alert")).not.toBeInTheDocument()
   expect(screen.queryByRole("button", { name: "Retry folder list" })).not.toBeInTheDocument()
+  fireEvent.click(studio)
   expect(screen.getByRole("button", { name: "Start syncing" })).toBeEnabled()
   expect(ongoing.retry).not.toHaveBeenCalled()
   expect(ongoing.setProject).not.toHaveBeenCalled()
@@ -3107,7 +3119,7 @@ it("focuses a folder from Settings search without changing its choice", async ()
   row.scrollIntoView = vi.fn()
   new SettingsTargetFocus().attach(container, "sessions", "cloudFolders", 1)()
   expect(folder).toHaveFocus()
-  expect(folder).toBeChecked()
+  expect(folder).not.toBeChecked()
   expect(ongoing.enable).not.toHaveBeenCalled()
   expect(port.save).not.toHaveBeenCalled()
 })
