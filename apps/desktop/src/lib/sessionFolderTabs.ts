@@ -174,11 +174,12 @@ function groupEntry(
     ...(group.githubOrganization && { githubOrganization: group.githubOrganization }),
     isRepository: group.isRepository !== false,
     ...(distro && { wslDistro: distroLabel(distro) }),
-    missing: false,
+    // Discovery no longer finds a retained missing group, so Open has no folder.
+    missing: !!group.discoveryMissing,
     partlyScanned: false,
     otherDestinations,
     staged,
-    canOpen: !!group.canOpen,
+    canOpen: !group.discoveryMissing && !!group.canOpen,
   }
 }
 
@@ -252,18 +253,24 @@ function sumPerRoot(
 function localTab(sources: SessionFolderSources): SessionsTabFolders {
   // Local rows with a group are native. Ignore WSL and SSH groups at the same path.
   // A repository-wide group lists its other clones in memberPaths. An exact path wins.
-  // When two groups list one member path, a repository-wide group wins, then the lower ID,
-  // so the match does not change with the order of discovery pages.
-  const nativeGroups = sources.groups.filter(nativeGroup)
-  const memberOrder = [...nativeGroups].sort(
-    (a, b) =>
-      Number(!!b.repositoryWide) - Number(!!a.repositoryWide) || a.id.localeCompare(b.id),
-  )
-  const groupByPath = new Map<string, CloudProjectGroup>()
-  for (const group of memberOrder)
+  // When two groups share a path, a found group wins, then a repository-wide group, then
+  // the lower ID, so the match does not change with the order of discovery pages.
+  const groupOrder = sources.groups
+    .filter(nativeGroup)
+    .sort(
+      (a, b) =>
+        Number(!!a.discoveryMissing) - Number(!!b.discoveryMissing) ||
+        Number(!!b.repositoryWide) - Number(!!a.repositoryWide) ||
+        a.id.localeCompare(b.id),
+    )
+  const exactPaths = new Map<string, CloudProjectGroup>()
+  const memberPaths = new Map<string, CloudProjectGroup>()
+  for (const group of groupOrder) {
+    if (!exactPaths.has(group.path)) exactPaths.set(group.path, group)
     for (const member of group.memberPaths)
-      if (!groupByPath.has(member)) groupByPath.set(member, group)
-  for (const group of nativeGroups) groupByPath.set(group.path, group)
+      if (!memberPaths.has(member)) memberPaths.set(member, group)
+  }
+  const groupByPath = new Map([...memberPaths, ...exactPaths])
   const rows = new Map<string, LocalRepositoryItem[]>()
   for (const item of sources.local) {
     if (!sources.includeNonRepoFolders && item.isRepository === false) continue
@@ -382,12 +389,14 @@ function cloudTab(tab: SessionsTab, sources: SessionFolderSources): SessionsTabF
     // Saved rules apply only to native folders, so a WSL or SSH group does not cover a rule.
     // The rules of a normal group are part of `saved`, so the group decides their row. A clone
     // rule in a repository-wide group gets its own row unless the group row shows here.
-    for (const path of paths) {
-      foundPaths.add(path)
-      if (!group.repositoryWide) coveredPaths.add(path)
-    }
     // A staged move away hides the row here. A staged add or move to here shows it.
+    // A staged move away also hides the clone rules of a repository-wide group.
     const movingAway = stagedTo !== undefined && stagedTo !== destination
+    for (const path of paths) {
+      // Discovery no longer finds a retained missing group, so its paths are not found.
+      if (!group.discoveryMissing) foundPaths.add(path)
+      if (!group.repositoryWide || movingAway) coveredPaths.add(path)
+    }
     if ((savedHere && !movingAway) || stagedTo === destination) {
       // After Sync now, a staged folder syncs only to its staged destination.
       const others = stagedTo === undefined ? saved.filter((id) => id !== destination) : []
@@ -397,7 +406,9 @@ function cloudTab(tab: SessionsTab, sources: SessionFolderSources): SessionsTabF
       for (const path of paths) coveredPaths.add(path)
       continue
     }
-    if (saved.length || ruleSaved.length || stagedTo !== undefined) continue
+    // A missing group that nobody saved is not a suggestion and has no real can't-sync reason.
+    if (saved.length || ruleSaved.length || stagedTo !== undefined || group.discoveryMissing)
+      continue
     // Keep blocked groups. Their Git check can fail, and they need a can't-sync reason.
     if (!sources.includeNonRepoFolders && group.isRepository === false && !blockedGroup(group))
       continue
