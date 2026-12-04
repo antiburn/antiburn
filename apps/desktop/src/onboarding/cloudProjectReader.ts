@@ -26,6 +26,7 @@ import {
 } from "./cloudReadRetry"
 import {
   cloudProjectSourceKey,
+  cloudUploadStatusUnknown,
   projectBinding,
   projectViewGroups,
   type CloudViewSnapshot,
@@ -68,7 +69,20 @@ interface IndexedReadProgress {
   policy: string | undefined
   cursor: CloudProjectCursor | null
   counts: Map<string, number>
-  visited: Set<string>
+  contributions: Map<string, string>
+}
+
+type IndexedPage = Awaited<ReturnType<NonNullable<CloudPort["ongoing"]>["groups"]>>
+
+/** Compare indexed counts and cursor boundaries without provider-only metadata. */
+function indexedContribution(page: IndexedPage) {
+  return JSON.stringify([
+    page.nextCursor,
+    page.groups
+      .filter((group) => group.sessionCount > 0)
+      .map((group) => [group.id, group.sessionCount] as const)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+  ])
 }
 
 /** Avoid requesting the same folder page twice when a view stops waiting for IPC. */
@@ -107,7 +121,7 @@ export class CloudProjectReader {
   private automaticCursor: CloudProjectCursor | null | undefined
   private interruptedWriteScope: string | undefined
   private verifiedCounts:
-    { scope: string; policy: string | undefined; counts: Map<string, number> } | undefined
+    Pick<IndexedReadProgress, "scope" | "policy" | "counts" | "contributions"> | undefined
   private indexedCountsFresh = false
   private indexedReadProgress: IndexedReadProgress | undefined
 
@@ -384,7 +398,7 @@ export class CloudProjectReader {
     pages: ProjectPages,
     signal: AbortSignal,
     advanced: () => void,
-  ): Promise<Map<string, number> | "policy-changed" | undefined> {
+  ): Promise<IndexedReadProgress | "policy-changed" | undefined> {
     const read = this.port.ongoing?.indexedGroups
     if (!read || this.observer.automaticPaging) return
     const policy = pages.pages.values().next().value?.policyGeneration ?? undefined
@@ -397,7 +411,7 @@ export class CloudProjectReader {
             policy,
             cursor: null,
             counts: new Map<string, number>(),
-            visited: new Set<string>(),
+            contributions: new Map<string, string>(),
           }
     this.indexedReadProgress = progress
     let calls = 0
@@ -421,8 +435,8 @@ export class CloudProjectReader {
         return
       }
       const next = page.nextCursor
-      progress.visited.add(key)
-      if (next !== null && progress.visited.has(JSON.stringify(next))) {
+      progress.contributions.set(key, indexedContribution(page))
+      if (next !== null && progress.contributions.has(JSON.stringify(next))) {
         this.indexedReadProgress = undefined
         throw new Error(folderReadError)
       }
@@ -430,19 +444,15 @@ export class CloudProjectReader {
         progress.counts.set(group.id, (progress.counts.get(group.id) ?? 0) + group.sessionCount)
       }
       progress.cursor = next
-      if (next === null) return progress.counts
+      if (next === null) return progress
       advanced()
     }
   }
 
   /** Save only a complete count for the currently verified folder policy. */
-  private acceptIndexedCounts(
-    scope: string,
-    policy: string | undefined,
-    counts: Map<string, number>,
-  ) {
+  private acceptIndexedCounts(counts: NonNullable<CloudProjectReader["verifiedCounts"]>) {
     this.indexedReadProgress = undefined
-    this.verifiedCounts = { scope, policy, counts }
+    this.verifiedCounts = counts
     this.indexedCountsFresh = true
   }
 
@@ -475,7 +485,7 @@ export class CloudProjectReader {
     const { observer } = this
     const port = this.port.ongoing
     const binding = projectBinding(observer.getSnapshot().cloud, !more)
-    const existing = observer.getSnapshot().projects
+    const { projects: existing, ongoing } = observer.getSnapshot()
     const next = this.nextCursor
     if (
       !observer.isActive() ||
@@ -546,11 +556,15 @@ export class CloudProjectReader {
             )
         }
       : undefined
-    let scopeVerified = more
+    const verifyScope =
+      !more ||
+      (this.usesIndexedCounts && !!existing?.refreshError && cloudUploadStatusUnknown(ongoing))
+    let scopeVerified = !verifyScope
     let workspaces = existing?.workspaces
     let cursor = more ? (next ?? null) : null
     let latest: ProjectPages | undefined
     let acceptedIndexedPages: ProjectPages | undefined
+    let indexedCountsInvalidated = false
     let retrySamePage = false
     let scanAdvanced = false
     let remainingEmptyRechecks = 1
@@ -598,15 +612,18 @@ export class CloudProjectReader {
           [...pages.pages.values()].every((page) => page.indexedCountsComplete === true)
         ) {
           acceptedIndexedPages = pages
-          this.acceptIndexedCounts(
-            scopeKey,
-            pages.pages.values().next().value?.policyGeneration ?? undefined,
-            new Map(
+          this.acceptIndexedCounts({
+            scope: scopeKey,
+            policy: pages.pages.values().next().value?.policyGeneration ?? undefined,
+            counts: new Map(
               pages.groups
                 .filter((group) => !group.discoveryStale)
                 .map((group) => [group.id, group.sessionCount]),
             ),
-          )
+            contributions: new Map(
+              [...pages.pages].map(([key, page]) => [key, indexedContribution(page)]),
+            ),
+          })
         }
         projectPagesByPort.set(this.port, { binding: scopeKey, pages })
         this.pageScope = scopeKey
@@ -660,6 +677,27 @@ export class CloudProjectReader {
     const requestPage = async (admissionSignal: AbortSignal) => {
       const page = await readPolicyPage(admissionSignal)
       signal.throwIfAborted()
+      if (this.usesIndexedCounts && page.indexedCountsComplete) {
+        const key = JSON.stringify(cursor)
+        const verified = this.verifiedCounts
+        const pending = this.indexedReadProgress
+        const known = [verified, pending].filter(
+          (counts) => counts?.scope === scopeKey && counts.policy === page.policyGeneration,
+        )
+        if (known.some((counts) => counts?.contributions.has(key))) {
+          const currentContribution = indexedContribution(page)
+          if (
+            known.some((counts) => {
+              const contribution = counts?.contributions.get(key)
+              return contribution !== undefined && contribution !== currentContribution
+            })
+          ) {
+            this.indexedCountsFresh = false
+            this.indexedReadProgress = undefined
+            indexedCountsInvalidated = true
+          }
+        }
+      }
       retrySamePage = !!page.retrySamePage
       scanAdvanced = retrySamePage && !!page.scanAdvanced
       if (scanAdvanced) idleDeadline = performance.now() + folderReadTimeout
@@ -709,11 +747,11 @@ export class CloudProjectReader {
       const previewGroups = observer.automaticPaging ? undefined : port.previewGroups
       const previewing = !more && !!previewGroups && !usableChoices && !previous?.groups.length
       const speculative = !more && !previewing && !observer.getSnapshot().cloud.setupError
-      let page = more || speculative ? readPage() : undefined
+      let page = !verifyScope || speculative ? readPage() : undefined
       const preview = previewing
         ? this.folderLane.request(() => previewGroups(binding), signal).catch(() => undefined)
         : undefined
-      if (!more) {
+      if (verifyScope) {
         const verified = await readCloudProjectScope(
           this.port,
           port,
@@ -763,38 +801,41 @@ export class CloudProjectReader {
           throw result.error
         await requestPage(signal)
       }
-      for (
-        let policyRestart = 0;
-        current() &&
-        retrySamePage &&
-        !this.indexedCountsFresh &&
-        latest &&
-        this.usesIndexedCounts;
-        policyRestart++
-      ) {
-        const policy = latest.pages.values().next().value?.policyGeneration ?? undefined
-        let counts
-        try {
-          counts = await this.readIndexedCounts(binding, scopeKey, latest, signal, () => {
-            idleDeadline = performance.now() + folderReadTimeout
-          })
-        } catch {
-          signal.throwIfAborted()
-          traceEvent("cloud.indexed_session_count_failed")
+      const readDeferredCounts = async () => {
+        for (
+          let policyRestart = 0;
+          current() &&
+          retrySamePage &&
+          !this.indexedCountsFresh &&
+          latest &&
+          this.usesIndexedCounts;
+          policyRestart++
+        ) {
+          indexedCountsInvalidated = false
+          let counts
+          try {
+            counts = await this.readIndexedCounts(binding, scopeKey, latest, signal, () => {
+              idleDeadline = performance.now() + folderReadTimeout
+            })
+          } catch {
+            signal.throwIfAborted()
+            traceEvent("cloud.indexed_session_count_failed")
+            break
+          }
+          if (counts === "policy-changed") {
+            restartPolicyScan()
+            if (policyRestart > 0) throw new Error(folderReadError)
+            await requestPage(signal)
+            continue
+          }
+          if (counts && current()) {
+            this.acceptIndexedCounts(counts)
+            publish(latest, "paging")
+          }
           break
         }
-        if (counts === "policy-changed") {
-          restartPolicyScan()
-          if (policyRestart > 0) throw new Error(folderReadError)
-          await requestPage(signal)
-          continue
-        }
-        if (counts && current()) {
-          this.acceptIndexedCounts(scopeKey, policy, counts)
-          publish(latest, "paging")
-        }
-        break
       }
+      await readDeferredCounts()
       for (
         let batch = 0;
         (batch < nativeContinuationLimit || scanAdvanced) && nativeCanContinue() && current();
@@ -802,6 +843,7 @@ export class CloudProjectReader {
       ) {
         await requestPage(signal)
       }
+      if (indexedCountsInvalidated) await readDeferredCounts()
       if (current() && latest) {
         const indexIncomplete =
           this.usesIndexedCounts &&
