@@ -13,7 +13,7 @@ function terminalStatus({ availability, command }: TerminalStatus) {
     case "command_shadowed":
       return "Another terminal command is in use."
     case "path_unverified":
-      return `Open a new terminal and run command -v ${command}.`
+      return undefined
   }
 }
 
@@ -27,13 +27,16 @@ export function CloudOnboardingLocalTools({
 }) {
   const phase = status?.phase ?? "pending"
   const terminal = status?.terminal
-  const needsTerminalCheck = !!terminal && terminal.availability !== "ready"
-  const ready = !error && phase === "ready" && !needsTerminalCheck
-  const attention = !!error || phase === "failed" || needsTerminalCheck
+  const terminalProblem =
+    !!terminal &&
+    terminal.availability !== "ready" &&
+    terminal.availability !== "path_unverified"
+  const ready = !error && phase === "ready" && !terminalProblem
+  const attention = !!error || phase === "failed" || terminalProblem
   const title = error
     ? "Local tools status unavailable"
     : {
-        ready: needsTerminalCheck ? "Local tools need attention" : "Local tools ready",
+        ready: terminalProblem ? "Local tools need attention" : "Local tools ready",
         pending: "Setting up local tools",
         unavailable: "Local tools unavailable",
         failed: "Local tools setup failed",
@@ -59,13 +62,9 @@ export function CloudOnboardingLocalTools({
         : "Skill setup needs a working CLI."
     details = [cli, skill]
     if (terminal) {
-      details.push(terminalStatus(terminal))
-      if (
-        phase === "ready" &&
-        needsTerminalCheck &&
-        terminal.availability !== "path_unverified"
-      )
-        details.push("Check Settings → CLI.")
+      const detail = terminalStatus(terminal)
+      if (detail) details.push(detail)
+      if (phase === "ready" && terminalProblem) details.push("Check Settings → CLI.")
     }
   }
 

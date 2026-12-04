@@ -2149,6 +2149,8 @@ acceptance. A green 12px tick marks "Local tools ready" with "CLI installed · S
 installed". This status comes from CLI and skill setup, not vendor callbacks or
 host skill discovery. Pending tool setup settles from events. Failed setup points
 to Repair in Settings → CLI and does not block Done or Cloud folder discovery.
+An unverified terminal PATH does not show a setup warning on completion.
+Settings → CLI still shows how to check the terminal command.
 
 Grouped Cloud folder rows use a 72px minimum height, 16px folder icon, session
 count, and a switch. Onboarding selects new groups by default. Its list fills the available height and
