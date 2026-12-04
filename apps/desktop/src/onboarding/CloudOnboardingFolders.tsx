@@ -28,6 +28,10 @@ const chooseWorkspace = ":choose-workspace"
 
 const folderNames = new Intl.Collator(undefined, { sensitivity: "base" })
 
+/** Use this notice when asking users to approve uploads to a Team workspace. */
+export const teamUploadPrivacyNotice =
+  "Teammates can read these sessions if your team's privacy settings allow it."
+
 /** Alphabetize new folders without moving rows that are already visible. */
 export function sortOnboardingProjectGroups(groups: readonly CloudProjectGroup[]) {
   return [...groups].sort(

@@ -1078,7 +1078,8 @@ it.each(["listed", "unlisted", "no workspace endpoint"] as const)(
     const next = screen.getByRole("combobox", { name: /Sync destination for Local/ })
     fireEvent.change(next, { target: { value: personal.id } })
     expect(screen.getByText("2 folders selected")).toBeVisible()
-    const disclosure = "Your team's privacy settings control who can read these sessions."
+    const disclosure =
+      "Teammates can read these sessions if your team's privacy settings allow it."
     expect(screen.getByRole("button", { name: "Start syncing" })).toHaveAccessibleDescription(
       expect.stringContaining(disclosure),
     )
@@ -2023,7 +2024,7 @@ it.each([
     expect(start).toBeEnabled()
     expect(start).toHaveAccessibleDescription(
       expect.stringContaining(
-        "Your team's privacy settings control who can read these sessions.",
+        "Teammates can read these sessions if your team's privacy settings allow it.",
       ),
     )
     expect(ongoing.enable).not.toHaveBeenCalled()
