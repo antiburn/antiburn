@@ -534,6 +534,53 @@ describe("Team tab", () => {
     expect(groupIds([other, wide])).toEqual(["b-wide"])
   })
 
+  it("hides the clone rules of a repository-wide group that is staged to move away", () => {
+    const wide = group("api", {
+      repositoryWide: true,
+      memberPaths: ["/code/api", "/other/api"],
+    })
+    const result = sessionsTabFolders(
+      team,
+      sources({
+        groups: [wide],
+        savedFolders: [{ path: "/other/api", destination: "ws-acme" }],
+        staged: new Map([["api", "ws-beta"]]),
+      }),
+    )
+    expect(result.chosen).toEqual([])
+  })
+
+  it("marks a saved group that discovery no longer finds as missing", () => {
+    const gone = group("api", {
+      discoveryMissing: true,
+      captureSupported: false,
+      canOpen: true,
+    })
+    const saved = sessionsTabFolders(
+      team,
+      sources({
+        groups: [gone],
+        destinations: () => ["ws-acme"],
+        savedFolders: [{ path: "/code/api", destination: "ws-acme" }],
+      }),
+    )
+    expect(saved.chosen).toMatchObject([{ groupId: "api", missing: true, canOpen: false }])
+    const unsaved = sessionsTabFolders(team, sources({ groups: [gone] }))
+    expect(unsaved).toEqual({ chosen: [], suggested: [], cantSync: [] })
+  })
+
+  it("matches an exact path to the same group in any order", () => {
+    const gone = group("a-gone", { path: "/code/app", discoveryMissing: true })
+    const found = group("b-found", { path: "/code/app", memberPaths: ["/code/app", "/wt/b"] })
+    const local = [repo("app")]
+    const groupIds = (groups: CloudProjectGroup[]) =>
+      sessionsTabFolders(tabFor("local"), sources({ groups, local })).chosen.map(
+        (entry) => entry.groupId,
+      )
+    expect(groupIds([gone, found])).toEqual(["b-found"])
+    expect(groupIds([found, gone])).toEqual(["b-found"])
+  })
+
   it("trims the local distribution name in the WSL reason", () => {
     const groups = [group("wsl", { environment: "wsl:ubuntu" })]
     const result = sessionsTabFolders(
