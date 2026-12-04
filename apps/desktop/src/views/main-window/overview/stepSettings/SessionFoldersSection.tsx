@@ -387,7 +387,7 @@ function AccountSessionFolders({
       },
       destination
         ? async () => {
-            if (!group.confirmationKey) {
+            if (!group.confirmation) {
               const checked = await cloud.checkSettingsFolder(value, group, destination)
               if (!checked) throw new Error("Could not check folder.")
               if (!folderList.current) return false

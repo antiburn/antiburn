@@ -90,7 +90,11 @@ it("resumes stalled indexed counts without waiting for provider discovery", asyn
   }))
   const indexed = vi.fn<NonNullable<CloudOngoingPort["indexedGroups"]>>()
   indexed
-    .mockResolvedValueOnce(resolved)
+    .mockResolvedValueOnce({
+      ...projectPage([], secondCursor),
+      indexedCountsComplete: true,
+      policyGeneration: "1",
+    })
     .mockResolvedValueOnce({ ...deferred, indexedCountsComplete: false })
     .mockResolvedValueOnce({
       ...projectPage([{ ...linked, sessionCount: 75 }]),
@@ -109,12 +113,14 @@ it("resumes stalled indexed counts without waiting for provider discovery", asyn
     )
     expect(session.folderInventoryPaused).toBe(true)
     session.selectProject(linked.id, false)
-    await session.retryFolderScope()
-    expect(indexed.mock.calls.map(([, cursor]) => cursor)).toEqual([
-      null,
-      firstCursor,
-      firstCursor,
-    ])
+    window.dispatchEvent(new Event("focus"))
+    await vi.waitFor(() =>
+      expect(indexed.mock.calls.map(([, cursor]) => cursor)).toEqual([
+        firstCursor,
+        secondCursor,
+        secondCursor,
+      ]),
+    )
     expect(ongoing.groups.mock.calls.every(([, cursor]) => cursor === null)).toBe(true)
     expect(session.getSnapshot().projects).toMatchObject({
       hasMore: true,
@@ -122,6 +128,113 @@ it("resumes stalled indexed counts without waiting for provider discovery", asyn
       groups: [{ sessionCount: 105, sessionCountStatus: "verified" }],
     })
     expect(ongoing.enable).not.toHaveBeenCalled()
+  } finally {
+    stop()
+  }
+})
+
+it("restarts onboarding at page one when the indexed continuation resets its policy", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const group = projectGroup({ sessionCount: 30 })
+  const deferred = {
+    ...projectPage([group], firstCursor),
+    indexedCountsComplete: true,
+    policyGeneration: "1",
+    partial: true,
+    retrySamePage: true,
+  }
+  let policyReset = false
+  ongoing.groups.mockImplementation(async () =>
+    policyReset
+      ? {
+          ...projectPage([{ ...group, sessionCount: 42 }]),
+          indexedCountsComplete: true,
+          policyGeneration: "2",
+        }
+      : deferred,
+  )
+  port.ongoing!.previewGroups = vi.fn(async () => projectPage([group]))
+  const indexed = vi.fn<NonNullable<CloudOngoingPort["indexedGroups"]>>(async () => {
+    policyReset = true
+    return {
+      ...projectPage([]),
+      indexedCountsComplete: false,
+      policyGeneration: null,
+      partial: true,
+    }
+  })
+  port.ongoing!.indexedGroups = indexed
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() =>
+      expect(session.getSnapshot().projects?.groups[0]).toMatchObject({
+        sessionCount: 42,
+        sessionCountStatus: "verified",
+      }),
+    )
+    expect(indexed.mock.calls.map(([, cursor]) => cursor)).toEqual([firstCursor])
+    expect(ongoing.groups.mock.calls.every(([, cursor]) => cursor === null)).toBe(true)
+  } finally {
+    stop()
+  }
+})
+
+it("pauses a large index-only walk after a bounded batch", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const group = projectGroup({ sessionCount: 30 })
+  ongoing.groups.mockResolvedValue({
+    ...projectPage([group], firstCursor),
+    indexedCountsComplete: true,
+    policyGeneration: "1",
+    partial: true,
+    retrySamePage: true,
+  })
+  port.ongoing!.previewGroups = vi.fn(async () => projectPage([group]))
+  let pages = 0
+  const indexed = vi.fn<NonNullable<CloudOngoingPort["indexedGroups"]>>(async () => ({
+    ...projectPage([], { environment: "native", cwd: `/Example/Index-${++pages}` }),
+    indexedCountsComplete: true,
+    policyGeneration: "1",
+  }))
+  port.ongoing!.indexedGroups = indexed
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() => expect(session.folderInventoryPaused).toBe(true))
+    expect(indexed).toHaveBeenCalledTimes(32)
+    expect(session.getSnapshot().projects?.groups[0]).toMatchObject({
+      sessionCount: null,
+      sessionCountStatus: "unavailable",
+    })
+  } finally {
+    stop()
+  }
+})
+
+it("reverifies scope before retrying a speculative onboarding cursor", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const group = projectGroup()
+  const complete = { ...projectPage([group]), indexedCountsComplete: true }
+  port.ongoing!.indexedGroups = vi.fn()
+  port.ongoing!.previewGroups = vi.fn(async () => projectPage([group]))
+  ongoing.groups
+    .mockResolvedValueOnce(complete)
+    .mockResolvedValueOnce({ ...complete, nextCursor: firstCursor })
+    .mockResolvedValueOnce(complete)
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() =>
+      expect(session.getSnapshot().projects?.groups[0]?.sessionCountStatus).toBe("verified"),
+    )
+    vi.mocked(port.workspaces!).mockRejectedValueOnce(new Error("Synthetic workspace outage"))
+    await session.loadProjects(false, false)
+    expect(session.getSnapshot().projects?.refreshError).toBeTruthy()
+    await session.retryFolderScope()
+    expect(port.workspaces).toHaveBeenCalledTimes(3)
+    expect(ongoing.groups.mock.calls.map(([, cursor]) => cursor)).toEqual([null, null, null])
+    expect(session.getSnapshot().projects?.groups[0]?.sessionCountStatus).toBe("verified")
   } finally {
     stop()
   }
@@ -314,6 +427,65 @@ it("keeps Settings choices unselected when the port supports onboarding previews
     expect(session.getSnapshot().projects?.suggestedProjectIds?.size).toBe(0)
     expect(previewGroups).not.toHaveBeenCalled()
     expect(port.save).not.toHaveBeenCalled()
+  } finally {
+    stop()
+  }
+})
+
+it("keeps Team suggestions until a folder check is complete", async () => {
+  const { port, ongoing } = cloudProjectFixture()
+  const group = projectGroup({ githubOrganization: "example-org" })
+  const page = projectPage([group])
+  port.ongoing!.previewGroups = vi.fn(async () => page)
+  port.workspaces = vi.fn(async () => [
+    { id: "synthetic-personal", name: "Personal", kind: "personal" as const },
+    {
+      id: "example-team",
+      name: "Example Team",
+      kind: "team" as const,
+      githubOrganization: "example-org",
+    },
+  ])
+  ongoing.groups.mockResolvedValue(page)
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() =>
+      expect(session.getSnapshot().projects?.suggestedProjectIds).toEqual(new Set([group.id])),
+    )
+    const missing = projectPage([])
+    ongoing.groups.mockResolvedValue({ ...missing, partial: true })
+    await session.loadProjects()
+    expect(session.getSnapshot().projects).toMatchObject({
+      partial: true,
+      suggestedProjectIds: new Set([group.id]),
+      choices: { [group.id]: true },
+      targets: { [group.id]: "example-team" },
+    })
+
+    ongoing.groups.mockResolvedValue(projectPage([{ ...group, groupingComplete: false }]))
+    await session.loadProjects()
+    expect(session.getSnapshot().projects).toMatchObject({
+      partial: false,
+      hasMore: false,
+      groups: [{ id: group.id, discoveryStale: true, confirmationPending: true }],
+      suggestedProjectIds: new Set([group.id]),
+      choices: { [group.id]: true },
+      targets: { [group.id]: "example-team" },
+    })
+    expect(session.onboardingSelectionNeedsReview).toBe(true)
+    await session.startSync()
+    expect(ongoing.enable).not.toHaveBeenCalled()
+    expect(ongoing.setProject).not.toHaveBeenCalled()
+
+    ongoing.groups.mockResolvedValue({ ...page, partial: true })
+    await session.loadProjects()
+    expect(session.getSnapshot().projects?.suggestedProjectIds).toEqual(new Set([group.id]))
+    expect(session.onboardingSelectionNeedsReview).toBe(false)
+
+    ongoing.groups.mockResolvedValue(missing)
+    await session.loadProjects()
+    expect(session.getSnapshot().projects?.suggestedProjectIds).toEqual(new Set())
   } finally {
     stop()
   }

@@ -2244,6 +2244,19 @@ fn an_empty_first_root_consumed_at_the_deadline_continues_to_a_healthy_root() {
         },
         fixture.source.clone(),
     ];
+    let write_session = |id: &str, epoch: i64| {
+        fixture
+            .store
+            .lock()
+            .execute(
+                "INSERT INTO session(environment_key,agent,session_id,source_kind,source_label,cwd,
+                  first_seen_at,last_seen_at,updated_at_epoch)
+                 VALUES('native','pi',?1,'file',?1,?2,'synthetic','synthetic',?3)",
+                rusqlite::params![id, fixture.project, epoch],
+            )
+            .unwrap();
+    };
+    write_session("synthetic-first", 1);
     let authority = fixture.authority();
     let start = tokio::time::Instant::now();
     let deadline = start + PROJECT_LISTING_BUDGET;
@@ -2271,16 +2284,7 @@ fn an_empty_first_root_consumed_at_the_deadline_continues_to_a_healthy_root() {
     assert!(first.partial && first.retry_same_page && first.scan_advanced);
     assert!(first.indexed_counts_complete);
     assert_eq!(fixture.cache.provider_progress.as_ref().unwrap().first, 1);
-    fixture
-        .store
-        .lock()
-        .execute(
-            "INSERT INTO session(environment_key,agent,session_id,source_kind,source_label,cwd,
-              first_seen_at,last_seen_at,updated_at_epoch)
-             VALUES('native','pi','synthetic','file','synthetic',?1,'synthetic','synthetic',1)",
-            [&fixture.project],
-        )
-        .unwrap();
+    write_session("synthetic-second", 2);
     let indexed = discover_projects(
         &fixture.store,
         &mut Cache::default(),
@@ -2297,15 +2301,33 @@ fn an_empty_first_root_consumed_at_the_deadline_continues_to_a_healthy_root() {
     assert!(indexed.indexed_counts_complete);
     assert!(indexed.source_roots.is_empty());
     assert_eq!(indexed.groups.len(), 1);
-    assert_eq!(indexed.groups[0].session_count, 1);
+    assert_eq!(indexed.groups[0].session_count, 2);
     assert!(!indexed.groups[0].capture_supported);
+    calls.set(0);
+    let resumed = discover_projects(
+        &fixture.store,
+        &mut fixture.cache,
+        (&authority, 0),
+        None,
+        (roots.clone(), false),
+        &|| true,
+        ListingWindow {
+            deadline,
+            now: &now,
+            indexed_only: false,
+        },
+    )
+    .unwrap();
+    assert!(resumed.source_roots.contains(&fixture.source));
+    assert_eq!(resumed.groups[0].session_count, 2);
+    assert_eq!(resumed.groups[0].activity_epoch, Some(2));
     let next = fixture.discover(roots);
     assert!(!next.retry_same_page);
     assert!(next.indexed_counts_complete);
     assert!(
         next.groups
             .iter()
-            .any(|g| g.capture_supported && g.path == fixture.project && g.session_count == 1)
+            .any(|g| g.capture_supported && g.path == fixture.project && g.session_count == 2)
     );
 }
 

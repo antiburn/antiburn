@@ -23,6 +23,7 @@ import { CloudProjectFolders } from "./CloudOnboardingFolders"
 import { CloudOnboardingLocalTools } from "./CloudOnboardingLocalTools"
 import { changeFolderWithFocus } from "./cloudFolderFocus"
 import { cloudCaptureUnsupported, cloudDiscoveryRetryMessage } from "./cloudProjectScope"
+import { displayedProjectConfirmationKey, teamFoldersToConfirm } from "./cloudSessionState"
 import "./onboarding.css"
 import "../styles/session-rows.css"
 import "./cloud.css"
@@ -214,14 +215,18 @@ export function CloudOnboarding({
   }
   const stagedEdits = new Map(
     Object.entries(folderEdits).filter(([id, { context }]) => {
-      const key = context.projects?.groups.find((group) => group.id === id)?.confirmationKey
+      const key = displayedProjectConfirmationKey(
+        context.projects?.groups.find((group) => group.id === id),
+      )
       return (
         context.cloud.identity?.id === value.cloud.identity?.id &&
         context.cloud.destination?.id === value.cloud.destination?.id &&
         context.cloud.grantId === value.cloud.grantId &&
         context.cloud.grantExpiresAt === value.cloud.grantExpiresAt &&
         !!key &&
-        projects?.groups.some((group) => group.id === id && group.confirmationKey === key)
+        projects?.groups.some(
+          (group) => group.id === id && displayedProjectConfirmationKey(group) === key,
+        )
       )
     }),
   )
@@ -244,6 +249,7 @@ export function CloudOnboarding({
     ) ?? []
   const selectedProjects = visibleGroups.filter(
     (group) =>
+      (group.captureSupported || group.confirmationPending) &&
       !savedDestinations.has(group.id) &&
       !editedDestinations.has(group.id) &&
       projects?.choices[group.id] === true,
@@ -255,6 +261,7 @@ export function CloudOnboarding({
         ? editedDestinations.get(id) !== null
         : savedDestinations.has(id),
     ).length
+  const selectedFoldersNeedCheck = selectedProjects.some((group) => group.confirmationPending)
   const savedOnly = !hasFolderEdits && selectedProjects.length === 0 && selectedFolders > 0
   const selectionNeedsReview = session.onboardingSelectionNeedsReview
   const needsWorkspaceChoice = selectedProjects.some((group) => !projects?.targets?.[group.id])
@@ -269,20 +276,14 @@ export function CloudOnboarding({
   const workspaceUnavailable = selectedWorkspaceIds.some(
     (id) => !workspaces.some((workspace) => workspace.id === id),
   )
+  const workspaceNeedsReview = selectedWorkspaceIds.some((id) =>
+    teamFoldersToConfirm(value, id),
+  )
+  const uploadStatusUnknown = cloudUploadStatusUnknown(value.ongoing)
   const editsNeedProof = [...editedDestinations].some(
     ([id, target]) =>
       !!target && !selectableGroups.some((group) => group.id === id && !group.discoveryStale),
   )
-  const workspaceNote =
-    workspaceUnavailable || editUnavailable
-      ? "A selected workspace can’t receive uploads. Choose another destination or Don't sync."
-      : selectionNeedsReview
-        ? "Review the destination for any folder whose check changed."
-        : needsWorkspaceChoice
-          ? "Choose a workspace or Don't sync for each marked folder before starting."
-          : hasWorkspaceChoice
-            ? "Each folder uploads only to its selected workspace."
-            : null
   const showWorkspaceNote = projects?.loaded && !projects.error
   const folderDiscoveryFailed =
     !!projects?.error ||
@@ -309,7 +310,10 @@ export function CloudOnboarding({
     !projects.hasMore &&
     !projects.partial &&
     projects.groups.some(
-      (group) => group.captureSupported === false && !cloudFolderLocalOnlyReason(group),
+      (group) =>
+        group.captureSupported === false &&
+        !group.discoveryMissing &&
+        !cloudFolderLocalOnlyReason(group),
     )
   const folderMessage =
     error ??
@@ -349,11 +353,36 @@ export function CloudOnboarding({
     !checkingFolders &&
     (projects?.error ||
       projects?.refreshError ||
+      folderUploadCheckFailed ||
       folderInventoryPaused ||
       emptyPartialListing ||
-      folderUploadCheckFailed ||
+      (projects?.loaded &&
+        !projects.loading &&
+        !projects.retrying &&
+        (uploadStatusUnknown || (!projects.hasMore && selectedFoldersNeedCheck))) ||
       value.cloud.setupError)
-  const selectableFolders = visibleGroups.length
+  const syncBlocker =
+    !savedOnly && uploadStatusUnknown
+      ? "Couldn’t check saved uploads."
+      : editUnavailable || (!hasFolderEdits && workspaceUnavailable)
+        ? "A selected workspace can’t receive uploads. Choose another destination or Don’t sync."
+        : !hasFolderEdits && workspaceNeedsReview
+          ? "Review saved folders for the selected Team in Settings, or choose another destination."
+          : !hasFolderEdits && selectedFoldersNeedCheck
+            ? checkingFolders
+              ? "Checking selected folders. Choose Don’t sync to skip them."
+              : "Selected folders need another check. Retry the folder check or choose Don’t sync."
+            : editsNeedProof || (!hasFolderEdits && selectionNeedsReview)
+              ? "Review the destination for any folder whose check changed."
+              : !hasFolderEdits && needsWorkspaceChoice
+                ? "Choose a workspace or Don’t sync for each marked folder before starting."
+                : null
+  const workspaceNote =
+    syncBlocker ??
+    (hasWorkspaceChoice ? "Each folder uploads only to its selected workspace." : null)
+  const selectableFolders = visibleGroups.filter(
+    (group) => !group.discoveryMissing || savedDestinations.has(group.id),
+  ).length
   const folderStatus = useRef<HTMLSpanElement>(null)
   const [inlineStatusVisible, setInlineStatusVisible] = useState(true)
   const initialCheck = checkingFolders && !visibleGroups.length
@@ -616,7 +645,11 @@ export function CloudOnboarding({
             </p>
           </header>
           {showWorkspaceNote && workspaceNote && (
-            <p id="cloud-workspace-note" className="sr-only">
+            <p
+              id="cloud-workspace-note"
+              role={syncBlocker ? "status" : undefined}
+              className={syncBlocker ? "type-callout text-onboarding-muted" : "sr-only"}
+            >
               {workspaceNote}
             </p>
           )}
@@ -919,7 +952,7 @@ export function CloudOnboarding({
                     !value.cloud.destination.id ||
                     (!savedOnly &&
                       (!projects?.loaded ||
-                        cloudUploadStatusUnknown(value.ongoing) ||
+                        uploadStatusUnknown ||
                         projects.loading ||
                         projects.scopeInvalid ||
                         !!projects.error ||
@@ -927,6 +960,7 @@ export function CloudOnboarding({
                           ? editUnavailable || editsNeedProof
                           : needsWorkspaceChoice ||
                             workspaceUnavailable ||
+                            workspaceNeedsReview ||
                             selectionNeedsReview ||
                             selectedFolders === 0)))
                   }

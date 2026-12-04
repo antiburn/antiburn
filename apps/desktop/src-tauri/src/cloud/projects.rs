@@ -2266,7 +2266,11 @@ fn discover_projects(
             indexed_counts_complete,
             groups
                 .iter()
-                .map(|(key, group)| (key, group, group.activity_epoch, &group.checkout_roots))
+                .map(|(key, group)| {
+                    let mut paths: Vec<_> = group.folder_paths.iter().collect();
+                    paths.sort_unstable();
+                    (key, paths, &group.checkout_roots, group.grouping_complete)
+                })
                 .collect::<Vec<_>>(),
         ))
         .map_err(|_| "Could not check indexed folder groups.")?,
@@ -2287,13 +2291,21 @@ fn discover_projects(
     let mut qualified = vec![false; roots.len()];
     let mut headers = None;
     let mut resumed = false;
-    if let Some(saved) = cache.provider_progress.take()
+    if let Some(mut saved) = cache.provider_progress.take()
         && saved.key == progress_key
         && saved.policy_generation == policy.generation
         && saved.indexed_groups_key == indexed_groups_key
     {
         resumed = true;
         headers = saved.headers;
+        // Live counts and activity do not invalidate provider work for the same folders.
+        for (key, indexed) in groups {
+            if let Some(group) = saved.groups.get_mut(&key) {
+                group.session_count = indexed.session_count;
+                group.activity_epoch = indexed.activity_epoch;
+                group.agents = indexed.agents;
+            }
+        }
         groups = saved.groups;
         qualified = saved.qualified;
         partial |= saved.partial;

@@ -428,9 +428,12 @@ appear at the end. A folder without a count shows **Checking sessions…**.
 In Cloud onboarding, indexed counts become totals when Desktop checks all
 index pages under one folder policy. The index can finish while Desktop still
 checks provider sources. A refresh labels a previously verified count
-**last checked**. If discovery stops before a total is available, the row shows
+**last checked** while the account and folder policy still match. A changed
+account or folder policy clears the old count. If discovery stops before a total is available, the row shows
 **Session count unavailable**. **Check more folders** resumes the unfinished
 page under the current policy without replacing the picker.
+**Retry folder check** rechecks folder access and discovery when the picker
+cannot resume an unfinished page.
 
 You can choose a destination during discovery. Before saving an upload
 choice, Desktop checks the current folder identity, source evidence, and
