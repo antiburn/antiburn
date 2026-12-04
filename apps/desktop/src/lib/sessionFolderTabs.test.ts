@@ -581,6 +581,22 @@ describe("Team tab", () => {
     expect(groupIds([found, gone])).toEqual(["b-found"])
   })
 
+  it("matches a found member path before a missing exact path", () => {
+    const gone = group("a-gone", { path: "/code/app", discoveryMissing: true })
+    const wide = group("b-wide", {
+      path: "/other/app",
+      repositoryWide: true,
+      memberPaths: ["/other/app", "/code/app"],
+    })
+    const local = [repo("app")]
+    const groupIds = (groups: CloudProjectGroup[]) =>
+      sessionsTabFolders(tabFor("local"), sources({ groups, local })).chosen.map(
+        (entry) => entry.groupId,
+      )
+    expect(groupIds([gone, wide])).toEqual(["b-wide"])
+    expect(groupIds([wide, gone])).toEqual(["b-wide"])
+  })
+
   it("trims the local distribution name in the WSL reason", () => {
     const groups = [group("wsl", { environment: "wsl:ubuntu" })]
     const result = sessionsTabFolders(

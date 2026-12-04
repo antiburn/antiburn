@@ -31,6 +31,9 @@ import { changeFolderWithFocus } from "../../../../onboarding/cloudFolderFocus"
 import { SettingsSectionGroup, SettingsToggleRow } from "../../../settings/SettingsSearchRows"
 import type { SourcesSession, SourcesSnapshot } from "./SourcesSession"
 
+/** The WSL distribution of an item. A blank name means a native item, as in environmentKey. */
+const wslName = (item: LocalRepositoryItem | undefined) => item?.wslDistro?.trim() || undefined
+
 function localGroup(item: LocalRepositoryItem): CloudProjectGroup {
   return {
     id: item.key,
@@ -84,7 +87,7 @@ function projectRows(
   }
   const rows = new Map<string, FolderRow>()
   for (const item of local) {
-    const path = !item.wslDistro ? item.repoRoot : undefined
+    const path = !wslName(item) ? item.repoRoot : undefined
     const groupRow = path ? byPath.get(path) : undefined
     if (groupRow) {
       groupRow.items.push(item)
@@ -280,7 +283,7 @@ function AccountSessionFolders({
   }
   const localPaths = new Set(
     rows.flatMap(({ discovered, group, items }) =>
-      !discovered && items.some((item) => !item.wslDistro) ? [group.path] : [],
+      !discovered && items.some((item) => !wslName(item)) ? [group.path] : [],
     ),
   )
   const remaining = unmatchedSaved.filter(
@@ -496,7 +499,7 @@ function AccountSessionFolders({
             const canCheckFolder =
               !unavailableReason &&
               !!value?.cloud.captureEnabled &&
-              (discovered || availableLocal.some((item) => item.repoRoot && !item.wslDistro))
+              (discovered || availableLocal.some((item) => item.repoRoot && !wslName(item)))
             const canEditDestination =
               !!savedTarget ||
               choicePending ||
@@ -522,8 +525,8 @@ function AccountSessionFolders({
                   />
                 </div>
                 <div className={actionClass}>
-                  {items.some((item) => item.wslDistro) && (
-                    <WslOriginBadge distro={items[0]?.wslDistro} />
+                  {items.some((item) => wslName(item)) && (
+                    <WslOriginBadge distro={wslName(items.find((item) => wslName(item)))} />
                   )}
                   {scanningSome && (
                     <span id={scanStateId} className="type-footnote text-label-secondary">
