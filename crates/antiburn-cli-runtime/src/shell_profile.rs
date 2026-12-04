@@ -5,7 +5,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 
-use crate::lifecycle::{safe_dir, validate_owned_file};
+use crate::lifecycle::{safe_dir, validate_directory_ancestors, validate_owned_file};
 
 const MAX_PROFILE_BYTES: u64 = 1024 * 1024;
 
@@ -20,7 +20,7 @@ pub fn read_shell_profile(path: &Path) -> Result<String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
         Err(error) => return Err(error.into()),
     }
-    safe_dir(directory, false)?;
+    check_profile_dir(directory, false)?;
     validate_owned_file(path)?;
     let mut options = OpenOptions::new();
     options
@@ -45,6 +45,18 @@ pub fn read_shell_profile(path: &Path) -> Result<String> {
     Ok(text)
 }
 
+/// Check the directory that holds a startup file. This directory is usually the
+/// home directory, and macOS gives each home directory a default
+/// `everyone deny delete` ACL. Thus, apply the ancestor rules: they permit
+/// deny-only ACLs and refuse write rights for other users. When `create` is
+/// true, create a missing directory with owner-only permissions first.
+fn check_profile_dir(directory: &Path, create: bool) -> Result<()> {
+    if create && !directory.try_exists()? {
+        safe_dir(directory, true)?;
+    }
+    validate_directory_ancestors(directory)
+}
+
 /// Append the fixed PATH block once. Keep the startup file's existing bytes and
 /// permissions. Refuse redirected paths, changed files, and concurrent repairs.
 pub fn append_path_config(path: &Path, block: &str) -> Result<()> {
@@ -58,7 +70,7 @@ pub fn append_path_config(path: &Path, block: &str) -> Result<()> {
             .any(|part| part == std::path::Component::ParentDir),
         "Shell startup file path contains parent traversal"
     );
-    safe_dir(directory, true)?;
+    check_profile_dir(directory, true)?;
     let mut options = OpenOptions::new();
     options
         .read(true)
@@ -77,7 +89,7 @@ pub fn append_path_config(path: &Path, block: &str) -> Result<()> {
     };
     file.try_lock()
         .context("Shell startup file is busy; try CLI Repair again")?;
-    safe_dir(directory, false)?;
+    check_profile_dir(directory, false)?;
     validate_owned_file(path)?;
     let current = fs::symlink_metadata(path)?;
     let opened = file.metadata()?;
