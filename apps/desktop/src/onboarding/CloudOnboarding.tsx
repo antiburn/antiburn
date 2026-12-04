@@ -181,7 +181,11 @@ export function CloudOnboarding({
       const exact = session.settingsFolderDestinations(group.id)
       const savedPolicy = {
         editable: saved.every(({ id }) => exact.includes(id)),
-        hasTeam: saved.some(({ kind }) => kind === "team"),
+        hasTeam: saved.some(
+          (saved) =>
+            saved.kind === "team" &&
+            workspaces.some(({ id, kind }) => id === saved.id && kind === "team"),
+        ),
       }
       savedDestinations.set(
         group.id,

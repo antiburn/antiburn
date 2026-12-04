@@ -221,8 +221,9 @@ Desktop ignores the older `github_organization` field. Update Cloud-enabled
 builds that reject unknown workspace fields before Cloud sends `identities`,
 including empty arrays on Personal workspaces.
 Desktop verifies that the list includes the signed-in account's Personal
-workspace. With multiple eligible workspaces, the user chooses a destination
-for each folder. With only Personal available, Desktop shows a folder switch.
+workspace. In onboarding, new folders start with **Don't sync** unless Desktop
+suggests a Team. Choose a destination for each folder you want to sync, even
+when Personal is the only eligible workspace.
 If workspace discovery is temporarily unavailable, Desktop retries while the
 folder pane is open. In Settings, choose **Check again** if Desktop could not
 read the account or verify its Personal workspace. This does not enable upload.
@@ -464,6 +465,10 @@ turn on uploads.
 does not approve unseen groups.
 Before each workspace write, Desktop checks that its suggestions still match
 the current folder and organization and that no saved choice replaced them.
+The organization check applies before Desktop submits a folder choice.
+Consent names the selected workspace ID. If the linked organization changes
+after Desktop submits that choice, the change does not grant access or change
+the destination. Native writes still check workspace eligibility and membership.
 If a check fails, earlier confirmed writes stay saved.
 Until confirmation, an existing saved policy stays unchanged.
 

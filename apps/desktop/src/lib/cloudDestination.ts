@@ -1,26 +1,21 @@
 /** Pure destination checks. This policy cannot create grants or authorize content reads. */
 import type { CloudProjectGroup, CloudWorkspace } from "./cloud"
 
-/** Compare the organization verified by `workspace_github_organization` in Rust. Ignore login case. */
+/** Compare organizations with the login that Rust verifies and normalizes. */
 export function workspaceGithubBinding(workspace: CloudWorkspace): string | undefined {
   const organization = workspace.githubOrganization
   if (organization)
-    return JSON.stringify([
-      workspace.id,
-      organization.subject,
-      organization.login.toLowerCase(),
-    ])
+    return JSON.stringify([workspace.id, organization.subject, organization.login])
 }
 
-/** Match a freshly checked folder to exactly one Team, ignoring login case. */
+/** Match a freshly checked folder to exactly one Team using normalized GitHub logins. */
 export function matchingCloudTeamForFolder(
   group: CloudProjectGroup,
   workspaces: readonly CloudWorkspace[] | undefined,
 ) {
   if (group.discoveryStale || !group.githubOrganization) return
-  const login = group.githubOrganization.toLowerCase()
   const matches = workspaces?.filter(
-    (workspace) => workspace.githubOrganization?.login.toLowerCase() === login,
+    (workspace) => workspace.githubOrganization?.login === group.githubOrganization,
   )
   return matches?.length === 1 ? matches[0] : undefined
 }

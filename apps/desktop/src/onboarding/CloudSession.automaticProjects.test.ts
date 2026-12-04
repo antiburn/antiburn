@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vitest"
 import type { CloudOngoingPort, DesktopCloudProjectGroup } from "../lib/cloud"
 import { CloudSession } from "./CloudSession"
+import { projectPagesByPort } from "./cloudProjectPages"
 import {
   cloudProjectFixture,
   ongoingStatus,
@@ -119,7 +120,7 @@ it.each([null, "2"])(
   },
 )
 
-it("records the policy of an empty first reply while displaying cached folders", async () => {
+it("records the empty first page's policy and restarts when the retry changes policy", async () => {
   const { port, ongoing } = cloudProjectFixture()
   const cached = projectGroup()
   const replacement = projectGroup({ id: "replacement" })
@@ -133,6 +134,7 @@ it("records the policy of an empty first reply while displaying cached folders",
       ]),
     )
     ongoing.groups.mockClear()
+    let recordedGeneration: string | null | undefined
     ongoing.groups
       .mockResolvedValueOnce({
         ...projectPage([]),
@@ -140,10 +142,16 @@ it("records the policy of an empty first reply while displaying cached folders",
         retrySamePage: true,
         policyGeneration: "2",
       })
-      .mockResolvedValueOnce({ ...projectPage([cached]), policyGeneration: "3" })
+      .mockImplementationOnce(async () => {
+        recordedGeneration = projectPagesByPort
+          .get(port)
+          ?.pages.pages.get("null")?.policyGeneration
+        return { ...projectPage([cached]), policyGeneration: "3" }
+      })
       .mockResolvedValue({ ...projectPage([replacement]), policyGeneration: "3" })
 
     await session.loadProjects()
+    expect(recordedGeneration).toBe("2")
     expect(ongoing.groups.mock.calls.map(([, cursor]) => cursor)).toEqual([null, null, null])
     expect(session.getSnapshot().projects?.groups).toMatchObject([
       { id: replacement.id, captureSupported: true },

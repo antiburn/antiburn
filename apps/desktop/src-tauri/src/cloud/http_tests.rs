@@ -163,6 +163,16 @@ fn cloud_http_workspace_list_projects_only_one_verified_github_organization_per_
         ),
         (
             "team",
+            json!([changed_field("/metadata", json!(["organization"]))]),
+            false,
+        ),
+        (
+            "team",
+            json!([["github", {"kind": "organization", "login": "example-org"}]]),
+            false,
+        ),
+        (
+            "team",
             json!([{
                 "provider":"github", "authority":"https://github.com", "subject":"12345",
                 "metadata":{"kind":"organization","login":"Example-Org","future_metadata":true},
@@ -194,7 +204,7 @@ fn cloud_http_workspace_list_projects_only_one_verified_github_organization_per_
         .workspaces(&config, "synthetic-access")
         .unwrap();
     assert_eq!(workspaces.len(), entries.len());
-    let expected = json!({"subject": "12345", "login": "Example-Org"});
+    let expected = json!({"subject": "12345", "login": "example-org"});
     for (index, (workspace, (_, _, verified))) in workspaces.into_iter().zip(entries).enumerate() {
         let dto = serde_json::to_value(workspace).unwrap();
         assert_eq!(

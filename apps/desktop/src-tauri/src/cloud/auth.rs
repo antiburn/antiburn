@@ -898,9 +898,10 @@ fn workspace_github_organization(
         return None;
     }
     #[derive(Deserialize)]
-    struct IdentityKind {
+    struct IdentityKind<'a> {
         provider: String,
-        metadata: MetadataKind,
+        #[serde(borrow)]
+        metadata: &'a RawValue,
     }
     #[derive(Deserialize)]
     struct MetadataKind {
@@ -909,8 +910,14 @@ fn workspace_github_organization(
     let value = value?;
     let identities = serde_json::from_str::<Vec<&RawValue>>(value.get()).ok()?;
     let mut organizations = identities.into_iter().filter(|identity| {
-        serde_json::from_str::<IdentityKind>(identity.get())
-            .is_ok_and(|entry| entry.provider == "github" && entry.metadata.kind == "organization")
+        // Serde accepts arrays for structs. The API requires objects.
+        identity.get().starts_with('{')
+            && serde_json::from_str::<IdentityKind>(identity.get()).is_ok_and(|entry| {
+                entry.provider == "github"
+                    && entry.metadata.get().starts_with('{')
+                    && serde_json::from_str::<MetadataKind>(entry.metadata.get())
+                        .is_ok_and(|metadata| metadata.kind == "organization")
+            })
     });
     let organization = organizations.next()?;
     if organizations.next().is_some() {
@@ -930,13 +937,12 @@ fn workspace_github_organization(
     if entry.authority != "https://github.com"
         || !bounded(&entry.subject, 256)
         || entry.subject.trim() != entry.subject
-        || github_organization_slug(&entry.metadata.login).is_none()
     {
         return None;
     }
     Some(GithubOrganization {
         subject: entry.subject,
-        login: entry.metadata.login,
+        login: github_organization_slug(&entry.metadata.login)?,
     })
 }
 
