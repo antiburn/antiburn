@@ -693,6 +693,15 @@ describe("cantSyncReason", () => {
     ).toBe("wsl")
   })
 
+  it("gives a supported group with no environment its own reason", () => {
+    const unknown = group("u", { captureSupported: true, indexedAgents: ["claude"] })
+    delete unknown.environment
+    expect(cantSyncReason(unknown)).toEqual({ kind: "unknown_environment" })
+    expect(cantSyncReason({ ...unknown, environment: "other:host" })).toEqual({
+      kind: "unknown_environment",
+    })
+  })
+
   it("asks for a retry when the check did not finish", () => {
     expect(cantSyncReason(group("s", { discoveryStale: true }))).toEqual({
       kind: "check_failed",

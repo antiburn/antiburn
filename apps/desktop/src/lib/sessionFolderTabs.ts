@@ -89,6 +89,8 @@ export type CantSyncReason =
   | { kind: "wsl"; distro: string }
   /** `hostId` is the remote host ID from the environment key, not a display name. */
   | { kind: "ssh"; hostId: string }
+  /** The group has no environment, or one that is not native, WSL or SSH. */
+  | { kind: "unknown_environment" }
   | { kind: "check_failed" }
   | { kind: "no_eligible_sessions" }
 
@@ -213,6 +215,8 @@ export function cantSyncReason(
   // Discovery never finishes the check for an SSH folder, so a retry cannot help.
   const hostId = sshHostKey(group.environment)
   if (hostId) return { kind: "ssh", hostId }
+  // Cloud captures only native folders, so an unknown environment blocks the group.
+  if (!nativeGroup(group)) return { kind: "unknown_environment" }
   if (group.discoveryStale || group.groupingComplete === false) return { kind: "check_failed" }
   const agents = cloudUncapturedAgents(group)
   if (agents) return { kind: "agents", agents }
