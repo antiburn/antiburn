@@ -37,7 +37,7 @@ const folderForegroundTimeout = 7_000
 const folderReadTimeout = 30_000
 const folderListingTimeout = 120_000
 const nativeContinuationLimit = 4
-const indexedPageLimit = 32
+const indexedPageAttemptLimit = 32
 const folderReadError = "Could not check session folders."
 const scopeReadError = "Could not check Cloud setup or workspaces."
 
@@ -402,7 +402,7 @@ export class CloudProjectReader {
         this.hasPendingAutomaticPages &&
         this.observer.isActive() &&
         this.observer.isVisible() &&
-        !this.observer.getSnapshot().projects?.foregroundElapsed
+        (this.usesIndexedCounts || !this.observer.getSnapshot().projects?.foregroundElapsed)
       ) {
         if (loaded.retrySamePage) {
           traceEvent("cloud.folder_page_deferred")
@@ -427,6 +427,7 @@ export class CloudProjectReader {
     scope: string,
     pages: ProjectPages,
     signal: AbortSignal,
+    listingDeadline: number,
     advanced: () => void,
   ): Promise<IndexedReadProgress | "policy-changed" | undefined> {
     const read = this.port.ongoing?.indexedGroups
@@ -446,11 +447,8 @@ export class CloudProjectReader {
             contributions: new Map<string, string>(),
           }
     this.indexedReadProgress = progress
-    let calls = 0
-    while (
-      calls < indexedPageLimit &&
-      !this.observer.getSnapshot().projects?.foregroundElapsed
-    ) {
+    let pageAttempts = 0
+    while (pageAttempts < indexedPageAttemptLimit && performance.now() < listingDeadline) {
       const cursor = progress.cursor
       const key = JSON.stringify(cursor)
       const existing = pages.pages.get(key)
@@ -458,7 +456,7 @@ export class CloudProjectReader {
       const page = reused
         ? existing
         : await this.folderLane.request(() => read(binding, cursor), signal)
-      if (!reused) calls++
+      if (!reused) pageAttempts++
       signal.throwIfAborted()
       if (page.policyGeneration === null || page.policyGeneration !== policy)
         return "policy-changed"
@@ -483,6 +481,7 @@ export class CloudProjectReader {
         this.indexedReadProgress = undefined
         return progress
       }
+      pageAttempts = 0
       advanced()
     }
   }
@@ -908,15 +907,23 @@ export class CloudProjectReader {
           this.usesIndexedCounts &&
           (retrySamePage ||
             (latest.next === null &&
-              [...latest.pages.values()].some((page) => page.indexedCountsComplete === false)));
+              [...latest.pages.values()].some((page) => page.indexedCountsComplete !== true)));
           policyRestart++
         ) {
           indexedCountsInvalidated = false
+          publish(latest, "paging")
           let counts
           try {
-            counts = await this.readIndexedCounts(binding, scopeKey, latest, signal, () => {
-              idleDeadline = performance.now() + folderReadTimeout
-            })
+            counts = await this.readIndexedCounts(
+              binding,
+              scopeKey,
+              latest,
+              signal,
+              listingDeadline,
+              () => {
+                idleDeadline = performance.now() + folderReadTimeout
+              },
+            )
           } catch (error) {
             signal.throwIfAborted()
             if (cloudReadScopeMessage(error)) throw error
@@ -955,10 +962,14 @@ export class CloudProjectReader {
           latest,
           (this.automaticPaging &&
             (retrySamePage ||
-              (latest.next !== null && observer.getSnapshot().projects?.foregroundElapsed))) ||
+              (!this.usesIndexedCounts &&
+                latest.next !== null &&
+                observer.getSnapshot().projects?.foregroundElapsed))) ||
             indexIncomplete
             ? "paused"
-            : "settled",
+            : this.usesIndexedCounts && this.automaticPaging && latest.next !== null
+              ? "paging"
+              : "settled",
         )
         if (indexIncomplete && !retrySamePage) {
           const projects = observer.getSnapshot().projects!

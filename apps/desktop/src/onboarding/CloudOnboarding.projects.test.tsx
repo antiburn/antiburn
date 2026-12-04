@@ -1369,6 +1369,59 @@ it("pauses additional native discovery after the foreground wait and resumes on 
   }
 })
 
+it.each([true, false])(
+  "updates visible first-load counts after the foreground wait (index complete: %s)",
+  async (complete) => {
+    const { port, ongoing } = cloudProjectFixture()
+    const group = projectGroup({ sessionCount: 30 })
+    const { sourceKind, sourcePath } = group.projects[0]!
+    const first = {
+      groups: [group],
+      sourceRoots: [{ sourceKind, path: sourcePath }],
+      nextCursor: { environment: "native", cwd: group.path },
+      partial: true,
+      retrySamePage: true,
+      indexedCountsComplete: true,
+    }
+    let finish!: (page: ProjectPage) => void
+    ongoing.groups.mockResolvedValue(first)
+    port.ongoing!.previewGroups = vi.fn(async () => first)
+    port.ongoing!.indexedGroups = vi.fn(
+      () => new Promise<ProjectPage>((resolve) => (finish = resolve)),
+    )
+    vi.useFakeTimers()
+    try {
+      render(
+        <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+      )
+      await act(() => vi.advanceTimersByTimeAsync(7_100))
+      expect(screen.getByText("Checking sessions…")).toBeVisible()
+      expect(
+        screen.queryByRole("button", { name: "Check more folders" }),
+      ).not.toBeInTheDocument()
+      await act(async () => {
+        finish({
+          groups: complete ? [{ ...group, sessionCount: 75 }] : [],
+          sourceRoots: [],
+          nextCursor: null,
+          partial: !complete,
+          indexedCountsComplete: complete,
+        })
+      })
+      expect(screen.queryByText("Checking sessions…")).not.toBeInTheDocument()
+      expect(
+        screen.getByText(complete ? "105 sessions" : "Session count unavailable"),
+      ).toBeVisible()
+      if (!complete)
+        expect(screen.getByRole("button", { name: "Check more folders" })).toBeVisible()
+      expect(screen.getByRole("button", { name: "Start syncing" })).toBeDisabled()
+      expect(ongoing.enable).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  },
+)
+
 it.each([
   { workspace: personal, changed: false },
   { workspace: team, changed: false },

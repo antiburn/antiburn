@@ -352,7 +352,7 @@ it("invalidates the picker when index-only discovery loses account authority", a
   }
 })
 
-it("pauses a large index-only walk after a bounded batch", async () => {
+it("bounds repeated attempts on a single indexed page and resumes it on retry", async () => {
   const { port, ongoing } = cloudProjectFixture()
   const group = projectGroup({ sessionCount: 30 })
   ongoing.groups.mockResolvedValue({
@@ -363,14 +363,17 @@ it("pauses a large index-only walk after a bounded batch", async () => {
     retrySamePage: true,
   })
   port.ongoing!.previewGroups = vi.fn(async () => projectPage([group]))
-  let pages = 0
-  const indexed = vi.fn<NonNullable<CloudOngoingPort["indexedGroups"]>>(async () => ({
-    ...(pages === 32
-      ? projectPage([{ ...group, sessionCount: 75 }])
-      : projectPage([], { environment: "native", cwd: `/Example/Index-${++pages}` })),
-    indexedCountsComplete: true,
-    policyGeneration: "1",
-  }))
+  let attempts = 0
+  const indexed = vi.fn<NonNullable<CloudOngoingPort["indexedGroups"]>>(async () => {
+    const finished = ++attempts > 32
+    return {
+      ...projectPage(finished ? [{ ...group, sessionCount: 75 }] : []),
+      indexedCountsComplete: finished,
+      policyGeneration: "1",
+      retrySamePage: !finished,
+      scanAdvanced: !finished,
+    }
+  })
   port.ongoing!.indexedGroups = indexed
   const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
   const stop = session.subscribe(vi.fn())
@@ -393,6 +396,73 @@ it("pauses a large index-only walk after a bounded batch", async () => {
     stop()
   }
 })
+
+it.each(["ordinary", "index-only", "stalled"] as const)(
+  "handles a first-load %s continuation after the foreground timer",
+  async (mode) => {
+    const { port, ongoing } = cloudProjectFixture()
+    const linked = projectGroup({ sessionCount: 30, repositoryWide: true })
+    const main = { ...linked, sessionCount: 75 }
+    const other = projectGroup({ id: "later", sessionCount: 24 })
+    const indexedPage = (page: ProjectPage) => ({ ...page, indexedCountsComplete: true })
+    let finish!: (page: ProjectPage) => void
+    ongoing.groups
+      .mockResolvedValueOnce(indexedPage(projectPage([linked], firstCursor)))
+      .mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)))
+      .mockResolvedValue(indexedPage(projectPage([main])))
+    port.ongoing!.previewGroups = vi.fn(async () => projectPage([linked]))
+    let indexPages = 0
+    const indexed = vi.fn<NonNullable<CloudOngoingPort["indexedGroups"]>>(async () => {
+      if (mode === "stalled") return { ...projectPage([]), indexedCountsComplete: false }
+      if (++indexPages > 33) return indexedPage(projectPage([main]))
+      return indexedPage(
+        projectPage(indexPages === 1 ? [other] : [], {
+          environment: "native",
+          cwd: `/Example/Count-${indexPages}`,
+        }),
+      )
+    })
+    port.ongoing!.indexedGroups = indexed
+    vi.useFakeTimers()
+    const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+    const stop = session.subscribe(vi.fn())
+    try {
+      await vi.advanceTimersByTimeAsync(7_000)
+      expect(session.getSnapshot().projects).toMatchObject({
+        foregroundElapsed: true,
+        groups: [{ id: linked.id, sessionCountStatus: "checking" }],
+      })
+      expect(session.folderInventoryPaused).toBe(false)
+      finish({
+        ...projectPage([other], secondCursor),
+        indexedCountsComplete: mode === "ordinary",
+        partial: mode !== "ordinary",
+        retrySamePage: mode !== "ordinary",
+      })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(session.getSnapshot().projects?.groups).toMatchObject([
+        {
+          id: linked.id,
+          sessionCount: mode === "stalled" ? null : 105,
+          sessionCountStatus: mode === "stalled" ? "unavailable" : "verified",
+        },
+        {
+          id: other.id,
+          sessionCount: mode === "stalled" ? null : 24,
+          sessionCountStatus: mode === "stalled" ? "unavailable" : "verified",
+        },
+      ])
+      expect(indexed).toHaveBeenCalledTimes(
+        mode === "ordinary" ? 0 : mode === "stalled" ? 1 : 34,
+      )
+      expect(session.folderInventoryPaused).toBe(mode !== "ordinary")
+      expect(ongoing.enable).not.toHaveBeenCalled()
+    } finally {
+      stop()
+      vi.useRealTimers()
+    }
+  },
+)
 
 it("finishes the independent count when an incomplete last page has no retry flag", async () => {
   const { port, ongoing } = cloudProjectFixture()

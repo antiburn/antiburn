@@ -2468,12 +2468,6 @@ fn discover_projects(
         let available: BTreeSet<_> = roots.iter().collect();
         previous.key == progress_key && previous.roots.iter().all(|root| available.contains(root))
     });
-    if let Some(previous) = &previous_providers {
-        // Pending candidates and cursors use the previous root indices.
-        let started: BTreeSet<_> = previous.roots.iter().collect();
-        roots.retain(|root| !started.contains(root));
-        roots.splice(..0, previous.roots.iter().cloned());
-    }
     let mut lookups = ListingLookups::new(
         cache.listing.listing_progress.take(),
         progress_key,
@@ -2534,6 +2528,14 @@ fn discover_projects(
         .map_err(|_| "Could not check indexed folder groups.")?,
     )
     .into();
+    let previous_providers =
+        previous_providers.filter(|saved| saved.indexed_groups_key == indexed_groups_key);
+    if let Some(previous) = &previous_providers {
+        // Pending candidates and cursors use the previous root indices.
+        let started: BTreeSet<_> = previous.roots.iter().collect();
+        roots.retain(|root| !started.contains(root));
+        roots.splice(..0, previous.roots.iter().cloned());
+    }
     let cached_opencode_ids = if scanning()
         && roots
             .iter()
@@ -2548,8 +2550,6 @@ fn discover_projects(
     let mut scans = ProjectScans::new(roots.iter().collect());
     let mut qualified = vec![false; roots.len()];
     let mut headers = None;
-    let previous_providers =
-        previous_providers.filter(|saved| saved.indexed_groups_key == indexed_groups_key);
     let resumed = previous_providers.is_some();
     if let Some(mut saved) = previous_providers {
         headers = saved.headers;
