@@ -19,10 +19,8 @@ fn upgraded_store_caps_sessions_and_preserves_provider_usage_retention() {
             connection.pragma_update(None, "user_version", 97).unwrap();
             connection
                 .execute(
-                    "DELETE FROM setting WHERE key IN (
-                        'sessionDataRetentionDays', 'internal:providerUsageRetentionDays'
-                    )",
-                    [],
+                    "DELETE FROM setting WHERE key IN ('sessionDataRetentionDays', ?1)",
+                    [PROVIDER_USAGE_RETENTION_KEY],
                 )
                 .unwrap();
             if let Some(value) = legacy_value {

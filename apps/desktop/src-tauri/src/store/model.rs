@@ -942,7 +942,7 @@ impl DisabledAgents {
 
 /// Narrowest and widest activity windows the settings pane offers, in days.
 /// These control presentation only: sessions already indexed follow the
-/// separate retention setting.
+/// desktop retention policy.
 pub const MIN_ACTIVITY_DAYS: u32 = 1;
 pub const MAX_ACTIVITY_DAYS: u32 = 14;
 /// Days of activity a fresh install shows.
@@ -953,10 +953,10 @@ pub const DEFAULT_ACTIVITY_DAYS: u32 = 7;
 /// window, so the number of sessions a pass reads equals the number the
 /// report checks. [`MAX_ACTIVITY_DAYS`] is a separate, narrower number: the
 /// display slider's ceiling, not a discovery or report bound.
-pub const CURRENT_WINDOW_DAYS: u32 = 30;
+pub const CURRENT_WINDOW_DAYS: u32 = SESSION_DATA_RETENTION_DAYS_30 as u32;
 
-/// Number of days the desktop keeps local sessions and their analysis.
-pub const SESSION_DATA_RETENTION_DAYS_30: i32 = CURRENT_WINDOW_DAYS as i32;
+/// Fixed desktop policy, also the legacy 30-day value for provider usage.
+pub const SESSION_DATA_RETENTION_DAYS_30: i32 = 30;
 /// Legacy 90-day policy preserved for provider usage history.
 pub const SESSION_DATA_RETENTION_DAYS_90: i32 = 90;
 /// Keep provider usage history indefinitely.

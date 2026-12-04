@@ -164,17 +164,21 @@ describe("SessionsStepSettings retention", () => {
     expect(invoke).not.toHaveBeenCalledWith("set_settings", expect.anything())
   })
 
-  it("announces opener failure and retries with the focused button", async () => {
-    const open = vi
-      .fn()
-      .mockRejectedValueOnce(new Error("No browser"))
-      .mockResolvedValueOnce(null)
+  it("blocks repeat clicks during the handoff and lets the focused button retry", async () => {
+    let rejectOpen!: (error: Error) => void
+    const pending = new Promise<void>((_, reject) => {
+      rejectOpen = reject
+    })
+    const open = vi.fn().mockReturnValueOnce(pending).mockResolvedValueOnce(null)
     mockCommands({ open_cloud_waitlist: open })
     render(<SessionsStepSettings />)
 
     const button = screen.getByRole("button", { name: "Join the Cloud waitlist" })
     button.focus()
     fireEvent.click(button)
+    fireEvent.click(button)
+    expect(open).toHaveBeenCalledOnce()
+    await act(async () => rejectOpen(new Error("No browser")))
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Couldn’t open your browser. Try again.",
     )

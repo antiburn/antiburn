@@ -124,6 +124,8 @@ pub use model::{
     SessionKey, SessionRecord, SidebarUsagePatch, SourcePublishMode, SourcePublishOutcome,
     SourceVersionState, ThemePreference, UsageEvidenceRecord, WorkingWeek,
 };
+#[cfg(test)]
+pub(crate) use provider_usage_history::PROVIDER_USAGE_RETENTION_KEY;
 pub(crate) use remediation::{
     PassiveRemediation, RemediationContribution, RemediationDisplaySnapshot,
 };
@@ -148,6 +150,15 @@ pub const DEFERRED_PERMISSION_DIRS_KEY: &str = "internal:deferredPermissionDirs"
 const PROVIDER_ACCOUNT_SECRET_KEY: &str = "internal:providerAccountHmacSecretV1";
 const BURN_CHECK_SNOOZES_KEY: &str = "internal:burnCheckSnoozesV1";
 const REPOSITORY_POLICY_GENERATION_KEY: &str = "internal:repositoryPolicyGenerationV1";
+
+/// Read an internal value with the caller's connection or transaction.
+fn read_internal_value_in(connection: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    connection
+        .query_row("SELECT value FROM setting WHERE key = ?1", [key], |row| {
+            row.get(0)
+        })
+        .optional()
+}
 
 fn encode_secret(secret: &[u8; 32]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -867,14 +878,7 @@ impl Store {
     /// [`Store::settings`]. `None` covers both "never written" and an
     /// unreadable store — callers treat absence as "act as if new".
     pub fn internal_value(&self, key: &str) -> Option<String> {
-        let connection = self.lock();
-        connection
-            .query_row(
-                "SELECT value FROM setting WHERE key = ?1",
-                params![key],
-                |row| row.get::<_, String>(0),
-            )
-            .ok()
+        read_internal_value_in(&self.lock(), key).ok().flatten()
     }
 
     /// Write (or replace) an internal scalar. Errors are swallowed by design:

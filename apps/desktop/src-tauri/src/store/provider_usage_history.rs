@@ -20,17 +20,12 @@ use super::model::{
     RETAIN_SESSION_DATA_FOREVER, SESSION_DATA_RETENTION_DAYS_30, SESSION_DATA_RETENTION_DAYS_90,
 };
 
-const PROVIDER_USAGE_RETENTION_KEY: &str = "internal:providerUsageRetentionDays";
+/// Internal setting populated by the V98 migration.
+pub(crate) const PROVIDER_USAGE_RETENTION_KEY: &str = "internal:providerUsageRetentionDays";
 
 /// Read the provider usage policy saved during the desktop retention migration.
 pub(super) fn provider_usage_retention_days(connection: &Connection) -> Result<i32> {
-    let value: Option<String> = connection
-        .query_row(
-            "SELECT value FROM setting WHERE key = ?1",
-            [PROVIDER_USAGE_RETENTION_KEY],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let value = super::read_internal_value_in(connection, PROVIDER_USAGE_RETENTION_KEY)?;
     Ok(match value.and_then(|value| value.parse::<i32>().ok()) {
         Some(days @ (SESSION_DATA_RETENTION_DAYS_30 | SESSION_DATA_RETENTION_DAYS_90)) => days,
         _ => RETAIN_SESSION_DATA_FOREVER,

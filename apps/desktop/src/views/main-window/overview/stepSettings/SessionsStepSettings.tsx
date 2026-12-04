@@ -6,7 +6,7 @@ import {
 import { changeFolderWithFocus } from "../../../../onboarding/cloudFolderFocus"
 import { CloudAccount } from "../../../settings/CloudAccount"
 import { ArrowUpRight } from "lucide-react"
-import { useCallback, useId, useState, useSyncExternalStore } from "react"
+import { useCallback, useId, useRef, useState, useSyncExternalStore } from "react"
 
 import { pluralize } from "../../../../lib/presentation/text"
 import { FolderPermissionNotice } from "../../../../components/repositories/FolderPermissionNotice"
@@ -95,13 +95,18 @@ function IndexedSessionsSection({ info }: { info: AppInfo | null }) {
 /** Show the local retention policy and the Cloud early-access action. */
 function RetentionSection() {
   const [openFailed, setOpenFailed] = useState(false)
+  const openingWaitlist = useRef(false)
 
   async function handleOpenWaitlist() {
+    if (openingWaitlist.current) return
+    openingWaitlist.current = true
     setOpenFailed(false)
     try {
       await openCloudWaitlist()
     } catch {
       setOpenFailed(true)
+    } finally {
+      openingWaitlist.current = false
     }
   }
 

@@ -2,7 +2,7 @@ use super::*;
 use crate::store::{SessionKey, SessionRecord};
 
 #[tokio::test]
-async fn startup_exposes_only_recent_sessions_and_leaves_transcripts_on_disk() {
+async fn startup_expires_legacy_forever_sessions_and_leaves_transcripts_on_disk() {
     let directory = tempfile::tempdir().unwrap();
     let data_dir = directory.path().join("app");
     let transcript = directory.path().join("session.jsonl");
@@ -31,6 +31,16 @@ async fn startup_exposes_only_recent_sessions_and_leaves_transcripts_on_disk() {
         ..expired.clone()
     };
     let store = Store::open(&data_dir).unwrap();
+    {
+        let connection = store.lock();
+        connection.pragma_update(None, "user_version", 97).unwrap();
+        connection
+            .execute(
+                "INSERT OR REPLACE INTO setting (key, value) VALUES ('sessionDataRetentionDays', '-1')",
+                [],
+            )
+            .unwrap();
+    }
     store
         .upsert_sessions(&[expired.clone(), recent.clone()], &["claude-code"])
         .unwrap();
@@ -39,6 +49,11 @@ async fn startup_exposes_only_recent_sessions_and_leaves_transcripts_on_disk() {
 
     let store = open_store(data_dir).await.unwrap();
 
+    assert_eq!(store.settings_snapshot().session_data_retention_days, 30);
+    assert_eq!(
+        store.provider_usage_retention_cutoff_epoch(now).unwrap(),
+        None
+    );
     assert!(store.session(&expired.key).unwrap().is_none());
     assert!(store.evidence(&expired.key).unwrap().is_none());
     assert!(store.session(&recent.key).unwrap().is_some());

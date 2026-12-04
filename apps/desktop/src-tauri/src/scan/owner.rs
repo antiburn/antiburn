@@ -231,7 +231,7 @@ pub(super) async fn discover_and_run(
     let policy = OwnerPolicy {
         home,
         repository_policy,
-        cutoff: Some(now - CURRENT_WINDOW_SECS),
+        cutoff: Some(current_window_cutoff(now)),
         include_non_repo_folders,
         progress,
         refresh_repositories,
@@ -257,7 +257,7 @@ pub(super) async fn refresh_logs(
     let policy = OwnerPolicy {
         home: home_dir().unwrap_or_default(),
         repository_policy: store_task(&store, |store| store.repository_policy_snapshot()).await?,
-        cutoff: Some(now - CURRENT_WINDOW_SECS),
+        cutoff: Some(current_window_cutoff(now)),
         include_non_repo_folders: store.settings_snapshot().include_non_repo_folders,
         progress: false,
         refresh_repositories: false,
@@ -634,7 +634,7 @@ async fn run_with_titles(
                             if !deleted {
                                 deferred_fingerprints.push(pending);
                                 // Discovery can admit this source again if its activity changes.
-                                let cutoff = writer.io.now() - CURRENT_WINDOW_SECS;
+                                let cutoff = current_window_cutoff(writer.io.now());
                                 if !writer.io.cancelled()
                                     && log.updated_at.is_none_or(|at| at >= cutoff)
                                 {
@@ -838,7 +838,7 @@ async fn run_with_titles(
                         let store = writer.store.clone();
                         let cutoff = match owner.origin {
                             WorkOrigin::Pass => policy.cutoff,
-                            WorkOrigin::Live => Some(unix_now() - CURRENT_WINDOW_SECS),
+                            WorkOrigin::Live => Some(current_window_cutoff(writer.io.now())),
                             WorkOrigin::Recovery => None,
                         };
                         // A live hint can arrive after Git checks the working directory.

@@ -1244,6 +1244,11 @@ struct PassSummary {
 /// constant, so discovery and the report can never drift apart.
 const CURRENT_WINDOW_SECS: i64 = crate::store::model::CURRENT_WINDOW_DAYS as i64 * 86_400;
 
+/// Return the oldest activity time the current window includes.
+fn current_window_cutoff(now: i64) -> i64 {
+    now - CURRENT_WINDOW_SECS
+}
+
 /// Tells if a pass moves the Overview progress fields of [`ScanStatus`]:
 /// only a full pass over the current window does.
 fn progress_pass(scope: &PassScope) -> bool {
@@ -2160,7 +2165,7 @@ async fn current_window_candidates_with_progress(
     std::collections::HashMap<SessionActivityKey, CandidateActivity>,
 ) {
     sort_logs_newest_first(&mut logs);
-    let cutoff = now - CURRENT_WINDOW_SECS;
+    let cutoff = current_window_cutoff(now);
     let mut by_agent: BTreeMap<AgentKind, Vec<SessionLog>> = BTreeMap::new();
     for log in logs {
         by_agent.entry(log.agent_type).or_default().push(log);

@@ -1320,7 +1320,7 @@ pub async fn scan_history(app: tauri::AppHandle) -> CommandResult<ScanStatus> {
     get_scan_status(app).await
 }
 
-/// Ask the scan in flight to stop at its next phase boundary.
+/// Let older clients stop the in-flight scan at its next phase boundary.
 ///
 /// Everything it already persisted stays: a cancelled pass is a shorter pass,
 /// not an undone one.

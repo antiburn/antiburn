@@ -147,7 +147,8 @@ export function PrivacyPane({ settings, update, loaded, info }: PrivacyPaneProps
           </Disclosure>
           <Disclosure label="Session data stays for 30 days">
             antiburn keeps saved sessions and analysis for 30 days after their last activity.
-            Your agents&rsquo; original transcripts stay on disk.
+            Your agents&rsquo; original transcripts stay on disk. Provider usage readings follow
+            a separate retention policy. Clear index removes those readings.
           </Disclosure>
           <Disclosure label="When your work can leave this machine">
             There is no antiburn account, and nothing of ours you have to reach for the app to

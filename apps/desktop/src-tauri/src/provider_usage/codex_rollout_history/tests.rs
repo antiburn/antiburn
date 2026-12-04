@@ -375,7 +375,7 @@ fn readings_older_than_the_retention_cutoff_are_not_imported() {
     );
     fs::write(&source, format!("{old}\n{recent}\n")).expect("rollout");
     let store = candidate_store(&store_dir, &source, "aged", &account);
-    store.set_internal_value("internal:providerUsageRetentionDays", "90");
+    store.set_internal_value(crate::store::PROVIDER_USAGE_RETENTION_KEY, "90");
 
     let batch = import_rollout_batch(&store, 1_800_000_001).expect("import");
     assert_eq!(

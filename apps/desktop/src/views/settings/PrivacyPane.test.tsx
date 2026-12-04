@@ -41,7 +41,11 @@ it("explains the same fixed retention limit as Sessions", () => {
   render(<PrivacyPane settings={DEFAULT_SETTINGS} loaded update={vi.fn()} info={null} />)
 
   fireEvent.click(screen.getByRole("button", { name: "Session data stays for 30 days" }))
-  expect(screen.getByText(/30 days after their last activity/)).toBeVisible()
+  const policy = screen.getByText(/30 days after their last activity/)
+  expect(policy).toBeVisible()
+  expect(policy).toHaveTextContent(
+    "Provider usage readings follow a separate retention policy. Clear index removes those readings.",
+  )
 })
 
 it("explains selected provider routing without changing saved settings", () => {
