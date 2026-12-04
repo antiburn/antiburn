@@ -6,8 +6,10 @@ fn cloud_folder_queries_use_their_page_indexes() {
     let store = Store::open_in_memory(directory.path()).unwrap();
     store.initialize_cloud_setup().unwrap();
     let connection = store.lock();
+    let recent_projects = format!("{RECENT_SESSIONS}{RECENT_PROJECTS}");
     for (query, keys, index) in [
         (SUGGESTION_PAGE, &["", "", "32"][..], "cloud_session_cwd"),
+        (recent_projects.as_str(), &["32"][..], "cloud_session_cwd"),
         (
             OPENCODE_HINTS,
             &["/Example/project", "32"][..],
@@ -59,7 +61,9 @@ fn recent_worktree_hints_seek_the_session_activity_index() {
     let store = Store::open_in_memory(directory.path()).unwrap();
     let connection = store.lock();
     let mut statement = connection
-        .prepare(&format!("EXPLAIN QUERY PLAN {RECENT_WORKTREE_CWDS}"))
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {RECENT_SESSIONS} {RECENT_WORKTREE_CWDS}"
+        ))
         .unwrap();
     let steps = statement
         .query_map([], |row| row.get::<_, String>(3))
@@ -109,6 +113,7 @@ fn cloud_project_pages_stay_complete_when_session_activity_changes() {
     let cursor = Cursor {
         environment: first[0].environment.clone(),
         cwd: first[0].cwd.clone(),
+        scan_id: "synthetic".into(),
     };
     store
         .lock()
@@ -128,6 +133,11 @@ fn cloud_project_pages_stay_complete_when_session_activity_changes() {
     assert_eq!(next[1].session_count, 2);
     assert_eq!(next[1].activity_epoch, Some(400));
     assert_eq!(next[2].environment, "wsl:example");
+    let recent = store.cloud_recent_project_suggestions(2).unwrap();
+    assert_eq!(recent[0].cwd, "/Example/older");
+    assert_eq!(recent[1].environment, "native");
+    assert_eq!(recent[1].cwd, "/Example/project");
+    assert_eq!(recent[1].session_count, 2);
     assert_eq!(
         store.cloud_recent_worktree_cwds().unwrap(),
         ["/Example/older", "/Example/project"]

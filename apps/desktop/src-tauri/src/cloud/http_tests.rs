@@ -106,27 +106,162 @@ pub(super) fn serve_one(listener: &TcpListener, reply: Option<(u16, String)>) ->
 }
 
 #[test]
-fn cloud_http_workspace_list_uses_only_valid_team_organization_metadata() {
+fn cloud_http_workspace_list_projects_only_one_verified_github_organization_per_team() {
+    use serde_json::json;
+
+    let identity = json!({
+        "provider":"github", "authority":"https://github.com",
+        "subject":"12345", "metadata": {"kind":"organization", "login":"Example-Org"},
+    });
+    let single = json!([identity]);
+    let changed_field = |field: &str, value| {
+        let mut changed = identity.clone();
+        *changed.pointer_mut(field).unwrap() = value;
+        changed
+    };
+    let other_provider = changed_field("/provider", json!("future-provider"));
+    let other_kind = changed_field("/metadata/kind", json!("future-kind"));
+    let invalid_login = changed_field("/metadata/login", json!("example-org/repo"));
+    let entries = [
+        ("team", single.clone(), true),
+        ("personal", single, false),
+        ("team", json!([identity, identity]), false),
+        ("team", json!(null), false),
+        ("team", identity.clone(), false),
+        (
+            "team",
+            json!([changed_field("/authority", json!("https://other.example"))]),
+            false,
+        ),
+        ("team", json!([other_provider]), false),
+        ("team", json!([other_kind]), false),
+        (
+            "team",
+            json!([changed_field("/subject", json!(12345))]),
+            false,
+        ),
+        (
+            "team",
+            json!([changed_field("/subject", json!(" "))]),
+            false,
+        ),
+        ("team", json!([invalid_login]), false),
+        ("team", json!([identity, invalid_login]), false),
+        (
+            "team",
+            json!([identity, changed_field("/subject", json!(12345))]),
+            false,
+        ),
+        ("team", json!([other_provider, identity, other_kind]), true),
+        (
+            "team",
+            json!([{
+                "provider":"github", "authority":"https://github.com", "subject":"12345",
+                "login":"Example-Org"
+            }]),
+            false,
+        ),
+        (
+            "team",
+            json!([changed_field("/metadata", json!({"kind": "organization"}))]),
+            false,
+        ),
+        (
+            "team",
+            json!([changed_field(
+                "/metadata",
+                json!(["organization", "example-org"])
+            )]),
+            false,
+        ),
+        (
+            "team",
+            json!([[
+                "github",
+                {"kind": "organization", "login": "example-org"},
+                "https://github.com",
+                "12345"
+            ]]),
+            false,
+        ),
+        (
+            "team",
+            json!([{
+                "provider":"github", "authority":"https://github.com", "subject":"12345",
+                "metadata":{"kind":"organization","login":"Example-Org","future_metadata":true},
+                "future_identity_data":{"version": 2}
+            }]),
+            true,
+        ),
+    ];
+    let workspaces = entries
+        .iter()
+        .enumerate()
+        .map(|(index, (kind, identities, _))| {
+            json!({
+                "workspace_id": format!("12345678-1234-1234-1234-{index:012x}"),
+                "name": "Workspace",
+                "type": kind,
+                "membership_generation": (*kind == "team").then_some("opaque"),
+                "identities": identities,
+                "github_organization": "old-org",
+                "future_workspace_data": {"version": 2}
+            })
+        })
+        .collect::<Vec<_>>();
     let (config, worker) = server(
         200,
-        r#"{"workspaces":[
-            {"workspace_id":"12345678-1234-1234-1234-123456789abc","name":"Team","type":"team","membership_generation":"opaque","github_organization":"Example-Org"},
-            {"workspace_id":"12345678-1234-1234-1234-123456789abd","name":"Personal","type":"personal","membership_generation":null,"github_organization":"example-org"},
-            {"workspace_id":"12345678-1234-1234-1234-123456789abe","name":"Other","type":"team","membership_generation":"opaque","github_organization":"https://github.com/example-org"}
-        ]}"#,
+        &json!({ "workspaces": workspaces, "future_list_data": {} }).to_string(),
     );
     let workspaces = HttpTransport
         .workspaces(&config, "synthetic-access")
         .unwrap();
+    assert_eq!(workspaces.len(), entries.len());
+    let expected = json!({"subject": "12345", "login": "example-org"});
+    for (index, (workspace, (_, _, verified))) in workspaces.into_iter().zip(entries).enumerate() {
+        let dto = serde_json::to_value(workspace).unwrap();
+        assert_eq!(
+            dto.get("githubOrganization"),
+            verified.then_some(&expected),
+            "workspace {index}"
+        );
+        assert!(dto.get("identities").is_none());
+        assert!(dto.get("membershipGeneration").is_none());
+    }
+    let request = worker.join().unwrap();
+    assert_eq!(request.line, "GET /v1/captures/destinations HTTP/1.1");
     assert_eq!(
-        workspaces[0].github_organization.as_deref(),
-        Some("example-org")
+        request.header("authorization"),
+        Some("Bearer synthetic-access")
     );
-    assert_eq!(workspaces[1].github_organization, None);
-    assert_eq!(workspaces[2].github_organization, None);
-    let dto = serde_json::to_value(&workspaces[0]).unwrap();
-    assert_eq!(dto["githubOrganization"], "example-org");
-    assert!(dto.get("membershipGeneration").is_none());
+    assert!(request.header("antiburn-workspace-metadata").is_none());
+}
+
+#[test]
+fn cloud_http_skips_deep_malformed_identity_metadata_without_losing_workspaces() {
+    let nested = format!("{}null{}", "[".repeat(256), "]".repeat(256));
+    let list = format!(
+        r#"{{"workspaces":[
+            {{"workspace_id":"12345678-1234-1234-1234-123456789abc","name":"Team","type":"team",
+              "membership_generation":"opaque","identities":[{nested},
+                {{"provider":"github","authority":"https://github.com","subject":"42",
+                   "metadata":{{"kind":"organization","login":"example-org","future":{nested}}}}}
+              ]}},
+            {{"workspace_id":"12345678-1234-1234-1234-123456789abd","name":"Other","type":"team",
+              "membership_generation":"opaque","identities":{nested}}}
+        ]}}"#,
+    );
+    let (config, worker) = server(200, &list);
+    let workspaces = HttpTransport
+        .workspaces(&config, "synthetic-access")
+        .unwrap();
+    assert_eq!(workspaces.len(), 2);
+    let team = serde_json::to_value(&workspaces[0]).unwrap();
+    assert_eq!(
+        team["githubOrganization"],
+        serde_json::json!({"subject":"42", "login":"example-org"}),
+    );
+    assert!(workspaces[1].github_organization.is_none());
     worker.join().unwrap();
 }
 
@@ -151,17 +286,14 @@ fn cloud_http_workspace_list_uses_only_the_current_bearer() {
         workspaces[0].membership_generation.as_deref(),
         Some("opaque-generation")
     );
-    assert_eq!(workspaces[0].github_organization, None);
+    assert!(workspaces[0].github_organization.is_none());
     let request = worker.join().unwrap();
     assert_eq!(request.line, "GET /v1/captures/destinations HTTP/1.1");
     assert_eq!(
         request.header("authorization"),
         Some("Bearer synthetic-access")
     );
-    assert_eq!(
-        request.header("antiburn-workspace-metadata"),
-        Some("github-organization")
-    );
+    assert!(request.header("antiburn-workspace-metadata").is_none());
     assert!(request.body.is_empty());
     request.native_only();
 
@@ -294,10 +426,7 @@ fn cloud_http_session_sends_only_the_access_bearer() {
     let request = worker.join().unwrap();
     assert_eq!(request.line, "GET /v1/devices/grants/current HTTP/1.1");
     request.native_only();
-    assert_eq!(
-        request.header("antiburn-device-metadata"),
-        Some("github-avatar")
-    );
+    assert!(request.header("antiburn-device-metadata").is_none());
     assert_eq!(
         request.header("authorization"),
         Some("Bearer synthetic-access")
@@ -352,6 +481,84 @@ fn session_json() -> serde_json::Value {
 }
 
 #[test]
+fn cloud_http_session_accepts_only_csp_avatar_urls_without_changing_grant_binding() {
+    let tokens: super::auth::Tokens = serde_json::from_value(token_json()).unwrap();
+    let valid = "https://avatars.githubusercontent.com/u/42?v=4&s=128";
+    for (avatar, expected) in [
+        (None, None),
+        (Some(serde_json::Value::Null), None),
+        (Some(42.into()), None),
+        (
+            Some("https://avatars.githubusercontent.com/u/42?v=4".into()),
+            Some(valid),
+        ),
+        (
+            Some("https://avatars.githubusercontent.com/u/42?s=1024&v=4&%73=256".into()),
+            Some(valid),
+        ),
+        (
+            Some("http://avatars.githubusercontent.com/u/42".into()),
+            None,
+        ),
+        (
+            Some("https://avatars.githubusercontent.com.example/u/42".into()),
+            None,
+        ),
+        (
+            Some("https://user@avatars.githubusercontent.com/u/42".into()),
+            None,
+        ),
+        (
+            Some("https://avatars.githubusercontent.com:8443/u/42".into()),
+            None,
+        ),
+        (
+            Some("https://avatars.githubusercontent.com/u/../42".into()),
+            None,
+        ),
+        (
+            Some("https://avatars.githubusercontent.com/42".into()),
+            None,
+        ),
+    ] {
+        let mut body = session_json();
+        if let Some(avatar) = avatar {
+            body["avatar_url"] = avatar;
+        }
+        let (config, worker) = server(200, &body.to_string());
+        let session = HttpTransport.session(&config, "synthetic-access").unwrap();
+        assert!(tokens.matches_session(&session));
+        let session = session
+            .with_personal(super::auth::Workspace {
+                id: "personal".into(),
+                name: "Personal".into(),
+                kind: super::auth::WorkspaceKind::Personal,
+            })
+            .unwrap();
+        let identity = super::auth::Identity::from(&session);
+        assert_eq!(
+            serde_json::to_value(identity).unwrap()["avatarUrl"],
+            serde_json::json!(expected),
+            "{body}",
+        );
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn cloud_http_ignores_deep_malformed_avatar_metadata_without_losing_the_grant() {
+    let nested = format!("{}null{}", "[".repeat(256), "]".repeat(256));
+    let session = session_json().to_string();
+    let body = format!(r#"{{"avatar_url":{nested},{}"#, &session[1..]);
+    let (config, worker) = server(200, &body);
+    let tokens: super::auth::Tokens = serde_json::from_value(token_json()).unwrap();
+    let session = HttpTransport.session(&config, "synthetic-access").unwrap();
+    assert!(tokens.matches_session(&session));
+    assert!(session.avatar_url.is_none());
+    worker.join().unwrap();
+}
+
+#[test]
 fn cloud_http_frozen_token_and_flat_session_responses_bind_exact_authority() {
     let (config, worker) = server(200, &token_json().to_string());
     let tokens = HttpTransport
@@ -394,9 +601,14 @@ fn cloud_http_returns_decoded_logout_proof_before_authority_validation() {
     use super::{engine::Engine, state::StateStore, tests::MemoryVault};
     use std::sync::Arc;
 
-    for expires in [0, 901] {
+    for (field, invalid) in [
+        ("expires_in", serde_json::json!(0)),
+        ("expires_in", serde_json::json!(901)),
+        ("workspace_id", serde_json::json!("legacy")),
+        ("workspace", serde_json::json!({"id":"legacy"})),
+    ] {
         let mut body = token_json();
-        body["expires_in"] = expires.into();
+        body[field] = invalid;
         let proof = body["refresh_token"].clone();
         let (config, listener) = server_listener();
         let worker = std::thread::spawn(move || {

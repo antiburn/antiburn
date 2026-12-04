@@ -333,13 +333,13 @@ function localTab(sources: SessionFolderSources): SessionsTabFolders {
 /** Team suggests its GitHub organization. Personal suggests the login and folders with no owner. */
 function suggests(tab: SessionsTab, group: CloudProjectGroup, login: string | undefined) {
   if (tab.kind === "team")
-    return sameOwner(group.githubOrganization, tab.workspace?.githubOrganization)
+    return sameOwner(group.githubOrganization, tab.workspace?.githubOrganization?.login)
   return !group.githubOrganization || sameOwner(group.githubOrganization, login)
 }
 
 /** False when the group has a GitHub owner other than the tab's owner. */
 function ownerFits(tab: SessionsTab, group: CloudProjectGroup, login: string | undefined) {
-  const owner = tab.kind === "team" ? tab.workspace?.githubOrganization : login
+  const owner = tab.kind === "team" ? tab.workspace?.githubOrganization?.login : login
   return !group.githubOrganization || sameOwner(group.githubOrganization, owner)
 }
 

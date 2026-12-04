@@ -407,6 +407,9 @@ pub fn initialize(
     directory: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
     app.add_capability(include_str!("../../cloud-capabilities/account.json"))?;
+    app.add_capability(include_str!(
+        "../../cloud-capabilities/onboarding-folder-access.json"
+    ))?;
     #[cfg(debug_assertions)]
     app.add_capability(include_str!("../../cloud-capabilities/dev.json"))?;
     let config = Config::from_build();
@@ -471,10 +474,11 @@ pub async fn cloud_workspaces(
     app: tauri::AppHandle,
     binding: DestinationBinding,
 ) -> Result<Vec<EligibleWorkspace>, String> {
+    let started = std::time::Instant::now();
     let controller = app.state::<Controller>();
     let generation = controller.account_generation.load(Ordering::Acquire);
     let work = controller.reads.clone();
-    work.run(move || {
+    let read = work.run(move || {
         let controller = app.state::<Controller>();
         let current = || controller.account_generation.load(Ordering::Acquire) == generation;
         let mut engine = SharedEngine::new(&controller.engine, generation);
@@ -503,8 +507,14 @@ pub async fn cloud_workspaces(
             }
             .into()
         })
-    })
-    .await
+    });
+    let result = read.await;
+    tracing::info!(
+        event = "cloud_workspaces_checked",
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        outcome = if result.is_ok() { "ok" } else { "failed" }
+    );
+    result
 }
 
 /// Open the configured browser dashboard without starting device approval.
@@ -893,10 +903,12 @@ pub async fn cloud_save_draft(
     folders_edited: Option<bool>,
     expected_grant: Option<DraftGrantBinding>,
 ) -> Result<Snapshot, String> {
+    let folder_step = expected_grant.is_some() && value.screen == Screen::Folders;
+    let started = std::time::Instant::now();
     let controller = app.state::<Controller>();
     let generation = controller.account_generation.load(Ordering::Acquire);
     let work = controller.sync_work.clone();
-    work.run(move || {
+    let save = work.run(move || {
         if value.folders.len() > 100
             || value.folders.iter().any(|folder| {
                 folder.path.is_empty()
@@ -952,8 +964,16 @@ pub async fn cloud_save_draft(
             .save_cloud_draft(&session.user.id, &session.workspace.id, &encoded)
             .map_err(|_| "Could not save Cloud setup.")?;
         Ok(publish(&app, &engine))
-    })
-    .await
+    });
+    let result = save.await;
+    if folder_step {
+        tracing::info!(
+            event = "cloud_folder_step_saved",
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            outcome = if result.is_ok() { "ok" } else { "failed" }
+        );
+    }
+    result
 }
 
 /// Read whether leaving onboarding must cancel its browser attempt.

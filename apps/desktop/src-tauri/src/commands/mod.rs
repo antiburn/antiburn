@@ -2647,6 +2647,7 @@ pub async fn get_folder_permissions(app: tauri::AppHandle) -> CommandResult<Fold
 #[tauri::command]
 pub async fn request_folder_access(
     app: tauri::AppHandle,
+    caller: tauri::WebviewWindow,
     dir: String,
 ) -> CommandResult<FolderAccessOutcome> {
     let Some(home) = home_dir() else {
@@ -2657,7 +2658,9 @@ pub async fn request_folder_access(
     }
 
     popover::begin_focus_hold(&app);
-    if let Some(window) = app.get_webview_window(popover::LABEL) {
+    if caller.label() == "onboarding" {
+        let _ = caller.set_focus();
+    } else if let Some(window) = app.get_webview_window(popover::LABEL) {
         let _ = window.set_focus();
     }
 

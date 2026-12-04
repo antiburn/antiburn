@@ -15,7 +15,7 @@ const acme: CloudWorkspace = {
   id: "ws-acme",
   name: "Acme",
   kind: "team",
-  githubOrganization: "AcmeCo",
+  githubOrganization: { subject: "synthetic-acme", login: "AcmeCo" },
 }
 const beta: CloudWorkspace = { id: "ws-beta", name: "beta", kind: "team" }
 

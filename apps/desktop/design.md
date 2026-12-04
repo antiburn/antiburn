@@ -2133,6 +2133,13 @@ to choose again. Show a status in place of the picker when a folder is unavailab
 The folder footer has no separator. Hidden windows pause Cloud entrances;
 reduced motion shows all text immediately.
 
+When local sessions point to folders that need macOS access, show “More folders
+need access” after the project rows in the same scroll area. Group actions by
+protected location. Use a small lock icon, muted copy, and text buttons. Hide
+the section when no session folder needs access. A saved denial shows a
+System Settings link and an explicit access recheck for that location.
+Keep the footer in place during permission requests and folder rechecks.
+
 Cloud completion uses a 6px green dot in a 10px icon column and an 8px text gap.
 Active background sync pulses opacity from 1 to 0.4 with
 `--cloud-sync-pulse-duration`; hidden windows pause it and reduced motion disables
@@ -2142,6 +2149,8 @@ acceptance. A green 12px tick marks "Local tools ready" with "CLI installed · S
 installed". This status comes from CLI and skill setup, not vendor callbacks or
 host skill discovery. Pending tool setup settles from events. Failed setup points
 to Repair in Settings → CLI and does not block Done or Cloud folder discovery.
+An unverified terminal PATH does not show a setup warning on completion.
+Settings → CLI still shows how to check the terminal command.
 
 Grouped Cloud folder rows use a 72px minimum height, 16px folder icon, session
 count, and a switch. Onboarding selects new groups by default. Its list fills the available height and
