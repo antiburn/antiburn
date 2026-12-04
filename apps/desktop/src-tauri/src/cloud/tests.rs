@@ -239,7 +239,8 @@ impl Transport for Arc<FakeTransport> {
                 .clone()
                 .unwrap_or_else(|| session().grant_id),
             user_id: session().user.id,
-            legacy_workspace_claim: false,
+            legacy_workspace_id: false,
+            legacy_workspace: false,
             grant_expires_at: "1970-01-01T02:46:40Z".into(),
             scope: self
                 .token_scope

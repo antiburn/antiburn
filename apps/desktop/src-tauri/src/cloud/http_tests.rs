@@ -414,6 +414,19 @@ fn cloud_http_session_accepts_only_csp_avatar_urls_without_changing_grant_bindin
 }
 
 #[test]
+fn cloud_http_ignores_deep_malformed_avatar_metadata_without_losing_the_grant() {
+    let nested = format!("{}null{}", "[".repeat(256), "]".repeat(256));
+    let session = session_json().to_string();
+    let body = format!(r#"{{"avatar_url":{nested},{}"#, &session[1..]);
+    let (config, worker) = server(200, &body);
+    let tokens: super::auth::Tokens = serde_json::from_value(token_json()).unwrap();
+    let session = HttpTransport.session(&config, "synthetic-access").unwrap();
+    assert!(tokens.matches_session(&session));
+    assert!(session.avatar_url.is_none());
+    worker.join().unwrap();
+}
+
+#[test]
 fn cloud_http_frozen_token_and_flat_session_responses_bind_exact_authority() {
     let (config, worker) = server(200, &token_json().to_string());
     let tokens = HttpTransport
@@ -456,9 +469,14 @@ fn cloud_http_returns_decoded_logout_proof_before_authority_validation() {
     use super::{engine::Engine, state::StateStore, tests::MemoryVault};
     use std::sync::Arc;
 
-    for expires in [0, 901] {
+    for (field, invalid) in [
+        ("expires_in", serde_json::json!(0)),
+        ("expires_in", serde_json::json!(901)),
+        ("workspace_id", serde_json::json!("legacy")),
+        ("workspace", serde_json::json!({"id":"legacy"})),
+    ] {
         let mut body = token_json();
-        body["expires_in"] = expires.into();
+        body[field] = invalid;
         let proof = body["refresh_token"].clone();
         let (config, listener) = server_listener();
         let worker = std::thread::spawn(move || {

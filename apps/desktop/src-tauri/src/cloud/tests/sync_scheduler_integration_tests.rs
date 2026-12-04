@@ -674,7 +674,8 @@ impl AuthTransport for Arc<Authority> {
             token_type: "Bearer".into(),
             grant_id: format!("grant-{}", self.grant.load(Ordering::Acquire)),
             user_id: "account".into(),
-            legacy_workspace_claim: false,
+            legacy_workspace_id: false,
+            legacy_workspace: false,
             grant_expires_at: time::OffsetDateTime::from_unix_timestamp(self.deadline)
                 .unwrap()
                 .format(&time::format_description::well_known::Rfc3339)

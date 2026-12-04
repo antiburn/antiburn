@@ -134,14 +134,17 @@ fn cloud_account_wire_accepts_added_fields_but_requires_current_authority() {
     let mut missing_grant = token.clone();
     missing_grant.as_object_mut().unwrap().remove("grant_id");
     assert!(serde_json::from_value::<Tokens>(missing_grant).is_err());
-    for workspace in [serde_json::json!("legacy"), serde_json::Value::Null] {
-        token["workspace_id"] = workspace;
-        let decoded = serde_json::from_value::<Tokens>(token.clone()).unwrap();
-        assert_eq!(
-            decoded.validate(&config, 100),
-            Err(Failure::InvalidResponse)
-        );
-        assert_eq!(decoded.refresh_token, "synthetic-refresh");
+    for key in ["workspace_id", "workspace"] {
+        for claim in [serde_json::json!({"id": "legacy"}), serde_json::Value::Null] {
+            token[key] = claim;
+            let decoded = serde_json::from_value::<Tokens>(token.clone()).unwrap();
+            assert_eq!(
+                decoded.validate(&config, 100),
+                Err(Failure::InvalidResponse)
+            );
+            assert_eq!(decoded.refresh_token, "synthetic-refresh");
+        }
+        token.as_object_mut().unwrap().remove(key);
     }
 
     let mut session = serde_json::json!({
@@ -286,7 +289,8 @@ fn cloud_account_approval_requires_one_personal_anchor_and_rotation_cannot_chang
                 token_type: "Bearer".into(),
                 grant_id: "synthetic-grant".into(),
                 user_id: "synthetic-user".into(),
-                legacy_workspace_claim: false,
+                legacy_workspace_id: false,
+                legacy_workspace: false,
                 grant_expires_at: "1970-01-01T02:46:40Z".into(),
                 scope: CAPTURE_SCOPE.into(),
                 resource: config.resource.clone(),

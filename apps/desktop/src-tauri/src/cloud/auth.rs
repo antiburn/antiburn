@@ -352,11 +352,11 @@ const AVATAR_PATH_PREFIX: &str = "/u/";
 fn deserialize_avatar_url<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
-    let value = serde_json::Value::deserialize(deserializer)?;
-    let avatar_url = value
-        .as_str()
+    let value = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+    let avatar_url = serde_json::from_str::<String>(value.get())
+        .ok()
         .filter(|value| bounded(value, 2048))
-        .and_then(|value| url::Url::parse(value).ok())
+        .and_then(|value| url::Url::parse(&value).ok())
         .filter(|url| {
             url.scheme() == AVATAR_SCHEME
                 && url.host_str() == Some(AVATAR_HOST)
@@ -403,7 +403,9 @@ pub struct Tokens {
     pub user_id: String,
     // Decode old responses only so their bounded refresh proof can be revoked.
     #[serde(rename = "workspace_id", default, deserialize_with = "legacy_claim")]
-    pub(super) legacy_workspace_claim: bool,
+    pub(super) legacy_workspace_id: bool,
+    #[serde(rename = "workspace", default, deserialize_with = "legacy_claim")]
+    pub(super) legacy_workspace: bool,
     pub grant_expires_at: String,
     pub scope: String,
     pub resource: String,
@@ -434,7 +436,8 @@ impl Tokens {
         let expires_at = deadline(&self.grant_expires_at)?;
         if !bounded(&self.grant_id, 256)
             || !bounded(&self.user_id, 256)
-            || self.legacy_workspace_claim
+            || self.legacy_workspace_id
+            || self.legacy_workspace
             || scope_names(&self.scope).is_none()
             || self.resource != config.resource
             || self.iss != config.issuer
