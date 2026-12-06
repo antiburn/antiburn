@@ -303,6 +303,8 @@
 }
 
 .promotion-launcher {
+  --promotion-launcher-dismiss-size: calc(2 * var(--space-xl));
+  --promotion-launcher-padding: calc(3 * var(--spacing));
   --promotion-launcher-fill: var(--color-surface-overlay);
   --promotion-launcher-hover-fill: color-mix(
     in srgb,
@@ -357,10 +359,31 @@
   --promotion-launcher-hover-edge: var(--shadow-stats-card);
 }
 
+.promotion-launcher-header {
+  padding-inline-end: calc(
+    var(--promotion-launcher-dismiss-size) - var(--promotion-launcher-padding)
+  );
+}
+
+.promotion-launcher-dismiss {
+  /* End the target above the copy and keep its glyph centered on the header. */
+  inset-block-start: calc(
+    var(--promotion-launcher-padding) + 1lh + var(--spacing) -
+      var(--promotion-launcher-dismiss-size)
+  );
+  padding-block-start: calc(var(--promotion-launcher-dismiss-size) - 1lh - 2 * var(--spacing));
+  inline-size: var(--promotion-launcher-dismiss-size);
+  block-size: var(--promotion-launcher-dismiss-size);
+}
+
 @media (hover: hover) {
   .promotion-launcher:hover {
     background-color: var(--promotion-launcher-hover-fill);
     box-shadow: var(--promotion-launcher-hover-edge);
+  }
+
+  .promotion-launcher:not(:hover):not(:focus-within) .promotion-launcher-dismiss {
+    opacity: 0;
   }
 }
 

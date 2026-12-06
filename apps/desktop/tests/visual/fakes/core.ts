@@ -28,6 +28,9 @@ declare global {
 type FixtureState = "populated" | "empty" | "loading" | "error" | "long"
 type FixtureFault = "session-analysis" | "scale-save" | "peek-data"
 
+const promotionHistoryKey = "antiburn.fixture.native-promotion-history"
+const retiredPromotionsKey = "antiburn.fixture.retired-promotions"
+
 const now = "2026-09-15T00:00:00.000Z"
 
 function fixtureState(): FixtureState {
@@ -603,7 +606,28 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
       return {
         manual,
         automatic: manual && params.get("promoSession") !== "current" && delayElapsed,
+        seenPromotions: JSON.parse(sessionStorage.getItem(promotionHistoryKey) ?? "[]"),
+        retiredPromotions: JSON.parse(sessionStorage.getItem(retiredPromotionsKey) ?? "[]"),
+        claudeModInstalled: params.get("claudeModInstalled") === "true",
       }
+    }
+    case "mark_promotions_seen": {
+      if (new URLSearchParams(window.location.search).get("promoSeenWrite") === "fail") {
+        throw new Error("Fixture could not save promotion history")
+      }
+      const seen = new Set<string>(
+        JSON.parse(sessionStorage.getItem(promotionHistoryKey) ?? "[]"),
+      )
+      for (const key of args?.keys as readonly string[]) seen.add(key)
+      sessionStorage.setItem(promotionHistoryKey, JSON.stringify([...seen]))
+      return null
+    }
+    case "retire_promotion": {
+      const id = String(args?.id)
+      const retired: string[] = JSON.parse(sessionStorage.getItem(retiredPromotionsKey) ?? "[]")
+      if (retired.includes(id)) return false
+      sessionStorage.setItem(retiredPromotionsKey, JSON.stringify([...retired, id]))
+      return true
     }
     case "get_onboarding_state":
       return (

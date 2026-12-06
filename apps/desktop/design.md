@@ -1986,7 +1986,7 @@ the tab order until the panel closes. Settings remains below the footer separato
 One YAML-defined promo card appears above the Settings separator when its audience
 matches. Highest priority wins, with ascending promotion ID as the tie-breaker.
 The shipped Claude Mod card targets detected Claude users.
-Use `rounded-popover`, `surface-card`, `space-md` padding and `space-xs` between
+Use `rounded-popover`, `surface-card`, `p-3` padding and `gap-1` between
 its content rows. The header uses a 14px icon, a `type-body font-medium` label,
 and an optional neutral badge. YAML `icon` accepts an agent slug or `megaphone`;
 omission uses the generic megaphone in secondary ink. The Claude mark keeps its
@@ -1995,7 +1995,14 @@ and wraps naturally: Usage, resets, and pace above your prompt.
 Keep this in one text block. Append the optional YAML link label with a 12px right arrow inline,
 using `font-medium`, secondary `label-secondary` ink and a `space-xs` label-to-icon gap. Keep the
 affordance label and arrow together as the description wraps.
-Keep it inside the single card button. Use `space-md` between the card and separator
+Keep it inside the card's open button. Put the dismiss X in a sibling button
+with a 40px target at the upper-right edge. Give the usage controls `space-md`
+bottom padding when the promo is present. Extend the target above the card into
+that space so the description can use the full content width. Center the X glyph
+on the first header line with the icon, title and badge.
+Reveal the X on hover of the card or its full dismissal target, or on keyboard
+focus within the card. Keep it visible
+on devices without hover. Use `space-md` between the card and separator
 to optically balance the separator-to-Settings content gap.
 In light mode, use `surface-overlay` to match the larger promo panel’s near-white fill.
 Use a 6% `brand-tint` upper-left radial glow fading to transparent at 45%, with
@@ -2006,8 +2013,8 @@ for slightly stronger gray text. The badge has no border.
 In dark mode, keep `surface-card`, `surface-secondary` on hover, a 12% glow, and
 `shadow-stats-card` in both states. System and explicit themes match.
 Transition only background color and box shadow over `duration-fast`.
-The entire card opens the promo. Preserve
-standard keyboard focus. NEW uses `type-caption`, `rounded-control`,
+The open button opens the promo. If dismissal removes the focused X, move focus
+to Settings. NEW uses `type-caption`, `rounded-control`,
 `surface-secondary` and `label-secondary`, with a `space-lg` (16px) height.
 Keep the header and subtitle clear of clipping.
 Hide the launcher during FTUE; allow manual opening after completion while preserving

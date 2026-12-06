@@ -312,12 +312,36 @@ export async function patchSidebarUsage(
   return invoke<AppSettings>("patch_sidebar_usage", { patch })
 }
 
-export async function getPromotionReadiness(): Promise<{
+/** Local inputs for selecting promotions. Null retirement history means the read is unavailable. */
+export interface PromotionReadiness {
   manual: boolean
   automatic: boolean
-}> {
-  if (!hasShell()) return { manual: true, automatic: true }
+  seenPromotions: readonly string[]
+  retiredPromotions: readonly string[] | null
+  claudeModInstalled: boolean
+}
+
+export async function getPromotionReadiness(): Promise<PromotionReadiness> {
+  if (!hasShell()) {
+    return {
+      manual: true,
+      automatic: true,
+      seenPromotions: [],
+      retiredPromotions: [],
+      claudeModInstalled: false,
+    }
+  }
   return invoke("get_promotion_readiness")
+}
+
+/** Resolve after the desktop store commits the seen revisions. */
+export async function markPromotionsSeen(keys: readonly string[]): Promise<void> {
+  await invoke("mark_promotions_seen", { keys })
+}
+
+/** Return true when the desktop commits a new campaign retirement. */
+export async function retirePromotion(id: string): Promise<boolean> {
+  return invoke("retire_promotion", { id })
 }
 
 export async function onOnboardingChanged(listener: () => void): Promise<UnlistenFn> {
@@ -395,6 +419,7 @@ export type Interaction =
         | "learn_more_activated"
         | "command_copied"
         | "dismissed"
+        | "launcher_dismissed"
       origin: SurfaceOrigin
     }
   | { kind: "sessionOpened"; agent: string; environment: "native" | "wsl" | "remote" }

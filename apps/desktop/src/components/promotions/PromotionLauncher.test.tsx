@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import type { AgentFoundCount } from "../../lib/ipc"
+import { noteInteraction, type AgentFoundCount } from "../../lib/ipc"
 import type { LiveUsageMeterPayload, LiveUsageSummaryPayload } from "../../lib/providerUsageIpc"
 import {
   PromotionSession,
@@ -63,25 +63,34 @@ const claude = (fields: Partial<LiveUsageMeterPayload>): LiveUsageMeterPayload =
 })
 const environment = (): PromotionEnvironment => ({
   isManualReady: () => true,
-  loadReady: async () => false,
+  loadReady: async () => ({
+    manual: true,
+    automatic: false,
+    seenPromotions: ["claude-mod@1"],
+    retiredPromotions: [],
+    claudeModInstalled: false,
+  }),
   onReady: async () => () => {},
   loadVisible: async () => true,
   onVisible: async () => () => {},
   isForeground: () => true,
-  onForeground: () => () => {},
-  readSeen: () => '["claude-mod@1"]',
+  restoreLegacySeen: () => [],
   writeSeen: vi.fn(),
+  retire: async () => true,
   readLauncherOpened: () => null,
   writeLauncherOpened: vi.fn(),
 })
-async function mount(catalog = [promo]) {
-  const session = new PromotionSession(catalog, environment())
+async function mount(catalog = [promo], overrides: Partial<PromotionEnvironment> = {}) {
+  const session = new PromotionSession(catalog, { ...environment(), ...overrides })
   const onOpen = vi.fn()
-  render(<PromotionLauncher session={session} onOpen={onOpen} />)
+  const onDismissFocus = vi.fn()
+  render(
+    <PromotionLauncher session={session} onOpen={onOpen} onDismissFocus={onDismissFocus} />,
+  )
   await act(async () => {
     for (let i = 0; i < 12; i++) await Promise.resolve()
   })
-  return { session, onOpen }
+  return { session, onOpen, onDismissFocus }
 }
 beforeEach(() => {
   detection.counts = []
@@ -180,6 +189,118 @@ screens:
   })
 
 describe("YAML-driven sidebar selection", () => {
+  it("waits for retirement history before showing a card", async () => {
+    let resolve!: (value: Awaited<ReturnType<PromotionEnvironment["loadReady"]>>) => void
+    const { loadReady } = environment()
+    const { session } = await mount([generalPromo()], {
+      loadReady: () =>
+        new Promise((done) => {
+          resolve = done
+        }),
+    })
+    expect(screen.queryByRole("button")).toBeNull()
+    await act(async () =>
+      resolve({ ...(await loadReady()), retiredPromotions: ["general-feature"] }),
+    )
+    expect(session.getSnapshot().retiredPromotions).toEqual(new Set(["general-feature"]))
+    expect(screen.queryByRole("button")).toBeNull()
+  })
+
+  it("keeps the card on failure and moves focus when a retry retires it", async () => {
+    detection.counts = [{ agent: "claude-code", sessions: 1, done: true }]
+    const retire = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("save failed"))
+      .mockResolvedValue(true)
+    const { session, onOpen, onDismissFocus } = await mount([promo], { retire })
+    const hide = screen.getByRole("button", { name: "Hide Claude Mod promotion" })
+    hide.focus()
+    await act(async () => fireEvent.click(hide))
+    expect(screen.getByRole("status")).toHaveTextContent("Could not hide this promotion.")
+    expect(hide).toHaveFocus()
+    await act(async () => fireEvent.click(hide))
+    expect(screen.queryByRole("button")).toBeNull()
+    expect(session.getSnapshot().selected).toBeNull()
+    expect(onOpen).not.toHaveBeenCalled()
+    expect(onDismissFocus).toHaveBeenCalledOnce()
+    expect(retire.mock.calls).toEqual([["claude-mod"], ["claude-mod"]])
+  })
+
+  it("keeps onboarding and pending dismissals isolated from other cards", async () => {
+    let changeReadiness!: Parameters<PromotionEnvironment["onReady"]>[0]
+    let commitClaude!: (saved: boolean) => void
+    let commitGeneral!: (saved: boolean) => void
+    const retire = vi
+      .fn()
+      .mockReturnValueOnce(new Promise<boolean>((resolve) => (commitClaude = resolve)))
+      .mockReturnValueOnce(new Promise<boolean>((resolve) => (commitGeneral = resolve)))
+    const ready = await environment().loadReady()
+    detection.live = { ...detection.live, meters: [claude({ detection: "signedIn" })] }
+    const { session, onDismissFocus } = await mount(
+      [promo, generalPromo({ id: "z-general" })],
+      {
+        loadReady: async () => ({ ...ready, manual: false }),
+        onReady: async (listener) => {
+          changeReadiness = listener
+          return () => {}
+        },
+        retire,
+      },
+    )
+    expect(screen.queryByRole("button")).toBeNull()
+    await session.dismissFromLauncher("claude-mod", vi.fn())
+    expect(retire).not.toHaveBeenCalled()
+    act(() => changeReadiness(ready))
+    fireEvent.click(screen.getByRole("button", { name: "Hide Claude Mod promotion" }))
+    act(() => detection.changed({ ...detection.live, meters: [] }))
+    const hide = screen.getByRole("button", { name: "Hide A different feature promotion" })
+    hide.focus()
+    fireEvent.click(hide)
+    await act(async () => commitClaude(true))
+    expect(hide).toHaveFocus()
+    expect(hide).toHaveAttribute("aria-disabled", "true")
+    expect(onDismissFocus).not.toHaveBeenCalled()
+    await act(async () => commitGeneral(true))
+    expect(screen.queryByRole("button")).toBeNull()
+    expect(onDismissFocus).toHaveBeenCalledOnce()
+  })
+
+  it("offers the next eligible card after retiring a higher priority campaign", async () => {
+    detection.counts = [{ agent: "claude-code", sessions: 1, done: true }]
+    await mount([promo, generalPromo({ id: "z-general" })])
+    await act(async () =>
+      fireEvent.click(screen.getByRole("button", { name: "Hide Claude Mod promotion" })),
+    )
+    expect(screen.getByRole("button", { name: "A different feature" })).toBeVisible()
+  })
+
+  it("waits for one committed save before removing the card and reporting dismissal", async () => {
+    detection.counts = [{ agent: "claude-code", sessions: 1, done: true }]
+    vi.mocked(noteInteraction).mockClear()
+    let commit!: (added: boolean) => void
+    const retire = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          commit = resolve
+        }),
+    )
+    await mount([{ ...promo, analytics: { campaign: "claude_mod" } }], { retire })
+    const hide = screen.getByRole("button", { name: "Hide Claude Mod promotion" })
+    fireEvent.click(hide)
+    fireEvent.click(hide)
+    expect(hide).toHaveAttribute("aria-disabled", "true")
+    expect(retire).toHaveBeenCalledOnce()
+    expect(noteInteraction).not.toHaveBeenCalled()
+    await act(async () => commit(true))
+    expect(hide).not.toBeInTheDocument()
+    expect(noteInteraction).toHaveBeenCalledExactlyOnceWith({
+      kind: "promotionInteraction",
+      campaign: "claude_mod",
+      origin: "user",
+      action: "launcher_dismissed",
+    })
+  })
+
   it("renders a generic card without detection, badge, or link, and opens its own announcement", async () => {
     const general = generalPromo()
     const { session } = await mount([promo, general])
@@ -227,7 +348,7 @@ describe("YAML-driven sidebar selection", () => {
     })
     const { sidebar: _sidebar, ...withoutSidebar } = promo
     await mount([withoutSidebar, targeted, dev, general])
-    expect(screen.getAllByRole("button")).toHaveLength(1)
+    expect(screen.getAllByRole("button")).toHaveLength(2)
     expect(screen.getByRole("button", { name: "A different feature" })).toBeVisible()
   })
 

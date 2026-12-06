@@ -207,11 +207,11 @@ recordings are 50 fps, so every fourth frame is kept.
    catalog resolves included assets and imports them as separate hashed files.
 3. `virtual:promotions` exports the bundled definitions. The shared host renders
    their content; there is no runtime YAML fetch or command execution.
-4. The session selects the first unseen, non-development promotion when the
-   main window is ready, visible, and in the foreground. It selects at most one
-   automatic promotion per session instance.
-5. Actual presentation marks the ID/revision pair as seen. Closing the panel
-   does not immediately advance to another promotion.
+4. After loading saved history, the session selects the first eligible unseen
+   production promotion when the main window is ready, visible, and in the
+   foreground. It selects at most one automatic promotion per session instance.
+5. Actual presentation saves the ID/revision pair in the desktop settings store.
+   Closing the panel ends the opening without advancing to another promotion.
 
 For new users, completing native onboarding starts a persisted local
 24-hour delay. Automatic display also requires a later app session. Foreground
@@ -220,18 +220,29 @@ immediately after readiness checks. The native process records whether onboardin
 was already complete at startup; renderer reloads cannot create a later app session. Resetting onboarding starts the delay again.
 A revision bump does not bypass this gate.
 
+The automatic announcement skips Claude Mod when the local Claude Code plugin
+registry records an installation of `antiburn@antiburn`. The desktop checks
+the version 2 registry for the active Claude configuration directory
+(`CLAUDE_CONFIG_DIR` or `~/.claude`). The sidebar card can open the announcement until the user hides it.
+
 Local state belongs to the app profile:
 
 | Key                                       | Purpose                                                                      |
 | ----------------------------------------- | ---------------------------------------------------------------------------- |
-| `antiburn.promotions.seen.v1`             | JSON list of seen `id@revision` pairs. App version changes do not reset it.  |
+| `internal:promotionSeenV1`                | Native list of seen `id@revision` pairs, preserved across app updates.       |
+| `internal:retiredPromotionsV1`            | Locally hidden promo IDs, preserved across app updates and revisions.        |
+| `antiburn.promotions.pending-seen.v1`     | Locally queued seen revisions. Cleared after the desktop store commits them. |
 | `internal:promotionOnboardingCompletedAt` | Native setting recording onboarding completion time for the automatic delay. |
 | `antiburn.promotions.launcher-opened.v1`  | Launcher activation history; does not control the NEW badge.                 |
+
+The desktop imports valid pairs, including past revisions and absent campaigns, from the old WebView key
+`antiburn.promotions.seen.v1` and clears it after the import commits.
 
 ### Sidebar selection and opening
 
 The sidebar shows one eligible card above Settings. A definition qualifies when it
-has `sidebar` content, is not development-only, and its audience matches. The
+has `sidebar` content, is not development-only, its audience matches, and the
+reader has not hidden it. The
 highest `sidebar.priority` wins; ties use ascending promotion ID, independent of
 folder order. A missing or ineligible higher-priority card lets the next eligible
 card appear. If none qualify, no card appears. Selection updates from existing
@@ -252,8 +263,11 @@ provider meter, discovered sessions establish detection.
 
 The card is hidden during onboarding and becomes available immediately after
 completion, bypassing the automatic delay for deliberate opens. It keeps the
-selected app view. Sidebar priority and audience apply only to the card; automatic
-announcement selection, display timing, and seen-state persistence are unchanged.
+selected app view. Sidebar priority and audience apply only to the card.
+
+The X appears on hover or keyboard focus within the card. It stays visible on
+devices without hover. Hiding a card retires its ID for the local profile from
+the sidebar and automatic announcements, including future revisions.
 
 Pointer opening reveals the panel from the bottom-left corner over 180 ms.
 Keyboard opening is immediate; reduced motion uses a 100 ms fade. Manual dismissal
@@ -264,18 +278,20 @@ restores focus to the launcher. Navigating between screens does not replay the r
 `analytics: { campaign: claude_mod }` opts into the existing consent-gated
 `antiburn.promotion_interaction` event. Development-only definitions never emit it.
 
-| Label                  | Successful trigger                  |
-| ---------------------- | ----------------------------------- |
-| `announcement_viewed`  | Announcement is actually presented. |
-| `setup_viewed`         | Setup is actually presented.        |
-| `primary_activated`    | Primary action completes.           |
-| `learn_more_activated` | Secondary action completes.         |
-| `command_copied`       | Clipboard write succeeds.           |
-| `dismissed`            | Reader explicitly closes the panel. |
+| Label                  | Successful trigger                               |
+| ---------------------- | ------------------------------------------------ |
+| `announcement_viewed`  | Announcement is actually presented.              |
+| `setup_viewed`         | Setup is actually presented.                     |
+| `primary_activated`    | Primary action completes.                        |
+| `learn_more_activated` | Secondary action completes.                      |
+| `command_copied`       | Clipboard write succeeds.                        |
+| `dismissed`            | Reader explicitly closes the panel.              |
+| `launcher_dismissed`   | A sidebar dismissal is saved for the first time. |
 
 Each label is emitted at most once per opening: up to two screen views and four
 action labels. `origin` remains `automatic` or `user` throughout that opening,
-including asynchronous actions. Hidden or blocked screens and failed actions do
+including asynchronous actions. Sidebar dismissal carries `user` origin
+independently of panel openings. Hidden or blocked screens and failed actions do
 not report success. These events measure exposure and setup intent; copying a
 command does not prove installation or later use.
 
@@ -305,16 +321,10 @@ and [analytics architecture](../../../docs/analytics.md).
    `tests/promotionFixture.ts` under ignored `.agent-artifacts/promotions/`.
    Its YAML and assets stay uncommitted and outside production imports.
 
-To repeat automatic display in a debug app, open main-window developer tools
-(`Command+Option+I` on macOS), clear only the seen history, then reload or restart:
-
-```js
-localStorage.removeItem("antiburn.promotions.seen.v1")
-```
-
-This does not bypass onboarding or the 24-hour delay. The persistent NEW badge
-needs no reset. Use the synthetic timing fixtures to test delay boundaries rather
-than changing real-user onboarding state.
+To repeat automatic display, start with a fresh synthetic browser fixture or an
+isolated desktop profile without a seen pair or retirement for that campaign.
+Use the synthetic timing fixtures to test onboarding and the 24-hour delay.
+The persistent NEW badge needs no reset.
 
 The implementation contracts live in [types](../src/promotions/types.ts),
 [validation](../src/promotions/validate.ts), the

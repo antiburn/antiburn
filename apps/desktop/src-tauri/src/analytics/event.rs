@@ -357,7 +357,13 @@ impl EventName {
             | EventName::StepSettingsViewed => true,
             EventName::PromotionInteraction => matches!(
                 facts.label,
-                Some("primary_activated" | "learn_more_activated" | "command_copied" | "dismissed")
+                Some(
+                    "primary_activated"
+                        | "learn_more_activated"
+                        | "command_copied"
+                        | "dismissed"
+                        | "launcher_dismissed"
+                )
             ),
             EventName::SurfaceViewed => facts.detail == Some("user"),
             // `started`, `found`, `read`, and `checked` are reported as the
@@ -1093,6 +1099,7 @@ pub enum PromotionAction {
     LearnMoreActivated,
     CommandCopied,
     Dismissed,
+    LauncherDismissed,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -2010,6 +2017,7 @@ wire_values!(PromotionAction, {
     PromotionAction::LearnMoreActivated => "learn_more_activated",
     PromotionAction::CommandCopied => "command_copied",
     PromotionAction::Dismissed => "dismissed",
+    PromotionAction::LauncherDismissed => "launcher_dismissed",
 });
 
 #[cfg(feature = "analytics")]

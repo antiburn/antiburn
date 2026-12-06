@@ -644,13 +644,16 @@ The shipped Claude Mod card targets detected Claude users. It uses the same dete
 Agents: Claude sessions, installation/sign-in, or Claude Desktop; a Pi-only login does not qualify.
 Agent visibility switches do not hide the action. Unknown or failed detection without
 other evidence keeps it hidden. The action opens the Claude Mod announcement directly,
-even after dismissal or automatic viewing, without changing the selected app view.
+even after closing the announcement, automatic viewing, or plugin installation, without changing the
+selected app view. The desktop saves presentation history in its local settings store
+and skips automatic display when the Claude Code registry records the plugin.
 Pointer opening grows the panel from its bottom-left corner over 180ms; keyboard
 opening is immediate. Reduced motion uses a 100ms fade.
 Its **NEW** badge remains visible for as long as the promo card is available, including
 after activation and app restarts. Activation history is still saved separately under
 `antiburn.promotions.launcher-opened.v1`; it does not control the badge.
-The launcher stays available after activation and does not wait for setup.
+The launcher stays available after activation and does not wait for setup. The X
+on the sidebar card hides the campaign and its future revisions for that profile.
 **What’s new** is reserved for a future recent-changes panel. Add each promotion in `src/promotions/<id>/promo.yaml` with relative assets in that
 folder. The Vite catalog validates the YAML and imports media as hashed assets.
 The Claude Mod definition provides announcement and setup examples.
@@ -676,21 +679,10 @@ production builds. Tests generate the local fixture from a synthetic factory. Th
 Run the focused browser checks from `apps/desktop` with
 `node node_modules/@playwright/test/cli.js test --config tests/visual/promotions.config.ts`.
 
-To repeat automatic display in a debug build, open the main window’s developer
-tools (`Command+Option+I` on macOS), run the following in the console, then
-reload the main window or quit and reopen the app:
-
-```js
-localStorage.removeItem("antiburn.promotions.seen.v1")
-```
-
-The sidebar’s NEW badge needs no reset: it remains visible while the promo card
-is available. Launcher activation history does not control its visibility.
-
-The seen-key command clears only promotion history for that app profile.
-The main window must be in the foreground. App version changes
-do not reset this history. To announce again after a future update, increment
-`revision` in the promotion YAML. The new ID/revision pair is shown once.
+To repeat automatic display, use a fresh synthetic browser fixture or an
+isolated desktop profile. App updates preserve history. Increment `revision`
+in the YAML to make a new announcement eligible for users who have seen an
+earlier revision and still receive the campaign.
 
 ### Promotion analytics
 

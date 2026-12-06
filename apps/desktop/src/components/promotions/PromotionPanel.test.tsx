@@ -27,14 +27,20 @@ const env: PromotionEnvironment = {
   isManualReady: () => true,
   readLauncherOpened: () => null,
   writeLauncherOpened: vi.fn(),
-  loadReady: async () => true,
+  loadReady: async () => ({
+    manual: true,
+    automatic: true,
+    seenPromotions: [],
+    retiredPromotions: [],
+    claudeModInstalled: false,
+  }),
   loadVisible: async () => true,
   onReady: async () => () => undefined,
   onVisible: async () => () => undefined,
   isForeground: () => true,
-  onForeground: () => () => undefined,
-  readSeen: () => null,
+  restoreLegacySeen: () => [],
   writeSeen: vi.fn(),
+  retire: async () => true,
 }
 beforeEach(() => {
   vi.clearAllMocks()

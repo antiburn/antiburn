@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
-import { noteInteraction } from "../ipc"
+import { noteInteraction, type PromotionReadiness } from "../ipc"
 vi.mock("../ipc", () => ({ noteInteraction: vi.fn() }))
 import type { PromotionDefinition } from "../../promotions/types"
 import { PromotionSession, type PromotionEnvironment } from "./PromotionSession"
@@ -14,16 +14,28 @@ const promo: PromotionDefinition = {
     setup: { title: "Setup", description: "Instructions", steps: [] },
   },
 }
+function readiness(
+  automatic = true,
+  seenPromotions: readonly string[] = [],
+): PromotionReadiness {
+  return {
+    manual: true,
+    automatic,
+    seenPromotions,
+    retiredPromotions: [],
+    claudeModInstalled: false,
+  }
+}
+
 function environment(overrides: Partial<PromotionEnvironment> = {}) {
-  let ready: (value: boolean) => void = () => undefined
+  let ready: (value: PromotionReadiness) => void = () => undefined
   let visible: (value: boolean) => void = () => undefined
-  let foreground: () => void = () => undefined
   const stop = vi.fn()
   const adapter: PromotionEnvironment = {
     isManualReady: () => true,
     readLauncherOpened: () => null,
     writeLauncherOpened: vi.fn(),
-    loadReady: async () => true,
+    loadReady: async () => readiness(),
     loadVisible: async () => true,
     onReady: async (listener) => {
       ready = listener
@@ -34,20 +46,17 @@ function environment(overrides: Partial<PromotionEnvironment> = {}) {
       return stop
     },
     isForeground: () => true,
-    onForeground: (listener) => {
-      foreground = listener
-      return stop
-    },
-    readSeen: () => null,
+    restoreLegacySeen: () => [],
     writeSeen: vi.fn(),
+    retire: async () => true,
     ...overrides,
   }
   return {
     adapter,
     stop,
-    ready: (value: boolean) => ready(value),
+    ready: (value: boolean) => ready(readiness(value)),
+    status: (value: PromotionReadiness) => ready(value),
     visible: (value: boolean) => visible(value),
-    foreground: () => foreground(),
   }
 }
 async function settle() {
@@ -57,7 +66,10 @@ async function settle() {
 describe("PromotionSession", () => {
   it("waits for environment readiness and foreground visibility, then persists only actual presentation", async () => {
     let foreground = false
-    const env = environment({ loadReady: async () => false, isForeground: () => foreground })
+    const env = environment({
+      loadReady: async () => readiness(false),
+      isForeground: () => foreground,
+    })
     const session = new PromotionSession([promo], env.adapter)
     const stop = session.subscribe(() => undefined)
     await settle()
@@ -65,23 +77,23 @@ describe("PromotionSession", () => {
     env.ready(true)
     expect(session.getSnapshot().selected).toBeNull()
     foreground = true
-    env.foreground()
+    env.ready(true)
     expect(session.getSnapshot().selected?.id).toBe("example")
     expect(env.adapter.writeSeen).not.toHaveBeenCalled()
     session.presented()
-    expect(env.adapter.writeSeen).toHaveBeenCalledWith('["example@1"]')
+    expect(env.adapter.writeSeen).toHaveBeenCalledWith("example@1")
     session.close()
     env.visible(false)
     env.visible(true)
     expect(session.getSnapshot().selected).toBeNull()
     stop()
-    expect(env.stop).toHaveBeenCalledTimes(3)
+    expect(env.stop).toHaveBeenCalledTimes(2)
   })
   it.each([false, true])("keeps an open promo visible on blur (manual: %s)", async (manual) => {
     let foreground = true
     const env = environment({
       isForeground: () => foreground,
-      readSeen: () => (manual ? '["example@1"]' : null),
+      loadReady: async () => readiness(true, manual ? ["example@1"] : []),
     })
     const session = new PromotionSession([promo], env.adapter)
     const stop = session.subscribe(() => undefined)
@@ -89,7 +101,7 @@ describe("PromotionSession", () => {
     if (manual) session.open()
     session.navigate("setup")
     foreground = false
-    env.foreground()
+    env.ready(true)
     expect(session.getSnapshot()).toMatchObject({
       selected: promo,
       visible: true,
@@ -104,7 +116,7 @@ describe("PromotionSession", () => {
       screen: "setup",
     })
     foreground = true
-    env.foreground()
+    env.ready(true)
     expect(session.getSnapshot()).toMatchObject({
       selected: promo,
       visible: true,
@@ -120,7 +132,7 @@ describe("PromotionSession", () => {
     expect(session.takeReveal()).toBe(true)
     session.navigate("setup")
     expect(session.takeReveal()).toBe(false)
-    env.foreground()
+    env.ready(true)
     env.visible(false)
     env.visible(true)
     expect(session.takeReveal()).toBe(false)
@@ -131,7 +143,7 @@ describe("PromotionSession", () => {
     stop()
   })
   it("retains seen history across restarts and treats a new revision as eligible", async () => {
-    const env = environment({ readSeen: () => '["example@1"]' })
+    const env = environment({ loadReady: async () => readiness(true, ["example@1"]) })
     const session = new PromotionSession([promo], env.adapter)
     const stop = session.subscribe(() => undefined)
     await settle()
@@ -164,24 +176,52 @@ describe("PromotionSession", () => {
     expect(session.getSnapshot().selected?.id).toBe("dummy")
     stop()
   })
-  it("handles unavailable or malformed storage without repeated announcements", async () => {
-    const env = environment({
-      readSeen: () => "not json",
-      writeSeen: () => {
-        throw new Error("blocked")
-      },
-    })
+  it("uses legacy history before readiness resolves", async () => {
+    const env = environment({ restoreLegacySeen: () => ["example@1"] })
     const session = new PromotionSession([promo], env.adapter)
     const stop = session.subscribe(() => undefined)
     await settle()
-    expect(() => session.presented()).not.toThrow()
-    session.close()
-    env.foreground()
+    expect(env.adapter.writeSeen).not.toHaveBeenCalled()
     expect(session.getSnapshot().selected).toBeNull()
     stop()
   })
+
+  it("skips Claude Mod automatically for an installed plugin and can still open it manually", async () => {
+    const claude = { ...promo, id: "claude-mod" }
+    const env = environment({
+      loadReady: async () => ({ ...readiness(), claudeModInstalled: true }),
+    })
+    const session = new PromotionSession([claude], env.adapter)
+    const stop = session.subscribe(() => undefined)
+    await settle()
+    expect(session.getSnapshot().selected).toBeNull()
+    expect(session.openFromLauncher(claude.id)).toBe(true)
+    expect(session.getSnapshot()).toMatchObject({ selected: claude, manual: true })
+    stop()
+
+    const multi = new PromotionSession([claude, promo], env.adapter)
+    const stopMulti = multi.subscribe(() => undefined)
+    await settle()
+    expect(multi.getSnapshot().selected).toBe(promo)
+    stopMulti()
+  })
+
+  it("waits for a fresh install result when the user returns to the foreground", async () => {
+    let foreground = false
+    const env = environment({ isForeground: () => foreground })
+    const session = new PromotionSession([{ ...promo, id: "claude-mod" }], env.adapter)
+    const stop = session.subscribe(() => undefined)
+    await settle()
+    foreground = true
+    expect(session.getSnapshot().selected).toBeNull()
+    env.status({ ...readiness(), claudeModInstalled: true })
+    expect(session.getSnapshot().selected).toBeNull()
+    env.status(readiness())
+    expect(session.getSnapshot().selected?.id).toBe("claude-mod")
+    stop()
+  })
   it("does not let an initial read overwrite a newer settings or visibility event", async () => {
-    let resolveReady!: (value: boolean) => void
+    let resolveReady!: (value: PromotionReadiness) => void
     let resolveVisible!: (value: boolean) => void
     const env = environment({
       loadReady: () =>
@@ -198,7 +238,7 @@ describe("PromotionSession", () => {
     await settle()
     env.ready(true)
     env.visible(false)
-    resolveReady(false)
+    resolveReady(readiness(false, ["example@1"]))
     resolveVisible(true)
     await settle()
     expect(session.getSnapshot().selected).toBeNull()
@@ -208,8 +248,11 @@ describe("PromotionSession", () => {
   })
   it("ignores late async subscriptions after disposal", async () => {
     const unlisten = vi.fn()
+    const { loadReady: readReadiness } = environment().adapter
+    const loadReady = vi.fn(readReadiness)
     let resolve!: (stop: () => void) => void
     const env = environment({
+      loadReady,
       onReady: () =>
         new Promise((done) => {
           resolve = done
@@ -221,6 +264,7 @@ describe("PromotionSession", () => {
     resolve(unlisten)
     await settle()
     expect(unlisten).toHaveBeenCalledOnce()
+    expect(loadReady).not.toHaveBeenCalled()
     expect(session.getSnapshot().selected).toBeNull()
   })
 })
@@ -295,10 +339,25 @@ describe("promotion analytics enrollment", () => {
 })
 
 describe("sidebar promotion opening", () => {
+  it("keeps stable campaign IDs retired through revisions and stale reads", async () => {
+    const retired = { ...promo, revision: 2 }
+    const env = environment({
+      loadReady: async () => ({ ...readiness(), retiredPromotions: ["example"] }),
+    })
+    const session = new PromotionSession([retired, { ...promo, id: "another" }], env.adapter)
+    const stop = session.subscribe(() => undefined)
+    await settle()
+    expect(session.getSnapshot().selected?.id).toBe("another")
+    env.status(readiness())
+    expect(session.openFromLauncher("example")).toBe(false)
+    expect(session.getSnapshot().retiredPromotions).toEqual(new Set(["example"]))
+    stop()
+  })
+
   it("opens the named campaign directly with user analytics during the automatic cooldown", async () => {
     vi.mocked(noteInteraction).mockClear()
     const campaign = { ...promo, analytics: { campaign: "claude_mod" as const } }
-    const env = environment({ loadReady: async () => false })
+    const env = environment({ loadReady: async () => readiness(false) })
     const session = new PromotionSession([{ ...promo, id: "other" }, campaign], env.adapter)
     const stop = session.subscribe(() => undefined)
     await settle()
@@ -330,7 +389,7 @@ describe("sidebar promotion opening", () => {
       origin: "user",
     })
     session.close()
-    env.foreground()
+    env.ready(true)
     expect(session.getSnapshot().selected).toBeNull()
     expect(session.openFromLauncher("example")).toBe(true)
     expect(session.getSnapshot().screen).toBe("announcement")
@@ -352,7 +411,7 @@ describe("sidebar promotion opening", () => {
   it("persists sidebar activation independently of seen state and restores NEW for a revision", async () => {
     let opened: string | null = null
     const env = environment({
-      readSeen: () => '["example@1"]',
+      loadReady: async () => readiness(true, ["example@1"]),
       readLauncherOpened: () => opened,
       writeLauncherOpened: (value) => {
         opened = value
@@ -381,7 +440,7 @@ describe("sidebar promotion opening", () => {
     "rejects %s opening without changing history",
     async (reason) => {
       const env = environment({
-        loadReady: async () => false,
+        loadReady: async () => readiness(false),
         isManualReady: () => reason !== "not-ready",
         loadVisible: async () => reason !== "hidden",
       })
@@ -401,7 +460,10 @@ describe("sidebar promotion opening", () => {
 
   it("keeps manual visibility gated by environment readiness across readiness events", async () => {
     let complete = true
-    const env = environment({ loadReady: async () => false, isManualReady: () => complete })
+    const env = environment({
+      loadReady: async () => readiness(false),
+      isManualReady: () => complete,
+    })
     const session = new PromotionSession([promo], env.adapter)
     const stop = session.subscribe(() => undefined)
     await settle()

@@ -155,6 +155,10 @@ interest and where readers stop in its short setup path. The single
 and `user` when opened from the Claude Code Mod sidebar launcher. The origin is carried through the
 panel opening, including later clicks.
 
+The `launcher_dismissed` label records an explicit sidebar dismissal once per
+campaign per reporting installation, after the local store commits the
+retirement. Its origin is `user`. Count it separately from panel dismissal.
+
 Emit screen views only after the screen is visible, at most once for each
 screen per panel opening. Emit each action label at most once per opening.
 Count the primary action and Learn more only after their destination action
