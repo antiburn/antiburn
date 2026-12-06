@@ -283,6 +283,7 @@ export function MainWindowView({ sections }: { sections?: readonly MainWindowSec
             session={promotionSession}
             blocked={searchOpen}
             returnFocusTo={promotionLauncherRef}
+            fallbackFocusTo={settingsButtonRef}
           />
         }
         sidebar={(closeNavigation) => (

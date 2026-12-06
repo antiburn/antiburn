@@ -189,3 +189,28 @@ it("preserves button focus and presentation across unrelated host renders", asyn
   expect(document.activeElement).toBe(launcher)
   launcher.remove()
 })
+
+it("moves focus to Settings when retirement removes the open panel and launcher", async () => {
+  const session = new PromotionSession(catalog, env)
+  const launcher = document.createElement("button")
+  const settings = document.createElement("button")
+  document.body.append(launcher, settings)
+  try {
+    render(
+      <PromotionHost
+        session={session}
+        returnFocusTo={{ current: launcher }}
+        fallbackFocusTo={{ current: settings }}
+      />,
+    )
+    await act(async () => {})
+    act(() => session.openFromLauncher("claude-mod"))
+    screen.getByRole("button", { name: "Set up" }).focus()
+    await act(() => session.dismissFromLauncher("claude-mod", () => launcher.remove()))
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
+    expect(document.activeElement).toBe(settings)
+  } finally {
+    launcher.remove()
+    settings.remove()
+  }
+})

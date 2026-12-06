@@ -142,10 +142,24 @@ export class PromotionSession {
         }),
       ),
       keep(
-        this.environment.onVisible((visible) => {
+        this.environment.onVisible(async (visible) => {
           if (generation !== this.generation) return
-          visibleRevision += 1
+          const visibleVersion = ++visibleRevision
+          const readyVersion = readyRevision
           this.visible = visible
+          // Keep an existing panel in sync while the reveal refreshes eligibility.
+          this.sync(false)
+          if (!visible || this.automaticSelected || this.snapshot.selected) return
+          const ready = await this.environment.loadReady().catch(() => undefined)
+          if (
+            !ready ||
+            generation !== this.generation ||
+            visibleVersion !== visibleRevision ||
+            readyVersion !== readyRevision
+          )
+            return
+          readyRevision += 1
+          this.applyReadiness(ready)
           this.sync()
         }),
       ),
@@ -159,8 +173,9 @@ export class PromotionSession {
     ])
     if (generation !== this.generation) return
     if (ready && readyVersion === readyRevision) this.applyReadiness(ready)
-    if (visibleVersion === visibleRevision) this.visible = visible
-    this.sync()
+    const initialVisibility = visibleVersion === visibleRevision
+    if (initialVisibility) this.visible = visible
+    this.sync(initialVisibility)
   }
 
   private applyReadiness(readiness: PromotionReadiness): void {
@@ -190,10 +205,11 @@ export class PromotionSession {
     }
   }
 
-  private sync(): void {
+  private sync(allowAutomatic = true): void {
     const visible =
       this.visible && (this.snapshot.manual ? this.environment.isManualReady() : this.ready)
     if (
+      allowAutomatic &&
       !this.automaticSelected &&
       this.ready &&
       visible &&

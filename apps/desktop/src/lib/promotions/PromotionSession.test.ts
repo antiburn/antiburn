@@ -233,13 +233,29 @@ describe("PromotionSession", () => {
 
   it("waits for a fresh install result when the user returns to the foreground", async () => {
     let foreground = false
-    const env = environment({ isForeground: () => foreground })
+    let resolve!: (value: PromotionReadiness) => void
+    const loadReady = vi
+      .fn()
+      .mockResolvedValueOnce(readiness())
+      .mockReturnValueOnce(
+        new Promise<PromotionReadiness>((done) => {
+          resolve = done
+        }),
+      )
+    const env = environment({
+      isForeground: () => foreground,
+      loadVisible: async () => false,
+      loadReady,
+    })
     const session = new PromotionSession([{ ...promo, id: "claude-mod" }], env.adapter)
     const stop = session.subscribe(() => undefined)
     await settle()
     foreground = true
+    env.visible(true)
     expect(session.getSnapshot().selected).toBeNull()
-    env.status({ ...readiness(), claudeModInstalled: true })
+    expect(loadReady).toHaveBeenCalledTimes(2)
+    resolve({ ...readiness(), claudeModInstalled: true })
+    await settle()
     expect(session.getSnapshot().selected).toBeNull()
     env.status(readiness())
     expect(session.getSnapshot().selected?.id).toBe("claude-mod")
@@ -249,10 +265,14 @@ describe("PromotionSession", () => {
     let resolveReady!: (value: PromotionReadiness) => void
     let resolveVisible!: (value: boolean) => void
     const env = environment({
-      loadReady: () =>
-        new Promise((resolve) => {
-          resolveReady = resolve
-        }),
+      loadReady: vi
+        .fn()
+        .mockResolvedValue(readiness())
+        .mockReturnValueOnce(
+          new Promise((resolve) => {
+            resolveReady = resolve
+          }),
+        ),
       loadVisible: () =>
         new Promise((resolve) => {
           resolveVisible = resolve
@@ -268,6 +288,7 @@ describe("PromotionSession", () => {
     await settle()
     expect(session.getSnapshot().selected).toBeNull()
     env.visible(true)
+    await settle()
     expect(session.getSnapshot().selected).toEqual(promo)
     stop()
   })

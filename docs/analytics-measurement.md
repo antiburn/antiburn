@@ -150,13 +150,13 @@ The product question is whether the Claude Mod announcement earns deliberate
 interest and where readers stop in its short setup path. The single
 `antiburn.promotion_interaction` event uses `label` for one of
 `announcement_viewed`, `setup_viewed`, `primary_activated`,
-`learn_more_activated`, `command_copied`, or `dismissed`. Its `origin` is
+`learn_more_activated`, `command_copied`, `dismissed`, or `launcher_dismissed`. Its `origin` is
 `automatic` when the panel was opened by the post-onboarding announcement gate,
 and `user` when opened from the Claude Code Mod sidebar launcher. The origin is carried through the
 panel opening, including later clicks.
 
 The `launcher_dismissed` label records an explicit sidebar dismissal once per
-campaign per reporting installation, after the local store commits the
+promotion ID in the local profile, after the local store commits the
 retirement. Its origin is `user`. Count it separately from panel dismissal.
 
 Emit screen views only after the screen is visible, at most once for each
