@@ -853,6 +853,32 @@ mod tests {
     }
 
     #[test]
+    fn sessions_settings_windows_can_open_the_cloud_waitlist() {
+        let capability: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/sessions-waitlist.json")).unwrap();
+        assert_eq!(
+            capability["windows"],
+            serde_json::json!(["main", "settings"])
+        );
+        assert_eq!(
+            capability["permissions"],
+            serde_json::json!(["allow-open-cloud-waitlist"])
+        );
+        for source in [
+            include_str!("../tauri.conf.json"),
+            include_str!("../tauri.debug.conf.json"),
+        ] {
+            let config: serde_json::Value = serde_json::from_str(source).unwrap();
+            assert!(
+                config["app"]["security"]["capabilities"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&capability["identifier"])
+            );
+        }
+    }
+
+    #[test]
     fn retired_ssh_commands_have_no_registered_handlers_or_default_permissions() {
         let defaults = include_str!("../permissions/default.toml");
         let main = include_str!("../capabilities/main.json");
