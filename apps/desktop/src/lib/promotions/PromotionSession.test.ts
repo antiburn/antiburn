@@ -24,6 +24,7 @@ function readiness(
     seenPromotions,
     retiredPromotions: [],
     claudeModInstalled: false,
+    cloudEnabled: false,
   }
 }
 
@@ -176,6 +177,30 @@ describe("PromotionSession", () => {
     expect(session.getSnapshot().selected?.id).toBe("dummy")
     stop()
   })
+
+  it.each([true, false, null])(
+    "applies the build rule to automatic and direct promo opens (Cloud: %s)",
+    async (cloudEnabled) => {
+      const restricted = { ...promo, id: "another-campaign", local_only: true }
+      const env = environment({ loadReady: async () => ({ ...readiness(), cloudEnabled }) })
+      const session = new PromotionSession([restricted, promo], env.adapter)
+      session.select(restricted.id)
+      expect(session.getSnapshot().selected).toBeNull()
+
+      const stop = session.subscribe(() => undefined)
+      await settle()
+      const localBuild = cloudEnabled === false
+      expect(session.getSnapshot().selected).toBe(localBuild ? restricted : promo)
+      session.close()
+      session.open()
+      expect(session.getSnapshot().screen).toBe(localBuild ? "catalog" : "announcement")
+      session.select(promo.id)
+      session.select(restricted.id)
+      expect(session.getSnapshot().selected).toBe(localBuild ? restricted : promo)
+      expect(session.openFromLauncher(restricted.id)).toBe(localBuild)
+      stop()
+    },
+  )
   it("uses legacy history before readiness resolves", async () => {
     const env = environment({ restoreLegacySeen: () => ["example@1"] })
     const session = new PromotionSession([promo], env.adapter)

@@ -33,6 +33,7 @@ const env: PromotionEnvironment = {
     seenPromotions: [],
     retiredPromotions: [],
     claudeModInstalled: false,
+    cloudEnabled: false,
   }),
   loadVisible: async () => true,
   onReady: async () => () => undefined,

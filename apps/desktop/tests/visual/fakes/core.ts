@@ -608,6 +608,8 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
         automatic: manual && params.get("promoSession") !== "current" && delayElapsed,
         seenPromotions: JSON.parse(sessionStorage.getItem(promotionHistoryKey) ?? "[]"),
         retiredPromotions: JSON.parse(sessionStorage.getItem(retiredPromotionsKey) ?? "[]"),
+        cloudEnabled:
+          params.get("onboardingCloud") === "enabled" || hasUnifiedSettingsFixture(),
         claudeModInstalled: params.get("claudeModInstalled") === "true",
       }
     }

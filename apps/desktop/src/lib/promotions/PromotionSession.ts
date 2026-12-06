@@ -33,6 +33,8 @@ export interface PromotionEnvironment {
 }
 
 export interface PromotionSnapshot {
+  /** Campaigns available in this build, before applying each surface's rules. */
+  availableCatalog: readonly PromotionDefinition[]
   selected: PromotionDefinition | null
   screen: "announcement" | "setup" | "catalog"
   visible: boolean
@@ -47,6 +49,7 @@ export interface PromotionSnapshot {
 /** Own the panel lifecycle outside React. */
 export class PromotionSession {
   private snapshot: PromotionSnapshot = {
+    availableCatalog: [],
     selected: null,
     screen: "announcement",
     visible: false,
@@ -60,6 +63,7 @@ export class PromotionSession {
   private stops: (() => void)[] = []
   private generation = 0
   private ready = false
+  private cloudEnabled: boolean | null = null
   private claudeModInstalled = false
   private visible = false
   private automaticSelected = false
@@ -72,12 +76,13 @@ export class PromotionSession {
     reported: new Set(),
   }
 
-  readonly catalog: readonly PromotionDefinition[]
+  private readonly catalog: readonly PromotionDefinition[]
   private readonly environment: PromotionEnvironment
 
   constructor(catalog: readonly PromotionDefinition[], environment: PromotionEnvironment) {
     this.catalog = catalog
     this.environment = environment
+    this.snapshot.availableCatalog = catalog.filter((promo) => !promo.local_only)
   }
 
   getSnapshot = (): PromotionSnapshot => this.snapshot
@@ -161,6 +166,11 @@ export class PromotionSession {
   private applyReadiness(readiness: PromotionReadiness): void {
     this.ready = readiness.automatic
     this.claudeModInstalled = readiness.claudeModInstalled
+    // The desktop build capability stays fixed for this window.
+    const localBuildConfirmed = this.cloudEnabled === null && readiness.cloudEnabled === false
+    if (this.cloudEnabled === null && typeof readiness.cloudEnabled === "boolean") {
+      this.cloudEnabled = readiness.cloudEnabled
+    }
     for (const key of readiness.seenPromotions) this.seen.add(key)
     const previous = this.snapshot.retiredPromotions
     const retiredPromotions =
@@ -168,10 +178,15 @@ export class PromotionSession {
         ? previous
         : new Set([...(previous ?? []), ...readiness.retiredPromotions])
     if (
+      localBuildConfirmed ||
       readiness.manual !== this.snapshot.launcherReady ||
       previous?.size !== retiredPromotions?.size
     ) {
-      this.publish({ launcherReady: readiness.manual, retiredPromotions })
+      this.publish({
+        ...(localBuildConfirmed ? { availableCatalog: this.catalog } : {}),
+        launcherReady: readiness.manual,
+        retiredPromotions,
+      })
     }
   }
 
@@ -185,7 +200,7 @@ export class PromotionSession {
       this.environment.isForeground() &&
       !this.snapshot.selected
     ) {
-      const selected = this.catalog.find(
+      const selected = this.snapshot.availableCatalog.find(
         (promo) =>
           !promo.development_only &&
           this.canOffer(promo.id) &&
@@ -208,7 +223,7 @@ export class PromotionSession {
 
   /** Save before removing the card. The callback can move focus before the card unmounts. */
   dismissFromLauncher = async (id: string, beforeRemoval: () => void): Promise<void> => {
-    const promo = this.catalog.find(
+    const promo = this.snapshot.availableCatalog.find(
       (entry) => entry.id === id && entry.sidebar && !entry.development_only,
     )
     if (!promo || !this.canOffer(id) || !this.visible || !this.snapshot.launcherReady) return
@@ -291,20 +306,23 @@ export class PromotionSession {
   }
 
   open = (): void => {
-    if (!this.catalog.length) return
+    const { availableCatalog } = this.snapshot
+    if (!availableCatalog.length) return
     this.automaticSelected = true
-    const selected = this.catalog[0]!
+    const selected = availableCatalog[0]!
     this.beginOpening(selected, true)
     this.publish({
       selected,
-      screen: this.catalog.length > 1 ? "catalog" : "announcement",
+      screen: availableCatalog.length > 1 ? "catalog" : "announcement",
       manual: true,
       focusPanel: true,
     })
   }
 
   openFromLauncher = (id: string, animate = true): boolean => {
-    const selected = this.catalog.find((promo) => promo.id === id && !promo.development_only)
+    const selected = this.snapshot.availableCatalog.find(
+      (promo) => promo.id === id && !promo.development_only,
+    )
     if (
       !selected ||
       !this.canOffer(id) ||
@@ -337,7 +355,7 @@ export class PromotionSession {
   }
 
   select = (id: string): void => {
-    const selected = this.catalog.find((promo) => promo.id === id)
+    const selected = this.snapshot.availableCatalog.find((promo) => promo.id === id)
     if (selected) {
       this.beginOpening(selected, true)
       this.publish({ selected, screen: "announcement", manual: true, focusPanel: true })

@@ -17,6 +17,7 @@ const BROWSER_RETIRED_KEY = "antiburn.promotions.retired.v1"
 const unavailable: PromotionReadiness = {
   manual: false,
   automatic: false,
+  cloudEnabled: null,
   claudeModInstalled: false,
   seenPromotions: [],
   retiredPromotions: null,

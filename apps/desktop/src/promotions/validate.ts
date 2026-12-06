@@ -251,6 +251,7 @@ export function validatePromotionDefinition(value: unknown): PromotionDefinition
       "revision",
       "title",
       "development_only",
+      "local_only",
       "analytics",
       "sidebar",
       "screens",
@@ -266,6 +267,9 @@ export function validatePromotionDefinition(value: unknown): PromotionDefinition
   }
   if (root.development_only !== undefined && typeof root.development_only !== "boolean") {
     fail("development_only", "expected a boolean")
+  }
+  if (root.local_only !== undefined && typeof root.local_only !== "boolean") {
+    fail("local_only", "expected a boolean")
   }
 
   let analytics: PromotionDefinition["analytics"]
@@ -375,6 +379,7 @@ export function validatePromotionDefinition(value: unknown): PromotionDefinition
     revision: root.revision as number,
     title: text(root.title, "title"),
     ...(root.development_only === undefined ? {} : { development_only: root.development_only }),
+    ...(root.local_only === undefined ? {} : { local_only: root.local_only }),
     ...(analytics ? { analytics } : {}),
     ...(root.sidebar === undefined ? {} : { sidebar: parseSidebar(root.sidebar) }),
     screens: { announcement, ...(setup ? { setup } : {}) },

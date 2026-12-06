@@ -89,6 +89,7 @@ contain non-whitespace text. Content is plain text, not Markdown or HTML.
 | `revision`             | Required; positive safe integer. Together with `id`, identifies a seen announcement.                                             |
 | `title`                | Required; catalog title, separate from each screen's title.                                                                      |
 | `development_only`     | Optional boolean. Production builds exclude definitions marked `true`.                                                           |
+| `local_only`           | Optional boolean. `true` requires a desktop build without the `cloud` Cargo feature.                                             |
 | `analytics`            | Optional mapping containing only `campaign`; currently only `claude_mod` is registered. Omit it for no promotion events.         |
 | `sidebar`              | Optional sidebar mini panel. Requires `title`, `description`, and `audience`; see the sidebar schema below.                      |
 | `screens.announcement` | Required; requires `title` and `description`. Optional `eyebrow`, `media`, `features`, `primary_action`, and `secondary_action`. |
@@ -224,6 +225,13 @@ The automatic announcement skips Claude Mod when the local Claude Code plugin
 registry records an installation of `antiburn@antiburn`. The desktop checks
 the version 2 registry for the active Claude configuration directory
 (`CLAUDE_CONFIG_DIR` or `~/.claude`). The sidebar card can open the announcement until the user hides it.
+
+Set `local_only: true` at the top level of `promo.yaml` when a campaign should
+appear only in builds without Cloud support. The desktop uses the same build
+capability as `AppInfo.cloudEnabled` for the sidebar, automatic announcements,
+and manual catalog. A Cloud-enabled build excludes opted-in campaigns regardless
+of sign-in or sync settings. Claude Mod leaves the flag unset and is eligible in
+both build types.
 
 Local state belongs to the app profile:
 

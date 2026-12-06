@@ -33,7 +33,7 @@ export function PromotionLauncher({
     }),
   )
   const live = useSyncExternalStore(liveStore.subscribe, liveStore.getSnapshot)
-  const { launcherReady, retiredPromotions } = useSyncExternalStore(
+  const { availableCatalog, launcherReady, retiredPromotions } = useSyncExternalStore(
     session.subscribe,
     session.getSnapshot,
   )
@@ -46,7 +46,7 @@ export function PromotionLauncher({
       return agentStatus(count, meterForAgent(agent, live.meters)).found
     }),
   )
-  const promo = selectSidebarPromotion(session.catalog, detectedAgents, retiredPromotions)
+  const promo = selectSidebarPromotion(availableCatalog, detectedAgents, retiredPromotions)
   if (!launcherReady || !promo) return null
   const id = promo.id
   const pending = dismissals[id] === "pending"

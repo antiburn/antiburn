@@ -68,6 +68,7 @@ const environment = (): PromotionEnvironment => ({
     automatic: false,
     seenPromotions: ["claude-mod@1"],
     retiredPromotions: [],
+    cloudEnabled: false,
     claudeModInstalled: false,
   }),
   onReady: async () => () => {},
@@ -189,6 +190,30 @@ screens:
   })
 
 describe("YAML-driven sidebar selection", () => {
+  it.each([true, false])(
+    "filters opt-in cards for the desktop build (Cloud: %s)",
+    async (cloudEnabled) => {
+      detection.counts = [{ agent: "claude-code", sessions: 1, done: true }]
+      const general = generalPromo({ id: "z-general" })
+      const restricted = generalPromo({
+        local_only: true,
+        sidebar: { ...general.sidebar, title: "Local-only feature" },
+      })
+      const ready = await environment().loadReady()
+      const overrides = { loadReady: async () => ({ ...ready, cloudEnabled }) }
+      await mount([promo, restricted, general], overrides)
+      expect(screen.getByRole("button", { name: "Claude Mod, new" })).toBeVisible()
+      await act(async () =>
+        fireEvent.click(screen.getByRole("button", { name: "Hide Claude Mod promotion" })),
+      )
+      expect(
+        screen.getByRole("button", {
+          name: cloudEnabled ? "A different feature" : "Local-only feature",
+        }),
+      ).toBeVisible()
+    },
+  )
+
   it("waits for retirement history before showing a card", async () => {
     let resolve!: (value: Awaited<ReturnType<PromotionEnvironment["loadReady"]>>) => void
     const { loadReady } = environment()
@@ -328,7 +353,11 @@ describe("YAML-driven sidebar selection", () => {
     const { session } = await mount([low, high, tie])
     fireEvent.click(screen.getByRole("button", { name: "Tie winner" }))
     expect(session.getSnapshot().selected?.id).toBe("a-high")
-    expect(session.catalog.map((entry) => entry.id)).toEqual(["low", "z-high", "a-high"])
+    expect(session.getSnapshot().availableCatalog.map((entry) => entry.id)).toEqual([
+      "low",
+      "z-high",
+      "a-high",
+    ])
   })
 
   it("ignores high-priority promos without matching audiences, sidebar content, or production status", async () => {

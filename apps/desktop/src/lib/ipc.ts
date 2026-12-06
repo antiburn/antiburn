@@ -318,6 +318,7 @@ export interface PromotionReadiness {
   automatic: boolean
   seenPromotions: readonly string[]
   retiredPromotions: readonly string[] | null
+  cloudEnabled: boolean | null
   claudeModInstalled: boolean
 }
 
@@ -328,6 +329,7 @@ export async function getPromotionReadiness(): Promise<PromotionReadiness> {
       automatic: true,
       seenPromotions: [],
       retiredPromotions: [],
+      cloudEnabled: false,
       claudeModInstalled: false,
     }
   }

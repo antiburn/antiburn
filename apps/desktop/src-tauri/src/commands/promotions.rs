@@ -19,6 +19,7 @@ use crate::store::{PromotionReadiness, Store};
 pub struct PromotionStatus {
     #[serde(flatten)]
     readiness: PromotionReadiness,
+    cloud_enabled: bool,
     claude_mod_installed: bool,
 }
 
@@ -43,6 +44,7 @@ pub async fn get_promotion_readiness(app: tauri::AppHandle) -> CommandResult<Pro
             );
         Ok(PromotionStatus {
             readiness,
+            cloud_enabled: cfg!(feature = "cloud"),
             claude_mod_installed,
         })
     })

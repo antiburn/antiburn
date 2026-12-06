@@ -9,6 +9,7 @@ const readiness = (manual: boolean, automatic: boolean): PromotionReadiness => (
   seenPromotions: [],
   retiredPromotions: [],
   claudeModInstalled: false,
+  cloudEnabled: false,
 })
 
 const native = vi.hoisted(() => ({
@@ -65,6 +66,7 @@ describe("promotion environment", () => {
     expect(await env.loadReady()).toEqual({
       ...readiness(false, false),
       retiredPromotions: null,
+      cloudEnabled: null,
     })
     expect(env.isManualReady()).toBe(false)
   })
@@ -80,7 +82,11 @@ describe("promotion environment", () => {
     native.readiness.mockResolvedValue(readiness(false, false))
     expect(await env.loadReady()).toEqual(readiness(false, false))
     resolve(readiness(true, true))
-    expect(await old).toEqual({ ...readiness(false, false), retiredPromotions: null })
+    expect(await old).toEqual({
+      ...readiness(false, false),
+      retiredPromotions: null,
+      cloudEnabled: null,
+    })
     expect(env.isManualReady()).toBe(false)
   })
   it("does not publish a superseded subscription response over a newer initial load", async () => {

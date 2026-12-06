@@ -515,6 +515,21 @@ test("a failed seen write survives reload without repeating the announcement", a
   await expect(panel).toHaveCount(0)
 })
 
+for (const build of ["local-only", "Cloud-enabled"] as const) {
+  test(`the ${build} build can show both Claude Mod surfaces`, async ({ page }) => {
+    const eligible = "/tests/visual/?surface=main&state=populated&onboarding=complete"
+    await page.goto(
+      build === "Cloud-enabled" ? `${eligible}&onboardingCloud=enabled` : eligible,
+    )
+    await page.bringToFront()
+    await expect(page.locator('[data-promotion-id="claude-mod"]')).toBeVisible()
+    await page.getByRole("button", { name: "Close promotion" }).click()
+    await expect(
+      page.getByRole("button", { name: "Claude Mod, new", exact: true }),
+    ).toBeVisible()
+  })
+}
+
 for (const input of ["pointer", "keyboard"] as const) {
   test(`mini promo dismissal works with ${input} and survives reload`, async ({
     browserName,
