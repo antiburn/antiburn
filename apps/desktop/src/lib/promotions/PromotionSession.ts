@@ -20,7 +20,8 @@ export const PROMOTION_LAUNCHER_OPENED_KEY = "antiburn.promotions.launcher-opene
 /** Load initial readiness, then deliver updates on focus or onboarding changes. */
 export interface PromotionEnvironment {
   isManualReady(): boolean
-  loadReady(): Promise<PromotionReadiness>
+  /** Return undefined when a newer request supersedes this read. */
+  loadReady(): Promise<PromotionReadiness | undefined>
   onReady(listener: (ready: PromotionReadiness) => void): Promise<() => void>
   loadVisible(): Promise<boolean>
   onVisible(listener: (visible: boolean) => void): Promise<() => void>

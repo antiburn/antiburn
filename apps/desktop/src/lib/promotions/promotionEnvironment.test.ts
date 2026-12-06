@@ -82,12 +82,40 @@ describe("promotion environment", () => {
     native.readiness.mockResolvedValue(readiness(false, false))
     expect(await env.loadReady()).toEqual(readiness(false, false))
     resolve(readiness(true, true))
-    expect(await old).toEqual({
-      ...readiness(false, false),
-      retiredPromotions: null,
-      cloudEnabled: null,
-    })
+    expect(await old).toBeUndefined()
     expect(env.isManualReady()).toBe(false)
+  })
+  it("keeps current readiness when a focus refresh supersedes an in-flight load", async () => {
+    const { promotionEnvironment: env } = await import("./promotionEnvironment")
+    await env.loadReady()
+    const listener = vi.fn()
+    const stop = await env.onReady(listener)
+    let oldResult!: (value: PromotionReadiness) => void
+    let focusResult!: (value: PromotionReadiness) => void
+    native.readiness
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          oldResult = resolve
+        }),
+      )
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          focusResult = resolve
+        }),
+      )
+
+    const old = env.loadReady()
+    window.dispatchEvent(new Event("focus"))
+    oldResult(readiness(false, false))
+    expect(await old).toBeUndefined()
+    expect(env.isManualReady()).toBe(true)
+    expect(listener).not.toHaveBeenCalled()
+
+    focusResult(readiness(true, true))
+    await vi.waitFor(() =>
+      expect(listener).toHaveBeenCalledExactlyOnceWith(readiness(true, true)),
+    )
+    stop()
   })
   it("does not publish a superseded subscription response over a newer initial load", async () => {
     let resolve!: (value: PromotionReadiness) => void

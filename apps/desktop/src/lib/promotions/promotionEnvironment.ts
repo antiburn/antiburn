@@ -107,7 +107,7 @@ async function refreshReadiness() {
 
 export const promotionEnvironment: PromotionEnvironment = {
   isManualReady: () => manualReady,
-  loadReady: async () => (await refreshReadiness()) ?? unavailable,
+  loadReady: refreshReadiness,
   onReady: async (listener) => {
     let active = true
     let refresh = 0

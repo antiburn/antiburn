@@ -61,7 +61,7 @@ const claude = (fields: Partial<LiveUsageMeterPayload>): LiveUsageMeterPayload =
   shown: true,
   ...fields,
 })
-const environment = (): PromotionEnvironment => ({
+const environment = () => ({
   isManualReady: () => true,
   loadReady: async () => ({
     manual: true,
