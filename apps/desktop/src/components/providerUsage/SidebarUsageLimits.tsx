@@ -225,7 +225,7 @@ function SidebarUsageLimits({
   const accounts = live ? usageCandidates(live) : []
   const names = useAccountNames(accounts)
   return (
-    <div className="min-w-0 py-2" ref={initialize}>
+    <div className="sidebar-usage-limits min-w-0 py-2" ref={initialize}>
       {pins.length === 0 && (
         <button
           type="button"

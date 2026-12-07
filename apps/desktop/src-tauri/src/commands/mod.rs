@@ -45,6 +45,7 @@ use crate::dto::{
 };
 pub(crate) mod local_usage;
 pub(crate) mod memories;
+pub(crate) mod promotions;
 pub(crate) mod quota;
 #[cfg(test)]
 mod reader_routing_tests;
@@ -389,25 +390,6 @@ pub async fn get_settings(app: tauri::AppHandle) -> CommandResult<AppSettings> {
 pub async fn get_onboarding_state(app: tauri::AppHandle) -> CommandResult<OnboardingState> {
     let store = app.state::<Store>().inner().clone();
     run_blocking(move || store.onboarding_state().map_err(fail)).await
-}
-
-#[tauri::command]
-pub async fn get_promotion_readiness(
-    app: tauri::AppHandle,
-) -> CommandResult<crate::store::PromotionReadiness> {
-    let store = app.state::<Store>().inner().clone();
-    let later_session = app
-        .state::<crate::onboarding_window::OnboardingWindowState>()
-        .promotion_later_session();
-    run_blocking(move || {
-        store
-            .promotion_readiness(
-                later_session,
-                time::OffsetDateTime::now_utc().unix_timestamp(),
-            )
-            .map_err(fail)
-    })
-    .await
 }
 
 /// Save local onboarding progress off the runtime thread. Leaving Cloud setup

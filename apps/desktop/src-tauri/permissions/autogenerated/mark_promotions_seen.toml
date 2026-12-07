@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-mark-promotions-seen"
+description = "Enables the mark_promotions_seen command without any pre-configured scope."
+commands.allow = ["mark_promotions_seen"]
+
+[[permission]]
+identifier = "deny-mark-promotions-seen"
+description = "Denies the mark_promotions_seen command without any pre-configured scope."
+commands.deny = ["mark_promotions_seen"]

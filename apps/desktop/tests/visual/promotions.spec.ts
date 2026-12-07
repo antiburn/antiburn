@@ -1,19 +1,6 @@
 import { expect, test } from "@playwright/test"
 
-test.beforeEach(async ({ page }) => {
-  await page.addInitScript(() => {
-    if (new URLSearchParams(location.search).has("promoSeen")) {
-      localStorage.setItem("antiburn.promotions.seen.v1", '["claude-mod@1"]')
-    } else localStorage.removeItem("antiburn.promotions.seen.v1")
-    const age = new URLSearchParams(location.search).get("promoAge")
-    if (age === null) localStorage.removeItem("antiburn.promotions.ftue.v1")
-    else
-      localStorage.setItem(
-        "antiburn.promotions.ftue.v1",
-        JSON.stringify({ completedAt: Date.now() - Number(age) }),
-      )
-  })
-})
+const fixtureHistoryKey = "antiburn.fixture.native-promotion-history"
 
 for (const theme of ["light", "dark"] as const) {
   test(`${theme}: automatic promo, fixed frame, no scrolling and cover media`, async ({
@@ -151,8 +138,9 @@ test("reduced motion and failed animation retain a full-bleed accessible poster"
 }) => {
   await page.emulateMedia({ reducedMotion: "reduce", colorScheme: "dark" })
   await page.goto(
-    "/tests/visual/?surface=main&theme=dark&scale=100&state=populated&onboarding=complete",
+    "/tests/visual/?surface=main&theme=dark&scale=100&state=populated&onboarding=complete&promoAge=0",
   )
+  await page.getByRole("button", { name: "Claude Mod, new", exact: true }).press("Enter")
   const media = page.locator(".promotion-media")
   const before = await media.boundingBox()
   await expect(media).toHaveAttribute("role", "img")
@@ -188,7 +176,7 @@ test("new users wait 24 hours after onboarding before automatic display", async 
   await expect(page.getByRole("button", { name: "Settings", exact: true })).toBeEnabled()
   await expect(page.locator(".promotion-panel")).toHaveCount(0)
   expect(
-    await page.evaluate(() => localStorage.getItem("antiburn.promotions.seen.v1")),
+    await page.evaluate((key) => sessionStorage.getItem(key), fixtureHistoryKey),
   ).toBeNull()
   await page.goto(
     "/tests/visual/?surface=main&theme=dark&state=populated&onboarding=complete&promoAge=86400000",
@@ -219,7 +207,7 @@ test("incomplete native onboarding keeps Sessions usable without displaying or m
   )
   await expect(page.locator(".promotion-panel")).toHaveCount(0)
   expect(
-    await page.evaluate(() => localStorage.getItem("antiburn.promotions.seen.v1")),
+    await page.evaluate((key) => sessionStorage.getItem(key), fixtureHistoryKey),
   ).toBeNull()
 })
 
@@ -377,7 +365,8 @@ for (const theme of ["light", "dark"] as const) {
         .locator(".promotion-launcher-badge")
         .evaluate((node) => node.scrollWidth <= node.clientWidth),
     ).toBe(true)
-    const restSurface = await launcher.evaluate((node) => {
+    const card = page.locator(".promotion-launcher")
+    const restSurface = await card.evaluate((node) => {
       const style = getComputedStyle(node)
       return { fill: style.backgroundColor, edge: style.boxShadow }
     })
@@ -390,10 +379,10 @@ for (const theme of ["light", "dark"] as const) {
       )
     await launcher.hover()
     if (theme === "light") {
-      await expect(launcher).not.toHaveCSS("background-color", restSurface.fill)
-      await expect(launcher).not.toHaveCSS("box-shadow", restSurface.edge)
+      await expect(card).not.toHaveCSS("background-color", restSurface.fill)
+      await expect(card).not.toHaveCSS("box-shadow", restSurface.edge)
     }
-    await expect(launcher).not.toHaveCSS("background-color", "rgba(0, 0, 0, 0)")
+    await expect(card).not.toHaveCSS("background-color", "rgba(0, 0, 0, 0)")
     await page.screenshot({ path: testInfo.outputPath(`${theme}-launcher-new.png`) })
     await launcher.focus()
     await page.keyboard.press("Enter")
@@ -432,7 +421,7 @@ for (const theme of ["light", "dark"] as const) {
   })
 }
 
-test("automatic viewing retains NEW and incomplete onboarding blocks manual opening", async ({
+test("automatic viewing retains NEW and incomplete onboarding hides the launcher", async ({
   page,
 }) => {
   await page.goto("/tests/visual/?surface=main&state=populated&onboarding=complete")
@@ -448,13 +437,214 @@ test("automatic viewing retains NEW and incomplete onboarding blocks manual open
   await page.goto("/tests/visual/?surface=main&state=populated&onboarding=firstRun")
   await expect(page.locator(".main-window")).toBeVisible()
   const launcher = page.getByRole("button", { name: "Claude Mod, new", exact: true })
-  await expect(launcher).toBeVisible()
-  await launcher.click()
+  await expect(launcher).toHaveCount(0)
+  await expect(page.getByRole("button", { name: "Hide Claude Mod promotion" })).toHaveCount(0)
   await expect(panel).toBeHidden()
   expect(
     await page.evaluate(() => localStorage.getItem("antiburn.promotions.launcher-opened.v1")),
   ).toBeNull()
+  expect(await page.evaluate((key) => sessionStorage.getItem(key), fixtureHistoryKey)).toBe(
+    '["claude-mod@1"]',
+  )
+})
+
+test("an automatic announcement stays closed after reload without WebView seen history", async ({
+  page,
+}) => {
+  await page.goto("/tests/visual/?surface=main&state=populated&onboarding=complete")
+  const panel = page.locator(".promotion-panel")
+  await expect(panel).toBeVisible()
+  await page.getByRole("button", { name: "Close promotion" }).click()
+  await expect
+    .poll(() => page.evaluate((key) => sessionStorage.getItem(key), fixtureHistoryKey))
+    .toBe('["claude-mod@1"]')
+  await page.evaluate(() => localStorage.clear())
+  await page.reload()
+  const launcher = page.getByRole("button", { name: "Claude Mod, new", exact: true })
+  await expect(launcher).toBeVisible()
+  await expect(panel).toBeHidden()
+  await launcher.click()
+  await expect(panel).toBeVisible()
+})
+
+test("an installed Claude plugin skips automatic display but keeps the sidebar card", async ({
+  page,
+}) => {
+  await page.goto(
+    "/tests/visual/?surface=main&state=populated&onboarding=complete&claudeModInstalled=true",
+  )
+  const panel = page.locator(".promotion-panel")
+  const launcher = page.getByRole("button", { name: "Claude Mod, new", exact: true })
+  await expect(launcher).toBeVisible()
+  await expect(panel).toBeHidden()
   expect(
-    await page.evaluate(() => localStorage.getItem("antiburn.promotions.seen.v1")),
+    await page.evaluate((key) => sessionStorage.getItem(key), fixtureHistoryKey),
   ).toBeNull()
+  await launcher.click()
+  await expect(panel).toBeVisible()
+})
+
+test("a failed seen write survives reload without repeating the announcement", async ({
+  page,
+}) => {
+  const eligible = "/tests/visual/?surface=main&state=populated&onboarding=complete"
+  const pendingKey = "antiburn.promotions.pending-seen.v1"
+  const panel = page.locator('[data-promotion-id="claude-mod"]')
+  await page.goto(`${eligible}&promoSeenWrite=fail`)
+  await expect(page.locator(".main-window")).toBeVisible({ timeout: 20_000 })
+  await page.bringToFront()
+  await expect(panel).toBeVisible()
+  await expect
+    .poll(() => page.evaluate((key) => localStorage.getItem(key), pendingKey))
+    .toBe('["claude-mod@1"]')
+  expect(
+    await page.evaluate((key) => sessionStorage.getItem(key), fixtureHistoryKey),
+  ).toBeNull()
+  await page.getByRole("button", { name: "Close promotion" }).click()
+
+  await page.goto(eligible)
+  await expect(page.locator(".main-window")).toBeVisible({ timeout: 20_000 })
+  await page.bringToFront()
+  await expect(page.getByRole("button", { name: "Claude Mod, new", exact: true })).toBeVisible()
+  await expect
+    .poll(() => page.evaluate((key) => sessionStorage.getItem(key), fixtureHistoryKey))
+    .toBe('["claude-mod@1"]')
+  await expect
+    .poll(() => page.evaluate((key) => localStorage.getItem(key), pendingKey))
+    .toBeNull()
+  await expect(panel).toHaveCount(0)
+})
+
+for (const build of ["local-only", "Cloud-enabled"] as const) {
+  test(`the ${build} build can show both Claude Mod surfaces`, async ({ page }) => {
+    const eligible = "/tests/visual/?surface=main&state=populated&onboarding=complete"
+    await page.goto(
+      build === "Cloud-enabled" ? `${eligible}&onboardingCloud=enabled` : eligible,
+    )
+    await page.bringToFront()
+    await expect(page.locator('[data-promotion-id="claude-mod"]')).toBeVisible()
+    await page.getByRole("button", { name: "Close promotion" }).click()
+    await expect(
+      page.getByRole("button", { name: "Claude Mod, new", exact: true }),
+    ).toBeVisible()
+  })
+}
+
+for (const input of ["pointer", "keyboard"] as const) {
+  test(`mini promo dismissal works with ${input} and survives reload`, async ({
+    browserName,
+    page,
+  }) => {
+    await page.setViewportSize({ width: 850, height: 640 })
+    await page.goto(
+      `/tests/visual/?surface=main&state=populated&onboarding=complete&${input === "pointer" ? "theme=dark&claudeModInstalled=true" : "theme=light&promoAge=0"}`,
+    )
+    const launcher = page.getByRole("button", { name: "Claude Mod, new", exact: true })
+    const hide = page.getByRole("button", { name: "Hide Claude Mod promotion", exact: true })
+    const settings = page.getByRole("button", { name: "Settings", exact: true })
+    await expect(launcher).toBeVisible()
+    await expect(hide).toHaveCSS("opacity", "0")
+    if (input === "pointer") {
+      const original = await launcher.boundingBox()
+      await launcher.hover()
+      await expect(hide).toHaveCSS("opacity", "1")
+      await hide.hover()
+      await expect(hide).toHaveCSS("opacity", "1")
+      expect(await launcher.boundingBox()).toEqual(original)
+      const target = await hide.boundingBox()
+      expect(target).toMatchObject({ width: 40, height: 40 })
+      const centerX = target!.x + target!.width / 2
+      expect(target!.y + 1).toBeLessThan(original!.y)
+      await settings.hover()
+      await expect(hide).toHaveCSS("opacity", "0")
+      await page.mouse.move(centerX, target!.y + 1)
+      await expect(hide).toHaveCSS("opacity", "1")
+      const glyph = await hide.locator("svg").boundingBox()
+      const usage = await page
+        .locator(".sidebar-usage-limits [data-usage-limits-trigger]")
+        .first()
+        .boundingBox()
+      expect(target!.y + 0.1).toBeGreaterThanOrEqual(usage!.y + usage!.height)
+      const headerCenters = await launcher
+        .locator(
+          ".promotion-launcher-header > span:not(:first-child), .promotion-launcher-header img:visible",
+        )
+        .evaluateAll((nodes) =>
+          nodes.map((node) => {
+            const rect = node.getBoundingClientRect()
+            return rect.y + rect.height / 2
+          }),
+        )
+      expect(headerCenters).toHaveLength(3)
+      for (const center of headerCenters)
+        expect(center).toBeCloseTo(glyph!.y + glyph!.height / 2, 1)
+      const rows = await launcher.evaluate((button) => {
+        const [header, description] = Array.from(button.children, (child) =>
+          child.getBoundingClientRect(),
+        )
+        const { lineHeight } = getComputedStyle(button)
+        return {
+          headerHeight: header!.height,
+          lineHeight: parseFloat(lineHeight),
+          headerWidth: header!.width,
+          descriptionWidth: description!.width,
+          descriptionTop: description!.y,
+          descriptionHeight: description!.height,
+          descriptionLineHeight: parseFloat(getComputedStyle(button.children[1]!).lineHeight),
+        }
+      })
+      expect(rows.headerHeight).toBeCloseTo(rows.lineHeight, 1)
+      expect(rows.descriptionWidth).toBe(rows.headerWidth)
+      expect(target!.y + target!.height).toBeCloseTo(rows.descriptionTop, 1)
+      expect(rows.descriptionHeight).toBeLessThan(rows.descriptionLineHeight * 2.5)
+      const copyHits = await launcher
+        .locator(".promotion-launcher-description")
+        .evaluate((copy) => {
+          const range = document.createRange()
+          range.selectNodeContents(copy)
+          return Array.from(range.getClientRects()).map(
+            (rect) =>
+              document
+                .elementFromPoint(rect.right - 1, rect.y + rect.height / 2)
+                ?.closest("button") === copy.closest("button"),
+          )
+        })
+      expect(copyHits.length).toBeGreaterThan(0)
+      expect(copyHits).not.toContain(false)
+      await page.mouse.click(centerX, target!.y + target!.height / 2)
+    } else {
+      await launcher.focus()
+      await page.keyboard.press(
+        browserName === "webkit" && process.platform === "darwin" ? "Alt+Tab" : "Tab",
+      )
+      await expect(hide).toBeFocused()
+      await expect(hide).toHaveCSS("opacity", "1")
+      await page.keyboard.press("Enter")
+      await expect(settings).toBeFocused()
+    }
+    await expect(launcher).toHaveCount(0)
+    await expect(page.locator(".promotion-panel")).toHaveCount(0)
+    await page.goto("/tests/visual/?surface=main&state=populated&onboarding=complete")
+    await expect(settings).toBeVisible()
+    await expect(launcher).toHaveCount(0)
+    await expect(page.locator(".promotion-panel")).toHaveCount(0)
+    expect(
+      await page.evaluate(() => sessionStorage.getItem("antiburn.fixture.retired-promotions")),
+    ).toBe('["claude-mod"]')
+  })
+}
+
+test.describe("mini promo dismissal without hover", () => {
+  test.use({ hasTouch: true, isMobile: true })
+
+  test("keeps the dismiss button visible at rest", async ({ page }) => {
+    await page.goto(
+      "/tests/visual/?surface=main&state=populated&onboarding=complete&promoAge=0",
+    )
+    const hide = page.getByRole("button", { name: "Hide Claude Mod promotion", exact: true })
+    expect(await page.evaluate(() => matchMedia("(hover: none)").matches)).toBe(true)
+    await expect(hide).toHaveCSS("opacity", "1")
+    await hide.tap()
+    await expect(hide).toHaveCount(0)
+  })
 })

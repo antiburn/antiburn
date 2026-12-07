@@ -2064,6 +2064,7 @@ fn promotion_views_do_not_extend_user_activity() {
         PromotionAction::LearnMoreActivated,
         PromotionAction::CommandCopied,
         PromotionAction::Dismissed,
+        PromotionAction::LauncherDismissed,
     ] {
         let (name, facts) = Interaction::PromotionUsed {
             campaign: PromotionCampaign::ClaudeMod,
@@ -2090,6 +2091,7 @@ fn promotion_interactions_resolve_only_closed_actions_and_origins() {
         (PromotionAction::LearnMoreActivated, "learn_more_activated"),
         (PromotionAction::CommandCopied, "command_copied"),
         (PromotionAction::Dismissed, "dismissed"),
+        (PromotionAction::LauncherDismissed, "launcher_dismissed"),
     ];
 
     for (action, label) in cases {

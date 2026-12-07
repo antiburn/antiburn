@@ -98,7 +98,7 @@ for (const theme of ["light", "dark"] as const) {
     test(`empty usage ${usage} approval capture in ${theme}`, async ({ page }) => {
       await page.emulateMedia({ colorScheme: theme, reducedMotion: "reduce" })
       await page.addInitScript(() =>
-        localStorage.setItem("antiburn.promotions.seen.v1", '["claude-mod@1"]'),
+        sessionStorage.setItem("antiburn.fixture.native-promotion-history", '["claude-mod@1"]'),
       )
       await page.goto(`/tests/visual/?surface=main&state=empty&theme=${theme}&usage=${usage}`)
       const trigger = page.getByRole("button", { name: "Pin usage limits" })

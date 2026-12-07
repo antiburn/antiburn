@@ -1,3 +1,7 @@
+.sidebar-usage-limits:has(+ .promotion-launcher) {
+  padding-block-end: var(--space-md);
+}
+
 .sidebar-pin-usage-label {
   max-inline-size: 0;
   overflow: hidden;

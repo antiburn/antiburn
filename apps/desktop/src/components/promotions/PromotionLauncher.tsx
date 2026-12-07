@@ -1,4 +1,4 @@
-import { ArrowRight, Megaphone } from "lucide-react"
+import { ArrowRight, Megaphone, X } from "lucide-react"
 import { useState, useSyncExternalStore, type Ref } from "react"
 import { renderAgentIcon } from "../../lib/agentIcon"
 import { createExternalStore } from "../../lib/externalStore"
@@ -12,13 +12,16 @@ import {
   subscribeAgentSessionCounts,
 } from "../../views/main-window/overview/stepSettings/agentSessionCounts"
 
+/** Render the eligible card and keep focus in the sidebar after retirement. */
 export function PromotionLauncher({
   session,
   onOpen,
+  onDismissFocus,
   buttonRef,
 }: {
   session: PromotionSession
   onOpen: () => void
+  onDismissFocus?: () => void
   buttonRef?: Ref<HTMLButtonElement>
 }) {
   const counts = useSyncExternalStore(subscribeAgentSessionCounts, agentSessionCounts)
@@ -30,56 +33,92 @@ export function PromotionLauncher({
     }),
   )
   const live = useSyncExternalStore(liveStore.subscribe, liveStore.getSnapshot)
-  useSyncExternalStore(session.subscribe, session.getSnapshot)
+  const { availableCatalog, launcherReady, retiredPromotions } = useSyncExternalStore(
+    session.subscribe,
+    session.getSnapshot,
+  )
+  const [dismissals, setDismissals] = useState<
+    Record<string, "pending" | "failed" | undefined>
+  >({})
   const detectedAgents = new Set(
     AGENT_SLUGS.filter((agent) => {
       const count = counts.find((entry) => entry.agent === agent)?.sessions ?? 0
       return agentStatus(count, meterForAgent(agent, live.meters)).found
     }),
   )
-  const promo = selectSidebarPromotion(session.catalog, detectedAgents)
-  if (!promo) return null
+  const promo = selectSidebarPromotion(availableCatalog, detectedAgents, retiredPromotions)
+  if (!launcherReady || !promo) return null
+  const id = promo.id
+  const pending = dismissals[id] === "pending"
   const { sidebar } = promo
+  async function dismiss(button: HTMLButtonElement) {
+    if (pending) return
+    setDismissals((states) => ({ ...states, [id]: "pending" }))
+    try {
+      await session.dismissFromLauncher(id, () => {
+        if (document.activeElement === button) onDismissFocus?.()
+      })
+      setDismissals((states) => ({ ...states, [id]: undefined }))
+    } catch {
+      setDismissals((states) => ({ ...states, [id]: "failed" }))
+    }
+  }
   return (
-    <button
-      ref={buttonRef}
-      type="button"
-      className="promotion-launcher flex w-full flex-col gap-1 rounded-popover p-3 text-left text-label"
-      aria-label={[sidebar.title, sidebar.badge?.toLowerCase()].filter(Boolean).join(", ")}
-      aria-haspopup="dialog"
-      onClick={(event) => {
-        if (session.openFromLauncher(promo.id, event.detail > 0)) onOpen()
-      }}
-    >
-      <span className="flex w-full items-center gap-2 type-body">
-        <span aria-hidden="true" className="shrink-0">
-          {sidebar.icon === "megaphone" ? (
-            <Megaphone size={14} className="text-label-secondary" />
-          ) : (
-            renderAgentIcon(sidebar.icon, 14)
+    <div key={id} className="promotion-launcher relative w-full rounded-popover type-body">
+      <button
+        ref={buttonRef}
+        type="button"
+        className="flex w-full flex-col gap-1 rounded-popover p-(--promotion-launcher-padding) text-left text-label"
+        aria-label={[sidebar.title, sidebar.badge?.toLowerCase()].filter(Boolean).join(", ")}
+        aria-haspopup="dialog"
+        onClick={(event) => {
+          if (session.openFromLauncher(promo.id, event.detail > 0)) onOpen()
+        }}
+      >
+        <span className="promotion-launcher-header flex w-full flex-wrap items-center gap-x-2 gap-y-1">
+          <span aria-hidden="true" className="flex shrink-0">
+            {sidebar.icon === "megaphone" ? (
+              <Megaphone size={14} className="text-label-secondary" />
+            ) : (
+              renderAgentIcon(sidebar.icon, 14)
+            )}
+          </span>
+          <span className="min-w-0 break-words font-medium">{sidebar.title}</span>
+          {sidebar.badge && (
+            <span
+              className="promotion-launcher-badge shrink-0 rounded-control bg-surface-secondary px-1 type-caption font-medium text-label-secondary"
+              aria-hidden="true"
+            >
+              {sidebar.badge}
+            </span>
           )}
         </span>
-        <span className="min-w-0 font-medium">{sidebar.title}</span>
-        {sidebar.badge && (
-          <span
-            className="promotion-launcher-badge shrink-0 rounded-control bg-surface-secondary px-1 type-caption font-medium text-label-secondary"
-            aria-hidden="true"
-          >
-            {sidebar.badge}
-          </span>
-        )}
-      </span>
-      <span className="type-caption text-label-secondary">
-        {sidebar.description}
-        {sidebar.link_label && (
-          <>
-            {" "}
-            <span className="inline-flex items-center gap-1 whitespace-nowrap font-medium text-label-secondary">
-              {sidebar.link_label} <ArrowRight size={12} aria-hidden="true" />
-            </span>
-          </>
-        )}
-      </span>
-    </button>
+        <span className="promotion-launcher-description w-full type-caption text-label-secondary">
+          {sidebar.description}
+          {sidebar.link_label && (
+            <>
+              {" "}
+              <span className="inline-flex items-center gap-1 whitespace-nowrap font-medium text-label-secondary">
+                {sidebar.link_label} <ArrowRight size={12} aria-hidden="true" />
+              </span>
+            </>
+          )}
+        </span>
+      </button>
+      <button
+        type="button"
+        className="promotion-launcher-dismiss absolute end-0 grid place-items-center rounded-control text-label-secondary hover:text-label focus-visible:text-label"
+        aria-label={`Hide ${sidebar.title} promotion`}
+        aria-disabled={pending}
+        onClick={(event) => void dismiss(event.currentTarget)}
+      >
+        <X size={14} aria-hidden="true" />
+      </button>
+      {dismissals[id] === "failed" && (
+        <p role="status" className="px-3 pb-3 type-caption text-label-secondary">
+          Could not hide this promotion. Try again.
+        </p>
+      )}
+    </div>
   )
 }

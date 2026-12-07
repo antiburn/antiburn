@@ -21,6 +21,8 @@
     "allow-agent-session-locations",
     "allow-app-info",
     "allow-get-promotion-readiness",
+    "allow-mark-promotions-seen",
+    "allow-retire-promotion",
     "allow-cancel-checks-report",
     "allow-apply-prepared-burn-check-operation",
     "allow-cancel-scan",

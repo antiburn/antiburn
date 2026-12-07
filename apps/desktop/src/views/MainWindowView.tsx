@@ -56,6 +56,7 @@ export function MainWindowView({ sections }: { sections?: readonly MainWindowSec
     () => new PromotionSession(promotionCatalog, promotionEnvironment),
   )
   const promotionLauncherRef = useRef<HTMLButtonElement>(null)
+  const settingsButtonRef = useRef<HTMLButtonElement>(null)
   const [searchOpen, setSearchOpen] = useState(false)
   const [settingsError, setSettingsError] = useState(false)
   async function openSettings(...target: Parameters<typeof openSettingsWindow>): Promise<void> {
@@ -282,6 +283,7 @@ export function MainWindowView({ sections }: { sections?: readonly MainWindowSec
             session={promotionSession}
             blocked={searchOpen}
             returnFocusTo={promotionLauncherRef}
+            fallbackFocusTo={settingsButtonRef}
           />
         }
         sidebar={(closeNavigation) => (
@@ -305,6 +307,9 @@ export function MainWindowView({ sections }: { sections?: readonly MainWindowSec
                   <PromotionLauncher
                     session={promotionSession}
                     onOpen={closeNavigation}
+                    onDismissFocus={() =>
+                      settingsButtonRef.current?.focus({ preventScroll: true })
+                    }
                     buttonRef={promotionLauncherRef}
                   />
                 </>
@@ -319,6 +324,7 @@ export function MainWindowView({ sections }: { sections?: readonly MainWindowSec
                 )}
 
                 <button
+                  ref={settingsButtonRef}
                   type="button"
                   onClick={() => {
                     closeNavigation()
