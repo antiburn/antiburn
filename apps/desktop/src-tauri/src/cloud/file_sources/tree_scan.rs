@@ -7,9 +7,9 @@ use antiburn_local::discovery::{
     AgentExplorer,
     agents::{codex::CodexExplorer, pi::PiExplorer},
 };
+use rusqlite::{Connection, OptionalExtension, params};
 use std::{
-    collections::{BTreeMap, HashSet, btree_map::Entry},
-    ops::Bound,
+    collections::HashSet,
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -26,12 +26,12 @@ struct DirectoryFrame {
 }
 
 #[cfg(all(test, unix))]
-#[path = "tests/tree_scan_tests.rs"]
+#[path = "tests/tree_scan_integration_tests.rs"]
 mod tests;
 
 /// One scan generation for a single Pi or Codex root. A bounded blocking worker
-/// owns the cursor. Dropping it closes the directory handles. A restart or a
-/// new generation starts a new inventory; the job store owns upload receipts.
+/// owns the cursor. The directory stack follows the depth limit. Dropping or
+/// restarting the scan discards its temporary SQLite inventory.
 pub(in crate::cloud) struct TreeScan {
     kind: SourceKind,
     root: PathBuf,
@@ -40,9 +40,8 @@ pub(in crate::cloud) struct TreeScan {
     directories: Vec<DirectoryFrame>,
     next_directory: Option<PathBuf>,
     next_header: Option<(String, PathBuf)>,
-    validate: Vec<(PathBuf, SourceDirectoryGeneration)>,
-    // A conflicting filename remains ambiguous even if one header is unreadable.
-    paths: BTreeMap<String, Option<PathBuf>>,
+    inventory: Option<Connection>,
+    validation_cursor: i64,
     partial: bool,
     missing_names: bool,
 }
@@ -51,7 +50,7 @@ pub(in crate::cloud) struct TreeScan {
 /// identify the same native session. Never authorize upload with a preview.
 pub(in crate::cloud) struct ScanTurn {
     pub(in crate::cloud) preview: Vec<Candidate>,
-    /// Directory opens, entry reads (including EOF), and header checks attempted.
+    /// Directory opens, entry reads, header checks, and directory validations.
     pub(in crate::cloud) visited: usize,
     pub(in crate::cloud) complete: bool,
     pub(in crate::cloud) partial: bool,
@@ -75,8 +74,8 @@ impl TreeScan {
             directories: Vec::new(),
             next_directory: Some(root.into()),
             next_header: None,
-            validate: Vec::new(),
-            paths: BTreeMap::new(),
+            inventory: Some(open_inventory()?),
+            validation_cursor: 0,
             partial: false,
             missing_names: false,
         })
@@ -86,7 +85,7 @@ impl TreeScan {
         self.next_directory.is_none()
             && self.next_header.is_none()
             && self.directories.is_empty()
-            && self.validate.is_empty()
+            && self.validation_cursor == 0
     }
 
     /// Spend at most `budget` units. Keep the next unread directory entry or
@@ -107,6 +106,9 @@ impl TreeScan {
         current: &dyn Fn() -> bool,
     ) -> Result<ScanTurn, Error> {
         let excluded = self.exclusions(deadline)?;
+        // A SQLite error can leave a name unrecorded. Discard the inventory on
+        // error so a later turn cannot settle IDs from an incomplete listing.
+        let mut inventory = self.inventory.take().ok_or(Error::InvalidSource)?;
         let mut preview = Vec::new();
         let mut visited = 0;
         while visited < budget
@@ -130,7 +132,17 @@ impl TreeScan {
                     .and_then(|entries| Ok((entries.generation()?, entries)))
                 {
                     Ok((generation, entries)) => {
-                        self.validate.push((path.clone(), generation));
+                        self.validation_cursor = inventory
+                            .prepare_cached(
+                                "INSERT INTO directories(path, generation) VALUES (?1, ?2)",
+                            )
+                            .and_then(|mut statement| {
+                                statement.insert(params![
+                                    path.as_os_str().as_encoded_bytes(),
+                                    generation.to_bytes(),
+                                ])
+                            })
+                            .map_err(inventory_error)?;
                         self.directories.push(DirectoryFrame { path, entries });
                     }
                     Err(_) => self.missing_names = true,
@@ -139,20 +151,29 @@ impl TreeScan {
             }
             let levels = self.directories.len();
             let Some(directory) = self.directories.last_mut() else {
-                if let Some((path, generation)) = self.validate.pop() {
-                    match generation.matches_path(&path) {
-                        Ok(true) => (),
-                        Ok(false) if self.restarts < 2 => {
-                            self.restarts += 1;
-                            self.next_directory = Some(self.root.clone());
-                            self.validate.clear();
-                            self.paths.clear();
-                            self.partial = false;
-                            self.missing_names = false;
-                            preview.clear();
-                        }
-                        _ => self.missing_names = true,
+                // Directory row IDs are consecutive. Check one per visit in reverse order.
+                let (path, generation) = inventory
+                    .prepare_cached("SELECT path, generation FROM directories WHERE rowid = ?1")
+                    .and_then(|mut statement| {
+                        statement.query_row([self.validation_cursor], |row| {
+                            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, [u8; 48]>(1)?))
+                        })
+                    })
+                    .map_err(inventory_error)?;
+                self.validation_cursor -= 1;
+                let path = decode_path(path)?;
+                match SourceDirectoryGeneration::from_bytes(generation).matches_path(&path) {
+                    Ok(true) => (),
+                    Ok(false) if self.restarts < 2 => {
+                        inventory = open_inventory()?;
+                        self.restarts += 1;
+                        self.next_directory = Some(self.root.clone());
+                        self.validation_cursor = 0;
+                        self.partial = false;
+                        self.missing_names = false;
+                        preview.clear();
                     }
+                    _ => self.missing_names = true,
                 }
                 continue;
             };
@@ -170,7 +191,7 @@ impl TreeScan {
                     } else if kind == EntryKind::File
                         && path.extension().is_some_and(|e| e == "jsonl")
                     {
-                        self.record_file(path);
+                        self.record_file(&inventory, path)?;
                     }
                 }
                 result => {
@@ -179,6 +200,7 @@ impl TreeScan {
                 }
             }
         }
+        self.inventory = Some(inventory);
         Ok(ScanTurn {
             preview,
             visited,
@@ -195,43 +217,61 @@ impl TreeScan {
         }
     }
 
-    fn record_file(&mut self, path: PathBuf) {
+    fn record_file(&mut self, inventory: &Connection, path: PathBuf) -> Result<(), Error> {
         let id = match self.kind {
             SourceKind::PiJsonl => PiExplorer.recover_session_id_from_path(&path),
             SourceKind::CodexJsonl => CodexExplorer.recover_session_id_from_path(&path),
             _ => None,
         };
         if let Some(id) = id {
-            match self.paths.entry(id.clone()) {
-                Entry::Vacant(entry) => {
-                    entry.insert(Some(path.clone()));
-                }
-                Entry::Occupied(mut entry) => {
-                    entry.insert(None);
-                    self.partial = true;
-                }
+            let inserted = inventory
+                .prepare_cached(
+                    "INSERT INTO sessions(id, path) VALUES (?1, ?2) ON CONFLICT(id) DO NOTHING",
+                )
+                .and_then(|mut statement| {
+                    statement.execute(params![id, path.as_os_str().as_encoded_bytes()])
+                })
+                .map_err(inventory_error)?;
+            if inserted == 0 {
+                // A conflicting filename stays ambiguous even if its header fails.
+                inventory
+                    .prepare_cached("UPDATE sessions SET path = NULL WHERE id = ?1")
+                    .and_then(|mut statement| statement.execute([&id]))
+                    .map_err(inventory_error)?;
+                self.partial = true;
             }
             // Each file can prove its own folder, including a conflicting file.
             self.next_header = Some((id, path));
         }
+        Ok(())
     }
 
-    fn check_inventory(&self) -> Result<(), Error> {
+    fn check_inventory(&self) -> Result<&Connection, Error> {
+        let inventory = self.inventory.as_ref().ok_or(Error::InvalidSource)?;
         if !self.complete() {
             return Err(Error::Busy);
         }
         if self.missing_names {
             return Err(Error::InvalidSource);
         }
-        Ok(())
+        Ok(inventory)
     }
 
     /// Recheck the owned header at the only matching path in the settled inventory.
     pub(in crate::cloud) fn reopen(&self, id: &str, limits: &Limits) -> Result<Candidate, Error> {
-        self.check_inventory()?;
+        let inventory = self.check_inventory()?;
         let excluded = self.exclusions(None)?;
-        let path = self.paths.get(id).and_then(Option::as_deref);
-        open_listed(self.kind, path, id, limits, &excluded)
+        let path = inventory
+            .query_row(
+                "SELECT path FROM sessions WHERE id = ?1 AND path IS NOT NULL",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(inventory_error)?
+            .map(decode_path)
+            .transpose()?;
+        open_listed(self.kind, path.as_deref(), id, limits, &excluded)
     }
 
     /// Page in descending native ID order, as the upload cursor requires.
@@ -242,17 +282,23 @@ impl TreeScan {
         size: usize,
         limits: &Limits,
     ) -> Result<Page, Error> {
-        self.check_inventory()?;
+        let inventory = self.check_inventory()?;
         if size == 0 {
             return Err(Error::Limit);
         }
         let excluded = self.exclusions(None)?;
-        let upper = after.map_or(Bound::Unbounded, Bound::Excluded);
-        let mut items = self
-            .paths
-            .range::<str, _>((Bound::Unbounded, upper))
-            .rev()
-            .peekable();
+        let limit = i64::try_from(size.saturating_add(1)).unwrap_or(i64::MAX);
+        let sql = if after.is_some() {
+            "SELECT id, path FROM sessions WHERE id < ?1 ORDER BY id DESC LIMIT ?2"
+        } else {
+            "SELECT id, path FROM sessions ORDER BY id DESC LIMIT ?1"
+        };
+        let mut statement = inventory.prepare_cached(sql).map_err(inventory_error)?;
+        let mut rows = match after {
+            Some(after) => statement.query(params![after, limit]),
+            None => statement.query([limit]),
+        }
+        .map_err(inventory_error)?;
         let mut page = Page {
             candidates: Vec::new(),
             next_cursor: None,
@@ -260,20 +306,61 @@ impl TreeScan {
             visited: 0,
         };
         let mut last = None;
-        for (id, path) in items.by_ref().take(size) {
+        while let Some(row) = rows.next().map_err(inventory_error)? {
+            if page.visited == size {
+                page.next_cursor = last;
+                break;
+            }
+            let id: String = row.get(0).map_err(inventory_error)?;
             page.visited += 1;
-            last = Some(id);
-            if let Some(path) = path {
-                match open_listed(self.kind, Some(path), id, limits, &excluded) {
+            if let Some(path) = row.get(1).map_err(inventory_error)? {
+                let path = decode_path(path)?;
+                match open_listed(self.kind, Some(&path), &id, limits, &excluded) {
                     Ok(candidate) => page.candidates.push(candidate),
                     Err(Error::SourceExcluded) => (),
                     Err(_) => page.partial = true,
                 }
             }
-        }
-        if items.peek().is_some() {
-            page.next_cursor = last.cloned();
+            last = Some(id);
         }
         Ok(page)
+    }
+}
+
+fn open_inventory() -> Result<Connection, Error> {
+    // An empty filename gives SQLite a private temporary file that it removes.
+    // Set the spill threshold so dirty pages can leave the bounded page cache.
+    let connection = Connection::open("").map_err(inventory_error)?;
+    connection
+        .execute_batch(
+            "PRAGMA main.cache_size = -1024;
+             PRAGMA main.cache_spill = 1;
+             CREATE TABLE sessions(id TEXT PRIMARY KEY COLLATE BINARY, path BLOB) WITHOUT ROWID;
+             CREATE TABLE directories(path BLOB NOT NULL, generation BLOB NOT NULL);",
+        )
+        .map_err(inventory_error)?;
+    Ok(connection)
+}
+
+fn inventory_error(error: rusqlite::Error) -> Error {
+    use rusqlite::ErrorCode;
+    match error.sqlite_error_code() {
+        Some(ErrorCode::DiskFull | ErrorCode::CannotOpen | ErrorCode::SystemIoFailure) => {
+            Error::SpoolCapacity
+        }
+        _ => Error::InvalidSource,
+    }
+}
+
+fn decode_path(bytes: Vec<u8>) -> Result<PathBuf, Error> {
+    #[cfg(unix)]
+    {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+        Ok(OsString::from_vec(bytes).into())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = bytes;
+        Err(Error::UnsupportedPlatform)
     }
 }

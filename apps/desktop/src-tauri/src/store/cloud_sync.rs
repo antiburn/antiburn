@@ -4,10 +4,12 @@
 
 use super::{RootScope, SourceKind, SourceSelection};
 use crate::store::Store;
-use antiburn_cloud_capture::{AcceptedSourceFingerprint, CaptureIdentity, QueueEntry};
+use antiburn_cloud_capture::{
+    AcceptedSourceFingerprint, CaptureIdentity, CaptureManifest, QueueEntry,
+};
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params, types::ValueRef};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -15,11 +17,11 @@ use std::{
     path::{Component, Path},
 };
 
+#[path = "cloud_sync/progress.rs"]
+pub(crate) mod progress;
+
 /// Full session content and ongoing capture require a separate explicit confirmation.
 pub(crate) const ONGOING_CONSENT_VERSION: &str = "desktop-project-sync-v1";
-/// Bound active jobs across accounts, including fenced and interrupted work.
-/// Keep completed jobs, accepted fingerprints, and suppressions after this queue drains.
-pub(crate) const MAX_ACTIVE_JOBS: usize = 128;
 /// Keep frozen routing evidence within the existing job and discovery budgets.
 pub(crate) const MAX_RECORDED_PROJECT_PATH_BYTES: usize = 8192;
 /// Bound the provider roots in a saved policy.
@@ -51,12 +53,24 @@ enum PolicyWrite<'a> {
     ReplaceFixture,
 }
 
-enum JobRouting<'a> {
-    ExactFolder(Option<&'a [String]>),
-    Repository {
-        origin: &'a str,
-        recorded_paths: &'a [String],
-    },
+/// Local evidence for one source version found under a destination's saved policy.
+/// Saving it does not reserve storage or authorize a later source read.
+pub(crate) struct SelectedSource<'a> {
+    pub source_scope_id: &'a str,
+    pub project_path: &'a str,
+    pub source_id: &'a str,
+    pub observation_key: &'a str,
+    pub repository_origin: Option<&'a str>,
+    pub recorded_project_paths: Option<&'a [String]>,
+}
+
+/// The jobs saved for one page and the sources it could not select.
+#[derive(Default)]
+pub(crate) struct SavedSelections {
+    pub jobs: Vec<Job>,
+    pub oversized_sources: BTreeSet<String>,
+    /// Leave these source IDs out of the page and report a discovery gap.
+    pub invalid_receipts: BTreeSet<String>,
 }
 
 /// Keep a missing preference distinct from OFF for first folder approval.
@@ -258,6 +272,9 @@ impl Policy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum JobState {
+    /// Discovery saved the selection. No reservation has been sent. The spool
+    /// can already contain the exact request if dispatch stopped before its commit.
+    Selected,
     Pending,
     /// A proved capacity refusal permits a same-ID reservation retry. Change to
     /// Pending before retry I/O so uncertain delivery cannot keep this permission.
@@ -265,6 +282,9 @@ pub(crate) enum JobState {
     /// Local capacity refused capture before spool publication or reservation.
     /// Retry the same ID only after fresh source and project checks.
     WaitingForLocalCapacity,
+    /// Retry the exact saved request after an uncertain reply. A known reservation
+    /// still needs fresh source checks before any new bytes can be read.
+    WaitingForReservation,
     Queued,
     Interrupted,
     Fenced,
@@ -284,6 +304,15 @@ pub(crate) enum JobState {
 }
 
 impl JobState {
+    /// These jobs have a saved retry deadline. Only the spool can prove which
+    /// reservation request, if any, can run at that deadline.
+    pub(crate) fn waiting_for_capture(self) -> bool {
+        matches!(
+            self,
+            Self::WaitingForCapacity | Self::WaitingForLocalCapacity | Self::WaitingForReservation
+        )
+    }
+
     pub(crate) fn codex_held(self) -> bool {
         self == Self::CodexExcluded || self.codex_unverified()
     }
@@ -309,8 +338,8 @@ impl JobState {
     }
 }
 
-/// Immutable local selection and source observation for one unique capture ID.
-/// The observation is a scheduling hint, not an accepted content fingerprint.
+/// Local selection and source observation for one capture ID. Discovery can
+/// refresh an undispatched selection. Starting capture fixes its folder binding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Job {
@@ -336,9 +365,13 @@ pub(crate) struct Job {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded_project_paths: Option<Vec<String>>,
     pub observation_key: String,
+    /// Bind a retained receipt to this capture after a newer source version uploads.
+    /// Older terminal jobs have only the immutable capture identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_manifest_sha256: Option<String>,
     pub state: JobState,
-    /// Earliest capacity retry in Unix seconds. Absent outside the proved
-    /// waiting state; ordinary state changes clear this permission and deadline.
+    /// Earliest reservation or local capacity retry in Unix seconds.
+    /// Leaving a waiting state clears the deadline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reservation_retry_at: Option<i64>,
 }
@@ -423,14 +456,19 @@ impl Job {
                         && paths.contains(&self.project_path)
                 })
                 && !self.observation_key.is_empty()
-                && self.observation_key.len() <= 4096,
+                && self.observation_key.len() <= 4096
+                && self
+                    .accepted_manifest_sha256
+                    .as_deref()
+                    .is_none_or(|digest| {
+                        self.state == JobState::Accepted
+                            && digest.len() == 64
+                            && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    }),
             "Cloud job binding changed"
         );
         ensure!(
-            matches!(
-                self.state,
-                JobState::WaitingForCapacity | JobState::WaitingForLocalCapacity
-            ) == self.reservation_retry_at.is_some()
+            self.state.waiting_for_capture() == self.reservation_retry_at.is_some()
                 && self.reservation_retry_at.is_none_or(|at| at > 0),
             "Cloud capacity retry state changed"
         );
@@ -674,58 +712,98 @@ fn source_in(
     destination: &str,
     source_id: &str,
 ) -> Result<Option<SourceState>> {
-    let raw: Option<String> = connection
+    source_record_in(connection, account, destination, source_id)?.transpose()
+}
+
+/// Keep a failed query separate from an unreadable source row. A discovery
+/// page can skip the row, but a failed query must abort the page.
+fn source_record_in(
+    connection: &Connection,
+    account: &str,
+    destination: &str,
+    source_id: &str,
+) -> rusqlite::Result<Option<Result<SourceState>>> {
+    connection
         .query_row(
             "SELECT record_json FROM cloud_sync_source
              WHERE account_id=?1 AND destination_id=?2 AND source_id=?3",
             params![account, destination, source_id],
-            |row| row.get(0),
+            |row| {
+                Ok(decode_source_record(
+                    row.get_ref(0)?,
+                    account,
+                    destination,
+                    source_id,
+                ))
+            },
         )
-        .optional()?;
-    raw.map(|raw| {
-        let value: SourceState = serde_json::from_str(&raw)?;
+        .optional()
+}
+
+fn decode_source_record(
+    raw: ValueRef<'_>,
+    account: &str,
+    destination: &str,
+    source_id: &str,
+) -> Result<SourceState> {
+    let value: SourceState = serde_json::from_str(raw.as_str()?)?;
+    ensure!(
+        value
+            .resource_origin
+            .as_deref()
+            .is_none_or(valid_resource_origin),
+        "Cloud source service binding changed"
+    );
+    ensure!(
+        value.fingerprint.is_some() == value.observation_key.is_some(),
+        "Cloud accepted observation changed"
+    );
+    if let Some(fingerprint) = &value.fingerprint {
         ensure!(
-            value
-                .resource_origin
-                .as_deref()
-                .is_none_or(valid_resource_origin),
-            "Cloud source service binding changed"
+            fingerprint.account_id == account
+                && fingerprint.destination_id == destination
+                && fingerprint.source_id == source_id,
+            "Cloud accepted source binding changed"
         );
-        ensure!(
-            value.fingerprint.is_some() == value.observation_key.is_some(),
-            "Cloud accepted observation changed"
-        );
-        if let Some(fingerprint) = &value.fingerprint {
-            ensure!(
-                fingerprint.account_id == account
-                    && fingerprint.destination_id == destination
-                    && fingerprint.source_id == source_id,
-                "Cloud accepted source binding changed"
-            );
-        }
-        Ok(value)
+    }
+    Ok(value)
+}
+
+/// SQLite capture can read a later snapshot than discovery. Use the frozen
+/// rows to identify the version for both transfer plans and acceptance.
+fn manifest_observation(manifest: &CaptureManifest) -> Option<String> {
+    manifest.streams.iter().find_map(|stream| {
+        let prefix = match stream.stream_id.as_str() {
+            "native-rows" => "opencode-native-v1",
+            "cursor-ide-rows" => "cursor-ide-native-v1",
+            _ => return None,
+        };
+        Some(format!("{prefix}:{}", stream.expanded_sha256))
     })
-    .transpose()
 }
 
 fn job_in(connection: &Connection, capture_id: &str) -> Result<Option<Job>> {
-    let raw: Option<String> = connection
+    let saved: Option<(String, String, String, String)> = connection
         .query_row(
-            "SELECT record_json FROM cloud_sync_job WHERE capture_id=?1",
+            "SELECT account_id, destination_id, source_id, record_json FROM cloud_sync_job WHERE capture_id=?1",
             [capture_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
-    raw.map(|raw| {
-        let job: Job = serde_json::from_str(&raw)?;
-        job.validate()?;
-        ensure!(
-            job.identity.capture_id == capture_id,
-            "Cloud job binding changed"
-        );
-        Ok(job)
-    })
-    .transpose()
+    saved
+        .map(|(account, destination, source, raw)| {
+            let job: Job = serde_json::from_str(&raw)?;
+            job.validate()?;
+            ensure!(
+                job.identity.capture_id == capture_id
+                    && job.identity.account_id == account
+                    && job.identity.destination_id == destination
+                    && job.identity.source_id == source,
+                "Cloud job binding changed"
+            );
+            Ok(job)
+        })
+        .transpose()
 }
 
 fn excluded_codex_source(
@@ -736,10 +814,10 @@ fn excluded_codex_source(
     Ok(connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM cloud_sync_job
          WHERE account_id=?1 AND destination_id=?2 AND source_id=?3
-         AND json_extract(record_json, '$.state')='codex_excluded'
+         AND CASE WHEN json_valid(record_json) THEN json_extract(record_json, '$.state')='codex_excluded'
          AND json_extract(record_json, '$.issuer_origin') IS NOT NULL
          AND json_extract(record_json, '$.team_grant_id') IS NULL
-         AND json_extract(record_json, '$.membership_generation') IS ?4)",
+          AND json_extract(record_json, '$.membership_generation') IS ?4 ELSE 0 END)",
         params![
             policy.account_id,
             policy.destination_id,
@@ -750,39 +828,56 @@ fn excluded_codex_source(
     )?)
 }
 
-/// Load active jobs for one destination without opening a second transaction.
-fn active_cloud_sync_jobs(
+/// The terminal-state predicate matches the `cloud_sync_job_active` index. SQLite
+/// can page through unfinished jobs by row ID without scanning accepted history.
+const ACTIVE_JOB_FILTER: &str = "FROM cloud_sync_job
+         WHERE account_id=?1 AND destination_id=?2
+         AND CASE WHEN json_valid(record_json) THEN
+             json_extract(record_json, '$.resource_origin')=?3
+             AND json_extract(record_json, '$.issuer_origin') IS NOT NULL
+             AND json_extract(record_json, '$.state')!='codex_excluded'
+         ELSE 0 END
+         AND json_extract(record_json, '$.state') NOT IN ('accepted', 'suppressed', 'abandoned')";
+
+fn read_job_rows(
+    mut rows: rusqlite::Rows<'_>,
+    account: &str,
+    destination: &str,
+    mut visit: impl FnMut(Job) -> Result<()>,
+) -> Result<()> {
+    while let Some(row) = rows.next()? {
+        let raw: String = row.get(2)?;
+        if let Ok(job) = serde_json::from_str::<Job>(&raw)
+            && job.validate().is_ok()
+            && job.identity.account_id == account
+            && job.identity.destination_id == destination
+            && job.identity.capture_id == row.get::<_, String>(0)?
+            && job.identity.source_id == row.get::<_, String>(1)?
+        {
+            visit(job)?;
+        } else {
+            tracing::warn!(event = "cloud_sync_invalid_saved_job");
+        }
+    }
+    Ok(())
+}
+
+fn visit_active_jobs(
     connection: &Connection,
     account: &str,
     destination: &str,
-    resource_origin: &str,
-) -> Result<Vec<Job>> {
-    let mut statement = connection.prepare(
-        "SELECT record_json FROM cloud_sync_job WHERE account_id=?1 AND destination_id=?2
-         AND json_extract(record_json, '$.resource_origin')=?3
-         AND json_extract(record_json, '$.issuer_origin') IS NOT NULL
-         AND json_extract(record_json, '$.state') NOT IN ('accepted', 'suppressed', 'abandoned', 'codex_excluded')
-         ORDER BY rowid LIMIT 129",
-    )?;
-    let mut jobs = Vec::new();
-    for raw in statement.query_map(params![account, destination, resource_origin], |row| {
-        row.get::<_, String>(0)
-    })? {
-        let job: Job = serde_json::from_str(&raw?)?;
-        job.validate()?;
-        ensure!(
-            job.identity.account_id == account && job.identity.destination_id == destination,
-            "Cloud job binding changed"
-        );
-        if !job.state.terminal() {
-            ensure!(
-                jobs.len() < MAX_ACTIVE_JOBS,
-                "Cloud queue exceeds its limit"
-            );
-            jobs.push(job);
-        }
-    }
-    Ok(jobs)
+    resource: &str,
+    visit: impl FnMut(Job) -> Result<()>,
+) -> Result<()> {
+    let mut statement = connection.prepare_cached(&format!(
+        "SELECT capture_id, source_id, record_json {ACTIVE_JOB_FILTER} ORDER BY rowid"
+    ))?;
+    read_job_rows(
+        statement.query(params![account, destination, resource])?,
+        account,
+        destination,
+        visit,
+    )
 }
 
 /// Keep source identity at the resource destination. A new issuer or grant
@@ -1470,19 +1565,21 @@ impl Store {
             }
         }
         if saved.projects != policy.projects {
-            ensure!(
-                active_cloud_sync_jobs(
-                    &transaction,
-                    &policy.account_id,
-                    &policy.destination_id,
-                    resource,
-                )?
-                .iter()
-                .all(|job| job.repository_origin.is_some()
-                    || !job.allowed(policy)
-                    || job.allowed(&saved)),
-                "Cloud exact folders still authorize saved uploads"
-            );
+            visit_active_jobs(
+                &transaction,
+                &policy.account_id,
+                &policy.destination_id,
+                resource,
+                |job| {
+                    ensure!(
+                        job.repository_origin.is_some()
+                            || !job.allowed(policy)
+                            || job.allowed(&saved),
+                        "Cloud exact folders still authorize saved uploads"
+                    );
+                    Ok(())
+                },
+            )?;
         }
         write_cloud_policy_change(&transaction, policy, &mut saved)?;
         ensure!(current(), "Cloud account or upload controls changed");
@@ -1697,15 +1794,96 @@ impl Store {
         Ok(saved)
     }
 
-    /// Return bounded active jobs for the original account. Terminal jobs and
-    /// jobs with no issuer stay on disk but do not consume active queue admission.
+    #[cfg(test)]
     pub(crate) fn cloud_sync_jobs(
         &self,
         account: &str,
         destination: &str,
         resource_origin: &str,
     ) -> Result<Vec<Job>> {
-        active_cloud_sync_jobs(&self.lock(), account, destination, resource_origin)
+        let mut jobs = Vec::new();
+        self.visit_cloud_sync_jobs(account, destination, resource_origin, |job| {
+            jobs.push(job);
+            Ok(())
+        })?;
+        Ok(jobs)
+    }
+
+    /// Visit jobs one at a time for exact status counts. The callback must not
+    /// use the store while this read holds the connection.
+    pub(crate) fn visit_cloud_sync_jobs(
+        &self,
+        account: &str,
+        destination: &str,
+        resource: &str,
+        visit: impl FnMut(Job) -> Result<()>,
+    ) -> Result<()> {
+        visit_active_jobs(&self.lock(), account, destination, resource, visit)
+    }
+
+    /// Load jobs for the bounded spool and discovery page, plus a rotating page
+    /// from SQLite. This also checks jobs that no longer have a source or spool
+    /// entry. A parked or invalid row cannot hide later selections.
+    pub(crate) fn cloud_sync_jobs_for_turn(
+        &self,
+        policy: &Policy,
+        capture_ids: &[&str],
+        source_ids: &[&str],
+        after: &mut i64,
+    ) -> Result<Vec<Job>> {
+        const PAGE: usize = 32;
+        let connection = self.lock();
+        let mut page = connection.prepare_cached(&format!(
+            "SELECT rowid {ACTIVE_JOB_FILTER} AND rowid>?4
+             AND json_extract(record_json,'$.issuer_origin')=?5
+             AND json_extract(record_json,'$.team_grant_id') IS NULL
+             AND json_extract(record_json,'$.membership_generation') IS ?6
+             ORDER BY rowid LIMIT ?7"
+        ))?;
+        let rowids = page
+            .query_map(
+                params![
+                    policy.account_id,
+                    policy.destination_id,
+                    policy.resource_origin,
+                    *after,
+                    policy.issuer_origin,
+                    policy.membership_generation,
+                    PAGE
+                ],
+                |row| row.get::<_, i64>(0),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut statement = connection.prepare_cached(&format!(
+            "SELECT capture_id, source_id, record_json {ACTIVE_JOB_FILTER}
+             AND rowid IN (
+                 SELECT value FROM json_each(?4)
+                 UNION ALL SELECT rowid FROM cloud_sync_job WHERE capture_id IN (SELECT value FROM json_each(?5))
+                 UNION ALL SELECT rowid FROM cloud_sync_job WHERE account_id=?1 AND destination_id=?2
+                     AND source_id IN (SELECT value FROM json_each(?6))
+             ) ORDER BY rowid"
+        ))?;
+        let rows = statement.query(params![
+            policy.account_id,
+            policy.destination_id,
+            policy.resource_origin,
+            serde_json::to_string(&rowids)?,
+            serde_json::to_string(capture_ids)?,
+            serde_json::to_string(source_ids)?
+        ])?;
+        let mut jobs = Vec::new();
+        read_job_rows(rows, &policy.account_id, &policy.destination_id, |job| {
+            if job.matches_membership(policy) {
+                jobs.push(job);
+            }
+            Ok(())
+        })?;
+        *after = if rowids.len() == PAGE {
+            rowids[PAGE - 1]
+        } else {
+            0
+        };
+        Ok(jobs)
     }
 
     /// Keep the accepted fingerprint or service suppression after restart.
@@ -1782,8 +1960,7 @@ impl Store {
         )
     }
 
-    /// Freeze routing evidence and the upload identity in the same transaction
-    /// that checks the current policy, active jobs, receipts, and deletion markers.
+    #[cfg(test)]
     pub(crate) fn enqueue_cloud_sync_with_paths(
         &self,
         policy: &Policy,
@@ -1793,18 +1970,24 @@ impl Store {
         observation_key: &str,
         recorded_project_paths: Option<&[String]>,
     ) -> Result<Option<Job>> {
-        self.enqueue_cloud_sync_job(
+        self.save_cloud_sync_jobs(
             policy,
-            source_scope_id,
-            project_path,
-            source_id,
-            observation_key,
-            JobRouting::ExactFolder(recorded_project_paths),
+            [SelectedSource {
+                source_scope_id,
+                project_path,
+                source_id,
+                observation_key,
+                repository_origin: None,
+                recorded_project_paths,
+            }],
+            JobState::Pending,
+            &|| true,
+            &|_| false,
         )
+        .map(|mut page| page.jobs.pop())
     }
 
-    /// Freeze the verified origin and recorded CWDs for a repository-authorized
-    /// job. The caller proves the origin from the recorded paths before admission.
+    #[cfg(test)]
     pub(crate) fn enqueue_cloud_sync_for_repository(
         &self,
         policy: &Policy,
@@ -1814,40 +1997,98 @@ impl Store {
         observation_key: &str,
         repository: (&str, &[String]),
     ) -> Result<Option<Job>> {
-        self.enqueue_cloud_sync_job(
+        self.save_cloud_sync_jobs(
             policy,
+            [SelectedSource {
+                source_scope_id,
+                project_path,
+                source_id,
+                observation_key,
+                repository_origin: Some(repository.0),
+                recorded_project_paths: Some(repository.1),
+            }],
+            JobState::Pending,
+            &|| true,
+            &|_| false,
+        )
+        .map(|mut page| page.jobs.pop())
+    }
+
+    /// Commit a whole discovery page before the caller advances its cursor.
+    /// Selections do not create spool entries. Existing jobs keep their capture and destination.
+    /// Replace an existing selection only when `spool_entry_absent` proves its
+    /// request was not published. Neither callback may call the Store.
+    pub(crate) fn save_cloud_sync_selections<'a>(
+        &self,
+        policy: &Policy,
+        selections: impl IntoIterator<Item = SelectedSource<'a>>,
+        current: &dyn Fn() -> bool,
+        spool_entry_absent: &dyn Fn(&CaptureIdentity) -> bool,
+    ) -> Result<SavedSelections> {
+        self.save_cloud_sync_jobs(
+            policy,
+            selections,
+            JobState::Selected,
+            current,
+            spool_entry_absent,
+        )
+    }
+
+    fn save_cloud_sync_jobs<'a>(
+        &self,
+        policy: &Policy,
+        selections: impl IntoIterator<Item = SelectedSource<'a>>,
+        state: JobState,
+        current: &dyn Fn() -> bool,
+        spool_entry_absent: &dyn Fn(&CaptureIdentity) -> bool,
+    ) -> Result<SavedSelections> {
+        self.durable_cloud_transaction(|transaction| {
+            ensure!(
+                current() && device_upload_enabled(transaction)?,
+                "Cloud uploads are paused on this device"
+            );
+            ensure!(
+                saved_policy(transaction, &policy.account_id, &policy.destination_id)?.as_ref()
+                    == Some(policy),
+                "Cloud policy changed"
+            );
+            let mut page = SavedSelections::default();
+            for selection in selections {
+                if let Some(job) = Self::insert_cloud_sync_job(
+                    transaction,
+                    policy,
+                    selection,
+                    state,
+                    &mut page,
+                    spool_entry_absent,
+                )? {
+                    page.jobs.push(job);
+                }
+            }
+            ensure!(current(), "Cloud account or upload controls changed");
+            Ok(page)
+        })
+    }
+
+    fn insert_cloud_sync_job(
+        transaction: &Transaction<'_>,
+        policy: &Policy,
+        selection: SelectedSource<'_>,
+        state: JobState,
+        page: &mut SavedSelections,
+        spool_entry_absent: &dyn Fn(&CaptureIdentity) -> bool,
+    ) -> Result<Option<Job>> {
+        let SelectedSource {
             source_scope_id,
             project_path,
             source_id,
             observation_key,
-            JobRouting::Repository {
-                origin: repository.0,
-                recorded_paths: repository.1,
-            },
-        )
-    }
-
-    fn enqueue_cloud_sync_job(
-        &self,
-        policy: &Policy,
-        source_scope_id: &str,
-        project_path: &str,
-        source_id: &str,
-        observation_key: &str,
-        routing: JobRouting<'_>,
-    ) -> Result<Option<Job>> {
-        let (repository_origin, recorded_project_paths, allowed) = match routing {
-            JobRouting::ExactFolder(paths) => {
-                (None, paths, policy.allows(source_scope_id, project_path))
-            }
-            JobRouting::Repository {
-                origin,
-                recorded_paths,
-            } => (
-                Some(origin),
-                Some(recorded_paths),
-                policy.allows_repository(source_scope_id, origin),
-            ),
+            repository_origin,
+            recorded_project_paths,
+        } = selection;
+        let allowed = match repository_origin {
+            None => policy.allows(source_scope_id, project_path),
+            Some(origin) => policy.allows_repository(source_scope_id, origin),
         };
         ensure!(
             !policy.paused
@@ -1876,68 +2117,67 @@ impl Store {
             !observation_key.is_empty() && observation_key.len() <= 4096,
             "Cloud source observation is invalid"
         );
-        let identity = CaptureIdentity {
-            capture_id: capture_id()?,
-            account_id: policy.account_id.clone(),
-            destination_id: policy.destination_id.clone(),
-            source_id: source_id.into(),
-        };
-        let mut connection = self.lock();
-        let transaction = connection.transaction()?;
-        ensure!(
-            device_upload_enabled(&transaction)?,
-            "Cloud uploads are paused on this device"
-        );
-        ensure!(
-            saved_policy(&transaction, &policy.account_id, &policy.destination_id)?.as_ref()
-                == Some(policy),
-            "Cloud policy changed"
-        );
-        if let Some(source) = source_in(
-            &transaction,
-            &identity.account_id,
-            &identity.destination_id,
-            &identity.source_id,
+        if let Some(receipt) = source_record_in(
+            transaction,
+            &policy.account_id,
+            &policy.destination_id,
+            source_id,
         )? {
-            ensure!(
-                source.resource_origin == policy.resource_origin,
-                "Cloud source service changed"
-            );
+            let source = match receipt {
+                Ok(source) if source.resource_origin == policy.resource_origin => source,
+                _ => {
+                    page.invalid_receipts.insert(source_id.to_owned());
+                    tracing::warn!(event = "cloud_sync_source_receipt_invalid");
+                    return Ok(None);
+                }
+            };
             if source.suppressed || source.observation_key.as_deref() == Some(observation_key) {
                 return Ok(None);
             }
         }
-        if excluded_codex_source(&transaction, policy, &identity.source_id)? {
-            return Ok(None);
-        }
-        let mut active = 0;
-        {
-            // Filter before LIMIT so legacy rows cannot hide jobs that can still
-            // resume under their original issuer. Do not rewrite legacy records.
-            let mut statement = transaction.prepare(
-                "SELECT record_json FROM cloud_sync_job
-                 WHERE json_extract(record_json, '$.issuer_origin') IS NOT NULL
-                 AND json_extract(record_json, '$.state') NOT IN ('accepted', 'suppressed', 'abandoned', 'codex_excluded')
-                 LIMIT 129"
-            )?;
-            for raw in statement.query_map([], |row| row.get::<_, String>(0))? {
-                let job: Job = serde_json::from_str(&raw?)?;
-                job.validate()?;
-                if !job.state.terminal() {
-                    active += 1;
-                    if job.identity.account_id == identity.account_id
-                        && job.identity.destination_id == identity.destination_id
-                        && job.identity.source_id == identity.source_id
-                        && job.same_membership_generation(policy)
-                    {
-                        return Ok(None);
-                    }
-                }
+        // A damaged row still owns its indexed source. Do not infer cancellation,
+        // and do not inspect records for another source or destination.
+        let owner: Option<String> = transaction.query_row(
+            "SELECT capture_id FROM cloud_sync_job
+             WHERE account_id=?1 AND destination_id=?2 AND source_id=?3
+             AND CASE WHEN json_valid(record_json) THEN
+                 json_extract(record_json, '$.issuer_origin') IS NOT NULL
+                 AND json_extract(record_json, '$.team_grant_id') IS NULL
+                 AND json_extract(record_json, '$.membership_generation') IS ?4
+                 AND coalesce(json_extract(record_json, '$.state'),'') NOT IN ('accepted','suppressed','abandoned')
+             ELSE 1 END LIMIT 1",
+            params![policy.account_id, policy.destination_id, source_id, policy.membership_generation],
+            |row| row.get(0),
+        ).optional()?;
+        let previous = if let Some(id) = owner {
+            if state != JobState::Selected {
+                return Ok(None);
             }
-        }
-        ensure!(active < MAX_ACTIVE_JOBS, "Cloud queue is full");
+            // Only an undispatched selection can follow a new observation.
+            // Published or damaged records keep ownership of this source.
+            let Ok(Some(job)) = job_in(transaction, &id) else {
+                return Ok(None);
+            };
+            if !job.matches_membership(policy) || job.identity.source_id != source_id {
+                return Ok(None);
+            }
+            if job.state != JobState::Selected {
+                return Ok(Some(job));
+            }
+            Some(job)
+        } else {
+            None
+        };
         let job = Job {
-            identity,
+            identity: CaptureIdentity {
+                capture_id: match &previous {
+                    Some(job) => job.identity.capture_id.clone(),
+                    None => capture_id()?,
+                },
+                account_id: policy.account_id.clone(),
+                destination_id: policy.destination_id.clone(),
+                source_id: source_id.into(),
+            },
             resource_origin: policy.resource_origin.clone(),
             issuer_origin: policy.issuer_origin.clone(),
             team_grant_id: None,
@@ -1964,21 +2204,40 @@ impl Store {
             repository_origin: repository_origin.map(str::to_owned),
             recorded_project_paths: recorded_project_paths.map(<[String]>::to_vec),
             observation_key: observation_key.into(),
-            state: JobState::Pending,
+            accepted_manifest_sha256: None,
+            state,
             reservation_retry_at: None,
         };
         job.validate()?;
-        transaction.execute(
-            "INSERT INTO cloud_sync_job VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                job.identity.capture_id,
-                job.identity.account_id,
-                job.identity.destination_id,
-                job.identity.source_id,
-                encode(&job, 16_384)?
-            ],
-        )?;
-        transaction.commit()?;
+        let record = serde_json::to_string(&job)?;
+        // Leave room for the retry deadline or the accepted manifest digest.
+        // Never truncate the folder binding to make a capture fit.
+        if record.len() + 128 > 16_384 {
+            page.oversized_sources.insert(source_id.to_owned());
+            return Ok(None);
+        }
+        if let Some(previous) = previous {
+            if previous != job {
+                if !spool_entry_absent(&previous.identity) {
+                    return Ok(Some(previous));
+                }
+                transaction.execute(
+                    "UPDATE cloud_sync_job SET record_json=?2 WHERE capture_id=?1",
+                    params![job.identity.capture_id, record],
+                )?;
+            }
+        } else {
+            transaction.execute(
+                "INSERT INTO cloud_sync_job VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    job.identity.capture_id,
+                    job.identity.account_id,
+                    job.identity.destination_id,
+                    job.identity.source_id,
+                    record
+                ],
+            )?;
+        }
         Ok(Some(job))
     }
 
@@ -1987,19 +2246,28 @@ impl Store {
         self.save_cloud_sync_job_state(job, state, None, None)
     }
 
-    /// Clear capacity-only retry permission and save the verified observation
-    /// before reservation. The caller must first check this exact saved source.
-    pub(crate) fn begin_cloud_sync_reservation_retry(
+    /// Save the measured version before the spool can publish a replayable request.
+    pub(crate) fn refresh_cloud_sync_selection_observation(
         &self,
         job: &Job,
         observation: &str,
-    ) -> Result<()> {
+    ) -> Result<Job> {
         ensure!(
-            matches!(
-                job.state,
-                JobState::WaitingForCapacity | JobState::WaitingForLocalCapacity
-            ),
-            "Cloud capture is not waiting for capacity"
+            job.state == JobState::Selected,
+            "Cloud selection already dispatched"
+        );
+        self.save_cloud_sync_job_state(job, JobState::Selected, None, Some(observation))?;
+        let mut refreshed = job.clone();
+        refreshed.observation_key = observation.into();
+        Ok(refreshed)
+    }
+
+    /// Record dispatch only after the spool publishes the exact request and
+    /// before the first network call. An earlier crash leaves the selection reusable.
+    pub(crate) fn begin_cloud_sync_reservation(&self, job: &Job, observation: &str) -> Result<()> {
+        ensure!(
+            job.state == JobState::Selected || job.state.waiting_for_capture(),
+            "Cloud capture is not ready for reservation"
         );
         self.save_cloud_sync_job_state(job, JobState::Pending, None, Some(observation))
     }
@@ -2008,6 +2276,16 @@ impl Store {
     /// old empty or interrupted entries do not establish it.
     pub(crate) fn defer_cloud_sync_reservation(&self, job: &Job, retry_at: i64) -> Result<()> {
         self.save_cloud_sync_job_state(job, JobState::WaitingForCapacity, Some(retry_at), None)
+    }
+
+    /// Retain an exact reservation request after uncertain delivery. Replaying
+    /// the request does not authorize native reads or discard the spool entry.
+    pub(crate) fn defer_cloud_sync_reservation_replay(
+        &self,
+        job: &Job,
+        retry_at: i64,
+    ) -> Result<()> {
+        self.save_cloud_sync_job_state(job, JobState::WaitingForReservation, Some(retry_at), None)
     }
 
     /// Save a proved local-capacity refusal before any capture entry or request.
@@ -2024,24 +2302,40 @@ impl Store {
         observation: Option<&str>,
     ) -> Result<()> {
         ensure!(!state.terminal(), "Use the terminal outcome transaction");
+        let update = |transaction: &Transaction<'_>| -> Result<()> {
+            let mut saved = job_in(transaction, &job.identity.capture_id)?
+                .ok_or_else(|| anyhow::anyhow!("Cloud job is unavailable"))?;
+            ensure!(
+                saved == *job && !saved.state.terminal(),
+                "Cloud job changed"
+            );
+            saved.state = state;
+            saved.reservation_retry_at = reservation_retry_at;
+            if let Some(observation) = observation {
+                saved.observation_key = observation.into();
+            }
+            saved.validate()?;
+            transaction.execute(
+                "UPDATE cloud_sync_job SET record_json=?2 WHERE capture_id=?1",
+                params![saved.identity.capture_id, encode(&saved, 16_384)?],
+            )?;
+            Ok(())
+        };
+        if state == JobState::Pending || observation.is_some() || state.recovering_preparation() {
+            // A crash must keep the request's observation, dispatch permission,
+            // and any proof for releasing an empty preparation.
+            return self.durable_cloud_transaction(update);
+        }
+        if state == JobState::CodexExcluded {
+            // A saved exclusion permits the worker to delete this capture.
+            return self.durable_cloud_transaction(|transaction| {
+                update(transaction)?;
+                progress::remove_excluded_source(transaction, job)
+            });
+        }
         let mut connection = self.lock();
         let transaction = connection.transaction()?;
-        let mut saved = job_in(&transaction, &job.identity.capture_id)?
-            .ok_or_else(|| anyhow::anyhow!("Cloud job is unavailable"))?;
-        ensure!(
-            saved == *job && !saved.state.terminal(),
-            "Cloud job changed"
-        );
-        saved.state = state;
-        saved.reservation_retry_at = reservation_retry_at;
-        if let Some(observation) = observation {
-            saved.observation_key = observation.into();
-        }
-        saved.validate()?;
-        transaction.execute(
-            "UPDATE cloud_sync_job SET record_json=?2 WHERE capture_id=?1",
-            params![saved.identity.capture_id, encode(&saved, 16_384)?],
-        )?;
+        update(&transaction)?;
         transaction.commit()?;
         Ok(())
     }
@@ -2063,7 +2357,19 @@ impl Store {
     /// Retire a fresh job only after the spool proves a pin mismatch before it
     /// created an entry or reserved storage. Do not use for reservation retries.
     pub(crate) fn abandon_cloud_sync_unreserved(&self, job: &Job) -> Result<()> {
-        self.abandon_cloud_sync_job(job, JobState::Pending)
+        ensure!(
+            matches!(
+                job.state,
+                JobState::Selected | JobState::Pending | JobState::WaitingForLocalCapacity
+            ),
+            "A reserved capture needs cancellation proof"
+        );
+        self.abandon_cloud_sync_job(job, job.state)
+    }
+
+    /// A selection that no longer matches can retire before its first spool operation.
+    pub(crate) fn abandon_cloud_sync_selection(&self, job: &Job) -> Result<()> {
+        self.abandon_cloud_sync_job(job, JobState::Selected)
     }
 
     fn abandon_cloud_sync_job(&self, job: &Job, expected: JobState) -> Result<()> {
@@ -2085,9 +2391,8 @@ impl Store {
         Ok(())
     }
 
-    /// Persist a verified service suppression before host progress can change.
-    /// Keep the spool and any accepted fingerprint. Only the fixed job's service
-    /// can establish this outcome; generic conflicts cannot call this method.
+    /// Flush a verified service deletion before the worker removes the spool entry.
+    /// Keep any accepted fingerprint. Only the job's service can prove deletion.
     pub(crate) fn suppress_cloud_sync(&self, job: &Job) -> Result<()> {
         ensure!(
             job.resource_origin
@@ -2095,46 +2400,44 @@ impl Store {
                 .is_some_and(valid_resource_origin),
             "Cloud service binding is required"
         );
-        let mut connection = self.lock();
-        let transaction = connection.transaction()?;
-        let mut saved = job_in(&transaction, &job.identity.capture_id)?
-            .ok_or_else(|| anyhow::anyhow!("Cloud job is unavailable"))?;
-        ensure!(
-            saved == *job && !saved.state.terminal(),
-            "Cloud job changed"
-        );
-        let previous = source_in(
-            &transaction,
-            &job.identity.account_id,
-            &job.identity.destination_id,
-            &job.identity.source_id,
-        )?;
-        ensure!(
-            previous
-                .as_ref()
-                .is_none_or(|source| source.resource_origin == job.resource_origin),
-            "Cloud source service changed"
-        );
-        let mut source = previous.unwrap_or(SourceState {
-            resource_origin: job.resource_origin.clone(),
-            fingerprint: None,
-            observation_key: None,
-            suppressed: false,
-        });
-        source.suppressed = true;
-        saved.state = JobState::Suppressed;
-        saved.reservation_retry_at = None;
-        transaction.execute(
-            "INSERT INTO cloud_sync_source VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(account_id, destination_id, source_id) DO UPDATE SET record_json=excluded.record_json",
-            params![job.identity.account_id, job.identity.destination_id, job.identity.source_id, encode(&source, 16_384)?],
-        )?;
-        transaction.execute(
-            "UPDATE cloud_sync_job SET record_json=?2 WHERE capture_id=?1",
-            params![saved.identity.capture_id, encode(&saved, 16_384)?],
-        )?;
-        transaction.commit()?;
-        Ok(())
+        self.durable_cloud_transaction(|transaction| {
+            let mut saved = job_in(transaction, &job.identity.capture_id)?
+                .ok_or_else(|| anyhow::anyhow!("Cloud job is unavailable"))?;
+            ensure!(
+                saved == *job && !saved.state.terminal(),
+                "Cloud job changed"
+            );
+            let previous = source_in(
+                transaction,
+                &job.identity.account_id,
+                &job.identity.destination_id,
+                &job.identity.source_id,
+            )?;
+            ensure!(
+                previous.as_ref().is_none_or(|source| source.resource_origin == job.resource_origin),
+                "Cloud source service changed"
+            );
+            let mut source = previous.unwrap_or(SourceState {
+                resource_origin: job.resource_origin.clone(),
+                fingerprint: None,
+                observation_key: None,
+                suppressed: false,
+            });
+            source.suppressed = true;
+            progress::remove_excluded_source(transaction, job)?;
+            saved.state = JobState::Suppressed;
+            saved.reservation_retry_at = None;
+            transaction.execute(
+                "INSERT INTO cloud_sync_source VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(account_id, destination_id, source_id) DO UPDATE SET record_json=excluded.record_json",
+                params![job.identity.account_id, job.identity.destination_id, job.identity.source_id, encode(&source, 16_384)?],
+            )?;
+            transaction.execute(
+                "UPDATE cloud_sync_job SET record_json=?2 WHERE capture_id=?1",
+                params![saved.identity.capture_id, encode(&saved, 16_384)?],
+            )?;
+            Ok(())
+        })
     }
 
     /// Save the accepted fingerprint and terminal job in the same transaction.
@@ -2144,79 +2447,80 @@ impl Store {
         let fingerprint = entry
             .accepted_source_fingerprint()
             .ok_or_else(|| anyhow::anyhow!("Cloud integrity acceptance is required"))?;
-        let mut connection = self.lock();
-        let transaction = connection.transaction()?;
-        let mut job = job_in(&transaction, &entry.identity.capture_id)?
-            .ok_or_else(|| anyhow::anyhow!("Cloud job is unavailable"))?;
+        let manifest = entry
+            .manifest
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Cloud manifest is unavailable"))?;
+        let digest = manifest.sha256()?;
         ensure!(
-            job.identity == entry.identity
-                && !matches!(job.state, JobState::Suppressed | JobState::Abandoned),
-            "Cloud job binding changed"
-        );
-        if job.state == JobState::Accepted {
-            ensure!(
-                source_in(
-                    &transaction,
-                    &entry.identity.account_id,
-                    &entry.identity.destination_id,
-                    &entry.identity.source_id
-                )?
-                .is_some_and(|source| source.resource_origin == job.resource_origin
-                    && source.fingerprint.as_ref() == Some(&fingerprint)),
-                "Cloud accepted source changed"
-            );
-            return Ok(());
-        }
-        let previous = source_in(
-            &transaction,
-            &entry.identity.account_id,
-            &entry.identity.destination_id,
-            &entry.identity.source_id,
-        )?;
-        ensure!(
-            previous
-                .as_ref()
-                .is_none_or(|source| source.resource_origin == job.resource_origin),
-            "Cloud accepted source service changed"
-        );
-        let source = SourceState {
-            resource_origin: job.resource_origin.clone(),
-            fingerprint: Some(fingerprint),
-            observation_key: Some(
-                entry
-                    .manifest
+            manifest.identity == entry.identity
+                && entry
+                    .server_status
                     .as_ref()
-                    .and_then(|manifest| {
-                        // SQLite capture can read a later snapshot than discovery.
-                        manifest.streams.iter().find_map(|stream| {
-                            let prefix = match stream.stream_id.as_str() {
-                                "native-rows" => "opencode-native-v1",
-                                "cursor-ide-rows" => "cursor-ide-native-v1",
-                                _ => return None,
-                            };
-                            Some(format!("{prefix}:{}", stream.expanded_sha256))
-                        })
-                    })
-                    .unwrap_or_else(|| job.observation_key.clone()),
-            ),
-            suppressed: previous.is_some_and(|source| source.suppressed),
-        };
-        transaction.execute(
-            "INSERT INTO cloud_sync_source VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(account_id, destination_id, source_id) DO UPDATE SET record_json=excluded.record_json",
-            params![entry.identity.account_id, entry.identity.destination_id, entry.identity.source_id, encode(&source, 16_384)?],
-        )?;
-        job.state = JobState::Accepted;
-        job.reservation_retry_at = None;
-        transaction.execute(
-            "UPDATE cloud_sync_job SET record_json=?2 WHERE capture_id=?1",
-            params![job.identity.capture_id, encode(&job, 16_384)?],
-        )?;
-        transaction.commit()?;
-        Ok(())
+                    .is_some_and(|status| status.identity == entry.identity
+                        && status.manifest_sha256 == digest),
+            "Cloud receipt does not match the capture"
+        );
+        self.durable_cloud_transaction(|transaction| {
+            let mut job = job_in(transaction, &entry.identity.capture_id)?
+                .ok_or_else(|| anyhow::anyhow!("Cloud job is unavailable"))?;
+            ensure!(
+                job.identity == entry.identity
+                    && !matches!(job.state, JobState::Suppressed | JobState::Abandoned),
+                "Cloud job binding changed"
+            );
+            if job.state == JobState::Accepted {
+                // Before per-capture digests, the terminal job bound the immutable
+                // capture ID. Never compare this receipt with a newer source version.
+                ensure!(
+                    job.accepted_manifest_sha256.as_ref().is_none_or(|saved| saved == &digest),
+                    "Cloud accepted manifest changed"
+                );
+                return Ok(());
+            }
+            let previous = source_in(
+                transaction,
+                &entry.identity.account_id,
+                &entry.identity.destination_id,
+                &entry.identity.source_id,
+            )?;
+            ensure!(
+                previous.as_ref().is_none_or(|source| source.resource_origin == job.resource_origin),
+                "Cloud accepted source service changed"
+            );
+            let source = SourceState {
+                resource_origin: job.resource_origin.clone(),
+                fingerprint: Some(fingerprint),
+                observation_key: Some(
+                    manifest_observation(manifest).unwrap_or_else(|| job.observation_key.clone()),
+                ),
+                suppressed: previous.is_some_and(|source| source.suppressed),
+            };
+            transaction.execute(
+                "INSERT INTO cloud_sync_source VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(account_id, destination_id, source_id) DO UPDATE SET record_json=excluded.record_json",
+                params![entry.identity.account_id, entry.identity.destination_id, entry.identity.source_id, encode(&source, 16_384)?],
+            )?;
+            progress::record_acceptance(transaction, &job, &source, entry)?;
+            job.state = JobState::Accepted;
+            job.reservation_retry_at = None;
+            job.accepted_manifest_sha256 = Some(digest);
+            let mut record = serde_json::to_string(&job)?;
+            // Older jobs could use the entire record for folder evidence. Keep the
+            // original binding and the same terminal identity check for those jobs.
+            if record.len() > 16_384 {
+                job.accepted_manifest_sha256 = None;
+                record = encode(&job, 16_384)?;
+            }
+            transaction.execute(
+                "UPDATE cloud_sync_job SET record_json=?2 WHERE capture_id=?1",
+                params![job.identity.capture_id, record],
+            )?;
+            Ok(())
+        })
     }
 
-    /// Count durable terminal outcomes without exposing native source identities.
+    /// Count verified terminal outcomes. An unreadable row cannot prove an outcome.
     pub(crate) fn cloud_sync_outcome_counts(
         &self,
         account: &str,
@@ -2225,14 +2529,20 @@ impl Store {
     ) -> Result<(u32, u32)> {
         let connection = self.lock();
         let mut statement = connection.prepare(
-            "SELECT record_json FROM cloud_sync_source WHERE account_id=?1 AND destination_id=?2
-             AND json_extract(record_json, '$.resource_origin')=?3",
+            "SELECT source_id, record_json FROM cloud_sync_source
+             WHERE account_id=?1 AND destination_id=?2
+             AND CASE WHEN json_valid(record_json)
+                 THEN json_extract(record_json, '$.resource_origin')=?3 ELSE 0 END",
         )?;
         let (mut accepted, mut suppressed) = (0, 0);
-        for raw in statement.query_map(params![account, destination, resource_origin], |row| {
-            row.get::<_, String>(0)
-        })? {
-            let source: SourceState = serde_json::from_str(&raw?)?;
+        let mut rows = statement.query(params![account, destination, resource_origin])?;
+        while let Some(row) = rows.next()? {
+            let source_id: String = row.get(0)?;
+            let Ok(source) =
+                decode_source_record(row.get_ref(1)?, account, destination, &source_id)
+            else {
+                continue;
+            };
             accepted += u32::from(source.fingerprint.is_some());
             suppressed += u32::from(source.suppressed);
         }

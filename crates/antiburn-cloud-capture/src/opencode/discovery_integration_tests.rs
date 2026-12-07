@@ -23,6 +23,17 @@ fn fixture() -> (tempfile::TempDir, PathBuf, Connection) {
 }
 
 #[test]
+fn opencode_read_snapshots_allow_temporary_sorts_to_spill_to_disk() {
+    let (_directory, path, _connection) = fixture();
+    let database = AdmittedDatabase::open(&path).unwrap();
+    let snapshot = database.connect(Instant::now() + EXPORT_TIME).unwrap();
+    let temp_store: i64 = snapshot
+        .pragma_query_value(None, "temp_store", |row| row.get(0))
+        .unwrap();
+    assert_eq!(temp_store, 1); // SQLite's FILE setting.
+}
+
+#[test]
 fn opencode_discovery_pages_cover_large_sources_without_changing_the_complete_listing_contract() {
     let (_directory, path, _connection) = fixture();
     let limits = Limits::default();

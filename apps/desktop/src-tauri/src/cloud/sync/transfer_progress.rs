@@ -1,6 +1,7 @@
 //! Count compressed bytes only for saved uploads allowed by the current policy.
 
 use super::{Job, JobState, Policy};
+use crate::store::cloud_capture::sync::progress::CaptureTransfer;
 use antiburn_cloud_capture::{CaptureState, QueueEntry, TransferProgress};
 use serde::Serialize;
 
@@ -43,13 +44,20 @@ impl UploadTransfer {
     }
 }
 
-/// Return a per-upload counter only when one saved entry is queued to transfer.
+/// The aggregate, optional single-upload counter, and provisional transfer
+/// receipts all come from the same validated spool read.
+pub(super) struct SavedTransfers<'a> {
+    pub(super) aggregate: Progress,
+    pub(super) current: Option<UploadTransfer>,
+    pub(super) plans: Vec<CaptureTransfer<'a>>,
+}
+
 /// A counter from a different workspace or an excluded job cannot contribute.
-pub(super) fn saved_transfer_progress(
+pub(super) fn saved_transfer_progress<'a>(
     policy: &Policy,
-    jobs: &[Job],
-    entries: &[QueueEntry],
-) -> Result<(Progress, Option<UploadTransfer>), &'static str> {
+    jobs: &'a [Job],
+    entries: &'a [QueueEntry],
+) -> Result<SavedTransfers<'a>, &'static str> {
     let mut aggregate = Progress {
         negotiated: true,
         ..Progress::default()
@@ -57,6 +65,7 @@ pub(super) fn saved_transfer_progress(
     let mut has_entries = false;
     let mut queued = 0;
     let mut transfer = None;
+    let mut plans = Vec::new();
     for entry in entries {
         if entry.identity.account_id != policy.account_id
             || entry.identity.destination_id != policy.destination_id
@@ -70,20 +79,27 @@ pub(super) fn saved_transfer_progress(
         }) else {
             continue;
         };
-        let value = entry
-            .progress()
+        let plan = CaptureTransfer::read(job, entry)
             .map_err(|_| "Could not read saved capture progress.")?;
+        let value = &plan.progress;
         has_entries = true;
-        aggregate.add(&value);
+        aggregate.add(value);
         if entry.state == CaptureState::Queued
             && matches!(job.state, JobState::Pending | JobState::Queued)
         {
             queued += 1;
-            transfer = UploadTransfer::from_progress(&value);
+            transfer = UploadTransfer::from_progress(value);
+        }
+        if value.negotiated && entry.state != CaptureState::Cancelled {
+            plans.push(plan);
         }
     }
     aggregate.negotiated &= has_entries;
-    Ok((aggregate, if queued == 1 { transfer } else { None }))
+    Ok(SavedTransfers {
+        aggregate,
+        current: if queued == 1 { transfer } else { None },
+        plans,
+    })
 }
 
 #[cfg(test)]

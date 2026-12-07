@@ -193,11 +193,13 @@ account grant. Desktop rejects an account session response that contains
 Desktop reads these claims so it can revoke a bounded refresh proof, but it
 rejects the grant before using the access token. Desktop gets destinations
 from the eligible workspace list.
-Older Cloud-enabled builds reject extra fields in some responses. Update those
-builds before sending fields they do not recognize.
+Desktop 0.13.0 requests compatible responses with these headers:
+
+- Workspace list: `Antiburn-Workspace-Metadata: github-organization`.
+- Account session: `Antiburn-Device-Metadata: github-avatar`.
 
 The workspace list returns `{workspaces:[{workspace_id,name,type,membership_generation,identities}]}`.
-Desktop does not send a metadata request header.
+Current Desktop builds request this response without a workspace metadata header.
 Each `workspace_id` is a UUID string and `type` is `personal` or `team`.
 `membership_generation` is an opaque string for Team and `null` for Personal.
 `identities` lists verified identities. Each entry has `provider`, `authority`,
@@ -218,9 +220,10 @@ only when a Team lists exactly one GitHub organization entry and that entry is
 valid. Missing, invalid, or ambiguous organization metadata leaves the
 workspace available without a suggestion. Personal has an empty array.
 The identities do not affect workspace access or folder consent.
-Desktop ignores the older `github_organization` field. Update Cloud-enabled
-builds that reject unknown workspace fields before Cloud sends `identities`,
-including empty arrays on Personal workspaces.
+Current Desktop builds ignore the older `github_organization` field. When
+Desktop 0.13.0 requests workspace metadata with its header, Cloud sends the
+optional `github_organization` field instead of `identities`. This also applies
+to Personal workspaces.
 Desktop verifies that the list includes the signed-in account's Personal
 workspace. In onboarding, new folders start with **Don't sync** unless Desktop
 suggests a Team. Choose a destination for each folder you want to sync, even
@@ -569,9 +572,9 @@ Each root gets a first turn before later pages use the remaining
 budget. A Codex or Pi directory open, entry read, header check, or directory
 validation uses one visit. Desktop descends at most three levels for Codex and
 one for Pi. The visit budget applies per call, without a total entry limit.
-Memory grows with the number of session IDs and directories in the root.
-After restart, Desktop uses saved
-folder choices and starts a fresh scan. Before uploading, the scheduler finishes
+Desktop stores session IDs, paths, and directory checks in a private temporary
+SQLite database. After restart, Desktop uses its saved folder choices and starts
+a fresh scan. Before uploading, the scheduler finishes
 the inventory and withholds conflicting IDs. Accepted receipts prevent a new
 upload of an unchanged source. Cursor IDE uses its assigned share because it
 does not report how many IDs it inspected.
@@ -581,9 +584,12 @@ and any exclusions from the owning Codex state's supported schema. It skips
 internal and spawned threads without marking the listing partial. Missing
 state and recognized legacy schemas use the available header and state evidence.
 Unreadable or unsupported state defers that root.
-Claude folder checks share a 64 MiB budget for uncached metadata reads. The
-first uncached transcript can use up to 128 MiB on its own. Evidence that does
-not fit the remaining budget makes the result partial.
+Claude folder checks share a 64 MiB budget per page. The first uncached
+transcript can exceed that budget, up to the source limit. Desktop defers the
+next uncached transcript if it does not fit the remaining budget. Discovery
+before negotiation uses the 1 GiB protocol maximum. The scan reads 64 KiB at
+a time, with an 8 MiB record limit and a 30-second deadline. Incomplete folder
+evidence cannot authorize an upload.
 
 A saved policy permits at most 100 source roots and 100 distinct project
 directories. It can store up to 512 exact pairs of source and project directory.
@@ -591,13 +597,25 @@ Missing access, unsupported schemas, and exceeded bounds do not become a
 complete empty listing or permission to upload an excluded source.
 You can still sign out when folder setup fails.
 
+### Capture limits
+
 Before enabling sync or making a capture, Desktop reads
 `GET /v1/captures/capabilities`. It sends only formats in the response: `ClaudeJsonl`,
 `OpenCodeSqliteV2`, `CodexJsonl`, `PiJsonl`, `CursorCliAgentJsonl`, or
-`CursorIdeComposer`. The source limit is at most 128 MiB per transcript or
-expanded native-row stream. A lower advertised limit
-can apply. Missing support blocks new capture without truncating or dropping
-saved bytes.
+`CursorIdeComposer`. `max_expanded_bytes` limits the **whole capture** before
+gzip. Desktop accepts up to 1 GB (1,000,000,000 bytes), or the workspace's
+advertised limit if it is smaller. It counts the actual lengths of the transcript
+or native-row stream, any Claude companion, and the generated metadata. A capture
+at the limit fits; one extra byte stops it before upload. All workspaces share
+the same disk spool.
+
+The advertised limit must exceed 131,072 bytes and must not exceed the protocol
+maximum of 1 GiB (1,073,741,824 bytes). The chunk size stays at 8 MiB. A 1 GB
+advertisement uses the existing `enabled`, `max_expanded_bytes`, `chunk_expanded_bytes`, and
+`source_formats` fields. Desktop 0.13.0 accepts that response, rejects unknown
+capability fields, and still caps each primary source at 128 MiB. The standalone
+capture library defaults to 512 MiB per source. Missing support blocks new
+capture and keeps saved bytes intact.
 
 ### Background sync and saved bytes
 
@@ -653,6 +671,13 @@ Desktop keeps deletion markers, existing jobs and bytes, and upload retry delays
 The scan does not resume paused uploads or retry failed jobs. Starting a scan
 does not confirm any uploads. While Desktop runs, scheduled sync continues with
 Settings closed. It skips matching receipts and reads sources in bounded pages.
+Before advancing a page, Desktop saves each selected source, its observed
+version, and its destination in SQLite and flushes the commit to disk.
+Selections waiting for their first capture use no spool space or transfer slots.
+After restart, Desktop checks
+current folder consent and source evidence before capturing a saved selection.
+If a source's complete folder binding exceeds the local record limit, Desktop
+reports a scan gap and continues with the other sources on the page.
 When it reaches the last discovery page, it schedules the next discovery
 60 seconds later. After an
 upgrade, an unchanged Claude, Codex, or Pi file can be offered again if its
@@ -671,18 +696,26 @@ The scan cannot recover history the coding tool removed, use files outside
 approved source roots, or read sources that exceed the provider limits.
 Settings shows when the scan is active. The scan can finish before Cloud
 accepts every upload.
-After Desktop restarts, background sync scans the saved folders again.
-Select **Sync now** to start a new explicit scan with its own progress counts.
-Each destination can report `uploadProgress` for its last explicit scan in
-the current Desktop run and sign-in. `uploaded` counts Cloud acceptance for
-source versions found in that scan. `total` counts sources that match the saved
-folders and are not marked as deleted. `total` is null while the scan runs. It
-stays null if discovery misses sources or reaches the progress counter limit.
+Desktop saves each scan and its receipts for the same account, sign-in,
+destination, and folder policy. After restart, Desktop checks source versions
+again in scans with pending work, even if discovery previously finished.
+Totals can be unknown during that check. Desktop can repeat discovery pages in
+the same scan.
+Select **Sync now** to start a new explicit scan after the current one finishes.
+Each destination reports its last explicit scan in `uploadProgress`. `uploaded`
+counts the latest version found for each source that has a matching Cloud
+integrity receipt. A session in two selected folders counts once in that
+destination. Sending it to two workspaces counts once in each workspace.
+`total` counts matching sources without a deletion marker. It is null while
+discovery runs or has gaps. In either case, `found` is a lower bound.
 If fresh evidence proves that a source moved outside all approved folders,
 Desktop removes it from this count.
-A receipt for a different version does not count as uploaded. Desktop checks
-the source again. If the refresh cannot find it, the scan reports a gap rather
-than assuming that the source moved outside the approved folders.
+A late receipt for an older version does not change the version discovery found.
+If capture reads a different version from the one selected, Desktop checks the
+source again. Only a new discovery pass can mark that source as missing. A
+missing source does not prove that it moved outside the approved folders.
+When Desktop resumes a scan with pending work, a saved receipt can add confirmed bytes
+before discovery confirms the version and increases `uploaded`.
 `scanIncomplete` reports known gaps in the scan. `blocked` counts discovered
 sources that could not proceed or whose captured bytes did not match the
 scanned version. `unsupported` counts discovered sources whose format Cloud
@@ -693,20 +726,23 @@ of saved upload jobs.
 Settings does not show a percentage without a known nonzero total.
 `uploadProgress.transfer` reports required compressed bytes across the captures
 in that scan. `sentBytes` counts bytes backed by current service receipts.
-Desktop keeps accepted contributions after it removes their spool entries.
+Desktop writes each accepted capture's byte counts, integrity receipt, and
+terminal job in one SQLite transaction. It flushes that commit to disk before
+releasing retry bytes. If the commit fails, the worker keeps the capture and
+retries it. Desktop checks a retained receipt against its own capture even if a
+newer version of the same source has since uploaded.
 Matching acceptance receipts from before the scan add no new transfer bytes.
 `totalBytes` stays null until discovery finishes without gaps and every source
 without a matching receipt has a known upload plan. Zero is valid for an empty
 scan or one whose source versions already have matching acceptance receipts.
-The counters exclude reused bytes and do not prove session acceptance.
-Repeated status reads do not add the same capture twice. Provisional receipt
+The counters exclude reused bytes. Upload attempts, retries, and repeated
+status reads do not add the same required chunk twice. Provisional receipt
 expiry can reduce `sentBytes`; Desktop does not keep invalidated credit.
 Earlier accepted versions retain their transfer work if the same source changes
 during the scan. Its new version needs its own plan or matching receipt before
 the total is known again. Proven folder exclusions and deletion markers remove
-that source's contributions. The tracker bounds both source and capture counts
-to 4,096. Reaching either bound can leave totals unknown. These counters share
-the session progress lifetime and its account, policy, and sign-in limits.
+that source's contributions. A scan with more than 4,096 observations uses
+the same counting rules. An individual source read can still have gaps.
 Desktop can report `backgroundProgress` for a separate background sweep.
 It uses the same version and transfer rules as explicit progress. It does not
 reuse the last explicit scan or include other sweeps. `backgroundSyncInProgress`
@@ -726,7 +762,16 @@ A sum of known members is not a complete aggregate when another member is unknow
 Settings does not combine an active full scan with background counters or with
 an idle workspace's earlier results.
 
-The same status shows background and explicit sync work. With measurements, it
+Settings lists session acceptance and compressed transfer separately for each
+verified workspace. For example, Cloud can confirm all `12 MB` of required
+chunks when it has accepted only `97 of 98 sessions`. Bytes use decimal units:
+`1 MB` is `1,000,000 B`. If all `98 of 98` current versions already have
+matching receipts on the next scan, it shows `0 B to transfer`. Before any
+plan or receipt gives a byte measurement, it shows `Unknown`. While discovery
+or planning is incomplete, a measured byte count says `confirmed so far`;
+the final transfer total stays unknown.
+
+The activity line shows background and explicit sync work. With measurements, it
 uses a short line such as `Syncing 2 of 5 sessions (12 MB transferred)`. If the
 total is unknown, `sessions found` describes only the sessions found so far.
 If discovery has no count, Settings shows the accepted count alone when known.
@@ -734,8 +779,8 @@ Unavailable measurements are omitted. Settings does not guess totals,
 percentages, or time remaining.
 Without measurements, an explicit scan can show `Checking folders`. Transfer
 and automatic recovery can show `Syncing sessions`.
-When idle, Settings marks retained explicit results as `Last full scan` or
-`Folder scan incomplete`. These results include the known totals for sessions
+When idle, Settings can show the last background or explicit scan for each
+destination. These results include the known totals for sessions
 and transferred bytes. When active work has no scan measurements, Settings can
 show pending saved uploads.
 That count is not a scan total. If exactly one pending upload has a known byte
@@ -786,13 +831,27 @@ incomplete reservation or read source again.
 Temporary request failures and HTTP 429 capacity rejections defer the current
 upload until its retry deadline. Valid `Retry-After` hints use a 1 to 300 second
 bound. A saved request's delay does not block other ready uploads.
+Once its delay expires, the reservation takes turns with other ready sources.
 The desktop then retries the same saved capture ID after checking current source
 and policy bindings. Saved uploads take priority over new captures. Saved bytes
 remain intact. Historical unknown failures before reservation still require explicit **Retry**.
+Desktop saves the exact reservation request before sending it. If capture
+stops before the request is saved, the selection can restart under the same ID.
+If Desktop loses the reply after sending the request, it replays
+that request under current account and destination authority. For Codex, Desktop
+checks current thread state and the bounded rollout header before replay.
+It does not capture the transcript during replay. Once Cloud confirms the
+reservation, Desktop checks the source observation and folder access before
+capturing new bytes.
+If the source changed or disappeared, Desktop keeps the reservation for
+explicit cancellation.
 
 A proved local queue or disk-capacity refusal before publication saves a separate
 wait. The same capture ID can retry after fresh source and project checks.
-Unknown missing entries cannot use that permission.
+Other sources can use the space that remains. Unknown missing entries cannot
+use that permission. A successful chunk schedules the next ready transfer
+after 50 milliseconds. Desktop rotates among ready captures and Team
+destinations and checks current upload controls on each turn.
 
 Initial registration, part, and finalization conflicts first try renewal of the same reservation,
 manifest hash, and plan. Only a successful renewal permits one replay of the
@@ -841,9 +900,10 @@ bytes, and frozen plan across restarts. Narrowing the approved folder policy
 blocks affected saved captures rather than removing part of their content.
 For Claude, Codex, Pi, and Cursor CLI, the spool checks the file generation in
 the saved job against the files it pins before reservation. A changed file cannot earn a
-receipt for the previous version. If the spool proves it stopped before
-reservation, Desktop retires the new job or clears its verified empty
-capacity-retry entry. Desktop offers the new version on a normal scan.
+receipt for the previous version. Desktop can retire a new job when the spool
+proves that its first reservation never started. A changed file cannot
+authorize release of a request that might already have reached Cloud.
+Desktop offers the new version on a normal scan after the old job retires.
 Older queued Codex captures must pass the same origin check on the saved
 transcript header before transfer. Desktop rechecks native Codex state before
 reservation, transfer, and finalization. A temporary state database lock delays
@@ -879,8 +939,8 @@ again before assigning a new capture ID.
 Older jobs with no saved issuer cannot resume. They keep their IDs and spool
 files but do not use active job slots. Approve the folder again with the current
 issuer to allow a new capture. A job with a different known issuer can resume
-only under its original binding. It still holds its slot and blocks a second
-job for the same source. Retained files still count against local spool limits.
+only under its original binding. It blocks a second job for the same source.
+Retained files still count against local spool limits.
 
 HTTP 202, a successful upload request, transfer receipts, progress counters, and
 an operation ID do not prove full integrity acceptance. Automatic spool release

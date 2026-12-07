@@ -100,7 +100,7 @@ failures remain errors rather than implicit permission.
 Claude reads through the admitted directory handle and keeps at most one
 `PROJECT_RECORD_BYTES` (8 MiB) record and 256 distinct CWD paths of at most
 4,096 UTF-8 bytes. It streams up to `Limits.source_bytes` (512 MiB by default)
-with a 30-second deadline. `project_evidence_with_limits` permits lower byte
+with a 30-second deadline. `project_evidence_with_limits` uses the host's byte
 and schema bounds. An exceeded byte, path-count, or time bound returns `Limit`,
 not a complete-looking partial set. It inspects source-owned top-level `cwd`
 and discards message fields.
@@ -196,12 +196,11 @@ Candidates retain at most one source-directory handle each and share handles
 when possible.
 
 Capture pins file identity, size, modification time, and change time before
-reservation. It saves a `preparing` queue entry, then calls `Transport::reserve`
-immediately before reading native content. It checks pinned files before and
-after streaming. Mutation, reservation failure, or interruption leaves an
-interrupted entry, except for the proved capacity refusal described below.
-Other failures cannot resume native reads under the same capture ID.
-Explicit cancellation and a new ID are required to capture a later generation.
+reservation. Desktop saves the exact reservation request in a `preparing` entry
+before sending it. Capture checks the pinned files before and after streaming.
+If the reserve reply is lost, Desktop can replay the saved request without the
+source. Reading content still requires current permission and the same source
+generation. Staged chunks from an interrupted read cannot start another capture.
 
 Repeating `capture` with an existing identity returns the saved entry. New source
 bytes or metadata sections cannot replace that pending capture. Native bytes
@@ -237,7 +236,8 @@ bytes or selected IDE rows, not database copies or normalized local sessions.
 payload. It returns independent root, child, and fork candidates from the
 OpenCode V2 `session_v2` source contract. V1 stores do not select a fallback.
 Native keys include the provider, database namespace, and session ID before the
-host's stable source scope is added.
+host's stable source scope is added. Reservation and replay use the exact SQLite
+session ID, including punctuation such as the period in `session.1`.
 
 After reservation succeeds, capture opens a read-only snapshot and exports the
 selected session's owned rows and proved native dependencies. Ordinary additive
@@ -253,11 +253,25 @@ real-value bits, text bytes, and blob bytes with bounded fragments. Base64 and
 envelope overhead count toward the expanded source bound. The connection closes
 before capture returns.
 
-OpenCode reserves `limits.source_bytes + METADATA_BYTES` expanded bytes before
-payload reads, even when the selected source is smaller. Admission also reserves
-the conservative compressed bound and both queue record slots. The exporter and
-spool sink both enforce the expanded bound; compressed writes remain bounded.
-Failures leave an interrupted entry, not a smaller successful capture.
+For OpenCode and Cursor IDE, Desktop calls `Candidate::measure_sqlite_export`
+under current full-content and folder consent. It counts the framed bytes while
+hashing the selected rows. If the database or its WAL changes before admission,
+or Desktop reopens a saved selection, Desktop measures again. The spool uses
+the selected export size plus `METADATA_BYTES` for the reservation, capped at the
+capture limit. Desktop saves the current observation before it saves the first
+reservation request. A retry must match the saved observation. After
+reservation, the snapshot must pass the folder checks and match the measured
+digest. The snapshot and metadata must fit the reservation.
+A failed check leaves no uploadable manifest. A retry sends the original saved
+request. If the size check fails and only a confirmed reservation remains,
+Desktop requests cancellation before it releases the local queue entry.
+Other sessions can keep using the available space. Desktop delays another
+attempt at the same source version and size limit.
+
+Library callers that do not measure an export use the configured source
+limit plus `METADATA_BYTES`, also capped at the capture limit. This needs no payload read before
+reservation. Both paths also check the compressed disk budget and room for two
+queue records.
 
 ## Independent stream layout
 
@@ -456,13 +470,20 @@ and digest binding, not the truth of an arbitrary producer claim.
 
 ## Frozen negotiation and confirmed uploads
 
-`Transport` exposes `reserve`, `negotiate`, `status`, `upload_part`, and `complete`.
+`Transport` handles reservation, negotiation, status, part upload, renewal, and
+completion.
 The host owns authentication, consent fences, endpoint and redirect policy,
 timeouts, bounded HTTP decoding, and scheduling. A destination ID is not a URL.
 The host must preserve the verified account, destination, source, capture ID,
 and consent binding across refresh and retries.
 
 Reservation and completion are idempotent for the fixed capture ID.
+`ReservationRequest` contains the capture identity, expanded byte bound, agent,
+source format, native session ID, and Team membership generation or Personal
+`null`. The spool saves these fields before calling `reserve_saved`. It does not
+save credentials or signed URLs. A retry sends the same body under current
+authority. Once capture finishes, no transfer step needs the original file.
+
 `UploadPlan` binds the capture identity, manifest digest, and plan ID. It contains
 one ordered `Upload` or `Reuse` decision for every stream chunk, with its exact
 compressed digest. The plan separately declares required transfer bytes and
@@ -518,17 +539,35 @@ executor across processes. Other platforms return `UnsupportedPlatform`;
 Windows compilation does not establish Windows capture support.
 
 Chunks and queue records are synced before publication. Record updates use
-write, file sync, atomic rename, and directory sync. Interrupted publication and
-terminal deletion have distinct recoverable names. Fully saved captures become
+write, file sync, atomic rename, and directory sync. Before reserve, the spool
+writes `.new-<id>/record.next`, renames the file to `record.json`, then renames
+the directory to `<id>`. On restart, it removes an unpublished directory if it
+is empty or contains only the complete initial record for that ID under either
+name. A conflicting directory for the same ID, an uncertain record, or any
+other file keeps the marker and its bytes in place. Fully saved captures become
 `queued` and survive restart without reopening sources.
 
-Default bounds are 512 MiB per transcript or expanded OpenCode native-row stream,
+Standalone library defaults are 512 MiB per transcript or expanded native-row stream,
 64 KiB per companion and generated metadata stream, 1 GiB expanded capture
 size, 512 queue entries, and 2 GiB of spool bytes. A record cannot exceed 512 KiB.
-File streaming reads use 64 KiB buffers; SQLite uses bounded cell fragments.
-Before reading native content for full capture, the spool reserves conservative
-compressed size and room for two bounded queue records. Limits may be lowered
-within the supported bounds.
+Desktop uses the [service's advertised whole-capture limit](desktop-contract.md#capture-limits)
+instead of the 512 MiB source default. Claude, Codex, and Pi capture read
+pinned transcripts in 64 KiB blocks. Cursor CLI checks one JSONL record of at
+most 8 MiB at a time. Desktop preserves those bytes without building a canonical
+CSV or JSONL copy.
+
+SQLite emits 32 KiB cell fragments in JSONL envelopes of at most 64 KiB.
+OpenCode retains up to 100,000 row IDs and checks referenced media against
+separate limits of 64 MiB per cell and 256 MiB total. Cursor IDE allows up to
+16,384 bubble IDs and limits each JSON value used for ownership proof to 1 MiB.
+
+Gzip writes directly to disk with at most 8 MiB of expanded input per chunk.
+On replay, Desktop verifies a saved part in 64 KiB blocks and sends one part
+per PUT, at most 9 MiB compressed. Plans and status contain descriptors and
+receipts. JSON API requests and responses have a 2 MiB limit.
+
+Before writing native chunks, the spool checks its disk budget against the
+conservative compressed size and room for two bounded queue records.
 
 `SpoolCapacity` distinguishes a queue or disk admission refusal before publication
 and reservation. The host may save a capacity wait and retry the same ID after
@@ -557,24 +596,21 @@ not establish integrity acceptance. Plan and confirmed status survive restart.
 Completion intent is durable before submission. A lost completion response may
 repeat only the same idempotent request. Once submission succeeds, later library
 steps poll its status rather than resubmitting it. After validated status still
-reports pending integrity, the host may replay the original completion request
-with bounded backoff. This replay must keep the same capture identity, reservation,
-manifest, and plan. It does not reset saved completion state or prove acceptance.
+reports pending integrity, the host can call `Spool::replay_finalization` with
+bounded backoff. This uses the saved capture identity, reservation, manifest,
+and plan. A `202` confirms submission only.
 HTTP 202, logout, auth loss, executor stop, or process exit never release bytes.
 Only status with exact bindings, all required upload receipts, and
-`integrity_accepted: true` permits automatic release. Every reused chunk remains
-local until this same acceptance.
-Explicit capture cancellation is the only other byte-release path.
-
-After integrity acceptance, the spool releases chunk files but keeps the bounded
-accepted receipt, manifest, plan, and final status. Restart retains this receipt.
-The spool saves verified status and accepted state in one atomic record update
-before releasing chunks. Opening also recovers a valid accepted status saved
-with a pending state. This recovery preserves the receipt and denies cancellation.
-The host must durably save its accepted fingerprint and terminal request state,
-then call `acknowledge_accepted`. Only that call removes the accepted queue entry.
+`integrity_accepted: true` proves acceptance. The spool saves the verified status
+and accepted state together. It keeps every remaining chunk, including reused
+chunks, until the host commits the accepted fingerprint, transfer progress, and
+terminal request state. Then `acknowledge_accepted` removes the chunks and receipt.
+Restart preserves both. Opening also promotes an older pending record with a
+valid accepted status. An older build may already have removed accepted chunks.
 `cancel` rejects an accepted entry with `AlreadyAccepted`; acknowledgment rejects
-a pending entry with `NotAccepted`.
+a pending entry with `NotAccepted`. Explicit cancellation or an existing proved
+source exclusion can release an unaccepted capture. None of these operations
+deletes a provider file.
 
 The host generates globally unique capture IDs, never reuses terminal IDs, and
 keeps terminal request and accepted-source state durably. The spool is not an
@@ -598,6 +634,32 @@ Desktop uses these routes on the configured resource origin:
 | `POST /v1/captures/{capture_id}/finalize` | Request verification of the stored capture. |
 | `POST /v1/captures/{capture_id}/renew-lease` | Renew the same capture lease. |
 | `POST /v1/captures/{capture_id}/cancel` | Cancel an unaccepted capture under its exact saved reservation. |
+
+Successful reserve, manifest, part-URL, status, renewal, and finalize responses
+can include `Antiburn-Upload-Attempt` and `Antiburn-Upload-Expires-At`. The
+first header contains a UUID. The second contains the attempt's fixed deadline
+in RFC 3339 UTC. Both must occur exactly once or both must be absent. Desktop
+can use status without these headers until it saves an attempt ID. After that,
+Desktop retries a status reply that lacks matching headers. It keeps its saved
+receipts and bytes. Additional response JSON fields do not change these rules.
+
+Cloud sets a 24-hour deadline for each attempt. Desktop uses the service time
+and does not extend it on activity. `Spool::open` checks expired attempts.
+The host also calls `retire_expired_attempts` on wake and during regular work
+while Settings is closed, including while offline or paused. Expiry clears
+provisional receipts and sets `attempt_retired`. The host excludes that attempt
+from its active transfer limit. Its record and chunks still count toward local
+spool capacity. The reservation, manifest, plan, and finalization intent remain.
+If a status reply arrives after expiry, only matching integrity acceptance can
+restore credit for that attempt. On reconnect, Desktop checks status. If
+finalization may have reached Cloud and status conflicts, Desktop replays the
+exact finalize request before renewal. A replacement attempt starts without
+the old receipts under the same capture and plan. If the renewal reply was
+lost, Desktop confirms the new ID by reading the frozen plan under the saved
+reservation. It then saves the attempt and asks for fresh status. When renewal
+supplies the first ID for an older capture, Desktop clears unbound receipts
+before asking for status. If Cloud refused finalization, Desktop can submit it
+again after that check. Only a validated status restores credit.
 
 Finalization returns HTTP 202 with `operation_id` and `status_url`. Desktop
 requires `status_url` to match
@@ -635,9 +697,10 @@ unsupported or unsafe. Capture does not silently omit that source, switch
 formats, or expose raw SQL errors. This is separate from a saved wire format
 that the current build cannot read.
 
-Saved captures from a different wire format return `UnsupportedFormat` before
-record recovery or upload. The spool does not rewrite their records, recompress
-their chunks, or release their bytes. This includes the string-version format.
+The spool leaves records with a different wire format in place and excludes them
+from `entries`. Direct access returns `UnsupportedFormat`. The spool does not
+rewrite their records, recompress their chunks, or release their bytes. This
+includes the string-version format.
 Before changing builds, drain or explicitly cancel pending captures under the
 original build and acknowledge accepted receipts after saving host state. If
 that build is unavailable, preserve a private copy for operator recovery. Do not
@@ -649,34 +712,39 @@ cancellation, then a new ID to capture a later source generation. Do not replace
 queued capture when the source or metadata changes.
 
 For Desktop retry, `Spool::is_empty_preparation` requires only `record.json` and
-no saved manifest, plan, status, or completion. Staged chunks and temporary
-records prevent this recovery. Desktop saves its recovery decision before it
-acts. For a reserved entry it must save service confirmation before
+no saved manifest, plan, status, or completion. Staged chunks prevent this
+recovery. A published preparation with `record.next` stays isolated, even at
+expiry. The spool keeps both records. It also rejects duplicate fields in a
+saved reservation. Desktop saves its recovery decision before it acts.
+For a reserved entry it must save service confirmation before
 `Spool::cancel_empty_preparation` can release the local entry.
 
-The narrow exception is a proved capacity refusal that created no reservation.
-The host can save that proof and a retry deadline, then retry reservation under
-the same capture ID with `Spool::retry_reservation`. Before retrying, it must
-recheck the current account, destination, service, source access, project policy,
-and unchanged source observation. A changed recorded CWD outside approved
-folders, changed source observation, or missing native identity interrupts the
-job without changing its ID or saved spool files. Absence from one discovery page
-does not prove that an identity is missing.
+For an empty preparation with the exact request and an unknown reserve reply,
+`Spool::replay_reservation` sends the saved body and records the reservation ID.
+It does not read the source or authorize capture of a later generation.
+`Spool::retry_reservation` can finish the empty preparation after the host
+rechecks the account, destination, service, source access, project policy, and
+source observation. A restart can leave an empty preparation with both the exact
+request and a confirmed reservation ID. In that case the reply must match the
+saved ID.
+Absence from one discovery page does not prove that the source disappeared.
 
-The host must durably clear the capacity-only retry proof before reservation I/O.
-Unknown delivery, historical failures without this proof, and a generic HTTP 429
-do not permit automatic same-ID source reads. The spool accepts this retry only
-for a present `Preparing` entry with no reservation, manifest, plan, status, or
-completion intent, and no files other than `record.json`. Missing, quarantined,
-reserved, and partial entries fail without changing saved bytes.
+Older records can lack the request. For those entries, only a proved capacity
+refusal with no reservation permits automatic retry. The host clears that proof
+durably before retrying. A generic HTTP 429 does not prove refusal. A missing
+record, staged chunk, or temporary record cannot authorize same-ID source reads.
 
-One corrupt record or invalid spool entry can prevent the whole spool from
-opening. Corruption is not permission to delete bytes, change a capture ID, or
-claim acceptance. Use this recovery procedure:
+The spool keeps damaged records and unrecognized directories in place. Valid
+captures can still resume. Retained files count toward capacity. If the spool
+cannot measure them safely, it refuses new captures until the operator restores
+access. `entries` rechecks a repaired record's layout and retires its attempt
+if the deadline has passed. Use `Spool::is_absent` to confirm a local deletion.
+Omission from `entries` does not prove absence. A root, lock, or global
+inventory failure can still block the spool.
+To recover a damaged entry:
 
-1. Stop all executors for the spool. If limits changed, restore the prior limits
-   before trying to open it again. Saved entries must fit the configured limits;
-   drain pending work and acknowledge accepted receipts before lowering them.
+1. Stop all executors before inspecting or moving files. If the whole inventory
+   exceeds the entry bound, restore the prior queue limit before reopening it.
 2. Preserve a private copy of the spool, its ownership and modes, and the host's
    request and terminal state. Do not attach native bytes or raw records to logs,
    analytics, issues, or support reports.

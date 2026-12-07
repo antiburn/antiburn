@@ -147,9 +147,11 @@ blobs. External attachment files and URL downloads remain excluded.
 
 Project lookup can read bounded local transcript bytes without uploading them.
 Unknown or incomplete CWD evidence cannot authorize capture; a Claude record
-above 8 MiB makes the scan incomplete. The desktop source profile is capped at
-128 MiB per transcript or expanded OpenCode native-row stream, with lower limits
-when required by current service capabilities. Oversized source is not clipped.
+above 8 MiB makes the scan incomplete. Desktop applies the service's expanded
+byte limit to the whole capture, including metadata and any companion. A 1 GB
+advertisement means 1,000,000,000 bytes. Oversized sessions stay local. See
+the [Desktop capture limits](../../docs/cloud/desktop-contract.md#capture-limits) for the source
+allowance and the Desktop 0.13.0 limit.
 Settings provides explicit provider-source access when a supported source is missing.
 
 **Start syncing** does not wait for capture or upload to finish. **Done** remains

@@ -7,16 +7,52 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::PathBuf,
     result::Result,
+    time::{Duration, SystemTime},
 };
 
+#[derive(Default)]
 struct Reservation {
     refusal: Option<TransportError>,
     identities: Vec<CaptureIdentity>,
     generation: Option<String>,
     deny_authority_at: Option<PathBuf>,
+    exact_request_record: Option<PathBuf>,
+    requests: Vec<ReservationRequest>,
+    attempt: Option<UploadAttempt>,
+    before_reply: Option<Box<dyn FnOnce()>>,
 }
 
 impl Transport for Reservation {
+    fn take_upload_attempt(&mut self) -> Option<UploadAttempt> {
+        self.attempt.take()
+    }
+
+    fn reservation_request(
+        &self,
+        identity: &CaptureIdentity,
+        maximum_expanded_bytes: u64,
+    ) -> Result<Option<ReservationRequest>, TransportError> {
+        Ok(self
+            .exact_request_record
+            .as_ref()
+            .map(|_| ReservationRequest {
+                identity: identity.clone(),
+                agent: "claude-code".into(),
+                source_format: "ClaudeJsonl".into(),
+                native_session_id: "session".into(),
+                maximum_expanded_bytes,
+                membership_generation: Some("synthetic-membership".into()),
+            }))
+    }
+
+    fn reserve_saved(&mut self, request: &ReservationRequest) -> Result<String, TransportError> {
+        let path = self.exact_request_record.as_ref().unwrap();
+        let record: QueueEntry = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(record.reservation_request.as_ref(), Some(request));
+        self.requests.push(request.clone());
+        self.reserve(&request.identity, request.maximum_expanded_bytes)
+    }
+
     fn expected_file_generation(&self) -> Option<&str> {
         self.generation.as_deref()
     }
@@ -34,6 +70,9 @@ impl Transport for Reservation {
 
     fn reserve(&mut self, identity: &CaptureIdentity, _: u64) -> Result<String, TransportError> {
         self.identities.push(identity.clone());
+        if let Some(before_reply) = self.before_reply.take() {
+            before_reply();
+        }
         match self.refusal.take() {
             Some(error) => Err(error),
             None => Ok("reservation".into()),
@@ -127,9 +166,7 @@ impl Fixture {
             identity,
             transport: Reservation {
                 refusal,
-                identities: Vec::new(),
-                generation: None,
-                deny_authority_at: None,
+                ..Reservation::default()
             },
             _directory: directory,
         }
@@ -160,6 +197,123 @@ impl Fixture {
     }
 }
 
+// Use the spool writer's real initial record and private file modes. Restore
+// the names on disk at the point where the process stops before publication.
+fn interrupted_publication(file: &str) -> (Fixture, PathBuf) {
+    let mut fixture = Fixture::new(Some(TransportError::Backpressure));
+    let published = fixture.record();
+    fixture.transport.exact_request_record = Some(published.clone());
+    assert!(matches!(
+        fixture.capture(),
+        Err(Error::Transport(TransportError::Backpressure))
+    ));
+    let marker = fixture.path.join(".new-capture");
+    fs::rename(published.parent().unwrap(), &marker).unwrap();
+    let record = marker.join(file);
+    if file == "record.next" {
+        fs::rename(marker.join("record.json"), &record).unwrap();
+    }
+    (fixture, record)
+}
+
+#[test]
+fn restart_releases_an_exact_unpublished_record_before_or_after_its_rename() {
+    for (file, legacy) in [
+        ("record.next", false),
+        ("record.json", false),
+        ("record.next", true),
+    ] {
+        let (mut fixture, record) = interrupted_publication(file);
+        drop(fixture.spool);
+        if legacy {
+            let mut fields: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+            fields.remove("attempt_retired");
+            fields.remove("reservation_request");
+            fs::write(&record, serde_json::to_vec(&fields).unwrap()).unwrap();
+        }
+        fixture.spool = Spool::open(&fixture.path, Limits::default()).unwrap();
+        assert!(fixture.spool.is_absent(&fixture.identity).unwrap());
+        assert!(!record.parent().unwrap().exists());
+        let captured = fixture.capture().unwrap();
+        assert_eq!(captured.identity, fixture.identity);
+        assert_eq!(captured.state, CaptureState::Queued);
+        assert_eq!(fixture.spool.entries().unwrap(), vec![captured]);
+    }
+}
+
+#[test]
+fn restart_keeps_damaged_or_ambiguous_unpublished_records() {
+    let (mut fixture, record) = interrupted_publication("record.next");
+    let bytes = fs::read(&record).unwrap();
+    let template: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let mut reserved = template.clone();
+    reserved["reservation_id"] = "known-reservation".into();
+    let mut missing = template.clone();
+    missing.as_object_mut().unwrap().remove("reservation_id");
+    let mut missing_flag = template.clone();
+    missing_flag
+        .as_object_mut()
+        .unwrap()
+        .remove("attempt_retired");
+    let mut rebound = template.clone();
+    rebound["identity"]["capture_id"] = "other-capture".into();
+    let mut unknown = template;
+    unknown["reservation_request"]["unknown_field"] = true.into();
+    let mut duplicate = br#"{"state":"preparing","#.to_vec();
+    duplicate.extend_from_slice(&bytes[1..]);
+
+    for damaged in [
+        bytes[..bytes.len() - 1].to_vec(),
+        serde_json::to_vec(&reserved).unwrap(),
+        serde_json::to_vec(&missing).unwrap(),
+        serde_json::to_vec(&missing_flag).unwrap(),
+        serde_json::to_vec(&rebound).unwrap(),
+        serde_json::to_vec(&unknown).unwrap(),
+        duplicate,
+    ] {
+        drop(fixture.spool);
+        fs::write(&record, &damaged).unwrap();
+        fixture.spool = Spool::open(&fixture.path, Limits::default()).unwrap();
+        assert!(!fixture.spool.is_absent(&fixture.identity).unwrap());
+        assert!(matches!(fixture.capture(), Err(Error::CorruptSpool)));
+        assert_eq!(fs::read(&record).unwrap(), damaged);
+    }
+    assert_eq!(fixture.transport.requests.len(), 1);
+}
+
+#[test]
+fn other_files_or_sibling_directories_keep_an_unpublished_capture_isolated() {
+    for extra in [
+        ".new-capture/record.json",
+        ".new-capture/chunk-transcript-00000.gz",
+        "capture/record.json",
+        ".delete-capture/record.json",
+    ] {
+        let (mut fixture, record) = interrupted_publication("record.next");
+        let initial = fs::read(&record).unwrap();
+        let other = fixture.path.join(extra);
+        let parent = other.parent().unwrap();
+        fs::create_dir_all(parent).unwrap();
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&other, b"keep these bytes").unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o600)).unwrap();
+        drop(fixture.spool);
+
+        fixture.spool = Spool::open(&fixture.path, Limits::default()).unwrap();
+        assert!(fixture.spool.entries().unwrap().is_empty());
+        assert!(!fixture.spool.is_absent(&fixture.identity).unwrap());
+        assert!(matches!(fixture.capture(), Err(Error::CorruptSpool)));
+        fixture.identity.capture_id = "healthy".into();
+        fixture.transport.exact_request_record = Some(fixture.record());
+        let healthy = fixture.capture().unwrap();
+        assert_eq!(healthy.state, CaptureState::Queued);
+        assert_eq!(fixture.spool.entries().unwrap(), vec![healthy]);
+        assert_eq!(fs::read(&record).unwrap(), initial);
+        assert_eq!(fs::read(&other).unwrap(), b"keep these bytes");
+    }
+}
+
 #[test]
 fn source_authority_refusal_keeps_the_reservation_without_spooling_content() {
     let mut fixture = Fixture::new(None);
@@ -184,6 +338,120 @@ fn source_authority_refusal_keeps_the_reservation_without_spooling_content() {
         .map(|entry| entry.unwrap().path())
         .collect();
     assert_eq!(files, [record]);
+}
+
+#[test]
+fn expiry_preserves_a_staged_preparation_record_during_a_sweep_and_at_restart() {
+    for startup in [false, true] {
+        let mut fixture = Fixture::new(None);
+        let record = fixture.record();
+        let next = record.with_file_name("record.next");
+        let deadline = SystemTime::now() + Duration::from_secs(3600);
+        fixture.transport.attempt =
+            Some(UploadAttempt::new("00000000-0000-4000-8000-000000000012", deadline).unwrap());
+        fixture.transport.exact_request_record = Some(record.clone());
+        fixture.transport.deny_authority_at = Some(record.clone());
+        assert!(matches!(
+            fixture.capture(),
+            Err(Error::Transport(TransportError::Unauthorized))
+        ));
+        let mut entry = fixture.spool.entries().unwrap().remove(0);
+        assert!(fixture.spool.is_empty_preparation(&entry).unwrap());
+        if startup {
+            // The attempt expired while Desktop was closed.
+            entry.upload_attempt.as_mut().unwrap().expires_at = SystemTime::UNIX_EPOCH;
+            fs::write(&record, serde_json::to_vec(&entry).unwrap()).unwrap();
+        }
+        let before = fs::read(&record).unwrap();
+        let staged = b"{\"state\":\"queued\",";
+        fs::write(&next, staged).unwrap();
+        fs::set_permissions(&next, fs::Permissions::from_mode(0o600)).unwrap();
+        if startup {
+            drop(fixture.spool);
+            fixture.spool = Spool::open(&fixture.path, Limits::default()).unwrap();
+        } else {
+            fixture.spool.retire_expired_attempts(deadline).unwrap();
+        }
+        assert!(fixture.spool.entries().unwrap().is_empty());
+        assert!(!fixture.spool.is_empty_preparation(&entry).unwrap());
+        assert!(fixture.spool.cancel_empty_preparation(&entry).is_err());
+        assert!(fixture.retry().is_err());
+        assert_eq!(fixture.transport.requests.len(), 1);
+
+        let damaged = fixture.identity.clone();
+        fixture.identity.capture_id = "healthy".into();
+        fixture.transport.deny_authority_at = None;
+        fixture.transport.exact_request_record = Some(fixture.record());
+        let healthy = fixture.capture().unwrap();
+        drop(fixture.spool);
+        fixture.spool = Spool::open(&fixture.path, Limits::default()).unwrap();
+        assert_eq!(fixture.spool.entries().unwrap(), vec![healthy]);
+        assert!(!fixture.spool.is_absent(&damaged).unwrap());
+        assert_eq!(fs::read(&record).unwrap(), before);
+        assert_eq!(fs::read(&next).unwrap(), staged);
+    }
+}
+
+#[test]
+fn suppressed_preparation_recovery_requires_the_exact_identity_and_held_lock() {
+    let mut fixture = Fixture::new(Some(TransportError::Offline));
+    let record = fixture.record();
+    fixture.transport.exact_request_record = Some(record.clone());
+    assert!(fixture.capture().is_err());
+    let saved = fs::read(&record).unwrap();
+    let mut cancelled: QueueEntry = serde_json::from_slice(&saved).unwrap();
+    cancelled.state = CaptureState::Cancelled;
+    let next = record.with_file_name("record.next");
+    let staged = serde_json::to_vec(&cancelled).unwrap();
+    fs::write(&next, &staged).unwrap();
+    fs::set_permissions(&next, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut other = fixture.identity.clone();
+    other.destination_id = "other-destination".into();
+    assert!(matches!(
+        fixture.spool.finish_suppressed_preparation(&other),
+        Err(Error::IdentityMismatch)
+    ));
+
+    fs::remove_file(fixture.path.join("queue.lock")).unwrap();
+    let _new_owner = Spool::open(&fixture.path, Limits::default()).unwrap();
+    assert!(matches!(
+        fixture
+            .spool
+            .finish_suppressed_preparation(&fixture.identity),
+        Err(Error::Busy)
+    ));
+    assert_eq!(fs::read(record).unwrap(), saved);
+    assert_eq!(fs::read(next).unwrap(), staged);
+}
+
+#[test]
+fn restart_rejects_duplicate_reservation_bounds_without_dispatch() {
+    let mut fixture = Fixture::new(Some(TransportError::Offline));
+    let record = fixture.record();
+    fixture.transport.exact_request_record = Some(record.clone());
+    assert!(matches!(
+        fixture.capture(),
+        Err(Error::Transport(TransportError::Offline))
+    ));
+    let original = fs::read_to_string(&record).unwrap();
+    let bound = fixture.transport.requests[0].maximum_expanded_bytes;
+    let duplicate = original.replace(
+        &format!(r#""maximum_expanded_bytes":{bound}"#),
+        r#""maximum_expanded_bytes":70000,"maximum_expanded_bytes":80000"#,
+    );
+    assert_ne!(duplicate, original);
+    drop(fixture.spool);
+    fs::write(&record, &duplicate).unwrap();
+
+    let mut spool = Spool::open(&fixture.path, Limits::default()).unwrap();
+    assert!(spool.entries().unwrap().is_empty());
+    assert!(!spool.is_absent(&fixture.identity).unwrap());
+    assert!(matches!(
+        spool.replay_reservation(&fixture.identity, &mut fixture.transport),
+        Err(Error::CorruptSpool)
+    ));
+    assert_eq!(fixture.transport.requests.len(), 1);
+    assert_eq!(fs::read_to_string(record).unwrap(), duplicate);
 }
 
 #[test]
@@ -289,6 +557,152 @@ fn ordinary_capture_does_not_infer_retry_permission_from_an_old_empty_record() {
     assert_eq!(fixture.capture().unwrap().state, CaptureState::Preparing);
     assert_eq!(fixture.transport.identities.len(), 1);
     assert_eq!(fs::read(fixture.record()).unwrap(), record);
+    assert!(matches!(
+        fixture
+            .spool
+            .replay_reservation(&fixture.identity, &mut fixture.transport),
+        Err(Error::InterruptedCapture)
+    ));
+}
+
+#[test]
+fn lost_reservation_replays_the_durable_request_after_restart_without_the_source() {
+    let mut fixture = Fixture::new(Some(TransportError::Offline));
+    fixture.transport.exact_request_record = Some(fixture.record());
+    assert!(matches!(
+        fixture.capture(),
+        Err(Error::Transport(TransportError::Offline))
+    ));
+    let request = fixture.transport.requests[0].clone();
+    assert!(fixture.spool.entries().unwrap()[0].can_replay_reservation());
+    fs::rename(
+        fixture.candidate.source_path(),
+        fixture.path.parent().unwrap().join("moved-session.jsonl"),
+    )
+    .unwrap();
+    drop(fixture.spool);
+
+    let mut spool = Spool::open(&fixture.path, Limits::default()).unwrap();
+    let entry = spool
+        .replay_reservation(&fixture.identity, &mut fixture.transport)
+        .unwrap();
+    assert_eq!(
+        fixture.transport.requests,
+        vec![request.clone(), request.clone()]
+    );
+    assert_eq!(entry.reservation_id.as_deref(), Some("reservation"));
+    assert_eq!(entry.reservation_request, Some(request));
+    assert!(!entry.can_replay_reservation());
+    assert!(spool.is_empty_preparation(&entry).unwrap());
+}
+
+#[test]
+fn reservation_replay_does_not_dispatch_after_the_lock_is_replaced() {
+    let mut fixture = Fixture::new(Some(TransportError::Offline));
+    fixture.transport.exact_request_record = Some(fixture.record());
+    assert!(fixture.capture().is_err());
+    let before = fs::read(fixture.record()).unwrap();
+    fs::remove_file(fixture.path.join("queue.lock")).unwrap();
+    let _new_owner = Spool::open(&fixture.path, Limits::default()).unwrap();
+
+    assert!(matches!(
+        fixture
+            .spool
+            .replay_reservation(&fixture.identity, &mut fixture.transport),
+        Err(Error::Busy)
+    ));
+    assert_eq!(fixture.transport.requests.len(), 1);
+    assert_eq!(fs::read(fixture.record()).unwrap(), before);
+}
+
+#[test]
+fn late_reservation_reply_does_not_overwrite_a_queued_capture() {
+    for restore_lock in [false, true] {
+        let mut fixture = Fixture::new(Some(TransportError::Offline));
+        let record = fixture.record();
+        fixture.transport.exact_request_record = Some(record.clone());
+        assert!(fixture.capture().is_err());
+        let identity = fixture.identity.clone();
+        let candidate = fixture.candidate.clone();
+        let path = fixture.path.clone();
+        let before_reply = move || {
+            let lock = path.join("queue.lock");
+            let old_lock = path.with_file_name("previous-lock");
+            fs::rename(&lock, &old_lock).unwrap();
+            let mut replacement = Spool::open(&path, Limits::default()).unwrap();
+            let mut transport = Reservation {
+                exact_request_record: Some(record),
+                ..Reservation::default()
+            };
+            let queued = replacement
+                .retry_reservation(
+                    identity,
+                    &candidate,
+                    MetadataSections::new(),
+                    &mut transport,
+                )
+                .unwrap();
+            assert_eq!(queued.state, CaptureState::Queued);
+            drop(replacement);
+            if restore_lock {
+                // The inode check alone cannot detect this intervening owner.
+                fs::rename(old_lock, lock).unwrap();
+            }
+        };
+        fixture.transport.before_reply = Some(Box::new(before_reply));
+
+        let result = fixture
+            .spool
+            .replay_reservation(&fixture.identity, &mut fixture.transport);
+        if restore_lock {
+            assert!(matches!(result, Err(Error::InterruptedCapture)));
+        } else {
+            assert!(matches!(result, Err(Error::Busy)));
+        }
+        assert_eq!(
+            fixture.transport.requests,
+            vec![fixture.transport.requests[0].clone(); 2]
+        );
+        drop(fixture.spool);
+        let queued = Spool::open(&fixture.path, Limits::default())
+            .unwrap()
+            .entries()
+            .unwrap()
+            .remove(0);
+        assert_eq!(queued.state, CaptureState::Queued);
+        assert_eq!(queued.identity, fixture.identity);
+        assert_eq!(
+            queued.reservation_request.as_ref(),
+            fixture.transport.requests.first()
+        );
+        assert!(queued.manifest.is_some());
+    }
+}
+
+#[test]
+fn unchanged_source_can_finish_an_empty_reserved_capture_after_restart() {
+    let mut fixture = Fixture::new(Some(TransportError::Offline));
+    fixture.transport.exact_request_record = Some(fixture.record());
+    assert!(fixture.capture().is_err());
+    let reserved = fixture
+        .spool
+        .replay_reservation(&fixture.identity, &mut fixture.transport)
+        .unwrap();
+    assert!(fixture.spool.is_empty_preparation(&reserved).unwrap());
+    drop(fixture.spool);
+    fixture.spool = Spool::open(&fixture.path, Limits::default()).unwrap();
+    let entry = fixture.retry().unwrap();
+    assert_eq!(entry.state, CaptureState::Queued);
+    assert_eq!(fixture.transport.requests.len(), 3);
+    assert!(
+        fixture
+            .transport
+            .requests
+            .iter()
+            .all(|request| Some(request) == entry.reservation_request.as_ref())
+    );
+    assert_eq!(entry.reservation_id, reserved.reservation_id);
+    assert!(entry.manifest.is_some());
 }
 
 #[test]

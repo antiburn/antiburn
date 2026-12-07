@@ -7,6 +7,7 @@ use super::{
     repository_checkout::{CheckoutOrigin, CheckoutOriginCache},
     repository_origin::legacy_repository_origin_for_off_choice,
     sync,
+    upload::MAX_DESKTOP_CAPTURE_BYTES,
 };
 use crate::session_folder_paths::SessionFolderPaths;
 use crate::store::{
@@ -62,7 +63,6 @@ const PROJECT_DISCOVERY_INCOMPLETE: &str =
 const PROJECT_SCAN_CANDIDATES: usize = 4096;
 const PROJECT_SCAN_PAGE_CANDIDATES: usize = 512;
 const CLAUDE_SCAN_BYTES: u64 = 64 * 1024 * 1024;
-const CLAUDE_FIRST_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
 static NEXT_PROJECT_SCAN_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Read-only scope copied from the current Cloud snapshot. It cannot grant consent.
@@ -185,8 +185,9 @@ impl Cache {
         self.scan_bytes = 0;
     }
 
-    /// The first uncached Claude transcript can use the full per-source limit.
-    /// After that read, only the remaining shared scan budget is available.
+    /// An uncached Claude source must fit the Desktop upload ceiling.
+    /// The first transcript can exceed the shared scan budget. Later reads
+    /// must fit what remains of that budget.
     pub(super) fn evidence(
         &mut self,
         account: &str,
@@ -221,13 +222,32 @@ impl Cache {
         let claude_limits;
         let limits =
             if candidate.source_kind() == antiburn_cloud_capture::CaptureSourceKind::ClaudeJsonl {
-                let bytes = std::fs::symlink_metadata(candidate.source_path())
+                let transcript_bytes = candidate
+                    .source_path()
+                    .symlink_metadata()
                     .map_err(|_| "Session source metadata is unavailable.")?
                     .len();
-                if bytes > limits.source_bytes.min(CLAUDE_FIRST_SOURCE_BYTES) {
+                let companion_bytes = if candidate.native_agent_id().is_some() {
+                    match candidate
+                        .source_path()
+                        .with_extension("meta.json")
+                        .symlink_metadata()
+                    {
+                        Ok(metadata) if metadata.is_file() => metadata.len(),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+                        _ => return Err("Session source metadata is unavailable.".into()),
+                    }
+                } else {
+                    0
+                };
+                let bytes = transcript_bytes.max(1);
+                // Every capture needs a nonempty metadata stream.
+                if bytes > limits.source_bytes
+                    || companion_bytes > antiburn_cloud_capture::METADATA_BYTES
+                    || transcript_bytes.saturating_add(companion_bytes) >= MAX_DESKTOP_CAPTURE_BYTES
+                {
                     return Err("Could not read recorded project metadata.".into());
                 }
-                let bytes = bytes.max(1);
                 let budget = CLAUDE_SCAN_BYTES;
                 #[cfg(test)]
                 let budget = self.claude_scan_limit.unwrap_or(budget);
@@ -1544,6 +1564,9 @@ fn confirm_project_choices_in_roots(
     }
     let mut scans = ProjectScans::new(selected_roots.clone());
     let mut partial = vec![false; selected_roots.len()];
+    let limits = sync::metadata_limits();
+    // Leave room for another bounded turn after the largest allowed transcript.
+    let mut claude_bytes_left = limits.source_bytes + CLAUDE_SCAN_BYTES;
     while targets.iter().any(|target| !target.is_confirmed()) {
         let Some((index, listing)) = located.pop().or_else(|| {
             scans.next(
@@ -1566,16 +1589,36 @@ fn confirm_project_choices_in_roots(
         let listing = listing?;
         partial[index] |= listing.partial;
         for candidate in listing.candidates {
-            if !current() {
-                return Err("Cloud account or upload controls changed.".into());
-            }
-            let evidence = match cache.evidence(
-                &binding.account_id,
-                &binding.destination_id,
-                root,
-                &candidate,
-                &sync::metadata_limits(),
-            ) {
+            let evidence = loop {
+                if !current() {
+                    return Err("Cloud account or upload controls changed.".into());
+                }
+                let claude_limits;
+                let candidate_limits = if root.source_kind == SourceKind::ClaudeJsonl {
+                    claude_limits = antiburn_cloud_capture::Limits {
+                        source_bytes: limits
+                            .source_bytes
+                            .min(claude_bytes_left.saturating_sub(cache.scan_bytes)),
+                        ..limits.clone()
+                    };
+                    &claude_limits
+                } else {
+                    &limits
+                };
+                let result = cache.evidence(
+                    &binding.account_id,
+                    &binding.destination_id,
+                    root,
+                    &candidate,
+                    candidate_limits,
+                );
+                if !matches!(result, Ok(None)) {
+                    break result;
+                }
+                claude_bytes_left = claude_bytes_left.saturating_sub(cache.scan_bytes);
+                cache.begin_scan();
+            };
+            let evidence = match evidence {
                 Ok(Some(evidence)) if evidence.scan_complete() => evidence,
                 _ => {
                     partial[index] = true;

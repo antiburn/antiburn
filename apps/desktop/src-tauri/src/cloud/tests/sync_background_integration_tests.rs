@@ -59,18 +59,32 @@ fn cloud_scheduler_background_counts_acceptance_and_retains_transferred_bytes() 
 }
 
 #[test]
-fn cloud_scheduler_background_saved_verification_needs_no_fresh_scan_tracker() {
-    let mut fixture = Fixture::new(VERIFY_PENDING, 0);
+fn cloud_scheduler_background_saved_verification_restores_its_scan_without_settings() {
+    let mut fixture = Fixture::new(READY, 0);
+    write_source(&fixture.root, &fixture.project, "second", "another session");
+    fixture.accept_first();
+    fixture
+        .service
+        .mode
+        .store(VERIFY_PENDING, Ordering::Release);
     for _ in 0..6 {
         fixture.runner.next_integrity_poll = None;
         fixture.turn();
     }
+    let before = background(&fixture.published_status());
+    assert_eq!(before["uploaded"], 1);
+    assert_eq!(before["total"], 2);
+    let bytes = &before["transfer"]["sentBytes"];
+    assert!(bytes.as_u64().unwrap() > 0);
+    assert_eq!(bytes, &before["transfer"]["totalBytes"]);
+
     fixture.restart_scheduler();
+    // A regular discovery turn can run before the pending integrity poll.
+    fixture.runner.next_integrity_poll = Some(Instant::now() + Duration::from_secs(60));
     fixture.turn();
-    fixture.runner.state = State::Ready;
     let status = fixture.published_status();
     assert!(status.background_sync_in_progress);
-    assert!(status.background_progress.is_none());
+    assert_eq!(background(&status), before);
     assert!(status.upload_progress.is_none());
     assert!(
         status
@@ -78,6 +92,355 @@ fn cloud_scheduler_background_saved_verification_needs_no_fresh_scan_tracker() {
             .is_some_and(|count| count > 0)
     );
     assert!(!status.full_sync_in_progress);
+    fixture.service.mode.store(READY, Ordering::Release);
+    fixture.runner.next_integrity_poll = None;
+    fixture.turn();
+    let completed = background(&fixture.published_status());
+    assert_eq!(completed["uploaded"], 2);
+    assert_eq!(completed["transfer"], before["transfer"]);
+}
+
+fn next_pending_verification(fixture: &mut Fixture) -> QueueEntry {
+    for _ in 0..10 {
+        fixture.turn();
+        if let Some(entry) = fixture
+            .host
+            .spool()
+            .unwrap()
+            .entries()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.state == CaptureState::AwaitingIntegrity)
+        {
+            return entry;
+        }
+    }
+    panic!("the capture did not reach integrity verification");
+}
+
+fn background_scan_with_one_frozen_source() -> (Fixture, QueueEntry) {
+    let mut fixture = Fixture::new(VERIFY_PENDING, 0);
+    write_source(
+        &fixture.root,
+        &fixture.project,
+        "z-second",
+        "second session",
+    );
+    let first = next_pending_verification(&mut fixture);
+    assert!(first.identity.source_id.ends_with("/session"));
+    assert_eq!(background(&fixture.published_status())["found"], 2);
+    (fixture, first)
+}
+
+#[test]
+fn cloud_scheduler_background_rechecks_missing_and_healthy_sources_after_an_early_receipt() {
+    for remove_first in [false, true] {
+        let (mut fixture, first) = background_scan_with_one_frozen_source();
+        let first_bytes = first.progress().unwrap().required_transfer_bytes;
+        assert!(first_bytes > 0);
+
+        fixture.restart_scheduler();
+        if remove_first {
+            fs::remove_file(fixture.root.join("session.jsonl")).unwrap();
+        }
+        fixture.service.mode.store(READY, Ordering::Release);
+        fixture.turn();
+        let early = fixture.published_status();
+        assert_eq!(early.accepted_count, 1);
+        assert!(fixture.host.spool().unwrap().entries().unwrap().is_empty());
+        let progress = background(&early);
+        assert_eq!(progress["found"], 2);
+        assert_eq!(progress["scanIncomplete"], false);
+        assert_eq!(progress["uploaded"], 0);
+        assert_eq!(progress["blocked"], 0);
+        assert_eq!(
+            progress["transfer"],
+            serde_json::json!({ "sentBytes": first_bytes, "totalBytes": null })
+        );
+
+        fixture
+            .service
+            .mode
+            .store(VERIFY_PENDING, Ordering::Release);
+        let second = next_pending_verification(&mut fixture);
+        assert!(second.identity.source_id.ends_with("/z-second"));
+        let second_bytes = second.progress().unwrap().required_transfer_bytes;
+        assert!(second_bytes > 0);
+        fixture.service.mode.store(READY, Ordering::Release);
+        fixture.runner.next_integrity_poll = None;
+        fixture.turn();
+        let completed = fixture.published_status();
+        assert_eq!(completed.accepted_count, 2);
+        assert!(!completed.background_sync_in_progress);
+        assert!(fixture.host.spool().unwrap().entries().unwrap().is_empty());
+        assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 2);
+        let progress = background(&completed);
+        let bytes = first_bytes + second_bytes;
+        assert_eq!(progress["transfer"]["sentBytes"], bytes);
+        if remove_first {
+            assert_eq!(progress["uploaded"], 1);
+            assert_eq!(progress["found"], 2);
+            assert_eq!(progress["blocked"], 1);
+            assert_eq!(progress["scanIncomplete"], true);
+            assert!(progress["total"].is_null());
+            assert!(progress["transfer"]["totalBytes"].is_null());
+        } else {
+            assert_eq!(progress["uploaded"], 2);
+            assert_eq!(progress["total"], 2);
+            assert_eq!(progress["blocked"], 0);
+            assert_eq!(progress["scanIncomplete"], false);
+            assert_eq!(progress["transfer"]["totalBytes"], bytes);
+        }
+        fixture.restart_scheduler();
+        assert_eq!(background(&fixture.published_status()), progress);
+    }
+}
+
+#[test]
+fn cloud_scheduler_background_keeps_a_missing_source_blocked_after_a_late_receipt() {
+    let (mut fixture, first) = background_scan_with_one_frozen_source();
+    fs::remove_file(fixture.root.join("session.jsonl")).unwrap();
+    fixture.restart_scheduler();
+    fixture.runner.next_integrity_poll = Some(Instant::now() + Duration::from_secs(60));
+    fixture.turn();
+    assert_eq!(background(&fixture.published_status())["blocked"], 1);
+
+    fixture.service.mode.store(READY, Ordering::Release);
+    fixture.accept_first();
+    let status = fixture.published_status();
+    assert_eq!(status.accepted_count, 1);
+    let progress = background(&status);
+    assert_eq!(progress["uploaded"], 0);
+    assert_eq!(progress["blocked"], 1);
+    assert_eq!(progress["scanIncomplete"], true);
+    assert!(progress["total"].is_null());
+    assert_eq!(
+        progress["transfer"]["sentBytes"],
+        first.progress().unwrap().required_transfer_bytes
+    );
+}
+
+#[test]
+fn cloud_scheduler_background_late_receipt_preserves_a_rediscovered_version() {
+    let (mut fixture, old) = background_scan_with_one_frozen_source();
+    let old_bytes = old.progress().unwrap().required_transfer_bytes;
+    fixture.runner.next_integrity_poll = Some(Instant::now() + Duration::from_secs(60));
+    fixture.turn();
+    assert_eq!(background(&fixture.published_status())["total"], 2);
+    write_source(
+        &fixture.root,
+        &fixture.project,
+        "session",
+        "changed before restart",
+    );
+    let metadata = fs::metadata(fixture.root.join("session.jsonl")).unwrap();
+    let version = antiburn_cloud_capture::file_generation_key(&[metadata]).unwrap();
+    fixture.restart_scheduler();
+    fixture.runner.next_integrity_poll = Some(Instant::now() + Duration::from_secs(60));
+    fixture.turn();
+    let discovered = background(&fixture.published_status());
+    assert_eq!(discovered["total"], 2);
+    assert_eq!(discovered["uploaded"], 0);
+    let observed_version: String = fixture
+        .store
+        .lock()
+        .query_row(
+            "SELECT observation FROM cloud_upload_scan_source WHERE source_id=?",
+            [&old.identity.source_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(observed_version, version);
+
+    fixture.service.mode.store(READY, Ordering::Release);
+    fixture.accept_first();
+    let accepted_old = background(&fixture.published_status());
+    assert_eq!(accepted_old["uploaded"], 0);
+    assert_eq!(accepted_old["blocked"], 0);
+    assert_eq!(accepted_old["total"], 2);
+    assert_eq!(accepted_old["scanIncomplete"], false);
+    assert_eq!(accepted_old["transfer"]["sentBytes"], old_bytes);
+
+    fixture
+        .service
+        .mode
+        .store(VERIFY_PENDING, Ordering::Release);
+    fixture.runner.next_reconcile = None;
+    let new = next_pending_verification(&mut fixture);
+    assert_eq!(new.identity.source_id, old.identity.source_id);
+    assert_ne!(new.identity.capture_id, old.identity.capture_id);
+    fixture.service.mode.store(READY, Ordering::Release);
+    fixture.runner.next_integrity_poll = None;
+    fixture.turn();
+    let accepted_new = background(&fixture.published_status());
+    assert_eq!(accepted_new["uploaded"], 1);
+    assert_eq!(accepted_new["total"], 2);
+    assert_eq!(accepted_new["blocked"], 0);
+    assert_eq!(
+        accepted_new["transfer"]["sentBytes"],
+        old_bytes + new.progress().unwrap().required_transfer_bytes
+    );
+}
+
+#[test]
+fn cloud_scheduler_background_retained_receipt_counts_bytes_before_rediscovery() {
+    let mut fixture = Fixture::new(VERIFY_PENDING, 0);
+    for id in ["z-second", "zz-third"] {
+        write_source(&fixture.root, &fixture.project, id, "another session");
+    }
+    let first = next_pending_verification(&mut fixture);
+    let first_bytes = first.progress().unwrap().required_transfer_bytes;
+    assert!(first_bytes > 0);
+    fixture
+        .store
+        .lock()
+        .execute_batch(
+            "CREATE TRIGGER delay_receipt BEFORE INSERT ON cloud_upload_scan_transfer
+         WHEN NEW.terminal BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END;",
+        )
+        .unwrap();
+    fixture.service.mode.store(READY, Ordering::Release);
+    fixture.runner.next_integrity_poll = None;
+    fixture.turn();
+    fixture.turn();
+    let entries = fixture.host.spool().unwrap().entries().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.identity == first.identity && entry.state == CaptureState::Accepted)
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.state == CaptureState::Queued)
+    );
+    let before = background(&fixture.published_status());
+    assert_eq!(before["found"], 3);
+    assert_eq!(before["uploaded"], 0);
+    fixture
+        .store
+        .lock()
+        .execute_batch("DROP TRIGGER delay_receipt")
+        .unwrap();
+    fs::remove_file(fixture.root.join("session.jsonl")).unwrap();
+
+    fixture.restart_scheduler();
+    fixture.turn();
+    let early = fixture.published_status();
+    let progress = background(&early);
+    assert_eq!(early.accepted_count, 1);
+    assert_eq!(progress["found"], 3);
+    assert!(progress["total"].is_null());
+    assert_eq!(progress["uploaded"], 0);
+    assert_eq!(progress["blocked"], 0);
+    let entries = fixture.host.spool().unwrap().entries().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_ne!(entries[0].identity.source_id, first.identity.source_id);
+    let second_bytes = entries[0].progress().unwrap().confirmed_upload_bytes;
+    assert_eq!(
+        progress["transfer"],
+        serde_json::json!({ "sentBytes": first_bytes + second_bytes, "totalBytes": null })
+    );
+}
+
+#[test]
+fn cloud_scheduler_rechecks_finished_scans_after_restart_before_crediting_receipts() {
+    for (full_sync, progress_key) in [(false, "backgroundProgress"), (true, "uploadProgress")] {
+        for remove_source in [false, true] {
+            let progress =
+                |status: &Status| serde_json::to_value(status).unwrap()[progress_key].clone();
+            let mut fixture = Fixture::new(READY, 0);
+            fixture.accept_first();
+            assert_eq!(background(&fixture.published_status())["uploaded"], 1);
+            write_source(
+                &fixture.root,
+                &fixture.project,
+                "z-second",
+                "before restart",
+            );
+            fixture
+                .service
+                .mode
+                .store(VERIFY_PENDING, Ordering::Release);
+            if full_sync {
+                fixture.schedule_backfill();
+            } else {
+                fixture.runner.next_reconcile = None;
+            }
+            let old = next_pending_verification(&mut fixture);
+            assert!(old.identity.source_id.ends_with("/z-second"));
+            let old_bytes = old.progress().unwrap().required_transfer_bytes;
+            assert!(old_bytes > 0);
+            let before = progress(&fixture.published_status());
+            assert_eq!(before["total"], 2);
+            assert_eq!(before["uploaded"], 1);
+
+            if remove_source {
+                fs::remove_file(fixture.root.join("z-second.jsonl")).unwrap();
+            } else {
+                write_source(
+                    &fixture.root,
+                    &fixture.project,
+                    "z-second",
+                    "changed while closed",
+                );
+            }
+            fixture.restart_scheduler();
+            fixture.service.mode.store(READY, Ordering::Release);
+            fixture.turn();
+            let early = fixture.published_status();
+            assert_eq!(early.accepted_count, 2);
+            assert!(fixture.host.spool().unwrap().entries().unwrap().is_empty());
+            let resumed = progress(&early);
+            assert_eq!(resumed["uploaded"], 1);
+            assert_eq!(resumed["found"], 2);
+            assert!(resumed["total"].is_null());
+            assert_eq!(
+                resumed["transfer"],
+                serde_json::json!({ "sentBytes": old_bytes, "totalBytes": null })
+            );
+            assert_eq!(early.full_sync_in_progress, full_sync);
+            assert_eq!(early.background_sync_in_progress, !full_sync);
+
+            if remove_source {
+                fixture.turn();
+                let completed = fixture.published_status();
+                let missing = progress(&completed);
+                assert_eq!(missing["uploaded"], 1);
+                assert_eq!(missing["found"], 2);
+                assert_eq!(missing["blocked"], 1);
+                assert_eq!(missing["scanIncomplete"], true);
+                assert_eq!(missing["transfer"], resumed["transfer"]);
+                assert!(!completed.full_sync_in_progress);
+                assert!(!completed.background_sync_in_progress);
+            } else {
+                fixture
+                    .service
+                    .mode
+                    .store(VERIFY_PENDING, Ordering::Release);
+                let new = next_pending_verification(&mut fixture);
+                assert_eq!(new.identity.source_id, old.identity.source_id);
+                assert_ne!(new.identity.capture_id, old.identity.capture_id);
+                let rediscovered = progress(&fixture.published_status());
+                assert_eq!(rediscovered["uploaded"], 1);
+                assert_eq!(rediscovered["total"], 2);
+                fixture.service.mode.store(READY, Ordering::Release);
+                fixture.runner.next_integrity_poll = None;
+                fixture.turn();
+                let completed = fixture.published_status();
+                let uploaded = progress(&completed);
+                let bytes = old_bytes + new.progress().unwrap().required_transfer_bytes;
+                assert_eq!(uploaded["uploaded"], 2);
+                assert_eq!(uploaded["total"], 2);
+                assert_eq!(
+                    uploaded["transfer"],
+                    serde_json::json!({ "sentBytes": bytes, "totalBytes": bytes })
+                );
+                assert!(!completed.full_sync_in_progress);
+                assert!(!completed.background_sync_in_progress);
+            }
+        }
+    }
 }
 
 #[test]
@@ -125,6 +488,13 @@ fn cloud_scheduler_full_sync_keeps_ownership_until_verification_finishes() {
         serde_json::to_value(pending).unwrap()["uploadProgress"]["uploaded"],
         0
     );
+    fixture
+        .store
+        .set_cloud_device_upload_enabled(false)
+        .unwrap();
+    fixture.turn_published(&mut observed);
+    assert!(!observed.last().unwrap().full_sync_in_progress);
+    fixture.store.set_cloud_device_upload_enabled(true).unwrap();
     fixture.service.mode.store(READY, Ordering::Release);
     fixture.runner.next_integrity_poll = None;
     fixture.turn_published(&mut observed);
@@ -276,6 +646,7 @@ fn cloud_scheduler_background_keeps_totals_unknown_when_discovery_has_gaps() {
 fn cloud_scheduler_background_counts_a_changed_session_once() {
     let mut fixture = Fixture::new(READY, 0);
     fixture.accept_first();
+    assert_eq!(background(&fixture.published_status())["uploaded"], 1);
     write_source(&fixture.root, &fixture.project, "session", "changed");
     fixture.runner.next_reconcile = None;
     fixture.turn();
@@ -390,6 +761,7 @@ fn cloud_scheduler_background_does_not_add_bytes_to_a_settled_blocked_explicit_s
     let settled = serde_json::to_value(observed.last().unwrap()).unwrap()["uploadProgress"].clone();
     assert_eq!(settled["blocked"], 1);
     assert!(!observed.last().unwrap().full_sync_in_progress);
+    assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 0);
     write_source(
         &fixture.root,
         &fixture.project,
@@ -408,7 +780,13 @@ fn cloud_scheduler_background_does_not_add_bytes_to_a_settled_blocked_explicit_s
             break;
         }
     }
-    assert_eq!(background(observed.last().unwrap())["uploaded"], 1);
+    let completed = background(observed.last().unwrap());
+    assert_eq!(completed["uploaded"], 1);
+    assert_eq!(completed["total"], 1);
+    let bytes = &completed["transfer"];
+    assert!(bytes["sentBytes"].as_u64().unwrap() > 0);
+    assert_eq!(bytes["sentBytes"], bytes["totalBytes"]);
+    assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 1);
 }
 
 #[test]

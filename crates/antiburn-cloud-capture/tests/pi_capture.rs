@@ -171,6 +171,72 @@ fn preserves_the_whole_session_without_inventing_worker_or_runtime_metadata() {
 }
 
 #[test]
+fn decimal_gigabyte_counts_the_encoded_metadata_and_preserves_the_frozen_chunks() {
+    const LIMIT: u64 = 1_000_000_000;
+    let (_temporary, root) = temporary();
+    let file = root.join(FILENAME);
+    fs::write(&file, header(ID, &root)).unwrap();
+    let file_handle = fs::OpenOptions::new().write(true).open(&file).unwrap();
+    let limits = Limits {
+        source_bytes: LIMIT,
+        capture_bytes: LIMIT,
+        ..Limits::default()
+    };
+    let candidate = reopen_pi(&file, ID, &limits).unwrap();
+    let spool_path = root.join("spool");
+    let mut spool = Spool::open(&spool_path, limits).unwrap();
+    let mut identity = identity(&candidate);
+    let sample = spool
+        .capture(
+            identity.clone(),
+            &candidate,
+            Default::default(),
+            &mut Reservation(|_| {}),
+        )
+        .unwrap();
+    let metadata_bytes = sample.manifest.unwrap().streams[1].expanded_bytes;
+    file_handle.set_len(LIMIT - metadata_bytes).unwrap();
+    identity.capture_id = "fits".into();
+    let exact = spool
+        .capture(
+            identity.clone(),
+            &candidate,
+            Default::default(),
+            &mut Reservation(|maximum| assert_eq!(maximum, LIMIT)),
+        )
+        .unwrap();
+    let streams = &exact.manifest.as_ref().unwrap().streams;
+    assert_eq!(
+        streams
+            .iter()
+            .map(|stream| stream.expanded_bytes)
+            .sum::<u64>(),
+        LIMIT
+    );
+    assert_eq!(streams[0].chunks.len(), 120);
+
+    file_handle.set_len(LIMIT - metadata_bytes + 1).unwrap();
+    identity.capture_id = "one-over".into();
+    assert!(matches!(
+        spool.capture(
+            identity,
+            &candidate,
+            Default::default(),
+            &mut Reservation(|maximum| assert_eq!(maximum, LIMIT))
+        ),
+        Err(Error::Limit)
+    ));
+    assert_eq!(
+        fs::read_dir(spool_path.join("one-over")).unwrap().count(),
+        1
+    );
+    drop(spool);
+    fs::remove_file(file).unwrap();
+    let spool = Spool::open(&spool_path, Limits::default()).unwrap();
+    assert!(spool.entries().unwrap().contains(&exact));
+}
+
+#[test]
 fn requires_an_exact_file_suffix_and_the_first_owned_header() {
     let (_temporary, root) = temporary();
     let file = root.join(FILENAME);

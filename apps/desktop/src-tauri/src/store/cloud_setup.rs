@@ -89,6 +89,7 @@ impl Store {
                  WHERE environment_key = 'native' AND wsl_distro IS NULL
                    AND agent = 'claude-code' AND source_kind = 'file';",
         )?;
+        super::cloud_capture::sync::progress::initialize(&transaction)?;
         transaction.commit()?;
         Ok(())
     }

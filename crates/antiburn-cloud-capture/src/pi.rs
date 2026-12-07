@@ -34,6 +34,7 @@ pub fn reopen_pi(path: &Path, native_session_id: &str, limits: &Limits) -> Resul
         source_scope: None,
         project_paths: Vec::new(),
         project_selection: None,
+        sqlite_export: None,
     })
 }
 

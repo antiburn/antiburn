@@ -696,37 +696,31 @@ fn cloud_sync_project_cache_invalidates_same_length_edits_even_when_mtime_is_res
 }
 
 #[test]
-fn cloud_sync_opencode_reservation_uses_verified_service_limits() {
-    let directory = tempfile::tempdir().unwrap();
-    let base = directory.path().canonicalize().unwrap();
-    let project = base.join("project");
-    fs::create_dir(&project).unwrap();
-    let database = base.join("opencode.db");
-    let connection = rusqlite::Connection::open(&database).unwrap();
-    connection
-        .execute_batch(include_str!(
-            "../../../../../../fixtures/cloud/opencode/current.sql"
-        ))
-        .unwrap();
-    connection
-        .execute(
-            "UPDATE session_v2 SET directory=?1 WHERE id='ses_main'",
-            [project.to_str().unwrap()],
-        )
-        .unwrap();
+fn cloud_sync_counts_the_pinned_companion_once_against_a_smaller_advertisement() {
+    use antiburn_cloud_capture::{Error, reopen_claude};
+
+    let (directory, policy, project, _) = fixture();
+    let root = Path::new(&policy.roots[0].path);
+    let children = root.join("session/subagents");
+    fs::create_dir_all(&children).unwrap();
+    let companion = children.join("agent-child.meta.json");
+    fs::write(&companion, b"{}").unwrap();
+    let maximum = 200_000;
     let limits = serde_json::from_value::<super::super::upload::Capabilities>(serde_json::json!({
-        "enabled": true, "max_expanded_bytes": 256 * 1024 * 1024,
-        "chunk_expanded_bytes": 8 * 1024 * 1024,
-        "source_formats": ["ClaudeJsonl", "OpenCodeSqliteV2"],
+        "enabled":true, "max_expanded_bytes":maximum,
+        "chunk_expanded_bytes":antiburn_cloud_capture::CHUNK_BYTES, "source_formats":["ClaudeJsonl"]
     }))
     .unwrap()
     .validate()
     .unwrap()
     .limits;
-    let candidate = discover_opencode(&database, &limits)
-        .unwrap()
-        .into_iter()
-        .find(|candidate| candidate.native_session_id() == "ses_main")
+    let record = serde_json::to_vec(
+        &serde_json::json!({"sessionId":"session", "agentId":"child", "cwd":project}),
+    )
+    .unwrap();
+    let file = children.join("agent-child.jsonl");
+    fs::write(&file, [record.as_slice(), b"\n"].concat()).unwrap();
+    let candidate = reopen_claude(root, "session", Some("child"), &limits)
         .unwrap()
         .in_source_scope("scope")
         .unwrap();
@@ -735,80 +729,228 @@ fn cloud_sync_opencode_reservation_uses_verified_service_limits() {
         .admit_with_limits(&candidate, &limits)
         .unwrap()
         .unwrap();
-    let mut spool = Spool::open(&base.join("spool"), limits).unwrap();
+    let mut spool = Spool::open(
+        &directory.path().canonicalize().unwrap().join("spool"),
+        limits,
+    )
+    .unwrap();
     let mut transport = ReserveOnly {
         reservations: 0,
         maximum: 0,
     };
+    let identity = CaptureIdentity {
+        capture_id: "fits".into(),
+        source_id: candidate.source_id().into(),
+        account_id: "account".into(),
+        destination_id: "personal".into(),
+    };
+    let sample = CaptureIdentity {
+        capture_id: "sample".into(),
+        ..identity.clone()
+    };
+    let sample = spool
+        .capture(sample, &candidate, Default::default(), &mut transport)
+        .unwrap();
+    let metadata_bytes = sample.manifest.unwrap().streams[2].expanded_bytes;
+    let transcript_bytes = (maximum - metadata_bytes - 2) as usize;
+    let mut transcript = Vec::with_capacity(transcript_bytes);
+    for index in 1..=4 {
+        transcript.extend(&record);
+        transcript.resize(index * transcript_bytes / 4 - 1, b' ');
+        transcript.push(b'\n');
+    }
+    fs::write(&file, &transcript).unwrap();
     let entry = spool
         .capture(
-            CaptureIdentity {
-                capture_id: "opencode".into(),
-                account_id: "account".into(),
-                destination_id: "personal".into(),
-                source_id: candidate.source_id().into(),
-            },
+            identity.clone(),
             &candidate,
-            MetadataSections::new(),
+            Default::default(),
             &mut transport,
         )
         .unwrap();
-    assert_eq!(entry.state, CaptureState::Queued);
-    assert!(transport.maximum <= 256 * 1024 * 1024);
+    let streams = entry.manifest.unwrap().streams;
     assert_eq!(
-        transport.maximum,
-        128 * 1024 * 1024 + antiburn_cloud_capture::METADATA_BYTES
+        streams
+            .iter()
+            .map(|stream| stream.expanded_bytes)
+            .sum::<u64>(),
+        maximum
+    );
+    assert_eq!(transport.maximum, maximum);
+    fs::write(companion, b"{}\n").unwrap();
+    let next = CaptureIdentity {
+        capture_id: "one-over".into(),
+        ..identity
+    };
+    assert!(matches!(
+        spool.capture(next, &candidate, Default::default(), &mut transport),
+        Err(Error::Limit)
+    ));
+    assert_eq!(transport.reservations, 3);
+    assert_eq!(
+        fs::read_dir(directory.path().join("spool/one-over"))
+            .unwrap()
+            .count(),
+        1
     );
 }
 
 #[test]
-fn cloud_sync_restart_restores_preparing_as_interrupted_without_recapture() {
-    let (directory, policy, selected, _outside) = fixture();
-    let store = Store::open(directory.path()).unwrap();
-    store.initialize_cloud_setup().unwrap();
-    let policy = store
-        .save_cloud_sync_policy(
-            "account",
-            "personal",
-            "https://api.example",
-            &[SourceSelection {
-                source_kind: SourceKind::ClaudeJsonl,
-                path: policy.roots[0].path.clone(),
-            }],
-            &policy.projects,
-            &policy.project_choices,
-        )
+fn cloud_sync_opencode_reservation_uses_verified_service_limits() {
+    let (directory, mut policy, personal_project, team_project) = fixture();
+    let base = directory.path().canonicalize().unwrap();
+    let database = base.join("opencode.db");
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    connection
+        .execute_batch(include_str!(
+            "../../../../../../fixtures/cloud/opencode/current.sql"
+        ))
         .unwrap();
-    let job = store
-        .enqueue_cloud_sync(
-            &policy,
-            &policy.roots[0].source_scope_id,
-            selected.to_str().unwrap(),
-            &format!("{}/session", policy.roots[0].source_scope_id),
-            "observation",
-        )
-        .unwrap()
-        .unwrap();
-    let entry = QueueEntry {
-        identity: job.identity.clone(),
-        state: CaptureState::Preparing,
-        reservation_id: None,
-        manifest: None,
-        upload_plan: None,
-        server_status: None,
-        completion_submitted: false,
+    policy.roots[0].source_kind = SourceKind::OpenCodeSqliteV2;
+    policy.roots[0].path = database.to_str().unwrap().into();
+    policy.projects[0].source_kind = SourceKind::OpenCodeSqliteV2;
+    policy.projects[0].source_path = policy.roots[0].path.clone();
+    let mut host = capture::Host::new(&base);
+    let mut transport = ReserveOnly {
+        reservations: 0,
+        maximum: 0,
     };
+    for (destination, project, id, maximum) in [
+        ("personal", personal_project, "ses_main", 200_000),
+        ("team", team_project, "ses_child", 1_000_000_000),
+    ] {
+        connection
+            .execute(
+                "UPDATE session_v2 SET directory=?1 WHERE id=?2",
+                [project.to_str().unwrap(), id],
+            )
+            .unwrap();
+        policy.destination_id = destination.into();
+        policy.projects[0].project_path = project.to_str().unwrap().into();
+        let mut selected = discover_policy(&policy, &|| true).unwrap();
+        assert_eq!(selected.len(), 1);
+        let response = serde_json::json!({
+            "enabled": true, "max_expanded_bytes": maximum,
+            "chunk_expanded_bytes": antiburn_cloud_capture::CHUNK_BYTES,
+            "source_formats": ["OpenCodeSqliteV2"],
+        });
+        let mut limits = serde_json::from_value::<super::super::upload::Capabilities>(response)
+            .unwrap()
+            .validate()
+            .unwrap()
+            .limits;
+        limits.spool_bytes = 3 * 1024 * 1024;
+        let candidate = antiburn_cloud_capture::ProjectSelection::new(vec![project])
+            .unwrap()
+            .admit_with_limits(&selected.remove(0).candidate, &limits)
+            .unwrap()
+            .unwrap();
+        host.configure_limits(limits).unwrap();
+        let entry = host
+            .spool()
+            .unwrap()
+            .capture(
+                CaptureIdentity {
+                    capture_id: id.into(),
+                    account_id: "account".into(),
+                    destination_id: destination.into(),
+                    source_id: candidate.source_id().into(),
+                },
+                &candidate,
+                MetadataSections::new(),
+                &mut transport,
+            )
+            .unwrap();
+        assert_eq!(entry.state, CaptureState::Queued);
+        let exported = entry.manifest.unwrap().streams[0].expanded_bytes;
+        assert_eq!(
+            transport.maximum,
+            exported + antiburn_cloud_capture::METADATA_BYTES
+        );
+    }
+    assert_eq!(transport.reservations, 2);
+    assert_eq!(host.spool().unwrap().entries().unwrap().len(), 2);
+}
+
+#[test]
+fn cloud_sync_restart_restores_preparing_as_interrupted_without_recapture() {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    let (directory, original, project, _) = fixture();
+    let base = directory.path().canonicalize().unwrap();
+    let store = Store::open(&base).unwrap();
+    store.initialize_cloud_setup().unwrap();
+    let policy = retry_policy(
+        &store,
+        Path::new(&original.roots[0].path),
+        &project,
+        "personal",
+        None,
+    );
+    let scope = &policy.roots[0].source_scope_id;
+    for (session, reservation) in [("unknown", None), ("reserved", Some("reservation"))] {
+        let job = store
+            .enqueue_cloud_sync(
+                &policy,
+                scope,
+                project.to_str().unwrap(),
+                &format!("{scope}/{session}"),
+                "observation",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.state, JobState::Pending);
+        let path = base.join("cloud-capture-v1").join(&job.identity.capture_id);
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        let record = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path.join("record.json"))
+            .unwrap();
+        // Older releases saved the reservation ID when known, but never the request.
+        serde_json::to_writer(
+            record,
+            &serde_json::json!({
+                "identity": job.identity,
+                "state": "preparing",
+                "reservation_id": reservation,
+                "completion_submitted": false,
+            }),
+        )
+        .unwrap();
+    }
+    drop(store);
+
+    let store = Store::open(&base).unwrap();
+    let mut host = capture::Host::new(&base);
+    let spool = host.spool().unwrap();
+    let entries = spool.entries().unwrap();
+    assert_eq!(entries.len(), 2);
     let mut jobs = store
         .cloud_sync_jobs("account", "personal", "https://api.example")
         .unwrap();
-    restore_jobs(&store, &mut jobs, &[entry]).unwrap();
-    assert_eq!(jobs[0].state, JobState::Interrupted);
-    assert_eq!(
-        store
-            .cloud_sync_job(&job.identity.capture_id)
+    restore_jobs(&store, spool, &mut jobs, &entries).unwrap();
+    assert!(jobs.iter().all(|job| job.state == JobState::Interrupted));
+    for entry in &entries {
+        assert!(spool.is_empty_preparation(entry).unwrap());
+        assert!(entry.reservation_request.is_none());
+        let job = store
+            .cloud_sync_job(&entry.identity.capture_id)
             .unwrap()
-            .unwrap()
-            .state,
-        JobState::Interrupted
-    );
+            .unwrap();
+        assert_eq!(job.state, JobState::Interrupted);
+        assert_eq!(job.identity, entry.identity);
+        let action = saved_retry(&job, Some(entry), true);
+        assert!(matches!(
+            (entry.reservation_id.as_deref(), action),
+            (Some("reservation"), Some(SavedRetry::CancelReservation))
+                | (None, Some(SavedRetry::RecoverEmpty))
+        ));
+    }
+    assert_eq!(spool.entries().unwrap(), entries);
 }

@@ -478,7 +478,7 @@ fn cloud_status_lists_disconnected_team_consent_only_for_the_verified_personal_s
     let statuses = saved_team_statuses(
         &store,
         Some(&personal()),
-        |policy| saved_team_runner_status(&runners, &personal(), policy),
+        |_| panic!("A device control without membership proof must not read saved Team counters"),
         None,
     )
     .unwrap();
@@ -652,7 +652,9 @@ fn cloud_scheduler_keeps_unverified_team_work_without_running_it() {
                 grant_id: session.grant_id.clone(),
             }),
             backfill_revision: Some(policy.revision.clone()),
-            backfill_progress: Some(BackfillProgress::new(&policy, &session.grant_id)),
+            backfill_progress: Some(
+                BackfillProgress::start(&store, &policy, &session.grant_id, false, &[]).unwrap(),
+            ),
             full_sync_pending: true,
             discovery_cursor: Some(cursor.clone()),
             retry_deadlines: BTreeMap::from([(
@@ -660,7 +662,10 @@ fn cloud_scheduler_keeps_unverified_team_work_without_running_it() {
                 (deadline, upload::Failure::Offline),
             )]),
             conflict_attempts: BTreeMap::from([("saved".into(), 2)]),
-            conflict_finalization_replays: BTreeMap::from([("saved".into(), 1)]),
+            finalization_replays: BTreeMap::from([(
+                "saved".into(),
+                (None, FinalizationRecovery::Retry(1)),
+            )]),
             ..Runner::default()
         },
     )]);
@@ -694,7 +699,10 @@ fn cloud_scheduler_keeps_unverified_team_work_without_running_it() {
     assert_eq!(runners[&key].discovery_cursor.as_ref(), Some(&cursor));
     assert_eq!(runners[&key].retry_deadlines["saved"].0, deadline);
     assert_eq!(runners[&key].conflict_attempts["saved"], 2);
-    assert_eq!(runners[&key].conflict_finalization_replays["saved"], 1);
+    assert_eq!(
+        runners[&key].finalization_replays["saved"],
+        (None, FinalizationRecovery::Retry(1))
+    );
     let eligible = [auth::EligibleWorkspace {
         workspace: auth::Workspace {
             id: TEAM.into(),
