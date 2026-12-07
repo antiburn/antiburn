@@ -397,10 +397,10 @@ export interface CloudOngoingStatus {
   fullSyncInProgress?: boolean
   /** A background sweep is discovering or processing uploads for this policy. */
   backgroundSyncInProgress?: boolean
-  /** Measured work for the current background sweep, separate from the last explicit scan. */
+  /** Counts for this destination's current or last background sweep, retained across restarts. */
   backgroundProgress?: CloudOngoingStatus["uploadProgress"]
-  /** Cloud acceptance for sources found by the last explicit backfill for this policy.
-   * The total is null until the scan finishes, or if discovery could not count every source.
+  /** Matching Cloud receipts for the current source versions in this destination's last explicit scan.
+   * One source counts once across overlapping folders. The total is null while discovery runs or has gaps.
    */
   uploadProgress?: {
     uploaded: number
@@ -413,6 +413,7 @@ export interface CloudOngoingStatus {
     unsupported?: number
     scanIncomplete?: boolean
     /** Required compressed bytes across this scan, retained after acceptance.
+     * No transfer object means no byte measurement. A known zero is 0 B.
      * Matching receipts from before the scan add no new bytes. The total stays
      * null until discovery and all required plans are known. Sent bytes follow
      * current receipts and can decrease if provisional parts expire.

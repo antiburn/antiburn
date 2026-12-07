@@ -16,6 +16,80 @@ function sessionCountLabel(count: number, combined: boolean) {
   return `${sessionCountFormat.format(count)} ${unit}${count === 1 ? "" : "s"}`
 }
 
+type ScanProgress = NonNullable<CloudOngoingStatus["uploadProgress"]>
+
+/** A scan with gaps can report counts so far. Its session and byte totals stay unknown. */
+function scanMeasurements({ uploaded, total, found, scanIncomplete, transfer }: ScanProgress) {
+  const sessionTotal = scanIncomplete ? null : (total ?? null)
+  return {
+    uploaded,
+    total: sessionTotal,
+    found,
+    transfer: transfer && {
+      sentBytes: transfer.sentBytes,
+      totalBytes: sessionTotal === null ? null : (transfer.totalBytes ?? null),
+    },
+  }
+}
+
+function sessionProgressCount(
+  uploaded: number,
+  sessionCount: number | null,
+  combined: boolean,
+) {
+  const count = sessionCountLabel(sessionCount ?? uploaded, combined)
+  return sessionCount === null ? count : `${sessionCountFormat.format(uploaded)} of ${count}`
+}
+
+function transferMessage(
+  { sentBytes, totalBytes }: NonNullable<ScanProgress["transfer"]>,
+  view: "compact" | "summary" | "workspace",
+) {
+  if (totalBytes === 0) return "0 B to transfer"
+  const sent = uploadSize(sentBytes)
+  const amount =
+    totalBytes === null || view === "compact" ? sent : `${sent} of ${uploadSize(totalBytes)}`
+  if (view !== "workspace") return `${amount} transferred`
+  return totalBytes === null ? `${sent} confirmed so far; total unknown` : `${amount} confirmed`
+}
+
+/** Show acceptance and transfer evidence for one scan of a verified workspace. */
+export function CloudWorkspaceProgress({
+  workspace,
+  scan,
+  progress,
+}: {
+  workspace: string
+  scan: string
+  progress: CloudOngoingStatus["uploadProgress"]
+}) {
+  const measurement = progress && scanMeasurements(progress)
+  let accepted = "Session count unknown"
+  if (measurement) {
+    const { uploaded, total, found } = measurement
+    accepted = `${sessionProgressCount(uploaded, total, false)} accepted`
+    if (total === null) {
+      accepted +=
+        found == null ? "; total unknown" : ` • ${sessionCountLabel(found, false)} found so far`
+    }
+  }
+  const bytes = measurement?.transfer
+    ? transferMessage(measurement.transfer, "workspace")
+    : "Unknown"
+  return (
+    <section
+      aria-label={`${workspace} upload progress`}
+      className="min-w-0 border-t border-separator px-4 py-2 type-footnote text-label-secondary tabular-nums wrap-anywhere first:border-t-0"
+    >
+      <h3 className="type-callout font-medium! text-label">
+        {workspace} · {scan}
+      </h3>
+      <p>{accepted}</p>
+      <p>Compressed transfer: {bytes}</p>
+    </section>
+  )
+}
+
 /**
  * Keep measured session acceptance and byte transfer visible through routine phases.
  * Omit unavailable measurements and use found counts only as lower bounds.
@@ -27,46 +101,36 @@ export function uploadProgressMessage(
   compact = false,
 ): string | null {
   const progress = policies.flatMap(({ uploadProgress }) =>
-    uploadProgress ? [uploadProgress] : [],
+    uploadProgress ? [scanMeasurements(uploadProgress)] : [],
   )
   if (!progress.length || progress.length !== policies.length) return phase || null
 
   const clauses: string[] = []
   const combined = policies.length > 1
   const uploaded = progress.reduce((sum, value) => sum + value.uploaded, 0)
-  const totalKnown = progress.every((value) => value.total != null && !value.scanIncomplete)
-  const total = totalKnown ? progress.reduce((sum, value) => sum + (value.total ?? 0), 0) : null
+  const total = progress.every((value) => value.total !== null)
+    ? progress.reduce((sum, value) => sum + (value.total ?? 0), 0)
+    : null
   const accepted = combined ? "complete" : "uploaded"
-  const found = totalKnown
-    ? null
-    : progress.reduce(
-        (sum, value) =>
-          sum +
-          (value.scanIncomplete
-            ? (value.found ?? value.uploaded)
-            : (value.total ?? value.found ?? value.uploaded)),
-        0,
-      )
+  const found =
+    total === null
+      ? progress.reduce((sum, value) => sum + (value.total ?? value.found ?? value.uploaded), 0)
+      : null
   if (compact) {
-    const count = sessionCountFormat.format(uploaded)
     if (total !== null && total > 0) {
-      clauses.push(`Syncing ${count} of ${sessionCountLabel(total, combined)}`)
+      clauses.push(`Syncing ${sessionProgressCount(uploaded, total, combined)}`)
     } else if (
       found !== null &&
       (found > uploaded || (found > 0 && progress.some((value) => value.found != null)))
     ) {
-      clauses.push(`Syncing ${count} of ${sessionCountLabel(found, combined)} found`)
+      clauses.push(`Syncing ${sessionProgressCount(uploaded, found, combined)} found`)
     } else if (uploaded > 0) {
       clauses.push(`${sessionCountLabel(uploaded, combined)} ${accepted}`)
     }
   } else if (total === 0) {
     clauses.push("No sessions to upload")
-  } else if (total !== null) {
-    clauses.push(
-      `${sessionCountFormat.format(uploaded)} of ${sessionCountLabel(total, combined)} ${accepted}`,
-    )
   } else {
-    clauses.push(`${sessionCountLabel(uploaded, combined)} ${accepted}`)
+    clauses.push(`${sessionProgressCount(uploaded, total, combined)} ${accepted}`)
     if (found !== null && found > uploaded)
       clauses.push(`${sessionCountLabel(found, combined)} found`)
   }
@@ -74,22 +138,15 @@ export function uploadProgressMessage(
   const transfers = progress.flatMap(({ transfer }) => (transfer ? [transfer] : []))
   if (transfers.length === progress.length) {
     const sentBytes = transfers.reduce((sum, value) => sum + value.sentBytes, 0)
-    if (compact) {
-      const label = clauses[0]
-      return sentBytes > 0
-        ? `${label ?? "Syncing"} (${uploadSize(sentBytes)} transferred)`
-        : (label ?? null)
-    }
     const totalBytes = transfers.every((value) => value.totalBytes !== null)
       ? transfers.reduce((sum, value) => sum + (value.totalBytes ?? 0), 0)
       : null
-    if (sentBytes !== 0 || totalBytes !== 0) {
-      const transfer =
-        totalBytes === null
-          ? `${uploadSize(sentBytes)} transferred`
-          : `${uploadSize(sentBytes)} of ${uploadSize(totalBytes)} transferred`
-      clauses.push(transfer)
+    if (compact) {
+      const label = clauses[0]
+      if (!label && sentBytes === 0) return null
+      return `${label ?? "Syncing"} (${transferMessage({ sentBytes, totalBytes }, "compact")})`
     }
+    clauses.push(transferMessage({ sentBytes, totalBytes }, "summary"))
   }
   if (phase) clauses.push(phase)
   return clauses.join(" • ") || null
@@ -135,26 +192,37 @@ export function savedUploadProgressMessage(policies: readonly CloudOngoingStatus
   return clauses
 }
 
-/** Keep the live region mounted so it can announce a change once. */
+/** Keep measurements readable and announce phase changes in a separate, persistent live region. */
 export function CloudSyncActivity({
   message,
   active,
+  announcement,
 }: {
   message: string | null
   active: boolean
+  announcement: string | null
 }) {
   return (
-    <p role="status" className="flex min-h-8 min-w-0 items-start gap-1 py-1.5">
-      {active && (
-        <span className="flex h-[1lh] shrink-0 items-center" aria-hidden>
-          <LoaderCircle size={13} className="motion-safe:animate-spin" />
-        </span>
-      )}
-      {message && (
-        <span className="min-w-0 tabular-nums wrap-anywhere" title={message}>
-          {message}
-        </span>
-      )}
-    </p>
+    <>
+      <p
+        role="status"
+        aria-live="off"
+        className="flex min-h-8 min-w-0 items-start gap-1 py-1.5"
+      >
+        {active && (
+          <span className="flex h-[1lh] shrink-0 items-center" aria-hidden>
+            <LoaderCircle size={13} className="motion-safe:animate-spin" />
+          </span>
+        )}
+        {message && (
+          <span className="min-w-0 tabular-nums wrap-anywhere" title={message}>
+            {message}
+          </span>
+        )}
+      </p>
+      <span className="sr-only" aria-live="polite" aria-atomic="true">
+        {announcement}
+      </span>
+    </>
   )
 }

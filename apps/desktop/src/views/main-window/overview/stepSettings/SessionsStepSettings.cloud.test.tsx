@@ -353,7 +353,9 @@ it.each(["pause", "scan"])(
       expect(folder).toBeEnabled()
     }
     fireEvent.click(sync)
-    expect(screen.getByText("Starting sync", { exact: true })).toBeVisible()
+    expect(within(sync.closest("footer")!).getByRole("status")).toHaveTextContent(
+      /^Starting sync$/,
+    )
     expect(screen.getByRole("button", { name: "Syncing" })).toBeDisabled()
     expect(upload()).toBeChecked()
     expect(upload()).toBeEnabled()
@@ -476,6 +478,152 @@ it("shows local scan and Cloud sync on the same folder row without changing uplo
     enabled: false,
   })
   expect(invoke.mock.calls.some(([command]) => command === "cloud_enable_sync")).toBe(false)
+})
+
+it("uses current sync counts for saved rows and falls back to the index when counts are withheld", async () => {
+  const indexed = {
+    ...localStudio,
+    key: "local-indexed",
+    repoName: "Indexed",
+    repoRoot: "/Example/Indexed",
+    sessionCount: 4,
+  }
+  mockCloud(false, false, {}, undefined, [], [localStudio, indexed])
+  const { port, ongoing, emitSync } = cloudProjectFixture()
+  const studio = projectGroup()
+  const archived = "/Example/Archived"
+  const saved = ongoingStatus({
+    status: "route_denied",
+    consentVersion: "desktop-project-sync-v1",
+    deviceUploadEnabled: true,
+    projects: [
+      ...studio.projects,
+      { ...studio.projects[0]!, projectPath: indexed.repoRoot },
+      { ...studio.projects[0]!, projectPath: archived },
+    ],
+    savedFolders: [
+      { groupId: "studio-main", path: studio.path },
+      { groupId: "studio-worktree", path: studio.folderPaths[1]! },
+      { groupId: "indexed", path: indexed.repoRoot },
+      { groupId: "archived", path: archived },
+    ],
+    uploadProgress: {
+      uploaded: 1,
+      total: 23,
+      folderFound: { "studio-main": 12, "studio-worktree": 3, indexed: 6, archived: 2 },
+    },
+  })
+  ongoing.status.mockResolvedValue(saved)
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(() => {})
+  const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
+  try {
+    const destination = await screen.findByRole("combobox", { name: studioLabel })
+    const studioRow = within(destination.closest("li")!)
+    const indexedRow = within(
+      screen.getByRole("combobox", { name: /Sync destination for Indexed:/ }).closest("li")!,
+    )
+    const archivedRow = within(
+      screen
+        .getByRole("button", { name: `Stop syncing ${archived} to Personal` })
+        .closest("li")!,
+    )
+    const expectReportedCounts = () => {
+      expect(studioRow.getByText("15 sessions found")).toBeVisible()
+      expect(indexedRow.getByText("6 sessions found")).toBeVisible()
+      expect(archivedRow.getByText("2 sessions found")).toBeVisible()
+    }
+    expectReportedCounts()
+    act(() => emitSync({ ...saved, status: "upload_unavailable" }))
+    expectReportedCounts()
+
+    const expectIndexedFallback = () => {
+      expect(studioRow.getByText("12 sessions")).toBeVisible()
+      expect(indexedRow.getByText("4 sessions")).toBeVisible()
+      expect(archivedRow.queryByText(/sessions found/)).toBeNull()
+      expect(destination).toHaveValue(personalBinding.destinationId)
+    }
+    const { uploadProgress: _withheld, ...offline } = saved
+    act(() => emitSync({ ...offline, status: "offline" }))
+    expectIndexedFallback()
+    act(() => emitSync({ ...saved, status: "reauth_required" }))
+    expectIndexedFallback()
+
+    const sweep = {
+      ...saved,
+      status: "syncing" as const,
+      backgroundSyncInProgress: true,
+      queuedCount: 1,
+    }
+    act(() => emitSync(sweep))
+    expectIndexedFallback()
+
+    act(() =>
+      emitSync({
+        ...sweep,
+        backgroundProgress: { uploaded: 0, total: null, folderFound: { "studio-main": 7 } },
+      }),
+    )
+    expect(studioRow.getByText("7 sessions found")).toBeVisible()
+  } finally {
+    unmount()
+    stop()
+  }
+})
+
+it("uses a saved Team's counts only while its workspace and folder approval are verified", async () => {
+  mockCloud(false, false)
+  const { port, ongoing, emitSync } = cloudProjectFixture()
+  const studio = projectGroup()
+  const personal = {
+    id: personalBinding.destinationId,
+    kind: "personal",
+    name: "Personal",
+  } as const
+  const team = { id: "synthetic-team", kind: "team", name: "Example Team" } as const
+  const workspaces = vi.fn<NonNullable<typeof port.workspaces>>().mockResolvedValue([personal])
+  port.workspaces = workspaces
+  const saved = ongoingStatus({
+    status: "ready",
+    destinationId: team.id,
+    workspaceName: team.name,
+    consentVersion: "desktop-project-sync-v1",
+    deviceUploadEnabled: true,
+    projects: studio.projects,
+    savedFolders: [{ groupId: "studio-main", path: studio.path }],
+    uploadProgress: { uploaded: 1, total: 8, folderFound: { "studio-main": 8 } },
+  })
+  ongoing.status.mockResolvedValue(ongoingStatus({ teamStatuses: [saved] }))
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(() => {})
+  const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
+  try {
+    await screen.findByText("1 workspace")
+    const destination = await screen.findByRole("combobox", { name: studioLabel })
+    const row = within(destination.closest("li")!)
+    expect(destination).toHaveValue(team.id)
+    expect(row.getByText("12 sessions")).toBeVisible()
+
+    workspaces.mockResolvedValue([personal, team])
+    fireEvent.click(screen.getByRole("button", { name: "Refresh workspaces" }))
+    expect(await row.findByText("8 sessions found")).toBeVisible()
+
+    act(() =>
+      emitSync({
+        ...saved,
+        accountId: "other-account",
+        uploadProgress: { uploaded: 1, total: 20, folderFound: { "studio-main": 20 } },
+      }),
+    )
+    expect(row.getByText("8 sessions found")).toBeVisible()
+
+    act(() => emitSync({ ...saved, folderConfirmationRequired: true }))
+    expect(destination).toHaveValue(team.id)
+    expect(row.getByText("12 sessions")).toBeVisible()
+  } finally {
+    unmount()
+    stop()
+  }
 })
 
 it("rechecks folder access after a local scan toggle supersedes a pending page", async () => {
@@ -655,18 +803,31 @@ it("keeps the verified repository picker focused when the display path changes",
   const initial = deferred<typeof listing>()
   ongoing.groups.mockReturnValueOnce(initial.promise)
   ongoing.status.mockResolvedValue(
-    ongoingStatus({ projects: studio.projects, repositoryGroupIds: [studio.id] }),
+    ongoingStatus({
+      status: "ready",
+      consentVersion: "desktop-project-sync-v1",
+      deviceUploadEnabled: true,
+      projects: studio.projects,
+      exactProjects: [],
+      repositoryGroupIds: [studio.id],
+      repositoryFolders: [{ groupId: studio.id, projects: studio.projects }],
+      savedFolders: [{ groupId: studio.id, path: studio.path }],
+      uploadProgress: { uploaded: 1, total: 7, folderFound: { [studio.id]: 7 } },
+    }),
   )
   const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(() => {})
   const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
   try {
+    await screen.findByText("Signed in as Example")
     const scan = await screen.findByRole("switch", { name: "Scan Studio locally" })
     scan.focus()
     await act(async () => initial.resolve({ ...listing, groups: [studio] }))
     const picker = await screen.findByRole("combobox", { name: studioLabel })
+    const row = within(picker.closest("li")!)
     expect(scan).toHaveFocus()
     expect(picker).toHaveValue(personalBinding.destinationId)
+    expect(screen.getAllByText("7 sessions found")).toEqual([row.getByText("7 sessions found")])
     picker.focus()
 
     const clonePath = "/Example/Another clone"
@@ -687,12 +848,80 @@ it("keeps the verified repository picker focused when the display path changes",
     ).toBe(picker)
     expect(picker).toHaveValue(personalBinding.destinationId)
     expect(picker).toHaveFocus()
+    expect(screen.getAllByText("7 sessions found")).toEqual([row.getByText("7 sessions found")])
+    expect(screen.queryByRole("combobox", { name: studioLabel })).toBeNull()
     expect(
       screen.getByRole("switch", { name: "Scan Studio locally", checked: true }),
     ).toBeEnabled()
     expect(screen.getByText("Sync unavailable")).toBeVisible()
     expect(ongoing.enable).not.toHaveBeenCalled()
     expect(ongoing.setProject).not.toHaveBeenCalled()
+  } finally {
+    unmount()
+    stop()
+  }
+})
+
+it("keeps stop controls for separate rules at the same path and in other workspaces", async () => {
+  mockCloud(false, false)
+  const { port, ongoing, emitSync } = cloudProjectFixture()
+  const studio = projectGroup({ repositoryWide: true })
+  const repository = { groupId: studio.id, path: studio.path }
+  const exact = { groupId: "studio-exact", path: studio.path }
+  const personal = ongoingStatus({
+    status: "ready",
+    consentVersion: "desktop-project-sync-v1",
+    deviceUploadEnabled: true,
+    projects: studio.projects,
+    exactProjects: [studio.projects[0]!],
+    repositoryGroupIds: [studio.id],
+    repositoryFolders: [{ groupId: studio.id, projects: studio.projects }],
+    savedFolders: [repository, exact],
+    uploadProgress: {
+      uploaded: 1,
+      total: 10,
+      folderFound: { [studio.id]: 7, [exact.groupId]: 3 },
+    },
+  })
+  const listing = await ongoing.groups.getMockImplementation()!(personalBinding, null)
+  ongoing.groups.mockResolvedValue({ ...listing, groups: [studio] })
+  ongoing.status.mockResolvedValue(personal)
+  const teamId = "synthetic-team"
+  port.workspaces = vi.fn<NonNullable<typeof port.workspaces>>(async () => [
+    { id: personalBinding.destinationId, kind: "personal", name: "Personal" },
+    { id: teamId, kind: "team", name: "Example Team" },
+  ])
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(() => {})
+  const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
+  try {
+    await screen.findByText("2 workspaces")
+    const picker = await screen.findByRole("combobox", { name: studioLabel })
+    expect(within(picker.closest("li")!).getByText("7 sessions found")).toBeVisible()
+    const stopPersonal = `Stop syncing ${studio.path} to Personal`
+    const stopExact = screen.getByRole("button", { name: stopPersonal })
+    expect(stopExact).toBeEnabled()
+    expect(within(stopExact.closest("li")!).getByText("3 sessions found")).toBeVisible()
+
+    act(() =>
+      emitSync({
+        ...personal,
+        destinationId: teamId,
+        workspaceName: "Example Team",
+        exactProjects: [],
+        savedFolders: [repository],
+        uploadProgress: { uploaded: 1, total: 9, folderFound: { [studio.id]: 9 } },
+      }),
+    )
+    expect(screen.queryByRole("combobox", { name: studioLabel })).toBeNull()
+    expect(screen.getAllByRole("button", { name: stopPersonal })).toHaveLength(2)
+    for (const [count, name] of [
+      [7, stopPersonal],
+      [9, `Stop syncing ${studio.path} to Team: Example Team`],
+    ] as const) {
+      const countRow = within(screen.getByText(`${count} sessions found`).closest("li")!)
+      expect(countRow.getByRole("button", { name })).toBeEnabled()
+    }
   } finally {
     unmount()
     stop()

@@ -1,6 +1,6 @@
 import { ArrowUpRight, CircleAlert, Folder, LoaderCircle } from "lucide-react"
 import { useId, useState, type ReactNode } from "react"
-import { flushSync } from "react-dom"
+import { createPortal, flushSync } from "react-dom"
 import {
   type CloudSession,
   canBackfillUploads,
@@ -20,19 +20,24 @@ import {
 } from "../../onboarding/cloudProjectScope"
 import { CloudFolderList } from "./CloudFolderList"
 import {
-  currentFolderFound,
+  canShowScanProgress,
+  destinationScan,
   failedUploadsReported,
   folderSyncFoundCount,
   idleSyncMessage,
+  matchesSavedFolderRule,
   onlyAutomaticRecovery,
+  savedFolderSyncFoundCount,
   savedUploadDisplayState,
   syncActivityReported,
   syncingSessionsMessage,
+  workspaceProgressPolicies,
 } from "./CloudDestinationSyncStatus"
 import {
   currentUploadProgressMessage,
   savedUploadProgressMessage,
   CloudSyncActivity,
+  CloudWorkspaceProgress,
 } from "./CloudSyncActivity"
 import {
   CloudFolderSyncControl,
@@ -47,6 +52,8 @@ import {
   uploadPolicy,
 } from "../../onboarding/cloudSessionState"
 import { Skeleton } from "../../components/ui/Skeleton"
+import { Card } from "../../components/ui/Card"
+import { SectionGroup } from "../../components/ui/SectionGroup"
 import { CloudAccountAvatar } from "../../components/CloudAccountAvatar"
 import { ToggleSwitch } from "../../components/ui/ToggleSwitch"
 import { SettingsRow } from "./SettingsSearchRows"
@@ -369,6 +376,7 @@ export function CloudAccount({
   folderRowId,
   uploadSwitchRowId,
   unifiedFolders = false,
+  workspaceProgressTarget,
 }: {
   session: CloudSession
   value: CloudViewSnapshot
@@ -377,6 +385,8 @@ export function CloudAccount({
   /** Lets the upload control guide the user to folder setup. */
   folderRowId?: string
   unifiedFolders?: boolean
+  /** Place workspace details after the unified folder controls. Null means the target is not mounted. */
+  workspaceProgressTarget?: HTMLElement | null | undefined
   /** The row ID when the caller renders an upload switch. */
   uploadSwitchRowId?: string | undefined
 }) {
@@ -567,6 +577,7 @@ export function CloudAccount({
           folderRowId={folderRowId}
           uploadSwitchRowId={uploadSwitchRowId}
           unifiedFolders={unifiedFolders}
+          workspaceProgressTarget={workspaceProgressTarget}
         />
       )}
     </>
@@ -582,12 +593,14 @@ function CloudProjectsAccount({
   folderRowId,
   uploadSwitchRowId,
   unifiedFolders = false,
+  workspaceProgressTarget,
 }: {
   session: CloudSession
   value: CloudViewSnapshot
   folderRowId?: string | undefined
   uploadSwitchRowId?: string | undefined
   unifiedFolders?: boolean
+  workspaceProgressTarget?: HTMLElement | null | undefined
 }) {
   const fallbackFolderRowId = useId()
   const uploadActionWarningId = useId()
@@ -618,7 +631,8 @@ function CloudProjectsAccount({
   const syncActionBusy = value.busy || syncPending || !!value.retryingUpload
   if (!identity || value.cloud.status !== "signed_in") return null
   const accountId = identity.id
-  if (!personalCloudDestination(value.cloud.destination ?? null)) {
+  const personal = personalCloudDestination(value.cloud.destination ?? null)
+  if (!personal) {
     const isTeam = value.cloud.destination?.kind === "team"
     if (value.error && isTeam) return null
     return (
@@ -688,7 +702,7 @@ function CloudProjectsAccount({
     hasTeamFolders || !!policy?.projects.length || !!policy?.savedFolders?.length
   const hasSavedPolicy = hasConsent || teamPolicies.length > 0
   const multipleWorkspaces = (projects?.workspaces?.length ?? 0) > 1
-  const personalId = value.cloud.destination?.id
+  const personalId = personal.id
   const savedTeams = (id: string) =>
     teamPolicies.filter(([, policy]) => session.projectHasSavedPermission(id, policy, true))
   const moveGroup = projects?.groups.find(
@@ -727,15 +741,9 @@ function CloudProjectsAccount({
     group: CloudProjectGroup,
     policy: CloudOngoingStatus,
     folder: NonNullable<CloudOngoingStatus["savedFolders"]>[number],
-  ) => {
-    const repository = policy.repositoryGroupIds?.includes(folder.groupId)
-    return (
-      (repository || group.repositoryWide
-        ? group.id === folder.groupId
-        : group.path === folder.path || group.memberPaths.includes(folder.path)) &&
-      session.projectHasSavedPermission(group.id, policy, true)
-    )
-  }
+  ) =>
+    matchesSavedFolderRule(group, policy, folder) &&
+    session.projectHasSavedPermission(group.id, policy, true)
   const teamName = (id: string, policy: CloudOngoingStatus) =>
     projects?.workspaces?.find((workspace) => workspace.id === id)?.name ??
     policy.workspaceName ??
@@ -863,22 +871,12 @@ function CloudProjectsAccount({
       .filter(([id]) => projects?.workspaces?.some((workspace) => workspace.id === id))
       .map(([, team]) => team),
   ]
-  const progressPolicies = syncPolicies.filter(
-    (destinationPolicy) =>
-      destinationPolicy.consentVersion === "desktop-project-sync-v1" &&
-      destinationPolicy.projects.length > 0 &&
-      destinationPolicy.storageKnown &&
-      !destinationPolicy.paused,
-  )
+  const { policies: progressPolicies, folderPolicies } = workspaceProgressPolicies(value)
+  const scanPolicies = progressPolicies.filter(canShowScanProgress)
   const workingPolicies = progressPolicies.filter(
     (policy) => value.deviceUploadEnabled === true && syncActivityReported(policy),
   )
-  const activePolicies = workingPolicies.filter(({ status }) => status !== "offline")
-  const foundForSavedRule = (destinationId: string | undefined, groupId: string) => {
-    if (!destinationId || projects?.scopeInvalid) return undefined
-    const snapshot = progressPolicies.find((policy) => policy.destinationId === destinationId)
-    return snapshot && currentFolderFound(snapshot)?.[groupId]
-  }
+  const activePolicies = workingPolicies.filter(canShowScanProgress)
   const unverifiedTeamActivity =
     value.deviceUploadEnabled === true &&
     !projects?.workspaces &&
@@ -910,13 +908,16 @@ function CloudProjectsAccount({
         : scanning
           ? "Checking folders"
           : syncingSessionsMessage
+  const showWorkspaceProgress =
+    value.deviceUploadEnabled === true && !projects?.scopeInvalid && !value.cloud.setupError
+  const canSummarizeProgress = showWorkspaceProgress && !unverifiedTeamOnline
   const measuredProgress =
-    showSyncActivity && !unverifiedTeamOnline && (scanning || !syncPending)
+    canSummarizeProgress && (scanning || !syncPending)
       ? currentUploadProgressMessage(activePolicies)
       : null
   const syncProgressMessage = showSyncActivity
     ? (measuredProgress ??
-      ((syncActivity === syncingSessionsMessage && !unverifiedTeamOnline
+      ((syncActivity === syncingSessionsMessage && canSummarizeProgress
         ? savedUploadProgressMessage(activePolicies).join(" • ")
         : "") ||
         syncActivity))
@@ -965,18 +966,23 @@ function CloudProjectsAccount({
     savedTeamPolicies.some(
       ([id]) => !projects.workspaces?.some((workspace) => workspace.id === id),
     )
-  const idleStatus = idleSyncMessage({
+  const idleStatusOptions = {
     policies: syncPolicies,
     deviceEnabled: value.deviceUploadEnabled,
     workspaceUnavailable,
-  })
-  const footerStatus =
-    syncProgressMessage ??
-    (syncWorking
+  }
+  const blockedSyncStatus =
+    unverifiedTeamWorking || workingPolicies.some(({ status }) => status === "offline")
       ? "Cloud offline"
       : confirmableTeams.length
         ? "Review saved folders"
-        : idleStatus)
+        : null
+  const footerStatus =
+    syncProgressMessage ?? blockedSyncStatus ?? idleSyncMessage(idleStatusOptions)
+  const syncAnnouncement = showSyncActivity
+    ? syncActivity
+    : (blockedSyncStatus ??
+      idleSyncMessage({ ...idleStatusOptions, includeMeasurements: false }))
   const paging = projects?.paging
   const canCheckFolders = !!folderError && value.cloud.setupError !== cloudCaptureUnsupported
 
@@ -1236,6 +1242,32 @@ function CloudProjectsAccount({
     }
     session.clearUploadActionError(value.uploadActionError)
   }
+  const workspaceProgress = showWorkspaceProgress
+    ? scanPolicies.flatMap((policy) => {
+        const id = policy.destinationId
+        const scan = destinationScan(policy)
+        if (!scan || (!scan.active && (syncPending || syncActivityReported(policy)))) return []
+        return [
+          <CloudWorkspaceProgress
+            key={id}
+            workspace={id === personalId ? "Personal" : teamName(id, policy)}
+            scan={scan.label}
+            progress={scan.progress}
+          />,
+        ]
+      })
+    : []
+  const progressDetails =
+    workspaceProgressTarget === undefined
+      ? workspaceProgress
+      : workspaceProgressTarget && workspaceProgress.length > 0
+        ? createPortal(
+            <SectionGroup title="Cloud upload progress">
+              <Card divided={false}>{workspaceProgress}</Card>
+            </SectionGroup>,
+            workspaceProgressTarget,
+          )
+        : null
   return (
     <>
       {!unifiedFolders && (
@@ -1282,14 +1314,9 @@ function CloudProjectsAccount({
                       : !savedPersonal && teams.length === 1
                         ? displayedTeams[0]?.[0]
                         : undefined
-                  const folderProgress =
-                    savedDestination && !unverifiedGroup && !projects.scopeInvalid
-                      ? progressPolicies.find(
-                          ({ destinationId }) => destinationId === savedDestination,
-                        )
-                      : undefined
-                  const syncFound =
-                    folderProgress && folderSyncFoundCount(group, folderProgress)
+                  const syncFound = savedDestination
+                    ? folderSyncFoundCount(group, folderPolicies.get(savedDestination))
+                    : undefined
                   const cachedChoice = !!(
                     group.discoveryStale &&
                     group.previouslyEligible &&
@@ -1489,7 +1516,10 @@ function CloudProjectsAccount({
                         <SavedFolderSummary
                           path={path}
                           homeDirectory={value.homeDirectory}
-                          found={foundForSavedRule(personalId, groupId)}
+                          found={savedFolderSyncFoundCount(
+                            groupId,
+                            folderPolicies.get(personalId),
+                          )}
                         />
                         {hasTeamFolders && (
                           <span className="type-footnote text-label-secondary">Personal</span>
@@ -1533,7 +1563,7 @@ function CloudProjectsAccount({
                         <SavedFolderSummary
                           path={path}
                           homeDirectory={value.homeDirectory}
-                          found={foundForSavedRule(team, groupId)}
+                          found={savedFolderSyncFoundCount(groupId, folderPolicies.get(team))}
                         />
                         <div className="col-start-2 min-w-0 @min-[30rem]:col-start-3 @min-[30rem]:justify-self-end">
                           {savedTeamControl(groupId, `Sync ${path}`, team, policy)}
@@ -1694,7 +1724,11 @@ function CloudProjectsAccount({
           )}
       </div>
       <footer className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-4 border-t border-separator px-4 py-2 type-footnote text-label-secondary">
-        <CloudSyncActivity message={footerStatus} active={showSyncActivity} />
+        <CloudSyncActivity
+          message={footerStatus}
+          active={showSyncActivity}
+          announcement={syncAnnouncement}
+        />
         {(!unifiedFolders || hasSavedPolicy || checkFoldersInPrimary || saveRecovery) && (
           <button
             type="button"
@@ -1742,6 +1776,7 @@ function CloudProjectsAccount({
           </button>
         )}
       </footer>
+      {progressDetails}
     </>
   )
 }
