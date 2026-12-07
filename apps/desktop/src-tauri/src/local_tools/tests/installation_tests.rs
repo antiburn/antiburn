@@ -1,4 +1,4 @@
-use super::super::{Phase, Snapshot, Status, inspect_tested, state};
+use super::super::{Phase, inspect_runtime, state};
 use super::*;
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
@@ -79,21 +79,15 @@ fn lock_contention_does_not_store_failure_or_block_later_file_inspection() {
     let cli = fixture.install_cli();
     let i = &fixture.installation;
     i.reconcile(&fixture.runtime).unwrap();
-    let mut state = state::State::new(Status::initial(None));
+    let mut state = state::State::new();
     let (_, worker) = state.begin_setup();
     state.finish_setup(
         worker.unwrap(),
-        Snapshot {
-            status: Status {
-                revision: 0,
-                phase: Phase::Ready,
-                cli_installed: true,
-                cli_tested: true,
-                skill_installed: true,
-                terminal: None,
-                reason: None,
-            },
-            tested_sha256: Some(fixture.runtime.sha256.clone()),
+        None,
+        state::Observation::Skills {
+            sha256: fixture.runtime.sha256.clone(),
+            result: Ok(()),
+            terminal: None,
         },
     );
     let snapshot = state.snapshot();
@@ -107,32 +101,56 @@ fn lock_contention_does_not_store_failure_or_block_later_file_inspection() {
             .downcast_ref::<fs::TryLockError>(),
         Some(fs::TryLockError::WouldBlock)
     ));
-    let busy = inspect_tested(&snapshot, inspected, |_| {
+    let busy = inspect_runtime(&snapshot, inspected, |_| {
         panic!("Busy inspection must not inspect generated files")
     });
-    assert!(busy.unwrap_err().contains("Retry"));
+    let (_, changed) = state.observe(Some(snapshot.status.revision), busy);
+    assert!(!changed);
     assert_eq!(state.snapshot().status.revision, snapshot.status.revision);
     assert_eq!(state.snapshot().status.phase, Phase::Ready);
     drop(lock);
 
-    let checked = inspect_tested(&snapshot, cli.resolve_cached(&mut cache), |runtime| {
-        i.inspect(runtime)
-    })
-    .unwrap();
-    assert_eq!(checked, Ok(()));
-    let (status, changed) = state.apply_inspection(snapshot.status.revision, checked, None);
+    let checked = inspect_runtime(&snapshot, cli.resolve_cached(&mut cache), |runtime| {
+        (i.inspect(runtime), None)
+    });
+    let (status, changed) = state.observe(Some(snapshot.status.revision), checked);
     assert!(!changed);
     assert_eq!(status.phase, Phase::Ready);
 
     fs::write(i.skill_directory().join("SKILL.md"), b"User edit").unwrap();
-    let checked = inspect_tested(&snapshot, cli.resolve_cached(&mut cache), |runtime| {
-        i.inspect(runtime)
-    })
-    .unwrap();
-    let (status, changed) = state.apply_inspection(snapshot.status.revision, checked, None);
+    let checked = inspect_runtime(&snapshot, cli.resolve_cached(&mut cache), |runtime| {
+        (i.inspect(runtime), None)
+    });
+    let (status, changed) = state.observe(Some(snapshot.status.revision), checked);
     assert!(changed);
     assert_eq!(status.phase, Phase::Failed);
     assert_eq!(status.reason, Some(Reason::OwnedFileChanged));
+}
+
+#[test]
+fn optional_profile_reports_recorded_runtime_removal_after_restart_and_lock_contention() {
+    let mut fixture = Fixture::new();
+    let cli = fixture.install_cli();
+    fs::remove_file(&fixture.runtime.executable).unwrap();
+
+    let mut state = state::State::new();
+    let mut cache = antiburn_cli_runtime::RuntimeDigestCache::default();
+    let mut read = || {
+        let snapshot = state.snapshot();
+        let observation = inspect_runtime(&snapshot, cli.resolve_cached(&mut cache), |_| {
+            panic!("A missing runtime has no skill to inspect")
+        });
+        state.observe(Some(snapshot.status.revision), observation)
+    };
+    let (missing, changed) = read();
+    assert!(changed);
+    assert_eq!(missing.phase, Phase::Failed);
+    assert_eq!(missing.reason, Some(Reason::CliUnavailable));
+    assert!(!missing.cli_installed);
+
+    let lock = fs::File::open(cli.root.join("install.lock")).unwrap();
+    lock.try_lock().unwrap();
+    assert_eq!(read(), (missing, false));
 }
 
 #[test]

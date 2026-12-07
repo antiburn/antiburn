@@ -1335,6 +1335,43 @@ describe("SettingsView — window chrome", () => {
     expect(invoke).not.toHaveBeenCalledWith("repair_cli_installation")
   })
 
+  it.each([false, true])(
+    "checks the debug skill only when its profile supports it: %s",
+    async (supported) => {
+      platform.mac = true
+      mockCommands({
+        app_info: { ...INFO, debugBuild: true, debugSkillSupported: supported },
+        take_settings_pane: "cli",
+        get_cli_install_state: {
+          runtime: {
+            executable: "/example/cli",
+            version: "1.0.0",
+            sha256: "a".repeat(64),
+            deliveryProtocols: ["delivery-v1"],
+          },
+          diagnostic: null,
+          terminal: null,
+        },
+        get_local_tools_status: {
+          revision: 1,
+          phase: "ready",
+          cliInstalled: true,
+          cliTested: true,
+          skillInstalled: true,
+          reason: null,
+          terminal: null,
+        },
+      })
+      render(<SettingsView />)
+      await screen.findByText("CLI installed")
+      if (supported) {
+        expect(await screen.findByText("Debug skill installed")).toBeVisible()
+      } else {
+        expect(invoke).not.toHaveBeenCalledWith("get_local_tools_status")
+      }
+    },
+  )
+
   it("orders the sidebar with setup first and the explanatory panes last", async () => {
     render(<SettingsView />)
     await screen.findByRole("switch", { name: "Start at login" })

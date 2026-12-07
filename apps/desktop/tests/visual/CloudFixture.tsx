@@ -346,11 +346,11 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
   const toolsStatus = (phase: LocalToolsStatus["phase"], revision = 0): LocalToolsStatus => ({
     revision,
     phase,
-    cliInstalled: phase === "ready" || phase === "failed",
+    cliInstalled: phase === "installed" || phase === "ready",
     cliTested: phase === "ready",
     skillInstalled: phase === "ready",
     terminal: phase === "ready" ? { command: "antiburn-dev", availability: "ready" } : null,
-    reason: phase === "failed" ? "cli_test_failed" : null,
+    reason: phase === "failed" ? "cli_unavailable" : null,
   })
   let localTools = toolsStatus(
     name === "tools-ready"
@@ -865,10 +865,19 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
       read: async () => localTools,
       watch: async (listener) => {
         if (name !== "tools-live") return () => {}
-        const stops = (["pending", "ready", "failed"] as const).map((phase) => {
-          const event = `fixture:local-tools-${phase}`
+        const outcomes = ["pending", "installed", "ready", "failed", "test-failed"] as const
+        const stops = outcomes.map((outcome) => {
+          const event = `fixture:local-tools-${outcome}`
           const update = () => {
-            localTools = toolsStatus(phase, localTools.revision + 1)
+            const revision = localTools.revision + 1
+            localTools =
+              outcome === "test-failed"
+                ? {
+                    ...toolsStatus("failed", revision),
+                    cliInstalled: true,
+                    reason: "cli_test_failed",
+                  }
+                : toolsStatus(outcome, revision)
             listener(localTools)
           }
           window.addEventListener(event, update)
@@ -898,6 +907,9 @@ export function CloudFixture() {
       port={cloudFixture(name)}
       analytics={false}
       onBack={() => {}}
+      onOpenSettings={async (pane) => {
+        document.body.dataset.openedSettingsPane = pane
+      }}
       onComplete={() => {
         document.body.dataset.completed = "true"
       }}

@@ -36,6 +36,8 @@ import "./cloud.css"
 export interface CloudOnboardingProps {
   onBack: () => void
   onComplete: () => void
+  /** Open CLI settings on request. Read-only previews omit this action. */
+  onOpenSettings?: (pane: "cli") => Promise<void>
   busy?: boolean
   error?: string | null | undefined
   visible?: boolean
@@ -82,6 +84,7 @@ function CloudHandoff({
 export function CloudOnboarding({
   onBack,
   onComplete,
+  onOpenSettings,
   busy = false,
   error,
   visible = true,
@@ -905,7 +908,7 @@ export function CloudOnboarding({
               </div>
               <CloudOnboardingLocalTools
                 status={value.localTools}
-                error={value.localToolsError}
+                onOpenSettings={onOpenSettings}
               />
             </div>
           ) : (

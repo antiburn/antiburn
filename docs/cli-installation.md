@@ -161,19 +161,6 @@ Review conflicting files before you use **Repair** or relaunch. Do not delete
 ownership receipts to force installation. Publication that preserves file
 metadata is currently supported only on macOS.
 
-`get_local_tools_status` is a read-only command for debug setup.
-`local-tools:changed` carries the same `{revision, phase, cliInstalled, cliTested,
-skillInstalled, terminal, reason}` snapshot. `phase` is `pending`, `ready`, `unavailable`,
-or `failed`. The additional `revision` is monotonic within the app process. Clients
-discard query responses and events below their latest revision. A query rechecks
-its revision after filesystem inspection; queued setup stays pending until the
-last attempt finishes. `ready` means that the CLI passed its bounded capability
-test and the generated skill is installed. These results are available
-separately. `terminal` contains `{command, availability}` for a supported
-command after the CLI passes its test. It does not change `phase`. Status reads
-recheck the tested runtime digest, terminal command, and files in a ready setup.
-They do not install, repair, or invoke checks.
-
 Installed files do not prove that an agent selected or loaded the skill. Skill
 discovery, permissions, conflicting project skill IDs, and a real session call
 need separate host verification. This setup does not register callbacks or
@@ -211,6 +198,37 @@ or relaunch. Do not delete the receipt to force an install.
 Installing the file does not prove that an agent loaded it or can invoke
 the CLI in a real session.
 
+## Onboarding status
+
+Onboarding can read `get_local_tools_status` in release and debug builds,
+including when setup finished before the window opened. The open window gets
+updates from startup, Test, and Repair through `local-tools:changed`. The read and
+the event report `revision`, `phase`, `cliInstalled`, `cliTested`,
+`skillInstalled`, `terminal`, and `reason`.
+Clients keep the latest revision for the current app process. A status read
+does not install, repair, or run the CLI.
+
+`installed` means Desktop verified its CLI against the installation receipt.
+`ready` also requires a successful CLI capability test and verified skill files.
+The other phases are `pending`, `unavailable`, and `failed`. A skill conflict
+or a problem with the terminal command does not remove a verified installation.
+Debug setup stays pending until its last queued attempt finishes. A read checks
+the tested runtime digest and terminal command again. For a ready debug setup,
+it also checks the skill files. `terminal` contains `{command, availability}`
+when the debug setup can report the command. Release onboarding can report
+**CLI installed** without a skill or test result.
+
+If a read fails or another process holds the installation lock, onboarding
+keeps the last confirmed result. Without one, it shows a green **Ready to
+continue**. You can choose **Done** in every CLI state.
+Onboarding shows **CLI needs repair** when Desktop confirms
+that the managed executable is missing, the binary identified by its receipt
+has changed, or it lost its execute permission. A completed CLI test can also
+fail, for example if the CLI returns the wrong version. In that case **CLI
+installed** stays green. Open **Settings > CLI > Technical details** to select
+**Repair**, then **Test** to check the CLI again.
+See [Cloud onboarding status](cloud/desktop-contract.md#local-tools-status).
+
 ## Resolver and Settings contract
 
 `cli_install::resolve_cli(&tauri::AppHandle) -> Result<CliRuntime, String>` resolves
@@ -232,8 +250,9 @@ terminal installation or removal IPC.
 Startup emits `cli-install:state` to Settings after reconciliation.
 
 Settings → CLI shows **CLI installed** beside the verified runtime. The managed
-terminal command and the debug skill report their own status. An
-unverified PATH, conflicting terminal command, or skill problem does not remove
+terminal command has its own status. Settings reads the debug skill status
+only in the supported macOS debug profile. An unverified PATH, conflicting
+terminal command, or skill problem does not remove
 the CLI badge. **Technical details** contains **Test**, **Repair**, the copyable
 location, and runtime diagnostics. Test results appear separately from the
 installation badge. If runtime repair fails, **Technical details** opens to show
@@ -363,6 +382,20 @@ OpenCode profile. It removes only the temporary Desktop data and repeats startup
 setup, with the skill and terminal link still present. It checks that the CLI
 runs, the skill file stays in place, and the skill's local search and get
 examples work with an empty PATH. Both commands use a synthetic session.
+
+To check release onboarding on macOS, stage a release CLI in
+`apps/desktop/src-tauri/cli-payload`. From `apps/desktop/src-tauri`, run:
+
+```sh
+TAURI_CONFIG="$(cat tauri.sidecar.conf.json)" cargo nextest run --locked --release \
+  --features distribution --lib --run-ignored only -E 'test(packaged_release_cli_status)'
+```
+
+Add `cloud` to the feature list if the staged payload includes it. The test
+uses a temporary home. It preserves a conflicting skill and checks that
+the installed CLI stays available during lock contention and after a failed
+upgrade. It then removes the managed entry and verifies that onboarding
+reports **CLI needs repair**.
 
 To test a POSIX terminal upgrade, stage a different native CLI payload in a
 second directory with `node scripts/build-cli-sidecar.mjs --target <triple> --output

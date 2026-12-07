@@ -34,8 +34,6 @@ export interface CloudViewSnapshot {
   sync: SyncResult
   /** CLI and skill evidence is independent of Cloud authority and vendor hooks. */
   localTools: LocalToolsStatus | null
-  /** A failed status read or subscription cannot establish current tool readiness. */
-  localToolsError: boolean
   /** An account read is pending. It does not block other reads or an available action. */
   accountLoading: boolean
   /** An account action is pending on this surface. */

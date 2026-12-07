@@ -1,9 +1,10 @@
 import { invoke } from "@tauri-apps/api/core"
+import { getCurrentWindow } from "@tauri-apps/api/window"
 import { hasShell } from "./ipc"
 import type { LocalToolsStatus } from "./ipcPayloads"
 import { listen } from "./tauriEvents"
 
-/** Observe debug CLI and skill setup without changing files or vendor settings. */
+/** Read CLI installation status and observe setup updates for this window. */
 export const desktopLocalTools = {
   read: (): Promise<LocalToolsStatus> =>
     hasShell()
@@ -19,6 +20,8 @@ export const desktopLocalTools = {
         }),
   watch: async (listener: (status: LocalToolsStatus) => void) =>
     hasShell()
-      ? listen<LocalToolsStatus>("local-tools:changed", (event) => listener(event.payload))
+      ? listen<LocalToolsStatus>("local-tools:changed", (event) => listener(event.payload), {
+          target: getCurrentWindow().label,
+        })
       : () => {},
 }

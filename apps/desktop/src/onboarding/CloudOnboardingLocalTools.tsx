@@ -1,88 +1,96 @@
-import { Check } from "lucide-react"
-import type { LocalToolsStatus, TerminalStatus } from "../lib/ipcPayloads"
+import { Check, CircleAlert } from "lucide-react"
+import { useState, type ReactNode } from "react"
+import type { LocalToolsStatus } from "../lib/ipcPayloads"
 
-function terminalStatus({ availability, command }: TerminalStatus) {
-  switch (availability) {
-    case "ready":
-      return `Terminal command ready: ${command}`
-    case "path_missing":
-      return "Terminal PATH needs setup."
-    case "link_unavailable":
-      return "Terminal link unavailable."
-    case "link_conflict":
-    case "command_shadowed":
-      return "Another terminal command is in use."
-    case "path_unverified":
-      return undefined
-  }
-}
+type OpenSettings = (pane: "cli") => Promise<void>
 
-/** Show what Desktop checked. A terminal or skill problem does not undo CLI setup. */
-export function CloudOnboardingLocalTools({
-  status,
-  error,
+function CliRepairGuidance({
+  onOpenSettings,
+  expandDetails,
 }: {
-  status: LocalToolsStatus | null
-  error: boolean | undefined
+  onOpenSettings: OpenSettings | undefined
+  expandDetails: boolean
 }) {
-  const phase = status?.phase ?? "pending"
-  const terminal = status?.terminal
-  const terminalProblem =
-    !!terminal &&
-    terminal.availability !== "ready" &&
-    terminal.availability !== "path_unverified"
-  const ready = !error && phase === "ready" && !terminalProblem
-  const attention = !!error || phase === "failed" || terminalProblem
-  const title = error
-    ? "Local tools status unavailable"
-    : {
-        ready: terminalProblem ? "Local tools need attention" : "Local tools ready",
-        pending: "Setting up local tools",
-        unavailable: "Local tools unavailable",
-        failed: "Local tools setup failed",
-      }[phase]
+  const [settingsStatus, setSettingsStatus] = useState<"idle" | "opening" | "failed">("idle")
+  const step = expandDetails
+    ? "expand Technical details, then choose Repair."
+    : "choose Repair."
+  if (!onOpenSettings) return <>In Settings → CLI, {step}</>
 
-  let details: string[]
-  if (error) {
-    details = ["Check Settings → CLI."]
-  } else if (phase === "unavailable") {
-    details = ["Unavailable for this setup."]
-  } else if (!status || phase === "pending") {
-    details = ["Checking CLI and skill…"]
-  } else {
-    const cli = status.cliTested
-      ? "CLI installed"
-      : status.cliInstalled
-        ? "CLI installed but could not start. Try Repair in Settings → CLI."
-        : "CLI unavailable. Try Repair in Settings → CLI."
-    const skill = status.skillInstalled
-      ? "Skill installed"
-      : status.cliTested
-        ? "Skill not installed. Check Settings → CLI."
-        : "Skill setup needs a working CLI."
-    details = [cli, skill]
-    if (terminal) {
-      const detail = terminalStatus(terminal)
-      if (detail) details.push(detail)
-      if (phase === "ready" && terminalProblem) details.push("Check Settings → CLI.")
+  const openCliSettings = async () => {
+    if (settingsStatus === "opening") return
+    setSettingsStatus("opening")
+    try {
+      await onOpenSettings("cli")
+      setSettingsStatus("idle")
+    } catch {
+      setSettingsStatus("failed")
     }
   }
 
   return (
-    <div>
-      {ready ? (
-        <Check className="cloud-agent-tick" size={12} aria-hidden />
-      ) : (
-        <span aria-hidden />
+    <>
+      <button
+        type="button"
+        aria-disabled={settingsStatus === "opening" || undefined}
+        className="min-h-0! p-0! text-onboarding-ink underline underline-offset-2 after:-inset-y-2!"
+        onClick={() => void openCliSettings()}
+      >
+        Open CLI settings
+      </button>
+      {expandDetails ? ", " : " and "}
+      {step}
+      {settingsStatus === "failed" && (
+        <span className="block">
+          Settings didn't open. Choose Done, then open Settings → CLI.
+        </span>
       )}
-      <strong className={attention ? "type-headline text-system-red-text" : "type-headline"}>
+    </>
+  )
+}
+
+/** Show the last confirmed CLI result. Optional tools do not change installation status. */
+export function CloudOnboardingLocalTools({
+  status,
+  onOpenSettings,
+}: {
+  status: LocalToolsStatus | null
+  onOpenSettings: OpenSettings | undefined
+}) {
+  const failure = status?.phase === "failed" ? status.reason : null
+  const cliMissing = !status?.cliInstalled && failure === "cli_unavailable"
+  const testFailed = failure === "cli_test_failed"
+  const title = cliMissing
+    ? "CLI needs repair"
+    : status?.cliInstalled
+      ? "CLI installed"
+      : "Ready to continue"
+  let detail: ReactNode = "You can check the CLI later in Settings."
+  if (cliMissing || testFailed) {
+    detail = (
+      <>
+        {testFailed && <span className="text-system-red-text">CLI test failed. </span>}
+        <CliRepairGuidance
+          onOpenSettings={onOpenSettings}
+          expandDetails={testFailed && status?.cliInstalled === true}
+        />
+      </>
+    )
+  } else if (status?.cliInstalled) {
+    detail = status.skillInstalled ? "Skill installed" : "Antiburn manages updates."
+  }
+
+  return (
+    <div>
+      {cliMissing ? (
+        <CircleAlert className="text-system-red-text" size={12} aria-hidden />
+      ) : (
+        <Check className="cloud-agent-tick" size={12} aria-hidden />
+      )}
+      <strong className={cliMissing ? "type-headline text-system-red-text" : "type-headline"}>
         {title}
       </strong>
-      <span className="flex flex-col type-callout text-onboarding-muted">
-        {details.map((detail) => (
-          <span key={detail}>{detail}</span>
-        ))}
-      </span>
+      <span className="type-callout text-onboarding-muted">{detail}</span>
     </div>
   )
 }

@@ -3,6 +3,7 @@ pub(crate) mod probe;
 mod shell_path;
 
 use crate::analytics::{self, event::CliOperation};
+use crate::local_tools;
 pub use antiburn_cli_runtime::{CliInstallState, CliRuntime};
 use antiburn_cli_runtime::{Installation, RuntimeDigestCache, file_name};
 use serde::Serialize;
@@ -38,17 +39,43 @@ pub struct SettingsStatus {
 }
 
 impl SettingsStatus {
-    fn inspect(
+    fn with_terminal(
         app: &tauri::AppHandle,
         installation: &Installation,
-        diagnostic: Option<String>,
+        install: CliInstallState,
     ) -> Self {
-        let install = installation.state(diagnostic);
         let terminal = install
             .runtime
             .as_ref()
             .and_then(|_| terminal_status(app, installation, TerminalCheck::Inspect));
         Self { install, terminal }
+    }
+
+    /// An upgrade diagnostic can coexist with a working, receipt-validated CLI.
+    fn after_reconcile_error(
+        app: &tauri::AppHandle,
+        installation: &Installation,
+        diagnostic: String,
+    ) -> Self {
+        let revision = local_tools::revision(app);
+        let runtime = match installation.runtime_for_test() {
+            Ok((_lock, runtime)) => {
+                local_tools::installed(app, &runtime);
+                Some(runtime)
+            }
+            Err(error) => {
+                local_tools::resolution_error(app, revision, &error);
+                None
+            }
+        };
+        Self::with_terminal(
+            app,
+            installation,
+            CliInstallState {
+                runtime,
+                diagnostic: Some(diagnostic),
+            },
+        )
     }
 }
 
@@ -111,7 +138,7 @@ pub fn resolve_cli(app: &tauri::AppHandle) -> Result<CliRuntime, String> {
     installation(app)?.resolve().map_err(|e| e.to_string())
 }
 
-/// Inspect cached receipt-bound bytes while retaining typed lock-contention errors.
+/// Recheck the receipt and file identity. Preserve evidence about a missing or unusable runtime.
 pub fn inspect_cli(app: &tauri::AppHandle) -> anyhow::Result<CliRuntime> {
     let cache = app.state::<Mutex<RuntimeDigestCache>>();
     let mut cache = cache
@@ -126,37 +153,44 @@ pub fn inspect_cli(app: &tauri::AppHandle) -> anyhow::Result<CliRuntime> {
 /// This prevents another managed installer from replacing the tested executable.
 pub(crate) fn runtime_for_test(
     app: &tauri::AppHandle,
-) -> Result<(std::fs::File, CliRuntime), String> {
-    installation(app)?
+) -> anyhow::Result<(std::fs::File, CliRuntime)> {
+    installation(app)
+        .map_err(anyhow::Error::msg)?
         .runtime_for_test()
-        .map_err(|e| e.to_string())
 }
 
 /// Run on the CLI worker. Terminal and release skill writes hold the runtime lock.
 fn reconcile(app: &tauri::AppHandle, startup: bool) -> Result<SettingsStatus, String> {
     let mut installation = installation(app)?;
     let Some(sealed_digest) = option_env!("ANTIBURN_CLI_PAYLOAD_SHA256") else {
-        return Ok(SettingsStatus::inspect(
+        return Ok(SettingsStatus::after_reconcile_error(
             app,
             &installation,
-            Some("This Desktop build has no bundled CLI payload. Use `pnpm --filter @antiburn/desktop dev` for a development build.".into()),
+            "This Desktop build has no bundled CLI payload. Use `pnpm --filter @antiburn/desktop dev` for a development build.".into(),
         ));
     };
     let payload = match payload_directory(app) {
         Ok(directory) => directory,
-        Err(error) => return Ok(SettingsStatus::inspect(app, &installation, Some(error))),
+        Err(error) => {
+            return Ok(SettingsStatus::after_reconcile_error(
+                app,
+                &installation,
+                error,
+            ));
+        }
     };
     installation.payload = Some(payload);
     let (_lock, runtime) = match installation.reconcile_for_binding(startup, Some(sealed_digest)) {
         Ok(ready) => ready,
         Err(error) => {
-            return Ok(SettingsStatus::inspect(
+            return Ok(SettingsStatus::after_reconcile_error(
                 app,
                 &installation,
-                Some(format!("{error:#}")),
+                format!("{error:#}"),
             ));
         }
     };
+    local_tools::installed(app, &runtime);
     #[cfg(target_os = "macos")]
     if crate::local_tools::release_skill::enabled(app) {
         crate::local_tools::release_skill::install(app, &runtime);
@@ -179,11 +213,15 @@ fn reconcile(app: &tauri::AppHandle, startup: bool) -> Result<SettingsStatus, St
 async fn reconcile_in_background(
     app: &tauri::AppHandle,
     startup: bool,
+    staging: local_tools::Staging,
 ) -> Result<SettingsStatus, String> {
     let app = app.clone();
-    tauri::async_runtime::spawn_blocking(move || reconcile(&app, startup))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        let _staging = staging;
+        reconcile(&app, startup)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 pub fn start(app: &tauri::AppHandle) {
@@ -195,9 +233,10 @@ pub fn start(app: &tauri::AppHandle) {
     ) {
         return;
     }
+    let staging = local_tools::Staging::begin(app);
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let result = reconcile_in_background(&app, true).await;
+        let result = reconcile_in_background(&app, true, staging).await;
         let result = complete(result, healthy, |succeeded| {
             analytics::record_cli_operation(&app, CliOperation::Startup, succeeded)
         });
@@ -207,11 +246,9 @@ pub fn start(app: &tauri::AppHandle) {
                     tracing::warn!(event = "cli_installation_unavailable", error = %error);
                 }
                 let _ = app.emit_to("settings", "cli-install:state", &state);
-                crate::local_tools::request_setup(&app);
             }
             Err(error) => {
                 tracing::warn!(event = "cli_installation_unavailable", error = %error);
-                crate::local_tools::request_setup(&app);
             }
         }
     });
@@ -327,7 +364,12 @@ fn complete<T>(
 #[tauri::command]
 pub async fn get_cli_install_state(app: tauri::AppHandle) -> Result<SettingsStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        Ok(SettingsStatus::inspect(&app, &installation(&app)?, None))
+        let installation = installation(&app)?;
+        Ok(SettingsStatus::with_terminal(
+            &app,
+            &installation,
+            installation.state(None),
+        ))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -337,11 +379,18 @@ pub async fn get_cli_install_state(app: tauri::AppHandle) -> Result<SettingsStat
 pub async fn test_cli_installation(app: tauri::AppHandle) -> Result<CliRuntime, String> {
     let worker_app = app.clone();
     let result = async {
+        let revision = local_tools::revision(&app);
         let (_lock, runtime) =
             tauri::async_runtime::spawn_blocking(move || runtime_for_test(&worker_app))
                 .await
-                .map_err(|e| e.to_string())??;
-        probe::test(&runtime).await.map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?
+                .map_err(|error| {
+                    local_tools::resolution_error(&app, revision, &error);
+                    error.to_string()
+                })?;
+        let result = probe::test(&runtime).await;
+        local_tools::tested(&app, &runtime, &result);
+        result.map_err(|error| error.to_string())?;
         Ok(runtime)
     }
     .await;
@@ -355,9 +404,9 @@ pub async fn test_cli_installation(app: tauri::AppHandle) -> Result<CliRuntime, 
 #[tauri::command]
 pub async fn repair_cli_installation(app: tauri::AppHandle) -> Result<SettingsStatus, String> {
     let result = async {
-        let state = reconcile_in_background(&app, false).await?;
+        let staging = local_tools::Staging::begin(&app);
+        let state = reconcile_in_background(&app, false, staging).await?;
         let _ = app.emit_to("settings", "cli-install:state", &state);
-        crate::local_tools::request_setup(&app);
         Ok(state)
     }
     .await;

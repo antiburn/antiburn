@@ -318,6 +318,7 @@ pub async fn app_info(app: tauri::AppHandle) -> CommandResult<AppInfo> {
         Ok(AppInfo {
             app_version: app.package_info().version.to_string(),
             debug_build: cfg!(debug_assertions),
+            debug_skill_supported: crate::local_tools::debug_skill_unavailable(&app).is_none(),
             cloud_enabled: cfg!(feature = "cloud"),
             arch: std::env::consts::ARCH.to_string(),
             pricing_catalog_version: crate::runtime_pricing::catalog_version(&app),

@@ -11,6 +11,7 @@ import {
   type CloudDestinationBinding,
   type CloudProjectGroup,
 } from "../lib/cloud"
+import type { LocalToolsStatus } from "../lib/ipcPayloads"
 import { noteCloudAction, noteCloudScreenViewed } from "../lib/onboardingAnalytics"
 import { advanceFolderMoveScope, createFolderMove } from "./cloudFolderMove"
 import { CloudProjectDraft } from "./cloudProjectDraft"
@@ -73,6 +74,14 @@ export const cloudGithubSignInLabel = "Sign in with GitHub"
 
 const accountReadTimeout = 30_000
 
+type CloudProjectMode = "manual" | "automatic" | "onboarding"
+
+/** A completion retry can replace a read that started without a listener. */
+interface LocalToolsLoad {
+  registration?: Promise<void>
+  read?: Promise<void>
+}
+
 /** Use the same discovery and analytics settings in Sessions and its preloader. */
 export const cloudFolderSessionOptions = { analytics: false, projectMode: "automatic" } as const
 
@@ -90,7 +99,6 @@ export class CloudSession {
     screen: "handoff",
     sync: { status: "unavailable" },
     localTools: null,
-    localToolsError: false,
     accountLoading: false,
     accountBusy: false,
     busy: false,
@@ -103,9 +111,9 @@ export class CloudSession {
   private stopLocalTools: (() => void) | undefined
   private stopFolderGrants: (() => void) | undefined
   private folderGrantsChanged = false
-  private localToolsLoading = false
-  private localToolsEventGeneration = 0
-  private localToolsStatusRevision = -1
+  private localToolsLoad: LocalToolsLoad | undefined
+  /** The subscription that supplied the visible tool status. */
+  private localToolsStatusGeneration: number | undefined
   private accountRead: AbortController | undefined
   private signOutRecoveryRead: AbortController | undefined
   private closingGrant: { accountId: string; grantId: CloudSnapshot["grantId"] } | undefined
@@ -128,7 +136,7 @@ export class CloudSession {
   private folderMoveScope = { authority: 0, account: 0 }
   private readonly port: CloudPort
   private readonly analytics: boolean
-  private readonly onboarding: boolean
+  private readonly projectMode: CloudProjectMode
   private readonly requireOnboardingDestination: boolean
   /** Set folder paging and consent defaults for the caller. */
   constructor(
@@ -136,11 +144,11 @@ export class CloudSession {
     {
       analytics = true,
       projectMode = "manual",
-    }: { analytics?: boolean; projectMode?: "manual" | "automatic" | "onboarding" } = {},
+    }: { analytics?: boolean; projectMode?: CloudProjectMode } = {},
   ) {
     this.port = port
     this.analytics = analytics
-    this.onboarding = projectMode === "onboarding"
+    this.projectMode = projectMode
     const onboardingProjectPicker = projectMode !== "automatic"
     this.requireOnboardingDestination =
       projectMode === "onboarding" || (onboardingProjectPicker && !!port.ongoing?.previewGroups)
@@ -159,7 +167,7 @@ export class CloudSession {
     })
     this.projectReader = new CloudProjectReader(port, {
       automaticPaging: projectMode === "automatic",
-      onboarding: this.onboarding,
+      onboarding: projectMode === "onboarding",
       getSnapshot: this.getSnapshot,
       accountRevision: () => this.revision,
       policyRevision: () => this.ongoingRevision,
@@ -212,7 +220,7 @@ export class CloudSession {
       document.addEventListener("visibilitychange", this.visibility)
       window.addEventListener("focus", this.refreshIncompleteProjects)
       const watchGrants = this.port.ongoing?.folderAccess?.watchGrants
-      if (this.onboarding && watchGrants) {
+      if (this.projectMode === "onboarding" && watchGrants) {
         const generation = this.generation
         const current = () => this.active && this.generation === generation
         void watchGrants(() => {
@@ -228,7 +236,9 @@ export class CloudSession {
             // The user can still recheck access from the folder list.
           })
       }
+      const resumingCompletion = this.snapshot.screen === "complete"
       void this.load()
+      if (resumingCompletion) void this.recheckCompletionTools()
     }
     return () => {
       this.listeners.delete(listener)
@@ -241,10 +251,10 @@ export class CloudSession {
         this.stopOngoing = undefined
         this.stopLocalTools?.()
         this.stopLocalTools = undefined
+        this.localToolsLoad = undefined
         this.stopFolderGrants?.()
         this.stopFolderGrants = undefined
         this.folderGrantsChanged = false
-        this.localToolsLoading = false
         this.accountActionPending = false
         this.closingGrant = undefined
         this.projectReader.abort()
@@ -321,6 +331,8 @@ export class CloudSession {
   /** Replace view state and notify subscribers without changing desktop authority. */
   private publish(patch: Partial<CloudViewSnapshot>) {
     const wasBusy = this.snapshot.busy
+    const enteringCompletion =
+      patch.screen === "complete" && this.snapshot.screen !== "complete"
     if (patch.busy !== undefined) this.otherActionPending = patch.busy
     this.snapshot = {
       ...this.snapshot,
@@ -329,6 +341,7 @@ export class CloudSession {
       accountBusy: this.accountActionPending,
       contextRevision: this.consentRevision,
     }
+    if (enteringCompletion) void this.recheckCompletionTools()
     this.listeners.forEach((listener) => listener())
     this.snapshotListeners.forEach((listener) => listener())
     this.recordView()
@@ -433,44 +446,72 @@ export class CloudSession {
         })
     }
   }
-  /** Observe tools without blocking account or folder reads. Order successful
-   * results by native revision. Later events take priority over query errors,
-   * which have no revision.
-   */
-  private async loadLocalTools() {
-    if (!this.active || this.localToolsLoading) return
-    const generation = this.generation
-    const current = () => this.active && generation === this.generation
-    this.localToolsLoading = true
-    let eventGeneration = this.localToolsEventGeneration
-    try {
-      if (!this.stopLocalTools) {
-        this.publish({ localTools: null, localToolsError: false })
-        const stop = await this.port.localTools.watch((localTools) => {
-          if (current() && localTools.revision >= this.localToolsStatusRevision) {
-            this.localToolsEventGeneration++
-            this.localToolsStatusRevision = localTools.revision
-            this.publish({ localTools, localToolsError: false })
-          }
-        })
-        if (!current()) {
-          stop()
-          return
-        }
-        this.stopLocalTools = stop
-      }
-      eventGeneration = this.localToolsEventGeneration
-      const localTools = await this.port.localTools.read()
-      if (current() && localTools.revision >= this.localToolsStatusRevision) {
-        this.localToolsStatusRevision = localTools.revision
-        this.publish({ localTools, localToolsError: false })
-      }
-    } catch {
-      if (current() && eventGeneration === this.localToolsEventGeneration)
-        this.publish({ localToolsError: true })
-    } finally {
-      if (current()) this.localToolsLoading = false
+  /** Events and reads share a revision. Keep the latest result across subscriptions. */
+  private receiveLocalTools(generation: number, localTools: LocalToolsStatus) {
+    if (
+      generation === this.generation &&
+      localTools.revision >= (this.snapshot.localTools?.revision ?? -1)
+    ) {
+      this.localToolsStatusGeneration = generation
+      this.publish({ localTools })
     }
+  }
+
+  private async watchLocalTools(generation: number) {
+    let stop: () => void
+    try {
+      stop = await this.port.localTools.watch((status) =>
+        this.receiveLocalTools(generation, status),
+      )
+    } catch {
+      // The status read can still succeed without a listener.
+      return
+    }
+    if (generation === this.generation) this.stopLocalTools = stop
+    else stop()
+  }
+
+  /** A read error has no revision and cannot replace any accepted tool status. */
+  private async readLocalTools(generation: number) {
+    let status: LocalToolsStatus
+    try {
+      status = await this.port.localTools.read()
+    } catch {
+      return
+    }
+    this.receiveLocalTools(generation, status)
+  }
+
+  /** Attach the listener before the read. Neither operation blocks Cloud setup. */
+  private async loadLocalTools(retryWithoutListener = false) {
+    if (!this.active || this.projectMode === "automatic") return
+    if (this.localToolsLoad && (!retryWithoutListener || !this.localToolsLoad.read)) return
+    const generation = this.generation
+    const load: LocalToolsLoad = {}
+    this.localToolsLoad = load
+    if (!this.stopLocalTools) {
+      load.registration = this.watchLocalTools(generation)
+      await load.registration
+      if (generation !== this.generation) return
+    }
+    load.read = this.readLocalTools(generation)
+    await load.read
+    if (this.localToolsLoad === load) this.localToolsLoad = undefined
+  }
+
+  /** Retry once on entry if this subscription lacks a listener or a current status. */
+  private async recheckCompletionTools() {
+    if (this.projectMode === "automatic") return
+    const generation = this.generation
+    const load = this.localToolsLoad
+    await load?.registration
+    if (this.stopLocalTools) await load?.read
+    if (
+      generation === this.generation &&
+      this.snapshot.screen === "complete" &&
+      (!this.stopLocalTools || this.localToolsStatusGeneration !== generation)
+    )
+      void this.loadLocalTools(!this.stopLocalTools)
   }
   /** Attach events before independent account and tool reads. */
   load = async () => {

@@ -1,5 +1,6 @@
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -29,6 +30,30 @@ pub struct CliRuntime {
     pub sha256: String,
     pub delivery_protocols: Vec<String>,
 }
+
+/// Resolution confirmed that the managed CLI is missing or unusable.
+/// An existing command without a matching receipt and an incomplete inspection
+/// do not establish that the CLI is broken.
+#[derive(Debug)]
+pub struct RuntimeUnavailable {
+    diagnostic: &'static str,
+    has_installation_record: bool,
+}
+
+impl RuntimeUnavailable {
+    /// Return true if the validated receipt records an active, pending, or previous CLI.
+    pub fn has_installation_record(&self) -> bool {
+        self.has_installation_record
+    }
+}
+
+impl fmt::Display for RuntimeUnavailable {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.diagnostic)
+    }
+}
+
+impl std::error::Error for RuntimeUnavailable {}
 
 /// Retain one verified binary digest for repeated status reads.
 #[derive(Default)]
@@ -237,6 +262,31 @@ fn present(path: &Path) -> Result<bool> {
     }
 }
 
+/// Mark a missing required entry only at its metadata lookup.
+fn runtime_metadata(path: &Path, has_installation_record: bool) -> Result<fs::Metadata> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            Err(error).context(RuntimeUnavailable {
+                diagnostic: "CLI runtime is not installed",
+                has_installation_record,
+            })
+        }
+        result => Ok(result?),
+    }
+}
+
+/// Check parents first so a redirect or a failed lookup cannot be reported as a missing child.
+fn check_runtime_directory(path: &Path, has_installation_record: bool) -> Result<()> {
+    let ancestors: Vec<_> = path.ancestors().skip(1).collect();
+    for ancestor in ancestors.into_iter().rev() {
+        check_directory_ancestor(
+            ancestor,
+            &runtime_metadata(ancestor, has_installation_record)?,
+        )?;
+    }
+    check_owned_directory(path, &runtime_metadata(path, has_installation_record)?)
+}
+
 fn check_owner(path: &Path, metadata: &fs::Metadata) -> Result<()> {
     #[cfg(windows)]
     super::windows::check_owned(path, metadata)?;
@@ -295,12 +345,15 @@ pub(crate) fn safe_dir(path: &Path, create: bool) -> Result<()> {
             check_ancestors(parent)?;
         }
     }
-    let m = fs::symlink_metadata(path)?;
+    check_owned_directory(path, &fs::symlink_metadata(path)?)
+}
+
+fn check_owned_directory(path: &Path, metadata: &fs::Metadata) -> Result<()> {
     ensure!(
-        m.is_dir() && !m.file_type().is_symlink(),
+        metadata.is_dir() && !metadata.file_type().is_symlink(),
         "CLI directory is redirected or is not a directory"
     );
-    check_owner(path, &m)
+    check_owner(path, metadata)
 }
 
 fn check_ancestors(path: &Path) -> Result<()> {
@@ -542,18 +595,37 @@ impl Installation {
         )
     }
 
-    fn matches(&self, path: &Path, m: &Manifest) -> bool {
+    /// Compare one stable entry with the receipt generations in priority order.
+    fn matching_manifest<'a>(
+        &self,
+        path: &Path,
+        mut manifests: impl Iterator<Item = &'a Manifest>,
+    ) -> Result<Option<&'a Manifest>> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            fs::symlink_metadata(path).is_ok_and(|metadata| {
-                metadata.is_symlink() && metadata.uid() == unsafe { libc::geteuid() }
-            }) && fs::read_link(path).is_ok_and(|p| p == self.immutable(m))
+            let metadata = fs::symlink_metadata(path)?;
+            ensure!(
+                metadata.uid() == unsafe { libc::geteuid() },
+                "CLI path belongs to another user"
+            );
+            if !metadata.is_symlink() {
+                return Ok(None);
+            }
+            let target = fs::read_link(path)?;
+            Ok(manifests.find(|m| self.immutable(m) == target))
         }
         #[cfg(windows)]
         {
-            hash(path).is_ok_and(|h| h == m.sha256)
+            let digest = hash(path)?;
+            Ok(manifests.find(|m| m.sha256 == digest))
         }
+    }
+
+    fn matches(&self, path: &Path, m: &Manifest) -> bool {
+        // Install and repair preserve a destination they cannot identify.
+        self.matching_manifest(path, std::iter::once(m))
+            .is_ok_and(|matched| matched.is_some())
     }
 
     fn owned_entry(&self, path: &Path, r: &Receipt) -> bool {
@@ -614,33 +686,47 @@ impl Installation {
         r: &Receipt,
         cache: &mut RuntimeDigestCache,
     ) -> Result<CliRuntime> {
-        let m = [&r.active, &r.pending, &r.previous]
+        let mut manifests = [&r.active, &r.pending, &r.previous]
             .into_iter()
             .flatten()
-            .find(|m| self.matches(&self.stable(), m))
-            .context("CLI runtime is not installed")?;
-        safe_dir(&self.root.join("bin"), false)?;
-        safe_dir(parent(&self.immutable(m))?, false)?;
-        check_owner(
-            &self.immutable(m),
-            &fs::symlink_metadata(self.immutable(m))?,
-        )?;
+            .peekable();
+        let has_installation_record = manifests.peek().is_some();
+        let stable = self.stable();
+        check_runtime_directory(parent(&stable)?, has_installation_record)?;
+        runtime_metadata(&stable, has_installation_record)?;
+        let m = if has_installation_record {
+            self.matching_manifest(&stable, manifests)?
+        } else {
+            None
+        }
+        .context("Cannot verify the existing CLI against an installation receipt")?;
         #[cfg(windows)]
-        check_owner(&self.stable(), &fs::symlink_metadata(self.stable())?)?;
-        ensure!(
-            cache.hash(&self.immutable(m))? == m.sha256,
-            "CLI runtime digest does not match its receipt"
-        );
+        check_owner(&stable, &fs::symlink_metadata(&stable)?)?;
+        let immutable = self.immutable(m);
+        check_runtime_directory(parent(&immutable)?, has_installation_record)?;
+        let metadata = runtime_metadata(&immutable, has_installation_record)?;
+        check_owner(&immutable, &metadata)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            ensure!(metadata.is_file(), "Expected a regular CLI file");
             ensure!(
-                fs::metadata(self.immutable(m))?.permissions().mode() & 0o100 != 0,
-                "CLI runtime is not executable"
+                metadata.permissions().mode() & 0o100 != 0,
+                RuntimeUnavailable {
+                    diagnostic: "CLI runtime is not executable",
+                    has_installation_record,
+                }
             );
         }
+        ensure!(
+            cache.hash(&immutable)? == m.sha256,
+            RuntimeUnavailable {
+                diagnostic: "CLI runtime digest does not match its receipt",
+                has_installation_record,
+            }
+        );
         Ok(CliRuntime {
-            executable: self.stable(),
+            executable: stable,
             version: m.version.clone(),
             sha256: m.sha256.clone(),
             delivery_protocols: m.delivery_protocols.clone(),
@@ -651,17 +737,21 @@ impl Installation {
         self.runtime_with_cache(r, &mut RuntimeDigestCache::default())
     }
 
+    /// Resolve the receipt-validated runtime. Only confirmed absence or damage
+    /// returns a [`RuntimeUnavailable`] error.
     pub fn resolve(&self) -> Result<CliRuntime> {
         let _lock = self.lock()?;
         self.runtime(&self.receipt()?)
     }
 
-    /// Recheck ownership and receipts, but reuse an unchanged binary's verified digest.
+    /// Apply the same checks and error classification as [`Self::resolve`].
+    /// Reuse a verified digest when the binary has not changed.
     pub fn resolve_cached(&self, cache: &mut RuntimeDigestCache) -> Result<CliRuntime> {
         let _lock = self.lock()?;
         self.runtime_with_cache(&self.receipt()?, cache)
     }
 
+    /// Resolve as in [`Self::resolve`]. Keep the returned lock until the test ends.
     pub fn runtime_for_test(&self) -> Result<(File, CliRuntime)> {
         let lock = self.lock()?;
         let runtime = self.runtime(&self.receipt()?)?;
@@ -893,6 +983,8 @@ impl Installation {
 mod tests {
     use super::*;
 
+    mod resolution_tests;
+
     #[cfg(target_os = "macos")]
     #[test]
     fn first_receipt_publication_keeps_one_name_and_preserves_collisions() {
@@ -1022,12 +1114,9 @@ mod tests {
             .unwrap()
             .set_modified(modified)
             .unwrap();
-        assert!(
-            f.i.resolve_cached(&mut cache)
-                .unwrap_err()
-                .to_string()
-                .contains("digest")
-        );
+        let error = f.i.resolve_cached(&mut cache).unwrap_err();
+        assert!(error.is::<RuntimeUnavailable>());
+        assert!(error.to_string().contains("digest"));
     }
 
     #[cfg(unix)]
@@ -1041,12 +1130,18 @@ mod tests {
         let manifest = f.i.receipt().unwrap().active.unwrap();
         let path = f.i.immutable(&manifest);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(f.i.resolve_cached(&mut cache).is_err());
+        let error = f.i.resolve_cached(&mut cache).unwrap_err();
+        assert!(error.is::<RuntimeUnavailable>());
+        assert_eq!(error.to_string(), "CLI runtime is not executable");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         f.i.resolve_cached(&mut cache).unwrap();
         let bin = f.i.root.join("bin");
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(f.i.resolve_cached(&mut cache).is_err());
+        assert!(
+            !f.i.resolve_cached(&mut cache)
+                .unwrap_err()
+                .is::<RuntimeUnavailable>()
+        );
     }
 
     #[cfg(unix)]
