@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
+import {
+  installCliTrap,
+  safetyFlags,
+} from "../crates/antiburn-local/tests/fixtures/opencode_wsl_acceptance/server.mjs";
 
 import {
   planOutputs,
@@ -19,19 +24,63 @@ const script = readFileSync(
   "utf8",
 );
 
-test("the synthetic CLI permits only the exact read-only V1 metadata probe", () => {
-  const fixture = fileURLToPath(
-    new URL(
-      "../crates/antiburn-local/tests/fixtures/opencode_wsl_acceptance/test_cli_trap.py",
-      import.meta.url,
-    ),
-  );
-  const result = spawnSync("python3", ["-B", fixture], {
-    encoding: "utf8",
-    timeout: 30_000,
-  });
-  assert.ifError(result.error);
-  assert.equal(result.status, 0, result.stdout + result.stderr);
+test("the synthetic CLI permits only the exact read-only V1 metadata probe", (t) => {
+  const home = mkdtempSync(join(tmpdir(), "opencode-wsl-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const args = installCliTrap(home, 1_800_000_000);
+  const trap = join(home, ".opencode/bin/opencode");
+  const accepted = join(home, "opencode-commands.jsonl");
+  const rejected = join(home, "unexpected-opencode-command");
+  const original = readFileSync(trap, "utf8");
+  const env = {
+    ...process.env,
+    HOME: home,
+    ...Object.fromEntries(safetyFlags.map((name) => [name, "true"])),
+  };
+  function run(command, environment) {
+    const result = spawnSync(trap, command, {
+      env: environment,
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    assert.ifError(result.error);
+    assert.equal(readFileSync(trap, "utf8"), original);
+    return result;
+  }
+  function deny(command, environment) {
+    rmSync(rejected, { force: true });
+    const result = run(command, environment);
+    assert.equal(result.status, 97, result.stderr);
+    assert.equal(result.stdout, "");
+    assert.ok(existsSync(rejected));
+    assert.ok(!existsSync(accepted));
+  }
+  for (const command of [
+    [],
+    ["--pure", "service", "start"],
+    ["--pure", "api", "get", "/api/info"],
+    ["--pure", "run", "synthetic request"],
+    ["--pure", "upgrade"],
+    ["--pure", "install"],
+    ["--pure", "export", "ses_unexpected"],
+    ["--pure", "db", "DELETE FROM session", "--format", "json"],
+    ["--pure", "db", `${args[2]}; DELETE FROM session`, "--format", "json"],
+    args.slice(1),
+    [...args, "--unexpected"],
+  ])
+    deny(command, env);
+  for (const name of safetyFlags) {
+    const missing = { ...env };
+    delete missing[name];
+    deny(args, missing);
+    deny(args, { ...env, [name]: "false" });
+  }
+  rmSync(rejected);
+  const result = run(args, env);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), []);
+  assert.deepEqual(JSON.parse(readFileSync(accepted, "utf8")), args);
+  assert.ok(!existsSync(rejected));
 });
 
 test("manual dispatch selects native platforms and the WSL engine workspace", () => {
@@ -66,8 +115,7 @@ test("WSL provisioning and contract changes select their real engine acceptance"
   for (const file of [
     "scripts/run-opencode-wsl-acceptance.ps1",
     "scripts/opencode-wsl-acceptance.test.mjs",
-    "crates/antiburn-local/tests/fixtures/opencode_wsl_acceptance/server.py",
-    "crates/antiburn-local/tests/fixtures/opencode_wsl_acceptance/test_cli_trap.py",
+    "crates/antiburn-local/tests/fixtures/opencode_wsl_acceptance/server.mjs",
   ]) {
     const changes = routeChanges([file]);
     const output = planOutputs({ stage: "ready", changes });
@@ -103,14 +151,14 @@ test("WSL setup bootstraps CA certificates before installing tools over HTTPS", 
   assert.deepEqual(
     tools.split("\n").filter((line) => line.startsWith("deb ")),
     [
-      "deb https://archive.ubuntu.com/ubuntu noble main",
-      "deb https://archive.ubuntu.com/ubuntu noble-updates main",
-      "deb https://security.ubuntu.com/ubuntu noble-security main",
+      "deb https://archive.ubuntu.com/ubuntu noble main universe",
+      "deb https://archive.ubuntu.com/ubuntu noble-updates main universe",
+      "deb https://security.ubuntu.com/ubuntu noble-security main universe",
     ],
   );
   assert.match(
     tools,
-    /SOURCES\napt-get -o Acquire::Retries=2 -o APT::Update::Error-Mode=any update\napt-get -o Acquire::Retries=2 install --yes --no-install-recommends curl python3/,
+    /SOURCES\napt-get -o Acquire::Retries=2 -o APT::Update::Error-Mode=any update\napt-get -o Acquire::Retries=2 install --yes --no-install-recommends curl nodejs/,
   );
   assert.doesNotMatch(
     setup,

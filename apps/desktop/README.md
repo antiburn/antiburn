@@ -232,6 +232,23 @@ pnpm --filter @antiburn/desktop build        # frontend bundle only
 pnpm --filter @antiburn/desktop icons        # regenerate app and tray icons
 ```
 
+On Linux, check the bundled onboarding demo in WebKitGTK with the shipping
+content security policy. On Debian or Ubuntu, install `gjs`, `gir1.2-gtk-3.0`,
+`gir1.2-soup-3.0`, and `gir1.2-webkit2-4.1`. Run from the repository root:
+
+```sh
+pnpm --filter @antiburn/desktop build
+gjs -m apps/desktop/scripts/check-onboarding-webkitgtk.mjs
+```
+
+For a headless run, install `xvfb` and `xauth` and prefix the GJS command with
+`xvfb-run -a`. Expect one `PASS` with the popover window first and one with the
+onboarding window first.
+
+The check uses stub windows. It checks that the Limits demo loads, hides, and
+resumes, and that its iframe cannot read the parent document. It does not check
+Tauri's native bridge.
+
 The `dev`, `dev:bundle`, and `tauri` scripts load `apps/desktop/.env` when it
 exists. The shell environment takes precedence. `.env.example` lists the Google
 installed-app variables used only for Antigravity 2.0, its IDE, and `agy`.

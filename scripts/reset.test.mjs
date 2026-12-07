@@ -15,8 +15,23 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 
 const script = join(import.meta.dirname, "reset.sh");
+const macosTerminal = (() => {
+  if (process.platform !== "darwin") return null;
+  const directory = mkdtempSync(join(tmpdir(), "reset-terminal-"));
+  process.once("exit", () =>
+    rmSync(directory, { recursive: true, force: true }),
+  );
+  const executable = join(directory, "terminal");
+  execFileSync("/usr/bin/swiftc", [
+    join(import.meta.dirname, "reset-test-terminal.swift"),
+    "-o",
+    executable,
+  ]);
+  return executable;
+})();
 const profiles = ["dev", "release"];
 const desktop = join(import.meta.dirname, "../apps/desktop/src-tauri");
 const identifiers = Object.fromEntries(
@@ -63,20 +78,6 @@ function seed(path) {
   return path;
 }
 
-function seedCompletedOnboarding(database) {
-  mkdirSync(dirname(database), { recursive: true });
-  writeFileSync(database, "");
-  execFileSync("python3", [
-    "-c",
-    `import sqlite3, sys
-from contextlib import closing
-with closing(sqlite3.connect(sys.argv[1])) as store, store:
-    store.execute("CREATE TABLE setting (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-    store.execute("INSERT INTO setting VALUES (?, ?)", ("internal:desktopOnboardingState", '"completed"'))`,
-    database,
-  ]);
-}
-
 function profileFiles(home, os, profile, config) {
   const id = identifiers[profile];
   const app = logNames[profile];
@@ -104,7 +105,7 @@ function profileFiles(home, os, profile, config) {
 }
 
 function setup(t, os) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "antiburn-reset-")));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "antiburn reset-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const home = join(root, "test home");
   const config = join(home, "xdg config");
@@ -113,16 +114,27 @@ function setup(t, os) {
   const credentials = join(root, "credentials.log");
   writeFileSync(credentials, "");
   // Only these real programs can run. Host credential and database tools stay off PATH.
-  for (const name of ["python3", "ln", "mv"]) {
+  symlinkSync(process.execPath, join(bin, "node"));
+  for (const name of ["dirname", "ln", "mv", "readlink"]) {
     const path = execFileSync("/bin/sh", ["-c", `command -v ${name}`], {
       encoding: "utf8",
     }).trim();
     symlinkSync(path, join(bin, name));
   }
   const commands = {
-    pgrep: `if [ -n "$TEST_ANTIBURN_RUNNING" ] ||
-  { [ -n "$TEST_ANTIBURN_AFTER_CREDENTIALS" ] && [ -s "$TEST_CREDENTIALS" ]; } ||
-  { [ -n "$TEST_ANTIBURN_AFTER_PREFERENCES" ] && [ -f "$TMPDIR/preferences-cleared" ]; }; then
+    "direct-reset": `exec node -- "$TEST_RESET_MODULE" "$@"`,
+    pgrep: `if [ -n "$TEST_RESTORE_ON_FINAL_PROCESS_CHECK" ] &&
+   [ -f "$TMPDIR/final-data-walk" ] &&
+   [ -d "$TEST_RESTORE_ON_FINAL_PROCESS_CHECK" ]; then
+  mv "$TEST_RESTORE_ON_FINAL_PROCESS_CHECK" "$TEST_DATA_DIRECTORY" || exit 2
+fi
+if [ -n "$TEST_INTERRUPT_AFTER_CREDENTIALS" ] && [ -s "$TEST_CREDENTIALS" ]; then
+  kill -INT "$PPID" || exit 2
+fi
+if [ -n "$TEST_ANTIBURN_RUNNING" ] ||
+   { [ -n "$TEST_ANTIBURN_AFTER_CREDENTIALS" ] && [ -s "$TEST_CREDENTIALS" ]; } ||
+   { [ -n "$TEST_ANTIBURN_AFTER_PREFERENCES" ] && [ -f "$TMPDIR/preferences-cleared" ]; } ||
+   { [ -n "$TEST_ANTIBURN_DURING_FINAL_WALK" ] && [ -f "$TMPDIR/final-data-walk" ]; }; then
   echo 123
   exit 0
 fi
@@ -131,10 +143,29 @@ exit 1`,
   if [ "$arg" = "$TEST_READER_DIR" ]; then echo p123; fi
   if [ "$arg" = "$TEST_LATE_READER_DIR" ] && [ -f "$TMPDIR/keyring-prepared" ]; then echo p123; fi
   if [ "$arg" = "$TEST_READER_DURING_REMOVAL" ] && [ ! -e "$TEST_FIRST_FILE" ]; then echo p123; fi
+  if [ -n "$TEST_PROVIDER_LINK_DURING_REMOVAL" ] &&
+     [ "$arg" = "$TEST_LINK_TARGET" ] && [ ! -e "$TEST_FIRST_FILE" ]; then
+    ln -s "$TEST_LINK_TARGET" "$TEST_PROVIDER_LINK_DURING_REMOVAL" || exit 2
+  fi
  done
 if [ -n "$TEST_LSOF_WARNING" ]; then printf '%s\\n' "$TEST_LSOF_WARNING" >&2; fi
 exit 1`,
-    swift: `shift
+    swift: `if [ "$1" = "-" ]; then
+  if [ -n "$TEST_INTERRUPT_STORAGE_HELPER" ] && [ -s "$TEST_CREDENTIALS" ]; then
+    exec node "$TEST_INTERRUPT_STORAGE_HELPER"
+  fi
+  if [ -n "$TEST_RESTORE_DURING_VERIFY" ] &&
+     [ -f "$TMPDIR/preferences-cleared" ] &&
+     [ -d "$TEST_RESTORE_DURING_VERIFY" ]; then
+    mv "$TEST_RESTORE_DURING_VERIFY" "$TEST_DATA_DIRECTORY" || exit 2
+  fi
+  if [ "$#" -eq 4 ] && [ "$4" = "$TEST_DATA_DIRECTORY" ] &&
+     [ -f "$TMPDIR/preferences-cleared" ]; then
+    : > "$TMPDIR/final-data-walk"
+  fi
+  PATH=/usr/bin:/bin exec /usr/bin/xcrun swift "$@"
+fi
+shift
 if [ -n "$TEST_SWIFT_STARTUP_EXIT" ]; then exit "$TEST_SWIFT_STARTUP_EXIT"; fi
 if [ -n "$TEST_KEYCHAIN_ERROR" ]; then printf 'error %s\\n' "$TEST_KEYCHAIN_ERROR"; exit 1; fi
 if [ -n "$TEST_PREPARE_LINK" ]; then ln -s "$TEST_LINK_TARGET" "$TEST_PREPARE_LINK" || exit 2; fi
@@ -153,61 +184,144 @@ printf 'preferences cleared\\n'
 if [ -n "$TEST_RESTORE_ON_SWIFT_EXIT" ]; then
   IFS= read -r unused || mv "$TEST_RESTORE_ON_SWIFT_EXIT" "$TEST_DATA_DIRECTORY" || exit 2
 fi`,
-    gdbus: `exec python3 - "$@" <<'PY'
-import os, sys
-from pathlib import Path
-
-root = Path(os.environ["TMPDIR"])
-destination, path, method = sys.argv[4], sys.argv[6], sys.argv[8]
-if method == "org.freedesktop.DBus.StartServiceByName":
-    print("(uint32 1,)")
-elif method == "org.freedesktop.DBus.GetNameOwner":
-    print("(':1.42',)")
-elif destination != ":1.42":
-    sys.exit(2)
-elif method == "org.freedesktop.Secret.Service.SearchItems":
-    service = sys.argv[9][len("{'service': '"):-len("'}")]
-    (root / "keyring-prepared").touch()
-    paths = [f"'/example/{service.replace('.', '_')}/{account}'"
-             for account in ("current", "legacy") if (root / f"{service}.{account}").exists()]
-    items = "[objectpath " + ", ".join(paths) + "]" if paths else "@ao []"
-    if os.environ.get("TEST_LOCKED_SERVICE") == service:
-        print(f"(@ao [], {items})")
-    else:
-        print(f"({items}, @ao [])")
-elif method == "org.freedesktop.Secret.Item.Delete":
-    _, _, key, account = path.split("/")
-    service = key.replace("_", ".")
-    if os.environ.get("TEST_DELETE_PROMPT") == service:
-        print("(objectpath '/example/prompt',)")
-    else:
-        (root / f"{service}.{account}").unlink()
-        with open(os.environ["TEST_CREDENTIALS"], "a") as log:
-            print(service, file=log)
-        print("(objectpath '/',)")
-else:
-    sys.exit(2)
-PY`,
+    gdbus: `exec node "$TMPDIR/gdbus.mjs" "$@"`,
   };
   for (const [name, body] of Object.entries(commands)) {
     writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
   }
-  // Select the profile layout; use the host kernel for all file operations.
+  // Keep the host kernel's file and mount checks. Select only the profile layout.
   writeFileSync(
-    join(bin, "sitecustomize.py"),
-    `import os, platform, sys
-platform.system = lambda: os.environ["TEST_OS"]
-
-replacement = os.environ.get("TEST_RESTORE_DURING_VERIFY")
-if replacement:
-    def restore_during_cache_check(event, args):
-        # Open the caches parent to check the selected profile's cache directory.
-        if (event == "open" and args[0] == "Caches"
-                and os.path.isfile(os.path.join(os.environ["TMPDIR"], "preferences-cleared"))
-                and os.path.isdir(replacement)):
-            os.rename(replacement, os.environ["TEST_DATA_DIRECTORY"])
-
-    sys.addaudithook(restore_during_cache_check)
+    join(root, "layout.mjs"),
+    `import os from "node:os";
+import fs from "node:fs";
+import {syncBuiltinESMExports} from "node:module";
+import {basename, dirname, join} from "node:path";
+os.type = () => process.env.TEST_OS;
+const open = fs.openSync;
+fs.openSync = (path, ...args) => {
+  const env = process.env;
+  const restore = env.TEST_RESTORE_DURING_VERIFY;
+  if (restore && String(path).endsWith("/Caches") &&
+      fs.existsSync(join(env.TMPDIR, "preferences-cleared")) && fs.existsSync(restore)) {
+    fs.renameSync(restore, env.TEST_DATA_DIRECTORY);
+  }
+  const finalData = env.TEST_DATA_DIRECTORY;
+  if (finalData && basename(String(path)) === basename(finalData) &&
+      fs.existsSync(join(env.TMPDIR, "preferences-cleared")) &&
+      fs.realpathSync.native(dirname(String(path))) === dirname(finalData)) {
+    fs.writeFileSync(join(env.TMPDIR, "final-data-walk"), "");
+  }
+  return open(path, ...args);
+};
+const interruptDirectory = process.env.TEST_INTERRUPT_IN_DIRECTORY;
+if (interruptDirectory) {
+  const unlink = fs.unlinkSync;
+  fs.unlinkSync = (path) => {
+    unlink(path);
+    if (fs.realpathSync.native(dirname(String(path))) === interruptDirectory) {
+      fs.unlinkSync = unlink;
+      process.kill(process.pid, "SIGINT");
+    }
+  };
+}
+const env = process.env;
+if (env.TEST_NODE_VERSION)
+  Object.defineProperty(process.versions, "node", { value: env.TEST_NODE_VERSION });
+if (env.TEST_UNDECODABLE_HOME) {
+  const realpath = fs.realpathSync.native;
+  fs.realpathSync.native = (path, options) => {
+    if (path !== env.HOME) return realpath(path, options);
+    const bytes = Buffer.concat([Buffer.from(path), Buffer.from([0xff])]);
+    return options?.encoding === "buffer" ? bytes : bytes.toString("utf8");
+  };
+}
+if (env.TEST_XDG_DEVICE) {
+  const lstat = fs.lstatSync;
+  fs.lstatSync = (path, options) => {
+    const info = lstat(path, options);
+    if (path === env.XDG_DATA_HOME && options?.bigint && info) {
+      const provider = lstat(join(env.HOME, ".codex"), options);
+      info.ino = provider.ino;
+      info.dev = env.TEST_XDG_DEVICE === "same" ? provider.dev : provider.dev + 1n;
+    }
+    return info;
+  };
+}
+if (env.TEST_MOUNTINFO) {
+  const ids = JSON.parse(env.TEST_MOUNT_IDS);
+  const read = fs.readFileSync;
+  fs.readFileSync = (path, options) => {
+    if (path === "/proc/self/mountinfo")
+      return Buffer.from(env.TEST_MOUNTINFO).toString(options);
+    const fd = /^\\/proc\\/self\\/fdinfo\\/(\\d+)$/.exec(String(path))?.[1];
+    if (!fd) return read(path, options);
+    const location = fs.readlinkSync("/proc/self/fd/" + fd);
+    const [, id] = ids.find(([point]) =>
+      location === point || location.startsWith(point === "/" ? "/" : point + "/")
+    );
+    return "mnt_id:\\t" + id + "\\n";
+  };
+}
+if (env.TEST_MOVED_STORAGE_DIRECTORY) {
+  const readlink = fs.readlinkSync;
+  fs.readlinkSync = (path, options) => {
+    const location = readlink(path, options);
+    if (String(path).startsWith("/proc/self/fd/") &&
+        Buffer.isBuffer(location) &&
+        location.equals(Buffer.from(env.TEST_MOVED_STORAGE_DIRECTORY))) {
+      return Buffer.from(join(env.TMPDIR, "moved directory"));
+    }
+    return location;
+  };
+}
+if (env.TEST_STORAGE_HELPER_PID) {
+  const report = console.error;
+  console.error = (message, ...args) => {
+    if (String(message).startsWith("Reset incomplete.")) {
+      const pid = Number(fs.readFileSync(env.TEST_STORAGE_HELPER_PID, "utf8"));
+      let state = "running";
+      try {
+        process.kill(pid, 0);
+      } catch (error) {
+        if (error.code !== "ESRCH") throw error;
+        state = "exited";
+      }
+      fs.writeFileSync(env.TEST_STORAGE_HELPER_PID + ".state", state);
+    }
+    report(message, ...args);
+  };
+}
+syncBuiltinESMExports();
+`,
+  );
+  writeFileSync(
+    join(root, "gdbus.mjs"),
+    `import fs from "node:fs";
+import {join} from "node:path";
+const env = process.env;
+const args = process.argv.slice(2);
+const [destination, path, method, parameter] = [args[3], args[5], args[7], args[8]];
+if (method === "org.freedesktop.DBus.StartServiceByName") console.log("(uint32 1,)");
+else if (method === "org.freedesktop.DBus.GetNameOwner") console.log("(':1.42',)");
+else if (destination !== ":1.42") process.exitCode = 2;
+else if (method === "org.freedesktop.Secret.Service.SearchItems") {
+  const service = parameter.slice("{'service': '".length, -2);
+  fs.writeFileSync(join(env.TMPDIR, "keyring-prepared"), "");
+  const paths = ["current", "legacy"]
+    .filter((account) => fs.existsSync(join(env.TMPDIR, service + "." + account)))
+    .map((account) => "'/example/" + service.replaceAll(".", "_") + "/" + account + "'");
+  const items = paths.length ? "[objectpath " + paths.join(", ") + "]" : "@ao []";
+  console.log(service === env.TEST_LOCKED_SERVICE ? "(@ao [], " + items + ")" : "(" + items + ", @ao [])");
+} else if (method === "org.freedesktop.Secret.Item.Delete") {
+  const [, , key, account] = path.split("/");
+  const service = key.replaceAll("_", ".");
+  if (service === env.TEST_DELETE_PROMPT) console.log("(objectpath '/example/prompt',)");
+  else {
+    fs.unlinkSync(join(env.TMPDIR, service + "." + account));
+    fs.appendFileSync(env.TEST_CREDENTIALS, service + "\\n");
+    console.log("(objectpath '/',)");
+  }
+} else process.exitCode = 2;
 `,
   );
   const files = Object.fromEntries(
@@ -236,32 +350,41 @@ if replacement:
     protectedFiles.push(seed(join(root, `${identifiers.dev}.other.current`)));
   }
 
-  function run(args, answer = `reset ${args[0] ?? "dev"}`, env = {}) {
-    // Give Bash terminal input without attaching it to the developer's terminal.
-    const terminal = `import os, pty, subprocess, sys
-master, slave = pty.openpty()
-os.write(master, (sys.argv[1] + "\\n").encode())
-result = subprocess.run(["/bin/bash", *sys.argv[2:]], stdin=slave)
-sys.exit(result.returncode)`;
-    const command = ["-c", terminal, answer, script, ...args];
-    const result = spawnSync(join(bin, "python3"), command, {
+  function run(
+    args,
+    answer = `reset ${args[0] ?? "dev"}`,
+    env = {},
+    entry = script,
+  ) {
+    // Use a pseudo-terminal so the real reset checks its interactive entry.
+    const command = ["/bin/bash", entry, ...args];
+    const quote = (word) => "'" + word.replaceAll("'", "'\\''") + "'";
+    const terminal = macosTerminal
+      ? [answer, entry, ...args]
+      : ["-qec", command.map(quote).join(" "), "/dev/null"];
+    const result = spawnSync(macosTerminal ?? "/usr/bin/script", terminal, {
+      input: macosTerminal ? undefined : `${answer}\n`,
       cwd: root,
       env: {
         HOME: home,
         XDG_CONFIG_HOME: config,
         PATH: bin,
-        PYTHONPATH: bin,
+        NODE_OPTIONS: `--import=${pathToFileURL(join(root, "layout.mjs")).href}`,
         TMPDIR: root,
         TEST_OS: os,
+        TEST_RESET_MODULE: join(import.meta.dirname, "reset.mjs"),
         TEST_CREDENTIALS: credentials,
         ...env,
       },
       encoding: "utf8",
-      timeout: 15_000,
+      timeout: 45_000,
     });
     assert.ifError(result.error);
     assert.equal(result.signal, null);
-    return { status: result.status, output: result.stdout + result.stderr };
+    return {
+      status: result.status,
+      output: (result.stdout + result.stderr).replaceAll("\r\n", "\n"),
+    };
   }
 
   function preserved(paths) {
@@ -271,6 +394,7 @@ sys.exit(result.returncode)`;
   }
 
   return {
+    bin,
     credentialFiles,
     credentials,
     files,
@@ -281,14 +405,116 @@ sys.exit(result.returncode)`;
   };
 }
 
-test("a sudo invocation stops before confirmation or deletion", (t) => {
-  const { credentials, files, preserved, run } = setup(t, "Darwin");
-  const result = run(["dev"], "reset dev", { SUDO_UID: "501" });
+test("sudo stops the launcher and direct reset before confirmation", (t) => {
+  const { bin, credentials, files, home, preserved, run } = setup(t, "Darwin");
+  const sudo = { SUDO_UID: "501" };
+  for (const result of [
+    run(["dev"], "reset dev", sudo),
+    run(["dev"], "reset dev", { ...sudo, PATH: home }),
+    run(["dev"], "reset dev", sudo, join(bin, "direct-reset")),
+  ]) {
+    assert.equal(result.status, 1, result.output);
+    assert.match(result.output, /Reset stopped before deletion.*without sudo/);
+    assert.doesNotMatch(result.output, /Node\.js|to continue/);
+  }
+  assert.equal(readFileSync(credentials, "utf8"), "");
+  preserved([...files.dev, ...files.release]);
+});
+
+test("the launcher follows relative and absolute symbolic links", (t) => {
+  const { bin, files, home, preserved, run } = setup(t, "Linux");
+  const link = join(bin, "reset link");
+  symlinkSync(script, join(home, "reset script"));
+  symlinkSync(`../${basename(home)}/reset script`, link);
+  const result = run(["release"], "reset release", {}, link);
+  assert.equal(result.status, 0, result.output);
+  assert.equal(files.release.some(existsSync), false);
+  preserved(files.dev);
+});
+
+test("the launcher resolves the physical parent of a relative link", (t) => {
+  const { files, home, preserved, run } = setup(t, "Linux");
+  const checkout = join(dirname(home), "checkout");
+  const launcherDirectory = join(checkout, "launchers");
+  mkdirSync(launcherDirectory, { recursive: true });
+  symlinkSync(dirname(script), join(checkout, "scripts"));
+  symlinkSync("../scripts/reset.sh", join(launcherDirectory, "reset"));
+  const alias = join(home, "launcher alias");
+  symlinkSync(launcherDirectory, alias);
+  const result = run(["release"], "reset release", {}, join(alias, "reset"));
+  assert.equal(result.status, 0, result.output);
+  assert.equal(files.release.some(existsSync), false);
+  preserved(files.dev);
+});
+
+test("the launcher stops if link lookups start to cycle", (t) => {
+  const { bin, credentials, files, preserved, run } = setup(t, "Linux");
+  const first = join(bin, "first link");
+  const second = join(bin, "second link");
+  symlinkSync(script, first);
+  symlinkSync(script, second);
+  // Bash can open the script. The mock models retargeting during its link lookups.
+  const readlink = join(bin, "readlink");
+  rmSync(readlink);
+  writeFileSync(
+    readlink,
+    `#!/bin/sh
+if [ "$2" = "$TEST_FIRST_LAUNCHER" ]; then
+  printf '%s\\n' "$TEST_SECOND_LAUNCHER"
+else
+  printf '%s\\n' "$TEST_FIRST_LAUNCHER"
+fi
+`,
+    { mode: 0o755 },
+  );
+  const result = run(
+    ["dev"],
+    "no",
+    {
+      TEST_FIRST_LAUNCHER: first,
+      TEST_SECOND_LAUNCHER: second,
+    },
+    first,
+  );
   assert.equal(result.status, 1, result.output);
-  assert.match(result.output, /Reset stopped before deletion.*without sudo/);
+  assert.match(result.output, /Too many symbolic links/);
   assert.doesNotMatch(result.output, /to continue/);
   assert.equal(readFileSync(credentials, "utf8"), "");
   preserved([...files.dev, ...files.release]);
+});
+
+test("the launcher reports a missing Node.js installation", (t) => {
+  const { credentials, files, home, preserved, run } = setup(t, "Linux");
+  const result = run(["dev"], "reset dev", { PATH: home });
+  assert.equal(result.status, 127, result.output);
+  assert.match(result.output, /requires Node\.js 22 or later on PATH/);
+  assert.doesNotMatch(result.output, /to continue/);
+  preserved([...files.dev, ...files.release]);
+  assert.equal(readFileSync(credentials, "utf8"), "");
+});
+
+for (const version of ["18.20.8", "20.19.0"]) {
+  test(`the launcher and direct reset reject Node.js ${version}`, (t) => {
+    const { bin, credentials, files, preserved, run } = setup(t, "Linux");
+    for (const entry of [script, join(bin, "direct-reset")]) {
+      const result = run(["dev"], "no", { TEST_NODE_VERSION: version }, entry);
+      assert.equal(result.status, 1, result.output);
+      assert.match(result.output, /requires Node\.js 22 or later/);
+      assert.doesNotMatch(result.output, /to continue/);
+    }
+    assert.equal(readFileSync(credentials, "utf8"), "");
+    preserved([...files.dev, ...files.release]);
+  });
+}
+
+test("Linux reports when gdbus is unavailable before deletion", (t) => {
+  const { bin, credentialFiles, files, preserved, run } = setup(t, "Linux");
+  rmSync(join(bin, "gdbus"));
+  const result = run(["dev"]);
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, /Could not start gdbus \(ENOENT\).*on PATH/);
+  assert.match(result.output, /Reset stopped before deletion/);
+  preserved([...files.dev, ...files.release, ...credentialFiles("dev")]);
 });
 
 for (const os of ["Linux", "Darwin"]) {
@@ -342,6 +568,19 @@ for (const [label, args, answer, status] of [
   });
 }
 
+for (const [label, answer] of [
+  ["a quoted carriage return", "reset dev\x16\roops"],
+  ["EOF before the line feed", "reset dev\x04\x04"],
+]) {
+  test(`${label} cancels confirmation`, (t) => {
+    const { credentialFiles, files, preserved, run } = setup(t, "Linux");
+    const result = run(["dev"], answer);
+    assert.equal(result.status, 0, result.output);
+    assert.match(result.output, /Reset cancelled/);
+    preserved([...files.dev, ...files.release, ...credentialFiles("dev")]);
+  });
+}
+
 for (const protection of ["symbolic link", "open reader"]) {
   test(`${protection} stops the reset before deletion`, (t) => {
     const { credentials, files, home, preserved, run } = setup(t, "Linux");
@@ -384,6 +623,309 @@ for (const variable of ["XDG_CACHE_HOME", "CODEX_HOME"]) {
   });
 }
 
+test("Linux protects provider data reached through a link followed by '..'", (t) => {
+  const { credentials, files, home, preserved, run } = setup(t, "Linux");
+  const provider = join(dirname(files.dev[0]), "provider");
+  const canary = seed(join(provider, "session", "history"));
+  const aliases = join(home, "provider aliases");
+  mkdirSync(aliases);
+  const link = join(aliases, "session");
+  symlinkSync(dirname(canary), link);
+  const result = run(["dev"], "reset dev", { CODEX_HOME: `${link}/..` });
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, /overlaps provider/);
+  assert.equal(readFileSync(credentials, "utf8"), "");
+  preserved([...files.dev, ...files.release, canary]);
+});
+
+test("Linux reset accepts a provider path with '..' outside the selected profile", (t) => {
+  const { files, home, preserved, run } = setup(t, "Linux");
+  const canary = seed(join(home, ".codex", "sessions", "history"));
+  const link = join(home, "provider session");
+  symlinkSync(dirname(canary), link);
+  const result = run(["dev"], "reset dev", { CODEX_HOME: `${link}/..` });
+  assert.equal(result.status, 0, result.output);
+  assert.equal(files.dev.some(existsSync), false);
+  preserved([...files.release, canary]);
+});
+
+test("Linux protects a provider link inside the selected profile", (t) => {
+  const { credentials, files, home, preserved, run } = setup(t, "Linux");
+  const canary = seed(join(home, ".codex", "sessions", "history"));
+  const link = join(dirname(files.dev[0]), "provider session");
+  symlinkSync(dirname(canary), link);
+  const result = run(["dev"], "reset dev", { CODEX_HOME: `${link}/..` });
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, /overlaps provider/);
+  assert.equal(readFileSync(credentials, "utf8"), "");
+  preserved([...files.dev, ...files.release, canary]);
+  assert.equal(readFileSync(join(link, "history"), "utf8"), canary);
+});
+
+for (const workspaceType of ["directory", "symbolic link"]) {
+  test(`Linux keeps a provider link reached after '..' through a workspace ${workspaceType}`, (t) => {
+    const { credentials, files, home, preserved, run } = setup(t, "Linux");
+    const workspace = join(home, "workspace");
+    const profileDirectory = dirname(files.dev[0]);
+    const canary = seed(join(home, "provider data", "history"));
+    symlinkSync(dirname(canary), join(profileDirectory, "provider"));
+    let dataRoot = ".local/share";
+    if (workspaceType === "directory") {
+      mkdirSync(workspace);
+    } else {
+      const aliases = join(home, "provider aliases");
+      const project = join(aliases, "project");
+      mkdirSync(project, { recursive: true });
+      symlinkSync(project, workspace);
+      dataRoot = "data";
+      symlinkSync(dirname(profileDirectory), join(aliases, dataRoot));
+    }
+    const provider = `${workspace}/../${dataRoot}/${identifiers.dev}/provider`;
+    assert.equal(readFileSync(`${provider}/history`, "utf8"), canary);
+    const result = run(["dev"], "reset dev", { CODEX_HOME: provider });
+    assert.equal(result.status, 1, result.output);
+    assert.match(result.output, /overlaps provider/);
+    assert.equal(readFileSync(`${provider}/history`, "utf8"), canary);
+    assert.equal(readFileSync(credentials, "utf8"), "");
+    preserved([...files.dev, ...files.release, canary]);
+  });
+}
+
+test("macOS protects XDG provider data reached through a link followed by '..'", (t) => {
+  const { credentials, files, home, preserved, run } = setup(t, "Darwin");
+  const provider = join(dirname(files.dev[0]), "provider data");
+  const canary = seed(join(provider, "amp", "history"));
+  const link = join(home, "provider data link");
+  symlinkSync(dirname(canary), link);
+  const result = run(["dev"], "reset dev", { XDG_DATA_HOME: `${link}/..` });
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, /overlaps provider/);
+  assert.equal(readFileSync(credentials, "utf8"), "");
+  preserved([...files.dev, ...files.release, canary]);
+});
+
+for (const [description, device] of [
+  ["rejects an XDG root that aliases protected storage", "same"],
+  ["allows matching inode numbers on different devices", "different"],
+]) {
+  test(`Linux ${description}`, (t) => {
+    const { credentials, files, home, preserved, run } = setup(t, "Linux");
+    const xdg = join(home, "separate data");
+    const database = seed(join(xdg, identifiers.dev, basename(files.dev[0])));
+    // Model matching directory identities without bind mounts.
+    const result = run(["dev"], "reset dev", {
+      XDG_DATA_HOME: xdg,
+      TEST_XDG_DEVICE: device,
+    });
+    if (device === "same") {
+      assert.equal(result.status, 1, result.output);
+      assert.match(result.output, /overlaps provider/);
+      assert.equal(readFileSync(credentials, "utf8"), "");
+      preserved([...files.dev, ...files.release, database]);
+    } else {
+      assert.equal(result.status, 0, result.output);
+      assert.equal(existsSync(database), false);
+      preserved([files.dev[0], ...files.release]);
+    }
+  });
+}
+
+function mockLinuxMounts(entries) {
+  const rows = [["101", "0:1", "/", "/"], ...entries];
+  const escape = (path) =>
+    path.replace(
+      /[ \t\n\\]/g,
+      (char) => `\\${char.charCodeAt(0).toString(8).padStart(3, "0")}`,
+    );
+  return {
+    TEST_MOUNTINFO: rows
+      .map(
+        ([id, device, root, point]) =>
+          `${id} 101 ${device} ${escape(root)} ${escape(point)} rw - tmpfs none rw`,
+      )
+      .join("\n"),
+    TEST_MOUNT_IDS: JSON.stringify(
+      rows.reverse().map(([id, , , point]) => [point, id]),
+    ),
+  };
+}
+
+const linuxMountTest = {
+  skip: process.platform !== "linux" && "requires Linux file descriptors",
+};
+
+for (const name of ["an existing target", "missing paths"]) {
+  test(
+    `Linux rejects a protected subdirectory bind alias with ${name}`,
+    linuxMountTest,
+    (t) => {
+      const { credentials, files, home, preserved, run } = setup(t, "Linux");
+      const xdg = join(home, "xdg \\040 view");
+      const provider = join(home, "provider \t\n café");
+      const source = join(provider, "saved sessions");
+      const history = seed(join(source, "history"));
+      mkdirSync(xdg);
+      const database = join(xdg, identifiers.dev, basename(files.dev[0]));
+      const existing = name === "an existing target";
+      if (existing) seed(database);
+      const result = run(["dev"], "reset dev", {
+        CODEX_HOME: existing
+          ? provider
+          : join(source, identifiers.dev, "future"),
+        XDG_DATA_HOME: xdg,
+        ...mockLinuxMounts([["102", "0:1", source, xdg]]),
+      });
+      assert.equal(result.status, 1, result.output);
+      assert.match(result.output, /overlaps provider/);
+      assert.equal(readFileSync(credentials, "utf8"), "");
+      preserved([
+        ...files.dev,
+        ...files.release,
+        history,
+        ...(existing ? [database] : []),
+      ]);
+    },
+  );
+}
+
+test(
+  "Linux protects a provider link reached through a bind alias of reset storage",
+  linuxMountTest,
+  (t) => {
+    const { credentials, files, home, preserved, run } = setup(t, "Linux");
+    const source = join(dirname(files.dev[0]), "provider links");
+    const alias = join(home, "provider alias");
+    const history = seed(join(home, "provider data", "history"));
+    for (const directory of [source, alias]) {
+      mkdirSync(directory);
+      symlinkSync(dirname(history), join(directory, "provider"));
+    }
+    const result = run(["dev"], "reset dev", {
+      CODEX_HOME: join(alias, "provider"),
+      ...mockLinuxMounts([["102", "0:1", source, alias]]),
+    });
+    assert.equal(result.status, 1, result.output);
+    assert.match(result.output, /overlaps provider/);
+    assert.equal(readFileSync(credentials, "utf8"), "");
+    assert.equal(
+      readFileSync(join(source, "provider", "history"), "utf8"),
+      history,
+    );
+    preserved([...files.dev, ...files.release, history]);
+  },
+);
+
+test(
+  "Linux detects an alias of a mount inside a protected directory",
+  linuxMountTest,
+  (t) => {
+    const { credentials, files, home, preserved, run } = setup(t, "Linux");
+    const xdg = join(home, "xdg mount");
+    const database = seed(join(xdg, identifiers.dev, basename(files.dev[0])));
+    const result = run(["dev"], "reset dev", {
+      XDG_DATA_HOME: xdg,
+      ...mockLinuxMounts([
+        ["102", "0:2", "/provider", join(home, ".codex/sessions")],
+        ["103", "0:2", "/provider/archive", xdg],
+      ]),
+    });
+    assert.equal(result.status, 1, result.output);
+    assert.match(result.output, /overlaps provider/);
+    assert.equal(readFileSync(credentials, "utf8"), "");
+    preserved([...files.dev, ...files.release, database]);
+  },
+);
+
+for (const lookup of ["missing", "behind a file", "on the covering mount"]) {
+  test(
+    `Linux ignores a covered nested mount whose path is ${lookup}`,
+    linuxMountTest,
+    (t) => {
+      const { files, home, preserved, run } = setup(t, "Linux");
+      const xdg = join(home, "xdg mount");
+      const database = seed(join(xdg, identifiers.dev, basename(files.dev[0])));
+      const coveringPoint = join(home, ".codex/sessions");
+      const hiddenPoint = join(coveringPoint, "nested", "mount");
+      const kept = [];
+      if (lookup === "behind a file") kept.push(seed(dirname(hiddenPoint)));
+      if (lookup === "on the covering mount")
+        kept.push(seed(join(hiddenPoint, "history")));
+
+      const result = run(["dev"], "reset dev", {
+        XDG_DATA_HOME: xdg,
+        ...mockLinuxMounts([
+          ["102", "0:2", `/storage/${identifiers.dev}`, hiddenPoint],
+          ["103", "0:3", "/storage", coveringPoint],
+          ["104", "0:2", "/storage", xdg],
+        ]),
+      });
+      assert.equal(result.status, 0, result.output);
+      assert.equal(existsSync(database), false);
+      preserved([files.dev[0], ...files.release, ...kept]);
+    },
+  );
+}
+
+test(
+  "Linux uses the effective mount and allows unrelated filesystems",
+  linuxMountTest,
+  (t) => {
+    const { files, home, preserved, run } = setup(t, "Linux");
+    const xdg = join(home, "xdg mount");
+    const database = seed(join(xdg, identifiers.dev, basename(files.dev[0])));
+    const provider = join(home, ".codex/sessions");
+    const result = run(["dev"], "reset dev", {
+      XDG_DATA_HOME: xdg,
+      ...mockLinuxMounts([
+        ["102", "0:1", provider, xdg],
+        ["103", "0:2", provider, xdg],
+      ]),
+    });
+    assert.equal(result.status, 0, result.output);
+    assert.equal(existsSync(database), false);
+    preserved([files.dev[0], ...files.release]);
+  },
+);
+
+for (const location of [
+  "selected storage",
+  "a protected root",
+  "a nested mount",
+]) {
+  test(
+    `Linux stops before deletion if the effective mount ID for ${location} is unknown`,
+    linuxMountTest,
+    (t) => {
+      const { credentials, files, home, preserved, run } = setup(t, "Linux");
+      const xdg = join(home, "xdg mount");
+      const database = seed(join(xdg, identifiers.dev, basename(files.dev[0])));
+      const provider = join(home, ".codex");
+      const nested = join(provider, "sessions");
+      const point = {
+        "selected storage": xdg,
+        "a protected root": provider,
+        "a nested mount": nested,
+      }[location];
+      const mounts = mockLinuxMounts([
+        ["102", "0:2", "/storage", xdg],
+        ["103", "0:2", "/archive", nested],
+      ]);
+      const result = run(["dev"], "reset dev", {
+        XDG_DATA_HOME: xdg,
+        ...mounts,
+        TEST_MOUNT_IDS: JSON.stringify([
+          [point, "104"],
+          ...JSON.parse(mounts.TEST_MOUNT_IDS),
+        ]),
+      });
+      assert.equal(result.status, 1, result.output);
+      assert.match(result.output, /Could not verify Linux mounts/);
+      assert.equal(readFileSync(credentials, "utf8"), "");
+      preserved([...files.dev, ...files.release, database]);
+    },
+  );
+}
+
 for (const variable of ["XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"]) {
   test(`${variable} under the debug logs protects the release profile`, (t) => {
     const { credentials, files, preserved, run } = setup(t, "Linux");
@@ -410,7 +952,6 @@ test("debug reset leaves a bare cargo run database under the release identity", 
 test("macOS debug reset verifies the onboarding database and sidecars are gone", (t) => {
   const { files, preserved, run } = setup(t, "Darwin");
   const database = files.dev[0];
-  seedCompletedOnboarding(database);
   const sidecars = ["-wal", "-shm", "-journal"].map((suffix) =>
     seed(database + suffix),
   );
@@ -422,16 +963,119 @@ test("macOS debug reset verifies the onboarding database and sidecars are gone",
   preserved(files.release);
 });
 
+test(
+  "macOS reads all directory entries before removing them",
+  {
+    skip: process.platform !== "darwin" && "requires the macOS storage helper",
+  },
+  (t) => {
+    const fixture = realpathSync(
+      mkdtempSync(join(tmpdir(), "reset directory-")),
+    );
+    t.after(() => rmSync(fixture, { recursive: true, force: true }));
+    const target = join(fixture, "selected");
+    for (const name of ["first", "second"]) seed(join(target, name));
+    const helper = readFileSync(
+      new URL("./reset-macos-storage.swift", import.meta.url),
+      "utf8",
+    );
+    // Model a directory stream that skips entries after removal changes its order.
+    const result = execFileSync(
+      "/usr/bin/swift",
+      ["-", "storage", "directory", target],
+      {
+        encoding: "utf8",
+        timeout: 15_000,
+        input: `${helper}
+private func readdir(_ stream: UnsafeMutablePointer<DIR>) -> UnsafeMutablePointer<dirent>? {
+  let directory = CommandLine.arguments[3]
+  if access(directory + "/first", F_OK) != 0 || access(directory + "/second", F_OK) != 0 {
+    errno = 0
+    return nil
+  }
+  return Darwin.readdir(stream)
+}
+walkTargets(remove: true)
+`,
+      },
+    );
+    assert.equal(result.trim(), "present");
+    assert.equal(existsSync(target), false);
+  },
+);
+
+test(
+  "macOS verifies the open directory before unlink and rmdir",
+  {
+    skip: process.platform !== "darwin" && "requires the macOS storage helper",
+  },
+  (t) => {
+    const fixture = realpathSync(
+      mkdtempSync(join(tmpdir(), "reset location-")),
+    );
+    t.after(() => rmSync(fixture, { recursive: true, force: true }));
+    const selected = join(fixture, "selected");
+    const file = seed(join(selected, "nested é", "file"));
+    const empty = join(fixture, "empty");
+    mkdirSync(empty);
+    const helper = readFileSync(
+      new URL("./reset-macos-storage.swift", import.meta.url),
+      "utf8",
+    );
+    // Mock location and identity changes. Record removal calls without deleting.
+    const source = `${helper}
+let mode = CommandLine.arguments[1]
+
+private func fcntl(_ fd: Int32, _ command: Int32, _ path: UnsafeMutablePointer<CChar>) -> Int32 {
+  let result = Darwin.fcntl(fd, command, UnsafeMutableRawPointer(path))
+  if result == 0 && mode == "moved" { path[1] = 0 }
+  return result
+}
+
+private func fstatat(
+  _ fd: Int32, _ name: UnsafePointer<CChar>, _ info: UnsafeMutablePointer<stat>, _ flags: Int32
+) -> Int32 {
+  let result = Darwin.fstatat(fd, name, info, flags)
+  if result == 0 && mode == "replaced" { info.pointee.st_ino ^= 1 }
+  return result
+}
+
+private func unlinkat(_ fd: Int32, _ name: UnsafePointer<CChar>, _ flags: Int32) -> Int32 {
+  print(flags == AT_REMOVEDIR ? "rmdir" : "unlink")
+  return 0
+}
+
+walkTargets(remove: true)
+`;
+    for (const [mode, target, expected] of [
+      ["unchanged", selected, "unlink\nrmdir\nrmdir\npresent"],
+      ["moved", selected, "changed"],
+      ["moved", empty, "changed"],
+      ["replaced", empty, "changed"],
+    ]) {
+      const result = execFileSync(
+        "/usr/bin/swift",
+        ["-", mode, "directory", target],
+        { encoding: "utf8", timeout: 15_000, input: source },
+      );
+      assert.equal(result.trim(), expected, mode);
+    }
+    assert.equal(readFileSync(file, "utf8"), file);
+    assert.equal(existsSync(empty), true);
+  },
+);
+
 for (const [when, variable] of [
   ["during preferences cleanup", "TEST_RESTORE_DATA"],
   ["when the Swift helper exits", "TEST_RESTORE_ON_SWIFT_EXIT"],
   ["during cache verification", "TEST_RESTORE_DURING_VERIFY"],
+  ["during the final process check", "TEST_RESTORE_ON_FINAL_PROCESS_CHECK"],
 ]) {
   test(`macOS debug reset fails if the onboarding database returns ${when}`, (t) => {
     const { files, home, preserved, run } = setup(t, "Darwin");
     const database = files.dev[0];
     const replacement = join(dirname(home), "replacement debug data");
-    seedCompletedOnboarding(join(replacement, basename(database)));
+    seed(join(replacement, basename(database)));
     const result = run(["dev"], "reset dev", {
       [variable]: replacement,
       TEST_DATA_DIRECTORY: dirname(database),
@@ -442,7 +1086,7 @@ for (const [when, variable] of [
       /still exists.*Application Support\/ai\.antiburn\.desktop\.debug/,
     );
     assert.match(result.output, /Reset incomplete/);
-    assert.doesNotMatch(result.output, /Start the dev app/);
+    assert.doesNotMatch(result.output, /Verified that|Start the dev app/);
     assert.equal(existsSync(database), true);
     preserved(files.release);
   });
@@ -504,6 +1148,96 @@ test("Linux resolves a linked HOME ancestor and its XDG prefix", (t) => {
   assert.equal(files.dev.some(existsSync), false);
   preserved(files.release);
 });
+
+test("a HOME path that cannot round-trip through UTF-8 stops before confirmation", (t) => {
+  const { credentials, files, preserved, run } = setup(t, "Linux");
+  const result = run(["dev"], "no", { TEST_UNDECODABLE_HOME: "1" });
+  assert.equal(result.status, 1, result.output);
+  assert.match(
+    result.output,
+    /HOME resolves to a path that is not valid UTF-8/,
+  );
+  assert.doesNotMatch(result.output, /Database:|to continue:/);
+  assert.equal(readFileSync(credentials, "utf8"), "");
+  preserved([...files.dev, ...files.release]);
+});
+
+test(
+  "Linux validates original reset and provider path bytes before confirmation",
+  { skip: process.platform !== "linux" && "requires the Linux environment" },
+  (t) => {
+    const { bin, credentials, files, home, preserved, run } = setup(t, "Linux");
+    const wrapper = join(bin, "path byte fixture");
+    const direct = join(bin, "direct-reset");
+    // Set one raw byte before exec. Node's spawn environment only accepts strings.
+    writeFileSync(
+      wrapper,
+      `export "$TEST_PATH_NAME=$HOME/unused path"$'\\xff'
+exec /bin/bash "$TEST_RESET_ENTRY" "$@"
+`,
+    );
+    for (const [name, entry] of [
+      ["HOME", script],
+      ["XDG_CONFIG_HOME", script],
+      ["XDG_CONFIG_HOME", direct],
+      ["CODEX_HOME", direct],
+    ]) {
+      const result = run(
+        ["dev"],
+        "no",
+        { TEST_PATH_NAME: name, TEST_RESET_ENTRY: entry },
+        wrapper,
+      );
+      assert.equal(result.status, 1, result.output);
+      assert.match(result.output, new RegExp(`${name} as valid UTF-8`));
+      assert.doesNotMatch(result.output, /unused path|Database:|to continue:/);
+    }
+
+    const xdg = join(home, "valid \uFFFD path");
+    const result = run(
+      ["dev"],
+      "no",
+      {
+        XDG_DATA_HOME: xdg,
+        TEST_PATH_NAME: "TEST_UNUSED_PATH",
+        TEST_RESET_ENTRY: script,
+      },
+      wrapper,
+    );
+    assert.equal(result.status, 0, result.output);
+    assert.ok(
+      result.output.includes(join(xdg, identifiers.dev)),
+      result.output,
+    );
+    assert.match(result.output, /Reset cancelled/);
+    assert.equal(readFileSync(credentials, "utf8"), "");
+    assert.equal(existsSync(join(dirname(home), "keyring-prepared")), false);
+    preserved([...files.dev, ...files.release]);
+  },
+);
+
+test(
+  "Linux reset works through a search-only directory",
+  {
+    skip:
+      (process.platform !== "linux" && "requires the Linux storage walker") ||
+      (process.getuid?.() === 0 && "root bypasses directory permissions"),
+  },
+  (t) => {
+    const { files, home, preserved, run } = setup(t, "Linux");
+    const parent = join(home, ".local");
+    chmodSync(parent, 0o100);
+    let result;
+    try {
+      result = run(["dev"]);
+    } finally {
+      chmodSync(parent, 0o700);
+    }
+    assert.equal(result.status, 0, result.output);
+    assert.equal(files.dev.some(existsSync), false);
+    preserved(files.release);
+  },
+);
 
 for (const variable of ["HOME", "XDG_DATA_HOME"]) {
   test(`an invalid ${variable} reports that the reset stopped before deletion`, (t) => {
@@ -628,6 +1362,131 @@ test("an antiburn process that starts during credential deletion stops file remo
   preserved([...files.dev, ...files.release]);
 });
 
+test("an interrupt after credential deletion reports partial progress and keeps all files", (t) => {
+  const { files, preferences, preserved, run } = setup(t, "Darwin");
+  const result = run(["dev"], "reset dev", {
+    TEST_INTERRUPT_AFTER_CREDENTIALS: "1",
+  });
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, /Reset interrupted\./);
+  assert.match(
+    result.output,
+    /Reset incomplete\. Selected Desktop credentials were cleared\./,
+  );
+  assert.match(result.output, /No Desktop files were removed/);
+  assert.equal(existsSync(preferences), false);
+  preserved([...files.dev, ...files.release]);
+});
+
+test(
+  "macOS stops its storage helper before reporting an interrupt sent only to reset",
+  {
+    skip: process.platform !== "darwin" && "requires the macOS storage helper",
+  },
+  (t) => {
+    const { files, home, preferences, preserved, run } = setup(t, "Darwin");
+    const removed = seed(join(dirname(files.dev[0]), "one removed file"));
+    const helper = join(dirname(home), "interrupt-storage.mjs");
+    const pidFile = join(dirname(home), "storage-helper.pid");
+    writeFileSync(
+      helper,
+      `import { unlinkSync, writeFileSync } from "node:fs";
+const deadline = setTimeout(() => {
+  writeFileSync("/dev/tty", "Storage helper did not receive SIGINT.\\n");
+  process.exitCode = 2;
+}, 5000);
+process.once("SIGINT", () => {
+  clearTimeout(deadline);
+  writeFileSync("/dev/tty", "Storage helper received SIGINT.\\n");
+  // Keep the helper alive while it finishes cleanup.
+  setTimeout(() => { process.exitCode = 130; }, 100);
+});
+writeFileSync(process.env.TEST_STORAGE_HELPER_PID, String(process.pid));
+unlinkSync(process.env.TEST_STORAGE_FIRST_FILE);
+process.kill(process.ppid, "SIGINT");
+`,
+    );
+    const result = run(["dev"], "reset dev", {
+      TEST_INTERRUPT_STORAGE_HELPER: helper,
+      TEST_STORAGE_FIRST_FILE: removed,
+      TEST_STORAGE_HELPER_PID: pidFile,
+    });
+    assert.equal(result.status, 1, result.output);
+    assert.match(result.output, /Storage helper received SIGINT\./);
+    assert.match(
+      result.output,
+      /Reset incomplete\. Selected Desktop credentials were cleared\./,
+    );
+    assert.equal(
+      readFileSync(`${pidFile}.state`, "utf8"),
+      "exited",
+      result.output,
+    );
+    assert.match(result.output, /Reset interrupted\./);
+    assert.match(
+      result.output,
+      /Some files in ~\/Library\/Application Support\/.* may already be gone\./,
+    );
+    assert.doesNotMatch(result.output, /Start the dev app/);
+    assert.equal(existsSync(removed), false);
+    assert.equal(existsSync(preferences), false);
+    preserved([...files.dev, ...files.release]);
+  },
+);
+
+test(
+  "Linux stops before deleting children when an opened directory has moved",
+  { skip: process.platform !== "linux" && "requires the Linux storage walker" },
+  (t) => {
+    const { files, preserved, run } = setup(t, "Linux");
+    const directory = join(dirname(files.dev[0]), "sessions");
+    const source = seed(join(directory, "example.jsonl"));
+    // Change only the reported descriptor location. No directory moves.
+    const result = run(["dev"], "reset dev", {
+      TEST_MOVED_STORAGE_DIRECTORY: directory,
+    });
+    assert.equal(result.status, 1, result.output);
+    assert.match(result.output, /A Desktop storage entry moved or changed/);
+    assert.match(result.output, /Reset incomplete/);
+    preserved([source, ...files.dev.slice(1), ...files.release]);
+  },
+);
+
+test(
+  "Linux interrupts removal inside a target without deleting the remaining files",
+  { skip: process.platform !== "linux" && "requires the Linux storage walker" },
+  (t) => {
+    const { credentialFiles, files, preserved, run } = setup(t, "Linux");
+    const directory = join(dirname(files.dev[0]), "sessions");
+    const sessions = ["first", "second"].map((name) =>
+      seed(join(directory, name)),
+    );
+    const result = run(["dev"], "reset dev", {
+      TEST_INTERRUPT_IN_DIRECTORY: directory,
+    });
+
+    assert.equal(result.status, 1, result.output);
+    assert.match(result.output, /Reset interrupted\./);
+    assert.match(
+      result.output,
+      /Reset incomplete\. Selected Desktop credentials were cleared\./,
+    );
+    assert.match(
+      result.output,
+      /Some files in dev storage under XDG_DATA_HOME may already be gone\./,
+    );
+    assert.doesNotMatch(result.output, /Start the dev app/);
+    const remaining = sessions.filter(existsSync);
+    assert.equal(remaining.length, 1);
+    preserved([
+      ...remaining,
+      ...files.dev.slice(1),
+      ...files.release,
+      ...credentialFiles("release"),
+    ]);
+  },
+);
+
 test("a final process check detects Desktop starting after preferences cleanup", (t) => {
   const { files, preferences, preserved, run } = setup(t, "Darwin");
   const result = run(["dev"], "reset dev", {
@@ -638,6 +1497,20 @@ test("a final process check detects Desktop starting after preferences cleanup",
   assert.match(result.output, /Reset incomplete/);
   assert.doesNotMatch(result.output, /Start the dev app/);
   assert.equal(existsSync(preferences), true);
+  preserved(files.release);
+});
+
+test("a final process check detects Desktop starting during the database walk", (t) => {
+  const { files, preserved, run } = setup(t, "Darwin");
+  const result = run(["dev"], "reset dev", {
+    TEST_ANTIBURN_DURING_FINAL_WALK: "1",
+    TEST_DATA_DIRECTORY: dirname(files.dev[0]),
+  });
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, /Quit both Antiburn Desktop profiles.*PIDs: 123/);
+  assert.match(result.output, /Reset incomplete/);
+  assert.doesNotMatch(result.output, /Verified that|Start the dev app/);
+  assert.equal(files.dev.some(existsSync), false);
   preserved(files.release);
 });
 
@@ -736,6 +1609,28 @@ test("a reader that opens a later target stops removal and reports progress", (t
   preserved([...files.dev.slice(1), ...files.release]);
 });
 
+test("a provider path redirected during removal protects the later target", (t) => {
+  const { files, home, preserved, run } = setup(t, "Linux");
+  const config = dirname(files.dev[1]);
+  const source = seed(join(config, "sessions", "example.jsonl"));
+  const link = join(home, "provider config");
+  const result = run(["dev"], "reset dev", {
+    CODEX_HOME: link,
+    TEST_FIRST_FILE: files.dev[0],
+    TEST_LINK_TARGET: config,
+    TEST_PROVIDER_LINK_DURING_REMOVAL: link,
+  });
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, /overlaps provider/);
+  assert.match(
+    result.output,
+    /Reset incomplete\. Selected Desktop credentials were cleared\./,
+  );
+  assert.match(result.output, /Deleted: dev storage under XDG_DATA_HOME\./);
+  assert.equal(existsSync(files.dev[0]), false);
+  preserved([...files.dev.slice(1), ...files.release, source]);
+});
+
 test(
   "a failed unlink reports cleared credentials, deleted targets and the incomplete target",
   { skip: process.getuid?.() === 0 && "root bypasses directory permissions" },
@@ -789,6 +1684,10 @@ test(
     }
     assert.equal(result.status, 0, result.output);
     assert.match(result.output, /cookie.*remain/i);
+    assert.match(
+      result.output,
+      /Deleted the dev Desktop credentials and all accessible profile data\./,
+    );
     for (const path of files.dev) {
       assert.equal(existsSync(path), dirname(path) === cookies, path);
     }
