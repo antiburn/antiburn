@@ -10,7 +10,10 @@ pub(super) enum Observation {
         has_installation_record: bool,
     },
     Installed(String),
-    TestPassed(String),
+    TestPassed {
+        sha256: String,
+        keep_skill_status: bool,
+    },
     TestFailed(String),
     Skills {
         sha256: String,
@@ -32,7 +35,10 @@ impl Observation {
     pub fn probe(runtime: &CliRuntime, result: &anyhow::Result<()>) -> Self {
         let sha256 = runtime.sha256.clone();
         match result {
-            Ok(()) => Self::TestPassed(sha256),
+            Ok(()) => Self::TestPassed {
+                sha256,
+                keep_skill_status: true,
+            },
             Err(error) if error.is::<CapabilityFailure>() => Self::TestFailed(sha256),
             Err(_) => Self::Installed(sha256),
         }
@@ -47,7 +53,7 @@ impl Snapshot {
         }
     }
 
-    fn observe(&mut self, observation: Observation, installation_expected: bool) {
+    fn observe(&mut self, observation: Observation, installation_expected: bool) -> bool {
         match observation {
             Observation::Missing {
                 has_installation_record,
@@ -55,11 +61,14 @@ impl Snapshot {
                 self.runtime_sha256 = None;
                 self.status = Status::cli_failure(Reason::CliUnavailable, false);
             }
-            Observation::Missing { .. } | Observation::Inconclusive => {}
+            Observation::Missing { .. } | Observation::Inconclusive => return false,
             Observation::Installed(sha256) => self.install(sha256),
-            Observation::TestPassed(sha256) => {
+            Observation::TestPassed {
+                sha256,
+                keep_skill_status,
+            } => {
                 self.install(sha256);
-                if !self.status.cli_tested {
+                if !keep_skill_status || !self.status.cli_tested {
                     self.status = Status::installed();
                     self.status.cli_tested = true;
                 }
@@ -77,14 +86,17 @@ impl Snapshot {
                 self.status = Status::checked(result, terminal);
             }
         }
+        true
     }
 }
 
 pub(super) struct State {
     // Keep settled evidence while a worker presents it as pending.
     snapshot: Snapshot,
+    // Pending and finished notifications do not supersede evidence from disk.
+    confirmed_revision: u64,
     staging: usize,
-    installation_expected: bool,
+    installation_expected_since: Option<u64>,
     running: bool,
     queued: bool,
     worker: u64,
@@ -98,8 +110,9 @@ impl State {
                 status: Status::initial(Some(Reason::SetupUnavailable)),
                 runtime_sha256: None,
             },
+            confirmed_revision: 0,
             staging: 0,
-            installation_expected: false,
+            installation_expected_since: None,
             running: false,
             queued: false,
             worker: 0,
@@ -122,10 +135,12 @@ impl State {
 
     /// Reserve a staging operation before it enters the blocking worker queue.
     pub fn begin_staging(&mut self) -> Status {
-        self.installation_expected = true;
         self.staging += 1;
         self.queued = self.running;
-        self.advance()
+        let status = self.advance();
+        self.installation_expected_since
+            .get_or_insert(status.revision);
+        status
     }
 
     /// Start debug setup only after the last startup or Repair worker releases its runtime lock.
@@ -150,32 +165,44 @@ impl State {
         (status, Some(self.worker))
     }
 
-    /// Publish an observation only at its original revision. A caller with the
-    /// installation lock can omit the revision while publishing validated bytes.
+    /// Accept a read until newer disk or test evidence supersedes it. A caller
+    /// that still holds the installation lock can publish without a start revision.
     pub fn observe(&mut self, revision: Option<u64>, observation: Observation) -> (Status, bool) {
         let current = self.snapshot.status.revision;
-        if revision.is_some_and(|expected| expected != current) {
+        let started = revision.unwrap_or(current);
+        if started < self.confirmed_revision {
             return (self.snapshot().status, false);
         }
         let mut next = self.snapshot.clone();
-        next.observe(observation, self.installation_expected);
-        next.status.revision = current;
-        // Even an unchanged digest under the runtime lock supersedes older unlocked reads.
-        if revision.is_some() && next == self.snapshot {
+        let expected = self
+            .installation_expected_since
+            .is_some_and(|since| since <= started);
+        if !next.observe(observation, expected) {
             return (self.snapshot().status, false);
         }
-        self.installation_expected |= next.status.cli_installed;
+        next.status.revision = current;
+        let changed = revision.is_none() || next != self.snapshot;
         self.snapshot = next;
-        (self.advance(), true)
+        // A fresh observation of unchanged bytes still supersedes an older result.
+        let status = self.advance();
+        self.confirmed_revision = status.revision;
+        self.installation_expected_since
+            .get_or_insert(status.revision);
+        (status, changed)
     }
 
     fn settle(&mut self, revision: Option<u64>, observation: Observation) -> Status {
-        let (status, changed) = self.observe(revision, observation);
-        if changed { status } else { self.advance() }
+        let previous = self.snapshot.status.revision;
+        let (status, _) = self.observe(revision, observation);
+        if status.revision == previous {
+            self.advance()
+        } else {
+            status
+        }
     }
 
-    /// Keep receipt-validated bytes and failed capability probes while Repair
-    /// is pending. Only the final attempt can publish completed skill setup.
+    /// Keep the current digest's probe result while Repair is pending. Only
+    /// the final attempt can publish completed skill setup.
     pub fn finish_setup(
         &mut self,
         worker: u64,
@@ -189,16 +216,22 @@ impl State {
         let rerun = self.staging == 0 && self.queued;
         self.running = rerun;
         self.queued = false;
-        let status = if !superseded
-            || matches!(
-                observation,
-                Observation::Installed(_) | Observation::TestFailed(_)
-            ) {
-            self.settle(revision, observation)
-        } else {
-            self.advance()
+        let observation = match observation {
+            Observation::Skills { sha256, .. } if superseded => {
+                if self.confirmed_revision <= worker
+                    || self.snapshot.runtime_sha256.as_ref() == Some(&sha256)
+                {
+                    Observation::TestPassed {
+                        sha256,
+                        keep_skill_status: false,
+                    }
+                } else {
+                    Observation::Inconclusive
+                }
+            }
+            other => other,
         };
-        (status, rerun)
+        (self.settle(revision, observation), rerun)
     }
 
     /// A failed or cancelled worker cannot leave setup permanently marked running.

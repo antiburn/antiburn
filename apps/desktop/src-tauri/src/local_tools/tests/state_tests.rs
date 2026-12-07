@@ -48,7 +48,7 @@ fn old_ready_inspection_returns_current_pending_state_during_repair() {
     let (pending, _) = state.begin_setup();
     let (response, changed) = state.observe(Some(old_revision), skills(Ok(()), None));
     assert!(!changed);
-    assert_eq!(response.revision, pending.revision);
+    assert!(response.revision > pending.revision);
     assert_eq!(response.phase, Phase::Pending);
 }
 
@@ -136,7 +136,7 @@ fn release_staging_fences_reads_and_waits_for_overlapping_repair() {
         state.observe(Some(old), unrecorded_absence()),
         (first, false)
     );
-    state.begin_staging();
+    let before_validation = state.begin_staging().revision;
     let (pending, _) = state.observe(None, Observation::Installed("new".into()));
     assert!(pending.cli_installed);
     let (pending, worker) = state.finish_staging(false);
@@ -148,7 +148,7 @@ fn release_staging_fences_reads_and_waits_for_overlapping_repair() {
     assert!(installed.cli_installed && !installed.cli_tested && !installed.skill_installed);
     assert!(installed.revision > pending.revision);
     assert_eq!(
-        state.observe(Some(pending.revision), unrecorded_absence()),
+        state.observe(Some(before_validation), unrecorded_absence()),
         (installed, false)
     );
 }
@@ -177,14 +177,20 @@ fn replacement_digest_discards_passed_and_failed_tests() {
     let (failed, _) = state.observe(None, Observation::TestFailed("second".into()));
     assert!(failed.cli_installed && !failed.cli_tested);
     assert_eq!(failed.reason, Some(Reason::CliTestFailed));
-    assert_eq!(
-        state.observe(
-            Some(failed.revision),
-            Observation::Installed("second".into())
-        ),
-        (failed, false)
+    let (same, changed) = state.observe(
+        Some(failed.revision),
+        Observation::Installed("second".into()),
     );
-    let (passed, _) = state.observe(None, Observation::TestPassed("third".into()));
+    assert!(!changed);
+    assert_eq!(same.reason, failed.reason);
+    assert!(same.revision > failed.revision);
+    let (passed, _) = state.observe(
+        None,
+        Observation::TestPassed {
+            sha256: "third".into(),
+            keep_skill_status: true,
+        },
+    );
     assert_eq!(passed.phase, Phase::Installed);
     assert!(passed.cli_tested && !passed.skill_installed);
     assert_eq!(passed.reason, None);
@@ -247,6 +253,31 @@ fn queued_inconclusive_probe_keeps_a_failed_test_for_the_same_digest() {
     let (replacement, _) = state.finish_setup(worker, None, Observation::Inconclusive);
     assert_eq!(replacement.phase, Phase::Installed);
     assert!(!replacement.cli_tested && !replacement.skill_installed);
+}
+
+#[test]
+fn superseded_skill_setup_retains_a_passing_probe_after_an_earlier_failure() {
+    for repair_finishes_first in [true, false] {
+        let mut state = State::new();
+        state.observe(None, Observation::TestFailed("same-digest".into()));
+        let (_, worker) = state.begin_setup();
+        let mut worker = worker.unwrap();
+        state.begin_staging();
+        if repair_finishes_first {
+            state.finish_staging(true);
+        }
+        let (pending, rerun) = state.finish_setup(worker, None, skills(Ok(()), None));
+        assert_eq!(rerun, repair_finishes_first);
+        assert_eq!(pending.phase, Phase::Pending);
+        assert!(pending.cli_installed && pending.cli_tested && !pending.skill_installed);
+        if !repair_finishes_first {
+            worker = state.finish_staging(true).1.unwrap();
+        }
+        let (settled, _) = state.finish_setup(worker, None, Observation::Inconclusive);
+        assert_eq!(settled.phase, Phase::Installed);
+        assert_eq!(settled.reason, None);
+        assert!(settled.cli_tested && !settled.skill_installed);
+    }
 }
 
 #[test]
@@ -322,13 +353,19 @@ fn staging_can_supersede_a_passive_read_before_it_publishes() {
     let controller = super::super::Controller::new();
     let pending = controller.inspect(
         |_| {
-            controller.lock().begin_staging();
+            let mut state = controller.lock();
+            state.begin_staging();
+            state.observe(None, Observation::Installed("replacement".into()));
             Observation::Installed("old".into())
         },
         |_| panic!("A superseded read must not emit an event"),
     );
     assert_eq!(pending.phase, Phase::Pending);
-    assert!(!pending.cli_installed);
+    assert!(pending.cli_installed);
+    assert_eq!(
+        controller.lock().snapshot().runtime_sha256.as_deref(),
+        Some("replacement")
+    );
     assert_eq!(
         controller.inspect(|_| panic!("Pending setup must not inspect files"), |_| {}),
         pending

@@ -118,6 +118,7 @@ fn lock_contention_does_not_store_failure_or_block_later_file_inspection() {
     assert_eq!(status.phase, Phase::Ready);
 
     fs::write(i.skill_directory().join("SKILL.md"), b"User edit").unwrap();
+    let snapshot = state.snapshot();
     let checked = inspect_runtime(&snapshot, cli.resolve_cached(&mut cache), |runtime| {
         (i.inspect(runtime), None)
     });
@@ -151,6 +152,67 @@ fn optional_profile_reports_recorded_runtime_removal_after_restart_and_lock_cont
     let lock = fs::File::open(cli.root.join("install.lock")).unwrap();
     lock.try_lock().unwrap();
     assert_eq!(read(), (missing, false));
+}
+
+#[test]
+fn contended_repair_keeps_passive_evidence_of_runtime_damage_and_recovery() {
+    use super::super::Controller;
+
+    for repair_finishes_first in [true, false] {
+        let mut fixture = Fixture::new();
+        let cli = fixture.install_cli();
+        let controller = Controller::new();
+        controller.lock().observe(
+            None,
+            state::Observation::Installed(fixture.runtime.sha256.clone()),
+        );
+        let mut cache = antiburn_cli_runtime::RuntimeDigestCache::default();
+        let mut read = || {
+            let status = controller.inspect(
+                |snapshot| {
+                    let observed =
+                        inspect_runtime(snapshot, cli.resolve_cached(&mut cache), |_| {
+                            panic!("This runtime has no tested skill")
+                        });
+                    let lock = fs::File::open(cli.root.join("install.lock")).unwrap();
+                    lock.try_lock().unwrap();
+                    let pending = controller.lock().begin_staging();
+                    let error = cli.reconcile_for_binding(false, None).unwrap_err();
+                    assert!(matches!(
+                        error.downcast_ref::<fs::TryLockError>(),
+                        Some(fs::TryLockError::WouldBlock)
+                    ));
+                    let fallback = cli.runtime_for_test().unwrap_err();
+                    controller.lock().observe(
+                        Some(pending.revision),
+                        state::Observation::resolution_error(&fallback),
+                    );
+                    if repair_finishes_first {
+                        controller.lock().finish_staging(false);
+                    }
+                    observed
+                },
+                |_| {},
+            );
+            if repair_finishes_first {
+                status
+            } else {
+                assert_eq!(status.phase, Phase::Pending);
+                controller.lock().finish_staging(false).0
+            }
+        };
+
+        fs::remove_file(&fixture.runtime.executable).unwrap();
+        let missing = read();
+        assert_eq!(missing.phase, Phase::Failed);
+        assert_eq!(missing.reason, Some(Reason::CliUnavailable));
+        assert!(!missing.cli_installed);
+        cli.reconcile().unwrap();
+        let recovered = read();
+        assert!(recovered.revision > missing.revision);
+        assert_eq!(recovered.phase, Phase::Installed);
+        assert!(recovered.cli_installed && !recovered.cli_tested);
+    }
 }
 
 #[test]

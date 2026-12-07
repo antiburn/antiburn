@@ -143,8 +143,8 @@ impl Controller {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    /// Serialize disk reads through publication on a blocking worker. Staging
-    /// can start during a read and supersede its result with a newer revision.
+    /// Serialize disk reads through publication on a blocking worker. A newer
+    /// confirmed result from startup, Repair, or Test can supersede the read.
     fn inspect(
         &self,
         read: impl FnOnce(&Snapshot) -> Observation,
@@ -197,7 +197,7 @@ fn emit(app: &tauri::AppHandle, status: &Status) {
     }
 }
 
-/// Take the revision before an unlocked observation. A newer operation supersedes it.
+/// Take the revision before an unlocked observation. Newer confirmed evidence supersedes it.
 pub(crate) fn revision(app: &tauri::AppHandle) -> u64 {
     app.state::<Controller>().lock().snapshot().status.revision
 }
@@ -318,6 +318,7 @@ async fn setup(app: &tauri::AppHandle) -> (Option<File>, Observation) {
         Ok(Err(error)) => return (None, Observation::resolution_error(&error)),
         Err(_) => return (None, Observation::Inconclusive),
     };
+    installed(app, &runtime);
     let result = cli_install::probe::test(&runtime).await;
     if result.is_err() {
         return (Some(runtime_lock), Observation::probe(&runtime, &result));
