@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use antiburn_local::analysis::{
     AppendOnlyGuarantee, ClaudeSessionReader, NormalizedRecord, RawSource, RecordSink,
-    SessionCollector, SessionInput, SessionSummary, SourceChangedReason, SourceClaim, VisitOutcome,
-    append_only_guarantee,
+    SessionCollector, SessionInput, SessionSummary, SourceChangedReason, SourceClaim, SourceFormat,
+    VisitOutcome, append_only_guarantee, reader_for_input,
 };
 use antiburn_local::discovery::source_version::{
     FINGERPRINT_HEAD_BYTES, FingerprintInputs, SourceStat, head_hash_of,
@@ -59,6 +59,47 @@ impl RecordSink for CountingSink {
     fn finish(&mut self, _summary: SessionSummary) {
         self.finishes += 1;
     }
+}
+
+#[test]
+fn kiro_crew_rejects_a_file_that_grew_after_the_claim() {
+    let directory = TempDir::new().expect("tempdir");
+    let path = write_source(
+        &directory,
+        "crew-session.jsonl",
+        include_bytes!("fixtures/kiro_crew_bundle/session.jsonl"),
+    );
+    let claim = claim_for_path(&path);
+    OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"{\"role\":\"assistant\",\"content\":\"Appended reply\"}\n")
+        .unwrap();
+    let input = SessionInput {
+        agent: "kiro".to_owned(),
+        session_id: "crew-session".to_owned(),
+        source: RawSource::File(path),
+        source_format: SourceFormat::KiroCrewJsonl,
+        fork_parent_session_id: None,
+    };
+    let mut sink = CountingSink::default();
+
+    let outcome = reader_for_input(&input)
+        .visit_claimed(
+            &input,
+            &claim,
+            AppendOnlyGuarantee::Absent,
+            &|| false,
+            &mut sink,
+        )
+        .unwrap();
+
+    assert_eq!(
+        outcome,
+        VisitOutcome::SourceChanged(SourceChangedReason::FingerprintMismatch)
+    );
+    assert_eq!(sink.finishes, 0);
 }
 
 #[test]

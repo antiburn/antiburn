@@ -1,14 +1,14 @@
-//! Kiro CLI V2 bundle reader.
+//! Kiro CLI V2 and Crew session reader.
 //!
 //! This reader retains only model, token, and tool identity facts. It does not
 //! retain prompts, messages, tool input, tool results, paths, or permissions.
 
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufRead, BufReader};
 
 use serde_json::Value;
 
-use crate::analysis::framing::{BoundedJsonlReader, FramedRecord, PartialReason};
+use crate::analysis::framing::{BoundedJsonlReader, FramedRecord, PartialReason, RecordSkip};
 use crate::analysis::interface::{
     RawSource, RecordSink, SessionCollector, SessionInput, SessionReader, SessionSummary,
     VisitOutcome,
@@ -16,6 +16,7 @@ use crate::analysis::interface::{
 use crate::analysis::model::{
     NormalizedEvent, NormalizedSession, Role, ToolCall, ToolCategory, Usage,
 };
+use crate::analysis::source_validity::{AppendOnlyGuarantee, PinnedSource, SourceClaim};
 use crate::analysis::{SourceCapabilities, SourceFormat};
 
 pub struct KiroSessionReader;
@@ -41,7 +42,12 @@ impl SessionReader for KiroSessionReader {
         sink: &mut dyn RecordSink,
     ) -> anyhow::Result<VisitOutcome> {
         if input.source_format == SourceFormat::KiroCrewJsonl {
-            return visit_crew(input, sink);
+            let RawSource::File(path) = &input.source else {
+                anyhow::bail!("Kiro Crew source must be a single JSONL file");
+            };
+            let summary = visit_crew(BufReader::new(File::open(path)?), &|| false, sink)?;
+            sink.finish(summary);
+            return Ok(VisitOutcome::Unvalidated);
         }
         if input.source_format != SourceFormat::KiroCliV2Bundle {
             sink.record(crate::analysis::NormalizedRecord::Unusable(
@@ -100,6 +106,37 @@ impl SessionReader for KiroSessionReader {
         sink.finish(summary);
         Ok(VisitOutcome::Unvalidated)
     }
+
+    /// Read a Crew log through the claimed file handle. Accept it only if the
+    /// full file still matches the claim after the read.
+    fn visit_claimed(
+        &self,
+        input: &SessionInput,
+        claim: &SourceClaim,
+        _guarantee: AppendOnlyGuarantee,
+        cancel: &dyn Fn() -> bool,
+        sink: &mut dyn RecordSink,
+    ) -> anyhow::Result<VisitOutcome> {
+        let (SourceFormat::KiroCrewJsonl, RawSource::File(path)) =
+            (input.source_format, &input.source)
+        else {
+            anyhow::bail!("claimed streaming requires a Kiro Crew JSONL file");
+        };
+        let mut pinned = match PinnedSource::open(path, claim.clone())? {
+            Ok(pinned) => pinned,
+            Err(reason) => return Ok(VisitOutcome::SourceChanged(reason)),
+        };
+        let summary = visit_crew(BufReader::new(pinned.reader(claim.boundary)), cancel, sink)?;
+        if let Some(reason) = pinned.recheck_full()? {
+            return Ok(VisitOutcome::SourceChanged(reason));
+        }
+        anyhow::ensure!(
+            pinned.consumed() == claim.boundary,
+            "Kiro Crew read stopped before the claimed file size"
+        );
+        sink.finish(summary);
+        Ok(VisitOutcome::AcceptedFull)
+    }
 }
 
 /// Read a Kiro Crew session log: one `.jsonl` whose first line is a
@@ -110,16 +147,20 @@ impl SessionReader for KiroSessionReader {
 /// identity for each assistant record. A `role:"tool"` record provides a tool
 /// result without a typed tool name, so the reader does not create a `ToolCall`.
 /// The reader does not retain prompts, message bodies, or tool content.
-fn visit_crew(input: &SessionInput, sink: &mut dyn RecordSink) -> anyhow::Result<VisitOutcome> {
-    let RawSource::File(path) = &input.source else {
-        anyhow::bail!("Kiro Crew source must be a single JSONL file");
-    };
+fn visit_crew(
+    reader: impl BufRead,
+    cancel: &dyn Fn() -> bool,
+    sink: &mut dyn RecordSink,
+) -> anyhow::Result<SessionSummary> {
     let mut invalid = false;
     let mut model: Option<String> = None;
-    let mut framed = BoundedJsonlReader::new(BufReader::new(File::open(path)?));
+    let mut framed = BoundedJsonlReader::new(reader);
     let mut first = true;
-    while let Some(record) = framed.next_record(&|| false) {
+    while let Some(record) = framed.next_record(cancel) {
         match record {
+            FramedRecord::Skipped(RecordSkip::Cancelled { index }) => {
+                anyhow::bail!("Kiro Crew record {index} read was cancelled");
+            }
             FramedRecord::Skipped(skip) => {
                 invalid = true;
                 sink.record(crate::analysis::NormalizedRecord::Unusable(
@@ -178,8 +219,7 @@ fn visit_crew(input: &SessionInput, sink: &mut dyn RecordSink) -> anyhow::Result
     if invalid {
         summary.coverage_gaps.push(PartialReason::MalformedRecord);
     }
-    sink.finish(summary);
-    Ok(VisitOutcome::Unvalidated)
+    Ok(summary)
 }
 
 /// Lists the Crew record roles that carry no model turn: the user's prompt,
