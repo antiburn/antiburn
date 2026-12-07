@@ -1070,6 +1070,9 @@ pub(crate) fn source_format(agent: AgentKind, source: &SessionSource) -> SourceF
             SourceFormat::ClineMessagesContractV1
         }
         (AgentKind::Cline, _) => SourceFormat::ClineSessionJson,
+        (AgentKind::Kiro, SessionSource::File(path)) if is_kiro_crew_session_path(path) => {
+            SourceFormat::KiroCrewJsonl
+        }
         (AgentKind::Kiro, SessionSource::File(path)) => {
             if let Some((format, messages)) = kiro_cli_bundle(path)
                 && messages.is_file()
@@ -1080,9 +1083,6 @@ pub(crate) fn source_format(agent: AgentKind, source: &SessionSource) -> SourceF
             } else {
                 SourceFormat::KiroSessionJson
             }
-        }
-        (AgentKind::Kiro, SessionSource::File(path)) if is_kiro_crew_session_path(path) => {
-            SourceFormat::KiroCrewJsonl
         }
         (AgentKind::Kiro, _) => SourceFormat::KiroSessionJson,
         _ => SourceFormat::Uncharacterized,
