@@ -35,11 +35,24 @@ export function environmentKey(
   remoteHostId?: string | null,
 ): string {
   const host = remoteHostId?.trim()
-  if (host) return `ssh:${host}`
+  if (host) return `${SSH_PREFIX}${host}`
   const distro = wslDistro?.trim()
   return distro
-    ? `wsl:${distro.replace(/[A-Z]/g, (letter) => letter.toLowerCase())}`
+    ? `${WSL_PREFIX}${distro.replace(/[A-Z]/g, (letter) => letter.toLowerCase())}`
     : NATIVE_ENVIRONMENT_KEY
+}
+
+const SSH_PREFIX = "ssh:"
+const WSL_PREFIX = "wsl:"
+
+/** Give the WSL distribution key from an environment key, or undefined for other environments. */
+export function wslDistroKey(environment?: string | null): string | undefined {
+  return environment?.startsWith(WSL_PREFIX) ? environment.slice(WSL_PREFIX.length) : undefined
+}
+
+/** Give the SSH host from an environment key, or undefined for other environments. */
+export function sshHostKey(environment?: string | null): string | undefined {
+  return environment?.startsWith(SSH_PREFIX) ? environment.slice(SSH_PREFIX.length) : undefined
 }
 
 /** True when two environments are the same, ignoring ASCII distribution-name case. */

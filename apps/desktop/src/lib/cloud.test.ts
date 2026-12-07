@@ -3,6 +3,8 @@ import {
   cloudProjectSelectionKey,
   cloudProjectChoices,
   cloudDisplayPath,
+  cloudFolderLocalOnlyReason,
+  cloudUncapturedAgents,
   mergeCloudProjectGroups,
   selectedCloudProjectPaths,
   desktopCloudPort,
@@ -297,4 +299,27 @@ it("includes multiple source-owned CWD paths without inferring files or sibling 
   ])
   expect(cloudProjectSelectionKey([changedCwd], {})).not.toBe(before)
   expect(selectedCloudProjectPaths([{ ...group, memberPaths: [] }], {})).toEqual([])
+})
+
+it("uses one agent rule for can't-sync reasons and the Antigravity line", () => {
+  const folder = (indexedAgents: string[]): CloudProjectGroup => ({
+    id: "app",
+    name: "app",
+    path: "/code/app",
+    memberPaths: ["/code/app"],
+    sessionCount: 1,
+    worktreeCount: 0,
+    groupingComplete: true,
+    captureSupported: false,
+    indexedAgents,
+  })
+  expect(cloudUncapturedAgents(folder(["gemini"]))).toEqual(["gemini"])
+  expect(cloudUncapturedAgents(folder(["gemini", "claude-code"]))).toBeUndefined()
+  expect(cloudUncapturedAgents(folder([]))).toBeUndefined()
+  expect(cloudFolderLocalOnlyReason(folder(["antigravity"]))).toMatch(/Antigravity/)
+  expect(cloudFolderLocalOnlyReason(folder(["antigravity", "claude-code"]))).toBeUndefined()
+  // The current folder list keeps the Antigravity line for a WSL folder.
+  expect(
+    cloudFolderLocalOnlyReason({ ...folder(["antigravity"]), environment: "wsl:ubuntu" }),
+  ).toMatch(/Antigravity/)
 })

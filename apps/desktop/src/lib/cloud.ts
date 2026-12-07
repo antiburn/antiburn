@@ -58,6 +58,29 @@ export interface CloudProjectConfirmation {
   selections: readonly string[]
 }
 
+/** The agent slug for each source kind. Every source kind must have an entry. */
+const cloudSourceAgents: Record<CloudSourceKind, string> = {
+  claude_jsonl: "claude-code",
+  opencode_sqlite_v2: "opencode",
+  codex_jsonl: "codex",
+  pi_jsonl: "pi",
+  cursor_cli_agent_jsonl: "cursor",
+  cursor_ide_composer: "cursor",
+}
+/** Agent slugs whose sessions Cloud can capture. */
+const cloudCaptureAgents: ReadonlySet<string> = new Set(Object.values(cloudSourceAgents))
+
+/**
+ * Give the group's indexed agents when Cloud can capture none of them. Give undefined
+ * when there are no indexed agents or when Cloud can capture one of them.
+ */
+export function cloudUncapturedAgents(group: CloudProjectGroup): readonly string[] | undefined {
+  const agents = group.indexedAgents ?? []
+  return agents.length && agents.every((agent) => !cloudCaptureAgents.has(agent))
+    ? agents
+    : undefined
+}
+
 /** Renderer display data from desktop project/CWD evidence, not a provider source.
  * Desktop code owns grouping, path identity, distinct-session counts, and worktree
  * membership. Include all current path members, including external worktrees and
@@ -70,7 +93,6 @@ export interface CloudProjectGroup {
   legacyOptOutId?: string
   name: string
   path: string
-  environment?: string
   memberPaths: readonly string[]
   sessionCount: number | null
   /** Onboarding sets this per row when it projects verified counts or retains an earlier row. */
@@ -79,6 +101,12 @@ export interface CloudProjectGroup {
   cloneCount?: number
   canOpen?: boolean
   githubOrganization?: string
+  /**
+   * The environment key, as Desktop gives it: `native`, `wsl:<distro>` or `ssh:<host>`.
+   * Every builder sets it. Code treats an absent value as not native. Cloud captures
+   * only native folders.
+   */
+  environment?: string
   isRepository?: boolean
   /** Approval covers checkouts of the same Git repository. */
   repositoryWide?: boolean
@@ -100,12 +128,13 @@ export interface CloudProjectGroup {
   destinationNeedsReview?: boolean
 }
 export function cloudFolderLocalOnlyReason(group: CloudProjectGroup) {
+  // The current folder list and onboarding use this line for all environments. The Sessions
+  // tabs use `cantSyncReason`, which gives a WSL or SSH folder its environment reason first.
   if (
     !group.captureSupported &&
     !group.discoveryStale &&
     group.groupingComplete &&
-    group.indexedAgents?.length &&
-    group.indexedAgents.every((agent) => agent === "antigravity")
+    cloudUncapturedAgents(group)?.every((agent) => agent === "antigravity")
   ) {
     return "Antiburn can scan Antigravity sessions locally. Cloud sync for Antigravity is unavailable."
   }
