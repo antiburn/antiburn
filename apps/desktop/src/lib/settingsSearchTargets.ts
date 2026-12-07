@@ -90,11 +90,6 @@ export const SETTINGS_SEARCH_TARGETS = {
     label: "Include folders without Git",
     aliases: ["non-repo folders", "missing sessions", "not a repository"],
   },
-  historicalScan: {
-    pane: "sessions",
-    label: "Older sessions",
-    aliases: ["historical scan", "history", "import", "rescan"],
-  },
   recentDays: {
     pane: "sessions",
     label: "Show the last",
@@ -107,8 +102,15 @@ export const SETTINGS_SEARCH_TARGETS = {
   },
   retention: {
     pane: "sessions",
-    label: "Keep session data",
-    aliases: ["retention", "storage", "history"],
+    label: "Session retention",
+    aliases: [
+      "retention",
+      "storage",
+      "history",
+      "keep session data",
+      "older sessions",
+      "historical scan",
+    ],
   },
   sessionsOverDepthCheck: {
     pane: "checks",

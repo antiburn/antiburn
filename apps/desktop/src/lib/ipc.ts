@@ -67,7 +67,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   interfaceScalePercent: DEFAULT_INTERFACE_SCALE_PERCENT,
   theme: "system",
   activityWindowDays: 7,
-  sessionDataRetentionDays: -1,
+  sessionDataRetentionDays: 30,
   launchAtLogin: true,
   trayIconVisible: true,
   dockIconVisible: true,
@@ -377,6 +377,11 @@ export async function setInterfaceScale(
 export async function openClaudeDesktopLimitsDocs(): Promise<void> {
   if (!hasShell()) return
   await invoke("open_claude_desktop_limits_docs")
+}
+
+/** Open the Antiburn Cloud waitlist in the system browser. */
+export async function openCloudWaitlist(): Promise<void> {
+  await invoke("open_cloud_waitlist")
 }
 
 /** Open the public analytics documentation in the system browser. */
@@ -818,16 +823,6 @@ export async function scanNow(activityWindowDays?: number): Promise<ScanStatus |
     : invoke<ScanStatus>("scan_now", { activityWindowDays })
 }
 
-/**
- * Run the dedicated historical pass now (Sessions step > Scanning > Older
- * sessions). Widens discovery past the current window, up to the retention
- * limit, instead of {@link scanNow}'s current-window-only rescan.
- */
-export async function scanHistory(): Promise<ScanStatus | null> {
-  if (!hasShell()) return null
-  return invoke<ScanStatus>("scan_history")
-}
-
 /** What the current or last scan is doing. */
 export async function getScanStatus(): Promise<ScanStatus | null> {
   if (!hasShell()) return null
@@ -841,21 +836,10 @@ export async function getInsightsBacklog(): Promise<InsightsBacklog | null> {
 }
 
 /**
- * Ask the scan in flight to stop at its next phase boundary.
- *
- * Everything it already found stays indexed: a cancelled pass is a shorter
- * pass, not an undone one.
- */
-export async function cancelScan(): Promise<ScanStatus | null> {
-  if (!hasShell()) return null
-  return invoke<ScanStatus>("cancel_scan")
-}
-
-/**
  * Forget all session data in antiburn's local store, returning how many sessions went.
  *
- * antiburn's own records only. The agents' transcripts are never touched, and a
- * later scan finds all of this again.
+ * Original agent transcripts stay on disk. A later scan can rediscover sessions
+ * active within the retention window.
  */
 export async function clearLocalIndex(): Promise<number> {
   if (!hasShell()) return 0

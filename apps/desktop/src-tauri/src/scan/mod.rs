@@ -80,8 +80,7 @@
 //! run at a fixed concurrency, so one pass cannot grow with the size of the
 //! machine. [`crate::insights_worker`] bounds its own analysis concurrency
 //! separately. The separate retention policy expires indexed sessions; the
-//! bounded discovery window does not. The dedicated historical pass widens
-//! the window instead — see its own module section below. The scheduler is a
+//! bounded discovery window does not. The scheduler is a
 //! single handle the app aborts on exit, so nothing outlives
 //! the process.
 
@@ -122,7 +121,6 @@ use crate::store::{
 };
 
 mod fingerprint;
-pub mod history;
 pub mod live_poll;
 pub mod scoped;
 pub mod watch;
@@ -191,14 +189,8 @@ pub enum ScanTrigger {
     FolderAccessGranted,
     /// The local index was cleared.
     IndexCleared,
-    /// The reader asked for a rescan explicitly. Stays current-window only —
-    /// see [`Self::HistoricalScan`] for the trigger that widens.
+    /// The reader asked for a rescan explicitly.
     ManualRescan,
-    /// The reader asked for the dedicated historical pass (Sessions step ›
-    /// Scanning › Older sessions), or the scheduler started the one-time
-    /// automatic pass for the current retention. Widens discovery past the
-    /// current window — see `history::window_secs`.
-    HistoricalScan,
 }
 
 impl ScanTrigger {
@@ -216,7 +208,6 @@ impl ScanTrigger {
             ScanTrigger::FolderAccessGranted => "folder_access_granted",
             ScanTrigger::IndexCleared => "index_cleared",
             ScanTrigger::ManualRescan => "manual_rescan",
-            ScanTrigger::HistoricalScan => "historical_scan",
         }
     }
 
@@ -243,21 +234,13 @@ impl ScanTrigger {
             | ScanTrigger::ScanRootAdded
             | ScanTrigger::FolderAccessGranted
             | ScanTrigger::IndexCleared
-            | ScanTrigger::ManualRescan
-            | ScanTrigger::HistoricalScan => true,
+            | ScanTrigger::ManualRescan => true,
         }
     }
 }
 
 fn source_refresh_scope(agents: &BTreeSet<AgentKind>) -> PassScope {
     PassScope::Agents(agents.clone())
-}
-
-fn uses_history_window(trigger: &ScanTrigger) -> bool {
-    matches!(
-        trigger,
-        ScanTrigger::HistoricalScan | ScanTrigger::SourceRefresh { .. }
-    )
 }
 
 /// Restore folder updates from the pass outcome before another scan can start.
@@ -305,7 +288,6 @@ fn retry_project_deferrals(
             controller.kick.notify_one();
         }
         ScanTrigger::SourceRefresh { .. } => {}
-        ScanTrigger::HistoricalScan => controller.request(ScanTrigger::HistoricalScan),
         _ => controller.request(ScanTrigger::WatcherOverflow),
     }
 }
@@ -419,28 +401,14 @@ pub struct ScanController {
     /// rather than queued, because the waiting request already covers
     /// "scan again soon".
     pending_trigger: Mutex<Option<ScanTrigger>>,
-    history_dispatching: AtomicBool,
     /// The one watcher burst waiting for the scheduler loop. New bursts merge
     /// into its fixed path budgets while a pass is running.
     pending_burst: Mutex<Option<watch::WatchBurst>>,
     /// One refresh bit per agent whose evidence reader rejected a stale claim.
     /// This stays separate from the coalesced one-shot trigger.
     source_refreshes: Mutex<SourceRefreshQueue>,
-    /// Set once the first current-window pass finishes. The automatic
-    /// historical pass (`history::maybe_start_automatic_pass`) checks this
-    /// before it asks for anything, so it never races a fresh install's
-    /// first pass.
+    /// Set once the first current-window pass finishes.
     first_current_pass_done: AtomicBool,
-    /// When [`history::push_progress`] last emitted its event, for the
-    /// roughly-one-per-second throttle.
-    history_last_emit: Mutex<Option<Instant>>,
-    /// The retention for which this launch already asked for the automatic
-    /// historical pass. A failed or cancelled pass does not ask again until
-    /// the next launch, so a lasting failure cannot repeat it after every
-    /// pass, and a cancel holds. The reader's own "Older sessions" scan ignores it.
-    history_auto_requested_for: Mutex<Option<i32>>,
-    /// True while a historical pass runs its discovery or describe phase.
-    history_pass_running: AtomicBool,
 }
 
 #[derive(Default)]
@@ -497,18 +465,6 @@ impl ScanController {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match pending.as_mut() {
-            // The historical pass is the only trigger that widens discovery
-            // past the current window, so a pending automatic trigger
-            // yields to it. Coalescing the other way would drop the only
-            // pass that covers the retained history.
-            Some(existing) if matches!(trigger, ScanTrigger::HistoricalScan) => {
-                ::tracing::debug!(
-                    event = "scan_request_coalesced",
-                    kept = trigger.label(),
-                    dropped = existing.label(),
-                );
-                *pending = Some(trigger);
-            }
             Some(existing) => {
                 ::tracing::debug!(
                     event = "scan_request_coalesced",
@@ -538,39 +494,12 @@ impl ScanController {
     }
 
     /// Take the pending trigger, if any, for the scheduler to run next.
-    fn take_pending_trigger(&self) -> (Option<ScanTrigger>, Option<HistoryDispatch<'_>>) {
+    fn take_pending_trigger(&self) -> Option<ScanTrigger> {
         let mut pending = self
             .pending_trigger
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let trigger = pending.take();
-        let dispatch = matches!(trigger, Some(ScanTrigger::HistoricalScan)).then(|| {
-            self.history_dispatching.store(true, Ordering::SeqCst);
-            HistoryDispatch(self)
-        });
-        (trigger, dispatch)
-    }
-
-    fn history_discovery_active(&self) -> bool {
-        let pending = self
-            .pending_trigger
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        matches!(*pending, Some(ScanTrigger::HistoricalScan))
-            || self.history_dispatching.load(Ordering::SeqCst)
-            || self.history_pass_running()
-    }
-
-    fn start_history_pass(&self) -> bool {
-        let _pending = self
-            .pending_trigger
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !on_demand_start(self) {
-            return false;
-        }
-        self.history_pass_running.store(true, Ordering::SeqCst);
-        true
+        pending.take()
     }
 
     /// Hand the scheduler loop a debounced burst, and wake it. Called from
@@ -644,59 +573,15 @@ impl ScanController {
         self.first_current_pass_done.load(Ordering::SeqCst)
     }
 
-    /// Records that a current-window pass finished. Idempotent: a later
-    /// pass's finish leaves this set.
-    /// Whether a historical pass runs its discovery or describe phase now.
-    pub(crate) fn history_pass_running(&self) -> bool {
-        self.history_pass_running.load(Ordering::SeqCst)
-    }
-
+    /// Require a new current-window pass and cancel the in-flight pass.
     pub(crate) fn invalidate_current_pass(&self) {
         self.first_current_pass_done.store(false, Ordering::SeqCst);
         self.request_cancel();
     }
 
+    /// Record that a current-window pass finished.
     pub(crate) fn mark_current_pass_done(&self) {
         self.first_current_pass_done.store(true, Ordering::SeqCst);
-    }
-
-    /// Claims this launch's one automatic historical request for
-    /// `retention_days`. True the first time for each retention.
-    pub(crate) fn claim_history_auto_request(&self, retention_days: i32) -> bool {
-        let mut requested = self
-            .history_auto_requested_for
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *requested == Some(retention_days) {
-            return false;
-        }
-        *requested = Some(retention_days);
-        true
-    }
-
-    /// Lets the automatic historical pass ask again, for a fresh index.
-    pub(crate) fn reset_history_auto_request(&self) {
-        *self
-            .history_auto_requested_for
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-    }
-
-    /// Whether [`history::push_progress`] may emit now, under the
-    /// roughly-one-per-second throttle. Advances the throttle's clock only
-    /// when it answers yes.
-    pub(crate) fn throttle_history_emit(&self) -> bool {
-        let mut last_emit = self
-            .history_last_emit
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let now = Instant::now();
-        let due =
-            last_emit.is_none_or(|previous| now.duration_since(previous) >= Duration::from_secs(1));
-        if due {
-            *last_emit = Some(now);
-        }
-        due
     }
 }
 
@@ -706,15 +591,6 @@ pub(crate) fn on_demand_start(controller: &ScanController) -> bool {
     }
     controller.cancel.store(false, Ordering::SeqCst);
     true
-}
-
-/// Keep history active between dequeue and admission.
-struct HistoryDispatch<'a>(&'a ScanController);
-
-impl Drop for HistoryDispatch<'_> {
-    fn drop(&mut self) {
-        self.0.history_dispatching.store(false, Ordering::SeqCst);
-    }
 }
 
 /// Release the scan slot if the caller drops an in-flight future.
@@ -732,9 +608,6 @@ impl<'a> ScanOwnership<'a> {
     fn release(&mut self) {
         if let Some(controller) = self.controller.take() {
             controller.update(|status| status.running = false);
-            controller
-                .history_pass_running
-                .store(false, Ordering::SeqCst);
             controller.cancel.store(false, Ordering::SeqCst);
             controller.running.store(false, Ordering::SeqCst);
             controller.kick.notify_one();
@@ -774,14 +647,7 @@ pub fn spawn_scheduler(app: &AppHandle) -> tauri::async_runtime::JoinHandle<()> 
         // A fresh install runs this pass too: the first-run Overview follows
         // it, rather than waiting for an explicit scan request.
         if scheduled_scanning_allowed(&app) {
-            run_covered_pass(
-                &app,
-                &mut ledger,
-                ScanTrigger::Launch,
-                PassScope::Full,
-                None,
-            )
-            .await;
+            run_covered_pass(&app, &mut ledger, ScanTrigger::Launch, PassScope::Full).await;
         }
 
         // T1-T7: the backlog a watcher burst can answer without a full
@@ -949,7 +815,7 @@ pub fn spawn_scheduler(app: &AppHandle) -> tauri::async_runtime::JoinHandle<()> 
                             source_refreshes.values().flatten().cloned().collect(),
                         ),
                     };
-                    if try_run_pass(&app, None, trigger, source_refresh_scope(&eligible), None)
+                    if try_run_pass(&app, None, trigger, source_refresh_scope(&eligible))
                         .await
                         .is_none()
                     {
@@ -971,47 +837,21 @@ pub fn spawn_scheduler(app: &AppHandle) -> tauri::async_runtime::JoinHandle<()> 
                         .extend(eligible.into_iter().map(|agent| (agent, next)));
                 }
             }
-            let (full_trigger, history_dispatch) = controller.take_pending_trigger();
+            let full_trigger = controller.take_pending_trigger();
             if full_trigger.is_some() || overflowed || matches!(woke, Wake::Tick) {
                 let trigger = full_trigger.unwrap_or(if overflowed {
                     ScanTrigger::WatcherOverflow
                 } else {
                     ScanTrigger::Tick
                 });
-                let status = run_covered_pass(
-                    &app,
-                    &mut ledger,
-                    trigger,
-                    PassScope::Full,
-                    history_dispatch,
-                )
-                .await;
+                let status = run_covered_pass(&app, &mut ledger, trigger, PassScope::Full).await;
                 let now = tokio::time::Instant::now();
                 last_full_pass = now;
                 next_tick = now + tick_for_health(watcher_is_healthy);
 
                 if status.as_ref().is_some_and(pass_covers) {
-                    let sessions = pending_work
-                        .sessions
-                        .union(&retry_work.sessions)
-                        .cloned()
-                        .collect::<BTreeSet<_>>();
-                    let store = app.state::<Store>();
-                    let uncovered = match scoped::uncovered_historical_recoveries(
-                        &store,
-                        &sessions,
-                        unix_now(),
-                    )
-                    .await
-                    {
-                        Ok(uncovered) => uncovered,
-                        Err(error) => {
-                            ::tracing::warn!(event = "scan_historical_recovery_lookup_failed", %error);
-                            sessions
-                        }
-                    };
-                    floors.settle_full_pass(&mut pending_work, &uncovered, now);
-                    floors.settle_full_pass(&mut retry_work, &uncovered, now);
+                    floors.settle_full_pass(&mut pending_work, now);
+                    floors.settle_full_pass(&mut retry_work, now);
                 }
             }
 
@@ -1062,10 +902,9 @@ async fn run_covered_pass(
     ledger: &mut AnonymousLedger,
     trigger: ScanTrigger,
     scope: PassScope,
-    history_dispatch: Option<HistoryDispatch<'_>>,
 ) -> Option<ScanStatus> {
     let covers = ledger.capture(&scope);
-    let status = try_run_pass(app, None, trigger, scope, history_dispatch).await?;
+    let status = try_run_pass(app, None, trigger, scope).await?;
     if pass_covers(&status) {
         ledger.settle(&covers);
         report_covered(app, covers).await;
@@ -1126,7 +965,7 @@ async fn run_admitted_work(
         let trigger = ScanTrigger::WatcherAgents { agents: labels };
         // T3, T5: rediscover exactly these agents, reusing the pass so
         // `scan:started` / `scan:finished` and its log lines come for free.
-        if run_covered_pass(app, ledger, trigger, PassScope::Agents(rediscover), None)
+        if run_covered_pass(app, ledger, trigger, PassScope::Agents(rediscover))
             .await
             .is_none()
         {
@@ -1177,7 +1016,7 @@ pub async fn run_pass(
     trigger: ScanTrigger,
     scope: PassScope,
 ) -> ScanStatus {
-    try_run_pass(app, activity_window_days, trigger, scope, None)
+    try_run_pass(app, activity_window_days, trigger, scope)
         .await
         .unwrap_or_else(|| app.state::<ScanController>().status())
 }
@@ -1192,35 +1031,19 @@ async fn try_run_pass(
     activity_window_days: Option<u32>,
     trigger: ScanTrigger,
     scope: PassScope,
-    history_dispatch: Option<HistoryDispatch<'_>>,
 ) -> Option<ScanStatus> {
     log_scan_pass_requested(&trigger);
     {
         let controller = app.state::<ScanController>();
-        let historical = matches!(trigger, ScanTrigger::HistoricalScan);
-        let started = if historical {
-            controller.start_history_pass()
-        } else {
-            on_demand_start(&controller)
-        };
-        if !started {
+        if !on_demand_start(&controller) {
             // W4: a request dropped here is otherwise silent, and a hidden
             // feedback loop then shows up only as a wall of full passes on
             // the tick. Logging the trigger turns that into a visible stream
             // of drops instead.
             ::tracing::debug!(event = "scan_request_dropped", trigger = trigger.label());
-            // A dropped automatic request is fine, because the scheduler runs
-            // a pass on its own tick. A dropped historical pass is not: it is
-            // the only request that widens discovery past the current
-            // window, so no later routine pass would cover the same ground.
-            // Queue it for the scheduler instead of losing it.
-            if historical {
-                controller.request(ScanTrigger::HistoricalScan);
-            }
             return None;
         }
-        drop(history_dispatch);
-        let full_pass = progress_pass(&trigger, &scope);
+        let full_pass = progress_pass(&scope);
         let started = controller.update(|status| {
             status.running = true;
             status.completed_agents = 0;
@@ -1250,26 +1073,13 @@ async fn try_run_pass(
         let _ = app.emit(EVENT_STARTED, started);
     }
     let mut ownership = ScanOwnership::new(app.state::<ScanController>());
-    history::push_progress(app, true);
     ::tracing::debug!(event = "scan_pass_started", trigger = trigger.label());
     let pass_started_at = Instant::now();
     let index_generation = app
         .state::<crate::insights_worker::WorkerHandle>()
         .index_generation();
 
-    let history_retention = uses_history_window(&trigger).then(|| {
-        app.state::<Store>()
-            .settings_snapshot()
-            .session_data_retention_days
-    });
-    let outcome = pass(
-        app,
-        activity_window_days,
-        &trigger,
-        &scope,
-        history_retention,
-    )
-    .await;
+    let outcome = pass(app, activity_window_days, &trigger, &scope).await;
 
     let controller = app.state::<ScanController>();
     let cancelled = controller.cancelled();
@@ -1313,26 +1123,10 @@ async fn try_run_pass(
                 .state::<crate::insights_worker::WorkerHandle>()
                 .index_generation(),
     );
-    if covered {
-        match (&trigger, &scope) {
-            // The first current-window pass to cover everything clears the
-            // automatic historical trigger's own gate.
-            (trigger, PassScope::Full) if !matches!(trigger, ScanTrigger::HistoricalScan) => {
-                controller.mark_current_pass_done();
-            }
-            (ScanTrigger::HistoricalScan, _) => {
-                if let Some(retention_days) = history_retention
-                    .filter(|days| history::window_secs(*days, unix_now()).is_some())
-                {
-                    history::mark_done(&app.state::<Store>(), retention_days);
-                }
-            }
-            _ => {}
-        }
+    if covered && matches!(scope, PassScope::Full) {
+        controller.mark_current_pass_done();
     }
     ownership.release();
-    history::push_progress(app, true);
-    history::maybe_start_automatic_pass(app);
     if !project_deferrals_superseded {
         crate::usage_alerts::learn_after_data_settles(
             app,
@@ -1447,15 +1241,18 @@ struct PassSummary {
 /// doing more work than this would grow with the size of the machine, and a
 /// pass that discovered more than the checks report covers would make the
 /// two counts disagree. [`crate::store::model::CURRENT_WINDOW_DAYS`] is the shared
-/// constant, so discovery and the report can never drift apart. The
-/// dedicated historical pass uses its own, retention-based window instead —
-/// see `history_window_secs`.
+/// constant, so discovery and the report can never drift apart.
 const CURRENT_WINDOW_SECS: i64 = crate::store::model::CURRENT_WINDOW_DAYS as i64 * 86_400;
+
+/// Return the oldest activity time the current window includes.
+fn current_window_cutoff(now: i64) -> i64 {
+    now - CURRENT_WINDOW_SECS
+}
 
 /// Tells if a pass moves the Overview progress fields of [`ScanStatus`]:
 /// only a full pass over the current window does.
-fn progress_pass(trigger: &ScanTrigger, scope: &PassScope) -> bool {
-    matches!(scope, PassScope::Full) && !matches!(trigger, ScanTrigger::HistoricalScan)
+fn progress_pass(scope: &PassScope) -> bool {
+    matches!(scope, PassScope::Full)
 }
 
 /// The body of one pass. Split out so [`run_pass`] owns only the in-flight
@@ -1464,14 +1261,13 @@ fn progress_pass(trigger: &ScanTrigger, scope: &PassScope) -> bool {
 /// `scope` narrows discovery, the upsert's evidence cohort, and per-agent
 /// scan bookkeeping to a burst-named subset of agents (T3/T5); everything
 /// else runs exactly as a full pass. See [`PassScope`]. `trigger` decides
-/// the discovery window, whether this pass refreshes the repository list
-/// (R4), and whether it moves the progress fields (see [`progress_pass`]).
+/// whether this pass refreshes the repository list (R4). Only full passes
+/// move the Overview progress fields.
 async fn pass(
     app: &AppHandle,
     _activity_window_days: Option<u32>,
     trigger: &ScanTrigger,
     scope: &PassScope,
-    history_retention: Option<i32>,
 ) -> anyhow::Result<PassSummary> {
     let store = app.state::<Store>();
     let now = unix_now();
@@ -1480,12 +1276,8 @@ async fn pass(
     // scoped pass (T3/T5) must not move them: it can start and finish while
     // an unrelated watched agent is still writing, and a reader who looks up
     // in that window would otherwise see a finished pass's result go blank.
-    // A history pass must not move them either, because it covers a wider
-    // window than the row shows.
-    let full_pass = progress_pass(trigger, scope);
-    let since_secs = history_retention
-        .and_then(|days| history::window_secs(days, now))
-        .unwrap_or(CURRENT_WINDOW_SECS);
+    let full_pass = progress_pass(scope);
+    let since_secs = CURRENT_WINDOW_SECS;
 
     let (write_fence, repository_policy) = store_task(&store, |store| {
         let fence = store.capture_destructive_write_epoch();
@@ -1511,14 +1303,12 @@ async fn pass(
         owner::PassInputs {
             now,
             since_secs,
-            history: history_retention.is_some(),
             progress: full_pass,
             home,
             repository_policy,
             include_non_repo_folders,
             refresh_repositories: trigger.refreshes_repositories(),
             preparation_profile: match trigger {
-                ScanTrigger::HistoricalScan => owner::PreparationProfile::Historical,
                 ScanTrigger::Tick => owner::PreparationProfile::Periodic,
                 _ => owner::PreparationProfile::Standard,
             },
@@ -2375,7 +2165,7 @@ async fn current_window_candidates_with_progress(
     std::collections::HashMap<SessionActivityKey, CandidateActivity>,
 ) {
     sort_logs_newest_first(&mut logs);
-    let cutoff = now - CURRENT_WINDOW_SECS;
+    let cutoff = current_window_cutoff(now);
     let mut by_agent: BTreeMap<AgentKind, Vec<SessionLog>> = BTreeMap::new();
     for log in logs {
         by_agent.entry(log.agent_type).or_default().push(log);

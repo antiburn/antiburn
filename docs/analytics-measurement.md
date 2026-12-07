@@ -30,6 +30,15 @@ reports at the app-version boundary where this event ships. Missing identity,
 environment-disabled, unconfigured, and crashed-before-delivery cases remain
 unobserved; the event carries no properties beyond the standard envelope.
 
+### Cloud waitlist from Sessions Settings
+
+Count successful browser handoffs with `antiburn.cloud_waitlist_opened`, and
+segment at the first app version that emits it. To measure reach, compare
+distinct reporting installations that emitted it with those that viewed the
+Sessions Settings pane in the same period. Browser handoff does not establish
+page load, sign-up, or upload consent. Failed opens emit nothing. The event has
+no URL, account, session, or error fields.
+
 ### Sidebar Usage limits interactions
 
 `antiburn.usage_limits_interaction` measures explicit use of the pinned Usage

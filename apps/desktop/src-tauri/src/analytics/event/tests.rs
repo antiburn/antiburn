@@ -1313,6 +1313,7 @@ fn no_variant_escapes_the_catalog() {
             | EventName::UnrecognizedRecordsObserved
             | EventName::SurfaceViewed
             | EventName::SettingsPaneViewed
+            | EventName::CloudWaitlistOpened
             | EventName::SurfaceStateObserved
             | EventName::LiveUsageStateObserved
             | EventName::ClaudeLimitResetObserved
@@ -1357,7 +1358,7 @@ fn no_variant_escapes_the_catalog() {
     }
     assert_eq!(
         EVERY_EVENT.len(),
-        57,
+        58,
         "a variant was added to the match above but not to EVERY_EVENT"
     );
     assert!(EVERY_EVENT.iter().copied().all(listed));

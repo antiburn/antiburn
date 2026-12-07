@@ -31,11 +31,22 @@ it.each([false, true])(
     await waitFor(() => expect(mocks.confirm).toHaveBeenCalledOnce())
     const [message] = mocks.confirm.mock.calls[0] as [string]
     expect(message).toContain("Original transcript files are unchanged")
-    expect(message).toContain("Available local transcripts can be rediscovered on a later scan")
+    expect(message).toContain("rediscover sessions active in the last 30 days")
     expect(message).not.toMatch(/SSH/i)
     await waitFor(() => expect(mocks.clearLocalIndex).toHaveBeenCalledTimes(approved ? 1 : 0))
   },
 )
+
+it("explains the same fixed retention limit as Sessions", () => {
+  render(<PrivacyPane settings={DEFAULT_SETTINGS} loaded update={vi.fn()} info={null} />)
+
+  fireEvent.click(screen.getByRole("button", { name: "Session data stays for 30 days" }))
+  const policy = screen.getByText(/30 days after their last activity/)
+  expect(policy).toBeVisible()
+  expect(policy).toHaveTextContent(
+    "Provider usage readings follow a separate retention policy. Clear index removes those readings.",
+  )
+})
 
 it("explains selected provider routing without changing saved settings", () => {
   const update = vi.fn()

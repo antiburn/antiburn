@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "sessions-waitlist",
+  "description": "Open the public Cloud waitlist from Sessions settings.",
+  "windows": ["main", "settings"],
+  "permissions": ["allow-open-cloud-waitlist"]
+}

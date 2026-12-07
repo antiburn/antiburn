@@ -186,7 +186,7 @@ async fn source_refresh_replays_a_superseded_folder_update_after_evidence_is_rea
         &described.superseded_project_deferrals.unwrap(),
     );
     assert!(controller.source_refreshes().take_due(now).is_empty());
-    assert!(controller.take_pending_trigger().0.is_none());
+    assert!(controller.take_pending_trigger().is_none());
 
     // The source refresh requeues the missing evidence, and the worker settles
     // that evidence before the next scan can run.

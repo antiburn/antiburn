@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import { emptyCloudSnapshot } from "../../../../lib/cloud"
@@ -8,21 +8,20 @@ import { localToolsStatus } from "../../../../onboarding/__tests__/cloudProjectF
 
 /**
  * The Sessions step owns the activity window, monitoring, scanning, folders,
- * repositories, the historical scan, indexed sessions, and
+ * repositories, indexed sessions, and
  * retention now that the General, Privacy, and Sources panes are gone: this
  * file keeps the coverage those panes' tests used to hold, plus the coverage
  * `AgentsStepSettings.test.tsx` held for the sections that moved here.
  */
 
 const invoke = vi.hoisted(() => vi.fn())
-const confirmDialog = vi.hoisted(() => vi.fn())
 const openDialog = vi.hoisted(() => vi.fn())
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke, isTauri: () => true }))
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(async () => () => {}),
 }))
-vi.mock("@tauri-apps/plugin-dialog", () => ({ confirm: confirmDialog, open: openDialog }))
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: openDialog }))
 
 const SCAN_STATUS = {
   running: false,
@@ -82,66 +81,26 @@ function mockCommands(overrides: Record<string, unknown> = {}) {
 
 beforeEach(() => {
   vi.clearAllMocks()
-  confirmDialog.mockReset()
   openDialog.mockReset()
   mockCommands()
 })
 
 describe("SessionsStepSettings scanning and indexing", () => {
-  it("reports what the index holds and starts the older-sessions scan", async () => {
-    mockCommands({
-      get_scan_status: {
-        ...SCAN_STATUS,
-        history: { state: "done", completed: 300, total: 300, passRunning: false },
-      },
-    })
+  it("reports what the index holds and offers only a recent rescan", async () => {
     render(<SessionsStepSettings />)
 
     expect(await screen.findByText("42 sessions · 3.5 MB")).toBeInTheDocument()
-    expect(screen.getByText("Scanned 5m ago")).toBeInTheDocument()
-    expect(screen.getByText("300 older sessions processed")).toBeInTheDocument()
-
-    fireEvent.click(screen.getByRole("button", { name: "Scan now" }))
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith("scan_history"))
-  })
-
-  it("offers Stop only while the older-sessions scan itself runs", async () => {
-    mockCommands({
-      get_scan_status: {
-        ...SCAN_STATUS,
-        running: true,
-        history: { state: "running", completed: 10, total: 300, passRunning: false },
-      },
-    })
-    const { unmount } = render(<SessionsStepSettings />)
-
-    // A routine pass: the recent row is busy, and there is nothing to stop.
-    expect(await screen.findByRole("button", { name: /scanning/i })).toBeDisabled()
-    expect(screen.queryByRole("button", { name: "Stop" })).not.toBeInTheDocument()
-    expect(screen.getByRole("button", { name: "Scan now" })).toBeInTheDocument()
-    unmount()
-
-    mockCommands({
-      get_scan_status: {
-        ...SCAN_STATUS,
-        running: true,
-        history: { state: "running", completed: 0, total: 0, passRunning: true },
-      },
-    })
-    render(<SessionsStepSettings />)
-
-    // The historical pass: the recent row keeps its last result.
-    fireEvent.click(await screen.findByRole("button", { name: "Stop" }))
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith("cancel_scan"))
-    expect(screen.getByText("Scanned 5m ago")).toBeInTheDocument()
-    expect(screen.getByText("Looking for older sessions…")).toBeInTheDocument()
-    expect(screen.getByRole("button", { name: "Rescan" })).toBeDisabled()
+    expect(await screen.findByText("Scanned 5m ago")).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Rescan" })).toBeInTheDocument()
+    expect(screen.queryByText("Older sessions")).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Scan now" })).not.toBeInTheDocument()
   })
 
   it("persists the activity window", async () => {
     render(<SessionsStepSettings />)
 
     const slider = await screen.findByRole("slider", { name: "Days of activity to show" })
+    expect(screen.getByText(/See Session retention for how long/)).toBeInTheDocument()
     fireEvent.change(slider, { target: { value: "14" } })
 
     await waitFor(() =>
@@ -152,7 +111,6 @@ describe("SessionsStepSettings scanning and indexing", () => {
   })
 
   it("does not let an older failed write replace a newer saved value", async () => {
-    confirmDialog.mockResolvedValue(true)
     let rejectFirst: (error: Error) => void = () => {}
     let resolveSecond: (settings: typeof DEFAULT_SETTINGS) => void = () => {}
     let write = 0
@@ -172,92 +130,64 @@ describe("SessionsStepSettings scanning and indexing", () => {
     render(<SessionsStepSettings />)
 
     const slider = await screen.findByRole("slider", { name: "Days of activity to show" })
-    const retention = await screen.findByRole("radiogroup", { name: "Session data retention" })
     fireEvent.change(slider, { target: { value: "14" } })
-    fireEvent.click(within(retention).getByRole("radio", { name: "90 days" }))
+    fireEvent.change(slider, { target: { value: "12" } })
     await waitFor(() => expect(write).toBe(2))
 
     await act(async () => {
       resolveSecond({
         ...DEFAULT_SETTINGS,
-        activityWindowDays: 14,
-        sessionDataRetentionDays: 90,
+        activityWindowDays: 12,
       })
     })
     await act(async () => {
       rejectFirst(new Error("disk full"))
     })
 
-    expect(slider).toHaveValue("14")
-    expect(within(retention).getByRole("radio", { name: "90 days" })).toHaveAttribute(
-      "aria-checked",
-      "true",
-    )
+    expect(slider).toHaveValue("12")
   })
 })
 
 describe("SessionsStepSettings retention", () => {
-  it("defaults session retention to forever and confirms a shorter period", async () => {
-    confirmDialog.mockResolvedValue(true)
+  it("shows the fixed policy and opens the waitlist in a standard build", async () => {
     render(<SessionsStepSettings />)
 
-    const retention = await screen.findByRole("radiogroup", { name: "Session data retention" })
-    expect(within(retention).getByRole("radio", { name: "Forever" })).toHaveAttribute(
-      "aria-checked",
-      "true",
-    )
+    expect(screen.getByText("Session retention")).toBeInTheDocument()
+    expect(screen.getByText(/30 days after their last activity/)).toBeInTheDocument()
+    expect(screen.getByText(/Unlimited session history is planned/)).toBeInTheDocument()
+    expect(
+      screen.queryByRole("radiogroup", { name: "Session data retention" }),
+    ).not.toBeInTheDocument()
 
-    fireEvent.click(within(retention).getByRole("radio", { name: "30 days" }))
-
-    await waitFor(() => expect(confirmDialog).toHaveBeenCalledTimes(1))
-    const [message] = confirmDialog.mock.calls[0] as [string]
-    expect(message).toMatch(/older than 30 days/i)
-    expect(message).toMatch(/original transcript files are unchanged/i)
-    expect(message).not.toMatch(/SSH/i)
-    expect(message).not.toMatch(/providers retain session history/i)
-    await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("set_settings", {
-        settings: expect.objectContaining({ sessionDataRetentionDays: 30 }),
-      }),
-    )
-  })
-
-  it("keeps retention unchanged when shortening is declined", async () => {
-    confirmDialog.mockResolvedValue(false)
-    render(<SessionsStepSettings />)
-
-    const retention = await screen.findByRole("radiogroup", { name: "Session data retention" })
-    invoke.mockClear()
-    fireEvent.click(within(retention).getByRole("radio", { name: "90 days" }))
-
-    await waitFor(() => expect(confirmDialog).toHaveBeenCalledTimes(1))
+    fireEvent.click(screen.getByRole("button", { name: "Join the Cloud waitlist" }))
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("open_cloud_waitlist"))
     expect(invoke).not.toHaveBeenCalledWith("set_settings", expect.anything())
-    expect(within(retention).getByRole("radio", { name: "Forever" })).toHaveAttribute(
-      "aria-checked",
-      "true",
-    )
   })
 
-  it("widens retention to 90 days without confirmation", async () => {
-    mockCommands({ get_settings: { ...DEFAULT_SETTINGS, sessionDataRetentionDays: 30 } })
+  it("blocks repeat clicks during the handoff and lets the focused button retry", async () => {
+    let rejectOpen!: (error: Error) => void
+    const pending = new Promise<void>((_, reject) => {
+      rejectOpen = reject
+    })
+    const open = vi.fn().mockReturnValueOnce(pending).mockResolvedValueOnce(null)
+    mockCommands({ open_cloud_waitlist: open })
     render(<SessionsStepSettings />)
 
-    const retention = await screen.findByRole("radiogroup", { name: "Session data retention" })
-    await waitFor(() =>
-      expect(within(retention).getByRole("radio", { name: "30 days" })).toHaveAttribute(
-        "aria-checked",
-        "true",
-      ),
+    const button = screen.getByRole("button", { name: "Join the Cloud waitlist" })
+    button.focus()
+    fireEvent.click(button)
+    fireEvent.click(button)
+    expect(open).toHaveBeenCalledOnce()
+    await act(async () => rejectOpen(new Error("No browser")))
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Couldn’t open your browser. Try again.",
     )
-    invoke.mockClear()
-    fireEvent.click(within(retention).getByRole("radio", { name: "90 days" }))
+    expect(button).toHaveFocus()
 
-    expect(confirmDialog).not.toHaveBeenCalled()
-    await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("set_settings", {
-        settings: expect.objectContaining({ sessionDataRetentionDays: 90 }),
-      }),
-    )
+    fireEvent.click(button)
+    await waitFor(() => expect(open).toHaveBeenCalledTimes(2))
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+    expect(button).toHaveFocus()
   })
 })
 

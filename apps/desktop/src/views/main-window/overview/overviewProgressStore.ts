@@ -163,7 +163,9 @@ function toFixCategory(category: CheckRow): FixCategory {
   }
 }
 
-function deriveHistory(history: ScanHistoryProgress | undefined): HistoryProgress | null {
+function deriveHistory(
+  history: ScanHistoryProgress | null | undefined,
+): HistoryProgress | null {
   if (!history || history.state === "none") return null
   if (history.state === "pending") return { state: "pending", completed: 0, total: 0 }
   if (history.state === "running") {

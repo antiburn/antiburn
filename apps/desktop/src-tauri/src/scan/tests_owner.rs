@@ -284,7 +284,6 @@ fn policy(
         refresh_repositories: false,
         preparation_profile: PreparationProfile::Standard,
         source_refresh: None,
-        historical_missing: None,
         hooks,
     }
 }
@@ -299,21 +298,6 @@ fn batch(logs: Vec<SessionLog>) -> DiscoveryBatch {
 
 #[test]
 fn superseded_project_deferrals_retry_the_scan_window_they_belong_to() {
-    let historical = ScanController::default();
-    super::super::retry_project_deferrals(
-        &historical,
-        &ScanTrigger::HistoricalScan,
-        &HashSet::new(),
-    );
-    assert!(matches!(
-        historical
-            .pending_trigger
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref(),
-        Some(ScanTrigger::HistoricalScan)
-    ));
-
     let current = ScanController::default();
     super::super::retry_project_deferrals(&current, &ScanTrigger::Tick, &HashSet::new());
     assert!(matches!(
@@ -798,6 +782,15 @@ async fn production_owner_retries_failed_hash_with_backoff_after_checkpoint() {
 
 #[tokio::test]
 async fn production_restart_recovers_the_early_v80_pending_source_shape() {
+    recover_early_v80_source_at(1000, true).await;
+}
+
+#[tokio::test]
+async fn production_restart_does_not_readmit_an_expired_source_during_fingerprint_recovery() {
+    recover_early_v80_source_at(CURRENT_WINDOW_SECS + 2, false).await;
+}
+
+async fn recover_early_v80_source_at(now: i64, recent: bool) {
     use crate::insights_worker::journal::tests::SyntheticJournal;
     let state = tempfile::tempdir().unwrap();
     let source = SyntheticJournal::new(16);
@@ -839,10 +832,20 @@ async fn production_restart_recovers_the_early_v80_pending_source_shape() {
     drop(connection);
     let store = Store::open(state.path()).unwrap();
     assert_eq!(store.next_source_fingerprint_attempt().unwrap(), Some(0));
-    recover_at(&store, state.path(), 1000).await;
+    recover_at(&store, state.path(), now).await;
     assert!(store.pending_source_fingerprint(&key).unwrap().is_some());
+    if !recent {
+        let indexed = store.session(&key).unwrap().unwrap();
+        assert!(
+            indexed
+                .activity_cursor
+                .starts_with("opencode-admission-v1:")
+        );
+        assert!(indexed.source_fingerprint.is_none());
+        return;
+    }
     assert_eq!(store.next_source_fingerprint_attempt().unwrap(), Some(0));
-    recover_at(&store, state.path(), 1000).await;
+    recover_at(&store, state.path(), now).await;
     assert!(store.pending_source_fingerprint(&key).unwrap().is_none());
     let recovered = store.session(&key).unwrap().unwrap();
     assert!(

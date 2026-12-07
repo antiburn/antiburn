@@ -79,7 +79,7 @@ const settings = {
   interfaceScalePercent: 100,
   theme: "system",
   activityWindowDays: 7,
-  sessionDataRetentionDays: -1,
+  sessionDataRetentionDays: 30,
   onboardingCompleted: false,
   launchAtLogin: true,
   autoUpdate: true,

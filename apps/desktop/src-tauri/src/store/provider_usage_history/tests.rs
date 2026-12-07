@@ -6,7 +6,7 @@ mod history_tests {
 
     use super::super::*;
     use crate::provider_usage::live::model::{UsageSource, WindowRole};
-    use crate::store::{AppSettings, SessionKey, SessionRecord};
+    use crate::store::{SessionKey, SessionRecord};
 
     /// A finite retention setting, so a test exercising an age-based cutoff
     /// does not have to reason about the forever default.
@@ -432,12 +432,7 @@ mod history_tests {
     #[test]
     fn retention_bounds_readings_and_clear_removes_provider_history() {
         let store = store();
-        store
-            .save_settings(&AppSettings {
-                session_data_retention_days: RETENTION_DAYS,
-                ..AppSettings::default()
-            })
-            .unwrap();
+        store.set_internal_value(PROVIDER_USAGE_RETENTION_KEY, &RETENTION_DAYS.to_string());
         let old = snapshot(
             ACCOUNT_A,
             NOW - 91 * 86_400,
@@ -446,16 +441,17 @@ mod history_tests {
             Some(NOW - 91 * 86_400),
             Some(10.0),
         );
-        let current = snapshot(
+        let retained_at = NOW - 60 * 86_400;
+        let retained = snapshot(
             ACCOUNT_A,
-            NOW,
+            retained_at,
             "weekly",
-            Some(NOW - 604_800),
-            Some(NOW),
+            Some(retained_at - 604_800),
+            Some(retained_at),
             Some(20.0),
         );
         store
-            .record_provider_usage_snapshots(&[old, current])
+            .record_provider_usage_snapshots(&[old, retained])
             .unwrap();
 
         store.apply_session_retention(NOW).unwrap();
@@ -489,12 +485,7 @@ mod history_tests {
     fn retention_deletes_an_orphaned_period_and_its_observations_after_the_allocation_checks_are_gone()
      {
         let store = store();
-        store
-            .save_settings(&AppSettings {
-                session_data_retention_days: RETENTION_DAYS,
-                ..AppSettings::default()
-            })
-            .unwrap();
+        store.set_internal_value(PROVIDER_USAGE_RETENTION_KEY, &RETENTION_DAYS.to_string());
         let old = snapshot(
             ACCOUNT_A,
             NOW - 91 * 86_400,
@@ -623,12 +614,7 @@ mod history_tests {
     #[test]
     fn pruned_period_ids_do_not_reuse_an_old_id() {
         let store = store();
-        store
-            .save_settings(&AppSettings {
-                session_data_retention_days: RETENTION_DAYS,
-                ..AppSettings::default()
-            })
-            .unwrap();
+        store.set_internal_value(PROVIDER_USAGE_RETENTION_KEY, &RETENTION_DAYS.to_string());
         let old = snapshot(
             ACCOUNT_A,
             NOW - 91 * 86_400,

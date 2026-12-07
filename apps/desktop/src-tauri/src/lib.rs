@@ -263,7 +263,7 @@ pub fn run() {
         // never chooses this location; the shell does, and hands it to the
         // engine's state helpers as an explicit argument.
         let data_dir = app.path().app_data_dir()?;
-        let store = tauri::async_runtime::block_on(ssh_cleanup::open_store(data_dir.clone()))?;
+        let store = tauri::async_runtime::block_on(retention::open_store(data_dir.clone()))?;
         app.manage(store);
         app.manage(remediation::RemediationController::new(data_dir.clone()));
         let main_window_state = main_window::MainWindowState::load(&app.state::<store::Store>());
@@ -850,6 +850,32 @@ mod tests {
         let default_capability = include_str!("../capabilities/default.json");
         assert!(default_capability.contains("\"settings\""));
         assert!(default_capability.contains("\"default\""));
+    }
+
+    #[test]
+    fn sessions_settings_windows_can_open_the_cloud_waitlist() {
+        let capability: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/sessions-waitlist.json")).unwrap();
+        assert_eq!(
+            capability["windows"],
+            serde_json::json!(["main", "settings"])
+        );
+        assert_eq!(
+            capability["permissions"],
+            serde_json::json!(["allow-open-cloud-waitlist"])
+        );
+        for source in [
+            include_str!("../tauri.conf.json"),
+            include_str!("../tauri.debug.conf.json"),
+        ] {
+            let config: serde_json::Value = serde_json::from_str(source).unwrap();
+            assert!(
+                config["app"]["security"]["capabilities"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&capability["identifier"])
+            );
+        }
     }
 
     #[test]

@@ -7,6 +7,7 @@
         "local-tools",
         "default",
         "main-window",
+        "sessions-waitlist",
         "onboarding",
         "popover-peek",
         "popover-peek-anchor",
