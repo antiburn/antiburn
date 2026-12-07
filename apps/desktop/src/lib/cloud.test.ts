@@ -7,7 +7,7 @@ import {
   cloudUncapturedAgents,
   mergeCloudProjectGroups,
   cloudGroupHasDecision,
-  cloudSavedOptOuts,
+  cloudSavedChoices,
   cloudGroupSelected,
   cloudGroupTarget,
   selectedCloudProjectPaths,
@@ -297,9 +297,16 @@ it("counts a group as decided when any choice set records it", () => {
   expect(cloudGroupHasDecision({ id: "constructor" }, {})).toBe(false)
 })
 
-it("keeps only the opt-outs of a saved choice map", () => {
-  expect(cloudSavedOptOuts({ studio: true, website: false })).toEqual({ website: false })
-  expect(cloudSavedOptOuts(undefined)).toEqual({})
+it("keeps saved choices unless the draft sends an opt-in elsewhere", () => {
+  const saved = { studio: true, website: false, docs: true }
+  expect(cloudSavedChoices(saved, "team")).toEqual(saved)
+  expect(
+    cloudSavedChoices(saved, "team", { studio: "personal", website: "personal", docs: "team" }),
+  ).toEqual({
+    website: false,
+    docs: true,
+  })
+  expect(cloudSavedChoices(undefined, "team")).toEqual({})
 })
 
 it("freezes only current member paths and requires a new key for an external worktree", () => {

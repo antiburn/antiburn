@@ -162,14 +162,22 @@ export function cloudGroupHasDecision(
   )
 }
 /**
- * The opt-outs of one saved choice map. A save replaces the whole map, so callers keep
- * these exclusions. Saved opt-ins are left out, so a move to another destination does not
- * keep the folder here.
+ * The saved choices of one destination to keep in its next save. A save replaces the whole
+ * map, so the next map starts from these. Opt-outs always stay. An opt-in stays unless the
+ * draft now sends the group to another destination.
  */
-export function cloudSavedOptOuts(
+export function cloudSavedChoices(
   choices: CloudProjectChoices | undefined,
+  destinationId: string,
+  targets?: Readonly<Record<string, string>>,
 ): CloudProjectChoices {
-  return Object.fromEntries(Object.entries(choices ?? {}).filter(([, selected]) => !selected))
+  return Object.fromEntries(
+    Object.entries(choices ?? {}).filter(([groupId, selected]) => {
+      if (!selected) return true
+      const target = cloudGroupTarget(targets, groupId)
+      return target === undefined || target === destinationId
+    }),
+  )
 }
 /** Shorten the exact home prefix for display. Keep raw paths for selections and consent. */
 export function cloudDisplayPath(

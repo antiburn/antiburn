@@ -267,12 +267,18 @@ export function createFolderMove(session: FolderMoveSession) {
               moveFrom,
             })
           : await port.enable({
-              ...projectSyncConsent(target, getDiscovery().pages?.sources ?? [], projects, {
-                ...(target.destinationId === anchor.destinationId
-                  ? getDiscovery().choices
-                  : {}),
-                [id]: true,
-              }),
+              ...projectSyncConsent(
+                target,
+                getDiscovery().pages?.sources ?? [],
+                projects,
+                {
+                  ...(target.destinationId === anchor.destinationId
+                    ? getDiscovery().choices
+                    : {}),
+                  [id]: true,
+                },
+                { choices: targetPolicy?.projectChoices },
+              ),
               moveFrom,
             })
       if (!current()) return "clear_draft"

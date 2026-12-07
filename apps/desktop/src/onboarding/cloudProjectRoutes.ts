@@ -10,7 +10,7 @@ import type {
   CloudWorkspace,
   SyncResult,
 } from "../lib/cloud"
-import { cloudSavedOptOuts } from "../lib/cloud"
+import { cloudSavedChoices } from "../lib/cloud"
 import type { ProjectPages } from "./cloudProjectPages"
 import {
   checkOnboardingFolderRoutes,
@@ -84,13 +84,28 @@ function isCurrentProjectFolderRoute(
   )
 }
 
-/** Send source bindings and folder choices for native validation. Exclude attachments. */
+/** The saved choice map of the target destination and the draft destinations of groups. */
+export interface SavedDestinationChoices {
+  choices: CloudProjectChoices | undefined
+  targets?: Readonly<Record<string, string>>
+}
+
+/**
+ * Send source bindings and folder choices for native validation. Exclude attachments.
+ * The save replaces the destination's whole choice map. The consent therefore starts from
+ * the kept saved choices and applies the new choices over them.
+ */
 export function projectSyncConsent(
   target: CloudDestinationBinding,
   sources: CloudSourceSelection[],
   projects: CloudProjectSelection[],
-  projectChoices: CloudProjectChoices,
+  newChoices: CloudProjectChoices,
+  saved: SavedDestinationChoices,
 ): CloudOngoingConsent {
+  const projectChoices = {
+    ...cloudSavedChoices(saved.choices, target.destinationId, saved.targets),
+    ...newChoices,
+  }
   return {
     ...target,
     version: "desktop-project-sync-v1",
@@ -285,12 +300,13 @@ export function createFolderRouteWriter(session: FolderRouteSession) {
             await addPendingProjects(port, target, groups, current, false, draft, targets)
           } else {
             const status = await port.enable(
-              projectSyncConsent(target, pages?.sources ?? [], selected, {
-                // A save replaces the whole map. Keep the saved opt-outs of this destination.
-                ...cloudSavedOptOuts(policy?.projectChoices),
-                ...singleWorkspaceChoices,
-                ...choices,
-              }),
+              projectSyncConsent(
+                target,
+                pages?.sources ?? [],
+                selected,
+                { ...singleWorkspaceChoices, ...choices },
+                { choices: policy?.projectChoices, targets },
+              ),
             )
             if (!current()) return
             if (sameCloudPolicyVersion(session.policy(id), policy)) session.receive(status)

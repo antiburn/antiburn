@@ -11,7 +11,6 @@ import {
   type CloudDestinationBinding,
   type CloudProjectGroup,
   cloudGroupHasDecision,
-  cloudSavedOptOuts,
 } from "../lib/cloud"
 import { noteCloudAction, noteCloudScreenViewed } from "../lib/onboardingAnalytics"
 import { advanceFolderMoveScope, createFolderMove } from "./cloudFolderMove"
@@ -1378,14 +1377,18 @@ export class CloudSession {
               ),
             )
         const status = await port.enable(
-          projectSyncConsent(target, this.projectDraft.pages?.sources ?? [], selected, {
-            // A save replaces the whole map. Keep the saved opt-outs of this destination.
-            ...cloudSavedOptOuts(this.projectPolicy(destinationId)?.projectChoices),
-            ...(destinationId === binding.destinationId
-              ? this.projectDraft.confirmedChoices
-              : {}),
-            ...choices,
-          }),
+          projectSyncConsent(
+            target,
+            this.projectDraft.pages?.sources ?? [],
+            selected,
+            {
+              ...(destinationId === binding.destinationId
+                ? this.projectDraft.confirmedChoices
+                : {}),
+              ...choices,
+            },
+            { choices: this.projectPolicy(destinationId)?.projectChoices, targets },
+          ),
         )
         if (!stillBound()) return
         const observed = this.projectPolicy(destinationId)
