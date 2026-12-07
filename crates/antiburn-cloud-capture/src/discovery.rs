@@ -66,6 +66,7 @@ pub struct Candidate {
     pub(crate) source_scope: Option<String>,
     pub(crate) project_paths: Vec<PathBuf>,
     pub(crate) project_selection: Option<crate::ProjectSelection>,
+    pub(crate) sqlite_export: Option<(String, u64)>,
 }
 
 impl Candidate {
@@ -142,22 +143,11 @@ impl Candidate {
         limits: &Limits,
         selection: &crate::ProjectSelection,
     ) -> Result<String> {
-        #[cfg(unix)]
-        if let CandidateSource::OpenCode(source) = &self.source {
-            use sha2::{Digest, Sha256};
-            let mut digest = Sha256::new();
-            crate::opencode::export_in_project(source, limits, selection, |bytes| {
-                digest.update(bytes);
-                Ok(())
-            })?;
-            return Ok(digest
-                .finalize()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect());
+        if self.source_kind() != CaptureSourceKind::OpenCodeSqliteV2 {
+            return Err(Error::UnsupportedSource);
         }
-        let _ = (limits, selection);
-        Err(Error::UnsupportedSource)
+        self.export_digest(limits, selection)
+            .map(|(digest, _)| digest)
     }
 
     /// Hash the same bounded Cursor native stream capture would save under current folder consent.
@@ -172,17 +162,73 @@ impl Candidate {
         limits: &Limits,
         selection: &crate::ProjectSelection,
     ) -> Result<String> {
-        use sha2::{Digest, Sha256};
-        let CandidateSource::Cursor(source) = &self.source else {
+        if !matches!(self.source, CandidateSource::Cursor(_)) {
             return Err(Error::UnsupportedSource);
-        };
+        }
+        self.export_digest(limits, selection)
+            .map(|(digest, _)| digest)
+    }
+
+    /// Return the SHA-256 digest and expanded byte count of the approved OpenCode
+    /// or Cursor IDE export. Keep both on this candidate. The spool uses the
+    /// count to reserve space and checks the digest before saving a manifest.
+    /// Call only under current full-content consent. Do not log the digest.
+    /// Pass the approved folders during discovery. After admission, pass `None`
+    /// to recheck the candidate's saved folder policy in the read snapshot.
+    /// Without either policy the method returns `InvalidSource`.
+    /// Measurement does not grant capture permission. Admit the candidate under
+    /// the current folder policy before capture. Capture checks a new snapshot
+    /// against the reservation and never clips a growing session.
+    pub fn measure_sqlite_export(
+        &mut self,
+        limits: &Limits,
+        selection: Option<&crate::ProjectSelection>,
+    ) -> Result<(String, u64)> {
+        self.sqlite_export = None;
+        if !matches!(
+            self.source_kind(),
+            CaptureSourceKind::OpenCodeSqliteV2 | CaptureSourceKind::CursorIdeComposer
+        ) {
+            return Err(Error::UnsupportedSource);
+        }
+        let selection = selection
+            .or(self.project_selection.as_ref())
+            .ok_or(Error::InvalidSource)?;
+        let (digest, bytes) = self.export_digest(limits, selection)?;
+        self.sqlite_export = Some((digest.clone(), bytes));
+        Ok((digest, bytes))
+    }
+
+    #[cfg(unix)]
+    fn export_digest(
+        &self,
+        limits: &Limits,
+        selection: &crate::ProjectSelection,
+    ) -> Result<(String, u64)> {
+        use sha2::{Digest, Sha256};
         limits.validate()?;
         let mut digest = Sha256::new();
-        source.export(limits, selection, source.pin(limits)?, |bytes| {
+        let mut size = 0;
+        let emit = |bytes: &[u8]| {
             digest.update(bytes);
+            size += bytes.len() as u64;
             Ok(())
-        })?;
-        Ok(crate::contract::hex(&digest.finalize()))
+        };
+        match &self.source {
+            CandidateSource::OpenCode(source) => {
+                crate::opencode::export_in_project(source, limits, selection, emit)?;
+            }
+            CandidateSource::Cursor(source) => {
+                source.export(limits, selection, source.pin(limits)?, emit)?
+            }
+            _ => return Err(Error::UnsupportedSource),
+        }
+        Ok((crate::contract::hex(&digest.finalize()), size))
+    }
+
+    #[cfg(not(unix))]
+    fn export_digest(&self, _: &Limits, _: &crate::ProjectSelection) -> Result<(String, u64)> {
+        Err(Error::UnsupportedSource)
     }
 
     /// Bind native keys to one stable account and device-local source root.
@@ -326,6 +372,7 @@ pub fn discover_opencode(database: &Path, limits: &Limits) -> Result<Vec<Candida
                 source_scope: None,
                 project_paths: Vec::new(),
                 project_selection: None,
+                sqlite_export: None,
             })
             .collect())
     }
@@ -376,6 +423,7 @@ pub fn discover_opencode_page(
                     source_scope: None,
                     project_paths: Vec::new(),
                     project_selection: None,
+                    sqlite_export: None,
                 })
                 .collect(),
             next_cursor,
@@ -469,6 +517,7 @@ pub fn reopen_claude(
         source_scope: None,
         project_paths: Vec::new(),
         project_selection: None,
+        sqlite_export: None,
     })
 }
 
@@ -492,6 +541,7 @@ pub fn reopen_opencode(
             source_scope: None,
             project_paths: Vec::new(),
             project_selection: None,
+            sqlite_export: None,
         })
     }
     #[cfg(not(unix))]
@@ -550,6 +600,7 @@ fn discover_directory(
                         source_scope: None,
                         project_paths: Vec::new(),
                         project_selection: None,
+                        sqlite_export: None,
                     },
                     limits,
                     after,
@@ -612,6 +663,7 @@ fn discover_directory(
                     source_scope: None,
                     project_paths: Vec::new(),
                     project_selection: None,
+                    sqlite_export: None,
                 },
                 limits,
                 after,

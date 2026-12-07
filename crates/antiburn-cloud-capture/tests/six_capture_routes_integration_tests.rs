@@ -234,7 +234,7 @@ fn run_route(
     assert_eq!(queued.state, CaptureState::Queued);
     let manifest = queued.manifest.clone().unwrap();
 
-    // Capture metadata stream shape before acceptance releases bytes.
+    // Read the metadata stream before acknowledging the capture.
     let metadata_bytes = expanded(
         &spool_path.join(&identity.capture_id),
         &manifest,

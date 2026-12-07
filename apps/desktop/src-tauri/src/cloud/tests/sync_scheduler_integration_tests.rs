@@ -60,6 +60,21 @@ const CAPS_SMALL: usize = 33;
 const CURSOR_IDE: usize = 34;
 const PI_CAPACITY: usize = 35;
 const ALL_FORMATS: usize = 36;
+const SHORT_CAPACITY: usize = 37;
+const EXPIRED_FINALIZATION: usize = 38;
+const LEGACY_FINALIZATION_RENEWAL: usize = 39;
+const PENDING_REPLAY_REJECTED: usize = 40;
+const SAME_ATTEMPT_FINALIZATION: usize = 41;
+const MODERN_VERIFY_PENDING: usize = 42;
+const STATUS_REPLAY_ACKNOWLEDGED: usize = 43;
+const FINALIZE_REPLY_LOST: usize = 44;
+const PENDING_REPLAY_CAPACITY: usize = 45;
+const STATUS_REPLAY_REPLACEMENT: usize = 46;
+const STATUS_REPLAY_REPLACEMENT_OFFLINE: usize = 47;
+const FINALIZE_UNAVAILABLE: usize = 48;
+const STATUS_REPLAY_RENEW_CAPACITY: usize = 49;
+const LEGACY_STATUS_REPLAY_REJECTED: usize = 50;
+const STATUS_RENEW_MISSING: usize = 51;
 
 #[path = "six_route_scheduler_integration_tests.rs"]
 mod six_route_scheduler_tests;
@@ -158,7 +173,10 @@ impl Service {
             let mut renewed = false;
             let mut conflicted_request = None;
             let mut finalized_request = None;
+            let mut unknown_reservation = None;
             let mut replaced = false;
+            let mut modern_attempt = false;
+            let mut replacement_attempt = false;
             while !worker_stop.load(Ordering::Acquire) {
                 let mut stream = match listener.accept() {
                     Ok((stream, _)) => stream,
@@ -186,6 +204,16 @@ impl Service {
                 }
                 drop(change);
                 let mode = worker_mode.load(Ordering::Acquire);
+                modern_attempt |= matches!(
+                    mode,
+                    MODERN_VERIFY_PENDING | FINALIZE_REPLY_LOST | LEGACY_STATUS_REPLAY_REJECTED
+                );
+                let finalization_renewal =
+                    matches!(mode, EXPIRED_FINALIZATION | LEGACY_FINALIZATION_RENEWAL);
+                let replacement_renewal = matches!(
+                    mode,
+                    STATUS_REPLAY_REPLACEMENT | STATUS_REPLAY_REPLACEMENT_OFFLINE
+                );
                 let object = line.starts_with("PUT /object?");
                 assert_eq!(headers.contains_key("authorization"), !object);
                 assert!(!headers.contains_key("cookie"));
@@ -283,8 +311,24 @@ impl Service {
                                 |row| Ok((row.get(0)?, row.get(1)?)),
                             )
                             .unwrap();
-                        assert_eq!(state, "pending");
-                        assert!(retry_at.is_none());
+                        if state == "waiting_for_reservation" {
+                            assert!(retry_at.is_some_and(|deadline| deadline <= now()));
+                        } else {
+                            assert_eq!(state, "pending");
+                            assert!(retry_at.is_none());
+                        }
+                        let record = path
+                            .parent()
+                            .unwrap()
+                            .join("cloud-capture-v1")
+                            .join(&identity.capture_id)
+                            .join("record.json");
+                        let entry: QueueEntry =
+                            serde_json::from_slice(&fs::read(record).unwrap()).unwrap();
+                        assert_eq!(
+                            serde_json::to_value(entry.reservation_request.unwrap()).unwrap(),
+                            input
+                        );
                     }
                     worker_reserve_identities.lock().unwrap().push(identity);
                     if mode == RESERVE_OFFLINE {
@@ -293,6 +337,7 @@ impl Service {
                     if mode == RESERVE_DENIED {
                         (403, serde_json::json!({}))
                     } else if mode == UNKNOWN_CAPACITY {
+                        unknown_reservation = Some(body.clone());
                         (
                             429,
                             serde_json::json!({
@@ -302,6 +347,7 @@ impl Service {
                         )
                     } else if matches!(mode, RESERVE_CAPACITY | PI_CAPACITY)
                         || (matches!(mode, CAPACITY_ONE | VERIFY_PENDING) && active)
+                        || (mode == SHORT_CAPACITY && input["native_session_id"] == "session")
                     {
                         worker_capacity_rejections.fetch_add(1, Ordering::AcqRel);
                         (
@@ -331,11 +377,15 @@ impl Service {
                             serde_json::json!({"code": "capture_conflict", "retryable": false, "message": "Conflict.", "request_id": "synthetic-request"}),
                         )
                     } else {
+                        if let Some(saved) = unknown_reservation.take() {
+                            assert_eq!(body, saved);
+                        }
                         manifest = None;
                         receipts.clear();
                         finalized = false;
                         finalized_request = None;
                         renewed = false;
+                        replacement_attempt = false;
                         active = true;
                         if let Some(path) = worker_change_source.lock().unwrap().take() {
                             let line = fs::read(&path).unwrap();
@@ -410,12 +460,22 @@ impl Service {
                     manifest = Some(incoming);
                     (200, serde_json::to_value(plan).unwrap())
                 } else if status_request
+                    && replacement_renewal
+                    && (!renewed || mode == STATUS_REPLAY_REPLACEMENT_OFFLINE)
+                {
+                    (if renewed { 503 } else { 409 }, serde_json::json!({}))
+                } else if status_request && mode == STATUS_REPLAY_RENEW_CAPACITY {
+                    renewed = false;
+                    (409, serde_json::json!({}))
+                } else if status_request
                     && (matches!(
                         mode,
                         STATUS_REPLAY_REJECTED
                             | STATUS_REPLAY_OFFLINE
                             | STATUS_REPLAY_CAPACITY
                             | STATUS_REPLAY_DENIED
+                            | STATUS_REPLAY_ACKNOWLEDGED
+                            | STATUS_RENEW_MISSING
                     ) || (mode == STATUS_FINALIZE_REPLAY
                         && worker_finalizations.load(Ordering::Acquire) < 2))
                 {
@@ -432,7 +492,16 @@ impl Service {
                         replaced = true;
                     }
                     let accepted = finalized
-                        && mode != VERIFY_PENDING
+                        && !matches!(
+                            mode,
+                            VERIFY_PENDING
+                                | MODERN_VERIFY_PENDING
+                                | SAME_ATTEMPT_FINALIZATION
+                                | PENDING_REPLAY_REJECTED
+                                | PENDING_REPLAY_CAPACITY
+                                | FINALIZE_REPLY_LOST
+                        )
+                        && (!finalization_renewal || renewed)
                         && (mode != FINALIZE_REPLAY
                             || worker_finalizations.load(Ordering::Acquire) >= 2);
                     if accepted {
@@ -459,7 +528,24 @@ impl Service {
                         assert!(input["manifest_sha256"].is_null());
                         assert!(input["plan_id"].is_null());
                     }
-                    if matches!(
+                    if mode == STATUS_RENEW_MISSING {
+                        (404, serde_json::json!({}))
+                    } else if replacement_renewal {
+                        replacement_attempt = true;
+                        renewed = true;
+                        finalized = false;
+                        receipts.clear();
+                        (204, serde_json::Value::Null)
+                    } else if finalization_renewal {
+                        renewed = true;
+                        finalized = false;
+                        if mode == EXPIRED_FINALIZATION {
+                            receipts.clear();
+                        }
+                        (204, serde_json::Value::Null)
+                    } else if mode == SAME_ATTEMPT_FINALIZATION {
+                        (204, serde_json::Value::Null)
+                    } else if matches!(
                         mode,
                         IDLE_PART
                             | IDLE_FINALIZE
@@ -467,6 +553,7 @@ impl Service {
                             | RENEWED_PART_CONFLICT
                             | RENEWED_FINALIZE_CONFLICT
                             | IDLE_MANIFEST
+                            | STATUS_REPLAY_RENEW_CAPACITY
                     ) {
                         renewed = true;
                         (204, serde_json::Value::Null)
@@ -540,13 +627,25 @@ impl Service {
                     }
                     let saved = manifest.as_ref().unwrap();
                     assert_eq!(receipts.len(), saved.chunks().count());
-                    if mode == STATUS_REPLAY_OFFLINE {
+                    if mode == FINALIZE_REPLY_LOST {
+                        finalized = true;
                         (503, serde_json::json!({}))
-                    } else if mode == STATUS_REPLAY_CAPACITY {
+                    } else if matches!(mode, STATUS_REPLAY_OFFLINE | FINALIZE_UNAVAILABLE) {
+                        (503, serde_json::json!({}))
+                    } else if mode == STATUS_REPLAY_RENEW_CAPACITY {
+                        (if renewed { 429 } else { 409 }, serde_json::json!({}))
+                    } else if matches!(mode, STATUS_REPLAY_CAPACITY | PENDING_REPLAY_CAPACITY) {
                         (429, serde_json::json!({}))
                     } else if mode == STATUS_REPLAY_DENIED {
                         (403, serde_json::json!({}))
-                    } else if mode == STATUS_REPLAY_REJECTED {
+                    } else if matches!(
+                        mode,
+                        PENDING_REPLAY_REJECTED | LEGACY_STATUS_REPLAY_REJECTED
+                    ) {
+                        (422, serde_json::json!({}))
+                    } else if matches!(mode, STATUS_REPLAY_REJECTED | SAME_ATTEMPT_FINALIZATION)
+                        || (finalization_renewal && !renewed)
+                    {
                         (
                             409,
                             serde_json::json!({"code": "capture_conflict", "retryable": false, "message": "Conflict.", "request_id": "synthetic-request"}),
@@ -573,7 +672,9 @@ impl Service {
                 } else {
                     output.to_string()
                 };
-                let retry_after = if matches!(status, 429 | 503)
+                let retry_after = if status == 429 && mode == SHORT_CAPACITY {
+                    "Retry-After: 1\r\n"
+                } else if matches!(status, 429 | 503)
                     || (status == 403 && line.ends_with("/cancel HTTP/1.1"))
                 {
                     "Retry-After: 90\r\n"
@@ -582,7 +683,25 @@ impl Service {
                 } else {
                     ""
                 };
-                write!(stream, "HTTP/1.1 {status} Synthetic\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n{retry_after}\r\n{output}", output.len()).unwrap();
+                let attempt = if mode == STATUS_REPLAY_ACKNOWLEDGED && status == 202 {
+                    ""
+                } else if replacement_attempt && !object && matches!(status, 200..=299) {
+                    "Antiburn-Upload-Attempt: 33333333-3333-4333-8333-333333333333\r\nAntiburn-Upload-Expires-At: 2200-01-01T00:00:00Z\r\n"
+                } else if finalization_renewal
+                    && renewed
+                    && (matches!(status, 202 | 204) || (status_request && status == 200))
+                {
+                    "Antiburn-Upload-Attempt: 22222222-2222-4222-8222-222222222222\r\nAntiburn-Upload-Expires-At: 2100-01-01T00:00:00Z\r\n"
+                } else if (mode == EXPIRED_FINALIZATION && status_request && status == 200)
+                    || (mode == SAME_ATTEMPT_FINALIZATION && matches!(status, 200 | 204))
+                {
+                    "Antiburn-Upload-Attempt: 11111111-1111-4111-8111-111111111111\r\nAntiburn-Upload-Expires-At: 1970-01-01T00:00:00Z\r\n"
+                } else if modern_attempt && !object && matches!(status, 200..=299) {
+                    "Antiburn-Upload-Attempt: 22222222-2222-4222-8222-222222222222\r\nAntiburn-Upload-Expires-At: 2100-01-01T00:00:00Z\r\n"
+                } else {
+                    ""
+                };
+                write!(stream, "HTTP/1.1 {status} Synthetic\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n{retry_after}{attempt}\r\n{output}", output.len()).unwrap();
             }
         });
         Self {
@@ -1253,11 +1372,22 @@ fn codex_and_pi_scheduler_requires_folder_consent_and_advertised_formats() {
     assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 0);
     assert!(fixture.host.spool().unwrap().entries().unwrap().is_empty());
 
+    let selected = fixture
+        .store
+        .cloud_sync_jobs("account", "personal", &fixture.service.origin)
+        .unwrap();
+    assert_eq!(selected.len(), 2);
+    assert!(selected.iter().all(|job| job.state == JobState::Selected));
     fixture.service.mode.store(CODEX_AND_PI, Ordering::Release);
     fixture.runner.next_reconcile = None;
     fixture.turn();
     let entries = fixture.host.spool().unwrap().entries().unwrap();
     assert_eq!(entries.len(), 1);
+    assert!(
+        selected
+            .iter()
+            .any(|job| job.identity == entries[0].identity)
+    );
     assert!(entries[0].manifest.is_some());
     assert!(entries[0].upload_plan.is_none());
     let job = fixture
@@ -1279,7 +1409,7 @@ fn codex_and_pi_scheduler_requires_folder_consent_and_advertised_formats() {
     assert_eq!(
         session_progress(&unavailable[1]),
         serde_json::json!({
-            "uploaded": 0, "total": null, "blocked": 1, "unsupported": 0,
+            "uploaded": 0, "total": null, "found": 2, "blocked": 1, "unsupported": 0,
             "scanIncomplete": true
         })
     );
@@ -1354,7 +1484,7 @@ fn codex_and_pi_scheduler_requires_folder_consent_and_advertised_formats() {
         assert_eq!(
             session_progress(result),
             serde_json::json!({
-                "uploaded": 2, "total": null, "blocked": 0, "unsupported": 0,
+                "uploaded": 2, "total": null, "found": 2, "blocked": 0, "unsupported": 0,
                 "scanIncomplete": true
             })
         );
@@ -1455,6 +1585,95 @@ fn codex_reserve_rechecks_state_after_capabilities() {
 }
 
 #[test]
+fn codex_saved_reservation_skips_new_exclusions() {
+    for state_exclusion in [true, false] {
+        let mut fixture = Fixture::new(CODEX_AND_PI, 0);
+        let root = fixture.select_codex();
+        write_codex_rollout(&root, &fixture.project, CODEX_CHILD, "cli".into());
+        let saved = save_undispatched_reservation(&mut fixture);
+        if state_exclusion {
+            exclude_codex_child(&root.parent().unwrap().join("state_5.sqlite"));
+        } else {
+            write_codex_rollout(&root, &fixture.project, CODEX_CHILD, codex_spawn_origin());
+        }
+        fixture.restart_scheduler();
+
+        let reads = file_sources::tree_scan::HEADER_READS.get();
+        let requests = fixture.service.requests.load(Ordering::Acquire);
+        fixture.turn();
+        if state_exclusion {
+            assert_eq!(file_sources::tree_scan::HEADER_READS.get(), reads);
+        }
+        let job = fixture
+            .store
+            .cloud_sync_job(&saved.identity.capture_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.state, JobState::CodexExcluded);
+        assert!(
+            fixture
+                .store
+                .cloud_sync_codex_source_excluded(&fixture.policy, &job.identity.source_id)
+                .unwrap()
+        );
+
+        fixture.engine.sign_out().unwrap();
+        fixture.turn();
+        assert!(
+            fixture
+                .host
+                .spool()
+                .unwrap()
+                .is_absent(&saved.identity)
+                .unwrap()
+        );
+        assert_eq!(fixture.service.requests.load(Ordering::Acquire), requests);
+        assert!(codex_rollout(&root, CODEX_CHILD).is_file());
+    }
+}
+
+#[test]
+fn codex_saved_reservation_waits_for_eligibility_before_replaying_the_same_request() {
+    let mut fixture = Fixture::new(CODEX_AND_PI, 0);
+    let root = fixture.select_codex();
+    let database = root.parent().unwrap().join("state_5.sqlite");
+    let state = create_codex_state(&database);
+    state
+        .execute("INSERT INTO threads VALUES (?1, 'cli')", [CODEX_CHILD])
+        .unwrap();
+    write_codex_rollout(&root, &fixture.project, CODEX_CHILD, "cli".into());
+    let saved = save_undispatched_reservation(&mut fixture);
+    state
+        .execute("DELETE FROM threads WHERE id=?1", [CODEX_CHILD])
+        .unwrap();
+    fixture.restart_scheduler();
+
+    fixture.turn();
+    let id = &saved.identity.capture_id;
+    assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 0);
+    assert_eq!(
+        fixture.host.spool().unwrap().entries().unwrap(),
+        vec![saved.clone()]
+    );
+    assert_eq!(
+        fixture.store.cloud_sync_job(id).unwrap().unwrap().state,
+        JobState::WaitingForReservation
+    );
+
+    state
+        .execute("INSERT INTO threads VALUES (?1, 'cli')", [CODEX_CHILD])
+        .unwrap();
+    fixture.runner.retry_deadlines.get_mut(id).unwrap().0 = Instant::now();
+    fixture.turn();
+    let replayed = fixture.host.spool().unwrap().entries().unwrap().remove(0);
+    assert_eq!(replayed.identity, saved.identity);
+    assert_eq!(replayed.reservation_request, saved.reservation_request);
+    assert!(replayed.reservation_id.is_some());
+    assert!(replayed.manifest.is_none());
+    assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 1);
+}
+
+#[test]
 fn codex_excluded_jobs_do_not_fill_the_active_job_limit() {
     let mut fixture = Fixture::new(CODEX_AND_PI, 0);
     let root = fixture.select_codex();
@@ -1473,7 +1692,7 @@ fn codex_excluded_jobs_do_not_fill_the_active_job_limit() {
             )
             .unwrap()
     };
-    for index in 0..crate::store::cloud_capture::sync::MAX_ACTIVE_JOBS {
+    for index in 0..129 {
         fixture
             .store
             .set_cloud_sync_job_state(&enqueue(index).unwrap(), JobState::CodexExcluded)
@@ -1689,6 +1908,8 @@ fn codex_dispatch_wait_survives_passing_preflight_and_retry_exclusion_updates_sc
         project: job.project_path.clone(),
         repository_origin: None,
         observation: job.observation_key.clone(),
+        sqlite_generation: None,
+        recorded_paths: job.recorded_project_paths.clone().unwrap(),
         folder_group_id: None,
     };
     fixture
@@ -1696,7 +1917,8 @@ fn codex_dispatch_wait_survives_passing_preflight_and_retry_exclusion_updates_sc
         .backfill_progress
         .as_mut()
         .unwrap()
-        .observe_page(&fixture.store, [&selection], false);
+        .observe_page(&[selection], false)
+        .unwrap();
     assert_eq!(session_progress(&fixture.published_status())["found"], 1);
     exclude_codex_child(&database);
     let retried = retry_saved_jobs(
@@ -1846,10 +2068,11 @@ fn codex_exclusion_isolates_an_invalid_queue_entry_during_discard() {
     drop(reservations);
 
     fs::remove_file(active.join("unexpected")).unwrap();
-    fixture
+    *fixture
         .runner
         .codex_discard_retries
-        .insert(child.identity.capture_id, Instant::now());
+        .get_mut(&child.identity.capture_id)
+        .expect("damaged exclusion retains its retry") = Instant::now();
     let requests = fixture.service.requests.load(Ordering::Acquire);
     fixture.turn();
     assert!(!active.exists());
@@ -1883,7 +2106,7 @@ fn codex_exclusion_frees_the_only_active_slot_with_a_full_legacy_archive() {
     fixture
         .host
         .configure_limits(Limits {
-            source_bytes: 128 * 1024 * 1024,
+            source_bytes: 256 * 1024 * 1024,
             capture_bytes: 256 * 1024 * 1024,
             queue_entries: 1,
             ..Limits::default()
@@ -2162,7 +2385,7 @@ fn codex_capacity_reopen_holds_newly_excluded_rollouts() {
             fixture
                 .host
                 .configure_limits(Limits {
-                    source_bytes: 128 * 1024 * 1024,
+                    source_bytes: 256 * 1024 * 1024,
                     capture_bytes: 256 * 1024 * 1024,
                     queue_entries: 1,
                     ..Limits::default()
@@ -2498,6 +2721,40 @@ impl Fixture {
         self.accept_count(1);
     }
 
+    fn submit_for_integrity(&mut self) -> QueueEntry {
+        for _ in 0..8 {
+            self.turn();
+            if let Some(entry) = self.host.spool().unwrap().entries().unwrap().pop()
+                && entry.completion_submitted
+            {
+                assert_eq!(entry.state, CaptureState::AwaitingIntegrity);
+                return entry;
+            }
+        }
+        panic!("test did not submit finalization");
+    }
+
+    fn fail_initial_finalization(&mut self) -> QueueEntry {
+        for _ in 0..8 {
+            self.turn();
+            if self.service.finalizations.load(Ordering::Acquire) == 1 {
+                let entry = self.host.spool().unwrap().entries().unwrap().remove(0);
+                assert_eq!(entry.state, CaptureState::AwaitingIntegrity);
+                assert!(!entry.completion_submitted);
+                self.allow_finalization_probe(&entry.identity.capture_id);
+                return entry;
+            }
+        }
+        panic!("test did not send finalization");
+    }
+
+    fn allow_finalization_probe(&mut self, capture_id: &str) {
+        self.runner.next_integrity_poll = None;
+        if let Some((deadline, _)) = self.runner.retry_deadlines.get_mut(capture_id) {
+            *deadline = Instant::now();
+        }
+    }
+
     fn accept_count(&mut self, expected: u32) {
         for _ in 0..10 {
             self.runner.next_integrity_poll = None;
@@ -2561,7 +2818,13 @@ impl Fixture {
         let session = self.engine.session().unwrap();
         self.runner.observe_retry_grant(session);
         self.runner
-            .schedule_backfill(&self.policy, &session.grant_id);
+            .schedule_backfill(
+                &self.store,
+                &self.policy,
+                &session.grant_id,
+                &self.host.spool().unwrap().entries().unwrap(),
+            )
+            .unwrap();
     }
 
     /// Select only the final synthetic OpenCode ID; earlier IDs stay unapproved.
@@ -2616,6 +2879,34 @@ impl Fixture {
             )
             .unwrap();
         database
+    }
+}
+
+#[test]
+fn cloud_team_scheduler_keeps_regular_rotation_during_short_turns() {
+    let fixture = Fixture::new(READY, 0);
+    let [a, b, c] = ["a", "b", "c"].map(|id| Policy {
+        destination_id: id.into(),
+        ..fixture.policy.clone()
+    });
+    let regular = [&a, &b, &c];
+    let mut cursors = scheduler_tick::TeamTurnCursors::default();
+    for (destinations, regular_tick, expected) in [
+        (&regular[..], true, "a"),
+        (&[&c][..], false, "c"),
+        (&regular[..], true, "b"),
+        (&[&a, &c][..], false, "a"),
+        (&regular[..], true, "c"),
+        (&[&a, &c][..], false, "c"),
+        (&regular[..], true, "a"),
+    ] {
+        assert_eq!(
+            cursors
+                .next(destinations, regular_tick)
+                .unwrap()
+                .destination_id,
+            expected
+        );
     }
 }
 
@@ -2808,6 +3099,29 @@ fn write_source(root: &Path, project: &Path, id: &str, message: &str) {
 }
 
 #[test]
+fn cloud_scheduler_rotates_a_short_chunk_turn_to_another_ready_capture() {
+    let mut fixture = Fixture::new(CODEX_AND_PI, 0);
+    let root = fixture.select_codex();
+    write_codex_rollout(&root, &fixture.project, CODEX_PARENT, "cli".into());
+    fixture.turn();
+    fixture.turn();
+    assert!(fixture.runner.discovery_continuation_due());
+    assert_eq!(fixture.service.part_keys.lock().unwrap().len(), 1);
+    let first = fixture.runner.cursor.clone().unwrap();
+
+    write_codex_rollout(&root, &fixture.project, CODEX_CHILD, "cli".into());
+    let second = fixture.stage_legacy_codex(&root, CODEX_CHILD);
+    fixture.turn();
+    assert_ne!(second.identity.capture_id, first);
+    assert_eq!(
+        fixture.runner.cursor.as_ref(),
+        Some(&second.identity.capture_id)
+    );
+    assert!(fixture.runner.discovery_continuation_due());
+    assert_eq!(fixture.service.part_keys.lock().unwrap().len(), 2);
+}
+
+#[test]
 fn cloud_scheduler_replaced_multipart_restarts_only_the_missing_chunk() {
     let mut fixture = Fixture::new(READY, 0);
     let line = format!(
@@ -2820,7 +3134,9 @@ fn cloud_scheduler_replaced_multipart_restarts_only_the_missing_chunk() {
     fs::write(fixture.root.join("session.jsonl"), line.repeat(8_000)).unwrap();
     fixture.turn();
     fixture.turn();
+    assert!(fixture.runner.discovery_continuation_due());
     fixture.turn();
+    assert!(fixture.runner.discovery_continuation_due());
     let saved = fixture.host.spool().unwrap().entries().unwrap().remove(0);
     assert_eq!(
         fixture.service.part_keys.lock().unwrap().as_slice(),
@@ -2922,6 +3238,250 @@ fn cloud_scheduler_replays_stopped_finalization_after_restart_sign_in_or_explici
 }
 
 #[test]
+fn cloud_scheduler_expiry_frees_the_transfer_slot_without_settings_or_upload_authority() {
+    use antiburn_cloud_capture::UploadAttempt;
+    use std::time::SystemTime;
+
+    for state in [State::Paused, State::ReauthRequired] {
+        let mut fixture = Fixture::new(READY, 0);
+        fixture.turn();
+        fixture.turn();
+        let mut saved = fixture.host.spool().unwrap().entries().unwrap().remove(0);
+        assert_eq!(saved.state, CaptureState::Queued);
+        assert!(saved.progress().unwrap().confirmed_upload_bytes > 0);
+        let directory = fixture
+            ._directory
+            .path()
+            .join("cloud-capture-v1")
+            .join(&saved.identity.capture_id);
+        let record = directory.join("record.json");
+        let chunks = saved_chunks(&directory);
+        assert!(!chunks.is_empty());
+        fs::remove_file(fixture.root.join("session.jsonl")).unwrap();
+        write_source(
+            &fixture.root,
+            &fixture.project,
+            "healthy",
+            "another approved source",
+        );
+        fixture.host.close_spool();
+        let paused = state == State::Paused;
+        let deadline = if paused {
+            fixture
+                .store
+                .set_cloud_device_upload_enabled(false)
+                .unwrap();
+            SystemTime::now() + Duration::from_secs(1)
+        } else {
+            fixture.engine.sign_out().unwrap();
+            fixture.restart_scheduler();
+            SystemTime::UNIX_EPOCH
+        };
+        saved.upload_attempt =
+            Some(UploadAttempt::new("11111111-1111-4111-8111-111111111111", deadline).unwrap());
+        fs::write(&record, serde_json::to_vec(&saved).unwrap()).unwrap();
+        if paused {
+            // Arm the deadline on the open spool. Only the background turn can retire it.
+            assert_eq!(
+                fixture.host.spool().unwrap().entries().unwrap(),
+                vec![saved.clone()]
+            );
+            std::thread::sleep(
+                deadline
+                    .duration_since(SystemTime::now())
+                    .unwrap_or_default(),
+            );
+        }
+        let requests = fixture.service.requests.load(Ordering::Acquire);
+        let read_record =
+            || serde_json::from_slice::<QueueEntry>(&fs::read(&record).unwrap()).unwrap();
+        let account_current = || {
+            assert!(read_record().attempt_retired);
+            true
+        };
+        fixture
+            .runner
+            .turn(
+                &fixture.store,
+                &mut fixture.host,
+                &mut fixture.engine,
+                &|| !paused,
+                (&account_current, None),
+                &mut fixture.cache,
+            )
+            .unwrap();
+        assert_eq!(fixture.runner.state, state);
+        assert_eq!(fixture.service.requests.load(Ordering::Acquire), requests);
+        let retired = QueueEntry {
+            attempt_retired: true,
+            server_status: None,
+            ..saved
+        };
+        assert_eq!(read_record(), retired);
+        assert_eq!(retired.progress().unwrap().confirmed_upload_bytes, 0);
+
+        if paused {
+            fixture.store.set_cloud_device_upload_enabled(true).unwrap();
+        } else {
+            fixture.sign_in_again();
+        }
+        fixture.runner.next_reconcile = None;
+        fixture.accept_first();
+        let reservations = fixture.service.reserve_identities.lock().unwrap();
+        assert_eq!(reservations.len(), 2);
+        assert_eq!(reservations[0], retired.identity);
+        assert!(reservations[1].source_id.ends_with("/healthy"));
+        assert_eq!(
+            fixture
+                .store
+                .cloud_sync_job(&reservations[1].capture_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            JobState::Accepted
+        );
+        assert_eq!(read_record(), retired);
+        assert_eq!(saved_chunks(&directory), chunks);
+    }
+}
+
+#[test]
+fn cloud_scheduler_waits_when_finalization_renewal_keeps_the_retired_attempt() {
+    for same_attempt in [false, true] {
+        let mut fixture = Fixture::new(VERIFY_PENDING, 0);
+        let mut saved = fixture.submit_for_integrity();
+        let id = saved.identity.capture_id.clone();
+        let directory = fixture._directory.path().join("cloud-capture-v1").join(&id);
+        let bytes = saved_chunks(&directory);
+        saved.upload_attempt = Some(
+            antiburn_cloud_capture::UploadAttempt::new(
+                "11111111-1111-4111-8111-111111111111",
+                std::time::SystemTime::UNIX_EPOCH,
+            )
+            .unwrap(),
+        );
+        saved.attempt_retired = true;
+        saved.server_status = None;
+        fs::write(
+            directory.join("record.json"),
+            serde_json::to_vec(&saved).unwrap(),
+        )
+        .unwrap();
+        fs::remove_file(fixture.root.join("session.jsonl")).unwrap();
+        fixture.restart_scheduler();
+        if same_attempt {
+            fixture
+                .service
+                .mode
+                .store(SAME_ATTEMPT_FINALIZATION, Ordering::Release);
+            fixture.turn();
+            assert_eq!(fixture.runner.state, State::Offline);
+            assert_eq!(
+                fixture.runner.finalization_replays[&id].1,
+                FinalizationRecovery::Retry(1)
+            );
+            let (deadline, failure) = fixture.runner.retry_deadlines[&id];
+            assert_eq!(failure, upload::Failure::Offline);
+            assert!(deadline > Instant::now());
+            let retired = fixture.host.spool().unwrap().entries().unwrap().remove(0);
+            assert_eq!(retired, saved);
+            assert_eq!(retired.progress().unwrap().confirmed_upload_bytes, 0);
+            let requests = fixture.service.requests.load(Ordering::Acquire);
+            fixture.turn();
+            assert_eq!(fixture.service.requests.load(Ordering::Acquire), requests);
+            fixture.runner.retry_deadlines.get_mut(&id).unwrap().0 = Instant::now();
+        }
+        fixture
+            .service
+            .mode
+            .store(EXPIRED_FINALIZATION, Ordering::Release);
+        fixture.turn();
+        let renewed = fixture.host.spool().unwrap().entries().unwrap().remove(0);
+        assert_eq!(renewed.state, CaptureState::Queued);
+        assert_eq!(
+            renewed.upload_attempt.unwrap().id,
+            "22222222-2222-4222-8222-222222222222"
+        );
+        assert!(!renewed.attempt_retired);
+        assert!(!renewed.completion_submitted);
+        assert!(renewed.server_status.is_none());
+        assert_eq!(renewed.upload_plan, saved.upload_plan);
+        assert_eq!(renewed.manifest, saved.manifest);
+        assert_eq!(saved_chunks(&directory), bytes);
+        assert!(!fixture.runner.finalization_submissions.contains(&id));
+        assert!(fixture.runner.next_integrity_poll.is_none());
+        fixture.accept_first();
+        assert_eq!(
+            fixture.service.renewals.load(Ordering::Acquire),
+            1 + usize::from(same_attempt)
+        );
+        assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 1);
+    }
+}
+
+#[test]
+fn cloud_scheduler_resubmits_legacy_finalization_after_learning_the_first_attempt() {
+    let mut fixture = Fixture::new(VERIFY_PENDING, 0);
+    for _ in 0..8 {
+        fixture.turn();
+        if fixture.service.finalizations.load(Ordering::Acquire) == 1 {
+            break;
+        }
+    }
+    let saved = fixture.host.spool().unwrap().entries().unwrap().remove(0);
+    assert!(saved.completion_submitted);
+    assert!(saved.upload_attempt.is_none());
+    fs::remove_file(fixture.root.join("session.jsonl")).unwrap();
+    fixture.restart_scheduler();
+    fixture
+        .service
+        .mode
+        .store(LEGACY_FINALIZATION_RENEWAL, Ordering::Release);
+
+    fixture.turn();
+    let bound = fixture.host.spool().unwrap().entries().unwrap().remove(0);
+    assert_eq!(bound.state, CaptureState::AwaitingIntegrity);
+    assert_eq!(bound.upload_plan, saved.upload_plan);
+    assert!(bound.upload_attempt.is_some());
+    assert!(!bound.completion_submitted);
+    assert!(bound.server_status.is_none());
+    assert!(
+        !fixture
+            .runner
+            .finalization_submissions
+            .contains(&saved.identity.capture_id)
+    );
+    assert_eq!(fixture.service.renewals.load(Ordering::Acquire), 1);
+    assert_eq!(fixture.service.finalizations.load(Ordering::Acquire), 2);
+
+    // An older task can reply without an attempt while the rollout finishes.
+    fixture.service.mode.store(READY, Ordering::Release);
+    fixture.runner.next_integrity_poll = None;
+    fixture.turn();
+    assert_eq!(fixture.runner.state, State::Offline);
+    assert!(
+        fixture
+            .runner
+            .retry_deadlines
+            .contains_key(&saved.identity.capture_id)
+    );
+    assert_eq!(
+        fixture.host.spool().unwrap().entries().unwrap(),
+        vec![bound]
+    );
+
+    fixture.restart_scheduler();
+    fixture
+        .service
+        .mode
+        .store(LEGACY_FINALIZATION_RENEWAL, Ordering::Release);
+    fixture.accept_first();
+    assert_eq!(fixture.service.finalizations.load(Ordering::Acquire), 3);
+    assert_eq!(fixture.service.renewals.load(Ordering::Acquire), 1);
+    assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 1);
+}
+
+#[test]
 fn cloud_scheduler_replays_bound_finalization_once_after_status_and_renewal_conflict() {
     for mode in [STATUS_FINALIZE_REPLAY, STATUS_REPLAY_REJECTED] {
         let mut fixture = Fixture::new(VERIFY_PENDING, 0);
@@ -2996,19 +3556,478 @@ fn cloud_scheduler_replays_bound_finalization_once_after_status_and_renewal_conf
 }
 
 #[test]
-fn cloud_scheduler_bounds_transient_finalization_replays_and_honors_retry_after() {
-    for (mode, kind) in [
-        (STATUS_REPLAY_OFFLINE, upload::Failure::Offline),
-        (STATUS_REPLAY_CAPACITY, upload::Failure::Backpressure),
-    ] {
-        let mut fixture = Fixture::new(VERIFY_PENDING, 0);
-        for _ in 0..8 {
-            fixture.turn();
-            if fixture.service.finalizations.load(Ordering::Acquire) == 1 {
-                break;
-            }
+fn cloud_scheduler_keeps_pending_status_after_a_rejected_finalization_replay() {
+    for initial in [VERIFY_PENDING, FINALIZE_REPLY_LOST] {
+        let mut fixture = Fixture::new(initial, 0);
+        let saved = if initial == FINALIZE_REPLY_LOST {
+            fixture.fail_initial_finalization()
+        } else {
+            fixture.submit_for_integrity()
+        };
+        let capture_id = &saved.identity.capture_id;
+        fs::remove_file(fixture.root.join("session.jsonl")).unwrap();
+        fixture.restart_scheduler();
+        fixture
+            .service
+            .mode
+            .store(PENDING_REPLAY_REJECTED, Ordering::Release);
+
+        fixture.turn();
+        assert_eq!(fixture.runner.state, State::Syncing);
+        let status = fixture.published_status();
+        assert_eq!(
+            status.automatic_recovery_count,
+            Some(u32::from(saved.completion_submitted))
+        );
+        assert_eq!(status.retry_available, !saved.completion_submitted);
+        assert_eq!(
+            fixture.host.spool().unwrap().entries().unwrap(),
+            vec![saved.clone()]
+        );
+        assert_eq!(
+            fixture
+                .store
+                .cloud_sync_job(capture_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            JobState::Queued
+        );
+        fixture.allow_finalization_probe(capture_id);
+        fixture.turn();
+        assert_eq!(fixture.service.finalizations.load(Ordering::Acquire), 2);
+
+        fixture.service.mode.store(READY, Ordering::Release);
+        fixture.accept_first();
+        assert_eq!(
+            fixture
+                .store
+                .cloud_sync_job(capture_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            JobState::Accepted
+        );
+        assert_eq!(fixture.service.finalizations.load(Ordering::Acquire), 2);
+        assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 1);
+    }
+}
+
+#[test]
+fn cloud_scheduler_polls_conflicting_status_without_repeating_acknowledged_replay() {
+    let mut fixture = Fixture::new(MODERN_VERIFY_PENDING, 0);
+    let saved = fixture.submit_for_integrity();
+    let capture_id = &saved.identity.capture_id;
+    assert!(saved.upload_attempt.is_some());
+    fs::remove_file(fixture.root.join("session.jsonl")).unwrap();
+    fixture.restart_scheduler();
+    fixture
+        .service
+        .mode
+        .store(STATUS_REPLAY_ACKNOWLEDGED, Ordering::Release);
+
+    fixture.turn();
+    assert_eq!(
+        fixture.runner.finalization_replays[capture_id].1,
+        FinalizationRecovery::Submitted
+    );
+    assert_eq!(fixture.service.finalizations.load(Ordering::Acquire), 2);
+    for _ in 0..4 {
+        fixture.allow_finalization_probe(capture_id);
+        let requests = fixture.service.requests.load(Ordering::Acquire);
+        fixture.turn();
+        assert_eq!(
+            fixture.service.requests.load(Ordering::Acquire),
+            requests + 2
+        );
+        assert_eq!(fixture.runner.state, State::Syncing);
+    }
+    assert_eq!(fixture.service.finalizations.load(Ordering::Acquire), 2);
+    assert_eq!(fixture.service.renewals.load(Ordering::Acquire), 4);
+    assert_eq!(
+        fixture.host.spool().unwrap().entries().unwrap(),
+        vec![saved.clone()]
+    );
+    assert_eq!(fixture.published_status().automatic_recovery_count, Some(1));
+
+    fixture.service.mode.store(READY, Ordering::Release);
+    fixture.allow_finalization_probe(capture_id);
+    fixture.accept_first();
+    assert_eq!(fixture.service.finalizations.load(Ordering::Acquire), 2);
+    assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn cloud_scheduler_saves_replayed_acknowledgment_before_the_next_pending_poll() {
+    let mut fixture = Fixture::new(FINALIZE_REPLY_LOST, 0);
+    let saved = fixture.fail_initial_finalization();
+    assert!(saved.upload_attempt.is_some());
+    let capture_id = &saved.identity.capture_id;
+    fs::remove_file(fixture.root.join("session.jsonl")).unwrap();
+    fixture
+        .service
+        .mode
+        .store(STATUS_REPLAY_ACKNOWLEDGED, Ordering::Release);
+
+    fixture.turn();
+    assert_eq!(fixture.service.finalizations.load(Ordering::Acquire), 2);
+    assert_eq!(
+        fixture.runner.finalization_replays[capture_id],
+        (
+            saved.upload_attempt.clone(),
+            FinalizationRecovery::Submitted
+        )
+    );
+    fixture.host.close_spool();
+    let submitted = fixture.host.spool().unwrap().entries().unwrap().remove(0);
+    assert_eq!(
+        submitted,
+        QueueEntry {
+            completion_submitted: true,
+            ..saved.clone()
         }
-        let saved = fixture.host.spool().unwrap().entries().unwrap().remove(0);
+    );
+
+    fixture
+        .service
+        .mode
+        .store(PENDING_REPLAY_CAPACITY, Ordering::Release);
+    fixture.allow_finalization_probe(capture_id);
+    let requests = fixture.service.requests.load(Ordering::Acquire);
+    fixture.turn();
+    assert_eq!(
+        fixture.service.requests.load(Ordering::Acquire),
+        requests + 1
+    );
+    assert_eq!(fixture.service.finalizations.load(Ordering::Acquire), 2);
+    assert_eq!(fixture.runner.state, State::Syncing);
+    fixture.service.mode.store(READY, Ordering::Release);
+    fixture.accept_first();
+    assert_eq!(fixture.service.finalizations.load(Ordering::Acquire), 2);
+    assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn cloud_scheduler_shares_the_replay_limit_after_a_lost_finalization_reply() {
+    let mut fixture = Fixture::new(FINALIZE_REPLY_LOST, 0);
+    let saved = fixture.fail_initial_finalization();
+    assert!(saved.upload_attempt.is_some());
+    let capture_id = &saved.identity.capture_id;
+    fixture
+        .service
+        .mode
+        .store(STATUS_REPLAY_CAPACITY, Ordering::Release);
+    for attempt in 1..=FINALIZATION_PROBE_LIMIT {
+        fixture.allow_finalization_probe(capture_id);
+        fixture.turn();
+        assert_eq!(
+            fixture.service.finalizations.load(Ordering::Acquire),
+            usize::from(attempt) + 1
+        );
+        let (deadline, failure) = fixture.runner.retry_deadlines[capture_id];
+        assert_eq!(failure, upload::Failure::Backpressure);
+        assert!(deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(89));
+        fixture
+            .service
+            .mode
+            .store(PENDING_REPLAY_CAPACITY, Ordering::Release);
+    }
+    fixture.allow_finalization_probe(capture_id);
+    fixture.turn();
+    assert_eq!(
+        fixture.service.finalizations.load(Ordering::Acquire),
+        1 + usize::from(FINALIZATION_PROBE_LIMIT)
+    );
+    assert_eq!(
+        fixture.host.spool().unwrap().entries().unwrap(),
+        vec![saved]
+    );
+}
+
+#[test]
+fn cloud_scheduler_offers_retry_after_unacknowledged_replays_stop() {
+    let mut fixture = Fixture::new(FINALIZE_UNAVAILABLE, 0);
+    let saved = fixture.fail_initial_finalization();
+    let capture_id = &saved.identity.capture_id;
+    fs::remove_file(fixture.root.join("session.jsonl")).unwrap();
+    fixture
+        .service
+        .mode
+        .store(PENDING_REPLAY_CAPACITY, Ordering::Release);
+    for _ in 0..FINALIZATION_PROBE_LIMIT {
+        fixture.allow_finalization_probe(capture_id);
+        fixture.turn();
+    }
+
+    fixture.allow_finalization_probe(capture_id);
+    let requests = fixture.service.requests.load(Ordering::Acquire);
+    fixture.turn();
+    assert_eq!(
+        fixture.service.requests.load(Ordering::Acquire),
+        requests + 1
+    );
+    let status = fixture.published_status();
+    assert_eq!(status.automatic_recovery_count, Some(0));
+    assert_eq!(status.interrupted_count, 1);
+    assert_eq!(status.recovery_required_count, 0);
+    assert!(status.retry_available);
+    assert_eq!(
+        fixture
+            .store
+            .cloud_sync_job(capture_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        JobState::Queued
+    );
+    assert_eq!(
+        fixture.host.spool().unwrap().entries().unwrap(),
+        vec![saved.clone()]
+    );
+
+    let retried = retry_saved_jobs(
+        &fixture.store,
+        fixture.host.spool().unwrap(),
+        &fixture.policy,
+        &|| true,
+    )
+    .unwrap();
+    assert_eq!(retried.capture_ids, BTreeSet::from([capture_id.clone()]));
+    fixture.runner.retry(&retried.capture_ids);
+    fixture.turn();
+    assert_eq!(
+        fixture.runner.saved_finalization_recovery(&saved),
+        Some(FinalizationRecovery::Retry(1))
+    );
+    assert_eq!(
+        fixture.service.finalizations.load(Ordering::Acquire),
+        2 + usize::from(FINALIZATION_PROBE_LIMIT)
+    );
+    fixture.service.mode.store(READY, Ordering::Release);
+    fixture.allow_finalization_probe(capture_id);
+    fixture.accept_first();
+    assert_eq!(
+        fixture.service.finalizations.load(Ordering::Acquire),
+        3 + usize::from(FINALIZATION_PROBE_LIMIT)
+    );
+    assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn cloud_scheduler_counts_each_finalization_replay_across_same_attempt_renewal() {
+    let mut fixture = Fixture::new(FINALIZE_REPLY_LOST, 0);
+    let saved = fixture.fail_initial_finalization();
+    let capture_id = &saved.identity.capture_id;
+    fs::remove_file(fixture.root.join("session.jsonl")).unwrap();
+    fixture
+        .service
+        .mode
+        .store(STATUS_REPLAY_RENEW_CAPACITY, Ordering::Release);
+
+    fixture.turn();
+    assert_eq!(fixture.service.finalizations.load(Ordering::Acquire), 3);
+    assert_eq!(fixture.service.renewals.load(Ordering::Acquire), 1);
+    fixture.allow_finalization_probe(capture_id);
+    fixture.turn();
+    assert_eq!(
+        fixture.service.finalizations.load(Ordering::Acquire),
+        1 + usize::from(FINALIZATION_PROBE_LIMIT)
+    );
+    assert_eq!(fixture.service.renewals.load(Ordering::Acquire), 2);
+    assert_eq!(
+        fixture.runner.saved_finalization_recovery(&saved),
+        Some(FinalizationRecovery::Exhausted)
+    );
+    fixture.allow_finalization_probe(capture_id);
+    fixture.turn();
+    assert_eq!(fixture.service.finalizations.load(Ordering::Acquire), 4);
+    assert_eq!(fixture.service.renewals.load(Ordering::Acquire), 3);
+    assert_eq!(
+        fixture.host.spool().unwrap().entries().unwrap(),
+        vec![saved.clone()]
+    );
+
+    fixture.service.mode.store(READY, Ordering::Release);
+    fixture.allow_finalization_probe(capture_id);
+    fixture.accept_first();
+    assert_eq!(fixture.service.finalizations.load(Ordering::Acquire), 4);
+    assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn cloud_scheduler_keeps_replay_rejection_for_the_first_saved_attempt() {
+    let mut fixture = Fixture::new(FINALIZE_UNAVAILABLE, 0);
+    let saved = fixture.fail_initial_finalization();
+    assert!(saved.upload_attempt.is_none());
+    let capture_id = &saved.identity.capture_id;
+    fs::remove_file(fixture.root.join("session.jsonl")).unwrap();
+    fixture
+        .service
+        .mode
+        .store(LEGACY_STATUS_REPLAY_REJECTED, Ordering::Release);
+
+    fixture.turn();
+    assert_eq!(fixture.service.finalizations.load(Ordering::Acquire), 2);
+    let bound = fixture.host.spool().unwrap().entries().unwrap().remove(0);
+    assert!(bound.upload_attempt.is_some());
+    assert!(!bound.completion_submitted);
+    assert_eq!(bound.manifest, saved.manifest);
+    assert_eq!(bound.upload_plan, saved.upload_plan);
+    assert_eq!(
+        fixture.runner.saved_finalization_recovery(&bound),
+        Some(FinalizationRecovery::Exhausted)
+    );
+    fixture.allow_finalization_probe(capture_id);
+    let requests = fixture.service.requests.load(Ordering::Acquire);
+    fixture.turn();
+    assert_eq!(
+        fixture.service.requests.load(Ordering::Acquire),
+        requests + 1
+    );
+    assert_eq!(fixture.service.finalizations.load(Ordering::Acquire), 2);
+    assert!(fixture.published_status().retry_available);
+}
+
+#[test]
+fn cloud_scheduler_polls_acknowledged_finalization_after_a_missing_renewal() {
+    for initial in [VERIFY_PENDING, MODERN_VERIFY_PENDING] {
+        let mut fixture = Fixture::new(initial, 0);
+        let saved = fixture.submit_for_integrity();
+        let capture_id = &saved.identity.capture_id;
+        fs::remove_file(fixture.root.join("session.jsonl")).unwrap();
+        if initial == MODERN_VERIFY_PENDING {
+            fixture
+                .service
+                .mode
+                .store(STATUS_REPLAY_ACKNOWLEDGED, Ordering::Release);
+            fixture.allow_finalization_probe(capture_id);
+            fixture.turn();
+            assert_eq!(
+                fixture.runner.saved_finalization_recovery(&saved),
+                Some(FinalizationRecovery::Submitted)
+            );
+        }
+        let finalizations = fixture.service.finalizations.load(Ordering::Acquire);
+        fixture
+            .service
+            .mode
+            .store(STATUS_RENEW_MISSING, Ordering::Release);
+
+        fixture.allow_finalization_probe(capture_id);
+        let requests = fixture.service.requests.load(Ordering::Acquire);
+        fixture.turn();
+        assert_eq!(
+            fixture.service.requests.load(Ordering::Acquire),
+            requests + 2
+        );
+        assert_eq!(fixture.service.renewals.load(Ordering::Acquire), 1);
+        assert_eq!(fixture.runner.state, State::Syncing);
+        assert_eq!(fixture.published_status().automatic_recovery_count, Some(1));
+        assert_eq!(
+            fixture
+                .store
+                .cloud_sync_job(capture_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            JobState::Queued
+        );
+        assert_eq!(
+            fixture.host.spool().unwrap().entries().unwrap(),
+            vec![saved.clone()]
+        );
+
+        fixture.service.mode.store(READY, Ordering::Release);
+        fixture.allow_finalization_probe(capture_id);
+        fixture.accept_first();
+        assert_eq!(
+            fixture.service.finalizations.load(Ordering::Acquire),
+            finalizations
+        );
+        assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 1);
+    }
+}
+
+#[test]
+fn cloud_scheduler_renews_after_finalization_replays_stop() {
+    for (mode, recovery, renewed_mode, state) in [
+        (
+            STATUS_REPLAY_ACKNOWLEDGED,
+            FinalizationRecovery::Submitted,
+            STATUS_REPLAY_REPLACEMENT,
+            State::Syncing,
+        ),
+        (
+            PENDING_REPLAY_REJECTED,
+            FinalizationRecovery::Exhausted,
+            STATUS_REPLAY_REPLACEMENT_OFFLINE,
+            State::Offline,
+        ),
+    ] {
+        let mut fixture = Fixture::new(MODERN_VERIFY_PENDING, 0);
+        let saved = fixture.submit_for_integrity();
+        let capture_id = &saved.identity.capture_id;
+        fs::remove_file(fixture.root.join("session.jsonl")).unwrap();
+        fixture.restart_scheduler();
+        fixture.service.mode.store(mode, Ordering::Release);
+        fixture.turn();
+        assert_eq!(fixture.runner.finalization_replays[capture_id].1, recovery);
+        assert_eq!(fixture.service.finalizations.load(Ordering::Acquire), 2);
+
+        fixture.service.mode.store(renewed_mode, Ordering::Release);
+        fixture.allow_finalization_probe(capture_id);
+        let uploads = fixture.service.part_keys.lock().unwrap().len();
+        fixture.turn();
+        let replacement = fixture.host.spool().unwrap().entries().unwrap().remove(0);
+        assert_eq!(fixture.runner.state, state);
+        assert_eq!(replacement.state, CaptureState::Queued);
+        assert!(!replacement.completion_submitted);
+        assert_ne!(replacement.upload_attempt, saved.upload_attempt);
+        assert_eq!(replacement.progress().unwrap().confirmed_upload_bytes, 0);
+        assert_eq!(replacement.manifest, saved.manifest);
+        assert_eq!(replacement.upload_plan, saved.upload_plan);
+        assert_eq!(fixture.service.renewals.load(Ordering::Acquire), 1);
+        assert_eq!(fixture.service.finalizations.load(Ordering::Acquire), 2);
+        assert_eq!(fixture.service.part_keys.lock().unwrap().len(), uploads);
+        assert_eq!(
+            fixture.runner.saved_finalization_recovery(&replacement),
+            None
+        );
+
+        fixture.service.mode.store(READY, Ordering::Release);
+        fixture.allow_finalization_probe(capture_id);
+        fixture.accept_first();
+        assert_eq!(fixture.service.finalizations.load(Ordering::Acquire), 3);
+        assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 1);
+    }
+}
+
+#[test]
+fn cloud_scheduler_bounds_transient_finalization_replays_and_honors_retry_after() {
+    for (initial, mode, kind) in [
+        (
+            VERIFY_PENDING,
+            STATUS_REPLAY_OFFLINE,
+            upload::Failure::Offline,
+        ),
+        (
+            VERIFY_PENDING,
+            STATUS_REPLAY_CAPACITY,
+            upload::Failure::Backpressure,
+        ),
+        (
+            MODERN_VERIFY_PENDING,
+            STATUS_REPLAY_OFFLINE,
+            upload::Failure::Offline,
+        ),
+        (
+            MODERN_VERIFY_PENDING,
+            STATUS_REPLAY_CAPACITY,
+            upload::Failure::Backpressure,
+        ),
+    ] {
+        let mut fixture = Fixture::new(initial, 0);
+        let saved = fixture.submit_for_integrity();
         let id = &saved.identity.capture_id;
         assert!(saved.completion_submitted);
         fixture.runner.next_integrity_poll = None;
@@ -3719,12 +4738,536 @@ fn cloud_scheduler_missing_capture_does_not_block_a_healthy_source() {
 }
 
 #[test]
+fn cloud_scheduler_keeps_the_discovery_page_when_sqlite_cannot_save_every_selection() {
+    let mut fixture = Fixture::new(READY, 0);
+    write_source(
+        &fixture.root,
+        &fixture.project,
+        "z-last",
+        "second selected source",
+    );
+    fixture
+        .store
+        .lock()
+        .execute_batch(
+            "CREATE TRIGGER reject_last_selection BEFORE INSERT ON cloud_sync_job
+         WHEN NEW.source_id LIKE '%/z-last' BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END;",
+        )
+        .unwrap();
+    let turn = fixture.runner.turn(
+        &fixture.store,
+        &mut fixture.host,
+        &mut fixture.engine,
+        &|| true,
+        (&|| true, None),
+        &mut fixture.cache,
+    );
+    assert!(turn.is_err());
+    assert!(fixture.runner.candidates.is_empty());
+    assert!(fixture.runner.next_reconcile.is_none());
+    assert!(
+        fixture
+            .store
+            .cloud_sync_jobs("account", "personal", &fixture.service.origin)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 0);
+    fixture
+        .store
+        .lock()
+        .execute_batch("DROP TRIGGER reject_last_selection")
+        .unwrap();
+    fixture.turn();
+    let jobs = fixture
+        .store
+        .cloud_sync_jobs("account", "personal", &fixture.service.origin)
+        .unwrap();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(
+        jobs.iter()
+            .filter(|job| job.state == JobState::Selected)
+            .count(),
+        1
+    );
+    assert_eq!(fixture.host.spool().unwrap().entries().unwrap().len(), 1);
+}
+
+#[test]
+fn cloud_scheduler_rotates_a_due_one_second_refusal_with_a_ready_selection() {
+    let mut fixture = Fixture::new(SHORT_CAPACITY, 0);
+    write_source(
+        &fixture.root,
+        &fixture.project,
+        "z-ready",
+        "unrelated source",
+    );
+    let before = now();
+    fixture.turn();
+    let after = now();
+    let refused = fixture.service.reserve_identities.lock().unwrap()[0].clone();
+    let waiting = fixture
+        .store
+        .cloud_sync_job(&refused.capture_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(waiting.state, JobState::WaitingForCapacity);
+    assert!(
+        waiting
+            .reservation_retry_at
+            .is_some_and(|at| (before + 2..=after + 2).contains(&at))
+    );
+    fixture.allow_capacity_retry();
+    fixture.turn();
+    let requests = fixture.service.reserve_identities.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].source_id.ends_with("/z-ready"));
+    fixture.accept_first();
+    fixture.turn();
+    assert_eq!(
+        fixture.service.reserve_identities.lock().unwrap().last(),
+        Some(&refused)
+    );
+}
+
+#[test]
+fn cloud_scheduler_oversized_folder_binding_marks_a_gap_and_preserves_healthy_selections() {
+    let mut fixture = Fixture::new(READY, 0);
+    let mut folders = fixture.policy.projects.clone();
+    let mut nested = fixture.project.clone();
+    for _ in 0..52 {
+        nested.push("nested-folder");
+        fs::create_dir(&nested).unwrap();
+        folders.push(ProjectSelection {
+            project_path: nested.to_str().unwrap().into(),
+            ..folders[0].clone()
+        });
+    }
+    fixture.policy = fixture
+        .store
+        .save_cloud_sync_policy(
+            "account",
+            "personal",
+            &fixture.service.origin,
+            &[SourceSelection {
+                source_kind: SourceKind::ClaudeJsonl,
+                path: fixture.policy.roots[0].path.clone(),
+            }],
+            &folders,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    write_source(
+        &fixture.root,
+        &nested,
+        "oversized",
+        "synthetic oversized binding",
+    );
+    fixture.schedule_backfill();
+    let mut observed = Vec::new();
+    fixture.turn_published(&mut observed);
+    assert!(fixture.runner.discovery_blocked);
+    assert!(fixture.runner.discovery_cursor.is_none());
+    fixture.accept_first();
+    let progress = session_progress(&fixture.published_status());
+    assert_eq!(progress["scanIncomplete"], true);
+    assert_eq!(progress["uploaded"], 1);
+    let requests = fixture.service.reserve_identities.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].source_id.ends_with("/session"));
+}
+
+#[test]
+fn cloud_scheduler_marks_an_unreadable_receipt_and_uploads_the_other_selection() {
+    let mut fixture = Fixture::new(READY, 0);
+    fixture.accept_first();
+    let changed = fixture
+        .store
+        .lock()
+        .execute(
+            "UPDATE cloud_sync_source SET record_json='invalid JSON'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    write_source(
+        &fixture.root,
+        &fixture.project,
+        "second",
+        "healthy selection",
+    );
+
+    fixture.restart_scheduler();
+    fixture.schedule_backfill();
+    fixture.turn();
+    let progress = session_progress(&fixture.published_status());
+    assert_eq!(progress["scanIncomplete"], true);
+    assert!(progress["total"].is_null());
+    let requests = fixture.service.reserve_identities.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].source_id.ends_with("/second"));
+}
+
+#[test]
+fn cloud_scheduler_pause_before_spool_dispatch_preserves_the_selection() {
+    let mut fixture = Fixture::new(READY, 0);
+    let observer =
+        rusqlite::Connection::open(fixture._directory.path().join("antiburn-debug.sqlite3"))
+            .unwrap();
+    let current = || {
+        observer.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM cloud_sync_job WHERE json_extract(record_json,'$.state')='selected')",
+            [], |row| row.get(0),
+        ).unwrap()
+    };
+    fixture
+        .runner
+        .turn(
+            &fixture.store,
+            &mut fixture.host,
+            &mut fixture.engine,
+            &current,
+            (&|| true, None),
+            &mut fixture.cache,
+        )
+        .unwrap();
+    assert_eq!(fixture.runner.state, State::Paused);
+    let job = fixture
+        .store
+        .cloud_sync_jobs("account", "personal", &fixture.service.origin)
+        .unwrap()
+        .remove(0);
+    assert_eq!(job.state, JobState::Selected);
+    assert!(
+        fixture
+            .host
+            .spool()
+            .unwrap()
+            .is_absent(&job.identity)
+            .unwrap()
+    );
+    assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 0);
+    fixture.restart_scheduler();
+    fixture.accept_first();
+    assert_eq!(
+        *fixture.service.reserve_identities.lock().unwrap(),
+        vec![job.identity]
+    );
+}
+
+fn save_undispatched_reservation(fixture: &mut Fixture) -> QueueEntry {
+    fixture
+        .store
+        .lock()
+        .execute_batch(
+            "CREATE TRIGGER reject_dispatch BEFORE UPDATE ON cloud_sync_job
+         WHEN json_extract(NEW.record_json,'$.state')='pending'
+         BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END;",
+        )
+        .unwrap();
+    assert!(
+        fixture
+            .runner
+            .turn(
+                &fixture.store,
+                &mut fixture.host,
+                &mut fixture.engine,
+                &|| true,
+                (&|| true, None),
+                &mut fixture.cache
+            )
+            .is_err()
+    );
+    let saved = fixture.host.spool().unwrap().entries().unwrap().remove(0);
+    assert!(saved.can_replay_reservation());
+    assert_eq!(
+        fixture
+            .store
+            .cloud_sync_job(&saved.identity.capture_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        JobState::Selected
+    );
+    assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 0);
+    fixture
+        .store
+        .lock()
+        .execute_batch("DROP TRIGGER reject_dispatch")
+        .unwrap();
+    saved
+}
+
+#[test]
+fn cloud_scheduler_recovers_a_saved_request_after_dispatch_state_cannot_commit() {
+    let mut fixture = Fixture::new(READY, 0);
+    let saved = save_undispatched_reservation(&mut fixture);
+    fs::remove_file(fixture.root.join("session.jsonl")).unwrap();
+    fixture.restart_scheduler();
+    fixture.turn();
+    let replay = fixture.host.spool().unwrap().entries().unwrap().remove(0);
+    assert_eq!(replay.identity, saved.identity);
+    assert_eq!(replay.reservation_request, saved.reservation_request);
+    assert!(replay.reservation_id.is_some());
+    assert!(replay.manifest.is_none());
+    assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn cloud_scheduler_keeps_the_refreshed_sqlite_observation_before_reservation_dispatch() {
+    let mut fixture = Fixture::new(READY, 0);
+    let database = fixture.select_opencode(1);
+    add_parked_jobs(&fixture, 33);
+    fixture.runner.refresh_candidates(
+        &fixture.store,
+        &fixture.policy,
+        &|| true,
+        &mut fixture.cache,
+    );
+    fixture.schedule_backfill();
+    fixture.runner.next_reservation = Some(Instant::now() + Duration::from_secs(60));
+    fixture.turn();
+    let original = fixture
+        .runner
+        .candidates
+        .front()
+        .expect("discovered SQLite selection")
+        .observation
+        .clone();
+    let connection = rusqlite::Connection::open(database).unwrap();
+    let measured_message = r#"{"text":"updated before the first request"}"#;
+    connection
+        .execute(
+            "INSERT INTO session_message VALUES ('message','session-0000','user',1,?1)",
+            [measured_message],
+        )
+        .unwrap();
+
+    fixture.runner.next_reservation = None;
+    let saved = save_undispatched_reservation(&mut fixture);
+    let job = fixture
+        .store
+        .cloud_sync_job(&saved.identity.capture_id)
+        .unwrap()
+        .unwrap();
+    assert_ne!(job.observation_key, original);
+    let record = fixture
+        ._directory
+        .path()
+        .join("cloud-capture-v1")
+        .join(&saved.identity.capture_id)
+        .join("record.json");
+    let moved = fixture
+        ._directory
+        .path()
+        .join("temporarily-unavailable.json");
+    fs::rename(&record, &moved).unwrap();
+    let update_message = |message| {
+        connection
+            .execute("UPDATE session_message SET data=?1", [message])
+            .unwrap();
+    };
+    update_message(r#"{"text":"another version while the record is unreadable"}"#);
+    fixture.restart_scheduler();
+    fixture.turn();
+    assert_eq!(
+        fixture
+            .store
+            .cloud_sync_job(&job.identity.capture_id)
+            .unwrap(),
+        Some(job.clone())
+    );
+    assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 0);
+
+    fs::rename(moved, record).unwrap();
+    update_message(measured_message);
+    fixture.restart_scheduler();
+    fixture.accept_first();
+    let job_after_restart = fixture
+        .store
+        .cloud_sync_job(&saved.identity.capture_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(job_after_restart.state, JobState::Accepted);
+    assert_eq!(job_after_restart.observation_key, job.observation_key);
+}
+
+#[test]
+fn cloud_scheduler_keeps_a_saved_retry_when_initial_spool_inventory_cannot_read_it() {
+    let mut fixture = Fixture::new(RESERVE_OFFLINE, 0);
+    add_parked_jobs(&fixture, 33);
+    fixture.turn();
+    let entry = fixture.host.spool().unwrap().entries().unwrap().remove(0);
+    let capture_id = &entry.identity.capture_id;
+    let read_job = |store: &Store| store.cloud_sync_job(capture_id).unwrap().unwrap();
+    fixture
+        .store
+        .defer_cloud_sync_reservation_replay(&read_job(&fixture.store), now() - 1)
+        .unwrap();
+    let waiting = read_job(&fixture.store);
+    let record = fixture
+        ._directory
+        .path()
+        .join("cloud-capture-v1")
+        .join(capture_id)
+        .join("record.json");
+    let moved = fixture
+        ._directory
+        .path()
+        .join("temporarily-unavailable.json");
+    fs::rename(&record, &moved).unwrap();
+
+    write_source(
+        &fixture.root,
+        &fixture.project,
+        "z-ready",
+        "unrelated session",
+    );
+    fixture.service.mode.store(READY, Ordering::Release);
+    fixture.runner.saved_job_cursor = 0;
+    fixture.runner.next_reconcile = None;
+    fixture.accept_first();
+    assert_eq!(read_job(&fixture.store), waiting);
+
+    fs::rename(moved, record).unwrap();
+    fixture
+        .store
+        .defer_cloud_sync_reservation_replay(&waiting, now() - 1)
+        .unwrap();
+    fixture.accept_count(2);
+    let requests = fixture.service.reserve_identities.lock().unwrap();
+    assert!(requests.len() >= 3);
+    assert_eq!(requests[0], entry.identity);
+    assert!(requests[1].source_id.ends_with("/z-ready"));
+    assert!(
+        requests[2..]
+            .iter()
+            .all(|identity| *identity == entry.identity)
+    );
+}
+
+fn add_parked_jobs(fixture: &Fixture, count: usize) {
+    let scope = &fixture.policy.roots[0].source_scope_id;
+    for index in 0..count {
+        let parked = fixture
+            .store
+            .enqueue_cloud_sync(
+                &fixture.policy,
+                scope,
+                fixture.project.to_str().unwrap(),
+                &format!("{scope}/parked-{index}"),
+                "older observation",
+            )
+            .unwrap()
+            .unwrap();
+        fixture
+            .store
+            .set_cloud_sync_job_state(&parked, JobState::Interrupted)
+            .unwrap();
+    }
+}
+
+#[test]
+fn cloud_scheduler_reports_parked_pages_on_the_regular_tick() {
+    let mut fixture = Fixture::new(READY, 0);
+    fs::remove_file(fixture.root.join("session.jsonl")).unwrap();
+    fixture.turn();
+    fixture.published_status();
+    add_parked_jobs(&fixture, 33);
+    fixture.turn();
+    assert_ne!(fixture.runner.saved_job_cursor, 0);
+    assert!(fixture.runner.discovery_continuation_due());
+    assert!(!fixture.runner.should_report_turn(false, false));
+    assert!(fixture.runner.should_report_turn(true, false));
+    assert!(fixture.runner.should_report_turn(false, true));
+
+    fixture.runner.next_reservation = Some(Instant::now() + Duration::from_secs(60));
+    fixture.turn();
+    assert!(!fixture.runner.should_report_turn(false, false));
+}
+
+#[test]
+fn cloud_scheduler_restores_a_selected_source_while_another_source_waits_for_capacity() {
+    let mut fixture = Fixture::new(RESERVE_CAPACITY, 0);
+    let scope = &fixture.policy.roots[0].source_scope_id;
+    for index in 0..129 {
+        let parked = fixture
+            .store
+            .enqueue_cloud_sync(
+                &fixture.policy,
+                scope,
+                fixture.project.to_str().unwrap(),
+                &format!("{scope}/parked-{index}"),
+                "older observation",
+            )
+            .unwrap()
+            .unwrap();
+        fixture
+            .store
+            .set_cloud_sync_job_state(&parked, JobState::Interrupted)
+            .unwrap();
+    }
+    write_source(
+        &fixture.root,
+        &fixture.project,
+        "z-ready",
+        "unrelated session",
+    );
+    fixture.turn();
+    let jobs = fixture
+        .store
+        .cloud_sync_jobs("account", "personal", &fixture.service.origin)
+        .unwrap();
+    let waiting = jobs
+        .iter()
+        .find(|job| job.state == JobState::WaitingForCapacity)
+        .unwrap();
+    let ready = jobs
+        .iter()
+        .find(|job| job.state == JobState::Selected)
+        .unwrap();
+    assert!(waiting.reservation_retry_at.unwrap() > now() + 85);
+    fixture.restart_scheduler();
+    // Keep discovery closed so only the saved selection can start this upload.
+    fixture.runner.binding = Some((
+        fixture.policy.account_id.clone(),
+        fixture.policy.destination_id.clone(),
+        fixture.policy.resource_origin.clone(),
+        fixture.policy.revision.clone(),
+    ));
+    fixture.runner.next_reconcile = Some(Instant::now() + Duration::from_secs(60));
+    fixture.service.mode.store(READY, Ordering::Release);
+    fixture.accept_first();
+    assert_eq!(
+        fixture
+            .store
+            .cloud_sync_job(&waiting.identity.capture_id)
+            .unwrap()
+            .as_ref(),
+        Some(waiting)
+    );
+    assert_eq!(
+        fixture
+            .store
+            .cloud_sync_job(&ready.identity.capture_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        JobState::Accepted
+    );
+    assert_eq!(
+        *fixture.service.reserve_identities.lock().unwrap(),
+        vec![waiting.identity.clone(), ready.identity.clone()]
+    );
+}
+
+#[test]
 fn cloud_scheduler_local_capacity_wait_survives_restart_and_reuses_the_same_id() {
     let mut fixture = Fixture::new(READY, 0);
     fixture
         .host
         .configure_limits(Limits {
-            source_bytes: 128 * 1024 * 1024,
+            source_bytes: 256 * 1024 * 1024,
             capture_bytes: 256 * 1024 * 1024,
             queue_entries: 1,
             ..Limits::default()
@@ -3852,9 +5395,12 @@ fn cloud_scheduler_removing_an_unrelated_folder_does_not_fence_saved_bytes() {
 fn cloud_scheduler_accepted_opencode_observation_matches_captured_bytes_not_discovery() {
     let mut fixture = Fixture::new(READY, 0);
     let database = fixture.select_opencode(1);
-    fixture
-        .runner
-        .refresh_candidates(&fixture.policy, &|| true, &mut fixture.cache);
+    fixture.runner.refresh_candidates(
+        &fixture.store,
+        &fixture.policy,
+        &|| true,
+        &mut fixture.cache,
+    );
     fixture.schedule_backfill();
     fixture.runner.next_reservation = Some(Instant::now() + Duration::from_secs(60));
     let mut observed = Vec::new();
@@ -3913,8 +5459,9 @@ fn cloud_scheduler_closes_refresh_when_a_previously_uploaded_source_disappears()
     fixture.runner.next_reservation = None;
     fixture.turn();
     let identity = fixture.service.reserve_identities.lock().unwrap()[1].clone();
-    drop(connection);
-    fs::remove_file(database).unwrap();
+    connection
+        .execute("DELETE FROM session_v2 WHERE id='session-0000'", [])
+        .unwrap();
 
     for _ in 0..10 {
         fixture.runner.next_integrity_poll = None;
@@ -3936,11 +5483,12 @@ fn cloud_scheduler_closes_refresh_when_a_previously_uploaded_source_disappears()
             .as_ref()
             .unwrap()
             .needs_refresh()
+            .unwrap()
     );
     assert_eq!(
         session_progress(observed.last().unwrap()),
         serde_json::json!({
-            "uploaded": 0, "total": null, "blocked": 1, "unsupported": 0,
+            "uploaded": 0, "total": null, "found": 1, "blocked": 1, "unsupported": 0,
             "scanIncomplete": true
         })
     );
@@ -4042,22 +5590,43 @@ fn cloud_scheduler_cursor_chunked_capture_counts_after_integrity_acceptance() {
 fn cloud_scheduler_accepted_cursor_ide_observation_matches_captured_rows() {
     let mut fixture = Fixture::new(CURSOR_IDE, 0);
     let database = select_cursor_chunked_composer(&mut fixture);
-    fixture
-        .runner
-        .refresh_candidates(&fixture.policy, &|| true, &mut fixture.cache);
+    fixture.runner.refresh_candidates(
+        &fixture.store,
+        &fixture.policy,
+        &|| true,
+        &mut fixture.cache,
+    );
+    fixture.schedule_backfill();
+    fixture.runner.next_reservation = Some(Instant::now() + Duration::from_secs(60));
+    fixture.turn();
     let discovered = fixture.runner.candidates[0].observation.clone();
+    let selected = fixture
+        .store
+        .cloud_sync_jobs("account", "personal", &fixture.service.origin)
+        .unwrap()
+        .remove(0);
+    assert_eq!(selected.state, JobState::Selected);
+    assert_eq!(selected.observation_key, discovered);
     database
         .execute(
             "UPDATE cursorDiskKV SET value=?1 WHERE key='bubbleId:synthetic-chunked:z-user'",
             [r#"{"bubbleId":"z-user","type":1,"text":"changed synthetic prompt"}"#],
         )
         .unwrap();
+    fixture.runner.next_reservation = None;
     fixture.turn();
     let queued = fixture.host.spool().unwrap().entries().unwrap().remove(0);
+    assert_eq!(queued.identity, selected.identity);
     let stream = &queued.manifest.as_ref().unwrap().streams[0];
     assert_eq!(stream.stream_id, "cursor-ide-rows");
     let captured = format!("cursor-ide-native-v1:{}", stream.expanded_sha256);
     assert_ne!(captured, discovered);
+    let dispatch = fixture
+        .store
+        .cloud_sync_job(&queued.identity.capture_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(dispatch.observation_key, captured);
 
     fixture.accept_first();
     let receipt = fixture
@@ -4515,7 +6084,8 @@ fn cloud_scheduler_reservation_capacity_is_backpressure_not_a_permanent_fence() 
         .unwrap()
         .unwrap();
     assert_eq!(job.state, JobState::WaitingForCapacity);
-    assert!(fixture.runner.next_reservation.unwrap() > Instant::now());
+    assert!(job.reservation_retry_at.unwrap() > now() + 85);
+    assert!(fixture.runner.next_reservation.is_none());
     fixture.turn();
     assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 1);
     // Simulate a capacity wait saved by a build that did not pin its observation.
@@ -4557,7 +6127,7 @@ fn cloud_scheduler_reservation_capacity_is_backpressure_not_a_permanent_fence() 
 }
 
 #[test]
-fn cloud_scheduler_does_not_infer_capacity_retry_from_unknown_old_errors() {
+fn cloud_scheduler_requires_proof_before_reopening_a_source_after_reserve_failure() {
     for mode in [RESERVE_OFFLINE, UNKNOWN_CAPACITY] {
         let mut fixture = Fixture::new(mode, 0);
         fixture.turn();
@@ -4571,15 +6141,15 @@ fn cloud_scheduler_does_not_infer_capacity_retry_from_unknown_old_errors() {
                 .join("record.json"),
         )
         .unwrap();
-        assert_eq!(
-            fixture
-                .store
-                .cloud_sync_job(&entry.identity.capture_id)
-                .unwrap()
-                .unwrap()
-                .state,
-            JobState::Interrupted
-        );
+        let job = fixture
+            .store
+            .cloud_sync_job(&entry.identity.capture_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.state, JobState::WaitingForReservation);
+        if mode == UNKNOWN_CAPACITY {
+            assert!(job.reservation_retry_at.unwrap() > now() + 85);
+        }
         fixture.service.mode.store(READY, Ordering::Release);
         fixture.runner.next_reconcile = None;
         fixture.turn();
@@ -4595,6 +6165,23 @@ fn cloud_scheduler_does_not_infer_capacity_retry_from_unknown_old_errors() {
             )
             .unwrap(),
             before
+        );
+        assert!(entry.can_replay_reservation());
+        fs::remove_file(fixture.root.join("session.jsonl")).unwrap();
+        fixture
+            .store
+            .defer_cloud_sync_reservation_replay(&job, now() - 1)
+            .unwrap();
+        fixture.restart_scheduler();
+        fixture.turn();
+        let replayed = fixture.host.spool().unwrap().entries().unwrap().remove(0);
+        assert_eq!(replayed.state, CaptureState::Preparing);
+        assert_eq!(replayed.reservation_id.as_deref(), Some("reservation"));
+        assert_eq!(replayed.reservation_request, entry.reservation_request);
+        assert!(replayed.manifest.is_none());
+        assert_eq!(
+            *fixture.service.reserve_identities.lock().unwrap(),
+            vec![entry.identity.clone(), entry.identity]
         );
     }
 }
@@ -4810,8 +6397,15 @@ fn cloud_scheduler_capacity_retry_cannot_reuse_a_narrowed_policy() {
     fixture.runner.next_reconcile = None;
     fixture.turn();
     let retried = fixture.host.spool().unwrap().entries().unwrap().remove(0);
-    assert_ne!(retried.identity.capture_id, before.identity.capture_id);
-    assert_eq!(retried.identity.source_id, before.identity.source_id);
+    assert_eq!(retried.identity, before.identity);
+    assert_eq!(retried.reservation_request, before.reservation_request);
+    assert!(retried.reservation_id.is_some());
+    assert!(retried.manifest.is_none());
+    fixture.turn();
+    assert_eq!(
+        fixture.host.spool().unwrap().entries().unwrap()[0].state,
+        CaptureState::Queued
+    );
 }
 
 #[test]
@@ -4868,12 +6462,7 @@ fn cloud_scheduler_keeps_conflicted_bytes_and_recovers_without_explicit_retry() 
 
         fixture.service.mode.store(READY, Ordering::Release);
         fixture.restart_scheduler();
-        for _ in 0..8 {
-            fixture.turn();
-            if fixture.host.spool().unwrap().entries().unwrap().is_empty() {
-                break;
-            }
-        }
+        fixture.accept_first();
         assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 1);
         assert_eq!(
             fixture
@@ -5169,7 +6758,8 @@ fn terminal_history_does_not_fill_the_active_upload_queue() {
         db.execute(
             "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<16382)
              INSERT INTO cloud_sync_source
-             SELECT account_id, destination_id, source_id || '-' || i, record_json
+             SELECT account_id, destination_id, source_id || '-' || i,
+                    json_set(record_json, '$.fingerprint.source_id', source_id || '-' || i)
              FROM n CROSS JOIN cloud_sync_source WHERE source_id=?1",
             [&first.source_id],
         )
@@ -5293,7 +6883,10 @@ fn cloud_scheduler_verified_suppression_is_terminal_and_other_sources_continue()
 
 #[test]
 fn cloud_scheduler_generic_conflict_and_offline_reserve_do_not_suppress_sources() {
-    for mode in [CONFLICT, RESERVE_OFFLINE] {
+    for (mode, state) in [
+        (CONFLICT, JobState::Interrupted),
+        (RESERVE_OFFLINE, JobState::WaitingForReservation),
+    ] {
         let mut fixture = Fixture::new(mode, 0);
         fixture.turn();
         assert_eq!(
@@ -5313,7 +6906,7 @@ fn cloud_scheduler_generic_conflict_and_offline_reserve_do_not_suppress_sources(
                 .cloud_sync_jobs("account", "personal", &fixture.service.origin)
                 .unwrap()[0]
                 .state,
-            JobState::Interrupted
+            state
         );
     }
 }
@@ -5329,7 +6922,7 @@ fn cloud_scheduler_backfill_stops_when_upload_capabilities_are_unavailable() {
     assert_eq!(
         session_progress(&observed[0]),
         serde_json::json!({
-            "uploaded": 0, "total": null, "blocked": 0, "unsupported": 0,
+            "uploaded": 0, "total": null, "found": 1, "blocked": 0, "unsupported": 0,
             "scanIncomplete": true
         })
     );
@@ -5365,7 +6958,7 @@ fn cloud_scheduler_backfill_keeps_total_unknown_with_incomplete_project_evidence
     assert_eq!(
         session_progress(result),
         serde_json::json!({
-            "uploaded": 1, "total": null, "blocked": 0, "unsupported": 0,
+            "uploaded": 1, "total": null, "found": 1, "blocked": 0, "unsupported": 0,
             "scanIncomplete": true
         })
     );
@@ -5486,7 +7079,7 @@ fn cloud_scheduler_backfill_uses_healthy_paths_in_the_same_source_root() {
     assert_eq!(
         session_progress(observed.last().unwrap()),
         serde_json::json!({
-            "uploaded": 1, "total": null, "blocked": 0, "unsupported": 0,
+            "uploaded": 1, "total": null, "found": 1, "blocked": 0, "unsupported": 0,
             "scanIncomplete": true
         })
     );
@@ -5495,9 +7088,12 @@ fn cloud_scheduler_backfill_uses_healthy_paths_in_the_same_source_root() {
 #[test]
 fn cloud_scheduler_backfill_removes_a_source_that_moves_outside_consent() {
     let mut fixture = Fixture::new(READY, 0);
-    fixture
-        .runner
-        .refresh_candidates(&fixture.policy, &|| true, &mut fixture.cache);
+    fixture.runner.refresh_candidates(
+        &fixture.store,
+        &fixture.policy,
+        &|| true,
+        &mut fixture.cache,
+    );
     fixture.schedule_backfill();
     fixture.runner.next_reservation = Some(Instant::now() + Duration::from_secs(60));
     let mut observed = Vec::new();
@@ -5527,9 +7123,12 @@ fn cloud_scheduler_backfill_removes_a_source_that_moves_outside_consent() {
 #[test]
 fn cloud_scheduler_claude_append_before_pin_cannot_stamp_an_older_observation() {
     let mut fixture = Fixture::new(READY, 0);
-    fixture
-        .runner
-        .refresh_candidates(&fixture.policy, &|| true, &mut fixture.cache);
+    fixture.runner.refresh_candidates(
+        &fixture.store,
+        &fixture.policy,
+        &|| true,
+        &mut fixture.cache,
+    );
     fixture.schedule_backfill();
     fixture.runner.next_reservation = Some(Instant::now() + Duration::from_secs(60));
     let mut observed = Vec::new();
@@ -5559,11 +7158,25 @@ fn cloud_scheduler_claude_append_before_pin_cannot_stamp_an_older_observation() 
     assert_eq!(
         session_progress(observed.last().unwrap()),
         serde_json::json!({
+            "uploaded": 0, "total": null, "found": 1, "blocked": 0, "unsupported": 0,
+            "scanIncomplete": true
+        })
+    );
+
+    // Only fresh discovery can confirm that the changed file still belongs to the scan.
+    fixture.runner.next_reservation = Some(Instant::now() + Duration::from_secs(60));
+    fixture.turn_published(&mut observed);
+    assert_eq!(fixture.runner.candidates[0].observation, new);
+    assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 0);
+    assert_eq!(
+        session_progress(observed.last().unwrap()),
+        serde_json::json!({
             "uploaded": 0, "total": 1, "blocked": 0, "unsupported": 0,
             "scanIncomplete": false
         })
     );
 
+    fixture.runner.next_reservation = None;
     for _ in 0..10 {
         fixture.runner.next_integrity_poll = None;
         fixture.turn_published(&mut observed);
@@ -5576,8 +7189,11 @@ fn cloud_scheduler_claude_append_before_pin_cannot_stamp_an_older_observation() 
         .unwrap();
     assert_eq!(receipt.observation_key.as_deref(), Some(new.as_str()));
     assert_eq!(
-        serde_json::to_value(observed.last().unwrap()).unwrap()["uploadProgress"]["uploaded"],
-        1
+        session_progress(observed.last().unwrap()),
+        serde_json::json!({
+            "uploaded": 1, "total": 1, "blocked": 0, "unsupported": 0,
+            "scanIncomplete": false
+        })
     );
     fixture.runner.next_reconcile = None;
     fixture.turn();
@@ -5939,10 +7555,34 @@ fn cloud_scheduler_backfill_accounts_for_96_sources_across_pages() {
     );
 }
 
+/// Older builds did not save the reservation request or its retry deadline.
+fn make_legacy_empty_preparation(fixture: &mut Fixture) {
+    let mut entry = fixture.host.spool().unwrap().entries().unwrap().remove(0);
+    assert!(entry.can_replay_reservation());
+    entry.reservation_request = None;
+    let record = fixture
+        ._directory
+        .path()
+        .join("cloud-capture-v1")
+        .join(&entry.identity.capture_id)
+        .join("record.json");
+    fs::write(record, serde_json::to_vec(&entry).unwrap()).unwrap();
+    let job = fixture
+        .store
+        .cloud_sync_job(&entry.identity.capture_id)
+        .unwrap()
+        .unwrap();
+    fixture
+        .store
+        .set_cloud_sync_job_state(&job, JobState::Interrupted)
+        .unwrap();
+}
+
 #[test]
 fn cloud_scheduler_finishes_empty_recovery_only_after_saved_user_intent() {
     let mut fixture = Fixture::new(RESERVE_OFFLINE, 0);
     fixture.turn();
+    make_legacy_empty_preparation(&mut fixture);
     let saved = fixture.host.spool().unwrap().entries().unwrap().remove(0);
     let job = fixture
         .store
@@ -6004,7 +7644,7 @@ fn cloud_scheduler_automatic_recovery_requires_a_valid_local_recovery_entry() {
 }
 
 #[test]
-fn cloud_scheduler_explicit_retry_replaces_empty_preparing_with_new_id_and_keeps_accepted_state() {
+fn cloud_scheduler_replays_a_lost_reserve_before_checking_a_missing_source() {
     let mut fixture = Fixture::new(READY, 0);
     fixture.accept_first();
     let source_id = format!("{}/session", fixture.policy.roots[0].source_scope_id);
@@ -6026,16 +7666,31 @@ fn cloud_scheduler_explicit_retry_replaces_empty_preparing_with_new_id_and_keeps
     fixture.runner.next_reconcile = None;
     fixture.turn();
     let old = fixture.host.spool().unwrap().entries().unwrap().remove(0);
-    assert_eq!(old.state, CaptureState::Preparing);
-    assert!(old.reservation_id.is_none());
-    retry_saved_jobs(
-        &fixture.store,
-        fixture.host.spool().unwrap(),
-        &fixture.policy,
-        &|| true,
-    )
-    .unwrap();
-    assert!(fixture.host.spool().unwrap().entries().unwrap().is_empty());
+    assert!(old.can_replay_reservation());
+    let job = fixture
+        .store
+        .cloud_sync_job(&old.identity.capture_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.state, JobState::WaitingForReservation);
+    fs::remove_file(fixture.root.join("session.jsonl")).unwrap();
+    fixture.service.mode.store(READY, Ordering::Release);
+    fixture.restart_scheduler();
+    fixture.turn();
+    assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 2);
+    fixture
+        .store
+        .defer_cloud_sync_reservation_replay(&job, now() - 1)
+        .unwrap();
+    fixture.turn();
+    let replayed = fixture.host.spool().unwrap().entries().unwrap().remove(0);
+    assert_eq!(replayed.identity, old.identity);
+    assert_eq!(replayed.reservation_request, old.reservation_request);
+    assert_eq!(replayed.reservation_id.as_deref(), Some("reservation"));
+    assert!(replayed.manifest.is_none());
+    fixture.turn();
+    assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 3);
+    assert!(fixture.service.cancellations.lock().unwrap().ids.is_empty());
     assert_eq!(
         fixture
             .store
@@ -6043,23 +7698,12 @@ fn cloud_scheduler_explicit_retry_replaces_empty_preparing_with_new_id_and_keeps
             .unwrap()
             .unwrap()
             .state,
-        JobState::Abandoned
+        JobState::Interrupted
     );
     assert_eq!(
-        fixture
-            .store
-            .cloud_sync_source("account", "personal", &fixture.service.origin, &source_id)
-            .unwrap()
-            .unwrap(),
-        accepted
+        fixture.host.spool().unwrap().entries().unwrap(),
+        vec![replayed]
     );
-    fixture.service.mode.store(READY, Ordering::Release);
-    fixture.runner.next_reconcile = None;
-    fixture.turn();
-    let replacement = fixture.host.spool().unwrap().entries().unwrap().remove(0);
-    assert_ne!(replacement.identity.capture_id, old.identity.capture_id);
-    assert_eq!(replacement.identity.source_id, old.identity.source_id);
-    assert_eq!(replacement.state, CaptureState::Queued);
     assert_eq!(
         fixture
             .store
@@ -6071,9 +7715,69 @@ fn cloud_scheduler_explicit_retry_replaces_empty_preparing_with_new_id_and_keeps
 }
 
 #[test]
+fn cloud_scheduler_replays_the_saved_request_and_only_captures_an_unchanged_source() {
+    for changed in [false, true] {
+        let mut fixture = Fixture::new(RESERVE_OFFLINE, 0);
+        *fixture.service.reserve_database.lock().unwrap() =
+            Some(fixture._directory.path().join("antiburn-debug.sqlite3"));
+        fixture.turn();
+        let saved = fixture.host.spool().unwrap().entries().unwrap().remove(0);
+        let job = fixture
+            .store
+            .cloud_sync_job(&saved.identity.capture_id)
+            .unwrap()
+            .unwrap();
+        fixture
+            .store
+            .defer_cloud_sync_reservation_replay(&job, now() - 1)
+            .unwrap();
+        if changed {
+            write_source(&fixture.root, &fixture.project, "session", "new generation");
+        }
+        fixture.service.mode.store(READY, Ordering::Release);
+        fixture.restart_scheduler();
+        fixture.turn();
+        let replay = fixture.host.spool().unwrap().entries().unwrap().remove(0);
+        assert_eq!(replay.reservation_request, saved.reservation_request);
+        assert!(replay.reservation_id.is_some());
+        assert!(replay.manifest.is_none());
+        fixture.turn();
+        if changed {
+            assert_eq!(
+                fixture.host.spool().unwrap().entries().unwrap(),
+                vec![replay]
+            );
+            assert_eq!(
+                fixture
+                    .store
+                    .cloud_sync_job(&job.identity.capture_id)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                JobState::Interrupted
+            );
+            assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 2);
+        } else {
+            fixture.accept_first();
+            assert_eq!(
+                fixture
+                    .store
+                    .cloud_sync_job(&job.identity.capture_id)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                JobState::Accepted
+            );
+            assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 3);
+        }
+    }
+}
+
+#[test]
 fn cloud_scheduler_restart_finishes_an_authorized_empty_recovery_without_reusing_the_id() {
     let mut fixture = Fixture::new(RESERVE_OFFLINE, 0);
     fixture.turn();
+    make_legacy_empty_preparation(&mut fixture);
     let entry = fixture.host.spool().unwrap().entries().unwrap().remove(0);
     assert!(entry.reservation_id.is_none());
     let job = fixture
@@ -6625,7 +8329,7 @@ fn cloud_scheduler_quarantined_queued_capture_is_not_abandoned_or_replaced() {
 }
 
 #[test]
-fn cloud_scheduler_storage_failure_publishes_unknown_status_without_rereading_the_spool() {
+fn cloud_scheduler_keeps_a_damaged_capture_and_uploads_an_unrelated_source() {
     let mut fixture = Fixture::new(READY, 0);
     let mut observed = Vec::new();
     fixture.turn_published(&mut observed);
@@ -6643,37 +8347,148 @@ fn cloud_scheduler_storage_failure_publishes_unknown_status_without_rereading_th
     let record = directory.join("record.json");
     let damaged = b"synthetic unreadable capture record";
     fs::write(&record, damaged).unwrap();
+    write_source(
+        &fixture.root,
+        &fixture.project,
+        "healthy",
+        "unrelated synthetic session",
+    );
+    fixture.runner.next_reconcile = None;
     fixture.turn_published(&mut observed);
-    assert_eq!(observed.len(), 2);
-    let failure = observed.last().unwrap();
-    assert_eq!(failure.status, State::StorageUnavailable);
-    assert!(!failure.storage_known);
-    assert_eq!(failure.queued_count, healthy.queued_count);
-    assert_eq!(failure.accepted_count, healthy.accepted_count);
-    assert_eq!(
-        serde_json::to_value(&failure.progress).unwrap(),
-        serde_json::to_value(&healthy.progress).unwrap()
-    );
-    assert_eq!(
-        serde_json::to_value(failure).unwrap()["storageKnown"],
-        false
-    );
+    fixture.accept_first();
+    let status = fixture.published_status();
+    assert!(status.storage_known);
+    assert_eq!(status.accepted_count, 1);
+    assert_eq!(status.recovery_required_count, 1);
+    assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 2);
     assert_eq!(fs::read(&record).unwrap(), damaged);
     assert_eq!(saved_chunks(&directory), chunks);
 }
 
 #[test]
-fn cloud_scheduler_first_storage_failure_does_not_claim_known_zero_counters() {
-    let mut fixture = Fixture::new(READY, 0);
+fn cloud_scheduler_keeps_a_damaged_preparation_after_saved_release_intent() {
+    let mut fixture = Fixture::new(RESERVE_OFFLINE, 0);
     fixture.turn();
+    make_legacy_empty_preparation(&mut fixture);
     let entry = fixture.host.spool().unwrap().entries().unwrap().remove(0);
+    let job = fixture
+        .store
+        .cloud_sync_job(&entry.identity.capture_id)
+        .unwrap()
+        .unwrap();
+    fixture
+        .store
+        .set_cloud_sync_job_state(&job, JobState::Recovering)
+        .unwrap();
     let record = fixture
         ._directory
         .path()
         .join("cloud-capture-v1")
         .join(&entry.identity.capture_id)
         .join("record.json");
-    fs::write(&record, b"synthetic corrupt record").unwrap();
+    let damaged = b"synthetic damaged preparation";
+    fs::write(&record, damaged).unwrap();
+
+    write_source(
+        &fixture.root,
+        &fixture.project,
+        "healthy",
+        "unrelated session",
+    );
+    fixture.service.mode.store(READY, Ordering::Release);
+    fixture.restart_scheduler();
+    fixture.accept_first();
+    assert_eq!(
+        fixture
+            .store
+            .cloud_sync_job(&entry.identity.capture_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        JobState::Recovering
+    );
+    assert_eq!(fs::read(record).unwrap(), damaged);
+    assert_eq!(fixture.published_status().recovery_required_count, 1);
+    assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 2);
+}
+
+#[test]
+fn cloud_scheduler_keeps_an_uncommitted_receipt_and_accepts_another_source() {
+    let mut fixture = Fixture::new(READY, 0);
+    fixture.turn();
+    let entry = fixture.host.spool().unwrap().entries().unwrap().remove(0);
+    let directory = fixture
+        ._directory
+        .path()
+        .join("cloud-capture-v1")
+        .join(&entry.identity.capture_id);
+    let chunks = saved_chunks(&directory);
+    assert!(!chunks.is_empty());
+    fixture
+        .store
+        .lock()
+        .execute_batch(
+            "CREATE TRIGGER reject_one_receipt BEFORE UPDATE ON cloud_sync_job
+         WHEN NEW.source_id LIKE '%/session' AND json_extract(NEW.record_json,'$.state')='accepted'
+         BEGIN SELECT RAISE(ABORT,'synthetic receipt failure'); END;",
+        )
+        .unwrap();
+    for _ in 0..8 {
+        fixture.runner.next_integrity_poll = None;
+        fixture.turn();
+        if fixture.host.spool().unwrap().entries().unwrap()[0].state == CaptureState::Accepted {
+            break;
+        }
+    }
+    let receipt = fixture.host.spool().unwrap().entries().unwrap().remove(0);
+    assert_eq!(receipt.state, CaptureState::Accepted);
+    assert!(
+        fixture
+            .store
+            .cloud_sync_source(
+                "account",
+                "personal",
+                &fixture.service.origin,
+                &receipt.identity.source_id
+            )
+            .unwrap()
+            .is_none()
+    );
+    write_source(
+        &fixture.root,
+        &fixture.project,
+        "healthy",
+        "unrelated session",
+    );
+    fixture.runner.next_reconcile = None;
+    fixture.accept_first();
+    assert_eq!(
+        fixture.host.spool().unwrap().entries().unwrap(),
+        vec![receipt]
+    );
+    assert_eq!(saved_chunks(&directory), chunks);
+    fixture
+        .store
+        .lock()
+        .execute_batch("DROP TRIGGER reject_one_receipt")
+        .unwrap();
+    fixture.restart_scheduler();
+    fixture.accept_count(2);
+    assert!(!directory.exists());
+    assert_eq!(fixture.service.reserves.load(Ordering::Acquire), 2);
+}
+
+#[test]
+fn cloud_scheduler_first_storage_failure_does_not_claim_known_zero_counters() {
+    let mut fixture = Fixture::new(READY, 0);
+    fixture.turn();
+    fs::remove_file(
+        fixture
+            ._directory
+            .path()
+            .join("cloud-capture-v1/queue.lock"),
+    )
+    .unwrap();
     let mut observed = Vec::new();
     fixture.turn_published(&mut observed);
     assert_eq!(observed.len(), 1);

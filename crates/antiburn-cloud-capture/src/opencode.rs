@@ -349,6 +349,7 @@ impl AdmittedDatabase {
     }
 
     /// Open a read-only transaction with the current SQLite sidecars and a deadline.
+    /// Allow temporary sorts to spill to a private file on large sources.
     pub(crate) fn connect(&self, deadline: Instant) -> Result<Connection> {
         check_deadline(deadline)?;
         self.verify(None)?;
@@ -367,7 +368,7 @@ impl AdmittedDatabase {
                 "PRAGMA query_only=ON;
                  PRAGMA trusted_schema=OFF;
                  PRAGMA read_uncommitted=OFF;
-                 PRAGMA temp_store=MEMORY;
+                 PRAGMA temp_store=FILE;
                  PRAGMA cache_size=-2048;
                  BEGIN;",
             )
@@ -496,7 +497,8 @@ fn native_key(filename: &str, id: &str) -> Result<String> {
     ))
 }
 
-fn validate_id(id: &str) -> Result<()> {
+/// Check the native SQLite ID without changing the value used for lookup and reservation.
+pub(crate) fn validate_id(id: &str) -> Result<()> {
     if id.is_empty() || id.len() > MAX_ID_BYTES || id.chars().any(char::is_control) {
         return Err(Error::InvalidSource);
     }

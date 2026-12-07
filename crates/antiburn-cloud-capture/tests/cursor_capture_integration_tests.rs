@@ -233,6 +233,77 @@ fn ide_captures_only_exact_composer_and_bubble_rows_in_recorded_order() {
 }
 
 #[test]
+fn measured_ide_session_fits_shared_spool_and_rejects_growth_after_reserve() {
+    let (_temporary, root, project) = test_root();
+    let (workspace, _db, global) = ide(&root, &project);
+    // The independently bounded workspace proof is larger than the selected rows.
+    let mut proof = fs::read(workspace.join("workspace.json")).unwrap();
+    proof.resize(128 * 1024, b' ');
+    fs::write(workspace.join("workspace.json"), proof).unwrap();
+    let limits = Limits {
+        source_bytes: 1_000_000_000 - METADATA_BYTES,
+        capture_bytes: 1_000_000_000,
+        spool_bytes: 3 * 1024 * 1024,
+        ..Limits::default()
+    };
+    let selection = ProjectSelection::new(vec![project]).unwrap();
+    let candidate = reopen_cursor_ide(&workspace, "synthetic-main", &limits).unwrap();
+    let mut admitted = selection
+        .admit_with_limits(&candidate, &limits)
+        .unwrap()
+        .unwrap();
+    let (digest, measured) = admitted.measure_sqlite_export(&limits, None).unwrap();
+    assert!(measured < 128 * 1024);
+    let mut spool = Spool::open(&root.join("spool"), limits).unwrap();
+    let grow = || {
+        global
+            .execute(
+                "UPDATE cursorDiskKV SET value=zeroblob(131072)
+            WHERE key='bubbleId:synthetic-main:a-assistant'",
+                [],
+            )
+            .unwrap();
+    };
+    let original = identity(&admitted);
+    let saved = spool
+        .capture(
+            original.clone(),
+            &admitted,
+            Default::default(),
+            &mut Reserve::default(),
+        )
+        .unwrap();
+    let native = &saved.manifest.as_ref().unwrap().streams[0];
+    assert_eq!(native.expanded_bytes, measured);
+    assert_eq!(native.expanded_sha256, digest);
+    let other = CaptureIdentity {
+        capture_id: "other-capture".into(),
+        destination_id: "other-workspace".into(),
+        ..original
+    };
+    let mut transport = Reserve {
+        before_reply: Some(&grow),
+        ..Reserve::default()
+    };
+    assert!(matches!(
+        spool.capture(other.clone(), &admitted, Default::default(), &mut transport),
+        Err(Error::Limit)
+    ));
+    assert_eq!(transport.calls, 1);
+    let entries = spool.entries().unwrap();
+    assert!(entries.contains(&saved));
+    let preparation = entries
+        .iter()
+        .find(|entry| entry.identity == other)
+        .unwrap();
+    assert_eq!(
+        preparation.reservation_id.as_deref(),
+        Some("synthetic-reservation")
+    );
+    assert!(spool.is_empty_preparation(preparation).unwrap());
+}
+
+#[test]
 fn ide_rejects_unowned_or_missing_bubbles_and_workspace_changes() {
     let (_temporary, root, project) = test_root();
     let (workspace, _db, global) = ide(&root, &project);

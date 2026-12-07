@@ -59,10 +59,12 @@ fn fixture() -> (tempfile::TempDir, Policy, PathBuf, PathBuf) {
 
 #[test]
 fn cloud_scheduler_pages_wait_for_queue_drain_and_use_current_recorded_cwds() {
-    let (_directory, policy, _project, outside) = fixture();
+    let (directory, policy, _project, outside) = fixture();
+    let store = Store::open(directory.path()).unwrap();
+    store.initialize_cloud_setup().unwrap();
     let mut runner = Runner::default();
     let mut cache = super::super::projects::Cache::default();
-    runner.refresh_candidates(&policy, &|| true, &mut cache);
+    runner.refresh_candidates(&store, &policy, &|| true, &mut cache);
     let first_count = runner.candidates.len();
     assert!((1..=512).contains(&first_count));
     let cursor = runner.discovery_cursor.clone().unwrap();
@@ -74,7 +76,7 @@ fn cloud_scheduler_pages_wait_for_queue_drain_and_use_current_recorded_cwds() {
             .map(|selection| selection.candidate.native_session_id())
     );
     runner.next_reconcile = None;
-    runner.refresh_candidates(&policy, &|| true, &mut cache);
+    runner.refresh_candidates(&store, &policy, &|| true, &mut cache);
     assert_eq!(runner.discovery_cursor.as_ref(), Some(&cursor));
     assert_eq!(runner.candidates.len(), first_count);
     let connection = rusqlite::Connection::open(&policy.roots[0].path).unwrap();
@@ -97,7 +99,7 @@ fn cloud_scheduler_pages_wait_for_queue_drain_and_use_current_recorded_cwds() {
             break;
         };
         assert!(!matches!(
-            runner.refresh_candidates(&policy, &|| true, &mut cache),
+            runner.refresh_candidates(&store, &policy, &|| true, &mut cache),
             DiscoveryRefresh::Unchanged
         ));
         assert_ne!(runner.discovery_cursor.as_ref(), Some(&cursor));
@@ -110,14 +112,104 @@ fn cloud_scheduler_pages_wait_for_queue_drain_and_use_current_recorded_cwds() {
             .collect::<Vec<_>>()
     );
     assert!(runner.next_reconcile.unwrap() > Instant::now());
-    runner.refresh_candidates(&policy, &|| true, &mut cache);
+    runner.refresh_candidates(&store, &policy, &|| true, &mut cache);
     assert!(runner.candidates.is_empty());
     runner.next_reconcile = None;
-    runner.refresh_candidates(&policy, &|| true, &mut cache);
+    runner.refresh_candidates(&store, &policy, &|| true, &mut cache);
     assert_eq!(
         runner.candidates[0].candidate.native_session_id(),
         "session-0000"
     );
+}
+
+#[test]
+fn cloud_scheduler_leaves_unchecked_sources_pending_across_discovery_pages() {
+    use crate::store::cloud_capture::sync::progress::{Observation, Scan};
+
+    let (directory, mut policy, project, outside) = fixture();
+    rusqlite::Connection::open(&policy.roots[0].path)
+        .unwrap()
+        .execute(
+            "UPDATE session_v2 SET directory=?1",
+            [outside.to_str().unwrap()],
+        )
+        .unwrap();
+    let codex_home = project.parent().unwrap().join("codex");
+    let codex_root = codex_home.join("sessions");
+    fs::create_dir_all(&codex_root).unwrap();
+    let state = codex_home.join("state_5.sqlite");
+    fs::write(&state, "unreadable SQLite fixture").unwrap();
+    let path = codex_root.to_str().unwrap().to_owned();
+    policy.roots.insert(
+        0,
+        RootScope {
+            path: path.clone(),
+            source_scope_id: "codex-scope".into(),
+            source_kind: SourceKind::CodexJsonl,
+        },
+    );
+    policy.projects.push(ProjectSelection {
+        source_kind: SourceKind::CodexJsonl,
+        source_path: path,
+        project_path: project.to_str().unwrap().into(),
+    });
+    let store = Store::open(directory.path()).unwrap();
+    store.initialize_cloud_setup().unwrap();
+    let mut runner = Runner::default();
+    runner
+        .schedule_backfill(&store, &policy, "grant", &[])
+        .unwrap();
+    let scan = Scan::saved(&store, &policy, "grant").unwrap().remove(0);
+    let source_id = "codex-scope/codex/synthetic-session";
+    scan.observe(
+        &store,
+        &policy,
+        std::iter::once(Observation {
+            source_id,
+            version: "saved-version",
+            folder_id: None,
+        }),
+        false,
+    )
+    .unwrap();
+    assert!(scan.refresh(&store, source_id).unwrap());
+    let read_source_problem = || {
+        store
+            .lock()
+            .query_row(
+                "SELECT problem FROM cloud_upload_scan_source WHERE source_id = ?1",
+                [source_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .unwrap()
+    };
+    let mut cache = super::super::projects::Cache::default();
+    runner.refresh_candidates(&store, &policy, &|| true, &mut cache);
+    assert!(runner.discovery_blocked);
+    assert!(runner.discovery_cursor.is_some());
+    for _ in 0..4 {
+        if runner.discovery_cursor.is_none() {
+            break;
+        }
+        runner.refresh_candidates(&store, &policy, &|| true, &mut cache);
+    }
+    assert!(runner.discovery_cursor.is_none());
+    assert!(scan.needs_refresh(&store).unwrap());
+    assert!(!scan.has_active_refresh(&store).unwrap());
+    assert_eq!(read_source_problem(), None);
+
+    fs::remove_file(state).unwrap();
+    runner.next_reconcile = None;
+    for _ in 0..5 {
+        runner.refresh_candidates(&store, &policy, &|| true, &mut cache);
+        if runner.discovery_cursor.is_none() {
+            break;
+        }
+    }
+    assert!(!runner.discovery_blocked);
+    assert!(runner.discovery_cursor.is_none());
+    assert!(!scan.needs_refresh(&store).unwrap());
+    assert_eq!(read_source_problem().as_deref(), Some("not_found"));
 }
 
 #[test]
@@ -253,27 +345,33 @@ fn cloud_scheduler_routes_cursor_composer_pages_and_tracks_only_owned_rows() {
 
 #[test]
 fn cloud_scheduler_backfill_starts_over_and_retains_its_own_page_position() {
-    let (_directory, policy, _, _) = fixture();
+    let (directory, policy, _, _) = fixture();
+    let store = Store::open(directory.path()).unwrap();
+    store.initialize_cloud_setup().unwrap();
     let mut runner = Runner::default();
     let mut cache = super::super::projects::Cache::default();
-    runner.refresh_candidates(&policy, &|| true, &mut cache);
+    runner.refresh_candidates(&store, &policy, &|| true, &mut cache);
     let first_cursor = runner.discovery_cursor.clone().unwrap();
     runner.candidates.clear();
-    runner.refresh_candidates(&policy, &|| true, &mut cache);
+    runner.refresh_candidates(&store, &policy, &|| true, &mut cache);
     let second_cursor = runner.discovery_cursor.as_ref().unwrap();
     assert!(second_cursor.after > first_cursor.after);
 
-    runner.schedule_backfill(&policy, "test-grant");
+    runner
+        .schedule_backfill(&store, &policy, "test-grant", &[])
+        .unwrap();
     let mut scanned = 0;
     loop {
         assert!(!matches!(
-            runner.refresh_candidates(&policy, &|| true, &mut cache),
+            runner.refresh_candidates(&store, &policy, &|| true, &mut cache),
             DiscoveryRefresh::Unchanged
         ));
         assert!(runner.backfill_page);
         assert!(!runner.candidates.is_empty());
         let cursor = runner.discovery_cursor.clone();
-        runner.schedule_backfill(&policy, "test-grant");
+        runner
+            .schedule_backfill(&store, &policy, "test-grant", &[])
+            .unwrap();
         assert_eq!(runner.discovery_cursor, cursor);
         for selection in runner.candidates.drain(..) {
             assert_eq!(
@@ -287,10 +385,20 @@ fn cloud_scheduler_backfill_starts_over_and_retains_its_own_page_position() {
         }
     }
     assert_eq!(scanned, 1025);
-    runner.refresh_candidates(&policy, &|| true, &mut cache);
+    runner.refresh_candidates(&store, &policy, &|| true, &mut cache);
     assert!(!runner.backfill_page);
     assert!(runner.backfill_revision.is_none());
     assert!(runner.candidates.is_empty());
+
+    drop(runner);
+    drop(store);
+    let store = Store::open(directory.path()).unwrap();
+    let scans =
+        crate::store::cloud_capture::sync::progress::Scan::saved(&store, &policy, "test-grant")
+            .unwrap();
+    let scan = scans.iter().find(|scan| !scan.background).unwrap();
+    assert!(scan.finished);
+    assert_eq!(scan.counts(&store).unwrap().found, scanned);
 }
 
 #[test]
@@ -469,15 +577,17 @@ fn cloud_scheduler_pause_before_content_observation_stops_discovery() {
 
 #[test]
 fn cloud_scheduler_page_cursors_reset_for_each_authority_and_policy_binding() {
-    let (_directory, policy, _project, _outside) = fixture();
+    let (directory, policy, _project, _outside) = fixture();
+    let store = Store::open(directory.path()).unwrap();
+    store.initialize_cloud_setup().unwrap();
     let mut runner = Runner::default();
     let mut cache = super::super::projects::Cache::default();
     for changed in 0..4 {
-        runner.refresh_candidates(&policy, &|| true, &mut cache);
+        runner.refresh_candidates(&store, &policy, &|| true, &mut cache);
         runner.candidates.clear();
-        runner.refresh_candidates(&policy, &|| true, &mut cache);
+        runner.refresh_candidates(&store, &policy, &|| true, &mut cache);
         let cursor = runner.discovery_cursor.clone();
-        runner.refresh_candidates(&policy, &|| false, &mut cache);
+        runner.refresh_candidates(&store, &policy, &|| false, &mut cache);
         assert_eq!(runner.discovery_cursor, cursor);
         let mut next = policy.clone();
         match changed {
@@ -486,7 +596,7 @@ fn cloud_scheduler_page_cursors_reset_for_each_authority_and_policy_binding() {
             2 => next.resource_origin = Some("https://other.example".into()),
             _ => next.revision = "another-revision".into(),
         }
-        runner.refresh_candidates(&next, &|| true, &mut cache);
+        runner.refresh_candidates(&store, &next, &|| true, &mut cache);
         assert_eq!(
             runner
                 .candidates

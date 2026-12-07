@@ -1,4 +1,31 @@
 use super::*;
+use crate::store::cloud_capture::sync::progress::Scan;
+
+#[test]
+fn cloud_scheduler_keeps_the_explicit_scan_open_during_a_route_retry() {
+    for mode in [CAPS_DENIED, PART_DENIED] {
+        let mut fixture = Fixture::new(mode, 0);
+        fixture.schedule_backfill();
+        let grant = fixture.engine.session().unwrap().grant_id.clone();
+
+        let mut observed = Vec::new();
+        fixture.turn_published(&mut observed);
+        fixture.turn_published(&mut observed);
+        let denied = observed.last().unwrap();
+        assert_eq!(denied.status, State::RouteDenied);
+        assert!(!denied.backfill_in_progress);
+        assert!(!denied.full_sync_in_progress);
+        assert!(!denied.background_sync_in_progress);
+        assert!(fixture.runner.route_denied_until.is_some());
+        assert!(fixture.runner.full_sync_pending);
+
+        let scan = Scan::saved(&fixture.store, &fixture.policy, &grant)
+            .unwrap()
+            .remove(0);
+        assert_eq!(scan.finished, mode == PART_DENIED);
+        assert!(!scan.settled);
+    }
+}
 
 #[test]
 fn cloud_scheduler_offline_transfer_retry_stays_active_but_offline_account_does_not() {

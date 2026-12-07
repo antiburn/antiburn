@@ -524,6 +524,9 @@ fn accepted(job: &Job) -> QueueEntry {
         identity: job.identity.clone(),
         state: CaptureState::Accepted,
         reservation_id: Some("reservation".into()),
+        reservation_request: None,
+        upload_attempt: None,
+        attempt_retired: false,
         manifest: Some(manifest),
         upload_plan: None,
         server_status: Some(status),
@@ -791,7 +794,7 @@ fn cloud_source_upgrade_keeps_the_legacy_receipt_and_deletion_marker() {
 }
 
 #[test]
-fn cloud_only_jobs_with_a_known_issuer_hold_active_queue_slots() {
+fn cloud_parked_jobs_only_hold_their_own_source() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open_in_memory(directory.path()).unwrap();
     store.initialize_cloud_setup().unwrap();
@@ -807,11 +810,36 @@ fn cloud_only_jobs_with_a_known_issuer_hold_active_queue_slots() {
         )
     };
     let mut known = None;
-    for index in 0..MAX_ACTIVE_JOBS {
+    for index in 0..129 {
         known = enqueue(&old, index).unwrap();
         assert!(known.is_some());
+        store
+            .set_cloud_sync_job_state(known.as_ref().unwrap(), JobState::Interrupted)
+            .unwrap();
     }
-    let known = known.unwrap();
+    let known = store
+        .cloud_sync_job(&known.unwrap().identity.capture_id)
+        .unwrap()
+        .unwrap();
+    let mut cursor = 0;
+    let turn = store
+        .cloud_sync_jobs_for_turn(&old, &[&known.identity.capture_id], &[], &mut cursor)
+        .unwrap();
+    assert!(turn.len() < 129);
+    assert!(turn.contains(&known));
+    assert!(cursor > 0);
+    let mut cursor = 0;
+    let first = store
+        .cloud_sync_jobs_for_turn(&old, &[], &[], &mut cursor)
+        .unwrap();
+    let next = store
+        .cloud_sync_jobs_for_turn(&old, &[], &[], &mut cursor)
+        .unwrap();
+    assert!(!first.is_empty() && !next.is_empty());
+    assert!(
+        next.iter()
+            .all(|job| !first.iter().any(|earlier| job.identity == earlier.identity))
+    );
     let (roots, projects) = selections();
     let current = store
         .save_cloud_sync_policy_for_grant(
@@ -828,27 +856,101 @@ fn cloud_only_jobs_with_a_known_issuer_hold_active_queue_slots() {
         )
         .unwrap();
     assert!(!known.allowed(&current));
-    assert_eq!(
-        enqueue(&current, MAX_ACTIVE_JOBS).unwrap_err().to_string(),
-        "Cloud queue is full"
-    );
+    let unrelated = enqueue(&current, 130).unwrap().unwrap();
     store
         .lock()
         .execute(
             "UPDATE cloud_sync_job SET record_json=json_remove(record_json, '$.issuer_origin')
-         WHERE capture_id<>?1",
-            [&known.identity.capture_id],
+         WHERE capture_id NOT IN (?1,?2)",
+            [&known.identity.capture_id, &unrelated.identity.capture_id],
         )
         .unwrap();
 
-    assert!(enqueue(&current, MAX_ACTIVE_JOBS - 1).unwrap().is_none());
+    assert!(enqueue(&current, 128).unwrap().is_none());
     let fresh = enqueue(&current, 0).unwrap().unwrap();
-    let unrelated = enqueue(&current, MAX_ACTIVE_JOBS).unwrap().unwrap();
     assert_eq!(
         store
             .cloud_sync_jobs("account", "personal", ORIGIN)
             .unwrap(),
-        vec![known, fresh, unrelated]
+        vec![known, unrelated, fresh]
+    );
+}
+
+#[test]
+fn cloud_discovery_page_commits_healthy_selections_around_an_unreadable_receipt() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory(directory.path()).unwrap();
+    store.initialize_cloud_setup().unwrap();
+    let policy = policy(&store);
+    let scope = &policy.roots[0].source_scope_id;
+    let source = |name: &str| format!("{scope}/{name}");
+    let send = |sources: &[String]| {
+        store.save_cloud_sync_selections(
+            &policy,
+            sources.iter().map(|source_id| SelectedSource {
+                source_scope_id: scope,
+                source_id,
+                project_path: "/Example/project",
+                observation_key: "example-version",
+                repository_origin: None,
+                recorded_project_paths: None,
+            }),
+            &|| true,
+            &|_| true,
+        )
+    };
+    let receipt = accepted(&job(&store, &policy));
+    store.accept_cloud_sync(&receipt).unwrap();
+    let unreadable = source("unreadable");
+    store
+        .lock()
+        .execute(
+            "INSERT INTO cloud_sync_source VALUES ('account','personal',?1,'invalid JSON')",
+            [&unreadable],
+        )
+        .unwrap();
+
+    let page = send(&[source("first"), unreadable.clone(), source("last")]).unwrap();
+    assert_eq!(page.invalid_receipts, [unreadable.clone()].into());
+    assert_eq!(
+        page.jobs
+            .iter()
+            .map(|job| job.identity.source_id.clone())
+            .collect::<Vec<_>>(),
+        [source("first"), source("last")]
+    );
+    assert_eq!(
+        store
+            .cloud_sync_jobs("account", "personal", ORIGIN)
+            .unwrap(),
+        page.jobs
+    );
+    assert!(
+        store
+            .cloud_sync_source("account", "personal", ORIGIN, &unreadable)
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .cloud_sync_outcome_counts("account", "personal", ORIGIN)
+            .unwrap(),
+        (1, 0)
+    );
+
+    store
+        .lock()
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_job_insert BEFORE INSERT ON cloud_sync_job
+             WHEN NEW.source_id LIKE '%/write-failure'
+             BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END;",
+        )
+        .unwrap();
+    assert!(send(&[source("another"), source("write-failure")]).is_err());
+    assert_eq!(
+        store
+            .cloud_sync_jobs("account", "personal", ORIGIN)
+            .unwrap(),
+        page.jobs
     );
 }
 
@@ -1416,6 +1518,61 @@ fn cloud_accepted_fingerprint_and_terminal_job_commit_together_and_survive_resta
 }
 
 #[test]
+fn cloud_acceptance_rechecks_an_old_receipt_after_a_newer_source_version_uploads() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    store.initialize_cloud_setup().unwrap();
+    let policy = policy(&store);
+    let first = job(&store, &policy);
+    let old = accepted(&first);
+    store.accept_cloud_sync(&old).unwrap();
+
+    let next = store
+        .enqueue_cloud_sync(
+            &policy,
+            &first.source_scope_id,
+            &first.project_path,
+            &first.identity.source_id,
+            "observation-two",
+        )
+        .unwrap()
+        .unwrap();
+    let mut new = accepted(&next);
+    let manifest = new.manifest.as_mut().unwrap();
+    manifest.source_fingerprint = "c".repeat(64);
+    new.server_status.as_mut().unwrap().manifest_sha256 = manifest.sha256().unwrap();
+    store.accept_cloud_sync(&new).unwrap();
+    drop(store);
+
+    let store = Store::open(directory.path()).unwrap();
+    let mut changed = old.clone();
+    let manifest = changed.manifest.as_mut().unwrap();
+    manifest.source_fingerprint = "d".repeat(64);
+    changed.server_status.as_mut().unwrap().manifest_sha256 = manifest.sha256().unwrap();
+    assert!(store.accept_cloud_sync(&changed).is_err());
+    store.accept_cloud_sync(&old).unwrap();
+    // A terminal job from an older release still binds the full capture identity.
+    store.lock().execute(
+        "UPDATE cloud_sync_job SET record_json=json_remove(record_json,'$.accepted_manifest_sha256') WHERE capture_id=?1",
+        [&first.identity.capture_id],
+    ).unwrap();
+    store.accept_cloud_sync(&old).unwrap();
+    let source = store
+        .cloud_sync_source("account", "personal", ORIGIN, &first.identity.source_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(source.observation_key.as_deref(), Some("observation-two"));
+    assert_eq!(source.fingerprint, new.accepted_source_fingerprint());
+    assert_eq!(
+        store
+            .cloud_sync_outcome_counts("account", "personal", ORIGIN)
+            .unwrap()
+            .0,
+        1
+    );
+}
+
+#[test]
 fn cloud_service_suppression_survives_restart_policy_replacement_and_source_changes() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open(directory.path()).unwrap();
@@ -1616,7 +1773,8 @@ fn cloud_saved_job_scope_mismatch_fails_without_rewriting_records() {
     assert!(
         store
             .cloud_sync_jobs("account", "personal", ORIGIN)
-            .is_err()
+            .unwrap()
+            .is_empty()
     );
     assert!(store.accept_cloud_sync(&accepted(&job)).is_err());
     let saved: String = store
