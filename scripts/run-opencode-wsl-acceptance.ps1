@@ -33,15 +33,15 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get -o Acquire::Retries=2 -o APT::Update::Error-Mode=any update
 apt-get install --yes --no-install-recommends ca-certificates=20240203
 cat > /etc/apt/sources.list <<'SOURCES'
-deb https://archive.ubuntu.com/ubuntu noble main
-deb https://archive.ubuntu.com/ubuntu noble-updates main
-deb https://security.ubuntu.com/ubuntu noble-security main
+deb https://archive.ubuntu.com/ubuntu noble main universe
+deb https://archive.ubuntu.com/ubuntu noble-updates main universe
+deb https://security.ubuntu.com/ubuntu noble-security main universe
 SOURCES
 apt-get -o Acquire::Retries=2 -o APT::Update::Error-Mode=any update
-apt-get -o Acquire::Retries=2 install --yes --no-install-recommends curl python3
+apt-get -o Acquire::Retries=2 install --yes --no-install-recommends curl nodejs
 useradd --create-home --shell /bin/sh antiburn
 printf '[user]\ndefault=antiburn\n' > /etc/wsl.conf
-dpkg-query --show ca-certificates curl python3
+dpkg-query --show ca-certificates curl nodejs
 '@
     $start = [System.Diagnostics.ProcessStartInfo]::new('wsl.exe')
     foreach ($argument in @('--distribution', $name, '--user', 'root', '--exec', 'sh', '-eu')) {

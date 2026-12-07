@@ -14,6 +14,11 @@ Keep maintained product and contributor documentation in the repository,
 including design-system rules, coverage documents, runbooks, and reusable
 agent skills.
 
+Write scripts under `scripts/`, including application `scripts/` directories,
+in Bash, PowerShell, or JavaScript. Swift is also allowed for macOS work.
+Keep Python out of these scripts, including inline snippets. Put temporary
+Python scripts in `.agent-artifacts/scratch/`.
+
 Keep `docs/` current rather than recording delivery status. Use stable guide
 filenames without suffixes such as `-v1`; document format versions inside the
 contract. Do not link delivery plans or local run evidence from maintained docs.

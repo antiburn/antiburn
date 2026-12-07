@@ -243,7 +243,9 @@ To erase a local Desktop profile on macOS or Linux, note its path in
 **Settings → About → Data folder** if Desktop is open. Quit both Desktop
 profiles and stop any running `antiburn` CLI commands. Both apps and the CLI
 share a process name. Keep them closed until the script finishes. Run one of
-these commands from the checkout:
+these commands from the checkout in a terminal with Node.js 22 or later on
+`PATH`. On macOS, the reset also needs Swift from the Xcode Command Line Tools.
+On Linux, it needs `pgrep`, `lsof`, and `gdbus` on `PATH`.
 
 | Command                                      | Profile to erase |
 | -------------------------------------------- | ---------------- |
@@ -264,8 +266,17 @@ data alone. The separate login registration stays in place, including
 in the installed app before quitting.
 
 Use a real directory for `HOME`. Its parent can use a symbolic link, such as
-`/home` on some Linux systems. The script rejects symbolic links in the paths
-from that directory to the selected storage targets.
+`/home` on some Linux systems. The resolved `HOME` path must use valid UTF-8.
+The script rejects symbolic links in the paths from that directory to the
+selected storage targets.
+
+On Linux, `HOME`, XDG paths, and provider path overrides must use valid UTF-8.
+The script checks their original bytes in `/proc/self/environ` before it
+prompts. Keep Desktop storage separate from provider storage. Do not use a bind
+mount of a provider folder for Desktop storage.
+
+Pause tools that move or remount Desktop folders until the reset finishes. The
+script checks for changes but cannot prevent them during removal.
 
 On macOS, unlock the default user keychain if prompted. The script names the
 legacy cookie file if macOS privacy settings block access to it. On Linux,
