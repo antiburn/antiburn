@@ -777,9 +777,20 @@ fn a_returned_source_requeues_with_an_unchanged_fingerprint() {
     let mut returned = session("returned-source", 1_000);
     returned.source_fingerprint = Some(record.source_fingerprint);
 
-    store
-        .upsert_sessions(&[returned], &crate::agents::evidence_cohort())
+    let guard = store
+        .begin_session_write(&returned.key, &returned.source_label)
         .unwrap();
+    assert!(matches!(
+        store
+            .upsert_discovered_session_if_current(
+                &guard,
+                &returned,
+                &crate::agents::evidence_cohort(),
+                true,
+            )
+            .unwrap(),
+        SessionCommitOutcome::Upserted(_)
+    ));
 
     let evidence = store.evidence(&claim.key).unwrap().unwrap();
     assert_eq!(
@@ -915,7 +926,7 @@ fn a_stale_generation_rejects_a_session_evidence_lease_renewal() {
         .unwrap();
     let before = store.evidence(&record.key).unwrap().unwrap();
 
-    assert!(!store.renew_evidence_lease(&claim, 110, 60).unwrap());
+    assert!(!store.renew_evidence_lease(&claim, || 110, 60).unwrap());
     assert_eq!(store.evidence(&record.key).unwrap().unwrap(), before);
 }
 

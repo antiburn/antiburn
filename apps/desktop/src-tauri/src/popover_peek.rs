@@ -157,7 +157,13 @@ pub async fn show_popover_peek(
         }),
         None => None,
     };
+    let completion = crate::onboarding_window::completion_revision(window.app_handle());
     crate::main_window::on_main_value(window.app_handle(), move |app| {
+        if !crate::onboarding_window::is_completed(app)
+            || crate::onboarding_window::completion_revision(app) != completion
+        {
+            return Err("Finish setup to open the preview.".to_owned());
+        }
         app.state::<PopoverPeekManager>()
             .request_with_presentation(app, target, anchor, presentation)
             .map_err(|error| error.to_string())

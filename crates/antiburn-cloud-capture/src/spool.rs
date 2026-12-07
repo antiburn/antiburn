@@ -18,16 +18,37 @@ use std::io::{Read, Seek};
 use std::path::Path;
 
 const MAX_DIRECTORY_FILES: usize = 132;
+const LEGACY_CODEX_EXCLUSIONS: &str = ".codex-excluded";
 
-/// Retain Claude pins across reservation; SQLite payload opens only afterward.
+/// Match the job's observation to the same descriptors used for capture.
+fn verify_file_generation(expected: Option<&str>, pins: &[Metadata]) -> Result<()> {
+    if let Some(expected) = expected
+        && file_generation_key(pins)? != expected
+    {
+        return Err(Error::FileGenerationChanged);
+    }
+    Ok(())
+}
+
+/// Retain file pins across reservation; SQLite payload opens only afterward.
 enum PreparedSource<'a> {
     Claude {
         source: &'a ClaudeSource,
         files: Vec<File>,
         pinned: Vec<Metadata>,
     },
+    HeaderFile {
+        file: File,
+        pinned: Metadata,
+    },
     #[cfg(unix)]
     OpenCode(&'a crate::opencode::OpenCodeSource),
+    #[cfg(unix)]
+    Cursor {
+        source: &'a crate::cursor::CursorSource,
+        selection: &'a ProjectSelection,
+        pin: Option<crate::cursor::CursorPin>,
+    },
 }
 
 /// Private saved bodies and durable queue records owned by one executor.
@@ -95,9 +116,10 @@ impl Spool {
     }
 
     /// The host must obtain consent and bind this source to the destination
-    /// before calling. This full capture reads no native content until reserve
+    /// before calling. A policy-bearing Codex capture reads its bounded first
+    /// header before reserve. Capture saves native payload only after reserve
     /// succeeds. Separately authorized local project-evidence scans can read
-    /// bounded transcript content before capture; they never upload it.
+    /// bounded transcript content before capture. Those scans upload no content.
     ///
     /// Use a scoped candidate and a fresh, globally unique capture ID. Repeating
     /// an existing identity returns its saved entry without reading new source
@@ -168,11 +190,7 @@ impl Spool {
         }
         if entry.state != CaptureState::Preparing
             || entry.reservation_id.is_some()
-            || entry.manifest.is_some()
-            || entry.upload_plan.is_some()
-            || entry.server_status.is_some()
-            || entry.completion_submitted
-            || directory.names(2)? != ["record.json"]
+            || !Self::preparation_is_empty(&entry, &directory)?
         {
             return Err(Error::InterruptedCapture);
         }
@@ -219,6 +237,7 @@ impl Spool {
                         .ok_or(Error::Limit)?;
                     pinned.push(metadata);
                 }
+                verify_file_generation(transport.expected_file_generation(), &pinned)?;
                 let count = files.len();
                 (
                     PreparedSource::Claude {
@@ -230,12 +249,58 @@ impl Spool {
                     count,
                 )
             }
+            CandidateSource::Codex(source, _) | CandidateSource::Pi(source) => {
+                let (mut file, pinned) = source.pin(&self.limits)?;
+                verify_file_generation(
+                    transport.expected_file_generation(),
+                    std::slice::from_ref(&pinned),
+                )?;
+                if let CandidateSource::Codex(_, Some(policy)) = &candidate.source {
+                    crate::codex::read_header(
+                        &mut file,
+                        candidate.native_session_id(),
+                        Some(*policy),
+                    )?;
+                    if !same_source(&pinned, &file.metadata()?) {
+                        return Err(Error::FileGenerationChanged);
+                    }
+                    file.rewind()?;
+                }
+                let size = pinned.len();
+                (PreparedSource::HeaderFile { file, pinned }, size, 1)
+            }
             #[cfg(unix)]
             CandidateSource::OpenCode(source) => (
                 PreparedSource::OpenCode(source),
                 self.limits.source_bytes,
                 1,
             ),
+            #[cfg(unix)]
+            CandidateSource::Cursor(source) => {
+                let selection = candidate
+                    .project_selection
+                    .as_ref()
+                    .ok_or(Error::InvalidSource)?;
+                let pin = source.pin(&self.limits)?;
+                if let Some(pin) = &pin {
+                    verify_file_generation(
+                        transport.expected_file_generation(),
+                        std::slice::from_ref(pin.metadata()),
+                    )?;
+                }
+                let bytes = pin
+                    .as_ref()
+                    .map_or(self.limits.source_bytes, crate::cursor::CursorPin::len);
+                (
+                    PreparedSource::Cursor {
+                        source,
+                        selection,
+                        pin,
+                    },
+                    bytes,
+                    1,
+                )
+            }
         };
         let maximum_expanded = native_bytes
             .checked_add(METADATA_BYTES)
@@ -272,6 +337,7 @@ impl Spool {
         }
         entry.reservation_id = Some(reservation_id);
         self.save(&directory, &entry)?;
+        transport.check_source_authority()?;
 
         let (mut streams, metadata) = match prepared {
             PreparedSource::Claude {
@@ -279,10 +345,19 @@ impl Spool {
                 files,
                 pinned,
             } => capture_claude(&directory, candidate, source, files, pinned, sections)?,
+            PreparedSource::HeaderFile { file, pinned } => {
+                capture_header_file(&directory, candidate, file, pinned, sections)?
+            }
             #[cfg(unix)]
             PreparedSource::OpenCode(source) => {
                 capture_opencode(&directory, candidate, source, &self.limits, sections)?
             }
+            #[cfg(unix)]
+            PreparedSource::Cursor {
+                source,
+                selection,
+                pin,
+            } => capture_cursor(&directory, source, selection, pin, &self.limits, sections)?,
         };
         validate_section_bindings(&metadata.sections, &streams)?;
         let metadata_fingerprint = metadata.stable_fingerprint()?;
@@ -340,6 +415,45 @@ impl Spool {
                 return Ok(step.entry);
             }
         }
+    }
+
+    /// Apply the host's Codex policy to the first header of the frozen capture.
+    ///
+    /// Verify the exact saved identity and compressed digest before decoding.
+    /// Read no live rollout and make no transfer or state change.
+    pub fn check_saved_codex_header(
+        &self,
+        identity: &CaptureIdentity,
+        policy: CodexHeaderPolicy,
+    ) -> Result<()> {
+        identity.validate()?;
+        let native_id = identity
+            .source_id
+            .split_once('/')
+            .and_then(|(_, key)| key.strip_prefix("codex/"))
+            .filter(|id| safe_id(id))
+            .ok_or(Error::InvalidIdentity)?;
+        let name = &identity.capture_id;
+        let directory = self.root.open_dir(name)?;
+        let entry = self.read_directory_entry(&directory, name)?;
+        if entry.identity != *identity {
+            return Err(Error::IdentityMismatch);
+        }
+        let stream = entry
+            .manifest
+            .as_ref()
+            .and_then(|manifest| manifest.streams.first())
+            .filter(|stream| stream.stream_id == "transcript" && stream.schema == "codex-jsonl")
+            .ok_or(Error::CorruptSpool)?;
+        let chunk = stream.chunks.first().ok_or(Error::CorruptSpool)?;
+        let key = ChunkKey {
+            stream_id: stream.stream_id.clone(),
+            index: 0,
+        };
+        let file = self.checked_part(&directory, &key, chunk)?;
+        let mut reader = flate2::read::GzDecoder::new(file.take(chunk.compressed_bytes));
+        crate::codex::read_header(&mut reader, native_id, Some(policy))?;
+        Ok(())
     }
 
     /// Reconcile and send at most one independently compressed saved chunk.
@@ -465,7 +579,47 @@ impl Spool {
         Ok(confirmed)
     }
 
-    /// Use only for an explicit capture cancellation, not logout or executor stop.
+    /// Check that the same preparation still has only its queue record.
+    ///
+    /// The host uses this check before saving recovery intent or cancelling a
+    /// reservation. The check reads no source or saved bodies. A temporary
+    /// record, staged chunk, or any saved upload state prevents recovery.
+    pub fn is_empty_preparation(&self, entry: &QueueEntry) -> Result<bool> {
+        if !matches!(
+            entry.state,
+            CaptureState::Preparing | CaptureState::Cancelled
+        ) {
+            return Ok(false);
+        }
+        entry.identity.validate()?;
+        let name = &entry.identity.capture_id;
+        let directory = self.root.open_dir(name)?;
+        Ok(self.read_directory_entry(&directory, name)? == *entry
+            && Self::preparation_is_empty(entry, &directory)?)
+    }
+
+    /// Release an exact empty preparation after the host saves recovery intent.
+    ///
+    /// For a reserved entry the host must also save confirmation of remote
+    /// cancellation first. Recheck the record and directory before the atomic
+    /// rename that starts local deletion. Preserve accepted and staged bytes.
+    pub fn cancel_empty_preparation(&mut self, entry: &QueueEntry) -> Result<()> {
+        if !self.is_empty_preparation(entry)? {
+            return Err(Error::InterruptedCapture);
+        }
+        self.release_entry(&entry.identity.capture_id)
+    }
+
+    fn preparation_is_empty(entry: &QueueEntry, directory: &Directory) -> Result<bool> {
+        Ok(entry.manifest.is_none()
+            && entry.upload_plan.is_none()
+            && entry.server_status.is_none()
+            && !entry.completion_submitted
+            && directory.names(MAX_DIRECTORY_FILES)? == ["record.json"])
+    }
+
+    /// Cancel an explicit capture or discard one after the host records its exclusion.
+    /// Do not call for logout or executor stop.
     ///
     /// This saves cancellation before removing local bytes and the queue entry.
     /// It does not cancel remote uploads or delete remote content. The host must
@@ -482,6 +636,7 @@ impl Spool {
         if entry.state == CaptureState::Accepted {
             return Err(Error::AlreadyAccepted);
         }
+        Self::deletable_files(&directory)?;
         entry.state = CaptureState::Cancelled;
         self.save(&directory, &entry)?;
         self.release_entry(name)
@@ -594,8 +749,9 @@ impl Spool {
 
     fn directories(&self) -> Result<Vec<String>> {
         let mut directories = Vec::new();
-        for name in self.root.names(self.limits.queue_entries + 1)? {
-            if name == "queue.lock" {
+        for name in self.root.names(self.limits.queue_entries + 2)? {
+            // Keep old exclusion archives outside active spool accounting.
+            if name == LEGACY_CODEX_EXCLUSIONS || name == "queue.lock" {
                 continue;
             }
             if directories.len() >= self.limits.queue_entries {
@@ -617,23 +773,9 @@ impl Spool {
         let directories = self.directories()?;
         let mut used = 0u64;
         for name in &directories {
-            let directory = self.root.open_dir(name)?;
-            // Each entry keeps both record slots reserved until host acknowledgment.
-            used = used.checked_add(2 * RECORD_BYTES).ok_or(Error::Limit)?;
-            for name in directory.names(MAX_DIRECTORY_FILES)? {
-                let file = directory.file(&name, false)?;
-                let size = file.metadata()?.len();
-                if name == "record.json" || name == "record.next" {
-                    if size > RECORD_BYTES {
-                        return Err(Error::CorruptSpool);
-                    }
-                    continue;
-                }
-                used = used.checked_add(size).ok_or(Error::Limit)?;
-                if used > self.limits.spool_bytes {
-                    return Err(Error::Limit);
-                }
-            }
+            used = used
+                .checked_add(entry_bytes(&self.root.open_dir(name)?)?)
+                .ok_or(Error::Limit)?;
             if used > self.limits.spool_bytes {
                 return Err(Error::Limit);
             }
@@ -691,8 +833,7 @@ impl Spool {
         directory.sync()
     }
 
-    fn remove_entry(&self, name: &str) -> Result<()> {
-        let directory = self.root.open_dir(name)?;
+    fn deletable_files(directory: &Directory) -> Result<Vec<String>> {
         let mut files = Vec::new();
         for file_name in directory.names(MAX_DIRECTORY_FILES)? {
             if file_name != "record.json"
@@ -704,6 +845,12 @@ impl Spool {
             directory.file(&file_name, false)?;
             files.push(file_name);
         }
+        Ok(files)
+    }
+
+    fn remove_entry(&self, name: &str) -> Result<()> {
+        let directory = self.root.open_dir(name)?;
+        let mut files = Self::deletable_files(&directory)?;
         // Retain the terminal record until every byte file is removed.
         files.sort_by_key(|name| name == "record.json");
         for file in files {
@@ -738,6 +885,22 @@ impl Spool {
         file.rewind()?;
         Ok(file)
     }
+}
+
+fn entry_bytes(directory: &Directory) -> Result<u64> {
+    // Each entry reserves room for both record files.
+    let mut used = 2 * RECORD_BYTES;
+    for name in directory.names(MAX_DIRECTORY_FILES)? {
+        let size = directory.file(&name, false)?.metadata()?.len();
+        if name == "record.json" || name == "record.next" {
+            if size > RECORD_BYTES {
+                return Err(Error::CorruptSpool);
+            }
+        } else {
+            used = used.checked_add(size).ok_or(Error::Limit)?;
+        }
+    }
+    Ok(used)
 }
 
 /// Stream one pinned file generation after its reservation is durable.
@@ -811,6 +974,61 @@ fn capture_claude(
     ))
 }
 
+/// Recheck the first owned header after reservation, then save the pinned file.
+fn capture_header_file(
+    directory: &Directory,
+    candidate: &Candidate,
+    mut file: File,
+    pinned: Metadata,
+    sections: MetadataSections,
+) -> Result<(Vec<CapturedStream>, CaptureMetadata)> {
+    if !same_source(&pinned, &file.metadata()?) {
+        return Err(Error::SourceChanged);
+    }
+    let id = candidate.native_session_id();
+    let (project, metadata) = match &candidate.source {
+        CandidateSource::Codex(_, policy) => {
+            let header = crate::codex::read_header(&mut file, id, *policy)?;
+            (
+                header.project_evidence(),
+                header.metadata(candidate, sections),
+            )
+        }
+        CandidateSource::Pi(_) => (
+            crate::pi::project_evidence(&mut file, id)?,
+            crate::pi::metadata(id, sections),
+        ),
+        _ => return Err(Error::InvalidSource),
+    };
+    if let Some(selection) = &candidate.project_selection
+        && !selection.matches(&project)?
+    {
+        return Err(Error::SourceChanged);
+    }
+    file.rewind()?;
+    let (id, role, schema) = stream_spec(candidate.source_kind(), 0, 2);
+    let size = pinned.len();
+    let mut stream = ChunkStream::new(directory, id, size + size / 100 + 1024);
+    let mut remaining = size;
+    let mut buffer = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let count = remaining.min(buffer.len() as u64) as usize;
+        let read = file.read(&mut buffer[..count])?;
+        if read == 0 {
+            return Err(Error::SourceChanged);
+        }
+        stream.write(&buffer[..read])?;
+        remaining -= read as u64;
+    }
+    if !same_source(&pinned, &file.metadata()?) {
+        return Err(Error::SourceChanged);
+    }
+    if let Some(selection) = &candidate.project_selection {
+        selection.verify_directories()?;
+    }
+    Ok((vec![stream.finish(role, schema)?], metadata))
+}
+
 #[cfg(unix)]
 /// Freeze one SQLite snapshot within the source and compressed-spool budgets.
 fn capture_opencode(
@@ -873,6 +1091,27 @@ fn capture_opencode(
         sections,
     };
     Ok((vec![stream], metadata))
+}
+
+#[cfg(unix)]
+/// Save only the selected Cursor native stream after reservation.
+fn capture_cursor(
+    directory: &Directory,
+    source: &crate::cursor::CursorSource,
+    selection: &ProjectSelection,
+    pin: Option<crate::cursor::CursorPin>,
+    limits: &Limits,
+    sections: MetadataSections,
+) -> Result<(Vec<CapturedStream>, CaptureMetadata)> {
+    let (id, role, schema) = stream_spec(source.kind(), 0, 2);
+    let maximum_compressed = limits.source_bytes + limits.source_bytes / 100 + 1024;
+    let mut stream = ChunkStream::new(directory, id, maximum_compressed);
+    source.export(limits, selection, pin, |bytes| stream.write(bytes))?;
+    selection.verify_directories()?;
+    Ok((
+        vec![stream.finish(role, schema)?],
+        source.metadata(sections),
+    ))
 }
 
 /// Attribute only owned runtime versions and directly proved native relationships.

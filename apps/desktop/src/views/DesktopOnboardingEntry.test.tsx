@@ -6,6 +6,7 @@ import type { AppInfo, OnboardingState } from "../lib/ipc"
 import { DesktopOnboardingEntry } from "./DesktopOnboardingEntry"
 
 const invoke = vi.hoisted(() => vi.fn())
+const rendererGeneration = 42
 vi.mock("@tauri-apps/api/core", () => ({ invoke, isTauri: () => true }))
 vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }))
 
@@ -38,6 +39,9 @@ function commands(
       case "get_onboarding_state":
         return state
       case "set_onboarding_state":
+        if (args?.generation !== rendererGeneration) {
+          throw new Error("This setup window has been replaced.")
+        }
         state = args?.state as OnboardingState
         return state
       case "get_onboarding_window_visible":
@@ -59,6 +63,7 @@ function commands(
 beforeEach(() => {
   vi.clearAllMocks()
   appInfoStore.set(null)
+  vi.stubGlobal("__ANTIBURN_WINDOW_GENERATION__", rendererGeneration)
   vi.stubGlobal("matchMedia", () => ({
     matches: true,
     addEventListener: vi.fn(),
@@ -76,9 +81,12 @@ it.each(["checks", "cloud", "cloudUnavailable"] as const)(
     await waitFor(() => expect(done).toBeEnabled())
     fireEvent.click(done)
     await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("set_onboarding_state", { state: "completed" }),
+      expect(invoke).toHaveBeenCalledWith("set_onboarding_state", {
+        state: "completed",
+        generation: rendererGeneration,
+      }),
     )
-    expect(screen.queryByRole("button", { name: "Set up Cloud" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Set up Sync" })).not.toBeInTheDocument()
     expect(invoke.mock.calls.some(([command]) => command.startsWith("cloud_"))).toBe(false)
   },
 )
@@ -91,18 +99,18 @@ it.each([true, false])(
     const next = await screen.findByRole("button", { name: "Continue" })
     await waitFor(() => expect(next).toBeEnabled())
     fireEvent.click(next)
-    fireEvent.click(await screen.findByRole("button", { name: "Set up Cloud" }))
-    expect(await screen.findByRole("main", { name: "Antiburn Cloud setup" })).toBeVisible()
+    fireEvent.click(await screen.findByRole("button", { name: "Set up Sync" }))
+    expect(await screen.findByRole("main", { name: "Antiburn sync setup" })).toBeVisible()
     if (configured) {
       expect(
         await screen.findByText(
           "Cloud could not connect. Check your connection and try again.",
         ),
       ).toBeVisible()
-      expect(screen.getByRole("button", { name: "Connect in browser" })).toBeEnabled()
+      expect(screen.getByRole("button", { name: "Sign in with GitHub" })).toBeEnabled()
     } else {
       expect(
-        await screen.findByRole("heading", { name: "Antiburn Cloud is coming soon" }),
+        await screen.findByRole("heading", { name: "Session sync is coming soon" }),
       ).toBeVisible()
       await waitFor(() =>
         expect(screen.getByRole("button", { name: "Learn more" })).toBeEnabled(),
@@ -112,7 +120,10 @@ it.each([true, false])(
       screen.getByRole("button", { name: configured ? "Continue locally" : "Done" }),
     )
     await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("set_onboarding_state", { state: "completed" }),
+      expect(invoke).toHaveBeenCalledWith("set_onboarding_state", {
+        state: "completed",
+        generation: rendererGeneration,
+      }),
     )
   },
 )
@@ -134,5 +145,5 @@ it("enables Cloud setup only after native build information confirms the feature
   expect(invoke.mock.calls.some(([command]) => command.startsWith("cloud_"))).toBe(false)
   await act(async () => resolve({ ...info, cloudEnabled: true }))
   expect(screen.getByRole("button", { name: "Continue" })).toBeEnabled()
-  expect(invoke).not.toHaveBeenCalledWith("set_onboarding_state", { state: "completed" })
+  expect(invoke).not.toHaveBeenCalledWith("set_onboarding_state", expect.anything())
 })

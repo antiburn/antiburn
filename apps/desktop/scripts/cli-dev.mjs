@@ -1,11 +1,12 @@
 import { execFileSync } from "node:child_process"
-import { build, targets } from "../../../scripts/build-cli-sidecar.mjs"
+import { targets } from "../../../scripts/build-cli-sidecar.mjs"
 
+/** Map the host payload that the Desktop build script prepares. */
 export function prepareCliDev(
   args,
   {
     readHost = () => execFileSync("rustc", ["-vV"], { encoding: "utf8" }),
-    buildPayload = build,
+    createConfig = () => "src-tauri/tauri.sidecar.conf.json",
   } = {},
 ) {
   const separator = args.indexOf("--")
@@ -24,13 +25,21 @@ export function prepareCliDev(
     throw new Error("CLI development target requires a value")
   if (target && target !== host)
     throw new Error("CLI development setup requires the host target")
-  if (tauriArgs[0] !== "dev" && !(tauriArgs[0] === "build" && tauriArgs.includes("--debug")))
-    throw new Error("CLI development setup requires dev or build --debug")
-  buildPayload(host)
+  if (tauriArgs[0] !== "dev" && tauriArgs[0] !== "build")
+    throw new Error("CLI setup requires a Tauri dev or build command")
+  if (
+    tauriArgs[0] === "build" &&
+    !host.endsWith("-apple-darwin") &&
+    !tauriArgs.includes("--no-bundle")
+  ) {
+    throw new Error(
+      "Manual CLI bundles on Windows and Linux are unsupported. Use --no-bundle locally or the release workflow, which prepares and seals the CLI before bundling.",
+    )
+  }
   return [
     ...tauriArgs.filter((arg) => arg !== "--with-cli"),
     "--config",
-    "src-tauri/tauri.sidecar.conf.json",
+    createConfig(),
     ...forwardedArgs,
   ]
 }

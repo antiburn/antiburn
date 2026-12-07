@@ -3,6 +3,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { CliSection } from "./CliSection"
 import { SettingsTargetFocus } from "./SettingsTargetFocus"
 import { writeClipboardText } from "../../lib/clipboard"
+import type { LocalToolsStatus } from "../../lib/ipcPayloads"
+import { desktopLocalTools } from "../../lib/localToolsIpc"
 import {
   getCliInstallState,
   onCliInstallState,
@@ -18,6 +20,9 @@ vi.mock("../../lib/cliInstallIpc", () => ({
   testCliInstallation: vi.fn(),
 }))
 vi.mock("../../lib/clipboard", () => ({ writeClipboardText: vi.fn() }))
+vi.mock("../../lib/localToolsIpc", () => ({
+  desktopLocalTools: { read: vi.fn(), watch: vi.fn() },
+}))
 
 const state: CliInstallState = {
   runtime: {
@@ -27,8 +32,20 @@ const state: CliInstallState = {
     deliveryProtocols: ["delivery-v1"],
   },
   diagnostic: null,
+  terminal: null,
 }
+const tools: LocalToolsStatus = {
+  revision: 1,
+  phase: "ready",
+  cliInstalled: true,
+  cliTested: true,
+  skillInstalled: true,
+  terminal: { command: "antiburn-dev", availability: "ready" },
+  reason: null,
+}
+const pendingTools: LocalToolsStatus = { ...tools, phase: "pending", skillInstalled: false }
 let publish: ((value: CliInstallState) => void) | undefined
+let publishTools: ((value: LocalToolsStatus) => void) | undefined
 
 beforeEach(() => {
   vi.resetAllMocks()
@@ -36,6 +53,19 @@ beforeEach(() => {
   vi.mocked(testCliInstallation).mockResolvedValue(state.runtime!)
   vi.mocked(repairCliInstallation).mockResolvedValue(state)
   vi.mocked(writeClipboardText).mockResolvedValue()
+  vi.mocked(desktopLocalTools.read).mockResolvedValue({
+    revision: 0,
+    phase: "unavailable",
+    cliInstalled: false,
+    cliTested: false,
+    skillInstalled: false,
+    terminal: null,
+    reason: "development_tools_disabled",
+  })
+  vi.mocked(desktopLocalTools.watch).mockImplementation(async (onState) => {
+    publishTools = onState
+    return () => undefined
+  })
   vi.mocked(onCliInstallState).mockImplementation(async (onState) => {
     publish = onState
     return () => undefined
@@ -43,8 +73,8 @@ beforeEach(() => {
 })
 
 async function ready() {
-  const rendered = render(<CliSection />)
-  await screen.findByText("Installed")
+  const rendered = render(<CliSection showDebugSkill />)
+  await screen.findByText("CLI installed")
   return rendered
 }
 
@@ -62,6 +92,14 @@ function repairButton() {
 }
 
 describe("CLI Settings", () => {
+  it("skips the debug skill check in release builds", async () => {
+    render(<CliSection />)
+    expect(await screen.findByText("CLI installed")).toBeVisible()
+    expect(desktopLocalTools.read).not.toHaveBeenCalled()
+    expect(desktopLocalTools.watch).not.toHaveBeenCalled()
+    expect(screen.queryByText(/debug skill/i)).not.toBeInTheDocument()
+  })
+
   it("shows loading with Test disabled until inspection completes", async () => {
     let finish: ((value: CliInstallState) => void) | undefined
     vi.mocked(getCliInstallState).mockImplementation(
@@ -75,7 +113,7 @@ describe("CLI Settings", () => {
     expect(testButton()).toBeDisabled()
     await waitFor(() => expect(finish).toBeDefined())
     await act(async () => finish?.(state))
-    expect(screen.getByText("Installed")).toBeInTheDocument()
+    expect(screen.getByText("CLI installed")).toBeInTheDocument()
   })
 
   it("disables actions during runtime repair", async () => {
@@ -92,7 +130,7 @@ describe("CLI Settings", () => {
     expect(testButton()).toBeDisabled()
     expect(screen.getByRole("button", { name: "Repairing…" })).toBeDisabled()
     await act(async () => finish?.(state))
-    expect(screen.getByText("Installed")).toBeInTheDocument()
+    expect(screen.getByText("CLI installed")).toBeInTheDocument()
   })
 
   it("announces unchanged repair completion without claiming integration success", async () => {
@@ -102,7 +140,7 @@ describe("CLI Settings", () => {
       "role",
       "status",
     )
-    expect(screen.getByText("Installed")).toBeInTheDocument()
+    expect(screen.getByText("CLI installed")).toBeInTheDocument()
     expect(screen.queryByText("Test passed")).not.toBeInTheDocument()
     act(() => publish?.({ ...state, diagnostic: "runtime needs attention" }))
     expect(screen.queryByText(/Repair complete/)).not.toBeInTheDocument()
@@ -136,22 +174,36 @@ describe("CLI Settings", () => {
     expect(repairButton().querySelector(".motion-safe\\:animate-spin")).toBeNull()
   })
 
-  it("does not show repair success for rejected or diagnostic results", async () => {
-    await ready()
-    vi.mocked(repairCliInstallation).mockRejectedValueOnce(new Error("repair denied"))
-    fireEvent.click(repairButton())
-    expect(await screen.findByRole("alert")).toHaveTextContent("repair denied")
-    expect(screen.queryByText(/Repair complete/)).not.toBeInTheDocument()
-    vi.mocked(repairCliInstallation).mockResolvedValueOnce({
-      ...state,
-      diagnostic: "repair incomplete",
-    })
-    fireEvent.click(repairButton())
-    await waitFor(() =>
-      expect(screen.getByRole("alert")).toHaveTextContent("repair incomplete"),
-    )
-    expect(screen.queryByText(/Repair complete/)).not.toBeInTheDocument()
-  })
+  it.each(["rejected", "diagnostic"])(
+    "reopens closed technical details when Repair returns a %s failure",
+    async (kind) => {
+      let finish!: () => void
+      const diagnostic = "repair did not finish"
+      vi.mocked(repairCliInstallation).mockImplementationOnce(
+        () =>
+          new Promise((resolve, reject) => {
+            finish = () =>
+              kind === "rejected"
+                ? reject(new Error(diagnostic))
+                : resolve({ ...state, diagnostic })
+          }),
+      )
+      await ready()
+      fireEvent.click(repairButton())
+      expect(screen.getByRole("button", { name: "Repairing…" })).toBeDisabled()
+      const details = screen.getByRole("button", { name: "Technical details" })
+      fireEvent.click(details)
+      expect(details).toHaveAttribute("aria-expanded", "false")
+      await act(async () => finish())
+      expect(details).toHaveAttribute("aria-expanded", "true")
+      expect(screen.getByRole("alert")).toHaveTextContent(diagnostic)
+      expect(screen.getByText("Repair failed. See the diagnostic below.")).toHaveAttribute(
+        "role",
+        "status",
+      )
+      expect(screen.queryByText(/Repair complete/)).not.toBeInTheDocument()
+    },
+  )
 
   it("clears successful test and copy feedback when diagnostics change", async () => {
     await ready()
@@ -202,7 +254,7 @@ describe("CLI Settings", () => {
 
   it("badges Installed but keeps Test passed as plain text", async () => {
     await ready()
-    const installed = screen.getByText("Installed")
+    const installed = screen.getByText("CLI installed")
     expect(installed).toHaveClass(
       "rounded-control",
       "bg-system-green/10",
@@ -255,6 +307,7 @@ describe("CLI Settings", () => {
     vi.mocked(getCliInstallState).mockResolvedValue({
       runtime: null,
       diagnostic: "missing payload",
+      terminal: null,
     })
     render(<CliSection />)
     await screen.findByText("CLI unavailable. Try Repair.")
@@ -288,7 +341,7 @@ describe("CLI Settings", () => {
     expect(result.parentElement).toContainElement(testButton())
     fireEvent.click(screen.getByRole("button", { name: "Technical details" }))
     expect(screen.queryByText("Test passed")).not.toBeInTheDocument()
-    expect(screen.getByText("Installed")).toBeInTheDocument()
+    expect(screen.getByText("CLI installed")).toBeInTheDocument()
   })
 
   it("keeps technical details and maintenance actions out of the default view", async () => {
@@ -321,7 +374,7 @@ describe("CLI Settings", () => {
     expect(repairButton()).toBeDisabled()
     await act(async () => finish?.(state.runtime!))
     expect(screen.getByText("Test passed")).toBeInTheDocument()
-    expect(screen.getByText("Installed")).toBeInTheDocument()
+    expect(screen.getByText("CLI installed")).toBeInTheDocument()
     openDetails()
     expect(screen.getByText("Tests CLI startup only.")).toBeInTheDocument()
     expect(testCliInstallation).toHaveBeenCalledOnce()
@@ -332,14 +385,14 @@ describe("CLI Settings", () => {
     await ready()
     fireEvent.click(testButton())
     expect(await screen.findByText("Couldn’t start the CLI. Try Repair.")).toBeInTheDocument()
-    expect(screen.getByText("Installed")).toBeInTheDocument()
+    expect(screen.getByText("CLI installed")).toBeInTheDocument()
     fireEvent.click(screen.getByRole("button", { name: "Technical details" }))
     expect(screen.queryByRole("alert")).not.toBeInTheDocument()
     expect(repairButton()).toBeEnabled()
     openDetails()
     expect(screen.getByRole("alert")).toHaveTextContent("CLI test timed out")
     fireEvent.click(repairButton())
-    expect(await screen.findByText("Installed")).toBeInTheDocument()
+    expect(await screen.findByText("CLI installed")).toBeInTheDocument()
     expect(screen.queryByText(/Test passed/)).not.toBeInTheDocument()
   })
 
@@ -348,7 +401,7 @@ describe("CLI Settings", () => {
     fireEvent.click(testButton())
     await screen.findByText("Test passed")
     act(() => publish?.({ ...state, runtime: { ...state.runtime!, sha256: "b".repeat(64) } }))
-    expect(screen.getByText("Installed")).toBeInTheDocument()
+    expect(screen.getByText("CLI installed")).toBeInTheDocument()
     expect(screen.queryByText(/Test passed/)).not.toBeInTheDocument()
   })
 
@@ -364,7 +417,7 @@ describe("CLI Settings", () => {
     fireEvent.click(testButton())
     act(() => publish?.({ ...state, runtime: { ...state.runtime!, sha256: "b".repeat(64) } }))
     await act(async () => fail?.(new Error("old runtime failed")))
-    expect(screen.getByText("Installed")).toBeInTheDocument()
+    expect(screen.getByText("CLI installed")).toBeInTheDocument()
     expect(screen.queryByText(/Couldn’t start/)).not.toBeInTheDocument()
   })
 
@@ -431,7 +484,7 @@ describe("CLI Settings", () => {
     openDetails()
     expect(screen.getByRole("alert")).toHaveTextContent("installation is busy")
     fireEvent.click(repairButton())
-    expect(await screen.findByText("Installed")).toBeInTheDocument()
+    expect(await screen.findByText("CLI installed")).toBeInTheDocument()
   })
 
   it("offers repair when no runtime is installed", async () => {
@@ -462,5 +515,161 @@ describe("CLI Settings", () => {
         "Installation needs attention. Open technical details for troubleshooting.",
       ),
     ).toBeInTheDocument()
+  })
+
+  it("keeps the CLI and terminal installed while a custom skill needs attention", async () => {
+    vi.mocked(getCliInstallState).mockResolvedValue({ ...state, terminal: tools.terminal })
+    vi.mocked(desktopLocalTools.read).mockResolvedValue({
+      ...tools,
+      phase: "failed",
+      skillInstalled: false,
+      reason: "ownership_conflict",
+    })
+    await ready()
+    expect(
+      await screen.findByText(/Review the skill and CLI config files before using Repair/),
+    ).toBeVisible()
+    expect(screen.getByText("CLI installed")).toBeVisible()
+    expect(screen.getByText("Terminal command configured: antiburn-dev")).toBeVisible()
+    expect(screen.getByRole("button", { name: "Repair" })).toBeEnabled()
+    act(() => publishTools?.({ ...tools, revision: 2 }))
+    expect(screen.getByText("Debug skill installed")).toBeVisible()
+    expect(screen.queryByRole("button", { name: "Repair" })).not.toBeInTheDocument()
+  })
+
+  it("keeps the skill ready when an older pending event arrives", async () => {
+    await ready()
+    act(() => publishTools?.({ ...tools, revision: 10 }))
+    expect(screen.getByText("Debug skill installed")).toBeVisible()
+
+    act(() => publishTools?.({ ...pendingTools, revision: 8 }))
+    expect(screen.getByText("Debug skill installed")).toBeVisible()
+    expect(screen.queryByText("Checking debug skill…")).not.toBeInTheDocument()
+  })
+
+  it("shows the installed CLI without a skill warning when only the runtime was checked", async () => {
+    await ready()
+    act(() =>
+      publishTools?.({
+        ...tools,
+        phase: "installed",
+        cliTested: false,
+        skillInstalled: false,
+        terminal: null,
+      }),
+    )
+    expect(screen.getByText("CLI installed")).toBeVisible()
+    expect(screen.queryByText(/debug skill/i)).not.toBeInTheDocument()
+  })
+
+  it.each([
+    { revision: 8, expected: "Debug skill installed" },
+    { revision: 10, expected: "Checking debug skill…" },
+    { revision: 11, expected: "Checking debug skill…" },
+  ])(
+    "compares skill read revision $revision with a ready event at revision 10",
+    async ({ revision, expected }) => {
+      let finish!: (status: LocalToolsStatus) => void
+      vi.mocked(desktopLocalTools.read).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve
+          }),
+      )
+      await ready()
+      await waitFor(() => expect(desktopLocalTools.read).toHaveBeenCalledOnce())
+
+      act(() => publishTools?.({ ...tools, revision: 10 }))
+      expect(screen.getByText("Debug skill installed")).toBeVisible()
+      await act(async () => finish({ ...pendingTools, revision }))
+      expect(screen.getByText(expected)).toBeVisible()
+
+      act(() => publishTools?.({ ...tools, revision: 9 }))
+      expect(screen.getByText(expected)).toBeVisible()
+    },
+  )
+
+  it("keeps a skill event when an earlier read fails", async () => {
+    let fail!: (error: Error) => void
+    vi.mocked(desktopLocalTools.read).mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          fail = reject
+        }),
+    )
+    await ready()
+    await waitFor(() => expect(desktopLocalTools.read).toHaveBeenCalledOnce())
+
+    act(() => publishTools?.({ ...tools, revision: 10 }))
+    await act(async () => fail(new Error("Skill status read failed")))
+
+    expect(screen.getByText("Debug skill installed")).toBeVisible()
+    expect(screen.queryByText(/Couldn’t check the debug skill/)).not.toBeInTheDocument()
+  })
+
+  it("keeps a skill event received during registration if the read fails", async () => {
+    vi.mocked(desktopLocalTools.watch).mockImplementationOnce(async (receive) => {
+      receive(tools)
+      return () => undefined
+    })
+    vi.mocked(desktopLocalTools.read).mockRejectedValueOnce(
+      new Error("Skill status read failed"),
+    )
+
+    await act(async () => {
+      render(<CliSection showDebugSkill />)
+    })
+
+    expect(desktopLocalTools.read).toHaveBeenCalledOnce()
+    expect(screen.getByText("Debug skill installed")).toBeVisible()
+    expect(screen.queryByText(/Couldn’t check the debug skill/)).not.toBeInTheDocument()
+  })
+
+  it("starts a fresh skill subscription and ignores callbacks from the closed one", async () => {
+    const stop = vi.fn()
+    let finish!: (status: LocalToolsStatus) => void
+    vi.mocked(desktopLocalTools.watch).mockResolvedValueOnce(stop)
+    vi.mocked(desktopLocalTools.read)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve
+          }),
+      )
+      .mockResolvedValueOnce({ ...pendingTools, revision: 0 })
+    const { unmount } = await ready()
+    await waitFor(() => expect(desktopLocalTools.read).toHaveBeenCalledOnce())
+    const [oldPublish] = vi.mocked(desktopLocalTools.watch).mock.calls[0]!
+    act(() => oldPublish({ ...tools, revision: 10 }))
+    expect(screen.getByText("Debug skill installed")).toBeVisible()
+    unmount()
+    await waitFor(() => expect(stop).toHaveBeenCalledOnce())
+
+    await ready()
+    expect(await screen.findByText("Checking debug skill…")).toBeVisible()
+    act(() => oldPublish({ ...tools, revision: 11 }))
+    await act(async () => finish({ ...tools, revision: 12 }))
+    expect(screen.getByText("Checking debug skill…")).toBeVisible()
+
+    act(() => publishTools?.(tools))
+    expect(screen.getByText("Debug skill installed")).toBeVisible()
+  })
+
+  it("offers a terminal check without marking the CLI or skill as broken", async () => {
+    const terminal = { command: "antiburn-dev", availability: "path_unverified" } as const
+    vi.mocked(getCliInstallState).mockResolvedValue({ ...state, terminal })
+    vi.mocked(desktopLocalTools.read).mockResolvedValue({ ...tools, terminal })
+    await ready()
+    expect(await screen.findByText("Debug skill installed")).toBeVisible()
+    expect(screen.getByText("CLI installed")).toBeVisible()
+    expect(screen.getByText(/run command -v antiburn-dev/)).toBeVisible()
+    expect(screen.queryByRole("button", { name: "Repair" })).not.toBeInTheDocument()
+    act(() =>
+      publish?.({ ...state, terminal: { ...terminal, availability: "link_unavailable" } }),
+    )
+    expect(screen.getByText("CLI installed")).toBeVisible()
+    expect(screen.getByText("Debug skill installed")).toBeVisible()
+    expect(screen.getByText("Terminal link unavailable. Select Repair to retry.")).toBeVisible()
+    expect(screen.getByRole("button", { name: "Repair" })).toBeEnabled()
   })
 })

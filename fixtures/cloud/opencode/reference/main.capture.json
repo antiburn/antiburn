@@ -9,21 +9,21 @@
   "compression": "gzip-mtime0-os255-level6",
   "chunk_expanded_bytes": 8388608,
   "metadata_fingerprint": "65a968020f3b4388748dfe96823725be565c7e888fde76d9b276c03ec8d688ec",
-  "source_fingerprint": "21d2f52774c7a44fb65aa2338ecf1f8a39eb99a7e2e24ec35d7e146f577f7af0",
+  "source_fingerprint": "c0659853c95a0d3dcc6438f2fbf78418828c6f0a31d0674e4169c7dcaa4c156b",
   "streams": [
     {
       "stream_id": "native-rows",
       "role": "native_rows",
       "schema": "antiburn-sqlite-native",
-      "expanded_bytes": 20874,
-      "expanded_sha256": "a9048958dc674c2902034201edf077eb4d4b0f8c398f5e8f7a63c2f130f999f8",
+      "expanded_bytes": 47228,
+      "expanded_sha256": "1be6aa4b5de798db1db2eaae7c84fcdb2c23266aaf6cc3b029c8012a96d44c66",
       "chunks": [
         {
           "index": 0,
-          "expanded_bytes": 20874,
-          "expanded_sha256": "a9048958dc674c2902034201edf077eb4d4b0f8c398f5e8f7a63c2f130f999f8",
-          "compressed_bytes": 3485,
-          "compressed_sha256": "ec0fcd8a1621c6fe4daa09139ccc80063f3b7af8b01679ea2a051d950e553048"
+          "expanded_bytes": 47228,
+          "expanded_sha256": "1be6aa4b5de798db1db2eaae7c84fcdb2c23266aaf6cc3b029c8012a96d44c66",
+          "compressed_bytes": 6854,
+          "compressed_sha256": "b77508aa283aa719a33cc65a4d53347973e5e737a7abad1f5374f1180a0035c2"
         }
       ]
     },

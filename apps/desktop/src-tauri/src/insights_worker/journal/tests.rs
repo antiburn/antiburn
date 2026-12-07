@@ -133,6 +133,7 @@ impl SyntheticJournal {
             title: Some("Synthetic journal".into()),
             title_source: Some("explicit".into()),
             cwd: Some(cwd.into()),
+            recorded_cwd: Some(String::new()),
             surface: "cli".into(),
             updated_at_epoch: Some(time::OffsetDateTime::now_utc().unix_timestamp()),
             activity_cursor: format!("event:{}", self.sequence),

@@ -66,6 +66,8 @@ async fn scan_at(store: &Store, home: &std::path::Path, logs: Vec<SessionLog>, e
         include_non_repo_folders: true,
         progress: false,
         refresh_repositories: false,
+        preparation_profile: PreparationProfile::Standard,
+        source_refresh: None,
         hooks: None,
     };
     let (sender, finite) = mpsc::channel(1);
@@ -160,7 +162,7 @@ async fn production_scan_hides_retained_v1_after_v2_deletion_app_delete_and_rest
         [home.path().to_str().unwrap()],
     ).unwrap();
     let new_v1 = source(&path, "ses_new_v1", SourceFormat::OpenCodeSqliteV1);
-    assert!(fingerprint::source_is_deleted(&v2).await);
+    assert!(fingerprint::source_is_deleted(&v2));
     assert!(fingerprint::admission_revision(&v1).await.is_some());
     scan_at(&store, home.path(), vec![v1.clone()], 1300).await;
     assert_eq!(

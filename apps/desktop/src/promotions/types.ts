@@ -61,6 +61,7 @@ export type PromotionDefinition = {
   revision: number
   title: string
   development_only?: boolean
+  local_only?: boolean
   analytics?: { campaign: PromotionCampaign }
   sidebar?: PromotionSidebar
   screens: {

@@ -110,7 +110,37 @@ pub const MIGRATIONS: &[&str] = &[
     V92,
     V93,
     V94,
+    V95,
+    V96,
+    V97,
+    V98,
 ];
+
+/// Preserve the legacy provider usage policy before fixing session retention.
+const V98: &str = r#"
+INSERT OR IGNORE INTO setting (key, value)
+SELECT 'internal:providerUsageRetentionDays', value
+FROM setting WHERE key = 'sessionDataRetentionDays';
+
+UPDATE setting SET value = '30' WHERE key = 'sessionDataRetentionDays';
+"#;
+
+const V97: &str = r#"
+ALTER TABLE scan_root ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1));
+CREATE TABLE excluded_session_folder (path TEXT PRIMARY KEY) STRICT;
+"#;
+
+/// Keep explicit CWD evidence separate from the local project display path.
+const V96: &str = r#"
+ALTER TABLE session ADD COLUMN recorded_cwd TEXT;
+CREATE INDEX session_recorded_cwd ON session(environment_key, recorded_cwd)
+    WHERE recorded_cwd IS NOT NULL AND recorded_cwd <> '';
+"#;
+
+/// Find the agents with recent sessions using one index range per agent.
+const V95: &str = r#"
+CREATE INDEX session_agent_activity ON session(agent, COALESCE(updated_at_epoch, 0) DESC);
+"#;
 
 // Start collection by default. Keep explicit master and provider opt-outs.
 const V94: &str = r#"
@@ -2228,8 +2258,7 @@ UPDATE setting
 ///
 /// Routine scans read only the current window. Older rows change only in the
 /// historical pass, so v75 also clears the historical pass's completion
-/// marker, as `scan::history::reset_done` does. The automatic historical pass
-/// then runs again once.
+/// marker. This made the automatic historical pass run again once.
 const V75: &str = r#"
 UPDATE session SET activity_cursor = ''
 WHERE agent = 'claude-code' AND surface = 'cli';

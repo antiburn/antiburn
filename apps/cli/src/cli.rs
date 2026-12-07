@@ -1,13 +1,19 @@
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
+
+use crate::config::MAX_SEARCH_LIMIT;
+
+/// Non-Unix builds still parse explicit Cloud requests so they can report broker unavailability.
+#[cfg(feature = "cloud")]
+const HIDE_CLOUD_HELP: bool = !cfg!(unix);
 
 #[derive(Debug, Parser)]
 #[command(
     name = "antiburn",
     bin_name = "antiburn",
     version,
-    about = "Read Antiburn check updates for an agent session"
+    about = "Search and read Antiburn sessions and check updates"
 )]
 pub struct Cli {
     #[arg(
@@ -23,24 +29,271 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Search for sessions. Use --json for structured results.
+    Search(SearchArgs),
+    /// Read one session document. Use --json for the versioned response.
+    Get(GetArgs),
+    /// Report the CLI version and check-delivery protocols without opening a profile.
     Capabilities {
         #[arg(long, required = true)]
         json: bool,
     },
+    /// Return new or changed findings for an exact local session ID as JSON.
     Checks {
         session_id: String,
+        /// Use acknowledged delivery for a named consumer.
         #[arg(long)]
         delivery_v1: bool,
+        /// Consumer name for acknowledged delivery.
         #[arg(long, requires = "delivery_v1")]
         consumer: Option<String>,
+        /// Acknowledge a previous delivery for this consumer.
         #[arg(long, requires = "consumer")]
         ack: Option<String>,
     },
+    /// List Cloud workspaces you can read. Requires a connected, signed-in device.
+    #[cfg(feature = "cloud")]
+    #[command(hide = HIDE_CLOUD_HELP)]
+    Workspaces(WorkspacesArgs),
+    /// Browse a Team workspace directory or filter its members.
+    #[cfg(feature = "cloud")]
+    #[command(hide = HIDE_CLOUD_HELP)]
+    Members(MembersArgs),
+}
+
+/// Search terms, optional filters, paging, and result limit supplied on the command line.
+#[derive(Debug, Args)]
+pub struct SearchArgs {
+    /// Omit the query to browse. Local search matches literal text in IDs and titles.
+    #[arg(value_parser = parse_search_query)]
+    pub(crate) query: Option<String>,
+    /// Maximum results (1 to 100).
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=i64::from(MAX_SEARCH_LIMIT)))]
+    pub(crate) limit: Option<u16>,
+    #[arg(
+        long,
+        value_enum,
+        help = if cfg!(all(feature = "cloud", unix)) {
+            "Choose a source. The default includes Cloud when a device is connected."
+        } else {
+            "Choose a source. This build searches local sessions only."
+        },
+    )]
+    pub(crate) source: Option<SearchMode>,
+    /// Print structured JSON instead of a text summary.
+    #[arg(long)]
+    pub(crate) json: bool,
+    /// Cloud workspace UUID to search. Defaults to cloud.workspace_id or your Personal workspace.
+    #[cfg(feature = "cloud")]
+    #[arg(long, hide = HIDE_CLOUD_HELP, value_name = "UUID", value_parser = parse_workspace)]
+    pub(crate) workspace: Option<uuid::Uuid>,
+    /// Keep Cloud sessions active at or after this RFC 3339 time. Overlap, not session start.
+    #[cfg(feature = "cloud")]
+    #[arg(long, hide = HIDE_CLOUD_HELP, value_name = "TIME", value_parser = parse_rfc3339)]
+    pub(crate) active_from: Option<String>,
+    /// Keep Cloud sessions whose first activity is before this RFC 3339 time. Overlap, not session start.
+    #[cfg(feature = "cloud")]
+    #[arg(long, hide = HIDE_CLOUD_HELP, value_name = "TIME", value_parser = parse_rfc3339)]
+    pub(crate) active_before: Option<String>,
+    /// Keep sessions by this author account UUID. Exclusive with --author-name and --author-email.
+    #[cfg(feature = "cloud")]
+    #[arg(long, hide = HIDE_CLOUD_HELP, value_name = "ACCOUNT_ID", group = "author", value_parser = parse_account_id)]
+    pub(crate) author_id: Option<String>,
+    /// Keep sessions by this author display name. Exclusive with --author-id and --author-email.
+    #[cfg(feature = "cloud")]
+    #[arg(long, hide = HIDE_CLOUD_HELP, value_name = "NAME", group = "author", value_parser = parse_author_name)]
+    pub(crate) author_name: Option<String>,
+    /// Keep sessions by this author email. Exclusive with --author-id and --author-name.
+    #[cfg(feature = "cloud")]
+    #[arg(long, hide = HIDE_CLOUD_HELP, value_name = "EMAIL", group = "author", value_parser = parse_author_email)]
+    pub(crate) author_email: Option<String>,
+    /// Continue a Cloud or combined search with its next_cursor.
+    #[cfg(feature = "cloud")]
+    #[arg(long, hide = HIDE_CLOUD_HELP, value_name = "CURSOR", allow_hyphen_values = true, value_parser = parse_after)]
+    pub(crate) after: Option<String>,
+    /// Read the previous Cloud page.
+    #[cfg(feature = "cloud")]
+    #[arg(long, hide = HIDE_CLOUD_HELP, conflicts_with = "after", allow_hyphen_values = true, value_parser = parse_after)]
+    pub(crate) before: Option<String>,
+}
+
+/// Sources selected for a search.
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub(crate) enum SearchMode {
+    /// Search only the local session index.
+    Local,
+    /// Search only the configured Cloud workspace.
+    #[cfg(feature = "cloud")]
+    #[value(hide = HIDE_CLOUD_HELP)]
+    Cloud,
+    /// Search both sources and merge only confirmed matches.
+    #[cfg(feature = "cloud")]
+    #[value(hide = HIDE_CLOUD_HELP)]
+    All,
+}
+
+/// Read the exact identity from search, not a partial ID or a title.
+#[derive(Debug, Args)]
+pub struct GetArgs {
+    /// The local session ID or the Cloud UUID returned by search.
+    pub(crate) session_id: String,
+    /// Select the source of the session document.
+    #[arg(long, value_enum, default_value_t = GetSource::Local)]
+    pub(crate) source: GetSource,
+    /// Narrow a local ID to the agent returned by search.
+    #[arg(long)]
+    pub(crate) agent: Option<String>,
+    /// Narrow a local ID to the environment_key returned by search.
+    #[arg(long)]
+    pub(crate) environment: Option<String>,
+    /// Cloud workspace UUID containing the session. Defaults to cloud.workspace_id or your Personal workspace.
+    #[cfg(feature = "cloud")]
+    #[arg(long, hide = HIDE_CLOUD_HELP, value_name = "UUID", value_parser = parse_workspace)]
+    pub(crate) workspace: Option<uuid::Uuid>,
+    /// Check the current Cloud document against the revision returned by search.
+    #[cfg(feature = "cloud")]
+    #[arg(long, hide = HIDE_CLOUD_HELP)]
+    pub(crate) matched_revision: Option<uuid::Uuid>,
+    /// Print structured JSON instead of a text summary.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub(crate) enum GetSource {
+    /// Read the local session source without using the network.
+    Local,
+    /// Read one Cloud session document. Never substitute local data.
+    #[cfg(feature = "cloud")]
+    #[value(hide = HIDE_CLOUD_HELP)]
+    Cloud,
+}
+
+#[cfg(feature = "cloud")]
+#[derive(Debug, Args)]
+pub struct WorkspacesArgs {
+    /// Number of workspaces per page.
+    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u16).range(1..=i64::from(MAX_SEARCH_LIMIT)))]
+    pub(crate) limit: u16,
+    /// Request the page after this cursor.
+    #[arg(long, conflicts_with = "before", allow_hyphen_values = true)]
+    pub(crate) after: Option<String>,
+    /// Request the page before this cursor.
+    #[arg(long, allow_hyphen_values = true)]
+    pub(crate) before: Option<String>,
+    /// Include the total count.
+    #[arg(long)]
+    pub(crate) include_total: bool,
+    /// Sort by workspace ID. The default order is ascending.
+    #[arg(long, value_parser = ["workspace_id", "-workspace_id"], allow_hyphen_values = true)]
+    pub(crate) sort: Option<String>,
+    /// Print the items and page metadata as JSON.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+#[cfg(feature = "cloud")]
+#[derive(Debug, Args)]
+pub struct MembersArgs {
+    /// Team workspace ID from the readable workspace list.
+    #[arg(long, value_name = "UUID", value_parser = parse_workspace)]
+    pub(crate) workspace: uuid::Uuid,
+    /// Match the start of a display name, ignoring case.
+    #[arg(long, conflicts_with = "email")]
+    pub(crate) name_prefix: Option<String>,
+    /// Match a verified email address exactly after normalization.
+    #[arg(long)]
+    pub(crate) email: Option<String>,
+    /// Page size from 1 through 100. The service defaults to 10.
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=i64::from(MAX_SEARCH_LIMIT)))]
+    pub(crate) limit: Option<u16>,
+    #[arg(long, conflicts_with = "before", allow_hyphen_values = true)]
+    pub(crate) after: Option<String>,
+    #[arg(long, allow_hyphen_values = true)]
+    pub(crate) before: Option<String>,
+    /// Print member IDs, display names, and page metadata as JSON.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+fn parse_search_query(value: &str) -> Result<String, String> {
+    if value.chars().any(char::is_control) {
+        return Err("search query cannot contain control characters".into());
+    }
+    let query = value.trim();
+    if query.is_empty() || query.len() > 512 {
+        return Err("search query must contain 1 to 512 bytes after trimming".into());
+    }
+    Ok(query.to_owned())
+}
+
+#[cfg(feature = "cloud")]
+fn parse_workspace(value: &str) -> Result<uuid::Uuid, String> {
+    let id =
+        uuid::Uuid::parse_str(value.trim()).map_err(|_| "workspace must be a UUID".to_owned())?;
+    if id.is_nil() {
+        return Err("workspace must not be a nil UUID".into());
+    }
+    Ok(id)
+}
+
+#[cfg(feature = "cloud")]
+fn parse_account_id(value: &str) -> Result<String, String> {
+    let id =
+        uuid::Uuid::parse_str(value.trim()).map_err(|_| "author id must be a UUID".to_owned())?;
+    if id.is_nil() {
+        return Err("author id must not be a nil UUID".into());
+    }
+    Ok(id.to_string())
+}
+
+#[cfg(feature = "cloud")]
+fn parse_author_name(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() || value.chars().any(char::is_control) || value.len() > 256 {
+        return Err("author name must contain 1 to 256 bytes without control characters".into());
+    }
+    Ok(value.to_owned())
+}
+
+#[cfg(feature = "cloud")]
+fn parse_author_email(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() || value.chars().any(char::is_control) || value.len() > 320 {
+        return Err("author email must contain 1 to 320 bytes without control characters".into());
+    }
+    Ok(value.to_owned())
+}
+
+#[cfg(feature = "cloud")]
+fn parse_rfc3339(value: &str) -> Result<String, String> {
+    time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+        .map_err(|_| "time must be an RFC 3339 timestamp".to_owned())?;
+    Ok(value.to_owned())
+}
+
+#[cfg(feature = "cloud")]
+fn parse_after(value: &str) -> Result<String, String> {
+    validate_search_cursor(value)?;
+    Ok(value.to_owned())
+}
+
+#[cfg(feature = "cloud")]
+pub(crate) fn validate_search_cursor(value: &str) -> Result<(), String> {
+    if value.is_empty() || value.len() > 131072 || value.chars().any(char::is_control) {
+        return Err("cursor must contain 1 to 131072 bytes without control characters".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_retired_get_cursor() {
+        let error =
+            Cli::try_parse_from(["antiburn", "get", "session", "--after", "cursor"]).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+    }
 
     #[test]
     fn help_uses_the_public_name_for_platform_and_runtime_executable_names() {

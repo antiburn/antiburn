@@ -21,6 +21,48 @@ pub const RECORD_BYTES: u64 = 512 * 1024;
 /// Maximum queue entries, including unacknowledged accepted receipts.
 pub const MAX_QUEUE_ENTRIES: usize = 512;
 
+/// Prefix for local file generation keys. These keys never enter the wire format.
+pub const FILE_GENERATION_PREFIX: &str = "file-generation-v1:";
+
+/// Hash metadata for one transcript and its optional companion, in that order.
+/// The spool repeats this check on the descriptors it pins before reservation.
+/// A key is a local version check, not upload permission or a content digest.
+pub fn file_generation_key(files: &[std::fs::Metadata]) -> Result<String> {
+    #[cfg(unix)]
+    {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::MetadataExt;
+
+        if files.is_empty()
+            || files.len() > 2
+            || files
+                .iter()
+                .any(|file| !file.is_file() || file.nlink() != 1)
+        {
+            return Err(Error::InvalidSource);
+        }
+        let mut digest = Sha256::new();
+        for file in files {
+            digest.update(file.dev().to_le_bytes());
+            digest.update(file.ino().to_le_bytes());
+            digest.update(file.len().to_le_bytes());
+            digest.update(file.mtime().to_le_bytes());
+            digest.update(file.mtime_nsec().to_le_bytes());
+            digest.update(file.ctime().to_le_bytes());
+            digest.update(file.ctime_nsec().to_le_bytes());
+        }
+        Ok(format!(
+            "{FILE_GENERATION_PREFIX}{}",
+            hex(&digest.finalize())
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = files;
+        Err(Error::UnsupportedPlatform)
+    }
+}
+
 fn deserialize_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<u32, D::Error> {
@@ -169,13 +211,13 @@ pub struct CaptureMetadata {
     pub agent: String,
     /// Native layout name, such as `ClaudeJsonl` or `OpenCodeSqliteV2`.
     pub source_format: String,
-    /// Session identity from the native filename or selected SQLite row.
+    /// Session identity from the native filename, owned rollout header, or selected SQLite row.
     pub native_session_id: String,
     /// Claude child filename ID; OpenCode personas leave this absent.
     pub native_agent_id: Option<String>,
     /// Historical owned runtime version, absent when evidence cannot prove one.
     pub source_agent_version: Option<String>,
-    /// Bounded Claude version/ownership pairs; OpenCode leaves this empty.
+    /// Bounded owned or inherited version observations; OpenCode leaves this empty.
     pub version_observations: Vec<VersionObservation>,
     /// Whether the Claude scan avoided partial records and invalid versions.
     pub version_scan_complete: bool,
@@ -626,6 +668,18 @@ pub enum TransportError {
 /// diagnostics. Errors can follow remote success, so retry and status must be
 /// safe under the same frozen inputs.
 pub trait Transport {
+    /// Supply the local file generation for a new file capture or capacity retry.
+    /// The spool checks it before reservation and never uses it on upload resume.
+    fn expected_file_generation(&self) -> Option<&str> {
+        None
+    }
+
+    /// Recheck host-owned source permission after reservation and before reading
+    /// full content. A refusal keeps the saved reservation for normal recovery.
+    fn check_source_authority(&self) -> std::result::Result<(), TransportError> {
+        Ok(())
+    }
+
     /// Reserve the fixed identity before full desktop capture reads source content.
     ///
     /// A separate, authorized local project-evidence scan can read bounded native
@@ -727,12 +781,21 @@ pub enum Error {
     InvalidIdentity,
     /// The source or filesystem admission cannot establish a safe valid input.
     InvalidSource,
+    /// The host excludes this source from automatic capture.
+    SourceExcluded,
+    /// The host cannot establish automatic capture eligibility.
+    EligibilityUnverified,
+    /// Codex has not made the required state available yet.
+    CodexStatePending,
     /// The source database uses unsupported or unsafe schema or ownership rules.
     UnsupportedSource,
     /// A metadata envelope, evidence digest, or source position is invalid.
     InvalidMetadata,
     /// A pinned file generation or admitted database binding changed.
     SourceChanged,
+    /// The expected generation did not match the pin. No new entry or
+    /// reservation was created. An existing capacity-retry entry remains intact.
+    FileGenerationChanged,
     /// A configured byte, count, size, or execution bound was reached.
     Limit,
     /// Queue or disk capacity refused admission before publication or reservation.

@@ -35,6 +35,16 @@ impl Directory {
         })
     }
 
+    /// Compare this source directory with another retained directory handle.
+    pub(crate) fn verify_identity(&self, other: &File) -> Result<()> {
+        let expected = self.file.metadata()?;
+        let actual = other.metadata()?;
+        if !actual.is_dir() || (expected.dev(), expected.ino()) != (actual.dev(), actual.ino()) {
+            return Err(Error::SourceChanged);
+        }
+        Ok(())
+    }
+
     /// Open a source child directory without following a symlink.
     pub fn source_dir(&self, name: &str) -> Result<Self> {
         Ok(Self {
@@ -57,6 +67,10 @@ impl Directory {
     /// Inspect entry metadata without reading payload or following a symlink.
     pub fn kind(&self, name: &str) -> Result<EntryKind> {
         let name = component(name)?;
+        self.entry_kind(&name)
+    }
+
+    fn entry_kind(&self, name: &CStr) -> Result<EntryKind> {
         let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
         let result = unsafe {
             libc::fstatat(
@@ -152,8 +166,8 @@ impl Directory {
         Ok(unsafe { File::from_raw_fd(fd) })
     }
 
-    /// Count every entry before discovery filters names outside its source scope.
-    pub fn source_names(&self, maximum: usize) -> Result<Vec<OsString>> {
+    /// Give each directory cursor its own file description and read position.
+    fn entries(&self) -> Result<Entries> {
         // A new open file description keeps iteration offsets independent.
         let dot = CString::new(".").map_err(|_| Error::InvalidSource)?;
         let fd = unsafe {
@@ -173,26 +187,20 @@ impl Directory {
         }
         // fdopendir owns this descriptor until closedir runs.
         let _ = file.into_raw_fd();
-        let entries = Entries(raw);
+        Ok(Entries(raw))
+    }
+
+    fn source_names_bounded(&self, maximum: usize, allow_truncated: bool) -> Result<Vec<OsString>> {
+        let mut entries = self.entries()?;
         let mut names = Vec::new();
-        loop {
-            errno::set_errno(errno::Errno(0));
-            let entry = unsafe { libc::readdir(entries.0) };
-            if entry.is_null() {
-                let code = errno::errno().0;
-                if code != 0 {
-                    return Err(std::io::Error::from_raw_os_error(code).into());
-                }
+        while !allow_truncated || names.len() < maximum {
+            let Some(name) = entries.next_name()? else {
                 break;
-            }
-            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
-            if name == b"." || name == b".." {
-                continue;
-            }
+            };
             if names.len() >= maximum {
                 return Err(Error::Limit);
             }
-            names.push(OsString::from_vec(name.to_vec()));
+            names.push(OsString::from_vec(name.to_bytes().to_owned()));
         }
         Ok(names)
     }
@@ -248,6 +256,140 @@ fn component(value: &str) -> Result<CString> {
 #[cfg(unix)]
 struct Entries(*mut libc::DIR);
 
+// SAFETY: Entries owns its DIR. Reading requires exclusive access and copies
+// the name before the next call. No other cursor shares the file description.
+#[cfg(unix)]
+unsafe impl Send for Entries {}
+
+#[cfg(unix)]
+impl Entries {
+    fn next_name(&mut self) -> Result<Option<&CStr>> {
+        loop {
+            errno::set_errno(errno::Errno(0));
+            // SAFETY: The directory stream is open and only this call reads it.
+            let entry = unsafe { libc::readdir(self.0) };
+            if entry.is_null() {
+                let code = errno::errno().0;
+                return if code == 0 {
+                    Ok(None)
+                } else {
+                    Err(std::io::Error::from_raw_os_error(code).into())
+                };
+            }
+            // SAFETY: readdir returns a NUL-terminated name valid until the next read.
+            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            if name.to_bytes() != b"." && name.to_bytes() != b".." {
+                return Ok(Some(name));
+            }
+        }
+    }
+}
+
+/// A cursor over one authorized source directory. Opening and reading block.
+/// Keep the cursor between scan turns. It follows no symlink in the source path.
+/// An entry is a name and type hint, never permission to capture a file.
+pub struct SourceDirectoryEntries {
+    #[cfg(unix)]
+    directory: Directory,
+    #[cfg(unix)]
+    entries: Entries,
+}
+
+/// A directory name remains available when inspecting that entry fails.
+pub struct SourceDirectoryEntry {
+    /// Native name, relative to the pinned directory.
+    pub name: OsString,
+    /// Failure here affects this entry. Continue the cursor to inspect its siblings.
+    pub kind: Result<EntryKind>,
+}
+
+impl SourceDirectoryEntries {
+    /// Pin an authorized directory without reading its entries.
+    pub fn open(path: &Path) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            let directory = Directory::source(path)?;
+            let entries = directory.entries()?;
+            Ok(Self { directory, entries })
+        }
+
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Err(Error::UnsupportedPlatform)
+        }
+    }
+
+    /// Record the pinned directory's identity and change times before listing.
+    pub fn generation(&self) -> Result<SourceDirectoryGeneration> {
+        #[cfg(unix)]
+        {
+            SourceDirectoryGeneration::read(&self.directory)
+        }
+        #[cfg(not(unix))]
+        {
+            Err(Error::UnsupportedPlatform)
+        }
+    }
+
+    /// Read one name and inspect its type relative to the pinned directory.
+    /// At end of directory return `None`. On error the caller must treat the
+    /// inventory as incomplete.
+    pub fn next_entry(&mut self) -> Result<Option<SourceDirectoryEntry>> {
+        #[cfg(unix)]
+        {
+            let Some(name) = self.entries.next_name()? else {
+                return Ok(None);
+            };
+            Ok(Some(SourceDirectoryEntry {
+                name: OsString::from_vec(name.to_bytes().to_owned()),
+                kind: self.directory.entry_kind(name),
+            }))
+        }
+        #[cfg(not(unix))]
+        {
+            Err(Error::UnsupportedPlatform)
+        }
+    }
+}
+
+/// Local evidence for detecting directory replacement or a changed listing.
+/// File content still needs a fresh check at capture time.
+#[derive(PartialEq, Eq)]
+pub struct SourceDirectoryGeneration {
+    device: u64,
+    inode: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl SourceDirectoryGeneration {
+    #[cfg(unix)]
+    fn read(directory: &Directory) -> Result<Self> {
+        let meta = directory.file.metadata()?;
+        Ok(Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+
+    /// Reopen without following links. An inaccessible or changed directory
+    /// cannot settle a native ID for this scan.
+    pub fn matches_path(&self, path: &Path) -> Result<bool> {
+        #[cfg(unix)]
+        {
+            Ok(*self == Self::read(&Directory::source(path)?)?)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Err(Error::UnsupportedPlatform)
+        }
+    }
+}
+
 #[cfg(unix)]
 impl Drop for Entries {
     fn drop(&mut self) {
@@ -286,7 +428,7 @@ impl Directory {
     pub fn file(&self, _: &str, _: bool) -> Result<File> {
         Err(Error::UnsupportedPlatform)
     }
-    pub fn source_names(&self, _: usize) -> Result<Vec<OsString>> {
+    fn source_names_bounded(&self, _: usize, _: bool) -> Result<Vec<OsString>> {
         Err(Error::UnsupportedPlatform)
     }
     pub fn rename(&self, _: &str, _: &str) -> Result<()> {
@@ -300,12 +442,25 @@ impl Directory {
     }
 }
 
+impl Directory {
+    pub fn source_names(&self, maximum: usize) -> Result<Vec<OsString>> {
+        self.source_names_bounded(maximum, false)
+    }
+
+    pub fn source_names_for_preview(&self, maximum: usize) -> Result<Vec<OsString>> {
+        self.source_names_bounded(maximum, true)
+    }
+}
+
 #[derive(PartialEq, Eq)]
 /// Metadata classification only; a file must still be safely reopened and pinned.
-pub(crate) enum EntryKind {
+pub enum EntryKind {
+    /// Regular file. Ownership and contents still need verification.
     File,
+    /// Directory, without following a symbolic link.
     Directory,
     #[cfg(unix)]
+    /// Symbolic link or a special file.
     Other,
 }
 

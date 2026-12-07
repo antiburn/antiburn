@@ -17,6 +17,7 @@ import {
   openPrivacyPolicy,
   type AppInfo,
 } from "../../lib/ipc"
+import { SESSION_RETENTION_DESCRIPTION } from "../../lib/presentation/sessionRetentionCopy"
 import type { AppSettingsController } from "./useAppSettings"
 
 /**
@@ -25,7 +26,7 @@ import type { AppSettingsController } from "./useAppSettings"
  *
  * This pane is the long form of a promise the rest of the app only has room to
  * gesture at. It is deliberately specific — naming what can be stored, its
- * configurable retention, and exactly what goes online and why — because
+ * retention, and exactly what goes online and why — because
  * a local-first app's privacy page is worth nothing if it is written in the
  * same reassuring generalities as everyone else's. antiburn goes online as
  * the reader's own agent, with the reader's own credentials. What it never
@@ -57,13 +58,12 @@ export function PrivacyPane({ settings, update, loaded, info }: PrivacyPaneProps
   const operator = info?.analyticsOperator ?? null
 
   /**
-   * Clearing the index is confirmed first, and the confirmation says the two
-   * things a reader could reasonably fear: that their agents' own transcripts
-   * are safe, and that antiburn will find all of this again.
+   * Confirm removal before clearing the index. Keep original transcripts safe
+   * and explain which local data a later scan can restore.
    */
   const handleClear = useCallback(async () => {
     const proceed = await confirm(
-      "This removes every session, analysis, evidence, and scan record antiburn has stored on this machine. Your agents’ own transcript files are not touched, and antiburn will rediscover them the next time it scans.",
+      "This removes all sessions, analysis, evidence, and scan records saved on this computer. Original transcript files are unchanged. A later scan can rediscover sessions active in the last 30 days if their transcripts are available.",
       { title: "Clear the local index?", kind: "warning", okLabel: "Clear index" },
     )
     if (!proceed) return
@@ -146,11 +146,9 @@ export function PrivacyPane({ settings, update, loaded, info }: PrivacyPaneProps
             inputs contain descriptions, not full bodies; selected tool results can still
             contain file text.
           </Disclosure>
-          <Disclosure label="You control how long history stays">
-            antiburn keeps indexed session data for the period you select below. The default is
-            forever, which can preserve history after a provider&rsquo;s 30-day retention
-            window. Shorter periods keep the local index lighter. The agents&rsquo; own source
-            files are left exactly where they are.
+          <Disclosure label="Session data stays for 30 days">
+            {SESSION_RETENTION_DESCRIPTION} Provider usage readings follow a separate retention
+            policy. Clear index removes those readings.
           </Disclosure>
           <Disclosure label="When your work can leave this machine">
             There is no antiburn account, and nothing of ours you have to reach for the app to
@@ -237,7 +235,7 @@ export function PrivacyPane({ settings, update, loaded, info }: PrivacyPaneProps
                   the promise below stops being true.
 
                   The list lets a reader count every field. */}
-              <p>The schema has thirty-one fields, and these are all of them:</p>
+              <p>The schema has thirty-three fields, and these are all of them:</p>
               {/* `pl-7`, not the `pl-4` this started as. Root font-size here
                   is 13px, so `pl-4` is 13px of padding — less than the disc
                   marker's own 17.5px advance, which left the bullets painting
@@ -248,6 +246,11 @@ export function PrivacyPane({ settings, update, loaded, info }: PrivacyPaneProps
                 <li>A random id for the message, so a retry is not counted twice.</li>
                 <li>A random installation id.</li>
                 <li>A random id for a window of captured analytics events.</li>
+                <li>A random id for events from one visible session detail visit.</li>
+                <li>
+                  Coarse session context, including agent, environment, activity, session kind,
+                  entry route, recency range, and combined check badge category.
+                </li>
                 <li>The event name, such as &ldquo;a scan finished&rdquo;.</li>
                 <li>When it happened.</li>
                 <li>When it was delivered.</li>
@@ -383,7 +386,7 @@ export function PrivacyPane({ settings, update, loaded, info }: PrivacyPaneProps
         <Card>
           <SettingsRow
             searchId="clearIndex"
-            description="Forget every session, analysis, evidence, and scan record antiburn has stored. Your agents’ transcripts are untouched, so a later scan finds them again. Your preferences, scan folders, and repository choices are kept."
+            description="Remove all saved sessions, analysis, evidence, and scan records from this computer. Original transcripts stay on disk. A later scan can rediscover sessions active in the last 30 days if their transcripts are available. Preferences, scan folders, and repository choices are kept."
             trailing={
               <PushButton
                 onClick={() => void handleClear()}

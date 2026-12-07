@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -5,12 +7,18 @@ use serde::{Deserialize, Serialize};
 use super::Store;
 
 const PROMOTION_COMPLETED_AT_KEY: &str = "internal:promotionOnboardingCompletedAt";
+const PROMOTION_SEEN_KEY: &str = "internal:promotionSeenV1";
+const RETIRED_PROMOTIONS_KEY: &str = "internal:retiredPromotionsV1";
 const PROMOTION_DELAY_SECONDS: i64 = 24 * 60 * 60;
 
+/// Local onboarding and promotion history used to select an announcement.
 #[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PromotionReadiness {
     pub manual: bool,
     pub automatic: bool,
+    pub seen_promotions: BTreeSet<String>,
+    pub retired_promotions: BTreeSet<String>,
 }
 
 const ONBOARDING_STATE_KEY: &str = "internal:desktopOnboardingState";
@@ -44,6 +52,7 @@ impl Store {
         Ok(())
     }
 
+    /// Read onboarding eligibility and committed promotion history together.
     pub(crate) fn promotion_readiness(
         &self,
         later_session: bool,
@@ -67,7 +76,49 @@ impl Store {
         Ok(PromotionReadiness {
             manual,
             automatic: manual && later_session && delay_elapsed,
+            seen_promotions: read_promotion_ids(&connection, PROMOTION_SEEN_KEY)?,
+            retired_promotions: read_promotion_ids(&connection, RETIRED_PROMOTIONS_KEY)?,
         })
+    }
+
+    /// Commit seen promotion revisions without losing pairs from earlier writes.
+    pub(crate) fn mark_promotions_seen(&self, keys: Vec<String>) -> Result<()> {
+        anyhow::ensure!(
+            keys.iter().all(|key| valid_promotion_key(key)),
+            "invalid promotion key"
+        );
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        let mut seen = read_promotion_ids(&transaction, PROMOTION_SEEN_KEY)?;
+        let count = seen.len();
+        seen.extend(keys);
+        if seen.len() != count {
+            transaction.execute(
+                "INSERT INTO setting (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![PROMOTION_SEEN_KEY, serde_json::to_string(&seen)?],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Retire one campaign across revisions. Return whether this call saved a new retirement.
+    pub(crate) fn retire_promotion(&self, id: String) -> Result<bool> {
+        anyhow::ensure!(valid_promotion_id(&id), "invalid promotion id");
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        let mut retired = read_promotion_ids(&transaction, RETIRED_PROMOTIONS_KEY)?;
+        let added = retired.insert(id);
+        if added {
+            transaction.execute(
+                "INSERT INTO setting (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![RETIRED_PROMOTIONS_KEY, serde_json::to_string(&retired)?],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(added)
     }
 
     /// Save the current screen. Completion stays final if a draft arrives late.
@@ -101,6 +152,39 @@ impl Store {
     }
 }
 
+fn read_promotion_ids(connection: &Connection, key: &str) -> Result<BTreeSet<String>> {
+    let stored = connection
+        .query_row("SELECT value FROM setting WHERE key = ?1", [key], |row| {
+            row.get::<_, String>(0)
+        })
+        .optional()?;
+    match stored {
+        Some(value) => Ok(serde_json::from_str(&value)?),
+        None => Ok(BTreeSet::new()),
+    }
+}
+
+fn valid_promotion_key(key: &str) -> bool {
+    let Some((id, revision)) = key.split_once('@') else {
+        return false;
+    };
+    valid_promotion_id(id)
+        && !revision.starts_with('0')
+        && revision.bytes().all(|byte| byte.is_ascii_digit())
+        && revision
+            .parse::<u64>()
+            .is_ok_and(|value| (1..=9_007_199_254_740_991).contains(&value))
+}
+
+fn valid_promotion_id(id: &str) -> bool {
+    id.split('-').all(|word| {
+        !word.is_empty()
+            && word
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+    })
+}
+
 fn read_onboarding_state(connection: &Connection) -> Result<OnboardingState> {
     let stored = connection
         .query_row(
@@ -113,6 +197,10 @@ fn read_onboarding_state(connection: &Connection) -> Result<OnboardingState> {
         .and_then(|value| serde_json::from_str(&value).ok())
         .unwrap_or_default())
 }
+
+#[cfg(test)]
+#[path = "tests/promotion_history_integration_tests.rs"]
+mod promotion_history_integration_tests;
 
 #[cfg(test)]
 mod tests {

@@ -9,6 +9,13 @@ This is a living contract. A discovered path does not prove that its contents
 are understood. A parsed field can support a scoped result without proving full
 historical coverage.
 
+
+Desktop Cloud folder discovery uses explicit session working directory metadata
+and current provider-source evidence. Legacy cached workspace hints do not
+establish recorded CWD provenance. Existing retained records gain provenance
+when the session is read again. Cloud upload support is tracked separately in
+[the desktop contract](cloud/desktop-contract.md#project-suggestions-and-worktrees).
+
 ## Optional Cloud native capture
 
 The explicit non-default `cloud` feature in
@@ -23,8 +30,15 @@ OpenCode V2 capture exports session-owned SQLite rows and proved native
 dependencies from one read-only snapshot, including ordinary additive columns
 and known optional tables. It does not copy a database, follow external paths or
 URLs, or treat a creation/import version as the runtime for the whole history.
-Each child and fork remains independent. See the [OpenCode capture guide](cloud/opencode.md)
-for structural source support and limits; this is separate from local parsing.
+Each child and fork remains independent. The verified OpenCode `automation`
+table holds scheduler state and does not contribute capture rows or project
+evidence. Other unknown session-linked tables remain unsupported. See the
+[OpenCode capture guide](cloud/opencode.md) for the public source pin and limits.
+This contract is separate from local parsing.
+
+Cursor CLI Cloud discovery requires the transcript's matching native sidecar.
+An entry with no conversation does not qualify as a session and does not make
+discovery incomplete. See the [Cursor capture guide](cloud/cursor.md).
 
 This library has no network client and does not enable desktop uploads. Capture
 does not expand local parsing, normalized evidence, or Burn Check support below.
@@ -1586,26 +1600,12 @@ Refresh timing does not change accepted source formats or check eligibility.
 
 ## Remote Copies
 
-The Linux x64/ARM64 helper discovers only Claude Code and Codex and exports
-their accepted `ClaudeJsonl` and `CodexRolloutJsonl` evidence. Remote support
-does not add a source format or widen the producer/version contracts below.
-The desktop distinguishes hosts with immutable IDs, analyzes explicitly located
-private cache files, and keeps native and WSL discovery separate.
-
-Each listing returns up to 200 supported sessions from seven days, ordered
-newest first within the examined set. Entry, candidate, byte, and elapsed-time
-budgets can truncate discovery before every candidate is examined. Listings skip
-expired transcripts before preview reads. Codex exports use bounded first-record
-reads to retain linked children even when a child's modification time is older
-than the parent or the listing window.
-Listing absence does not prove deletion. Exported transcript, child, fork-parent,
-and supported sidecar inputs must pass the helper's association and
-descriptor-relative admission checks. Symlink components and non-regular files
-are rejected. An incomplete companion search cannot replace a cached bundle.
-Missing or rejected companions remain unavailable or partial; the desktop must
-not substitute this computer's files or current configuration. A synced session
-is a cached copy, not evidence of current remote activity or local quota use.
-See [remote sessions](remote-sessions.md) for setup, transfer bounds, and retention.
+SSH collection is retired. The desktop removes previously synced SSH sessions,
+analysis, evidence, and local cached copies during startup cleanup. Saved SSH
+copies are no longer a reachable source of session evidence. Cleanup leaves
+native and WSL sessions, preferences, and remote originals unchanged. It does
+not add a source format or change the parser contracts above. See
+[remote sessions](remote-sessions.md) for the cleanup boundaries.
 
 ## Review Scope
 

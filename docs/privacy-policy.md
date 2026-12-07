@@ -117,12 +117,14 @@ attempts, safe display facts, and verified savings stay in the local database.
 Antiburn does not require an account. It does not use a third-party analytics,
 telemetry, crash-reporting, or session-replay SDK.
 
-If you add a remote host, Antiburn uses your configured SSH connection to copy
-supported sessions and companion files into a private cache on this computer.
-Analysis happens here. The transfer does not send those files to Antiburn's
-operator or an unrelated third party. Removing a host deletes the local copies
-and their analysis; it leaves the remote originals unchanged. SSH aliases,
-host names, remote paths, and connection diagnostics are not analytics data.
+SSH collection has been retired. Upgrade cleanup removes previously synced SSH
+sessions and their cached transcripts, analysis, and evidence from this computer.
+If a cached file cannot be removed, Antiburn logs the error and retries cleanup
+on the next launch. Cached files can remain on this computer until removal
+succeeds. Local and WSL sessions, preferences, and remote originals are unchanged.
+Cleanup does not connect to remote hosts or upload saved copies. Cloud content upload
+needs separate, explicit consent. SSH aliases, host names, remote paths, and
+connection diagnostics are not analytics data.
 
 ## Analytics we collect
 
@@ -131,13 +133,18 @@ which features are used, and coarse hourly ranges for the application's own
 resource use. This includes application launch and progress through the
 first-run steps shown in the Overview.
 
-The event schema contains thirty-one fields:
+The event schema contains thirty-three fields:
 
 - the constant product surface `desktop`;
 - random message, installation, and analytics-session identifiers;
 - the event name and capture and delivery times;
 - the processor architecture, operating-system family, and app version;
 - an optional count rounded to a range;
+- coarse session context for a popover session click or a main-window detail view
+  or action, covering agent, environment, activity, session kind, entry route,
+  recency range, and a combined check badge category;
+- a random identifier shared by events from one visible session detail visit,
+  which can also link the popover click that opens it;
 - optional labels selected from fixed lists in the application;
 - whether a visible state followed a user or automatic exposure, or whether a
   Burn Check watch started passively or from an action;

@@ -7,9 +7,9 @@ weekly percentages, reset times and even-pace markers. Pace compares usage with
 the elapsed part of a limit window; it is a reference, not a forecast or a
 guarantee that a limit will not be reached. Missing readings stay unavailable.
 
-Version **0.2.7** adds a shared Desktop usage fade and compact spacing between
-stacked mod strips on Desktop and Terminal. It preserves responsive meters,
-anchored reset and pace details, other mods above the prompt, and quota behavior.
+Version **0.2.8** hides the 5-hour meter for accounts whose limit list has no
+5-hour limit, and lets the Weekly meter use the full strip. It preserves the
+Desktop usage fade, compact spacing, responsive meters and quota behavior.
 The plugin version is independent of Antiburn desktop app versions.
 
 ## Supported surfaces
@@ -111,6 +111,10 @@ keyboard alternatives. Activate the logo to open https://antiburn.com.
 
 The public plugin reads host quota measurements and can request account usage
 from `https://api.anthropic.com/api/oauth/usage` through Claude Code's HTTP API.
+In Terminal and Claude Desktop, a native reading with Weekly usage and no
+5-hour reading can trigger this account request once per session. The plugin
+reads only the account limit list from that response, to find if the account
+has a 5-hour limit, and keeps the native reading as the displayed values.
 The host keeps the credential and supplies an opaque authorization handle.
 Usage state stays in memory in the host session; the plugin does not persist
 readings, read transcripts or credentials files, or send plugin telemetry.
@@ -143,6 +147,7 @@ The host scrolls the combined tree when it exceeds the available row budget.
 
 Successful fallback readings are reused for 60 seconds. Concurrent refreshes
 share one request, and failures defer further account requests with backoff.
+A rate-limited 5-hour limit check defers Refresh account requests too.
 Refresh still checks native readings while account requests are deferred.
 The plugin does not poll usage or submit model prompts. Read the bundled
 [privacy description](PRIVACY.md) for destinations, authorization, retention and

@@ -1,5 +1,6 @@
 use super::*;
 use antiburn_local::discovery::SessionLog;
+use antiburn_local::discovery::agents::claude::with_point_query_fixture_home;
 use antiburn_local::platform::environment::DiscoveryEnvironment;
 
 mod claude_parent_child;
@@ -34,6 +35,7 @@ async fn evidence_pass_rejects_a_file_that_changed_after_discovery() {
             path: None,
             fingerprint: Some("sv1:stale-discovery-claim".to_owned()),
             generation: 1,
+            inline_claude_desktop: false,
         },
         PassSignal::new(),
         None,
@@ -277,6 +279,45 @@ fn kiro_v3_bundle_fingerprint_changes_when_the_journal_changes() {
     let before = fingerprint_of(&source);
     std::fs::write(journal, "journal changed").unwrap();
     assert_ne!(before, fingerprint_of(&source));
+}
+
+#[tokio::test]
+async fn stale_kiro_bundle_claim_fails_before_the_adapter_runs() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp
+        .path()
+        .join("sess_22222222-2222-4222-8222-222222222222");
+    std::fs::create_dir_all(&directory).unwrap();
+    let metadata = directory.join("session.json");
+    let journal = directory.join("messages.jsonl");
+    std::fs::write(&metadata, "invalid metadata").unwrap();
+    std::fs::write(&journal, "invalid journal").unwrap();
+    let source = SessionSource::File(metadata.clone());
+    let old = antiburn_local::discovery::source_version::bundle_fingerprint(
+        &source,
+        SourceFormat::KiroCliV3Bundle,
+    )
+    .unwrap();
+    std::fs::write(journal, "different invalid journal").unwrap();
+    let pass = analyze_located_for_evidence(
+        AgentKind::Kiro,
+        "22222222-2222-4222-8222-222222222222",
+        ClaimedSource {
+            path: Some(metadata),
+            fingerprint: Some(old),
+            generation: 1,
+            inline_claude_desktop: false,
+        },
+        PassSignal::new(),
+        None,
+        None,
+        LocatedTranscripts {
+            source,
+            children: Vec::new(),
+        },
+    )
+    .await;
+    assert_eq!(pass.outcome, PassOutcome::SourceChanged);
 }
 
 #[test]
@@ -1874,11 +1915,13 @@ fn an_inline_source_records_matching_and_mismatching_generations() {
         path: None,
         fingerprint: Some(fingerprint),
         generation: 9,
+        inline_claude_desktop: false,
     };
     let mismatching = ClaimedSource {
         path: None,
         fingerprint: Some("sv1:different".to_string()),
         generation: 9,
+        inline_claude_desktop: false,
     };
     let actual = inline_fingerprint(&content);
     let StreamOutcome::Published { session, .. } = stream_vendor(
@@ -2497,6 +2540,7 @@ async fn duplicate_rollouts_use_the_claimed_file_and_keep_change_detection() {
                 path: Some(path.clone()),
                 fingerprint: Some(fingerprint.clone()),
                 generation: 0,
+                inline_claude_desktop: false,
             },
             PassSignal::new(),
             None,
@@ -2515,6 +2559,7 @@ async fn duplicate_rollouts_use_the_claimed_file_and_keep_change_detection() {
                 path: Some(path.clone()),
                 fingerprint: Some(fingerprint),
                 generation: 0,
+                inline_claude_desktop: false,
             },
             PassSignal::new(),
             None,
@@ -2533,6 +2578,7 @@ async fn duplicate_rollouts_use_the_claimed_file_and_keep_change_detection() {
             path: Some(first.clone()),
             fingerprint: None,
             generation: 0,
+            inline_claude_desktop: false,
         },
         PassSignal::new(),
         None,
@@ -2619,6 +2665,7 @@ async fn other_vendor_files_publish_from_the_selected_duplicate() {
                     path: Some(path.clone()),
                     fingerprint: None,
                     generation: 0,
+                    inline_claude_desktop: false,
                 },
                 PassSignal::new(),
                 None,
@@ -2633,4 +2680,105 @@ async fn other_vendor_files_publish_from_the_selected_duplicate() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn missing_claude_desktop_inline_session_uses_only_the_point_query() {
+    let home = tempfile::tempdir().unwrap();
+    let pass = with_point_query_fixture_home(
+        home.path(),
+        analyze_for_evidence(
+            AgentKind::Claude,
+            "00000000-0000-4000-8000-00000000d351",
+            None,
+            ClaimedSource {
+                path: None,
+                fingerprint: None,
+                generation: 0,
+                inline_claude_desktop: true,
+            },
+            PassSignal::new(),
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(pass.outcome, PassOutcome::SourceMissing);
+}
+
+#[tokio::test]
+async fn claude_desktop_point_query_finds_transcript_and_rejects_manifest_fingerprint() {
+    let fixture = tempfile::tempdir().unwrap();
+    let home = fixture.path();
+    let session_id = "22222222-2222-4222-8222-222222222222";
+    let project = home.join(".claude").join("projects").join("fixture");
+    let transcript = project.join(format!("{session_id}.jsonl"));
+    tokio::fs::create_dir_all(&project).await.unwrap();
+    tokio::fs::write(&transcript, "{}\n").await.unwrap();
+    let manifest = serde_json::json!({
+        "sessionId": "local-session",
+        "cliSessionId": session_id,
+        "cwd": home,
+    });
+
+    let pass = with_point_query_fixture_home(
+        home,
+        analyze_for_evidence(
+            AgentKind::Claude,
+            session_id,
+            None,
+            ClaimedSource {
+                path: None,
+                fingerprint: Some(inline_fingerprint(&manifest.to_string())),
+                generation: 1,
+                inline_claude_desktop: true,
+            },
+            PassSignal::new(),
+            None,
+            None,
+        ),
+    )
+    .await;
+
+    assert_eq!(
+        tokio::fs::canonicalize(pass.analysis.source_path.unwrap())
+            .await
+            .unwrap(),
+        tokio::fs::canonicalize(transcript).await.unwrap()
+    );
+    assert_eq!(pass.outcome, PassOutcome::SourceChanged);
+    assert!(pass.source_fingerprint.is_none());
+    assert!(pass.evidence.is_none());
+}
+
+#[test]
+fn only_claude_desktop_manifest_claims_skip_full_discovery() {
+    let claim = |inline_claude_desktop| ClaimedSource {
+        path: None,
+        fingerprint: None,
+        generation: 0,
+        inline_claude_desktop,
+    };
+    assert_eq!(
+        evidence_lookup(AgentKind::Claude, &claim(true), None),
+        EvidenceLookup::PointQuery
+    );
+    assert_eq!(
+        evidence_lookup(AgentKind::Claude, &claim(true), Some("")),
+        EvidenceLookup::PointQuery
+    );
+    assert_eq!(
+        evidence_lookup(AgentKind::Claude, &claim(false), None),
+        EvidenceLookup::FullDiscovery
+    );
+    assert_eq!(
+        evidence_lookup(AgentKind::Claude, &claim(true), Some("Ubuntu")),
+        EvidenceLookup::FullDiscovery,
+        "a WSL claim must search its distribution, not this computer's home"
+    );
+    assert_eq!(
+        evidence_lookup(AgentKind::Cursor, &claim(true), None),
+        EvidenceLookup::FullDiscovery,
+        "only Claude has the Desktop point query"
+    );
 }

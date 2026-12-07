@@ -491,10 +491,23 @@ pub async fn canonical_main_repo_root_with_access(
     repo_root: &Path,
     access: &(impl Fn(&Path) -> bool + Sync + ?Sized),
 ) -> Option<PathBuf> {
+    canonical_main_repo_root_with_lookup(repo_root, access, async || {
+        git_common_dir_at(repo_root).await.ok().flatten()
+    })
+    .await
+}
+
+/// Check checkout access before reading its common directory.
+/// Check main-root access before and after canonicalization.
+pub async fn canonical_main_repo_root_with_lookup(
+    repo_root: &Path,
+    access: &(impl Fn(&Path) -> bool + Sync + ?Sized),
+    common_dir: impl AsyncFnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
     if !access(repo_root) {
         return None;
     }
-    if let Ok(Some(common_dir)) = git_common_dir_at(repo_root).await
+    if let Some(common_dir) = common_dir().await
         && common_dir.file_name().and_then(|name| name.to_str()) == Some(".git")
         && let Some(main_root) = common_dir.parent()
     {
@@ -834,6 +847,33 @@ pub async fn remote_url_at(repo: &Path, remote: &str) -> Result<Option<String>> 
     remote_url_at_with_access(repo, remote, &|_| true).await
 }
 
+/// Read the only configured origin URL. Multiple URLs are ambiguous. Read the
+/// config value directly so transport URL rewrites do not change the identity.
+pub async fn unique_origin_url_at(repo: &Path) -> Result<Option<String>> {
+    let output = guarded_run_git_output_at(
+        repo,
+        &[
+            "config",
+            "--local",
+            "--null",
+            "--get-all",
+            "remote.origin.url",
+        ],
+        &[],
+        &|_| true,
+    )
+    .await
+    .context("failed to read Git origin")?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let values = String::from_utf8(output.stdout).context("Git origin was not valid UTF-8")?;
+    Ok(values
+        .strip_suffix('\0')
+        .filter(|url| !url.is_empty() && !url.contains('\0'))
+        .map(str::to_owned))
+}
+
 pub async fn remote_url_at_with_access(
     repo: &Path,
     remote: &str,
@@ -872,6 +912,40 @@ pub async fn remote_urls_at(repo: &Path) -> Result<Vec<String>> {
         }
     }
     Ok(urls.into_iter().collect())
+}
+
+/// Read exact registered worktree paths. A failed listing cannot be used for
+/// approval of a repository's full set of working directories.
+pub async fn registered_worktree_paths_at(repo: &Path) -> Result<Vec<PathBuf>> {
+    let output = guarded_run_git_output_at(
+        repo,
+        &["worktree", "list", "--porcelain", "-z"],
+        &[],
+        &|_| true,
+    )
+    .await
+    .context("failed to list registered Git worktrees")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "failed to list registered Git worktrees"
+    );
+    let records = String::from_utf8(output.stdout).context("Git worktrees were not valid UTF-8")?;
+    let paths: Vec<_> = records
+        .split('\0')
+        .filter_map(|field| field.strip_prefix("worktree "))
+        .map(PathBuf::from)
+        .collect();
+    let listed_checkout = if cfg!(windows) {
+        use crate::repositories::repo_root_identity;
+        let identity = repo_root_identity(repo);
+        paths
+            .iter()
+            .any(|path| repo_root_identity(path) == identity)
+    } else {
+        paths.iter().any(|path| path == repo)
+    };
+    anyhow::ensure!(listed_checkout, "Git did not list the main checkout");
+    Ok(paths)
 }
 
 /// Return the canonical repo root plus linked worktree roots for a repository.
@@ -1686,6 +1760,11 @@ mod tests {
             dir.path().canonicalize().expect("canonical temp repo")
         );
         assert_eq!(worktree_count_at(dir.path()).await, 2);
+        let canonical = dir.path().canonicalize().expect("canonical main repo");
+        let paths = registered_worktree_paths_at(&canonical)
+            .await
+            .expect("list worktrees from a canonical checkout path");
+        assert_eq!(paths.len(), 2);
     }
 
     #[test]

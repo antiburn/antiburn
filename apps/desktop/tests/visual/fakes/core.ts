@@ -2,8 +2,9 @@ import { emptyCloudSnapshot } from "../../../src/lib/cloud"
 import { AGENT_SLUGS, agentDisplayName } from "../../../src/lib/presentation/agents"
 import type { AllowanceUsageSummaryPayload } from "../../../src/lib/providerUsageIpc"
 import { emitFixtureEvent } from "./event"
+import { holdFolderPage } from "./folderDiscovery"
+import type { CloudProjectCursor } from "../../../src/lib/cloud"
 import { fixtureDetailMap, fixtureIsland, fixtureTokenMap } from "./hud"
-import { hasRemoteFixture, remoteFixtureCommand, remoteFixtureIds } from "./remote"
 import { fixtureCheckAvailability, fixtureChecksReport, setFixtureCheckEnabled } from "./checks"
 import {
   fixtureProviderCommand,
@@ -27,6 +28,9 @@ declare global {
 type FixtureState = "populated" | "empty" | "loading" | "error" | "long"
 type FixtureFault = "session-analysis" | "scale-save" | "peek-data"
 
+const promotionHistoryKey = "antiburn.fixture.native-promotion-history"
+const retiredPromotionsKey = "antiburn.fixture.retired-promotions"
+
 const now = "2026-09-15T00:00:00.000Z"
 
 function fixtureState(): FixtureState {
@@ -45,6 +49,21 @@ function fixtureFault(): FixtureFault | null {
     : null
 }
 
+function hasUnifiedSettingsFixture(): boolean {
+  return new URLSearchParams(window.location.search).get("unifiedSettings") === "1"
+}
+
+function unifiedSettingsRepository() {
+  if (!new URLSearchParams(window.location.search).has("unifiedLongNames"))
+    return { name: "antiburn", path: "/Users/fixture/antiburn" }
+  const name =
+    "Editorial notes and session experiments for the research archive and working group"
+  return {
+    name,
+    path: `/Users/fixture/Projects/A long parent folder used to check the available space/${name}`,
+  }
+}
+
 const usageWindow = {
   tokensIn: 1_280_000,
   tokensOut: 184_000,
@@ -60,7 +79,7 @@ const settings = {
   interfaceScalePercent: 100,
   theme: "system",
   activityWindowDays: 7,
-  sessionDataRetentionDays: -1,
+  sessionDataRetentionDays: 30,
   onboardingCompleted: false,
   launchAtLogin: true,
   autoUpdate: true,
@@ -288,18 +307,6 @@ function fixtureEntries(state: FixtureState) {
         models: [],
         modelRuns: [],
       }))
-  if (hasRemoteFixture()) {
-    return [
-      ...entries,
-      ...entries.map((entry, index) => ({
-        ...entry,
-        sessionId: `remote-${index}`,
-        title: index === 0 ? "Review remote changes" : "Inspect build results",
-        remoteHostId: remoteFixtureIds[index],
-        isActive: false,
-      })),
-    ]
-  }
   if (state !== "long") return entries
   return entries.map((entry, index) =>
     index === 1
@@ -361,9 +368,9 @@ const nudge = {
 }
 
 let sidebarPreferences: Record<string, unknown> = {}
+let addedScanRoot: { path: string; enabled: boolean } | undefined
 
 function dataFor(command: string, args: Record<string, unknown> | undefined): unknown {
-  if (command.includes("remote_")) return remoteFixtureCommand(command, args)
   const state = fixtureState()
   const fault = fixtureFault()
   const empty = state === "empty"
@@ -390,14 +397,19 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
     return Promise.reject(new Error("Fixture interface scale save failure"))
   if (fault === "peek-data" && command === "get_popover_peek_data")
     return Promise.reject(new Error("Fixture preview data failure"))
+  const emptyFolders = new URLSearchParams(window.location.search).has("unifiedEmptyFolders")
+  const folderStability = new URLSearchParams(window.location.search).has("folderStability")
+  if (emptyFolders && ["list_session_folders", "list_scan_roots"].includes(command)) return []
   switch (command) {
     case "get_agent_integrations":
       return []
     case "agent_session_locations":
       return []
-    case "get_settings":
+    case "get_settings": {
+      const theme = new URLSearchParams(window.location.search).get("theme")
       return {
         ...settings,
+        theme: theme === "light" || theme === "dark" ? theme : "system",
         onboardingCompleted:
           new URLSearchParams(window.location.search).get("onboarding") === "complete",
         liveUsageStarted: true,
@@ -406,12 +418,184 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
           Number(new URLSearchParams(window.location.search).get("scale")) || 100,
         ...sidebarPreferences,
       }
+    }
     case "hud_island_available":
       return new URLSearchParams(window.location.search).get("hud") !== "floating"
     case "cloud_status":
-      return emptyCloudSnapshot
+      return hasUnifiedSettingsFixture()
+        ? {
+            ...emptyCloudSnapshot,
+            authEnabled: true,
+            captureEnabled: true,
+            syncEnabled: true,
+            status: "signed_in",
+            identity: { id: "fixture-account", login: "fixture" },
+            destination: { id: "fixture-personal", name: "Personal", kind: "personal" },
+            draft: { screen: "folders", folders: [] },
+          }
+        : {
+            ...emptyCloudSnapshot,
+            authEnabled:
+              new URLSearchParams(window.location.search).get("onboardingCloud") === "enabled",
+          }
+    case "cloud_workspaces": {
+      if (!hasUnifiedSettingsFixture()) return null
+      const workspaces = () => [
+        { id: "fixture-personal", name: "Personal", kind: "personal" },
+        ...(!new URLSearchParams(window.location.search).has("unifiedPersonalOnly") &&
+        !document.body.dataset.folderTeamLost
+          ? [{ id: "fixture-team", name: "Design Studio", kind: "team" }]
+          : []),
+      ]
+      if (folderStability && document.body.dataset.holdFolderWorkspaces)
+        return new Promise((resolve) => {
+          window.addEventListener("fixture:folder-workspaces", () => resolve(workspaces()), {
+            once: true,
+          })
+        })
+      return workspaces()
+    }
+    case "cloud_project_groups": {
+      if (!hasUnifiedSettingsFixture()) return { groups: [], sourceRoots: [], nextCursor: null }
+      if (folderStability)
+        return holdFolderPage((args?.after ?? null) as CloudProjectCursor | null)
+      const { name, path } = unifiedSettingsRepository()
+      const sourcePath = "/Users/fixture/.claude/projects/fixture-antiburn"
+      const discovery = {
+        groups: [
+          {
+            id: "fixture-repo",
+            environment: "native",
+            label: name,
+            path,
+            folderPaths: [path],
+            worktreeCount: 0,
+            agents: ["claude-code"],
+            sessionCount: 48,
+            captureSessionCount: 48,
+            captureSupported: true,
+            groupingComplete: true,
+            projects: [{ sourceKind: "claude_jsonl", sourcePath, projectPath: path }],
+          },
+          {
+            id: "fixture-local-notes",
+            environment: "native",
+            label: "research-notes",
+            path: "/Users/fixture/research-notes",
+            folderPaths: ["/Users/fixture/research-notes"],
+            worktreeCount: 0,
+            agents: ["antigravity"],
+            sessionCount: 12,
+            captureSessionCount: 0,
+            captureSupported: false,
+            groupingComplete: true,
+            projects: [],
+          },
+        ],
+        sourceRoots: [{ sourceKind: "claude_jsonl", path: sourcePath }],
+        nextCursor: null,
+        partial: false,
+      }
+      if (new URLSearchParams(window.location.search).has("unifiedProjectsLoading"))
+        return new Promise((resolve) => {
+          window.addEventListener(
+            "fixture:release-unified-projects",
+            (event) =>
+              resolve(
+                event instanceof CustomEvent && event.detail === "partial"
+                  ? {
+                      ...discovery,
+                      groups: emptyFolders
+                        ? discovery.groups.slice(1)
+                        : discovery.groups.slice(0, 1),
+                      partial: true,
+                    }
+                  : discovery,
+              ),
+            {
+              once: true,
+            },
+          )
+        })
+      return discovery
+    }
+    case "cloud_sync_status": {
+      if (!hasUnifiedSettingsFixture()) return null
+      const interrupted = new URLSearchParams(window.location.search).has(
+        "unifiedInterruptedUploads",
+      )
+      const needsRetry = interrupted && !document.body.dataset.retriedUploads
+      const policy = {
+        storageKnown: true,
+        status: folderStability && document.body.dataset.folderSyncing ? "syncing" : "ready",
+        accountId: "fixture-account",
+        destinationId: "fixture-personal",
+        consentVersion: "desktop-project-sync-v1",
+        policyRevision: "fixture-settings-policy",
+        deviceUploadEnabled: true,
+        paused: false,
+        selectedSources: [
+          {
+            sourceKind: "claude_jsonl",
+            path: "/Users/fixture/.claude/projects/fixture-antiburn",
+          },
+        ],
+        projects: [
+          {
+            sourceKind: "claude_jsonl",
+            sourcePath: "/Users/fixture/.claude/projects/fixture-antiburn",
+            projectPath: unifiedSettingsRepository().path,
+          },
+        ],
+        projectChoices: { "fixture-repo": true },
+        savedFolders: [{ groupId: "fixture-repo", path: unifiedSettingsRepository().path }],
+        queuedCount: 0,
+        interruptedCount: 0,
+        fencedCount: 0,
+        acceptedCount: 0,
+        suppressedCount: 0,
+        ...(folderStability &&
+          document.body.dataset.folderSyncing && {
+            fullSyncInProgress: true,
+            uploadProgress: { uploaded: 1, total: 2 },
+          }),
+        ...(interrupted && {
+          status: needsRetry ? "interrupted" : "syncing",
+          interruptedCount: needsRetry ? 7 : 0,
+          retryAvailable: needsRetry,
+          backgroundSyncInProgress: true,
+          backgroundProgress: { uploaded: 1, total: 3 },
+        }),
+        progress: {
+          negotiated: false,
+          totalCompressedBytes: 0,
+          requiredTransferBytes: 0,
+          reusedBytes: 0,
+          confirmedUploadBytes: 0,
+        },
+      }
+      if (emptyFolders) return { ...policy, savedFolders: [], projects: [], projectChoices: {} }
+      if (!new URLSearchParams(window.location.search).has("unifiedTeamSelected")) return policy
+      return {
+        ...policy,
+        projects: [],
+        projectChoices: {},
+        teamStatuses: [
+          { ...policy, destinationId: "fixture-team", workspaceName: "Design Studio" },
+        ],
+      }
+    }
+    case "cloud_retry_sync":
+      document.body.dataset.retriedUploads = "true"
+      return dataFor("cloud_sync_status", undefined)
     case "cloud_begin":
       return emptyCloudSnapshot
+    case "cloud_enable_sync":
+    case "cloud_set_sync_project":
+      if (folderStability) document.body.dataset.folderPolicyWrites = command
+      return null
+    case "plugin:opener|open_url":
+      return null
     case "cloud_cancel":
       return { ...emptyCloudSnapshot, status: "cancelled" }
     case "get_promotion_readiness": {
@@ -422,7 +606,30 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
       return {
         manual,
         automatic: manual && params.get("promoSession") !== "current" && delayElapsed,
+        seenPromotions: JSON.parse(sessionStorage.getItem(promotionHistoryKey) ?? "[]"),
+        retiredPromotions: JSON.parse(sessionStorage.getItem(retiredPromotionsKey) ?? "[]"),
+        cloudEnabled:
+          params.get("onboardingCloud") === "enabled" || hasUnifiedSettingsFixture(),
+        claudeModInstalled: params.get("claudeModInstalled") === "true",
       }
+    }
+    case "mark_promotions_seen": {
+      if (new URLSearchParams(window.location.search).get("promoSeenWrite") === "fail") {
+        throw new Error("Fixture could not save promotion history")
+      }
+      const seen = new Set<string>(
+        JSON.parse(sessionStorage.getItem(promotionHistoryKey) ?? "[]"),
+      )
+      for (const key of args?.keys as readonly string[]) seen.add(key)
+      sessionStorage.setItem(promotionHistoryKey, JSON.stringify([...seen]))
+      return null
+    }
+    case "retire_promotion": {
+      const id = String(args?.id)
+      const retired: string[] = JSON.parse(sessionStorage.getItem(retiredPromotionsKey) ?? "[]")
+      if (retired.includes(id)) return false
+      sessionStorage.setItem(retiredPromotionsKey, JSON.stringify([...retired, id]))
+      return true
     }
     case "get_onboarding_state":
       return (
@@ -455,11 +662,15 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
     case "app_info":
       return {
         appVersion: "0.5.2",
+        cloudEnabled:
+          new URLSearchParams(window.location.search).get("onboardingCloud") === "enabled" ||
+          hasUnifiedSettingsFixture(),
         debugBuild: true,
         arch: "arm64",
         pricingCatalogVersion: "fixture",
         schemaVersion: 1,
         dataDir: "/fixture",
+        ...(hasUnifiedSettingsFixture() && { homeDirectory: "/Users/fixture" }),
         indexedSessions: 128,
         databaseBytes: 58_720_256,
         updatesSupported: false,
@@ -467,6 +678,35 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
         analyticsEnvironmentDisabled: false,
         analyticsOperator: null,
       }
+    case "get_session_hygiene": {
+      const mode = new URLSearchParams(window.location.search).get("slow-hygiene")
+      if (mode) {
+        const sessions = args?.sessions as { agent: string }[]
+        return new Promise((resolve) =>
+          setTimeout(
+            () =>
+              resolve(
+                sessions.map(({ agent }) => ({
+                  evidenceState: "ready",
+                  unusedResources: null,
+                  badges: [
+                    {
+                      id: "sessionOverdepth",
+                      status:
+                        mode === "sparse" && agent === "claude-code" ? "clean" : "finding",
+                      notAssessedReason: null,
+                    },
+                  ],
+                })),
+              ),
+            1200,
+          ),
+        )
+      }
+      return undefined
+    }
+    case "session_activity_stream":
+      return fixtureActivityStream(state, args?.request as ActivityStreamRequest)
     case "list_recent_sessions":
       return empty ? [] : fixtureEntries(state)
     case "get_provider_usage":
@@ -573,9 +813,47 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
       return { deferred: [], granted: [], supported: false }
     case "default_scan_roots":
       return ["/Users/fixture/.codex", "/Users/fixture/.claude"]
+    case "add_scan_root":
+      if (folderStability && typeof args?.path === "string")
+        addedScanRoot = { path: args.path, enabled: true }
+      return addedScanRoot ? [addedScanRoot] : []
     case "list_scan_roots":
-      return ["/Users/fixture/projects"]
+    case "set_scan_root_enabled":
+      return [
+        { path: "/Users/fixture/projects", enabled: true },
+        ...(addedScanRoot ? [addedScanRoot] : []),
+      ]
+    case "list_session_folders":
     case "list_repositories":
+      if (command === "list_session_folders" && hasUnifiedSettingsFixture()) {
+        const { name, path } = unifiedSettingsRepository()
+        return [
+          {
+            key: "fixture-local-repo",
+            repoName: name,
+            fullName: `fixture/${name}`,
+            status: "ready",
+            repoRoot: path,
+            suspectedPath: null,
+            worktreeCount: 0,
+            sessionCount: 48,
+            wslDistro: null,
+            enabled: true,
+          },
+          {
+            key: "fixture-local-notes",
+            repoName: "research-notes",
+            fullName: "fixture/research-notes",
+            status: "ready",
+            repoRoot: "/Users/fixture/research-notes",
+            suspectedPath: null,
+            worktreeCount: 0,
+            sessionCount: 12,
+            wslDistro: null,
+            enabled: true,
+          },
+        ]
+      }
       return empty
         ? []
         : [
@@ -676,6 +954,53 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
   }
 }
 
+type FixtureActivityEntry = ReturnType<typeof fixtureEntries>[number]
+type ActivityStreamRequest = { kind: "open" | "read" | "refresh" | "close"; id: string }
+
+let activityStream:
+  | { id: string; rows: FixtureActivityEntry[]; offset: number; remainingFailures: number }
+  | undefined
+
+function fixtureActivityStream(state: FixtureState, request: ActivityStreamRequest) {
+  if (request.kind === "open") {
+    const fixture = fixtureEntries(state)
+    const rows = new URLSearchParams(window.location.search).has("infinite")
+      ? Array.from({ length: 551 }, (_, index) => ({
+          ...fixture[0]!,
+          agent: index < 50 ? "codex" : "claude-code",
+          sessionId: `infinite-${index + 1}`,
+          title: `Streamed session ${index + 1}`,
+          isActive: false,
+          timestamp: new Date(Date.parse(now) - (index + 1) * 1000).toISOString(),
+        }))
+      : state === "empty"
+        ? []
+        : fixture
+    const remainingFailures = Number(
+      new URLSearchParams(window.location.search).get("stream-failures"),
+    )
+    activityStream = { id: request.id, rows, offset: 0, remainingFailures }
+  }
+  if (activityStream?.id !== request.id) return
+  if (request.kind === "close") {
+    activityStream = undefined
+    return
+  }
+  if (request.kind === "read" && activityStream.remainingFailures > 0) {
+    activityStream.remainingFailures -= 1
+    throw new Error("Fixture activity read failed")
+  }
+  const index = request.kind === "refresh" ? 0 : activityStream.offset
+  const entries = activityStream.rows.slice(index, index + 50)
+  if (request.kind !== "refresh") activityStream.offset += entries.length
+  return {
+    entries,
+    exhausted: activityStream.offset >= activityStream.rows.length,
+    agents: [...new Set(activityStream.rows.map((row) => row.agent))],
+    total: request.kind === "read" ? null : activityStream.rows.length,
+  }
+}
+
 export function isTauri(): boolean {
   return true
 }
@@ -695,7 +1020,17 @@ export async function invoke<T>(command: string, args?: Record<string, unknown>)
     window.__ANTIBURN_VISUAL_PROVIDER_REQUESTS__ ??= []
     window.__ANTIBURN_VISUAL_PROVIDER_REQUESTS__.push({ command, args })
   }
-  if (["open_settings_window", "set_settings", "set_interface_scale"].includes(command)) {
+  if (
+    [
+      "open_settings_window",
+      "set_settings",
+      "set_interface_scale",
+      "cloud_retry_sync",
+      "cloud_backfill_sync",
+      "cloud_enable_sync",
+      "cloud_set_sync_enabled",
+    ].includes(command)
+  ) {
     window.__ANTIBURN_VISUAL_SETTINGS_CALLS__ ??= []
     window.__ANTIBURN_VISUAL_SETTINGS_CALLS__.push({ command, args })
   }

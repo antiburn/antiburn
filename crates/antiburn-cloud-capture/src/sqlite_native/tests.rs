@@ -1,226 +1,15 @@
 use super::SqliteNativeWriter;
 use crate::{Error, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use rusqlite::{Connection, DatabaseName, OpenFlags, params, types::Value};
-use serde::Deserialize;
-use std::collections::{BTreeSet, VecDeque};
+use rusqlite::{
+    Connection, DatabaseName, OpenFlags, params,
+    types::{Value, ValueRef},
+};
 use std::time::{Duration, Instant};
 
-#[derive(Debug, PartialEq, Eq)]
-enum NativeCell {
-    Null,
-    Integer(i64),
-    Real(u64),
-    Text(Vec<u8>),
-    Blob(Vec<u8>),
-}
-
-#[derive(Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-struct NativeColumn {
-    name: String,
-    declared_type: String,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct NativeTable {
-    name: String,
-    columns: Vec<NativeColumn>,
-    key_columns: Vec<usize>,
-    order_columns: Vec<usize>,
-    rows: Vec<Vec<NativeCell>>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum Envelope {
-    Header {
-        format: String,
-        version: u32,
-        text_encoding: String,
-    },
-    Table {
-        name: String,
-        columns: Vec<NativeColumn>,
-        key_columns: Vec<usize>,
-        order_columns: Vec<usize>,
-    },
-    Row,
-    Cell {
-        r#type: String,
-        decimal: Option<String>,
-        bits: Option<String>,
-        bytes: Option<u64>,
-    },
-    Data {
-        base64: String,
-    },
-    RowEnd,
-    End,
-}
-
-/// This oracle reads envelopes only. It neither uses writer helpers nor imports
-/// cells into SQLite, where column affinity could change their storage class.
-fn decode(bytes: &[u8]) -> std::result::Result<(String, Vec<NativeTable>), String> {
-    if !bytes.ends_with(b"\n") {
-        return Err("missing final LF".into());
-    }
-    let mut records = VecDeque::new();
-    for line in bytes[..bytes.len() - 1].split(|byte| *byte == b'\n') {
-        if line.is_empty() || line.len() + 1 > 65_536 {
-            return Err("invalid envelope length".into());
-        }
-        let envelope: Envelope = serde_json::from_slice(line).map_err(|error| error.to_string())?;
-        let object: serde_json::Value =
-            serde_json::from_slice(line).map_err(|error| error.to_string())?;
-        let expected: &[&str] = match &envelope {
-            Envelope::Header { .. } => &["kind", "format", "version", "text_encoding"],
-            Envelope::Table { .. } => &["kind", "name", "columns", "key_columns", "order_columns"],
-            Envelope::Row | Envelope::RowEnd | Envelope::End => &["kind"],
-            Envelope::Data { .. } => &["kind", "base64"],
-            Envelope::Cell { r#type, .. } => match r#type.as_str() {
-                "null" => &["kind", "type"],
-                "integer" => &["kind", "type", "decimal"],
-                "real" => &["kind", "type", "bits"],
-                "text" | "blob" => &["kind", "type", "bytes"],
-                _ => return Err("unknown cell type".into()),
-            },
-        };
-        let keys: BTreeSet<_> = object
-            .as_object()
-            .ok_or("not an object")?
-            .keys()
-            .map(String::as_str)
-            .collect();
-        if keys != expected.iter().copied().collect() {
-            return Err("invalid envelope fields".into());
-        }
-        records.push_back(envelope);
-    }
-    let encoding = match records.pop_front() {
-        Some(Envelope::Header {
-            format,
-            version: 1,
-            text_encoding,
-        }) if format == "antiburn-sqlite-native"
-            && matches!(text_encoding.as_str(), "UTF-8" | "UTF-16le" | "UTF-16be") =>
-        {
-            text_encoding
-        }
-        _ => return Err("missing or invalid header".into()),
-    };
-    let mut tables = Vec::new();
-    let mut names = BTreeSet::new();
-    loop {
-        let mut table = match records.pop_front() {
-            Some(Envelope::Table {
-                name,
-                columns,
-                key_columns,
-                order_columns,
-            }) => {
-                if !names.insert(name.to_ascii_lowercase()) || columns.is_empty() {
-                    return Err("invalid table declaration".into());
-                }
-                let mut column_names = BTreeSet::new();
-                if columns
-                    .iter()
-                    .any(|column| !column_names.insert(column.name.to_ascii_lowercase()))
-                {
-                    return Err("duplicate column".into());
-                }
-                for indices in [&key_columns, &order_columns] {
-                    let distinct: BTreeSet<_> = indices.iter().copied().collect();
-                    if distinct.len() != indices.len()
-                        || indices.iter().any(|index| *index >= columns.len())
-                    {
-                        return Err("invalid column index".into());
-                    }
-                }
-                NativeTable {
-                    name,
-                    columns,
-                    key_columns,
-                    order_columns,
-                    rows: Vec::new(),
-                }
-            }
-            Some(Envelope::End) if records.is_empty() => return Ok((encoding, tables)),
-            _ => return Err("expected table or final end".into()),
-        };
-        while matches!(records.front(), Some(Envelope::Row)) {
-            records.pop_front();
-            let mut cells = Vec::new();
-            for _ in &table.columns {
-                let Some(Envelope::Cell {
-                    r#type,
-                    decimal,
-                    bits,
-                    bytes,
-                }) = records.pop_front()
-                else {
-                    return Err("missing cell".into());
-                };
-                let cell = match r#type.as_str() {
-                    "null" if decimal.is_none() && bits.is_none() && bytes.is_none() => {
-                        NativeCell::Null
-                    }
-                    "integer" if bits.is_none() && bytes.is_none() => {
-                        let decimal = decimal.ok_or("missing integer")?;
-                        let integer: i64 = decimal.parse().map_err(|_| "invalid integer")?;
-                        if integer.to_string() != decimal {
-                            return Err("noncanonical integer".into());
-                        }
-                        NativeCell::Integer(integer)
-                    }
-                    "real" if decimal.is_none() && bytes.is_none() => {
-                        let bits = bits.ok_or("missing real")?;
-                        if bits.len() != 16
-                            || !bits
-                                .bytes()
-                                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                        {
-                            return Err("invalid real bits".into());
-                        }
-                        NativeCell::Real(
-                            u64::from_str_radix(&bits, 16).map_err(|_| "invalid real")?,
-                        )
-                    }
-                    "text" | "blob" if decimal.is_none() && bits.is_none() => {
-                        let mut remaining = bytes.ok_or("missing byte length")?;
-                        let mut decoded = Vec::new();
-                        while remaining != 0 {
-                            let Some(Envelope::Data { base64 }) = records.pop_front() else {
-                                return Err("missing cell data".into());
-                            };
-                            let fragment =
-                                STANDARD.decode(&base64).map_err(|_| "invalid base64")?;
-                            if fragment.len() as u64 != remaining.min(32_768)
-                                || STANDARD.encode(&fragment) != base64
-                            {
-                                return Err("invalid fragment length or padding".into());
-                            }
-                            remaining -= fragment.len() as u64;
-                            decoded.extend_from_slice(&fragment);
-                        }
-                        if r#type == "text" {
-                            NativeCell::Text(decoded)
-                        } else {
-                            NativeCell::Blob(decoded)
-                        }
-                    }
-                    _ => return Err("invalid cell".into()),
-                };
-                cells.push(cell);
-            }
-            if !matches!(records.pop_front(), Some(Envelope::RowEnd)) {
-                return Err("missing row_end".into());
-            }
-            table.rows.push(cells);
-        }
-        tables.push(table);
-    }
-}
+#[path = "test_decode.rs"]
+mod test_decode;
+use test_decode::{Envelope, NativeCell, NativeTable, decode, observable_columns};
 
 fn snapshot(connection: &Connection) {
     connection
@@ -263,18 +52,7 @@ fn observable_table(
     order: Vec<usize>,
     rowids: &[i64],
 ) -> NativeTable {
-    let columns: Vec<NativeColumn> = connection
-        .prepare("SELECT name, type FROM pragma_table_info(?1) ORDER BY cid")
-        .unwrap()
-        .query_map([name], |row| {
-            Ok(NativeColumn {
-                name: row.get(0)?,
-                declared_type: row.get(1)?,
-            })
-        })
-        .unwrap()
-        .map(|column| column.unwrap())
-        .collect();
+    let columns = observable_columns(connection, name);
     let rows = rowids
         .iter()
         .map(|rowid| {
@@ -284,22 +62,21 @@ fn observable_table(
                     let column = sql_name(&column.name);
                     let query = format!(
                         "SELECT typeof({column}), \
-                         CASE WHEN typeof({column}) IN ('integer', 'real') THEN {column} END, \
-                         CASE WHEN typeof({column}) IN ('text', 'blob') THEN CAST({column} AS BLOB) END \
+                         CASE WHEN typeof({column}) = 'text' THEN CAST({column} AS BLOB) ELSE {column} END \
                          FROM {} WHERE _rowid_ = ?1",
                         sql_name(name),
                     );
                     connection
                         .query_row(&query, [rowid], |row| {
-                            let kind: String = row.get(0)?;
-                            Ok(match kind.as_str() {
-                                "null" => NativeCell::Null,
-                                "integer" => NativeCell::Integer(row.get(1)?),
-                                "real" => NativeCell::Real(row.get::<_, f64>(1)?.to_bits()),
-                                "text" => NativeCell::Text(row.get(2)?),
-                                "blob" => NativeCell::Blob(row.get(2)?),
-                                _ => panic!("unexpected SQLite storage class"),
-                            })
+                            let value = row.get_ref(1)?;
+                            // The cast keeps native TEXT bytes in UTF-16 databases.
+                            if row.get::<_, String>(0)? == "text" {
+                                let ValueRef::Blob(bytes) = value else {
+                                    panic!("expected a BLOB from the TEXT cast");
+                                };
+                                return Ok(NativeCell::from(ValueRef::Text(bytes)));
+                            }
+                            Ok(NativeCell::from(value))
                         })
                         .unwrap()
                 })
@@ -1148,13 +925,17 @@ fn decoder_rejects_incomplete_ambiguous_and_interleaved_records() {
         valid.replace("{\"kind\":\"cell\",\"type\":\"blob\",\"bytes\":2}\n", ""),
         valid.replace("\"kind\":\"row\"", "\"kind\":\"row\",\"kind\":\"row\""),
         valid.replace("\"type\":\"blob\"", "\"type\":\"blob\",\"type\":\"blob\""),
+        valid.replace("\"bytes\":2", "\"bytes\":2,\"bytes\":2"),
         valid.replace("\"name\":\"key\"", "\"name\":\"key\",\"name\":\"key\""),
         valid.replace("\"version\":1", "\"version\":\"1\""),
         valid.replace("\"version\":1", "\"version\":2"),
+        valid.replace(",\"bytes\":2", ""),
+        valid.replace("\"bytes\":2", "\"bytes\":null"),
         valid.replace("\"bytes\":2", "\"bytes\":3"),
         valid.replace("\"AP8=\"", "\"AP8\""),
         valid.replace("\"key_columns\":[0]", "\"key_columns\":[2]"),
         valid.replace("\"key_columns\":[0]", "\"key_columns\":[0,0]"),
+        valid.replace("{\"kind\":\"row\"}", "[\"row\"]"),
         valid.replace("{\"kind\":\"row\"}", "{\"kind\":\"row\",\"rowid\":1}"),
         valid.replace(
             "\"type\":\"blob\",\"bytes\":2",

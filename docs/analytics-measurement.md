@@ -30,6 +30,15 @@ reports at the app-version boundary where this event ships. Missing identity,
 environment-disabled, unconfigured, and crashed-before-delivery cases remain
 unobserved; the event carries no properties beyond the standard envelope.
 
+### Cloud waitlist from Sessions Settings
+
+Count successful browser handoffs with `antiburn.cloud_waitlist_opened`, and
+segment at the first app version that emits it. To measure reach, compare
+distinct reporting installations that emitted it with those that viewed the
+Sessions Settings pane in the same period. Browser handoff does not establish
+page load, sign-up, or upload consent. Failed opens emit nothing. The event has
+no URL, account, session, or error fields.
+
 ### Sidebar Usage limits interactions
 
 `antiburn.usage_limits_interaction` measures explicit use of the pinned Usage
@@ -77,17 +86,17 @@ Use only app versions that emit each signal. The public catalog identifies
 current and legacy events; these rows explain interpretation limits, not
 which producers are enabled.
 
-| Signal | Reporting limit |
-| --- | --- |
-| `app_launched` | Includes unattended startup; it does not prove a visit or a new installation. |
-| `scan_completed` | Full-pass outcomes and count buckets show coarse discovery health. Scoped passes do not establish scan-attempt counts. |
-| `setting_toggled` | A saved control key does not establish direction, current adoption, or successful OS integration. |
-| `session_opened` | Records navigation intent before analysis loads, not successful detail rendering. |
-| `error_occurred` | Suppressed repeated full-scan failures do not supply a general operation failure rate. |
-| `unrecognized_records_observed` | Settings Insights observations describe reader-selected cohorts, not population parser failure rates. |
-| `claude_limit_reset_observed` | A gated, changed reset diagnostic is not evidence of a viewed or used reset. |
-| `quota_incidents_observed`, `provider_incidents_observed` | Report-time observations do not count incidents when they were ingested. |
-| `provider_incidents_ingested` | Counts installations that ingested fresh new incident evidence, not provider requests. A closed laptop reports nothing. |
+| Signal                                                    | Reporting limit                                                                                                         |
+| --------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `app_launched`                                            | Includes unattended startup; it does not prove a visit or a new installation.                                           |
+| `scan_completed`                                          | Full-pass outcomes and count buckets show coarse discovery health. Scoped passes do not establish scan-attempt counts.  |
+| `setting_toggled`                                         | A saved control key does not establish direction, current adoption, or successful OS integration.                       |
+| `session_opened`                                          | Records navigation intent before analysis loads, not successful detail rendering.                                       |
+| `error_occurred`                                          | Suppressed repeated full-scan failures do not supply a general operation failure rate.                                  |
+| `unrecognized_records_observed`                           | Settings Insights observations describe reader-selected cohorts, not population parser failure rates.                   |
+| `claude_limit_reset_observed`                             | A gated, changed reset diagnostic is not evidence of a viewed or used reset.                                            |
+| `quota_incidents_observed`, `provider_incidents_observed` | Report-time observations do not count incidents when they were ingested.                                                |
+| `provider_incidents_ingested`                             | Counts installations that ingested fresh new incident evidence, not provider requests. A closed laptop reports nothing. |
 
 Use the [event schema](../apps/desktop/src-tauri/src/analytics/event.rs) and
 [recording boundary](../apps/desktop/src-tauri/src/analytics/mod.rs) with the
@@ -150,10 +159,14 @@ The product question is whether the Claude Mod announcement earns deliberate
 interest and where readers stop in its short setup path. The single
 `antiburn.promotion_interaction` event uses `label` for one of
 `announcement_viewed`, `setup_viewed`, `primary_activated`,
-`learn_more_activated`, `command_copied`, or `dismissed`. Its `origin` is
+`learn_more_activated`, `command_copied`, `dismissed`, or `launcher_dismissed`. Its `origin` is
 `automatic` when the panel was opened by the post-onboarding announcement gate,
 and `user` when opened from the Claude Code Mod sidebar launcher. The origin is carried through the
 panel opening, including later clicks.
+
+The `launcher_dismissed` label records an explicit sidebar dismissal once per
+promotion ID in the local profile, after the local store commits the
+retirement. Its origin is `user`. Count it separately from panel dismissal.
 
 Emit screen views only after the screen is visible, at most once for each
 screen per panel opening. Emit each action label at most once per opening.
@@ -268,20 +281,9 @@ use. No selected-agent arrays, raw serialized filters, session identifiers,
 titles, repository paths, result counts, cost values, or thresholds are sent.
 No new wire properties are added.
 
-Remote-source filtering extends this event at the first app version with remote
-sessions. Its additional closed actions are `source_all`, `source_local_added`,
-`source_local_removed`, `source_remote_all_added`, `source_remote_all_removed`,
-`source_remote_host_added`, and `source_remote_host_removed`. They carry no
-`detail`, host IDs, names, aliases, selected arrays, counts, or filter snapshots.
-The existing deliberate canonical-state-change boundary and exclusions apply.
-A mixed parent becoming fully selected records one remote-all addition;
-removing a source chip records its corresponding removal. Removing a grouped
-host chip records one remote-all removal and preserves Local. Opening a host
-from Settings records a host addition when it changes the selected source. Inventory loading,
-host removal reconciliation, wildcard expansion, migration, and history restores
-do not record filter use. Measure source-action reach among reporting Sessions
-viewers to evaluate filter discoverability; it is not a count of remote hosts or
-successful syncs.
+The SSH retirement version removes Source filtering and its `source_*` actions.
+Keep historical source-action reports separate. Filter restoration and removal
+of obsolete source selections emit no gesture event.
 
 Validation covers the real controller mutations, canonical no-ops, legacy and
 versioned restore, agent add/remove and resets, rapid saves, and save failure.
@@ -472,52 +474,6 @@ failure. Do not merely increase queue size or add a blocking exit flush. Monitor
 delivery lag, duplicate message IDs, rejection counts, and event mix in the
 collector separately from product engagement.
 
-## Remote sessions measurement
-
-The product questions are whether reporting installations can connect a host,
-whether sync continues to work, and whether Source filtering is discoverable.
-Compare the distribution of connection-check outcomes among reporting
-installations that make a check. Compare scan outcomes by manual/automatic
-origin among installations with remote sync outcomes. Use persisted host-change
-events to measure configuration actions and Source gestures among Sessions
-viewers to measure filter use. These metrics guide setup guidance and reliability
-work; they do not count people, hosts, SSH attempts on the wire, or live remote
-activity. Segment at the first app version that ships these events.
-
-The backend owns three completed-outcome boundaries:
-
-- `remote_host_connection_checked`: one result for each explicit check or
-  preflight required by add/alias change. Its closed labels are `ready`,
-  `authentication`, `host_key`, `helper_missing`, `incompatible`, `timeout`,
-  `connection`, `invalid`, and `storage`. Timeout/storage are reserved values;
-  current unavailable-SSH failures map to connection. Checking and then saving
-  may legitimately perform two checks; this is not a unique-host funnel.
-- `remote_host_changed`: `added`, `edited`, `removed`, `sync_enabled`, or
-  `sync_disabled` only after durable
-  success, with configured-host count in the existing bucket. A canceled form,
-  rejected request, failed write, or refresh emits no configuration success.
-- `remote_sync_completed`: `succeeded` or `failed`, `manual` or `automatic`, and
-  the cached-session-count bucket after a current scan terminates. Removed,
-  canceled, or superseded generations do not report a completed outcome. A
-  failed scan can retain previously cached sessions; its bucket is not an
-  imported-session count.
-
-Connection and configuration volume is bounded by explicit operations. The
-single-flight scheduler coalesces queued scans; automatic runs follow the
-selected completion-based interval (at least one minute per host). Repeated
-polls, event subscriptions, renderer remounts, and hidden-window refreshes emit
-nothing. Background sync can emit while Settings is closed, so exclude it from
-engagement and visit metrics. Retries are new completed operations; delivery
-retries retain normal event-ID deduplication.
-
-Source filter actions follow the canonical gesture contract above. Session-open
-events add a closed `remote` environment alongside `native` and `wsl`. No host
-ID, alias, address, user, path, transcript, selected-source array, exact count,
-or raw error is serialized. No new envelope fields are added. Existing opt-out,
-unconfigured-build, environment-disablement, queue, and delivery rules remain
-unchanged. Validation must exercise the actual operation boundaries and their
-failure/cancellation branches as well as the closed wire schema.
-
 ### Claude login refresh
 
 Question: does delegating the Claude token refresh to the Claude CLI keep
@@ -590,15 +546,14 @@ Authentication rejection and invalid responses both emit `failed`; do not count 
 outcome as a sync failure. Measure Start syncing among installations viewing folders
 and Done among installations viewing completion. **Continue locally** from
 handoff, identity, or folders uses `use_locally` on that screen. It does not
-imply content consent or a saved request. Start syncing opens completion
-immediately; background preparation, submission, and reconciliation do not block Done.
+imply content consent. After Start syncing, onboarding opens completion only
+when Desktop confirms the selected folders for each workspace. If confirmation
+fails, onboarding stays on the folders screen. Background uploads do not block Done.
 There is no separate sync screen, Check status action, or Cancel sync action in
 onboarding. Background status updates do not create another screen view. Production
 sync outcomes are not recorded until the separately gated backend is implemented.
-Manual native capture preparation uses **Save capture request** with the existing
-`start_sync` action value. Count it as intent, not a stored-request or upload
-outcome. Its screen label is the screen where the action occurred, including
-completion for an explicit source-listing retry. The displayed **Upload unavailable** state emits no success event.
+**Start syncing** emits `start_sync`. Count it as intent, not saved folder
+consent or an upload outcome.
 Settings preparation is an intentional measurement gap until a separate closed
 outcome contract is reviewed. Keep request IDs, source scopes, roots, account
 details, and content out of analytics.
@@ -1042,6 +997,36 @@ These events measure navigation, not execution, time spent, successful data load
 settings. Test user paths, rejected navigation, boundary no-ops, and strict Rust
 property validation. Queries and session data never enter the analytics payload.
 
+## Session visits and controls
+
+| Product question                                          | Measurement                                                                                                                                                                                                                        |
+| --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Do popover clicks reach session detail?                   | Popover clicks with a matching visible detail visit divided by popover clicks with a visit ID. Match on the ID and deduplicate delivery by message ID.                                                                             |
+| What do people inspect after opening a session?           | First explicit detail action and any-action rate per visible visit, grouped by entry route and context at view time. Include visits without an action. Use ready, empty, error, and timeout states to show the opportunity to act. |
+| Where do Sessions searches or filters run out of results? | Edited dismissals with confirmed no results divided by edited dismissals with results or confirmed no results. Report unavailable search results, pending filters, and confirmed no-match filters separately.                     |
+| Which usage figures do people look for?                   | Explicit badge metric switches grouped by surface, and visits with an explicit Limits expansion or quota drill-through among visible detail visits.                                                                                |
+| Do reminders help people defer check work?                | Successful explicit snoozes and unsnoozes among settled reminder attempts, grouped by preset and outcome.                                                                                                                          |
+
+Treat the first shipping version as the reporting boundary. The visit begins
+when the selected main-window detail is visible and ends on concealment or
+subject change. Refreshes and hydrated data share the current visit. A help
+request, pill switch, or menu action identifies behavior that can support a
+hypothesis about the reader's goal. An unclassified visit has no observed
+explicit action. A subagent or orchestrator click belongs to the originating
+visit. Reopening a selected session from the list starts a user visit with
+the list route. Missing delivery or unavailable data can reduce observation.
+
+Search open and accepted result events retain their original meaning. Record
+Sessions result attempts before navigation and accepted results after success.
+Record explicit no-op filter selections as control activations. The existing
+filter-change event continues to require a canonical change. For a displayed
+deliberate filter, a pending result may be followed by a confirmed no-match
+result. Confirmed no matches requires exhausted pagination and resolved check
+evidence. Automatic loading, restorations, and hover produce no interaction
+event. Use the existing surface readiness event for detail. Its optional
+visit ID identifies the visible visit without introducing another readiness
+event. Retain at most one observation of each state per visit.
+
 ## Legacy first-run Overview funnel
 
 This event family applies to releases with the main-window first-run Overview.
@@ -1196,7 +1181,8 @@ arbitrary payload properties.
   reads produce no event. There is no additional client-side deduplication.
 - **Closed dimensions:** Existing `label` is `startup`, `test`, or `repair`;
   existing `detail` is `succeeded` or `failed`. Reconciliation/Repair succeeds
-  only with an available runtime and no installation diagnostic. Test succeeds
+  only with an available runtime and no runtime installation diagnostic.
+  Skill and terminal status do not change the runtime result. Test succeeds
   only after capabilities validation. No arbitrary failure reasons or new wire
   properties enter the payload.
 - **Privacy and rollout:** Existing consent, disabled-build, endpoint, identity,

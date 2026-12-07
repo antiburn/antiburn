@@ -302,6 +302,9 @@ fn linux_anchor(window: &WebviewWindow) -> Option<AnchorRect> {
 /// pin stay the ways to put it away.
 #[cfg(target_os = "linux")]
 pub fn open_from_tray_menu(app: &AppHandle) {
+    if resume_setup_if_needed(app) {
+        return;
+    }
     let requested_at = Instant::now();
     let Some(state) = app.try_state::<PopoverState>() else {
         return;
@@ -1103,7 +1106,7 @@ pub fn rebuild_after_destroy(app: &AppHandle) {
 
 /// Build one hidden renderer during normal startup.
 pub fn prewarm(app: &AppHandle) {
-    if app.get_webview_window(LABEL).is_some() {
+    if !crate::onboarding_window::is_completed(app) || app.get_webview_window(LABEL).is_some() {
         return;
     }
     let Some(state) = app.try_state::<PopoverState>() else {
@@ -1127,6 +1130,9 @@ pub fn prewarm(app: &AppHandle) {
 ///
 /// `anchor` is the item's screen rectangle as reported by the tray backend.
 pub fn toggle(app: &AppHandle, anchor: Rect) {
+    if resume_setup_if_needed(app) {
+        return;
+    }
     let requested_at = Instant::now();
     if let Some(window) = app.get_webview_window(LABEL)
         && window.is_visible().unwrap_or(false)
@@ -1210,6 +1216,56 @@ pub fn hide_for_surface_handoff(app: &AppHandle) {
         cancel_pending_reveal_for_surface_handoff(&state);
     }
     hide_window(app);
+}
+
+pub(crate) fn resume_setup_if_needed(app: &AppHandle) -> bool {
+    if crate::onboarding_window::is_completed(app) {
+        return false;
+    }
+    if let Err(error) = crate::onboarding_window::open(app) {
+        ::tracing::warn!(event = "onboarding_resume_failed", error = %error);
+    }
+    true
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn retire_for_onboarding(app: &AppHandle) {
+    let state = app.state::<PopoverState>();
+    retire_renderer_for_onboarding(&state);
+    hide_window(app);
+    if let Some(window) = app.get_webview_window(LABEL)
+        && let Err(error) = destroy_window(&window)
+    {
+        ::tracing::warn!(event = "popover_onboarding_retire_failed", error = %error);
+    }
+}
+
+#[cfg(debug_assertions)]
+fn retire_renderer_for_onboarding(state: &PopoverState) {
+    state.renderer_generation.store(0, Ordering::SeqCst);
+    state.clear_auto_hide();
+    state.cancel_eviction();
+    state.clear_prewarm();
+    state.readiness().reset();
+    state.timing.cancel_open();
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn reset_drops_pending_reveal_and_keeps_pin() {
+    let state = PopoverState::default();
+    let OpenAction::StartLoading { generation } = state.readiness().request_open(Instant::now())
+    else {
+        panic!("expected a pending reveal");
+    };
+    state
+        .renderer_generation
+        .store(generation, Ordering::SeqCst);
+    state.set_pinned(true);
+    retire_renderer_for_onboarding(&state);
+    assert!(!state.owns_renderer(generation));
+    assert!(!state.readiness().cancel_pending_reveal());
+    assert!(state.is_pinned());
 }
 
 fn cancel_pending_reveal_for_surface_handoff(state: &PopoverState) -> bool {
@@ -1583,6 +1639,9 @@ pub fn is_pinned(app: &AppHandle) -> bool {
 /// menu was up, so without this there is no focus left to lose and the next
 /// click on another application would dismiss nothing.
 pub fn set_pinned(app: &AppHandle, pinned: bool) {
+    if !crate::onboarding_window::is_completed(app) {
+        return;
+    }
     let Some(state) = app.try_state::<PopoverState>() else {
         return;
     };
@@ -1734,6 +1793,9 @@ pub fn content_ready(window: &WebviewWindow, generation: u64) {
 
 fn reveal(window: &WebviewWindow) {
     let app = window.app_handle();
+    if !crate::onboarding_window::is_completed(app) {
+        return;
+    }
     let generation = app
         .try_state::<PopoverState>()
         .map(|state| state.renderer_generation.load(Ordering::SeqCst))

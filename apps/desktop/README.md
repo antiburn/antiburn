@@ -5,13 +5,16 @@ companion around the local [`antiburn-local`](../../crates/antiburn-local) engin
 
 The app finds coding-agent sessions on this machine, analyzes them with the
 local engine, and shows activity, session findings, and API-equivalent cost
-estimates. The Sessions step settings can sync supported sessions from configured Linux
-SSH hosts to a private local cache; see [remote sessions](../../docs/remote-sessions.md).
+estimates. SSH collection is retired. Upgrade cleanup removes saved SSH sessions
+and local copies; local and WSL sessions and remote originals are unchanged. See
+[remote sessions](../../docs/remote-sessions.md).
 The session index stays on this device. Local session discovery and analysis need
 no Antiburn account, server, or backend.
 
 ## Data and network requests
 
+- **Local database storage:** Cleanup removes expired data and superseded analysis
+  rows. SQLite can reuse the space, and the database file may retain its size.
 - **OpenCode V2 sessions:** Native stored analysis reads a bounded, read-only SQLite
   snapshot. Live YAML Checks can observe the existing registered local service
   over authenticated HTTP after Antiburn proves that its process has the selected
@@ -80,13 +83,16 @@ and integration startup remain independent of this introduction. Supported HUDs
 appear after completion unless an existing preference disables them.
 
 The introduction uses isolated example data to demonstrate Sessions, provider
-limits, the HUD, notifications, and Checks. Ordinary builds finish after Checks.
-Antiburn Cloud is waitlisted. [Sign up for the waiting list](https://antiburn.com/cloud/).
+limits, the HUD, notifications, and Checks. After Checks, standard builds show
+the Cloud information screen. Select **Learn more** to open the public Cloud page
+or **Done** to open Sessions.
+Antiburn Cloud is waitlisted. [Sign up for the waiting list](https://antiburn.com/cloud/?utm_source=github&utm_medium=readme&utm_campaign=github_readme&utm_content=desktop_waitlist).
 Standard public builds keep Cloud disabled. Development requires the explicit,
 non-default Rust feature `cloud`.
 The desktop `dev` and `dev:bundle` launchers select it for debug development.
-Environment values cannot enable the feature. Builds without `cloud` register no
-Cloud commands, capabilities, account controls, callback scheme, or Cloud Dev menu.
+Environment values cannot enable the feature. Builds without `cloud` omit Cloud
+account commands, account permissions, account controls, the callback scheme, and
+the Cloud Dev menu.
 When both build-time origins are absent, debug Cloud builds use
 `http://localhost:3000` for both issuer and resource. Standard release Cloud builds
 require explicit HTTPS origins. The desktop build capability enables the existing Cloud
@@ -113,22 +119,22 @@ WKWebView without enabling same-origin access or network connections.
 
 Manual Cloud builds place the Cloud account controls in Settings → Sessions,
 above Repositories. Connecting remains available after the introduction.
-On supported Unix platforms, **Start syncing** enables background capture and
-uploads only after explicit ongoing full-content consent for the verified account,
-personal destination, service, and selected project paths. Sign-in, a checked
-project row, source access, or the legacy **Upload sessions** preference cannot
-substitute for that consent. These development builds do not authorize production
-use. Windows has no desktop capture fallback.
+Complete sign-in in your browser, then select **Continue to folders** in
+Desktop onboarding. On supported Unix platforms, **Start syncing** approves
+background uploads for the selected folders and their chosen workspace.
+Desktop needs a Cloud account connection and upload access to that workspace.
+Signing in or granting source access does not approve a folder.
+In Settings, turning a folder on is the upload decision. Windows has no desktop
+capture fallback.
 
 The project list uses bounded cached metadata from all discovered agents.
 Current local Git metadata can group a repository and its worktrees for display.
-Suggestions do not imply upload support: desktop uploads remain limited to
-Claude JSONL and supported OpenCode V2 SQLite sources. New choices default to
-selected in memory, without saving consent or enabling uploads. Saved opt-outs
-and explicit choices take precedence. **Start syncing** approves only the loaded
-selected groups and their exact current path members. New worktrees outside the
-approved folder trees need confirmation, even when Git groups them under the same
-project.
+Suggestions do not imply upload support. Desktop uploads only formats the service
+advertises for Claude Code, OpenCode V2, Codex, and Pi. Draft choices do not save
+consent or enable uploads. **Start syncing** approves the selected repositories
+and exact folders. Exact-folder approval does not extend to new worktrees
+outside those folders. Repository approval can cover later checkouts with the
+same verified Git origin.
 
 Sessions match when any proved source-owned project or working directory (CWD)
 falls inside an approved folder or its descendants. CWD changes are valid.
@@ -148,17 +154,16 @@ Settings provides explicit provider-source access when a supported source is mis
 
 **Start syncing** does not wait for capture or upload to finish. **Done** remains
 available, and closing onboarding does not pause the saved background policy.
-In Settings → Sessions, **Upload sessions** pauses or resumes confirmed sync;
-**Retry saved uploads** retries saved work under its original bindings. Pausing,
-signing out, or changing accounts does not delete or retarget saved capture bytes.
+In Settings → Sessions, **Upload sessions to Personal** pauses only Personal
+uploads. Turn off a team folder in its workspace controls to stop new work for
+that folder. **Retry saved uploads** retries work under its original bindings.
+Pausing, signing out, or changing accounts does not retarget saved capture bytes.
 Automatic spool release requires verified integrity acceptance, not a successful
 transfer or progress count. Interrupted captures need recovery rather than
 automatic recapture.
 
-Legacy **Save capture request** commands remain discovery-only and report
-**Upload unavailable**. They do not grant ongoing upload consent or start the
-background sync policy. Local sessions and model-based Checks keep their separate
-controls.
+Old one-time capture requests do not grant upload permission. Approve folders
+to enable uploads. Local sessions and model-based Checks keep their separate controls.
 
 ## Layout
 
@@ -219,7 +224,7 @@ Run from the repository root:
 pnpm install
 pnpm --filter @antiburn/desktop dev          # Tauri debug build with local Cloud
 pnpm --filter @antiburn/desktop dev:web      # frontend only, in a browser
-pnpm --filter @antiburn/desktop dev:bundle   # debug .app / installer with local Cloud
+pnpm --filter @antiburn/desktop dev:bundle   # macOS debug .app with local Cloud
 pnpm --filter @antiburn/desktop lint
 pnpm --filter @antiburn/desktop type-check
 pnpm --filter @antiburn/desktop test
@@ -238,7 +243,7 @@ not running, local sessions still work and Cloud requests report offline.
 The Cloud Dev menu offers separate simulated previews without a service.
 
 These launchers use the debug app identifier and its own data directory.
-Debug settings, source selections, saved requests, and Cloud state stay separate
+Debug settings, folder consent, and Cloud state stay separate
 from the release app. Selections remain reusable within each app profile.
 
 To override the local service, set both `ANTIBURN_CLOUD_ISSUER` and
@@ -254,11 +259,22 @@ Saved connections stay bound to their original issuer and resource. To sign out
 of a connection from another service, rebuild with its original origins first.
 Changing defaults does not move or rebind stored credentials.
 
+For example, start the debug app against an approved remote development API:
+
+```sh
+ANTIBURN_CLOUD_ISSUER=https://api.example.test \
+ANTIBURN_CLOUD_RESOURCE=https://api.example.test \
+pnpm --filter @antiburn/desktop dev
+```
+
+Use the API origin, not the dashboard URL. Stop and restart the launcher to
+change it.
+
 Cargo defaults and release commands do not enable Cloud. `tauri build`,
 `tauri dev --release`, and custom Cargo profiles do not receive the launcher's
-debug feature selection. A manually enabled Cloud build without debug assertions
-has no local default and accepts only explicit HTTPS origins. These development
-commands do not authorize production use.
+debug feature selection. If you enable `cloud` in a build without debug
+assertions, both origins default to `https://api.antiburn.com`. Set both
+build-time origins to use a different HTTPS service.
 
 And for the shell:
 
@@ -526,17 +542,17 @@ as its default. Each window owns one surface until the shell releases it.
 
 ## CLI runtime
 
-The `dev` and `dev:bundle` commands build and resource-map the host CLI payload.
+The `dev` command and the macOS `dev:bundle` command build the host CLI payload.
 Their `:cli` aliases do the same work. The debug app stages it automatically.
-On macOS, it also installs the profile-bound `antiburn-debug` skill into the
-selected existing OpenCode profile. This is separate from vendor callback setup.
-Settings → CLI → Technical details → Repair retries setup without changing PATH,
-the release profile, or unrelated skills.
+On macOS, it also installs `antiburn-debug` in `~/.agents/skills` and
+`~/.claude/skills`. The macOS release app installs `antiburn` in both locations.
+Settings → CLI → Technical details → Repair retries setup.
 
 Distribution builds package and automatically stage a durable per-user `antiburn-cli`.
 Settings → CLI reports runtime status and offers Test, Repair, and a copyable
-location under Technical details. The app does not publish a terminal command or
-change PATH. See the
+location under Technical details. On macOS and Linux, Desktop installs `antiburn`
+for distribution builds and `antiburn-dev` for debug builds. It appends
+`~/.local/bin` to supported shell profiles when needed. See the
 [CLI ownership and acceptance contract](../../docs/cli-installation.md).
 
 ## Known gaps
@@ -628,13 +644,16 @@ The shipped Claude Mod card targets detected Claude users. It uses the same dete
 Agents: Claude sessions, installation/sign-in, or Claude Desktop; a Pi-only login does not qualify.
 Agent visibility switches do not hide the action. Unknown or failed detection without
 other evidence keeps it hidden. The action opens the Claude Mod announcement directly,
-even after dismissal or automatic viewing, without changing the selected app view.
+even after closing the announcement, automatic viewing, or plugin installation, without changing the
+selected app view. The desktop saves presentation history in its local settings store
+and skips automatic display when the Claude Code registry records the plugin.
 Pointer opening grows the panel from its bottom-left corner over 180ms; keyboard
 opening is immediate. Reduced motion uses a 100ms fade.
 Its **NEW** badge remains visible for as long as the promo card is available, including
 after activation and app restarts. Activation history is still saved separately under
 `antiburn.promotions.launcher-opened.v1`; it does not control the badge.
-The launcher stays available after activation and does not wait for setup.
+The launcher stays available after activation and does not wait for setup. The X
+on the sidebar card hides the campaign and its future revisions for that profile.
 **What’s new** is reserved for a future recent-changes panel. Add each promotion in `src/promotions/<id>/promo.yaml` with relative assets in that
 folder. The Vite catalog validates the YAML and imports media as hashed assets.
 The Claude Mod definition provides announcement and setup examples.
@@ -660,21 +679,10 @@ production builds. Tests generate the local fixture from a synthetic factory. Th
 Run the focused browser checks from `apps/desktop` with
 `node node_modules/@playwright/test/cli.js test --config tests/visual/promotions.config.ts`.
 
-To repeat automatic display in a debug build, open the main window’s developer
-tools (`Command+Option+I` on macOS), run the following in the console, then
-reload the main window or quit and reopen the app:
-
-```js
-localStorage.removeItem("antiburn.promotions.seen.v1")
-```
-
-The sidebar’s NEW badge needs no reset: it remains visible while the promo card
-is available. Launcher activation history does not control its visibility.
-
-The seen-key command clears only promotion history for that app profile.
-The main window must be in the foreground. App version changes
-do not reset this history. To announce again after a future update, increment
-`revision` in the promotion YAML. The new ID/revision pair is shown once.
+To repeat automatic display, use a fresh synthetic browser fixture or an
+isolated desktop profile. App updates preserve history. Increment `revision`
+in the YAML to make a new announcement eligible for users who have seen an
+earlier revision and still receive the campaign.
 
 ### Promotion analytics
 
@@ -731,8 +739,8 @@ validator together.
 
 Debug builds also include **Reset onboarding** in the menu-bar icon's context menu. It restarts the full desktop onboarding flow at Welcome, replacing an open onboarding window. Sessions, preferences, and Cloud account state are preserved.
 
-Builds with the explicit `cloud` feature and debug assertions include **Cloud Dev** in the menu-bar icon's context menu and macOS **View → Cloud Dev**. The standard desktop dev launchers select this feature. Builds without `cloud` or debug assertions omit the menu. **Full Walkthrough** opens a separate preview window with an example account and folders. Connecting simulates a callback after a short wait. The preview does not connect to a service or upload native content. **Done** closes it. Back from sign-in restarts the walkthrough. Verified identity advances to folders automatically; the direct Signed In preview holds that screen for inspection.
+Builds with the explicit `cloud` feature and debug assertions include **Cloud Dev** in the menu-bar icon's context menu and macOS **View → Cloud Dev**. The standard desktop dev launchers select this feature. Builds without `cloud` or debug assertions omit the menu. **Full Walkthrough** opens a separate preview window with an example account and folders. Connecting simulates a callback after a short wait. Select **Continue to folders** after sign-in. The preview does not connect to a service or upload native content. **Done** closes it. Back from sign-in restarts the walkthrough.
 
-The other entries open auth recovery, folder and agent-readiness states directly. Dedicated sync progress and recovery screens are not part of onboarding. Completion entries show local completion with each agent-readiness state. Reopening any menu entry resets that preview.
+**Choose Folders** opens a picker with an example Personal workspace. The other entries open auth recovery, folder and agent-readiness states directly. Dedicated sync progress and recovery screens are not part of onboarding. Completion entries show local completion with each agent-readiness state. Reopening any menu entry resets that preview.
 
 The window is titled **Cloud Dev — Simulated**. It never opens GitHub, reads credentials, scans folders, uploads sessions, saves onboarding progress or emits Cloud analytics. Learn more is also simulated in this window. Use regular onboarding in a Cloud-enabled development build to test the waiting-list link. Standard release builds do not include the submenu.

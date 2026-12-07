@@ -12,6 +12,17 @@ The plugin-owned 512px PNG has identical decompressed image data to the existing
 The immutable 0.2.2 artifact remains available at
 `beb44113c1ad61ac540a29e7b6cfdfdbab0ff43f`.
 
+## 0.2.8 candidate
+
+The artifact at `0c8495b031b3cbff1ce2baf46f872cc29fe1c365` contains 28 public
+files. [Plugin CI](https://github.com/antiburn/antiburn/actions/runs/46583010549)
+passed on that commit. Local smoke tests on macOS showed both the 5-hour and
+Weekly meters on Claude Max in Claude Code Terminal 2.1.333 and Claude Desktop
+7.37095.0's Code tab.
+
+These smoke tests cover an account with both limits. The Weekly-only layout,
+manual refresh, and hosted installation lifecycle require separate evidence.
+
 ## 0.2.7 stacked candidate — 3 November 2026
 
 The candidate artifact is `8b2e7fd22c40e69021088fe079d2bf50c472c312`, with 27 public files

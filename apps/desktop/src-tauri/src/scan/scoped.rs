@@ -175,6 +175,23 @@ pub fn classify_burst(
     work
 }
 
+/// Classify a watcher burst without running its root checks or SQLite lookup
+/// on an async worker.
+pub(super) async fn classify_store_burst(
+    store: &crate::store::Store,
+    home: PathBuf,
+    paths: Vec<PathBuf>,
+) -> anyhow::Result<ScopedWork> {
+    super::store_task(store, move |store| {
+        Ok(classify_burst(&paths, &home, &|labels| {
+            store
+                .native_file_session_activity_keys(labels)
+                .unwrap_or_default()
+        }))
+    })
+    .await
+}
+
 fn classify_path(
     path: &Path,
     home: &Path,
@@ -409,9 +426,12 @@ impl Floors {
         (run_now, deferred, earliest_due)
     }
 
+    /// Clear pending watcher work covered by the completed full pass.
+    pub(super) fn settle_full_pass(&mut self, work: &mut ScopedWork, now: Instant) {
+        self.stamp(&std::mem::take(work), now);
+    }
+
     /// Stamp every item in `work` as run at `now`, without deciding anything.
-    /// A full pass re-describes everything a scoped pass would have, so it
-    /// supersedes and satisfies every floor for the work it displaced.
     pub fn stamp(&mut self, work: &ScopedWork, now: Instant) {
         for key in &work.sessions {
             self.sessions.insert(key.clone(), now);
@@ -540,12 +560,43 @@ async fn refresh_sessions_locked(
     keys: &BTreeSet<SessionActivityKey>,
 ) -> anyhow::Result<ScopedSummary> {
     let store = app.state::<Store>();
+    let keys = keys.clone();
+    let (write_fence, previous_records, logs) =
+        super::store_task(&store, move |store| targeted_sessions(&store, keys)).await?;
+    let mut incremental = super::IncrementalAdmission {
+        io: super::AdmissionIo::App(app.clone()),
+        store: &store,
+        previous_records,
+        evidence_agents: Vec::new(),
+        write_fence,
+        error: None,
+        outcomes: HashMap::new(),
+        list_changed: false,
+    };
+    let described = super::owner::refresh_logs(app, logs, &mut incremental).await?;
+    incremental.finish()?;
+
+    Ok(ScopedSummary {
+        sessions: described.records.len(),
+        re_described: described.changed.len(),
+    })
+}
+
+/// Capture the write fence before preparing the native file candidates.
+fn targeted_sessions(
+    store: &crate::store::Store,
+    keys: BTreeSet<SessionActivityKey>,
+) -> anyhow::Result<(
+    u64,
+    HashMap<SessionActivityKey, SessionRecord>,
+    Vec<SessionLog>,
+)> {
     let write_fence = store.capture_destructive_write_epoch();
 
-    let mut previous_map: HashMap<SessionActivityKey, SessionRecord> = HashMap::new();
+    let mut previous_records = HashMap::new();
     let mut logs = Vec::new();
     for key in keys {
-        let Some(record) = store.session_record_by_activity_key(key)? else {
+        let Some(record) = store.session_record_by_activity_key(&key)? else {
             continue;
         };
         // Only a native file source can be reused this way; a provider-database
@@ -572,25 +623,9 @@ async fn refresh_sessions_locked(
             updated_at: record.updated_at_epoch,
             environment: DiscoveryEnvironment::Native,
         });
-        previous_map.insert(key.clone(), record);
+        previous_records.insert(key, record);
     }
-    let mut incremental = super::IncrementalAdmission {
-        io: super::AdmissionIo::App(app.clone()),
-        store: &store,
-        previous_records: previous_map.clone(),
-        evidence_agents: Vec::new(),
-        write_fence,
-        error: None,
-        outcomes: HashMap::new(),
-        list_changed: false,
-    };
-    let described = super::owner::refresh_logs(app, logs, &mut incremental).await?;
-    incremental.finish()?;
-
-    Ok(ScopedSummary {
-        sessions: described.records.len(),
-        re_described: described.changed.len(),
-    })
+    Ok((write_fence, previous_records, logs))
 }
 
 #[cfg(test)]

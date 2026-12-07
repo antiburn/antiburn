@@ -22,14 +22,24 @@ function getReturnFocusTarget(target: RefObject<HTMLElement | null> | undefined)
   return target?.current ?? document.activeElement
 }
 
+function restorePanelFocus(previous: Element | null, fallback?: RefObject<HTMLElement | null>) {
+  const target =
+    previous instanceof HTMLElement && previous.isConnected && previous !== document.body
+      ? previous
+      : fallback?.current
+  target?.focus({ preventScroll: true })
+}
+
 export function PromotionHost({
   session,
   blocked = false,
   returnFocusTo,
+  fallbackFocusTo,
 }: {
   session: PromotionSession
   blocked?: boolean
   returnFocusTo?: RefObject<HTMLElement | null>
+  fallbackFocusTo?: RefObject<HTMLElement | null>
 }) {
   const snapshot = useSyncExternalStore(
     session.subscribe,
@@ -37,15 +47,23 @@ export function PromotionHost({
     session.getSnapshot,
   )
   if (!snapshot.selected || !snapshot.visible || blocked) return null
-  return <VisiblePromotion session={session} returnFocusTo={returnFocusTo} />
+  return (
+    <VisiblePromotion
+      session={session}
+      returnFocusTo={returnFocusTo}
+      fallbackFocusTo={fallbackFocusTo}
+    />
+  )
 }
 
 function VisiblePromotion({
   session,
   returnFocusTo,
+  fallbackFocusTo,
 }: {
   session: PromotionSession
   returnFocusTo?: RefObject<HTMLElement | null> | undefined
+  fallbackFocusTo?: RefObject<HTMLElement | null> | undefined
 }) {
   const snapshot = useSyncExternalStore(
     session.subscribe,
@@ -70,18 +88,17 @@ function VisiblePromotion({
         const ownedFocus = node.contains(document.activeElement)
         queueMicrotask(() => {
           if (
-            ownedFocus &&
-            !node.isConnected &&
-            !hasModal() &&
-            previous instanceof HTMLElement &&
-            previous.isConnected
-          ) {
-            previous.focus({ preventScroll: true })
-          }
+            !ownedFocus ||
+            node.isConnected ||
+            hasModal() ||
+            (document.activeElement && document.activeElement !== document.body)
+          )
+            return
+          restorePanelFocus(previous, fallbackFocusTo)
         })
       }
     },
-    [session, returnFocusTo, snapshot.screen, snapshot.focusPanel],
+    [session, returnFocusTo, fallbackFocusTo, snapshot.screen, snapshot.focusPanel],
   )
   if (modal) return null
   return (

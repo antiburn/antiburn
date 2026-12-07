@@ -1,34 +1,33 @@
-import { CloudSession, cloudUploadStatusUnknown } from "../../../../onboarding/CloudSession"
+import {
+  CloudSession,
+  cloudFolderSessionOptions,
+  cloudUploadStatusUnknown,
+} from "../../../../onboarding/CloudSession"
+import { changeFolderWithFocus } from "../../../../onboarding/cloudFolderFocus"
 import { CloudAccount } from "../../../settings/CloudAccount"
-import { confirm } from "@tauri-apps/plugin-dialog"
-import { useCallback, useState, useSyncExternalStore } from "react"
+import { ArrowUpRight } from "lucide-react"
+import { useCallback, useId, useRef, useState, useSyncExternalStore } from "react"
 
 import { pluralize } from "../../../../lib/presentation/text"
 import { FolderPermissionNotice } from "../../../../components/repositories/FolderPermissionNotice"
 import { Card } from "../../../../components/ui/Card"
 import { RangeSlider } from "../../../../components/ui/RangeSlider"
 import { SectionGroup } from "../../../../components/ui/SectionGroup"
-import { SegmentedControl } from "../../../../components/ui/SegmentedControl"
+import { PushButton } from "../../../../components/ui/PushButton"
 import { appInfoStore } from "../../../../lib/appInfoStore"
-import { openFolderAccessSettings, type AppInfo } from "../../../../lib/ipc"
+import { openCloudWaitlist, openFolderAccessSettings, type AppInfo } from "../../../../lib/ipc"
 import { byteLabel } from "../../../../lib/presentation/scanStatusCopy"
-import type { LocalRepositoryItem } from "../../../../lib/types/repository"
+import { SESSION_RETENTION_DESCRIPTION } from "../../../../lib/presentation/sessionRetentionCopy"
 import { useFolderPermissionFlow } from "../../../../lib/useFolderPermissionFlow"
 import { SettingsRow, SettingsToggleRow } from "../../../settings/SettingsSearchRows"
 import { useAppSettings, type AppSettingsController } from "../../../settings/useAppSettings"
-import { RemoteHostsSection } from "./RemoteHostsSection"
-import {
-  MonitoringSection,
-  RepositoriesSection,
-  ScanFoldersSection,
-  ScanningSection,
-} from "./SessionSourcesSections"
+import { MonitoringSection, ScanningSection } from "./SessionSourcesSections"
+import { SessionFoldersSection } from "./SessionFoldersSection"
 import { SourcesSession } from "./SourcesSession"
 
 /**
  * The Sessions step's settings: folder access, where antiburn scans,
- * monitoring, the historical scan, the activity window, remote hosts, how
- * much is indexed, and how long session data is kept.
+ * monitoring, the activity window, and local session retention.
  */
 
 /** Narrowest and widest activity-list windows, mirroring the store's clamp. */
@@ -51,7 +50,7 @@ function RecentDaysSection({
           searchId="recentDays"
           description={`Sessions and the popover show activity from the last ${dayLabel(
             settings.activityWindowDays,
-          )}. Active sessions are always included. This changes the list, not storage; indexed sessions outside the window remain on this machine.`}
+          )}. Active sessions are always included. See Session retention for how long Antiburn keeps them.`}
           trailing={
             <span className="type-body tabular-nums text-label-secondary">
               {dayLabel(settings.activityWindowDays)}
@@ -94,80 +93,117 @@ function IndexedSessionsSection({ info }: { info: AppInfo | null }) {
   )
 }
 
-type RetentionValue = "30" | "90" | "-1"
+/** Show the local retention policy and the Cloud early-access action. */
+function RetentionSection() {
+  const [openFailed, setOpenFailed] = useState(false)
+  const openingWaitlist = useRef(false)
 
-const RETENTION_OPTIONS: ReadonlyArray<{ value: RetentionValue; label: string }> = [
-  { value: "30", label: "30 days" },
-  { value: "90", label: "90 days" },
-  { value: "-1", label: "Forever" },
-]
-
-function retentionLength(days: number): number {
-  return days === -1 ? Number.POSITIVE_INFINITY : days
-}
-
-/**
- * The "Keep session data" retention row, bare (no section wrapper): this
- * step's own settings give it a card of its own, next to this step's other
- * local-data rows.
- */
-function RetentionSection({
-  settings,
-  update,
-  loaded,
-}: Pick<AppSettingsController, "settings" | "update" | "loaded">) {
-  async function handleRetentionChange(value: RetentionValue) {
-    const days = Number(value)
-    if (retentionLength(days) < retentionLength(settings.sessionDataRetentionDays)) {
-      const period = days === 30 ? "30 days" : "90 days"
-      const proceed = await confirm(
-        `This immediately removes antiburn’s local data for sessions whose last activity is older than ${period}. Providers retain session history for only 30 days, so antiburn may hold the only remaining history. Your coding agents’ transcript files are not touched.`,
-        {
-          title: `Keep session data for ${period}?`,
-          kind: "warning",
-          okLabel: "Change retention",
-        },
-      )
-      if (!proceed) return
+  async function handleOpenWaitlist() {
+    if (openingWaitlist.current) return
+    openingWaitlist.current = true
+    setOpenFailed(false)
+    try {
+      await openCloudWaitlist()
+    } catch {
+      setOpenFailed(true)
+    } finally {
+      openingWaitlist.current = false
     }
-    await update({ sessionDataRetentionDays: days })
   }
 
   return (
-    <SettingsRow
-      searchId="retention"
-      description="antiburn’s session index stays on this machine. Keeping it longer preserves history after providers’ 30-day retention window; a shorter period keeps antiburn’s local index lighter."
-      trailing={
-        <SegmentedControl
-          options={RETENTION_OPTIONS}
-          value={String(settings.sessionDataRetentionDays) as RetentionValue}
-          ariaLabel="Session data retention"
-          onChange={(value) => void handleRetentionChange(value)}
-          disabled={!loaded}
-        />
-      }
-    />
+    <SectionGroup title="Local data">
+      <Card>
+        <SettingsRow searchId="retention" description={SESSION_RETENTION_DESCRIPTION} />
+        <div className="@container px-4 py-2">
+          <div className="flex flex-col items-start gap-x-3 gap-y-1 @min-[480px]:flex-row @min-[480px]:items-center @min-[480px]:justify-between">
+            <p className="min-w-0 type-footnote text-pretty text-label-secondary">
+              Unlimited session history is planned for Antiburn Cloud.
+            </p>
+            <div className="flex min-h-10 shrink-0 items-center">
+              <PushButton
+                className="relative after:absolute after:inset-x-0 after:top-1/2 after:h-10 after:-translate-y-1/2"
+                trailingIcon={ArrowUpRight}
+                onClick={() => void handleOpenWaitlist()}
+              >
+                Join the Cloud waitlist
+              </PushButton>
+            </div>
+          </div>
+          {openFailed && (
+            <p role="alert" className="mt-1 type-footnote text-label-secondary">
+              Couldn’t open your browser. Try again.
+            </p>
+          )}
+        </div>
+      </Card>
+    </SectionGroup>
   )
 }
 
-export function SessionsStepSettings() {
+export function SessionsStepSettings({
+  sharedCloudSession,
+}: { sharedCloudSession?: CloudSession } = {}) {
   const { settings, update, loaded } = useAppSettings()
-  const [cloudSession] = useState(() => new CloudSession(undefined, false, true))
+  const [cloudSession] = useState(
+    () => sharedCloudSession ?? new CloudSession(undefined, cloudFolderSessionOptions),
+  )
   const cloud = useSyncExternalStore(
-    cloudSession.subscribe,
+    sharedCloudSession ? cloudSession.subscribeSnapshot : cloudSession.subscribe,
     cloudSession.getSnapshot,
     cloudSession.getSnapshot,
   )
+  const [uploadIntent, setUploadIntent] = useState<{
+    authority: number
+    grantId: string | null | undefined
+    enabled: boolean
+  }>()
   const cloudUnavailable = !cloud.cloud.authEnabled || !cloud.cloud.captureEnabled
-  const cloudConsent = cloud.ongoing?.consentVersion === "desktop-project-sync-v1"
-  const cloudStorageUnknown = cloudUploadStatusUnknown(cloud.ongoing)
-  const info = useSyncExternalStore(appInfoStore.subscribe, appInfoStore.getSnapshot)
-  const [session] = useState(() => new SourcesSession())
-  const { repositories, scanRoots, permissions, scanning, remote } = useSyncExternalStore(
-    session.subscribe,
-    session.getSnapshot,
+  const cloudFolderRowId = useId()
+  const uploadRowId = useId()
+  const canSetUpCloud =
+    cloud.cloud.status === "signed_in" && cloud.cloud.destination?.kind === "personal"
+  const hasSavedFolders = [cloud.ongoing, ...Object.values(cloud.teamStatuses ?? {})].some(
+    (policy) =>
+      policy?.consentVersion === "desktop-project-sync-v1" && policy.projects.length > 0,
   )
-
+  const pendingUploadIntent =
+    uploadIntent &&
+    uploadIntent.authority === cloudSession.deviceUploadAuthority() &&
+    uploadIntent.grantId === cloud.cloud.grantId
+      ? uploadIntent
+      : undefined
+  const deviceUploadsEnabled =
+    pendingUploadIntent?.enabled ?? cloud.deviceUploadEnabled === true
+  const cloudStorageUnknown = cloudUploadStatusUnknown(cloud.ongoing)
+  const canPauseDuringSetupError =
+    !!cloud.cloud.setupError && cloud.deviceUploadEnabled === true
+  const uploadControlUnavailable =
+    !canSetUpCloud ||
+    (!canPauseDuringSetupError &&
+      (cloudStorageUnknown ||
+        cloudUnavailable ||
+        !!cloud.cloud.setupError ||
+        (hasSavedFolders && cloud.deviceUploadEnabled === undefined)))
+  const uploadControlReady = loaded && cloud.loaded && !uploadControlUnavailable
+  const showUploadSwitch = hasSavedFolders && uploadControlReady
+  const uploadDescription = !cloud.loaded
+    ? "Checking Cloud availability…"
+    : cloudStorageUnknown
+      ? "Could not check saved uploads on this device."
+      : cloudUnavailable || cloud.cloud.setupError
+        ? "Uploads are unavailable on this device."
+        : !canSetUpCloud
+          ? "Sign in to set up uploads."
+          : !hasSavedFolders
+            ? "Uploads have not started on this device."
+            : cloud.deviceUploadEnabled === undefined
+              ? "Checking whether uploads are on…"
+              : undefined
+  const info = useSyncExternalStore(appInfoStore.subscribe, appInfoStore.getSnapshot)
+  const [session] = useState(() => new SourcesSession(cloudSession.recheckLocalFolders))
+  const local = useSyncExternalStore(session.subscribe, session.getSnapshot)
+  const { permissions } = local
   // Granting is the one path that can add repositories the reader is waiting
   // for, so each grant refreshes the list rather than making them wait for the
   // whole queue.
@@ -184,93 +220,89 @@ export function SessionsStepSettings() {
 
   const handleCopyDiagnostics = useCallback(() => session.copyDiagnostics(), [session])
 
-  const handleToggle = useCallback(
-    (item: LocalRepositoryItem, enabled: boolean) => session.toggleRepository(item, enabled),
-    [session],
-  )
-
-  const handleLocate = useCallback(() => session.locate(), [session])
-
-  const handleRemoveRoot = useCallback((path: string) => session.removeRoot(path), [session])
-
   const sections = (
     <>
-      {info?.cloudEnabled && (
+      {info?.cloudEnabled ? (
         <SectionGroup title="Antiburn Cloud">
           <Card divided={false}>
-            <CloudAccount session={cloudSession} value={cloud}>
-              <SettingsToggleRow
-                searchId="cloudUpload"
-                checked={
-                  (!cloudUnavailable || cloudStorageUnknown) &&
-                  cloudConsent &&
-                  !cloud.ongoing?.paused
-                }
-                disabled={
-                  !loaded ||
-                  !cloud.loaded ||
-                  cloud.busy ||
-                  cloudStorageUnknown ||
-                  cloudUnavailable ||
-                  !cloudConsent
-                }
-                dimmed={cloudUnavailable}
-                disabledTooltip={
-                  !cloud.loaded
-                    ? "Checking Cloud availability…"
-                    : cloudStorageUnknown
-                      ? "Check disk space and file permissions, then retry saved uploads."
-                      : cloudUnavailable
-                        ? "Uploads are unavailable in this build. You can turn this on when Antiburn Cloud becomes available."
-                        : !cloudConsent
-                          ? "Choose projects and confirm full-content sync below."
-                          : undefined
-                }
-                onChange={(next) => {
-                  if (
-                    loaded &&
-                    cloud.loaded &&
-                    !cloudUnavailable &&
-                    !cloudStorageUnknown &&
-                    cloudConsent
-                  ) {
-                    void cloudSession.controlSync(!next)
+            <CloudAccount
+              session={cloudSession}
+              value={cloud}
+              folderRowId={cloudFolderRowId}
+              unifiedFolders
+              uploadSwitchRowId={showUploadSwitch ? uploadRowId : undefined}
+            >
+              {showUploadSwitch ? (
+                <SettingsToggleRow
+                  searchId="cloudUpload"
+                  id={uploadRowId}
+                  aria-busy={!!pendingUploadIntent || undefined}
+                  description={
+                    pendingUploadIntent
+                      ? "Updating uploads…"
+                      : !deviceUploadsEnabled
+                        ? "Uploads are paused on this device."
+                        : undefined
                   }
-                }}
-              />
+                  checked={deviceUploadsEnabled}
+                  disabled={canPauseDuringSetupError && !deviceUploadsEnabled}
+                  onChange={(next) => {
+                    if (next && cloudSession.getSnapshot().cloud.setupError) return
+                    const intent = {
+                      authority: cloudSession.deviceUploadAuthority(),
+                      grantId: cloud.cloud.grantId,
+                      enabled: next,
+                    }
+                    setUploadIntent(intent)
+                    const row = document.getElementById(uploadRowId)
+                    const active = document.activeElement
+                    void changeFolderWithFocus(
+                      active?.matches('[role="switch"]') && row?.contains(active)
+                        ? active
+                        : null,
+                      uploadRowId,
+                      undefined,
+                      async () => {
+                        try {
+                          await cloudSession.controlSync(!next, cloud)
+                        } finally {
+                          setUploadIntent((current) =>
+                            current === intent ? undefined : current,
+                          )
+                        }
+                      },
+                      'button[role="switch"]',
+                    )
+                  }}
+                />
+              ) : (
+                <SettingsRow
+                  searchId="cloudUpload"
+                  id={uploadRowId}
+                  description={uploadDescription}
+                />
+              )}
             </CloudAccount>
           </Card>
         </SectionGroup>
-      )}
+      ) : null}
 
-      <RepositoriesSection
-        repositories={repositories}
-        scanning={scanning}
-        onToggleRepository={(item, enabled) => void handleToggle(item, enabled)}
-        onLocate={() => void handleLocate()}
+      <SessionFoldersSection
+        id={cloudFolderRowId}
+        sources={session}
+        local={local}
+        cloud={cloudSession}
+        value={info?.cloudEnabled ? cloud : null}
         includeNonRepoFolders={settings.includeNonRepoFolders}
-        onIncludeNonRepoFoldersChange={(next) => void update({ includeNonRepoFolders: next })}
-      />
-      <ScanFoldersSection
-        scanRoots={scanRoots}
-        onAddFolder={() => void handleLocate()}
-        onRemoveFolder={(path) => void handleRemoveRoot(path)}
+        onIncludeNonRepoFoldersChange={(next) => {
+          void update({ includeNonRepoFolders: next }).then(() => session.refresh())
+        }}
       />
 
       <MonitoringSection settings={settings} update={update} />
       <RecentDaysSection settings={settings} update={update} />
 
-      <RemoteHostsSection
-        remote={remote}
-        session={session}
-        appVersion={info?.appVersion ?? "VERSION"}
-      />
-
-      <SectionGroup title="Local data">
-        <Card>
-          <RetentionSection settings={settings} update={update} loaded={loaded} />
-        </Card>
-      </SectionGroup>
+      <RetentionSection />
 
       <ScanningSection discoveryPaused={settings.discoveryPaused} />
 

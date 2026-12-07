@@ -1,6 +1,7 @@
+import { noteSessionFilter, type SessionFilterControl } from "../../lib/sessionAnalytics"
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu"
 import * as TooltipPrimitive from "@radix-ui/react-tooltip"
-import { Check, ListFilter, Monitor, Minus, X } from "lucide-react"
+import { Check, ListFilter, Minus, X } from "lucide-react"
 import { useCallback, useRef, useState, type MouseEvent, type RefObject } from "react"
 
 import { pluralize } from "../../lib/presentation/text"
@@ -21,18 +22,17 @@ import { Tooltip } from "../../components/presentation/Tooltip"
 import { CollectionHeader } from "../../components/ui/CollectionHeader"
 import { CountPill } from "../../components/ui/CountPill"
 import { observeMenuPointerExit } from "../../components/ui/menuPointerDismissal"
-import { remoteHostLabel, type RemoteHost } from "../../lib/remoteHosts"
 
 export interface SessionFiltersHeaderProps {
   filters: SessionFilters
   counts: SessionFilterCounts
+  /** Indexed sessions in the date range before the viewer applies collection filters. */
+  sessionTotal?: number | null
+  /** True while the stream can supply more rows for these counts. */
+  hasMoreSessions?: boolean
+  /** True while loaded sessions still need results for the selected filter. */
+  awaitingResultFilter?: boolean
   agents: string[]
-  remoteHosts?: readonly RemoteHost[]
-  onResetSources?: () => void
-  onToggleLocalSource?: () => void
-  onToggleRemoteSource?: () => void
-  onClearRemoteSources?: () => void
-  onToggleRemoteHost?: (hostId: string) => void
   onToggleAgent: (agent: string) => void
   onResetAgents: () => void
   onResultChange: (result: SessionResultFilter) => void
@@ -51,7 +51,6 @@ type ActiveChip = {
   agent?: string
   mark?: BurnCheckMark
   tooltip?: string | undefined
-  remote?: boolean
   remove: () => void
 }
 
@@ -123,13 +122,17 @@ function FilterRadioGroup<T extends SessionResultFilter | SessionSpendFilter>({
   value,
   options,
   counts,
+  hasMoreSessions,
   onChange,
+  onActivate,
 }: {
   label: string
   value: T
   options: ReadonlyArray<FilterOption<T>>
   counts: Record<T, number>
+  hasMoreSessions: boolean
   onChange: (value: T) => void
+  onActivate: (value: T) => void
 }) {
   return (
     <DropdownMenu.Group>
@@ -144,12 +147,18 @@ function FilterRadioGroup<T extends SessionResultFilter | SessionSpendFilter>({
               key={option.value}
               value={option.value}
               disabled={
-                counts[option.value] === 0 && option.value !== value && option.value !== "all"
+                !hasMoreSessions &&
+                counts[option.value] === 0 &&
+                option.value !== value &&
+                option.value !== "all"
               }
               textValue={option.accessibleLabel ?? option.label}
               aria-label={`${option.accessibleLabel ?? option.label}${option.description ? `, ${option.description}` : ""}, ${sessionCountLabel(counts[option.value])}`}
               className="ui-menu-item"
-              onSelect={(event) => event.preventDefault()}
+              onSelect={(event) => {
+                event.preventDefault()
+                onActivate(option.value)
+              }}
             >
               <Indicator />
               {Mark ? (
@@ -212,11 +221,6 @@ function FilterChip({
       ) : null}
       {chip.agent ? (
         <VendorIcon agent={chip.agent} compact />
-      ) : chip.remote ? (
-        <>
-          <Monitor size={12} aria-hidden="true" />
-          <span className="max-w-40 truncate text-label">{chip.label}</span>
-        </>
       ) : (
         <span className="text-label">{chip.label}</span>
       )}
@@ -230,13 +234,10 @@ function FilterChip({
 export function SessionFiltersHeader({
   filters,
   counts,
+  sessionTotal = null,
+  hasMoreSessions = false,
+  awaitingResultFilter = false,
   agents,
-  remoteHosts = [],
-  onResetSources = () => undefined,
-  onToggleLocalSource = () => undefined,
-  onToggleRemoteSource = () => undefined,
-  onClearRemoteSources = () => undefined,
-  onToggleRemoteHost = () => undefined,
   onToggleAgent,
   onResetAgents,
   onResultChange,
@@ -254,6 +255,7 @@ export function SessionFiltersHeader({
   const [filterTooltipOpen, setFilterTooltipOpen] = useState(false)
   const pointerOpened = useRef(false)
   const pointerDismissed = useRef(false)
+  const closingAfterSelection = useRef(false)
   const observeMenu = useCallback(
     (content: HTMLDivElement | null) => {
       if (!content) return
@@ -269,6 +271,9 @@ export function SessionFiltersHeader({
     },
     [filterButtonRef],
   )
+  const highCostExplanation = hasMoreSessions
+    ? "Based on loaded sessions: 3× the median session cost, with a $2 minimum."
+    : HIGH_COST_EXPLANATION
   const highCostDescription =
     highCostThresholdUsd === undefined
       ? undefined
@@ -279,69 +284,11 @@ export function SessionFiltersHeader({
       value: "notable",
       label: "High cost",
       description: highCostDescription,
-      tooltip: HIGH_COST_EXPLANATION,
+      tooltip: highCostExplanation,
     },
     { value: "material", label: "$1 or more" },
   ]
-  const source = filters.source ?? { kind: "all" }
-  const sourceCounts = counts.source ?? {
-    all: counts.all,
-    local: counts.all,
-    remoteAll: 0,
-    remote: {},
-  }
-  const selectedRemote = source.kind === "selected" ? source.remote : ([] as string[])
-  const remoteAll = selectedRemote === "all"
-  const remoteSome = Array.isArray(selectedRemote) && selectedRemote.length > 0
   const chips: ActiveChip[] = [
-    ...(source.kind === "selected" && source.includeLocal
-      ? [
-          {
-            id: "source:local",
-            label: "Local",
-            remove: onToggleLocalSource,
-          },
-        ]
-      : []),
-    ...(remoteAll
-      ? [
-          {
-            id: "source:remote",
-            label: "Remote",
-            remote: true,
-            remove: onToggleRemoteSource,
-          },
-        ]
-      : Array.isArray(selectedRemote) && selectedRemote.length > 1
-        ? [
-            {
-              id: "source:remote-selection",
-              label: `${selectedRemote.length} hosts`,
-              tooltip: selectedRemote
-                .map((id) => {
-                  const host = remoteHosts.find((candidate) => candidate.id === id)
-                  return host ? remoteHostLabel(host) : "Remote host"
-                })
-                .join(", "),
-              remote: true,
-              remove: onClearRemoteSources,
-            },
-          ]
-        : Array.isArray(selectedRemote)
-          ? selectedRemote.flatMap((id) => {
-              const host = remoteHosts.find((candidate) => candidate.id === id)
-              return host
-                ? [
-                    {
-                      id: `source:${id}`,
-                      label: remoteHostLabel(host),
-                      remote: true,
-                      remove: () => onToggleRemoteHost(id),
-                    },
-                  ]
-                : []
-            })
-          : []),
     ...filters.agents.map((agent) => ({
       id: `agent:${agent}`,
       label: agentDisplayName(agent),
@@ -369,7 +316,7 @@ export function SessionFiltersHeader({
             accessibleLabel: filters.spend === "notable" ? "High cost" : "$1 or more",
             tooltip:
               filters.spend === "notable"
-                ? [highCostDescription, HIGH_COST_EXPLANATION].filter(Boolean).join(". ")
+                ? [highCostDescription, highCostExplanation].filter(Boolean).join(". ")
                 : undefined,
             remove: () => onSpendChange("all"),
           },
@@ -386,9 +333,22 @@ export function SessionFiltersHeader({
   function removeChip(chip: ActiveChip, event: MouseEvent<HTMLButtonElement>) {
     const index = chips.findIndex((candidate) => candidate.id === chip.id)
     const focusTarget = chips[index + 1]?.id ?? chips[index - 1]?.id
+    const action: SessionFilterControl = chip.agent
+      ? "remove_agent_chip"
+      : chip.id.startsWith("result:")
+        ? "remove_result_chip"
+        : "remove_spend_chip"
+    noteSessionFilter(action)
     chip.remove()
     if (event.detail === 0) restoreFocus(focusTarget)
   }
+
+  const hasFilters =
+    filters.agents.length > 0 || filters.result !== "all" || filters.spend !== "all"
+  const totalIsPartial = sessionTotal === null && hasMoreSessions
+  const displayTotal = sessionTotal ?? counts.all
+  const matchesArePartial = hasMoreSessions || awaitingResultFilter
+  const matchLabel = sessionCountLabel(counts.matching)
 
   return (
     <CollectionHeader
@@ -396,19 +356,47 @@ export function SessionFiltersHeader({
       dragRegion={isMacOS()}
       summary={
         <>
-          <CountPill count={counts.all} size="regular" aria-hidden="true" />
-          <span className="sr-only" aria-live="polite" aria-atomic="true">
-            {`${counts.all} total sessions, ${counts.matching} matching`}
-          </span>
-          {chips.length > 0 ? (
-            <span
-              className="whitespace-nowrap type-caption text-label-secondary tabular-nums"
-              aria-hidden="true"
-            >
-              <span className="me-2 text-label-tertiary">·</span>
-              Showing {counts.matching}
+          <Tooltip
+            label={
+              totalIsPartial
+                ? "Sessions loaded so far, before list filters."
+                : "All sessions in the selected date range, before list filters."
+            }
+          >
+            <span tabIndex={0} className="inline-flex shrink-0 rounded-full">
+              <CountPill count={displayTotal} size="regular" aria-hidden="true" />
+              <span className="sr-only">
+                {totalIsPartial
+                  ? `${displayTotal} sessions loaded`
+                  : `${displayTotal} sessions in selected date range`}
+              </span>
             </span>
-          ) : null}
+          </Tooltip>
+          {hasFilters && (
+            <Tooltip
+              label={
+                matchesArePartial
+                  ? "Matches among loaded sessions. The count can change as more sessions load or checks finish."
+                  : "Sessions in the selected date range that match all active filters."
+              }
+            >
+              <span
+                tabIndex={0}
+                className="whitespace-nowrap rounded-control type-caption tabular-nums text-label-secondary"
+              >
+                <span className="me-2 text-label-tertiary" aria-hidden="true">
+                  ·
+                </span>
+                <span aria-hidden="true">Showing {counts.matching}</span>
+                <span className="sr-only">
+                  {matchesArePartial ? `${matchLabel} among loaded sessions` : matchLabel}
+                </span>
+              </span>
+            </Tooltip>
+          )}
+          <span className="sr-only" aria-live="polite" aria-atomic="true">
+            {`${counts.all} ${hasMoreSessions ? "loaded" : "total"} sessions, ${counts.matching} matching`}
+          </span>
         </>
       }
       actions={
@@ -427,6 +415,10 @@ export function SessionFiltersHeader({
             modal={false}
             open={menuOpen}
             onOpenChange={(open) => {
+              if (open) noteSessionFilter("filter_menu_opened")
+              else if (!closingAfterSelection.current)
+                noteSessionFilter("filter_menu_dismissed")
+              closingAfterSelection.current = false
               pointerDismissed.current = false
               setFilterTooltipOpen(false)
               setMenuOpen(open)
@@ -484,77 +476,6 @@ export function SessionFiltersHeader({
               >
                 <DropdownMenu.Group>
                   <DropdownMenu.Label className="px-2 pt-2 pb-1 type-caption text-label-secondary">
-                    Source · Select one or more
-                  </DropdownMenu.Label>
-                  <DropdownMenu.CheckboxItem
-                    checked={source.kind === "all"}
-                    className="ui-menu-item"
-                    textValue="All sources"
-                    aria-label={`All sources, ${sessionCountLabel(sourceCounts.all)}`}
-                    onSelect={(event) => event.preventDefault()}
-                    onCheckedChange={onResetSources}
-                  >
-                    <Indicator checkbox />
-                    <span>All sources</span>
-                    <MenuCount count={sourceCounts.all} />
-                  </DropdownMenu.CheckboxItem>
-                  <DropdownMenu.CheckboxItem
-                    checked={source.kind === "selected" && source.includeLocal}
-                    disabled={
-                      sourceCounts.local === 0 &&
-                      !(source.kind === "selected" && source.includeLocal)
-                    }
-                    className="ui-menu-item"
-                    textValue="Local"
-                    aria-label={`Local, ${sessionCountLabel(sourceCounts.local)}`}
-                    onSelect={(event) => event.preventDefault()}
-                    onCheckedChange={onToggleLocalSource}
-                  >
-                    <Indicator checkbox />
-                    <span>Local</span>
-                    <MenuCount count={sourceCounts.local} />
-                  </DropdownMenu.CheckboxItem>
-                  <DropdownMenu.CheckboxItem
-                    checked={remoteSome ? "indeterminate" : remoteAll}
-                    disabled={sourceCounts.remoteAll === 0 && !remoteAll && !remoteSome}
-                    className="ui-menu-item"
-                    textValue="Remote"
-                    aria-label={`Remote, ${sessionCountLabel(sourceCounts.remoteAll)}`}
-                    onSelect={(event) => event.preventDefault()}
-                    onCheckedChange={onToggleRemoteSource}
-                  >
-                    <Indicator checkbox mixed={remoteSome} />
-                    <Monitor size={12} aria-hidden="true" />
-                    <span>Remote</span>
-                    <MenuCount count={sourceCounts.remoteAll} />
-                  </DropdownMenu.CheckboxItem>
-                  {remoteHosts.map((host) => {
-                    const checked =
-                      remoteAll ||
-                      (Array.isArray(selectedRemote) && selectedRemote.includes(host.id))
-                    const count = sourceCounts.remote[host.id] ?? 0
-                    const label = remoteHostLabel(host)
-                    return (
-                      <DropdownMenu.CheckboxItem
-                        key={host.id}
-                        checked={checked}
-                        disabled={count === 0 && !checked}
-                        className="ui-menu-item session-filter-source-host"
-                        textValue={label}
-                        aria-label={`${label}, ${sessionCountLabel(count)}`}
-                        onSelect={(event) => event.preventDefault()}
-                        onCheckedChange={() => onToggleRemoteHost(host.id)}
-                      >
-                        <Indicator checkbox />
-                        <span className="truncate">{label}</span>
-                        <MenuCount count={count} />
-                      </DropdownMenu.CheckboxItem>
-                    )
-                  })}
-                </DropdownMenu.Group>
-                <DropdownMenu.Separator className="ui-menu-separator" />
-                <DropdownMenu.Group>
-                  <DropdownMenu.Label className="px-2 pt-2 pb-1 type-caption text-label-secondary">
                     Agents · Select one or more
                   </DropdownMenu.Label>
                   <DropdownMenu.CheckboxItem
@@ -562,7 +483,10 @@ export function SessionFiltersHeader({
                     className="ui-menu-item"
                     textValue="All agents"
                     aria-label={`All agents, ${sessionCountLabel(counts.agentsAll)}`}
-                    onSelect={(event) => event.preventDefault()}
+                    onSelect={(event) => {
+                      event.preventDefault()
+                      noteSessionFilter("all_agents")
+                    }}
                     onCheckedChange={onResetAgents}
                   >
                     <Indicator checkbox />
@@ -576,11 +500,16 @@ export function SessionFiltersHeader({
                       <DropdownMenu.CheckboxItem
                         key={agent}
                         checked={filters.agents.includes(agent)}
-                        disabled={count === 0 && !filters.agents.includes(agent)}
+                        disabled={
+                          !hasMoreSessions && count === 0 && !filters.agents.includes(agent)
+                        }
                         className="ui-menu-item"
                         textValue={label}
                         aria-label={`${label}, ${sessionCountLabel(count)}`}
-                        onSelect={(event) => event.preventDefault()}
+                        onSelect={(event) => {
+                          event.preventDefault()
+                          noteSessionFilter("agent_option")
+                        }}
                         onCheckedChange={() => onToggleAgent(agent)}
                       >
                         <Indicator checkbox />
@@ -597,7 +526,9 @@ export function SessionFiltersHeader({
                   value={filters.result}
                   options={RESULT_OPTIONS}
                   counts={counts.result}
+                  hasMoreSessions={hasMoreSessions}
                   onChange={onResultChange}
+                  onActivate={(value) => noteSessionFilter(`result_${value}`)}
                 />
                 <DropdownMenu.Separator className="ui-menu-separator" />
                 <FilterRadioGroup
@@ -605,12 +536,21 @@ export function SessionFiltersHeader({
                   value={filters.spend}
                   options={spendOptions}
                   counts={counts.spend}
+                  hasMoreSessions={hasMoreSessions}
                   onChange={onSpendChange}
+                  onActivate={(value) => noteSessionFilter(`spend_${value}`)}
                 />
                 {chips.length > 0 ? (
                   <>
                     <DropdownMenu.Separator className="ui-menu-separator" />
-                    <DropdownMenu.Item className="ui-menu-item" onSelect={onClear}>
+                    <DropdownMenu.Item
+                      className="ui-menu-item"
+                      onSelect={() => {
+                        closingAfterSelection.current = true
+                        noteSessionFilter("clear_filters")
+                        onClear()
+                      }}
+                    >
                       <span className="size-4 shrink-0" aria-hidden="true" />
                       Clear filters
                     </DropdownMenu.Item>

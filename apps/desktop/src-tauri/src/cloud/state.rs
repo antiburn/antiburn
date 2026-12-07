@@ -3,8 +3,12 @@
 //! Synchronous file operations require admitted blocking work.
 
 use super::auth::{Failure, random};
-use serde::{Deserialize, Serialize};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde::{Deserialize, Deserializer, Serialize, de};
+use serde_json::value::RawValue;
+use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -22,102 +26,164 @@ pub enum Phase {
     ReauthRequired,
 }
 
-/// Keep remote uncertainty separate from local credential deletion.
-///
-/// `Revoke` retains proof until every stored proof has confirmed revocation.
-/// Persist `DeleteCredential` before deleting proof so restart can finish safely.
-/// `RemoteUnconfirmed` permits reconnect after explicit reset, but a later
-/// connection's cleanup must not clear that earlier warning.
-#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Cleanup {
-    #[default]
-    None,
-    Revoke {
-        prior_unconfirmed: bool,
-    },
-    DeleteCredential {
-        prior_unconfirmed: bool,
-    },
-    RemoteUnconfirmed,
-}
-
-impl Cleanup {
-    /// Block reconnect until retained proof is revoked and securely removed.
-    pub fn blocks_connection(self) -> bool {
-        matches!(self, Self::Revoke { .. } | Self::DeleteCredential { .. })
-    }
-
-    /// Preserve uncertainty about an older connection across later grant cleanup.
-    pub fn prior_unconfirmed(self) -> bool {
-        match self {
-            Self::None => false,
-            Self::Revoke { prior_unconfirmed } | Self::DeleteCredential { prior_unconfirmed } => {
-                prior_unconfirmed
-            }
-            Self::RemoteUnconfirmed => true,
-        }
-    }
-
-    /// Clear the current cleanup obligation without clearing an earlier remote warning.
-    pub fn prior_warning_only(self) -> Self {
-        if self.prior_unconfirmed() {
-            Self::RemoteUnconfirmed
-        } else {
-            Self::None
-        }
-    }
-}
-
-/// Credential-free marker. A fresh epoch prevents old callbacks or vault records restoring access.
-#[derive(Default, Serialize, Deserialize)]
+/// Credential-free local state. Only the committed generation can restore a grant.
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
+    pub version: u8,
+    #[serde(rename = "generation")]
     pub epoch: String,
+    #[serde(rename = "state")]
     pub phase: Phase,
-    pub cleanup: Cleanup,
 }
 
-/// Bind state files and lifetime process ownership to one desktop state directory.
-/// The owner lock is not in-process serialization; the controller supplies that.
+impl Default for Record {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            epoch: String::new(),
+            phase: Phase::SignedOut,
+        }
+    }
+}
+
+impl Record {
+    /// Bind a new closed generation to the exact epoch it superseded. A restart
+    /// can identify its leftover keyring entry without storing account or grant data here.
+    pub(super) fn closed(&self) -> Result<Self, Failure> {
+        let epoch = if self.epoch.is_empty() {
+            random()?
+        } else if self.phase == Phase::SignedOut {
+            self.epoch.clone()
+        } else {
+            Self::closed_epoch(&self.epoch)
+        };
+        Ok(Self {
+            epoch,
+            ..Self::default()
+        })
+    }
+
+    fn closed_epoch(epoch: &str) -> String {
+        format!(
+            "closed-{}",
+            URL_SAFE_NO_PAD.encode(Sha256::digest(epoch.as_bytes()))
+        )
+    }
+
+    pub(super) fn closes(&self, epoch: &str) -> bool {
+        self.phase == Phase::SignedOut && self.epoch == Self::closed_epoch(epoch)
+    }
+}
+
+/// Check for ambiguous keys before deciding whether sign-out may repair a record.
+struct StateFields {
+    values: BTreeMap<String, Box<RawValue>>,
+    has_duplicate: bool,
+}
+
+impl<'de> Deserialize<'de> for StateFields {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Object;
+        impl<'de> de::Visitor<'de> for Object {
+            type Value = StateFields;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an auth state object")
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<StateFields, A::Error> {
+                let mut values = BTreeMap::new();
+                let mut has_duplicate = false;
+                while let Some((key, value)) = map.next_entry()? {
+                    has_duplicate |= values.insert(key, value).is_some();
+                }
+                Ok(StateFields {
+                    values,
+                    has_duplicate,
+                })
+            }
+        }
+        deserializer.deserialize_map(Object)
+    }
+}
+
+/// One owner serializes all local grants for this application profile.
 pub struct StateStore {
-    directory: PathBuf,
+    profile: PathBuf,
     owner: Mutex<Option<Arc<File>>>,
 }
 
 impl StateStore {
-    /// Save the directory in memory without opening files during UI setup.
-    pub fn new(directory: &Path) -> Self {
+    pub fn new(profile: &Path) -> Self {
         Self {
-            directory: directory.to_owned(),
-            owner: Mutex::new(None),
+            profile: profile.to_owned(),
+            owner: Mutex::default(),
         }
     }
 
-    /// Acquire lifetime process ownership once. Call only in serialized blocking
-    /// work; returned guards do not exclude concurrent callers in this process.
     pub fn lock(&self) -> Result<Guard, Failure> {
         let mut owner = self.owner.lock().map_err(|_| Failure::Unavailable)?;
-        if owner.is_none() {
-            let mut options = private_options();
-            options.read(true).write(true).create(true);
-            let file = options
-                .open(self.directory.join("cloud-auth-owner-v2.lock"))
-                .map_err(|_| Failure::CredentialFailed)?;
-            verify_file(&file)?;
-            file.try_lock().map_err(|_| Failure::Unavailable)?;
-            sync_directory(&self.directory)?;
-            *owner = Some(Arc::new(file));
-        }
+        let cloud = self.profile.join("cloud");
+        let directory = cloud.join("auth");
+        let lock = match &*owner {
+            Some(lock) => Arc::clone(lock),
+            None => {
+                private_directory(&cloud)?;
+                private_directory(&directory)?;
+                let lock = Arc::new(lock_file(&directory.join("owner.lock"))?);
+                *owner = Some(Arc::clone(&lock));
+                lock
+            }
+        };
         Ok(Guard {
-            directory: self.directory.clone(),
-            _owner: owner.as_ref().ok_or(Failure::Unavailable)?.clone(),
+            directory,
+            _owner: lock,
         })
     }
 }
 
-/// Keep process ownership alive while reading or atomically replacing state.
-/// Callers still need controller serialization and the blocking-work permit.
+fn lock_file(path: &Path) -> Result<File, Failure> {
+    let file = private_options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(path)
+        .map_err(|_| Failure::CredentialFailed)?;
+    verify_file(&file)?;
+    file.try_lock().map_err(|_| Failure::Unavailable)?;
+    sync_directory(path.parent().ok_or(Failure::CredentialFailed)?)?;
+    Ok(file)
+}
+
+/// Do not follow links or share auth directories with another user.
+fn private_directory(path: &Path) -> Result<(), Failure> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(path) {
+        Ok(()) => sync_directory(path.parent().ok_or(Failure::CredentialFailed)?)?,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+        Err(_) => return Err(Failure::CredentialFailed),
+    }
+    let metadata = fs::symlink_metadata(path).map_err(|_| Failure::CredentialFailed)?;
+    if !metadata.is_dir() {
+        return Err(Failure::CredentialFailed);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+            return Err(Failure::CredentialFailed);
+        }
+    }
+    Ok(())
+}
+
+/// Hold the profile lock while reading or replacing the committed generation.
 pub struct Guard {
     directory: PathBuf,
     _owner: Arc<File>,
@@ -165,11 +231,20 @@ fn sync_directory(directory: &Path) -> Result<(), Failure> {
 }
 
 impl Guard {
-    /// Read bounded, credential-free state and reject invalid cleanup/phase combinations.
+    /// Read only the current bounded, credential-free state format.
     pub fn read(&mut self) -> Result<Record, Failure> {
+        self.read_record(false)
+    }
+
+    /// Allow explicit sign-out to replace damaged JSON, but never a future format or an unsafe file.
+    pub fn read_for_sign_out(&mut self) -> Result<Record, Failure> {
+        self.read_record(true)
+    }
+
+    fn read_record(&self, closing: bool) -> Result<Record, Failure> {
         let file = match private_options()
             .read(true)
-            .open(self.directory.join("cloud-auth-state-v2"))
+            .open(self.directory.join("state.json"))
         {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -185,15 +260,24 @@ impl Guard {
         if bytes.len() > 4096 {
             return Err(Failure::CredentialFailed);
         }
-        let record: Record =
-            serde_json::from_slice(&bytes).map_err(|_| Failure::CredentialFailed)?;
-        if matches!(record.cleanup, Cleanup::DeleteCredential { .. })
-            && record.phase != Phase::SignedOut
-            || matches!(record.cleanup, Cleanup::Revoke { .. })
-                && !matches!(record.phase, Phase::SignedOut | Phase::ReauthRequired)
+        let parsed: StateFields = match serde_json::from_slice(&bytes) {
+            Ok(value) => value,
+            Err(_) if closing => return Ok(Record::default()),
+            Err(_) => return Err(Failure::CredentialFailed),
+        };
+        if parsed.has_duplicate
+            || parsed
+                .values
+                .get("version")
+                .is_some_and(|version| serde_json::from_str::<u8>(version.get()).ok() != Some(1))
         {
             return Err(Failure::CredentialFailed);
         }
+        let record = match serde_json::from_slice(&bytes) {
+            Ok(record) => record,
+            Err(_) if closing => Record::default(),
+            Err(_) => return Err(Failure::CredentialFailed),
+        };
         Ok(record)
     }
 
@@ -201,9 +285,13 @@ impl Guard {
     /// must leave the engine closed; it cannot establish successful credential cleanup.
     pub fn write(&mut self, value: &Record) -> Result<(), Failure> {
         let bytes = serde_json::to_vec(value).map_err(|_| Failure::CredentialFailed)?;
-        let temporary = self
-            .directory
-            .join(format!(".cloud-auth-state-{}.tmp", random()?));
+        let temporary = self.directory.join("state.tmp");
+        // The owner lock excludes other writers. Discard any uncommitted write.
+        match fs::remove_file(&temporary) {
+            Ok(()) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return Err(Failure::CredentialFailed),
+        }
         let result = (|| {
             let mut file = private_options()
                 .write(true)
@@ -213,7 +301,7 @@ impl Guard {
             file.write_all(&bytes)
                 .and_then(|()| file.sync_all())
                 .map_err(|_| Failure::CredentialFailed)?;
-            fs::rename(&temporary, self.directory.join("cloud-auth-state-v2"))
+            fs::rename(&temporary, self.directory.join("state.json"))
                 .map_err(|_| Failure::CredentialFailed)?;
             sync_directory(&self.directory)
         })();
@@ -224,11 +312,11 @@ impl Guard {
     }
 
     /// Persist a fresh epoch for a lifecycle boundary before returning it to the engine.
-    pub fn replace(&mut self, phase: Phase, cleanup: Cleanup) -> Result<Record, Failure> {
+    pub fn replace(&mut self, phase: Phase) -> Result<Record, Failure> {
         let value = Record {
             epoch: random()?,
             phase,
-            cleanup,
+            version: 1,
         };
         self.write(&value)?;
         Ok(value)

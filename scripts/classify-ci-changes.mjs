@@ -11,10 +11,6 @@ const APP_RELEASE_FILES = [
   "apps/desktop/src-tauri/Cargo.lock",
   "apps/desktop/src-tauri/Cargo.toml",
   "apps/desktop/src-tauri/tauri.conf.json",
-  // The remote helper names its release archive from this manifest and reports
-  // the same version at run time, so a release bumps it with the application.
-  "crates/antiburn-remote/Cargo.lock",
-  "crates/antiburn-remote/Cargo.toml",
 ];
 
 const ENGINE_RELEASE_FILES = [
@@ -62,43 +58,25 @@ function cargoTomlWithVersionPlaceholder(contents) {
   return version === null ? null : { version, value: lines.join("") };
 }
 
+/** Replace one package version for comparison; return null when it is absent. */
 function cargoLockWithVersionPlaceholder(contents, packageName) {
-  const found = cargoLockWithVersionsPlaceholder(contents, [packageName]);
-  return found === null
-    ? null
-    : { version: found.versions[0], value: found.value };
-}
-
-/**
- * The same placeholder pass over several packages in one lockfile.
- *
- * The desktop lockfile records both `antiburn` and `antiburn-remote`, and a
- * release bumps them together. A pass over one of them alone sees the other's
- * new version as an unrelated change and rejects the release.
- *
- * Returns null unless every named package is present.
- */
-function cargoLockWithVersionsPlaceholder(contents, packageNames) {
-  const versions = [];
   const blocks = contents.split("[[package]]");
-  for (const packageName of packageNames) {
+  for (let index = 1; index < blocks.length; index += 1) {
+    const name = /^\s*name\s*=\s*"([^"]+)"/m.exec(blocks[index]);
+    if (!name || name[1] !== packageName) continue;
     let version = null;
-    for (let index = 1; index < blocks.length; index += 1) {
-      const name = /^\s*name\s*=\s*"([^"]+)"/m.exec(blocks[index]);
-      if (!name || name[1] !== packageName) continue;
-      blocks[index] = blocks[index].replace(
-        /^(\s*version\s*=\s*")([^"]+)(".*)$/m,
-        (_whole, prefix, found, suffix) => {
-          version = found;
-          return `${prefix}<version>${suffix}`;
-        },
-      );
-      break;
-    }
-    if (version === null) return null;
-    versions.push(version);
+    blocks[index] = blocks[index].replace(
+      /^(\s*version\s*=\s*")([^"]+)(".*)$/m,
+      (_whole, prefix, found, suffix) => {
+        version = found;
+        return `${prefix}<version>${suffix}`;
+      },
+    );
+    return version === null
+      ? null
+      : { version, value: blocks.join("[[package]]") };
   }
-  return { versions, value: blocks.join("[[package]]") };
+  return null;
 }
 
 function changedOnlyVersion(before, after, normalizer) {
@@ -108,20 +86,6 @@ function changedOnlyVersion(before, after, normalizer) {
     oldValue !== null &&
     newValue !== null &&
     oldValue.version !== newValue.version &&
-    isDeepStrictEqual(oldValue.value, newValue.value)
-  );
-}
-
-/** As changedOnlyVersion, but every named package must change. */
-function changedOnlyVersions(before, after, packageNames) {
-  const oldValue = cargoLockWithVersionsPlaceholder(before, packageNames);
-  const newValue = cargoLockWithVersionsPlaceholder(after, packageNames);
-  return (
-    oldValue !== null &&
-    newValue !== null &&
-    oldValue.versions.every(
-      (version, index) => version !== newValue.versions[index],
-    ) &&
     isDeepStrictEqual(oldValue.value, newValue.value)
   );
 }
@@ -145,20 +109,9 @@ export function isPureAppReleaseChange(files, readAtRef) {
       cargoTomlWithVersionPlaceholder,
     ) &&
     changedOnlyVersion(
-      readAtRef("base", "crates/antiburn-remote/Cargo.toml"),
-      readAtRef("head", "crates/antiburn-remote/Cargo.toml"),
-      cargoTomlWithVersionPlaceholder,
-    ) &&
-    changedOnlyVersion(
-      readAtRef("base", "crates/antiburn-remote/Cargo.lock"),
-      readAtRef("head", "crates/antiburn-remote/Cargo.lock"),
-      (contents) =>
-        cargoLockWithVersionPlaceholder(contents, "antiburn-remote"),
-    ) &&
-    changedOnlyVersions(
       readAtRef("base", "apps/desktop/src-tauri/Cargo.lock"),
       readAtRef("head", "apps/desktop/src-tauri/Cargo.lock"),
-      ["antiburn", "antiburn-remote"],
+      (contents) => cargoLockWithVersionPlaceholder(contents, "antiburn"),
     )
   );
 }
@@ -188,7 +141,8 @@ export function isPureEngineReleaseChange(files, readAtRef) {
  * Files outside every Cargo workspace that a workspace reads: at build time
  * with `include_str!` or `include_bytes!`, or at test time from a path
  * relative to CARGO_MANIFEST_DIR. A change to one of them must run the tests
- * of each listed workspace. Files inside another workspace need no entry:
+ * of each listed workspace. A key that ends in `/` matches the whole directory.
+ * Files inside another workspace need no entry:
  * they select that workspace, and its dependents follow. A test scans the
  * Rust sources and compares the result with this map.
  */
@@ -200,6 +154,8 @@ export const CROSS_WORKSPACE_INPUTS = {
   ".antiburn/checks/scope-creep.yml": ["checks", "shell"],
   ".antiburn/checks/skill-opportunities.yml": ["checks"],
   "apps/desktop/interface-scale.json": ["shell"],
+  "apps/desktop/src/assets/antiburn-mark.svg": ["shell"],
+  "apps/desktop/src/onboarding/cloud-loopback.css": ["shell"],
   "apps/desktop/src/views/main-window/burn-checks/tests/fixtures/installed-check-report.json":
     ["shell"],
   "apps/desktop/src/views/SettingsView.tsx": ["shell"],
@@ -216,8 +172,14 @@ export const CROSS_WORKSPACE_INPUTS = {
   "fixtures/cloud/capture-v1/reference/main.capture-metadata.chunk-00000.gz":
     ["cloud-capture"],
   "fixtures/cloud/capture-v1/sections.json": ["cloud-capture"],
+  "fixtures/cloud/cursor/cli-agent.jsonl": ["cloud-capture"],
+  "fixtures/cloud/cursor/cli-meta.json": ["cloud-capture"],
+  "fixtures/cloud/cursor/ide-chunked.sql": ["cloud-capture", "shell"],
+  "fixtures/cloud/cursor/ide-global.sql": ["cloud-capture"],
+  "fixtures/cloud/cursor/ide-workspace.sql": ["cloud-capture"],
   "fixtures/cloud/opencode/current.sql": ["cloud-capture", "shell"],
-  "fixtures/cloud/opencode/earlier.sql": ["cloud-capture", "shell"],
+  "fixtures/cloud/opencode/earlier.sql": ["cloud-capture"],
+  "fixtures/cloud/six-routes/": ["cloud-capture", "shell"],
   "plugins/antiburn-live/hooks/catalog.ts": ["engine"],
 };
 
@@ -235,9 +197,11 @@ export const BUNDLED_ROOT_FILES = {
 };
 
 function crossWorkspaceReaders(file) {
-  return Object.hasOwn(CROSS_WORKSPACE_INPUTS, file)
-    ? CROSS_WORKSPACE_INPUTS[file]
-    : [];
+  return Object.entries(CROSS_WORKSPACE_INPUTS).flatMap(([input, readers]) =>
+    file === input || (input.endsWith("/") && file.startsWith(input))
+      ? readers
+      : [],
+  );
 }
 
 function isDocumentationPath(file) {
@@ -297,7 +261,6 @@ const FULL_RUN_SCRIPTS = [
   "scripts/ci-rust.mjs",
   "scripts/ci-workspaces.mjs",
   "scripts/classify-ci-changes.mjs",
-  "scripts/package-remote-helper.sh",
 ];
 
 const LICENSE_SCRIPT_FILES = ["scripts/third-party-notices.mjs"];
@@ -372,7 +335,8 @@ export function routeChanges(files) {
   const direct = new Set();
 
   for (const file of files) {
-    for (const id of crossWorkspaceReaders(file)) direct.add(id);
+    const readers = crossWorkspaceReaders(file);
+    for (const id of readers) direct.add(id);
     if (
       file.startsWith("docs/burn-check/") ||
       /^\.antiburn\/checks\/[^/]+\.ya?ml$/.test(file)
@@ -427,7 +391,7 @@ export function routeChanges(files) {
         if (file === "apps/desktop/package.json") route.licenses = true;
         continue;
       }
-      if (workspace === null && crossWorkspaceReaders(file).length > 0) {
+      if (workspace === null && readers.length > 0) {
         continue;
       }
       if (workspace === null || isUnregisteredCrate(file, workspace)) {
@@ -549,9 +513,6 @@ export function planOutputs({ stage, changes, release = {} }) {
     // only when it changes a lockfile. Then a new advisory cannot fail an
     // unrelated pull request. Nightly and release runs check every time.
     run_advisories: bool(nightly || (!draft && route.lockfile)),
-    // An engine change can break the static musl link of the helper, so
-    // every stage after draft builds it when the remote workspace is selected.
-    run_remote_build: bool(!draft && engineIds.includes("remote")),
     run_no_analytics_check: bool(
       (stage === "main" || nightly) && desktopIds.includes("shell"),
     ),
@@ -577,9 +538,8 @@ function git(...args) {
 }
 
 export function listChangedFiles(base, head, runGit = git) {
-  // Do not filter statuses here. A deletion can remove executable code or a
-  // dependency boundary just as surely as an addition can introduce one.
-  return runGit("diff", "--name-only", base, head)
+  // Both sides of a rename can have different owners.
+  return runGit("diff", "--name-only", "--no-renames", base, head)
     .split(/\r?\n/)
     .filter(Boolean);
 }

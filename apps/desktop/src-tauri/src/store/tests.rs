@@ -17,7 +17,6 @@ mod evidence_tests;
 mod reader_tests;
 mod reconcile_tests;
 mod remediation_tests;
-mod remote_count_tests;
 mod resume_tests;
 mod revision_tests;
 mod session_write_tests;
@@ -37,6 +36,7 @@ fn session(session_id: &str, updated_at: i64) -> SessionRecord {
         title: Some("Wire the popover".into()),
         title_source: Some("explicit".into()),
         cwd: Some("/home/avery/code/widgets".into()),
+        recorded_cwd: Some(String::new()),
         surface: "cli".into(),
         updated_at_epoch: Some(updated_at),
         activity_cursor: String::new(),
@@ -759,6 +759,7 @@ fn the_session_table_shape_is_stable() {
             "fingerprint_retry_count",
             "fingerprint_in_flight",
             "source_format",
+            "recorded_cwd",
         ]
     );
 }
@@ -1555,18 +1556,19 @@ fn session_retention_removes_all_derived_session_data() {
 }
 
 #[test]
-fn forever_retention_is_a_no_op() {
+fn fresh_store_purges_expired_sessions_once() {
     let store = store();
     store
         .upsert_sessions(&[session("kept", 1)], &crate::agents::evidence_cohort())
         .unwrap();
 
+    assert_eq!(store.apply_session_retention(2_000_000_000).unwrap().0, 1);
     assert_eq!(store.apply_session_retention(2_000_000_000).unwrap().0, 0);
-    assert_eq!(store.session_count().unwrap(), 1);
+    assert_eq!(store.session_count().unwrap(), 0);
 }
 
 #[test]
-fn saving_retention_and_removing_expired_sessions_is_one_store_operation() {
+fn retention_reconciles_expired_project_deferrals() {
     let store = store();
     let (sessions, _) = store
         .upsert_sessions(&[session("expired", 1)], &crate::agents::evidence_cohort())
@@ -1589,31 +1591,14 @@ fn saving_retention_and_removing_expired_sessions_is_one_store_operation() {
         .unwrap();
     assert_eq!(store.deferred_permission_dirs().unwrap().len(), 1);
 
-    let (_, saved, removed) = store
-        .replace_settings_with(
-            &AppSettings {
-                session_data_retention_days: SESSION_DATA_RETENTION_DAYS_30,
-                ..AppSettings::default()
-            },
-            |tx, saved| {
-                apply_session_retention_in(tx, saved.session_data_retention_days, 2_000_000_000)
-            },
-        )
-        .unwrap();
-
-    assert_eq!(removed, 1);
-    assert_eq!(
-        saved.session_data_retention_days,
-        SESSION_DATA_RETENTION_DAYS_30
-    );
-    assert_eq!(store.settings().unwrap(), saved);
+    assert_eq!(store.apply_session_retention(2_000_000_000).unwrap().0, 1);
     assert!(store.deferred_permission_dirs().unwrap().is_empty());
 }
 
 #[test]
-fn unsupported_session_retention_values_normalize_to_forever() {
+fn legacy_and_unsupported_session_retention_values_normalize_to_thirty_days() {
     let store = store();
-    for value in [0, 60, -2] {
+    for value in [-1, 90, 0, 60, -2] {
         let saved = store
             .save_settings(&AppSettings {
                 session_data_retention_days: value,
@@ -1622,20 +1607,21 @@ fn unsupported_session_retention_values_normalize_to_forever() {
             .unwrap();
         assert_eq!(
             saved.session_data_retention_days,
-            RETAIN_SESSION_DATA_FOREVER
+            SESSION_DATA_RETENTION_DAYS_30
         );
     }
 
     store
         .lock()
         .execute(
-            "UPDATE setting SET value = 'not-a-number' WHERE key = 'sessionDataRetentionDays'",
+            "INSERT INTO setting (key, value) VALUES ('sessionDataRetentionDays', 'not-a-number')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             [],
         )
         .unwrap();
     assert_eq!(
         store.settings().unwrap().session_data_retention_days,
-        RETAIN_SESSION_DATA_FOREVER
+        SESSION_DATA_RETENTION_DAYS_30
     );
 }
 
@@ -1899,7 +1885,7 @@ fn recent_sessions_are_windowed_and_ordered_newest_first() {
 fn recent_sessions_uses_the_keyset_index() {
     let store = store();
     let connection = store.lock();
-    let sql = recent_sessions_sql("", "");
+    let sql = recent_sessions_sql("", "", "");
     let mut statement = connection
         .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
         .unwrap();
@@ -2447,6 +2433,216 @@ fn scan_roots_dedup_and_ignore_a_trailing_separator() {
     store.remove_scan_root("/home/avery/work/").unwrap();
     assert!(store.scan_roots().unwrap().is_empty());
     store.remove_scan_root("/home/avery/work").unwrap();
+}
+
+#[test]
+fn disabled_scan_root_stays_listed_and_is_excluded_from_discovery() {
+    let store = store();
+    let path = "/home/avery/work";
+    store.add_scan_root(path).unwrap();
+    store.set_scan_root_enabled(path, false).unwrap();
+    assert!(store.scan_roots().unwrap().is_empty());
+    let roots = store.scan_root_entries().unwrap();
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0].path, path);
+    assert!(!roots[0].enabled);
+    store.add_scan_root(path).unwrap();
+    assert_eq!(store.scan_roots().unwrap(), vec![path]);
+    assert_eq!(store.scan_root_entries().unwrap().len(), 1);
+    store.remove_scan_root(path).unwrap();
+    assert!(store.scan_root_entries().unwrap().is_empty());
+}
+
+#[test]
+fn a_disabled_session_folder_is_retained_as_a_choice_after_purge() {
+    let store = store();
+    // Windows requires a drive or UNC prefix for an absolute path.
+    let dir = tempfile::tempdir().unwrap();
+    let path = antiburn_local::paths::ignored_paths::normalize(dir.path().to_str().unwrap());
+    let mut item = session("folder", 2_000);
+    item.cwd = Some(path.clone());
+    store.upsert_sessions(&[item], &[]).unwrap();
+    assert_eq!(
+        store.indexed_session_folders().unwrap(),
+        vec![(path.clone(), 1, true)]
+    );
+
+    store.set_session_folder_enabled(&path, false, &[]).unwrap();
+    assert_eq!(store.purge_ignored_sessions().unwrap(), 1);
+    assert_eq!(
+        store.indexed_session_folders().unwrap(),
+        vec![(path.clone(), 0, false)]
+    );
+    assert!(
+        store
+            .repository_policy_snapshot()
+            .unwrap()
+            .ignored_paths
+            .contains(&path)
+    );
+
+    store.set_session_folder_enabled(&path, true, &[]).unwrap();
+    assert!(store.indexed_session_folders().unwrap().is_empty());
+    assert!(
+        !store
+            .repository_policy_snapshot()
+            .unwrap()
+            .ignored_paths
+            .contains(&path)
+    );
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn a_session_folder_can_be_excluded_when_its_sessions_use_both_path_spellings() {
+    let store = store();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("project").to_str().unwrap().to_owned();
+    let mut original = session("original", 2_000);
+    original.cwd = Some(path.clone());
+    let mut alternate = session("alternate", 2_000);
+    alternate.cwd = Some(path.to_ascii_uppercase());
+    store.upsert_sessions(&[original, alternate], &[]).unwrap();
+
+    store.set_session_folder_enabled(&path, false, &[]).unwrap();
+    assert_eq!(store.purge_ignored_sessions().unwrap(), 2);
+    assert_eq!(
+        store.indexed_session_folders().unwrap(),
+        vec![(path, 0, false)]
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn exclusions_name_the_nested_folder_when_settings_cannot_show_it() {
+    let dir = tempfile::Builder::new()
+        .prefix("antiburn-session-folders-")
+        .tempdir()
+        .unwrap();
+    let store = Store::open_in_memory(dir.path()).unwrap();
+    let mut settings = store.settings_snapshot();
+    settings.include_non_repo_folders = true;
+    store.save_settings(&settings).unwrap();
+
+    let parent = dir.path().to_str().unwrap();
+    let child = dir.path().join("CloudStorage").to_str().unwrap().to_owned();
+    let mut standalone = session("standalone", 2_000);
+    standalone.cwd = Some(parent.into());
+    let mut hidden = session("hidden", 2_000);
+    hidden.cwd = Some(child.clone());
+    store.upsert_sessions(&[standalone, hidden], &[]).unwrap();
+    let rows = crate::repositories::list_session_folders(&store)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].repo_root.as_deref(), Some(parent));
+
+    let error = crate::repositories::set_enabled(&store, &rows[0].key, false)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains(&child));
+    assert!(error.to_string().contains("choose a more specific folder"));
+    assert!(store.excluded_session_folders().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_indexed_repository_under_a_dot_directory_stays_manageable() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join(".dotfiles").to_str().unwrap().to_owned();
+    let store = Store::open_in_memory(dir.path()).unwrap();
+    store
+        .replace_repositories(&[RepositoryRecord {
+            key: root.clone(),
+            repo_name: "dotfiles".into(),
+            full_name: "avery/dotfiles".into(),
+            status: "accessible".into(),
+            repo_root: Some(root.clone()),
+            suspected_path: None,
+            worktree_count: 1,
+            session_count: 1,
+            wsl_distro: None,
+            enabled: true,
+        }])
+        .unwrap();
+
+    let rows = crate::repositories::list_session_folders(&store)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].key, root);
+    assert!(rows[0].is_repository);
+    assert!(rows[0].enabled);
+}
+
+#[tokio::test]
+async fn excluding_a_folder_preserves_an_enabled_linked_worktree_without_sessions() {
+    let dir = tempfile::Builder::new()
+        .prefix("antiburn-session-folders-")
+        .tempdir()
+        .unwrap();
+    let main = dir.path().join("main");
+    let folder = dir.path().join("other");
+    let linked = folder.join("linked");
+    std::fs::create_dir(&main).unwrap();
+    std::fs::create_dir(&folder).unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&main)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    git(&["init", "--quiet"]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.test",
+        "commit",
+        "--allow-empty",
+        "--no-gpg-sign",
+        "-m",
+        "Initial commit",
+    ]);
+    git(&["worktree", "add", "--detach", linked.to_str().unwrap()]);
+    let root = git(&["rev-parse", "--show-toplevel"]).trim().to_owned();
+
+    let store = Store::open_in_memory(dir.path()).unwrap();
+    let mut settings = store.settings_snapshot();
+    settings.include_non_repo_folders = true;
+    store.save_settings(&settings).unwrap();
+    let path = folder.to_str().unwrap();
+    let mut item = session("standalone", 2_000);
+    item.cwd = Some(path.into());
+    store.upsert_sessions(&[item], &[]).unwrap();
+    store
+        .replace_repositories(&[RepositoryRecord {
+            key: root.clone(),
+            repo_name: "main".into(),
+            full_name: "avery/main".into(),
+            status: "accessible".into(),
+            repo_root: Some(root),
+            suspected_path: None,
+            worktree_count: 2,
+            session_count: 0,
+            wsl_distro: None,
+            enabled: true,
+        }])
+        .unwrap();
+
+    let error = crate::repositories::set_enabled(&store, &format!("session-folder:{path}"), false)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("uses the worktree"));
+    assert!(error.to_string().contains("linked"));
+    assert!(store.excluded_session_folders().unwrap().is_empty());
+    assert!(store.repositories().unwrap()[0].enabled);
 }
 
 #[test]

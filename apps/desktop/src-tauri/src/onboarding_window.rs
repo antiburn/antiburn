@@ -21,7 +21,8 @@ const PRESENTATION_TIMEOUT: Duration = Duration::from_secs(10);
 const PRESENTATION_ERROR: &str = "The Sessions window could not open.";
 
 pub(crate) struct OnboardingWindowState {
-    completed: AtomicBool,
+    completion: watch::Sender<u64>,
+    transition: Mutex<()>,
     promotion_later_session: AtomicBool,
     dismissal_recorded: AtomicBool,
     readiness: Mutex<WindowReadiness>,
@@ -30,13 +31,11 @@ pub(crate) struct OnboardingWindowState {
 
 impl OnboardingWindowState {
     pub(crate) fn load(store: &Store) -> Self {
+        let completed = store.onboarding_state().unwrap_or_default() == OnboardingState::Completed;
         Self {
-            completed: AtomicBool::new(
-                store.onboarding_state().unwrap_or_default() == OnboardingState::Completed,
-            ),
-            promotion_later_session: AtomicBool::new(
-                store.onboarding_state().unwrap_or_default() == OnboardingState::Completed,
-            ),
+            completion: watch::channel(u64::from(completed)).0,
+            transition: Mutex::default(),
+            promotion_later_session: AtomicBool::new(completed),
             dismissal_recorded: AtomicBool::new(false),
             readiness: Mutex::default(),
             main_presentation_changed: watch::channel(()).0,
@@ -45,9 +44,13 @@ impl OnboardingWindowState {
 
     #[cfg(debug_assertions)]
     fn reset(&self, store: &Store) -> anyhow::Result<()> {
+        let _transition = self
+            .transition
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         store.reset_onboarding()?;
+        self.set_completed(false);
         self.promotion_later_session.store(false, Ordering::Release);
-        self.completed.store(false, Ordering::Release);
         self.dismissal_recorded.store(false, Ordering::Release);
         self.readiness().reset();
         Ok(())
@@ -58,11 +61,52 @@ impl OnboardingWindowState {
     }
 
     pub(crate) fn completed(&self) -> bool {
-        self.completed.load(Ordering::Acquire)
+        self.completed_revision().is_some()
     }
 
-    pub(crate) fn mark_completed(&self) {
-        self.completed.store(true, Ordering::Release);
+    /// Return the current revision when onboarding is complete.
+    fn completed_revision(&self) -> Option<u64> {
+        let revision = *self.completion.borrow();
+        (revision % 2 == 1).then_some(revision)
+    }
+
+    /// Reject progress writes from a renderer that no longer owns setup.
+    pub(crate) fn check_renderer(&self, generation: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.readiness().active_generation() == Some(generation),
+            "This setup window has been replaced."
+        );
+        Ok(())
+    }
+
+    /// Save progress and open the completion gate while serialized with Reset.
+    pub(crate) fn save(
+        &self,
+        store: &Store,
+        generation: u64,
+        requested: OnboardingState,
+    ) -> anyhow::Result<(OnboardingState, OnboardingState, u64)> {
+        let _transition = self
+            .transition
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.check_renderer(generation)?;
+        let (previous, saved) = store.set_onboarding_state(requested)?;
+        if saved == OnboardingState::Completed && !self.completed() {
+            self.set_completed(true);
+        }
+        Ok((previous, saved, *self.completion.borrow()))
+    }
+
+    // Odd revisions indicate completion. Each transition invalidates requests from the previous revision.
+    fn set_completed(&self, completed: bool) {
+        self.completion.send_if_modified(|revision| {
+            if (*revision % 2 == 1) == completed {
+                return false;
+            }
+            *revision += 1;
+            true
+        });
     }
 }
 
@@ -74,11 +118,24 @@ impl ManagedWindowReadiness for OnboardingWindowState {
     }
 }
 
+pub(crate) fn is_completed(app: &AppHandle) -> bool {
+    app.try_state::<OnboardingWindowState>()
+        .is_some_and(|state| state.completed())
+}
+
+pub(crate) fn completion_revision(app: &AppHandle) -> Option<u64> {
+    app.try_state::<OnboardingWindowState>()
+        .map(|state| *state.completion.borrow())
+}
+
 /// Restart the native onboarding flow from Welcome in development builds.
 #[cfg(debug_assertions)]
 pub(crate) fn reset(app: &AppHandle) -> anyhow::Result<()> {
     app.state::<OnboardingWindowState>()
         .reset(&app.state::<Store>())?;
+    crate::popover::retire_for_onboarding(app);
+    crate::main_window::reset_for_onboarding(app);
+    crate::tray::sync_onboarding(app);
     app.emit("onboarding:changed", ())?;
     open(app)?;
     Ok(())
@@ -246,19 +303,30 @@ pub(crate) fn notify_main_presentation_changed(app: &AppHandle) {
 }
 
 /// Keep onboarding open until Sessions is visible.
-pub(crate) async fn finish(app: &AppHandle) -> Result<(), String> {
+pub(crate) async fn finish(app: &AppHandle, completion: u64) -> Result<(), String> {
     use crate::main_window::{self, on_main_value};
 
     let mut changes = app
         .state::<OnboardingWindowState>()
         .main_presentation_changed
         .subscribe();
-    let revision = on_main_value(app, main_window::open_sessions_after_onboarding).await??;
+    let revision = on_main_value(app, move |app| {
+        if !is_completed(app) || completion_revision(app) != Some(completion) {
+            return Err(PRESENTATION_ERROR.to_owned());
+        }
+        crate::tray::sync_onboarding(app);
+        crate::notifications::maybe_initialize_authorization(app);
+        main_window::open_sessions_after_onboarding(app)
+    })
+    .await??;
 
     let deadline = Instant::now() + PRESENTATION_TIMEOUT;
     let wait = async {
         loop {
             if on_main_value(app, move |app| {
+                if completion_revision(app) != Some(completion) {
+                    return Err(PRESENTATION_ERROR.to_owned());
+                }
                 close_after_main_presentation(app, deadline, revision)
             })
             .await??
@@ -292,49 +360,12 @@ fn close_after_main_presentation(
 }
 
 #[cfg(test)]
+#[path = "tests/onboarding_window_integration_tests.rs"]
+mod integration_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    #[cfg(debug_assertions)]
-    fn debug_reset_clears_completion_and_replaces_the_renderer() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = Store::open_in_memory(directory.path()).unwrap();
-        store
-            .set_onboarding_state(OnboardingState::Completed)
-            .unwrap();
-        let window = OnboardingWindowState::load(&store);
-        window.readiness().request_open(Instant::now());
-        window.dismissal_recorded.store(true, Ordering::Release);
-        window.reset(&store).unwrap();
-        assert!(!window.completed());
-        assert!(!window.promotion_later_session());
-        assert!(!window.dismissal_recorded.load(Ordering::Acquire));
-        assert_eq!(store.onboarding_state().unwrap(), OnboardingState::Welcome);
-        assert!(matches!(
-            window.readiness().request_open(Instant::now()),
-            OpenAction::StartLoading { .. }
-        ));
-    }
-
-    #[test]
-    fn onboarding_launch_selection_tracks_durable_completion() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = Store::open_in_memory(directory.path()).unwrap();
-        store.set_onboarding_state(OnboardingState::Hud).unwrap();
-        let window = OnboardingWindowState::load(&store);
-        assert!(!window.completed());
-        assert!(!window.promotion_later_session());
-
-        store
-            .set_onboarding_state(OnboardingState::Completed)
-            .unwrap();
-        window.mark_completed();
-        assert!(window.completed());
-        assert!(!window.promotion_later_session());
-        assert!(OnboardingWindowState::load(&store).promotion_later_session());
-        assert!(OnboardingWindowState::load(&store).completed());
-    }
 
     #[test]
     fn onboarding_capability_is_scoped_to_its_window() {
@@ -344,6 +375,8 @@ mod tests {
         let permissions = capability["permissions"].as_array().unwrap();
         for required in [
             "allow-get-onboarding-state",
+            "allow-get-local-tools-status",
+            "allow-open-settings-window",
             "allow-set-onboarding-state",
             "allow-get-onboarding-window-visible",
             "allow-get-settings",
@@ -353,7 +386,14 @@ mod tests {
         ] {
             assert!(permissions.contains(&serde_json::json!(required)));
         }
-        for excluded in ["default", "allow-set-settings", "allow-scan-now"] {
+        for excluded in [
+            "default",
+            "allow-set-settings",
+            "allow-scan-now",
+            "allow-get-cli-install-state",
+            "allow-test-cli-installation",
+            "allow-repair-cli-installation",
+        ] {
             assert!(!permissions.contains(&serde_json::json!(excluded)));
         }
         for config in [

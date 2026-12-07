@@ -577,6 +577,7 @@ fn session_record(source_kind: &str, source_label: &str) -> SessionRecord {
         title: None,
         title_source: None,
         cwd: None,
+        recorded_cwd: Some(String::new()),
         surface: "cli".into(),
         updated_at_epoch: None,
         activity_cursor: String::new(),
@@ -718,6 +719,48 @@ fn remote_path_guard_normalizes_drive_and_unc_prefixes() {
         assert!(is_remote_cache_path(Path::new(inside), Path::new(root)));
         assert!(!is_remote_cache_path(Path::new(outside), Path::new(root)));
     }
+}
+
+#[test]
+fn remote_cache_guard_allows_local_targets_without_creating_absent_storage() {
+    let directory = tempfile::tempdir().unwrap();
+    let local_file = directory.path().join("session.jsonl");
+    std::fs::write(&local_file, "{}\n").unwrap();
+    let absent_cache = directory.path().join("remote-sessions");
+    for target in [local_file.as_path(), directory.path()] {
+        let target = std::fs::canonicalize(target).unwrap();
+        assert!(reject_remote_cache_target(&target, &absent_cache).is_ok());
+    }
+    assert!(!absent_cache.exists());
+}
+
+#[test]
+fn remote_cache_guard_rejects_saved_targets_and_other_storage_errors() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("remote-sessions");
+    std::fs::create_dir(&cache).unwrap();
+    let saved_file = cache.join("session.jsonl");
+    std::fs::write(&saved_file, "{}\n").unwrap();
+    let saved_file = std::fs::canonicalize(saved_file).unwrap();
+    assert!(reject_remote_cache_target(&saved_file, &cache).is_err());
+    let local = std::fs::canonicalize(directory.path()).unwrap();
+    assert!(reject_remote_cache_target(&local, &cache).is_ok());
+    assert!(reject_remote_cache_target(&local, Path::new("invalid\0cache")).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_cache_guard_resolves_storage_symlinks() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("remote-sessions");
+    std::fs::create_dir(&cache).unwrap();
+    let alias = directory.path().join("alias");
+    std::os::unix::fs::symlink(&cache, &alias).unwrap();
+    let saved_file = cache.join("session.jsonl");
+    std::fs::write(&saved_file, "{}\n").unwrap();
+    let target = std::fs::canonicalize(alias.join("session.jsonl")).unwrap();
+    assert!(reject_remote_cache_target(&target, &cache).is_err());
+    assert!(reject_remote_cache_target(&target, &alias).is_err());
 }
 
 fn evidence_row(
@@ -1082,6 +1125,20 @@ fn a_presence_request_is_bounded_by_the_list_row_limit() {
 }
 
 #[test]
+fn get_settings_reads_the_snapshot_without_a_database_connection() {
+    let source = include_str!("mod.rs").replace("\r\n", "\n");
+    let body = source
+        .split_once(
+            "pub async fn get_settings(app: tauri::AppHandle) -> CommandResult<AppSettings> {",
+        )
+        .and_then(|(_, rest)| rest.split_once("\n}"))
+        .map(|(body, _)| body.trim())
+        .expect("the settings command exists");
+
+    assert_eq!(body, "Ok(app.state::<Store>().settings_snapshot())");
+}
+
+#[test]
 fn get_live_sessions_keeps_its_signature() {
     let source = include_str!("mod.rs").replace("\r\n", "\n");
     for checkout in [source.clone(), source.replace('\n', "\r\n")] {
@@ -1138,6 +1195,7 @@ mod session_limit_allocations_tests {
             title: None,
             title_source: None,
             cwd: None,
+            recorded_cwd: Some(String::new()),
             surface: "unknown".to_string(),
             updated_at_epoch: Some(updated_at_epoch),
             activity_cursor: "synthetic".to_string(),

@@ -57,7 +57,7 @@ function emit(name: string, payload: unknown) {
 const SETTINGS = {
   theme: "system" as const,
   activityWindowDays: 7,
-  sessionDataRetentionDays: -1,
+  sessionDataRetentionDays: 30,
   launchAtLogin: false,
   trayIconVisible: true,
   dockIconVisible: true,
@@ -668,9 +668,9 @@ describe("SettingsView", () => {
 
     await waitFor(() => expect(confirmDialog).toHaveBeenCalledTimes(1))
     const [message] = confirmDialog.mock.calls[0] as [string]
-    // The confirmation answers the two things a reader could reasonably fear.
-    expect(message).toMatch(/transcript files are not touched/i)
-    expect(message).toMatch(/rediscover/i)
+    expect(message).toMatch(/original transcript files are unchanged/i)
+    expect(message).toMatch(/rediscover sessions active in the last 30 days/i)
+    expect(message).not.toMatch(/SSH/i)
 
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("clear_local_index"))
     expect(await screen.findByText(/Cleared 12 sessions/)).toBeInTheDocument()
@@ -792,7 +792,7 @@ describe("SettingsView", () => {
     // `every_document_that_counts_the_fields_counts_the_same_number` greps
     // this pane for that phrase, so it has to survive edits to this section.
     expect(
-      screen.getByText(/schema has thirty-one fields, and these are all of them/i),
+      screen.getByText(/schema has thirty-three fields, and these are all of them/i),
     ).toBeInTheDocument()
     for (const field of [
       /the word .desktop./i,
@@ -829,7 +829,7 @@ describe("SettingsView", () => {
     // neighbouring paragraph: the body is a sibling of nothing predictable,
     // and the id is the component's actual contract.
     const body = document.getElementById(enumeration.getAttribute("aria-controls") ?? "")
-    expect(body?.querySelectorAll("li")).toHaveLength(31)
+    expect(body?.querySelectorAll("li")).toHaveLength(33)
     // The exclusions live in the same body as the list, so a reader checking
     // one against the other does not have to open a second row to find them.
     expect(
@@ -1334,6 +1334,43 @@ describe("SettingsView — window chrome", () => {
     expect(invoke).not.toHaveBeenCalledWith("test_cli_installation")
     expect(invoke).not.toHaveBeenCalledWith("repair_cli_installation")
   })
+
+  it.each([false, true])(
+    "checks the debug skill only when its profile supports it: %s",
+    async (supported) => {
+      platform.mac = true
+      mockCommands({
+        app_info: { ...INFO, debugBuild: true, debugSkillSupported: supported },
+        take_settings_pane: "cli",
+        get_cli_install_state: {
+          runtime: {
+            executable: "/example/cli",
+            version: "1.0.0",
+            sha256: "a".repeat(64),
+            deliveryProtocols: ["delivery-v1"],
+          },
+          diagnostic: null,
+          terminal: null,
+        },
+        get_local_tools_status: {
+          revision: 1,
+          phase: "ready",
+          cliInstalled: true,
+          cliTested: true,
+          skillInstalled: true,
+          reason: null,
+          terminal: null,
+        },
+      })
+      render(<SettingsView />)
+      await screen.findByText("CLI installed")
+      if (supported) {
+        expect(await screen.findByText("Debug skill installed")).toBeVisible()
+      } else {
+        expect(invoke).not.toHaveBeenCalledWith("get_local_tools_status")
+      }
+    },
+  )
 
   it("orders the sidebar with setup first and the explanatory panes last", async () => {
     render(<SettingsView />)

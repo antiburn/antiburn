@@ -90,20 +90,178 @@ fn connected(directory: &Path, origin: &str) -> Engine {
         StateStore::new(directory),
     )
     .with_clock(|| 100);
-    let record = engine
-        .state
-        .lock()
-        .unwrap()
-        .replace(Phase::Active, Cleanup::None)
-        .unwrap();
-    engine.access = Some(Access {
+    let record = engine.state.lock().unwrap().replace(Phase::Active).unwrap();
+    engine.access = Some(Arc::new(Access {
         token: "synthetic-api-access".into(),
         expires_at: 900,
         epoch: record.epoch,
         session,
-    });
+    }));
     engine.status = AuthStatus::SignedIn;
     engine
+}
+
+#[test]
+fn cloud_capture_only_account_bearer_reserves_only_the_exact_team_membership() {
+    assert_team_reservation("capture:write");
+}
+
+#[test]
+fn cloud_capture_and_session_account_bearer_reserves_only_the_exact_team_membership() {
+    assert_team_reservation("capture:write sessions:list sessions:read");
+    assert_team_reservation("capture:write sessions:list sessions:read workspaces:join");
+}
+
+fn assert_team_reservation(scope: &'static str) {
+    use super::super::upload::{HttpTransport, Source};
+    use crate::cloud::auth::Vault;
+    use antiburn_cloud_capture::TransportError;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let service_origin = origin.clone();
+    let team_id = "12345678-1234-1234-1234-123456789abc";
+    let personal_id = "00000000-0000-0000-0000-000000000001";
+    let generation = "opaque-membership";
+    let worker = std::thread::spawn(move || {
+        let personal = serde_json::json!({"workspace_id":personal_id,"name":"Personal","type":"personal","membership_generation":null});
+        let workspaces = serde_json::json!({"workspaces":[
+            personal.clone(),
+            {"workspace_id":team_id,"name":"Example Team","type":"team","membership_generation":generation}
+        ]});
+        let responses = [
+            (
+                "POST",
+                "/v1/devices/token",
+                serde_json::json!({
+                    "access_token":"account-bearer", "refresh_token":"account-refresh", "expires_in": 200,
+                    "token_type":"Bearer", "grant_id":"account-grant", "user_id":"synthetic-user",
+                    "grant_expires_at":"1970-01-01T02:46:40Z",
+                    "scope":scope, "resource":service_origin, "iss":service_origin,
+                }),
+            ),
+            (
+                "GET",
+                "/v1/devices/grants/current",
+                serde_json::json!({
+                    "user_id":"synthetic-user", "display_name":"Example",
+                    "grant_id":"account-grant", "device_name":"Example",
+                    "scope":scope, "resource":service_origin, "iss":service_origin,
+                    "grant_expires_at":"1970-01-01T02:46:40Z", "access_expires_at":"1970-01-01T00:05:00Z",
+                }),
+            ),
+            (
+                "GET",
+                "/v1/captures/destinations",
+                serde_json::json!({"workspaces":[personal]}),
+            ),
+            ("GET", "/v1/captures/destinations", workspaces.clone()),
+            ("GET", "/v1/captures/destinations", workspaces.clone()),
+            ("GET", "/v1/captures/destinations", workspaces),
+            (
+                "POST",
+                "/v1/captures",
+                serde_json::json!({"reservation_id":"team-reservation"}),
+            ),
+        ];
+        listener.set_nonblocking(true).unwrap();
+        for (method, path, body) in responses {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(3))
+                    }
+                    Err(error) => panic!("Mock team request was not sent: {}", error.kind()),
+                }
+            };
+            let request = read_request(&mut stream);
+            assert_eq!(request.line, format!("{method} {path} HTTP/1.1"));
+            assert!(!request.headers.contains_key("cookie"));
+            assert!(!request.headers.contains_key("origin"));
+            assert_eq!(
+                request.headers.get("authorization").map(String::as_str),
+                (path != "/v1/devices/token").then_some("Bearer account-bearer")
+            );
+            if path == "/v1/captures" {
+                let body = serde_json::from_slice::<serde_json::Value>(&request.body).unwrap();
+                assert_eq!(body["identity"]["destination_id"], team_id);
+                assert_eq!(body["membership_generation"], generation);
+            }
+            let body = body.to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let config = Config::parse(&origin, &origin).unwrap();
+    let vault = Arc::new(super::super::tests::MemoryVault::default());
+    let mut engine = Engine::new(
+        Some(config),
+        Box::new(vault.clone()),
+        Box::new(auth::HttpTransport),
+        StateStore::new(directory.path()),
+    )
+    .with_clock(|| 100);
+    let (url, _listener, attempt) = engine.begin(100, 1).unwrap();
+    let url = url::Url::parse(&url).unwrap();
+    assert_eq!(url.path(), "/devices/authorize/account");
+    assert_eq!(
+        url.query_pairs().map(|(key, _)| key).collect::<Vec<_>>(),
+        [
+            "redirect_uri",
+            "state",
+            "code_challenge",
+            "code_challenge_method",
+            "device_name",
+        ]
+    );
+    engine
+        .callback(
+            &attempt,
+            auth::Callback::Code("account-code".into()),
+            101,
+            || true,
+        )
+        .unwrap();
+    assert_eq!(engine.session().unwrap().workspace.id, personal_id);
+    assert_eq!(
+        vault.read().unwrap().unwrap().refresh_token,
+        "account-refresh"
+    );
+    let binding = super::super::DestinationBinding {
+        account_id: "synthetic-user".into(),
+        destination_id: personal_id.into(),
+    };
+    let refreshed = engine.eligible_workspaces(&binding, &|| true).unwrap();
+    assert!(refreshed.iter().any(|item| item.workspace.id == team_id));
+    assert_eq!(engine.session().unwrap().workspace.id, personal_id);
+    let target = CaptureIdentity {
+        destination_id: team_id.into(),
+        ..identity()
+    };
+    for (generation, expected) in [
+        ("wrong-membership", Err(TransportError::Unauthorized)),
+        (generation, Ok("team-reservation".into())),
+    ] {
+        let mut transport = HttpTransport::new(
+            &mut engine,
+            &|| true,
+            &|| true,
+            &origin,
+            Some(Source {
+                agent: "codex",
+                source_format: "CodexJsonl",
+                native_session_id: "synthetic".into(),
+            }),
+        )
+        .with_membership_generation(Some(generation));
+        assert_eq!(transport.reserve(&target, 1024), expected);
+    }
+    assert!(engine.session().is_some());
+    worker.join().unwrap();
 }
 
 fn identity() -> CaptureIdentity {
@@ -116,9 +274,13 @@ fn identity() -> CaptureIdentity {
 }
 
 #[test]
-fn cloud_execution_http_reserve_uses_exact_desktop_wire_and_api_bearer() {
+fn cloud_execution_http_reserve_uses_exact_device_route_and_api_bearer() {
     use super::super::upload::{HttpTransport, Source};
-    let (origin, server) = server(200, r#"{"reservation_id":"reservation"}"#.into(), "");
+    let (origin, server) = server(
+        200,
+        r#"{"reservation_id":"reservation","future_reservation_data":{"version":2}}"#.into(),
+        "",
+    );
     let directory = tempfile::tempdir().unwrap();
     let mut engine = connected(directory.path(), &origin);
     let mut transport = HttpTransport::new(
@@ -137,7 +299,7 @@ fn cloud_execution_http_reserve_uses_exact_desktop_wire_and_api_bearer() {
         "reservation"
     );
     let request = server.join().unwrap();
-    assert_eq!(request.line, "POST /v1/desktop/captures/reserve HTTP/1.1");
+    assert_eq!(request.line, "POST /v1/captures HTTP/1.1");
     assert_eq!(
         request.headers.get("authorization").map(String::as_str),
         Some("Bearer synthetic-api-access")
@@ -149,6 +311,7 @@ fn cloud_execution_http_reserve_uses_exact_desktop_wire_and_api_bearer() {
         serde_json::json!({
             "identity": identity(), "maximum_expanded_bytes": 123_456,
             "agent": "claude-code", "source_format": "ClaudeJsonl", "native_session_id": "session",
+            "membership_generation": null,
         })
     );
 }
@@ -159,21 +322,26 @@ fn cloud_execution_http_reserve_capacity_requires_the_flat_typed_error() {
     use antiburn_cloud_capture::TransportError;
     let valid = serde_json::json!({
         "code": "capture_limit", "message": "Any safe explanation.",
-        "retryable": true, "requestId": "synthetic-request",
+        "retryable": true, "request_id": "synthetic-request",
+        "future_error_data": {"version": 2},
     });
     for (body, expected) in [
         (valid.clone(), TransportError::Backpressure),
+        (
+            serde_json::json!({"code":"capture_limit","message":"capacity","retryable":true,"requestId":"synthetic"}),
+            TransportError::Offline,
+        ),
         (serde_json::json!({"error": valid}), TransportError::Offline),
         (
             serde_json::json!({"message":"capture_limit", "retryable":true}),
             TransportError::Offline,
         ),
         (
-            serde_json::json!({"code":"capture_limit","message":null,"retryable":true,"requestId":"synthetic"}),
+            serde_json::json!({"code":"capture_limit","message":null,"retryable":true,"request_id":"synthetic"}),
             TransportError::Offline,
         ),
         (
-            serde_json::json!({"code":"capture_limit","message":"capacity","retryable":false,"requestId":"synthetic"}),
+            serde_json::json!({"code":"capture_limit","message":"capacity","retryable":false,"request_id":"synthetic"}),
             TransportError::Offline,
         ),
     ] {
@@ -217,11 +385,11 @@ fn cloud_execution_http_retry_after_accepts_dates_and_bounds_untrusted_waits() {
         let response = engine
             .capture_request(
                 &identity(),
-                &origin,
+                (&origin, None),
                 Route::Capabilities,
                 &(),
-                &|| true,
-                &|| true,
+                (&|| true, &|| true),
+                || Ok(()),
             )
             .unwrap();
         match range {
@@ -241,20 +409,20 @@ fn cloud_execution_http_status_queries_frozen_plan_without_json_body() {
     engine
         .capture_request(
             &identity(),
-            &origin,
+            (&origin, None),
             Route::Status,
             &serde_json::json!({
                 "plan_id": "plan-one", "manifest_sha256": "a".repeat(64),
             }),
-            &|| true,
-            &|| true,
+            (&|| true, &|| true),
+            || Ok(()),
         )
         .unwrap();
     let request = server.join().unwrap();
     assert_eq!(
         request.line,
         format!(
-            "GET /v1/desktop/captures/capture-synthetic/status?plan_id=plan-one&manifest_sha256={} HTTP/1.1",
+            "GET /v1/captures/capture-synthetic?plan_id=plan-one&manifest_sha256={} HTTP/1.1",
             "a".repeat(64)
         )
     );
@@ -262,36 +430,127 @@ fn cloud_execution_http_status_queries_frozen_plan_without_json_body() {
 }
 
 #[test]
+fn cloud_execution_http_finalize_requires_exact_status_target() {
+    use super::super::upload::{Failure, HttpTransport};
+    use antiburn_cloud_capture::TransportError;
+
+    let manifest = CaptureManifest {
+        version: 1,
+        identity: identity(),
+        compression: "gzip-mtime0-os255-level6".into(),
+        chunk_expanded_bytes: 8 * 1024 * 1024,
+        metadata_fingerprint: "a".repeat(64),
+        source_fingerprint: "b".repeat(64),
+        streams: Vec::new(),
+    };
+    let plan = UploadPlan {
+        identity: identity(),
+        manifest_sha256: "a".repeat(64),
+        plan_id: "plan-one".into(),
+        chunks: Vec::new(),
+        required_transfer_bytes: 0,
+        reused_bytes: 0,
+    };
+    let target = format!(
+        "/v1/captures/capture-synthetic?plan_id=plan-one&manifest_sha256={}",
+        plan.manifest_sha256
+    );
+    for (status_url, expected) in [
+        (target.clone(), Ok(())),
+        (
+            target.replace("capture-synthetic?", "capture-synthetic/status?"),
+            Err(TransportError::Rejected),
+        ),
+        (
+            target.replace("capture-synthetic", "capture-other"),
+            Err(TransportError::Rejected),
+        ),
+        (
+            target.replace("plan-one", "plan-other"),
+            Err(TransportError::Rejected),
+        ),
+        (
+            target.replace(&plan.manifest_sha256, &"b".repeat(64)),
+            Err(TransportError::Rejected),
+        ),
+        (
+            format!("https://other.example{target}"),
+            Err(TransportError::Rejected),
+        ),
+    ] {
+        let response = serde_json::json!({
+            "operation_id": "synthetic-operation",
+            "status_url": status_url,
+        });
+        let (origin, worker) = server(202, response.to_string(), "");
+        let directory = tempfile::tempdir().unwrap();
+        let mut engine = connected(directory.path(), &origin);
+        let mut transport = HttpTransport::new(&mut engine, &|| true, &|| true, &origin, None);
+        assert_eq!(
+            transport.complete("reservation", &manifest, &plan),
+            expected
+        );
+        assert_eq!(transport.failure, expected.err().map(|_| Failure::Rejected));
+        assert_eq!(
+            worker.join().unwrap().line,
+            "POST /v1/captures/capture-synthetic/finalize HTTP/1.1"
+        );
+    }
+}
+
+#[test]
 fn cloud_execution_http_capabilities_bound_capture_and_reject_missing_or_changed_contracts() {
     use super::super::upload;
+    use crate::store::cloud_capture::SourceKind;
     let valid = serde_json::json!({
         "enabled": true, "max_expanded_bytes": 256 * 1024 * 1024,
         "chunk_expanded_bytes": 8 * 1024 * 1024,
         "source_formats": ["ClaudeJsonl", "OpenCodeSqliteV2"],
+        "future_capabilities": {"version": 2},
     });
     let (origin, worker) = server(200, valid.to_string(), "");
     let directory = tempfile::tempdir().unwrap();
     let mut engine = connected(directory.path(), &origin);
-    let limits = upload::capabilities(
+    let caps = upload::capabilities(
         &mut engine,
         "synthetic-user",
-        "synthetic-personal",
+        ("synthetic-personal", None),
         &|| true,
         &|| true,
     )
     .unwrap();
-    assert_eq!(limits.source_bytes, 128 * 1024 * 1024);
-    assert_eq!(limits.capture_bytes, 256 * 1024 * 1024);
+    assert_eq!(caps.limits.source_bytes, 128 * 1024 * 1024);
+    assert_eq!(caps.limits.capture_bytes, 256 * 1024 * 1024);
+    assert!(!caps.supports(SourceKind::CodexJsonl));
+    assert!(!caps.supports(SourceKind::PiJsonl));
+    assert!(!caps.supports(SourceKind::CursorCliAgentJsonl));
+    assert!(!caps.supports(SourceKind::CursorIdeComposer));
     let request = worker.join().unwrap();
-    assert_eq!(
-        request.line,
-        "GET /v1/desktop/captures/capabilities HTTP/1.1"
-    );
+    assert_eq!(request.line, "GET /v1/captures/capabilities HTTP/1.1");
     assert_eq!(
         request.headers.get("authorization").map(String::as_str),
         Some("Bearer synthetic-api-access")
     );
     assert!(request.body.is_empty());
+    let mut extended = valid.clone();
+    extended["source_formats"] = serde_json::json!([
+        "CodexJsonl",
+        "future-format",
+        "PiJsonl",
+        "CursorCliAgentJsonl",
+        "CursorIdeComposer"
+    ]);
+    let caps = serde_json::from_value::<upload::Capabilities>(extended)
+        .unwrap()
+        .validate()
+        .unwrap();
+    assert_eq!(caps.limits.capture_bytes, 256 * 1024 * 1024);
+    assert!(caps.supports(SourceKind::CodexJsonl));
+    assert!(caps.supports(SourceKind::PiJsonl));
+    assert!(caps.supports(SourceKind::CursorCliAgentJsonl));
+    assert!(caps.supports(SourceKind::CursorIdeComposer));
+    assert!(!caps.supports(SourceKind::ClaudeJsonl));
+
     for body in [
         {
             let mut value = valid.clone();
@@ -308,10 +567,16 @@ fn cloud_execution_http_capabilities_bound_capture_and_reject_missing_or_changed
             value["source_formats"] = serde_json::json!(["unknown"]);
             value
         },
+        {
+            let mut value = valid.clone();
+            value["source_formats"] =
+                serde_json::json!(["ClaudeJsonl", "OpenCodeSqliteV2", "future", "future"]);
+            value
+        },
         serde_json::json!({}),
     ] {
         let value = serde_json::from_value::<upload::Capabilities>(body);
-        assert!(value.map(|value| value.limits().is_err()).unwrap_or(true));
+        assert!(value.map(|value| value.validate().is_err()).unwrap_or(true));
     }
     let (origin, worker) = server(404, "{}".into(), "");
     let directory = tempfile::tempdir().unwrap();
@@ -320,7 +585,7 @@ fn cloud_execution_http_capabilities_bound_capture_and_reject_missing_or_changed
         upload::capabilities(
             &mut engine,
             "synthetic-user",
-            "synthetic-personal",
+            ("synthetic-personal", None),
             &|| true,
             &|| { true }
         )
@@ -337,11 +602,11 @@ fn cloud_execution_http_rechecks_account_and_generation_before_sending_bearer() 
     assert!(matches!(
         engine.capture_request(
             &identity(),
-            "http://127.0.0.1:1",
+            ("http://127.0.0.1:1", None),
             Route::Reserve,
             &(),
-            &|| true,
-            &|| false
+            (&|| true, &|| false),
+            || Ok(()),
         ),
         Err(antiburn_cloud_capture::TransportError::Unauthorized)
     ));
@@ -350,13 +615,34 @@ fn cloud_execution_http_rechecks_account_and_generation_before_sending_bearer() 
     assert!(matches!(
         engine.capture_request(
             &changed,
-            "http://127.0.0.1:1",
+            ("http://127.0.0.1:1", None),
             Route::Reserve,
             &(),
-            &|| true,
-            &|| true
+            (&|| true, &|| true),
+            || Ok(()),
         ),
         Err(antiburn_cloud_capture::TransportError::Unauthorized)
+    ));
+}
+
+#[test]
+fn cloud_execution_http_checks_source_before_dispatch() {
+    use super::super::upload::Route;
+    use antiburn_cloud_capture::TransportError;
+
+    let directory = tempfile::tempdir().unwrap();
+    let origin = "http://127.0.0.1:1";
+    let mut engine = connected(directory.path(), origin);
+    assert!(matches!(
+        engine.capture_request(
+            &identity(),
+            (origin, None),
+            Route::Reserve,
+            &(),
+            (&|| true, &|| true),
+            || Err(TransportError::Rejected),
+        ),
+        Err(TransportError::Rejected)
     ));
 }
 
@@ -371,11 +657,11 @@ fn cloud_execution_http_changed_origin_rejects_saved_work_before_auth_or_upload(
     assert!(matches!(
         engine.capture_request(
             &identity(),
-            original,
+            (original, None),
             Route::Reserve,
             &(),
-            &|| true,
-            &|| true
+            (&|| true, &|| true),
+            || Ok(()),
         ),
         Err(antiburn_cloud_capture::TransportError::Unauthorized)
     ));
@@ -399,15 +685,190 @@ fn cloud_execution_http_changed_origin_rejects_saved_work_before_auth_or_upload(
 }
 
 #[test]
+fn cloud_upload_checks_source_authority_before_reading_and_before_put() {
+    use super::super::upload::HttpTransport;
+    use antiburn_cloud_capture::TransportError;
+    use std::cell::Cell;
+    use std::io::Cursor;
+
+    struct ChunkReader<'a> {
+        bytes: Cursor<&'static [u8]>,
+        allowed: &'a Cell<bool>,
+    }
+
+    impl Read for ChunkReader<'_> {
+        fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+            self.allowed.set(false);
+            self.bytes.read(bytes)
+        }
+    }
+
+    for allowed_at_start in [false, true] {
+        let object_storage = TcpListener::bind("127.0.0.1:0").unwrap();
+        object_storage.set_nonblocking(true).unwrap();
+        let url = format!(
+            "http://{}/object?partNumber=1&uploadId=synthetic",
+            object_storage.local_addr().unwrap()
+        );
+        let (origin, worker) = server(
+            200,
+            serde_json::json!({
+                "url": url,
+                "headers": { "content-length": "3" },
+                "part_number": 1,
+            })
+            .to_string(),
+            "",
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let mut engine = connected(directory.path(), &origin);
+        let allowed = Cell::new(allowed_at_start);
+        let source_authority = || allowed.get();
+        let mut transport = HttpTransport::new(&mut engine, &|| true, &|| true, &origin, None)
+            .with_source_authority(&source_authority);
+        let manifest = CaptureManifest {
+            version: 1,
+            identity: identity(),
+            compression: "gzip".into(),
+            chunk_expanded_bytes: 3,
+            metadata_fingerprint: "a".repeat(64),
+            source_fingerprint: "b".repeat(64),
+            streams: Vec::new(),
+        };
+        let plan = UploadPlan {
+            identity: identity(),
+            manifest_sha256: "c".repeat(64),
+            plan_id: "plan".into(),
+            chunks: Vec::new(),
+            required_transfer_bytes: 3,
+            reused_bytes: 0,
+        };
+        let key = ChunkKey {
+            stream_id: "stream".into(),
+            index: 0,
+        };
+        let chunk = Chunk {
+            index: 0,
+            expanded_bytes: 3,
+            expanded_sha256: "d".repeat(64),
+            compressed_bytes: 3,
+            compressed_sha256: "e".repeat(64),
+        };
+        let mut reader = ChunkReader {
+            bytes: Cursor::new(b"abc"),
+            allowed: &allowed,
+        };
+        assert_eq!(
+            transport.upload_part("reservation", &manifest, &plan, &key, &chunk, &mut reader),
+            Err(TransportError::Rejected)
+        );
+        assert_eq!(
+            reader.bytes.position(),
+            if allowed_at_start { 3 } else { 0 }
+        );
+        assert_eq!(
+            object_storage.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            worker.join().unwrap().line,
+            "POST /v1/captures/capture-synthetic/part-urls HTTP/1.1"
+        );
+    }
+}
+
+#[test]
+fn cloud_upload_separates_local_authority_loss_from_account_loss() {
+    use super::super::upload::HttpTransport;
+    use antiburn_cloud_capture::TransportError;
+    use std::cell::Cell;
+
+    let directory = tempfile::tempdir().unwrap();
+    let origin = "http://127.0.0.1:1";
+    let mut engine = connected(directory.path(), origin);
+    let account_current = Cell::new(true);
+    let content_current = Cell::new(true);
+    let account = || account_current.get();
+    let content = || content_current.get();
+    let source_allowed = || {
+        content_current.set(false);
+        true
+    };
+    let transport = HttpTransport::new(&mut engine, &account, &content, origin, None)
+        .with_source_authority(&source_allowed);
+    assert_eq!(
+        transport.check_source_authority(),
+        Err(TransportError::Rejected)
+    );
+    account_current.set(false);
+    assert_eq!(
+        transport.check_source_authority(),
+        Err(TransportError::Unauthorized)
+    );
+}
+
+#[test]
+fn cloud_upload_rejects_finalization_and_saved_replay_when_source_proof_is_lost() {
+    use super::super::upload::{Failure, HttpTransport};
+    use antiburn_cloud_capture::TransportError;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let directory = tempfile::tempdir().unwrap();
+    let mut engine = connected(directory.path(), &origin);
+    let mut transport = HttpTransport::new(&mut engine, &|| true, &|| true, &origin, None)
+        .with_source_authority(&|| false);
+    let manifest = CaptureManifest {
+        version: 1,
+        identity: identity(),
+        compression: "gzip".into(),
+        chunk_expanded_bytes: 3,
+        metadata_fingerprint: "a".repeat(64),
+        source_fingerprint: "b".repeat(64),
+        streams: Vec::new(),
+    };
+    let plan = UploadPlan {
+        identity: identity(),
+        manifest_sha256: "c".repeat(64),
+        plan_id: "synthetic-plan".into(),
+        chunks: Vec::new(),
+        required_transfer_bytes: 0,
+        reused_bytes: 0,
+    };
+    transport.failure = Some(Failure::Conflict);
+    assert_eq!(
+        transport.complete("reservation", &manifest, &plan),
+        Err(TransportError::Rejected)
+    );
+    assert_eq!(transport.failure, Some(Failure::Rejected));
+    assert_eq!(
+        transport.replay_saved_finalization("reservation", &manifest, &plan),
+        Err(TransportError::Rejected)
+    );
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
 fn cloud_execution_http_only_exact_reserve_error_establishes_source_suppression() {
     use super::super::upload::{Failure, HttpTransport, Source};
     let valid = serde_json::json!({
         "code": "source_suppressed", "retryable": false,
         "message": "This session was deleted from Cloud. It will not upload again automatically.",
-        "requestId": "synthetic-request",
+        "request_id": "synthetic-request",
     });
     for (body, expected) in [
         (valid.clone(), Failure::SourceSuppressed),
+        (
+            serde_json::json!({
+                "code": "source_suppressed", "retryable": false,
+                "message": "This session was deleted from Cloud.", "requestId": "synthetic-request",
+            }),
+            Failure::Conflict,
+        ),
         (
             {
                 let mut value = valid.clone();
@@ -490,8 +951,15 @@ fn cloud_execution_http_only_exact_reserve_error_establishes_source_suppression(
     assert!(transport.status("reservation", &manifest, &plan).is_err());
     assert_eq!(transport.failure, Some(Failure::Conflict));
     let requests = worker.join().unwrap();
-    assert!(requests[0].line.contains("/status?"));
-    assert!(requests[1].line.contains("/renew "));
+    assert!(
+        requests[0]
+            .line
+            .starts_with("GET /v1/captures/capture-synthetic?")
+    );
+    assert_eq!(
+        requests[1].line,
+        "POST /v1/captures/capture-synthetic/renew-lease HTTP/1.1"
+    );
 }
 
 #[test]
@@ -514,10 +982,7 @@ fn cloud_execution_http_missing_endpoint_and_redirect_do_not_claim_reservation()
         );
         assert!(transport.reserve(&identity(), 100).is_err());
         assert_eq!(transport.failure, Some(expected));
-        assert_eq!(
-            server.join().unwrap().line,
-            "POST /v1/desktop/captures/reserve HTTP/1.1"
-        );
+        assert_eq!(server.join().unwrap().line, "POST /v1/captures HTTP/1.1");
     }
 }
 
@@ -538,6 +1003,7 @@ fn cloud_execution_http_saved_part_has_signed_checksum_length_and_no_api_bearer(
         "url": format!("{object_origin}/object?partNumber=1&uploadId=synthetic"),
         "part_number": 1,
         "headers": {"content-length": bytes.len().to_string(), "x-amz-checksum-sha256": checksum},
+        "future_part_data": {"version": 2},
     }).to_string(), "");
     let directory = tempfile::tempdir().unwrap();
     let mut engine = connected(directory.path(), &origin);
@@ -583,7 +1049,7 @@ fn cloud_execution_http_saved_part_has_signed_checksum_length_and_no_api_bearer(
     let api = api_server.join().unwrap();
     assert_eq!(
         api.line,
-        "POST /v1/desktop/captures/capture-synthetic/parts HTTP/1.1"
+        "POST /v1/captures/capture-synthetic/part-urls HTTP/1.1"
     );
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&api.body).unwrap(),
@@ -633,6 +1099,8 @@ fn capture_service() -> (String, JoinHandle<usize>) {
             };
             let request = read_request(&mut stream);
             let object = request.line.starts_with("PUT /object?");
+            let (_, path) = request.line.split_once(' ').unwrap();
+            assert!(object || path == "/v1/captures HTTP/1.1" || path.starts_with("/v1/captures/"));
             assert_eq!(request.headers.contains_key("authorization"), !object);
             assert!(!request.headers.contains_key("cookie"));
             assert!(!request.headers.contains_key("origin"));
@@ -641,7 +1109,7 @@ fn capture_service() -> (String, JoinHandle<usize>) {
             } else {
                 serde_json::from_slice(&request.body).unwrap()
             };
-            let (status, body) = if request.line == "POST /v1/desktop/captures/reserve HTTP/1.1" {
+            let (status, body) = if request.line == "POST /v1/captures HTTP/1.1" {
                 assert_eq!(input["agent"], "claude-code");
                 (200, serde_json::json!({"reservation_id":"reservation"}))
             } else if request.line.contains("/manifest ") {
@@ -673,15 +1141,23 @@ fn capture_service() -> (String, JoinHandle<usize>) {
                 (200, serde_json::to_value(value).unwrap())
             } else if request.line.starts_with("GET ") {
                 let saved = manifest.as_ref().unwrap();
+                let digest = saved.sha256().unwrap();
+                assert_eq!(
+                    request.line,
+                    format!(
+                        "GET /v1/captures/{}?plan_id=plan&manifest_sha256={digest} HTTP/1.1",
+                        saved.identity.capture_id
+                    )
+                );
                 let value = ServerStatus {
                     identity: saved.identity.clone(),
-                    manifest_sha256: saved.sha256().unwrap(),
+                    manifest_sha256: digest,
                     plan_id: "plan".into(),
                     uploaded_parts: receipts.clone(),
                     integrity_accepted: finalized,
                 };
                 (200, serde_json::to_value(value).unwrap())
-            } else if request.line.contains("/parts ") {
+            } else if request.line.contains("/part-urls ") {
                 let key: ChunkKey = serde_json::from_value(input["key"].clone()).unwrap();
                 let chunk = manifest.as_ref().unwrap().chunk(&key).unwrap();
                 let digest = (0..64)
@@ -717,9 +1193,19 @@ fn capture_service() -> (String, JoinHandle<usize>) {
                 });
                 (200, serde_json::Value::Null)
             } else if request.line.contains("/finalize ") {
-                assert_eq!(receipts.len(), plan.as_ref().unwrap().chunks.len());
+                let plan = plan.as_ref().unwrap();
+                assert_eq!(receipts.len(), plan.chunks.len());
                 finalized = true;
-                (202, serde_json::Value::Null)
+                (
+                    202,
+                    serde_json::json!({
+                        "operation_id": "synthetic-operation",
+                        "status_url": format!(
+                            "/v1/captures/{}?plan_id={}&manifest_sha256={}",
+                            plan.identity.capture_id, plan.plan_id, plan.manifest_sha256
+                        ),
+                    }),
+                )
             } else {
                 panic!("unexpected synthetic service route");
             };

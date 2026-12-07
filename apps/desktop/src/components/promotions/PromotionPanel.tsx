@@ -153,7 +153,7 @@ export function PromotionPanel({
             What’s new
           </h2>
           <ul>
-            {session.catalog.map((item) => (
+            {snapshot.availableCatalog.map((item) => (
               <li key={item.id}>
                 <button
                   type="button"

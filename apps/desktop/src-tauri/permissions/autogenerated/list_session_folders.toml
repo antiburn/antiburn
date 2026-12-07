@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-list-session-folders"
+description = "Enables the list_session_folders command without any pre-configured scope."
+commands.allow = ["list_session_folders"]
+
+[[permission]]
+identifier = "deny-list-session-folders"
+description = "Denies the list_session_folders command without any pre-configured scope."
+commands.deny = ["list_session_folders"]

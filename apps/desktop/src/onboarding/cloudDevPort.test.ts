@@ -22,6 +22,14 @@ describe("Cloud Dev simulation", () => {
         expect((await port.localTools.read()).phase).toBe(scenario.slice(9))
     }
   })
+  it("previews a confirmed missing CLI on the failed completion screen", async () => {
+    const port = createCloudDevPort("complete-failed")
+    expect(await port.localTools.read()).toMatchObject({
+      phase: "failed",
+      reason: "cli_unavailable",
+      cliInstalled: false,
+    })
+  })
   it("cancels a simulated callback and disposes delayed work", async () => {
     vi.useFakeTimers()
     const port = createCloudDevPort("walkthrough")
@@ -61,16 +69,10 @@ describe("Cloud Dev simulation", () => {
     })
     await vi.advanceTimersByTimeAsync(1500)
     expect((await port.ongoing!.status())?.status).toBe("syncing")
-    await port.ongoing!.pause({
-      accountId: "cloud-dev-account",
-      destinationId: "cloud-dev-personal",
-    })
+    await port.ongoing!.setEnabled(false)
     await vi.runAllTimersAsync()
     expect((await port.ongoing!.status())?.status).toBe("paused")
-    await port.ongoing!.retry({
-      accountId: "cloud-dev-account",
-      destinationId: "cloud-dev-personal",
-    })
+    await port.ongoing!.setEnabled(true)
     await vi.runAllTimersAsync()
     expect((await port.ongoing!.status())?.status).toBe("syncing")
     stop()

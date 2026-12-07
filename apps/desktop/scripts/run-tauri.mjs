@@ -1,5 +1,8 @@
 import { spawn, spawnSync } from "node:child_process"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { readFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join, sep } from "node:path"
 import { parseEnv } from "node:util"
 import { fileURLToPath } from "node:url"
 import { prepareCliDev } from "./cli-dev.mjs"
@@ -15,16 +18,16 @@ try {
 
 const isWindows = process.platform === "win32"
 const command = isWindows ? "tauri.cmd" : "tauri"
-const preparedArgs = prepareCliDev(process.argv.slice(2))
-const separator = preparedArgs.indexOf("--")
-const tauriArgs = separator < 0 ? preparedArgs : preparedArgs.slice(0, separator)
-const runnerArgs = separator < 0 ? [] : preparedArgs.slice(separator + 1)
+const inputArgs = process.argv.slice(2)
+const separator = inputArgs.indexOf("--")
+const tauriArgs = separator < 0 ? inputArgs : inputArgs.slice(0, separator)
+const runnerArgs = separator < 0 ? [] : inputArgs.slice(separator + 1)
 const appSeparator = runnerArgs.indexOf("--")
 const cargoArgs = appSeparator < 0 ? runnerArgs : runnerArgs.slice(0, appSeparator)
 // Select the non-default Rust feature only for debug development commands.
 // Repeated --features options preserve the caller's other Cargo features.
 // Cargo short value options such as -F consume the rest of their flag cluster.
-if (
+const cloudDev =
   (tauriArgs[0] === "dev" ||
     (tauriArgs[0] === "build" &&
       (tauriArgs.includes("--debug") || tauriArgs.includes("-d")))) &&
@@ -36,9 +39,23 @@ if (
       argument === "--profile" ||
       argument.startsWith("--profile="),
   )
-) {
-  preparedArgs.splice(1, 0, "--features", "cloud")
-}
+if (cloudDev) inputArgs.splice(1, 0, "--features", "cloud")
+let cliStage
+let cliPayload
+const preparedArgs = prepareCliDev(inputArgs, {
+  createConfig() {
+    cliStage = mkdtempSync(join(tmpdir(), "antiburn-cli-build-"))
+    process.on("exit", () => rmSync(cliStage, { recursive: true, force: true }))
+    cliPayload = join(cliStage, "payload")
+    mkdirSync(cliPayload)
+    const config = join(cliStage, "tauri.conf.json")
+    writeFileSync(
+      config,
+      JSON.stringify({ bundle: { resources: { [`${cliPayload}${sep}`]: "cli-payload/" } } }),
+    )
+    return config
+  },
+})
 // Node refuses to spawn a `.cmd` file directly since 20.x, so Windows goes
 // through the shell. The shell receives one joined command line, which splits
 // an argument that contains a space, so quote those arguments here.
@@ -47,7 +64,11 @@ const args = preparedArgs.map((argument) => {
   return `"${argument.replaceAll('"', '\\"')}"`
 })
 const child = spawn(command, args, {
-  env: { ...localEnv, ...process.env },
+  env: {
+    ...localEnv,
+    ...process.env,
+    ANTIBURN_STAGE_CLI: cliPayload,
+  },
   stdio: "inherit",
   shell: isWindows,
   detached: !isWindows,

@@ -14,13 +14,14 @@ export type MainWindowSectionId = "overview" | "activity" | "burnChecks"
 interface MainWindowNavigationDestination {
   section: MainWindowSectionId
   target: MainWindowSessionIdentity | null
-  remoteHostId?: string | null
 }
 
 /** One revisioned request shared by event and renderer recovery paths. */
 export interface MainWindowNavigationRequest {
   revision: number
   destination: MainWindowNavigationDestination
+  sessionEntry?: "popover" | "burn_check_sample"
+  sessionVisit?: string
 }
 
 export interface MainWindowHealthCheckRequest {
@@ -72,21 +73,21 @@ export async function getMainWindowVisible(): Promise<boolean> {
 }
 
 /** Open or focus the main window and select one exact local session. */
-export async function openMainWindowSession(target: MainWindowSessionIdentity): Promise<void> {
+export async function openMainWindowSession(
+  target: MainWindowSessionIdentity,
+  sessionVisit?: string,
+): Promise<void> {
   if (!isTauri()) return
-  await invoke("open_main_window_session", { target })
+  await invoke("open_main_window_session", {
+    target,
+    ...(sessionVisit ? { sessionVisit } : {}),
+  })
 }
 
 /** Open or focus the main window and select one top-level section. */
 export async function openMainWindowSection(section: MainWindowSectionId): Promise<void> {
   if (!isTauri()) return
   await invoke("open_main_window_section", { section })
-}
-
-/** Open Sessions with one remote source and no other active facets. */
-export async function openMainWindowRemoteHost(remoteHostId: string): Promise<void> {
-  if (!isTauri()) return
-  await invoke("open_main_window_section", { section: "activity", remoteHostId })
 }
 
 /** Return the requested session identities that still exist in the local index. */

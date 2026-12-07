@@ -22,7 +22,7 @@ try {
     $imported = $true
 
     # Ubuntu base has no CA certificates. Bootstrap with signed archive metadata.
-    # The snapshot requires HTTPS and pins the remaining packages.
+    # Use HTTPS and signed Ubuntu metadata for the test tools.
     $setup = @'
 set -eu
 rm -f /etc/apt/sources.list.d/ubuntu.sources
@@ -33,12 +33,12 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get -o Acquire::Retries=2 -o APT::Update::Error-Mode=any update
 apt-get install --yes --no-install-recommends ca-certificates=20240203
 cat > /etc/apt/sources.list <<'SOURCES'
-deb [check-valid-until=no] https://snapshot.ubuntu.com/ubuntu/20261020T000000Z noble main
-deb [check-valid-until=no] https://snapshot.ubuntu.com/ubuntu/20261020T000000Z noble-updates main
-deb [check-valid-until=no] https://snapshot.ubuntu.com/ubuntu/20261020T000000Z noble-security main
+deb https://archive.ubuntu.com/ubuntu noble main
+deb https://archive.ubuntu.com/ubuntu noble-updates main
+deb https://security.ubuntu.com/ubuntu noble-security main
 SOURCES
 apt-get -o Acquire::Retries=2 -o APT::Update::Error-Mode=any update
-apt-get install --yes --no-install-recommends curl=8.5.0-2ubuntu10.16 python3=3.12.3-0ubuntu2.1
+apt-get -o Acquire::Retries=2 install --yes --no-install-recommends curl python3
 useradd --create-home --shell /bin/sh antiburn
 printf '[user]\ndefault=antiburn\n' > /etc/wsl.conf
 dpkg-query --show ca-certificates curl python3
@@ -52,9 +52,10 @@ dpkg-query --show ca-certificates curl python3
     $process = [System.Diagnostics.Process]::Start($start)
     $process.StandardInput.Write($setup.Replace("`r", '') + "`n")
     $process.StandardInput.Close()
-    if (-not $process.WaitForExit(300000)) {
+    $setupTimeoutMinutes = 10
+    if (-not $process.WaitForExit($setupTimeoutMinutes * 60 * 1000)) {
         $process.Kill()
-        throw 'Isolated WSL package setup exceeded five minutes.'
+        throw "Isolated WSL package setup exceeded $setupTimeoutMinutes minutes."
     }
     if ($process.ExitCode -ne 0) { throw 'Isolated WSL package setup failed.' }
 

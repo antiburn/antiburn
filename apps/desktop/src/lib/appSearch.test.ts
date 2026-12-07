@@ -23,6 +23,16 @@ import {
 } from "./settingsSearchTargets"
 
 describe("static app search", () => {
+  it.each(["retention", "keep session data", "older sessions", "historical scan"])(
+    "routes %s to the Sessions retention row",
+    (query) => {
+      expect(searchApp(query)[0]).toMatchObject({
+        label: "Session retention",
+        target: { kind: "setting", control: "retention" },
+      })
+    },
+  )
+
   it.each([
     "sessionsOverDepth",
     "unusedSkills",
@@ -209,6 +219,7 @@ describe("static app search", () => {
   )
   it("retains settings controls and agent filter targets", () => {
     for (const [control, entry] of Object.entries(SETTINGS_SEARCH_TARGETS)) {
+      if ("legacy" in entry) continue
       expect(searchApp(entry.label, "macos", true, [], true)).toContainEqual(
         expect.objectContaining({
           target: { kind: "setting", control },
@@ -263,7 +274,7 @@ describe("static app search", () => {
   it("opens the Agents, Sessions, and Checks controls in their Settings panes", () => {
     for (const [control, pane] of [
       ["sourceAgents", "agents"],
-      ["sourceFolders", "sessions"],
+      ["sessionFolders", "sessions"],
       ["recentDays", "sessions"],
       ["typeSafeApiKey", "checks"],
     ] as const) {
@@ -297,8 +308,7 @@ it("excludes Cloud search controls unless the native feature is enabled", () => 
   expect(searchApp("Antiburn Cloud", "macos", true, [], true)).toContainEqual(
     expect.objectContaining({ id: "settings:sessions:cloudUpload" }),
   )
-  expect(searchApp("Cloud sources")).toEqual([])
-  expect(searchApp("Cloud sources", "macos", true, [], true)).toContainEqual(
-    expect.objectContaining({ id: "settings:sessions:cloudFolders" }),
+  expect(searchApp("Cloud sources")).toContainEqual(
+    expect.objectContaining({ id: "settings:sessions:sessionFolders" }),
   )
 })

@@ -45,10 +45,12 @@ use crate::dto::{
 };
 pub(crate) mod local_usage;
 pub(crate) mod memories;
+pub(crate) mod promotions;
 pub(crate) mod quota;
 #[cfg(test)]
 mod reader_routing_tests;
 pub(crate) mod session_locations;
+pub(crate) mod session_stream;
 
 use crate::insights_ipc::InsightsController;
 use crate::insights_report::ReportRequest;
@@ -316,6 +318,7 @@ pub async fn app_info(app: tauri::AppHandle) -> CommandResult<AppInfo> {
         Ok(AppInfo {
             app_version: app.package_info().version.to_string(),
             debug_build: cfg!(debug_assertions),
+            debug_skill_supported: crate::local_tools::debug_skill_unavailable(&app).is_none(),
             cloud_enabled: cfg!(feature = "cloud"),
             arch: std::env::consts::ARCH.to_string(),
             pricing_catalog_version: crate::runtime_pricing::catalog_version(&app),
@@ -378,11 +381,10 @@ pub fn restart_to_update(app: tauri::AppHandle) -> CommandResult<()> {
  * Settings
  * ---------------------------------------------------------------------- */
 
-/// Every persisted preference.
+/// Return the last committed preferences without locking either database connection.
 #[tauri::command]
 pub async fn get_settings(app: tauri::AppHandle) -> CommandResult<AppSettings> {
-    let store = app.state::<Store>().inner().clone();
-    run_blocking(move || store.settings().map_err(fail)).await
+    Ok(app.state::<Store>().settings_snapshot())
 }
 
 #[tauri::command]
@@ -391,63 +393,45 @@ pub async fn get_onboarding_state(app: tauri::AppHandle) -> CommandResult<Onboar
     run_blocking(move || store.onboarding_state().map_err(fail)).await
 }
 
-#[tauri::command]
-pub async fn get_promotion_readiness(
-    app: tauri::AppHandle,
-) -> CommandResult<crate::store::PromotionReadiness> {
-    let store = app.state::<Store>().inner().clone();
-    let later_session = app
-        .state::<crate::onboarding_window::OnboardingWindowState>()
-        .promotion_later_session();
-    run_blocking(move || {
-        store
-            .promotion_readiness(
-                later_session,
-                time::OffsetDateTime::now_utc().unix_timestamp(),
-            )
-            .map_err(fail)
-    })
-    .await
-}
-
 /// Save local onboarding progress off the runtime thread. Leaving Cloud setup
 /// attempts browser cancellation, but Cloud failures must not block the local save.
 #[tauri::command]
 pub async fn set_onboarding_state(
     app: tauri::AppHandle,
     state: OnboardingState,
+    generation: u64,
 ) -> CommandResult<OnboardingState> {
+    let onboarding = app.state::<crate::onboarding_window::OnboardingWindowState>();
+    onboarding.check_renderer(generation).map_err(fail)?;
     let store = app.state::<Store>().inner().clone();
     #[cfg(feature = "cloud")]
     if let Ok(true) = crate::cloud::onboarding_requires_cancel(app.clone(), state).await {
+        onboarding.check_renderer(generation).map_err(fail)?;
         let _ = crate::cloud::cloud_cancel(app.clone()).await;
     }
     let record_app = app.clone();
-    let saved = run_blocking(move || {
-        let (previous, saved) = store.set_onboarding_state(state).map_err(fail)?;
-        if saved == OnboardingState::Completed {
-            record_app
-                .state::<crate::onboarding_window::OnboardingWindowState>()
-                .mark_completed();
-            if previous != OnboardingState::Completed {
-                crate::analytics::record_onboarding_completed(&record_app);
-                #[cfg(target_os = "macos")]
+    let (saved, completion) = run_blocking(move || {
+        let onboarding = record_app.state::<crate::onboarding_window::OnboardingWindowState>();
+        let (previous, saved, completion) =
+            onboarding.save(&store, generation, state).map_err(fail)?;
+        if saved == OnboardingState::Completed && previous != OnboardingState::Completed {
+            crate::analytics::record_onboarding_completed(&record_app);
+            #[cfg(target_os = "macos")]
+            {
+                let hud_app = record_app.clone();
+                if let Err(error) =
+                    record_app.run_on_main_thread(move || crate::hud::restore_if_enabled(&hud_app))
                 {
-                    let hud_app = record_app.clone();
-                    if let Err(error) = record_app
-                        .run_on_main_thread(move || crate::hud::restore_if_enabled(&hud_app))
-                    {
-                        ::tracing::warn!(event = "hud_onboarding_restore_failed", error = %error);
-                    }
+                    ::tracing::warn!(event = "hud_onboarding_restore_failed", error = %error);
                 }
             }
         }
-        Ok(saved)
+        Ok((saved, completion))
     })
     .await?;
     app.emit("onboarding:changed", ()).map_err(fail)?;
     if state == OnboardingState::Completed {
-        crate::onboarding_window::finish(&app).await?;
+        crate::onboarding_window::finish(&app, completion).await?;
     }
     Ok(saved)
 }
@@ -466,47 +450,31 @@ pub async fn set_settings(
     settings: AppSettings,
 ) -> CommandResult<AppSettings> {
     let _settings_command = SETTINGS_COMMAND_LOCK.lock().await;
-    let remote_host_ids = crate::remote_sessions::lifecycle_host_ids(&app);
     let database_app = app.clone();
     let (previous, saved) = run_blocking(move || {
-        crate::remote_sync::with_lifecycle_guard(&database_app, &remote_host_ids, || {
-            let store = database_app.state::<Store>();
-            let (previous, saved, removed) = {
-                let _analytics_transition = crate::analytics::lock_settings_transition();
-                let result = store.replace_settings_preserving_interface_scale(
-                    &settings,
-                    |tx, previous, saved| {
-                        let analytics_result = crate::analytics::prepare_opt_out_in_transaction(
-                            &database_app,
-                            tx,
-                            previous,
-                            saved,
-                        );
-                        // Opt-out saves even if its final signal fails. Re-enable must
-                        // clear withdrawn data before the preference can commit.
-                        if saved.analytics_enabled {
-                            analytics_result?;
-                        }
-                        crate::store::apply_session_retention_in(
-                            tx,
-                            saved.session_data_retention_days,
-                            crate::retention::unix_now(),
-                        )
-                    },
-                )?;
-                crate::analytics::handle_settings_transition(&database_app, &result.0, &result.1);
-                result
-            };
-            // This revision covers the completed retention commit. No report holds the
-            // Store guard.
-            let revision = store.revision();
-            crate::retention::note_removed(&database_app, removed, revision);
-            if let Ok(root) = crate::remote_sessions::directory(&database_app) {
-                crate::remote_cache::prune_after_commit(&store, &root);
-            }
-            Ok((previous, saved))
-        })
-        .map_err(fail)
+        let store = database_app.state::<Store>();
+        let (previous, saved, ()) = {
+            let _analytics_transition = crate::analytics::lock_settings_transition();
+            let result = store
+                .replace_settings_preserving_interface_scale(&settings, |tx, previous, saved| {
+                    let analytics_result = crate::analytics::prepare_opt_out_in_transaction(
+                        &database_app,
+                        tx,
+                        previous,
+                        saved,
+                    );
+                    // Opt-out saves even if its final signal fails. Re-enable must
+                    // clear withdrawn data before the preference can commit.
+                    if saved.analytics_enabled {
+                        analytics_result?;
+                    }
+                    Ok(())
+                })
+                .map_err(fail)?;
+            crate::analytics::handle_settings_transition(&database_app, &result.0, &result.1);
+            result
+        };
+        Ok((previous, saved))
     })
     .await?;
     apply_settings_transition_on_main(&app, &previous, &saved).await?;
@@ -772,6 +740,9 @@ fn record_settings_transition(app: &tauri::AppHandle, previous: &AppSettings, sa
 ///
 /// `window_days` overrides the stored preference, so the list can be widened
 /// without writing a setting first.
+///
+/// The list reads through [`crate::UiReadStore`], so long writer transactions
+/// do not delay it. It takes the connection lock about twice per row.
 #[tauri::command]
 pub async fn list_recent_sessions(
     app: tauri::AppHandle,
@@ -783,33 +754,14 @@ pub async fn list_recent_sessions(
         if let Some(entries) = crate::memory_probe::synthetic_sessions()? {
             return Ok(entries);
         }
-        let store = app.state::<Store>();
-        let settings = store.settings().map_err(fail)?;
-        let days = match window_days {
-            Some(days) => days.clamp(
-                crate::store::MIN_ACTIVITY_DAYS,
-                crate::store::MAX_ACTIVITY_DAYS,
-            ),
-            None => settings.activity_window_days,
-        };
-        let now = scan::unix_now();
-        let since = now - i64::from(days) * 86_400;
-        let sessions = if local_only.unwrap_or(false) {
-            store.recent_local_sessions_excluding(
-                since,
-                MAX_ACTIVITY_ROWS,
-                &settings.disabled_agents,
-            )
-        } else {
-            store.recent_sessions_excluding(since, MAX_ACTIVITY_ROWS, &settings.disabled_agents)
-        }
+        let store = app.state::<crate::UiReadStore>().0.clone();
+        let entries = recent_activity_entries(
+            &store,
+            window_days,
+            local_only.unwrap_or(false),
+            scan::unix_now(),
+        )
         .map_err(fail)?;
-        let repositories = store.repositories().map_err(fail)?;
-
-        let mut entries = Vec::with_capacity(sessions.len());
-        for session in sessions {
-            entries.push(activity_entry(&store, &repositories, session, now).map_err(fail)?);
-        }
         if entries
             .iter()
             .any(|entry| entry.cost.is_none() && !entry.models.is_empty())
@@ -819,6 +771,35 @@ pub async fn list_recent_sessions(
         Ok(entries)
     })
     .await
+}
+
+/// The body of [`list_recent_sessions`]: the activity rows in the window,
+/// newest first. It only reads, so a [`Store::open_reader`] store is valid.
+pub(crate) fn recent_activity_entries(
+    store: &Store,
+    window_days: Option<u32>,
+    local_only: bool,
+    now: i64,
+) -> anyhow::Result<Vec<ActivityEntry>> {
+    let settings = store.settings()?;
+    let days = match window_days {
+        Some(days) => days.clamp(
+            crate::store::MIN_ACTIVITY_DAYS,
+            crate::store::MAX_ACTIVITY_DAYS,
+        ),
+        None => settings.activity_window_days,
+    };
+    let since = now - i64::from(days) * 86_400;
+    let sessions = if local_only {
+        store.recent_local_sessions_excluding(since, MAX_ACTIVITY_ROWS, &settings.disabled_agents)
+    } else {
+        store.recent_sessions_excluding(since, MAX_ACTIVITY_ROWS, &settings.disabled_agents)
+    }?;
+    let repositories = store.repositories()?;
+    sessions
+        .into_iter()
+        .map(|session| activity_entry(store, &repositories, session, now))
+        .collect()
 }
 
 /// Upper bound on rows one list request returns. Well past what any window can
@@ -913,7 +894,7 @@ fn repository_label(repositories: &[RepositoryRecord], cwd: Option<&str>) -> Str
 /// is a best-effort nudge, not a step the drilldown's own response depends
 /// on — the worker's next pass either way is what actually closes the gap.
 fn requeue_and_wake_worker(app: &tauri::AppHandle, store: &Store, key: &SessionKey) {
-    let _ = store.requeue_session_evidence(key);
+    let _ = store.request_drilldown_evidence(key);
     crate::insights_worker::wake(app);
 }
 
@@ -1316,23 +1297,13 @@ pub async fn scan_now(
     .await)
 }
 
-/// Run the dedicated historical pass now: Settings › General › Historical
-/// scan. Widens discovery past the current window, up to the retention
-/// limit — see `scan::history::window_secs`. Unlike [`scan_now`], a request
-/// dropped because a pass is already running is queued rather than lost,
-/// since no later routine pass would cover the same ground.
+/// Return current scan status for clients that still request a historical scan.
 #[tauri::command]
 pub async fn scan_history(app: tauri::AppHandle) -> CommandResult<ScanStatus> {
-    Ok(scan::run_pass(
-        &app,
-        None,
-        ScanTrigger::HistoricalScan,
-        scan::PassScope::Full,
-    )
-    .await)
+    get_scan_status(app).await
 }
 
-/// Ask the scan in flight to stop at its next phase boundary.
+/// Let older clients stop the in-flight scan at its next phase boundary.
 ///
 /// Everything it already persisted stays: a cancelled pass is a shorter pass,
 /// not an undone one.
@@ -2268,20 +2239,38 @@ pub async fn list_repositories(app: tauri::AppHandle) -> CommandResult<Vec<Repos
     run_blocking(move || repositories::list(&app.state::<Store>()).map_err(fail)).await
 }
 
+#[tauri::command]
+pub async fn list_session_folders(app: tauri::AppHandle) -> CommandResult<Vec<RepositoryItem>> {
+    repositories::list_session_folders(&app.state::<Store>())
+        .await
+        .map_err(fail)
+}
+
 /// Include or ignore one repository.
 #[tauri::command]
 pub async fn set_repository_enabled(
     app: tauri::AppHandle,
     key: String,
     enabled: bool,
-) -> CommandResult<Vec<RepositoryItem>> {
+) -> Result<Vec<RepositoryItem>, serde_json::Value> {
     let revision = {
         let store = app.state::<Store>();
         // Propagate policy, file, and purge failures before reporting removal.
         // A repeated request retries incomplete file and purge work.
         repositories::set_enabled(&store, &key, enabled)
             .await
-            .map_err(fail)?;
+            .map_err(|error| {
+                if let Some(policy_error) =
+                    error.downcast_ref::<repositories::ScanFolderPolicyError>()
+                {
+                    serde_json::json!({
+                        "code": "scan_folder_policy",
+                        "message": policy_error.to_string()
+                    })
+                } else {
+                    serde_json::Value::String(fail(error))
+                }
+            })?;
         // Read a revision that covers the completed purge before reporting the removal.
         store.revision()
     };
@@ -2308,7 +2297,9 @@ pub async fn set_repository_enabled(
         app.state::<ScanController>()
             .request(ScanTrigger::RepositoryToggle);
     }
-    list_repositories(app).await
+    list_repositories(app)
+        .await
+        .map_err(serde_json::Value::String)
 }
 
 /// Only the projection bridge emits this lifecycle scope with canonical sequences.
@@ -2320,6 +2311,8 @@ pub const SESSION_UPDATED_EVENT: &str = "session:updated";
 /// Only the projection bridge emits membership changes and invalidations on this scope.
 pub const SESSION_INDEX_CHANGED_EVENT: &str = "session:index-changed";
 pub const CHECKS_REPORT_CHANGED_EVENT: &str = "checks:report-changed";
+/// The report changed, and session updates carry the badge invalidations.
+pub(crate) const CHECKS_REPORT_SUMMARY_ONLY: &str = "summaryOnly";
 
 /// Only the insights worker pool emits this on a pool-wide backlog start/drain.
 pub const INSIGHTS_BACKLOG_CHANGED_EVENT: &str = "insights-backlog-changed";
@@ -2332,15 +2325,18 @@ pub async fn refresh_repositories(app: tauri::AppHandle) -> CommandResult<Vec<Re
     list_repositories(app).await
 }
 
-/// The extra directories the reader pointed the scanner at.
+static SCAN_ROOT_EDIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// List the extra scan roots, including disabled roots.
 #[tauri::command]
-pub async fn list_scan_roots(app: tauri::AppHandle) -> CommandResult<Vec<String>> {
-    let store = app.state::<Store>().inner().clone();
-    run_blocking(move || store.scan_roots().map_err(fail)).await
+pub async fn list_scan_roots(
+    app: tauri::AppHandle,
+) -> CommandResult<Vec<crate::dto::ScanRootItem>> {
+    let _guard = SCAN_ROOT_EDIT.lock().await;
+    sync_scan_root_mirror(app.state::<Store>().inner().clone()).await
 }
 
-/// The directories the engine already searches without being asked, shown in
-/// onboarding so a reader can see that the common cases are covered.
+/// List the default directories the engine searches.
 #[tauri::command]
 pub fn default_scan_roots() -> Vec<String> {
     let Some(home) = antiburn_local::paths::home_dir() else {
@@ -2353,46 +2349,79 @@ pub fn default_scan_roots() -> Vec<String> {
         .collect()
 }
 
-/// Add a directory to scan, and mirror the list into the engine's own store.
 #[tauri::command]
-pub async fn add_scan_root(app: tauri::AppHandle, path: String) -> CommandResult<Vec<String>> {
-    let store = app.state::<Store>().inner().clone();
-    let roots = run_blocking(move || {
-        store.add_scan_root(&path).map_err(fail)?;
-        store.scan_roots().map_err(fail)
-    })
-    .await?;
-    mirror_scan_roots(&app, &roots).await.map_err(fail)?;
+pub async fn add_scan_root(
+    app: tauri::AppHandle,
+    path: String,
+) -> CommandResult<Vec<crate::dto::ScanRootItem>> {
+    let roots = change_scan_roots(&app, move |store| store.add_scan_root(&path)).await?;
     app.state::<ScanController>()
         .request(ScanTrigger::ScanRootAdded);
     Ok(roots)
 }
 
-/// Stop scanning a directory, and mirror the list into the engine's own store.
 #[tauri::command]
-pub async fn remove_scan_root(app: tauri::AppHandle, path: String) -> CommandResult<Vec<String>> {
-    let store = app.state::<Store>().inner().clone();
-    let roots = run_blocking(move || {
-        store.remove_scan_root(&path).map_err(fail)?;
-        store.scan_roots().map_err(fail)
+pub async fn set_scan_root_enabled(
+    app: tauri::AppHandle,
+    path: String,
+    enabled: bool,
+) -> CommandResult<Vec<crate::dto::ScanRootItem>> {
+    let roots = change_scan_roots(&app, move |store| {
+        store.set_scan_root_enabled(&path, enabled)
     })
     .await?;
-    mirror_scan_roots(&app, &roots).await.map_err(fail)?;
+    if enabled {
+        app.state::<ScanController>()
+            .request(ScanTrigger::ScanRootAdded);
+    }
     Ok(roots)
 }
 
-/// Rewrite the engine's `scan-roots.json` from the store's list.
-///
-/// The store is the source of truth because it can order and *remove* a root;
-/// the engine's file is append-or-clear only, so the two are kept in step by
-/// rewriting it wholesale rather than by editing it in place.
-async fn mirror_scan_roots(app: &tauri::AppHandle, roots: &[String]) -> anyhow::Result<()> {
-    let state_dir: PathBuf = app.state::<Store>().state_dir().to_path_buf();
-    engine_scan_roots::clear(&state_dir).await?;
-    for root in roots {
-        engine_scan_roots::add_scan_root(&state_dir, root).await?;
+#[tauri::command]
+pub async fn remove_scan_root(
+    app: tauri::AppHandle,
+    path: String,
+) -> CommandResult<Vec<crate::dto::ScanRootItem>> {
+    change_scan_roots(&app, move |store| store.remove_scan_root(&path)).await
+}
+
+async fn change_scan_roots(
+    app: &tauri::AppHandle,
+    change: impl FnOnce(&Store) -> anyhow::Result<()> + Send + 'static,
+) -> CommandResult<Vec<crate::dto::ScanRootItem>> {
+    let _guard = SCAN_ROOT_EDIT.lock().await;
+    let store = app.state::<Store>().inner().clone();
+    let editing_store = store.clone();
+    run_blocking(move || change(&editing_store).map_err(fail)).await?;
+    sync_scan_root_mirror(store).await
+}
+
+async fn sync_scan_root_mirror(store: Store) -> CommandResult<Vec<crate::dto::ScanRootItem>> {
+    let state_dir = store.state_dir().to_path_buf();
+    let (roots, mirror) = run_blocking(move || {
+        let roots = store.scan_root_entries().map_err(fail)?;
+        let mirror = engine_scan_roots::load_scan_roots(store.state_dir());
+        Ok((roots, mirror))
+    })
+    .await?;
+    if roots
+        .iter()
+        .filter(|root| root.enabled)
+        .map(|root| std::path::Path::new(&root.path))
+        .eq(mirror.iter().map(|path| path.as_path()))
+    {
+        return Ok(roots);
     }
-    Ok(())
+    engine_scan_roots::replace_scan_roots(
+        &state_dir,
+        roots
+            .iter()
+            .filter(|root| root.enabled)
+            .map(|root| root.path.as_str()),
+    )
+    .await
+    .map_err(fail)?;
+    Ok(roots)
 }
 
 /* -------------------------------------------------------------------------
@@ -2441,29 +2470,11 @@ pub async fn delete_session_data(
     .map_err(str::to_owned)?;
     let action_app = app.clone();
     let delete_key = key.clone();
-    let host_id = key.remote_host_id().map(str::to_owned);
     let removed = run_blocking(move || {
-        if let Some(host_id) = host_id {
-            crate::remote_sync::with_destructive_lifecycle_guard(
-                &action_app,
-                std::slice::from_ref(&host_id),
-                || {
-                    crate::remote_cache::delete_session(
-                        &action_app.state::<Store>(),
-                        crate::remote_sessions::directory(&action_app)
-                            .ok()
-                            .as_deref(),
-                        &delete_key,
-                    )
-                },
-            )
+        action_app
+            .state::<Store>()
+            .delete_session(&delete_key)
             .map_err(fail)
-        } else {
-            action_app
-                .state::<Store>()
-                .delete_session(&delete_key)
-                .map_err(fail)
-        }
     })
     .await?;
     if let Some((incarnation, revision)) = removed {
@@ -2494,21 +2505,12 @@ async fn wipe_local_session_data(app: &tauri::AppHandle) -> CommandResult<usize>
     app.state::<crate::insights_worker::WorkerHandle>()
         .invalidate_index();
     app.state::<ScanController>().invalidate_current_pass();
-    let host_ids = crate::remote_sessions::host_ids(app)?;
     let action_app = app.clone();
     let (removed, revision) = run_blocking(move || {
-        crate::remote_sync::with_destructive_lifecycle_guard(&action_app, &host_ids, || {
-            crate::remote_sessions::clear_cached_sessions_fenced(&action_app)
-                .map_err(anyhow::Error::msg)?;
-            action_app.state::<Store>().clear_local_session_data()
-        })
-        .map_err(fail)
+        let store = action_app.state::<Store>();
+        store.clear_local_session_data().map_err(fail)
     })
     .await?;
-    // A fresh index has not earned its historical pass yet, even under a
-    // retention that already covered the one this just dropped.
-    crate::scan::history::reset_done(&app.state::<Store>());
-    app.state::<ScanController>().reset_history_auto_request();
     // Report the broad removal and list invalidation before requesting index refill.
     crate::session_lifecycle::report(
         app,
@@ -2528,9 +2530,6 @@ async fn wipe_local_session_data(app: &tauri::AppHandle) -> CommandResult<usize>
     // leaving a reader looking at an empty list until the next tick.
     app.state::<ScanController>()
         .request(ScanTrigger::IndexCleared);
-    for host_id in crate::remote_sessions::host_ids(app)? {
-        crate::remote_sync::enqueue_automatic(app, &host_id);
-    }
     Ok(removed)
 }
 
@@ -2609,6 +2608,7 @@ pub async fn get_folder_permissions(app: tauri::AppHandle) -> CommandResult<Fold
 #[tauri::command]
 pub async fn request_folder_access(
     app: tauri::AppHandle,
+    caller: tauri::WebviewWindow,
     dir: String,
 ) -> CommandResult<FolderAccessOutcome> {
     let Some(home) = home_dir() else {
@@ -2619,7 +2619,9 @@ pub async fn request_folder_access(
     }
 
     popover::begin_focus_hold(&app);
-    if let Some(window) = app.get_webview_window(popover::LABEL) {
+    if caller.label() == "onboarding" {
+        let _ = caller.set_focus();
+    } else if let Some(window) = app.get_webview_window(popover::LABEL) {
         let _ = window.set_focus();
     }
 
@@ -2672,17 +2674,6 @@ pub fn open_github_repo(app: tauri::AppHandle) -> CommandResult<()> {
         .map_err(fail)
 }
 
-/// Open the official releases page used by the manual remote-helper setup.
-#[tauri::command]
-pub fn open_remote_helper_downloads(app: tauri::AppHandle) -> CommandResult<()> {
-    app.opener()
-        .open_url(
-            "https://github.com/antiburn/antiburn/releases",
-            None::<&str>,
-        )
-        .map_err(fail)
-}
-
 /// Open the public analytics documentation in the system browser.
 #[tauri::command]
 pub fn open_analytics_documentation(app: tauri::AppHandle) -> CommandResult<()> {
@@ -2696,6 +2687,23 @@ pub fn open_claude_desktop_limits_docs(app: tauri::AppHandle) -> CommandResult<(
     app.opener()
         .open_url("https://antiburn.com/docs/claude-desktop", None::<&str>)
         .map_err(fail)
+}
+
+/// Open the public early-access page. The caller cannot supply a destination.
+#[tauri::command]
+pub async fn open_cloud_waitlist(app: tauri::AppHandle) -> CommandResult<()> {
+    run_blocking(move || {
+        app.opener()
+            .open_url("https://antiburn.com/cloud/", None::<&str>)
+            .map_err(fail)?;
+        crate::analytics::record(
+            &app,
+            crate::analytics::event::EventName::CloudWaitlistOpened,
+            crate::analytics::event::Facts::default(),
+        );
+        Ok(())
+    })
+    .await
 }
 
 fn analytics_documentation_url(version: &str) -> String {
@@ -2786,7 +2794,7 @@ pub async fn recheck_folder_permissions(app: tauri::AppHandle) -> CommandResult<
 /// here today" is a property of the *rest* of the app, and the one call that
 /// hands a string to the operating system should not depend on it.
 #[tauri::command]
-pub fn reveal_source(
+pub async fn reveal_source(
     app: tauri::AppHandle,
     path: String,
     remote_host_id: Option<String>,
@@ -2794,9 +2802,12 @@ pub fn reveal_source(
     if remote_host_id.is_some() {
         return Err("Cached remote transcripts cannot be opened from this Mac".into());
     }
-    let target = revealable_path(&path)?;
-    reject_remote_cache_path(&app, &target)?;
-    app.opener().reveal_item_in_dir(target).map_err(fail)
+    run_blocking(move || {
+        let target = revealable_path(&path)?;
+        reject_remote_cache_path(&app, &target)?;
+        app.opener().reveal_item_in_dir(target).map_err(fail)
+    })
+    .await
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -2870,9 +2881,21 @@ pub async fn open_project_folder(
 }
 
 pub(crate) fn reject_remote_cache_path(app: &tauri::AppHandle, target: &Path) -> CommandResult<()> {
-    let root = crate::remote_sessions::directory(app)?;
-    let root = std::fs::canonicalize(root)
-        .map_err(|_| "Remote session storage is unavailable".to_owned())?;
+    let root = app
+        .path()
+        .app_data_dir()
+        .map_err(fail)?
+        .join("remote-sessions");
+    reject_remote_cache_target(target, &root)
+}
+
+/// Reject canonical targets inside saved SSH storage. An absent cache needs no guard.
+fn reject_remote_cache_target(target: &Path, root: &Path) -> CommandResult<()> {
+    let root = match std::fs::canonicalize(root) {
+        Ok(root) => root,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err("Remote session storage is unavailable".to_owned()),
+    };
     if is_remote_cache_path(target, &root) {
         Err("Cached remote paths cannot be opened from this Mac".into())
     } else {
@@ -2884,7 +2907,8 @@ fn is_remote_cache_path(target: &Path, remote_root: &Path) -> bool {
     presentable(target.to_path_buf()).starts_with(presentable(remote_root.to_path_buf()))
 }
 
-fn authorized_project_directory(store: &Store, path: &str) -> CommandResult<PathBuf> {
+/// Resolve a current local project path under the desktop folder access policy.
+pub(crate) fn authorized_project_directory(store: &Store, path: &str) -> CommandResult<PathBuf> {
     let policy = store.repository_policy_snapshot().map_err(fail)?;
     if protected::project_path_access(Path::new(path), &policy.granted_dirs)
         != protected::ProjectAccessDecision::Allowed
@@ -3528,6 +3552,7 @@ mod project_folder_tests {
 
     fn session_record(source_kind: &str, source_label: &str) -> SessionRecord {
         SessionRecord {
+            recorded_cwd: Some(String::new()),
             key: SessionKey::for_session("claude-code", "session-1", None),
             source_kind: source_kind.into(),
             source_label: source_label.into(),
@@ -3550,6 +3575,7 @@ mod project_folder_tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open_in_memory(dir.path()).unwrap();
         let mut local = SessionRecord {
+            recorded_cwd: Some(String::new()),
             key: SessionKey::new("native", "claude-code", "same"),
             source_kind: "file".into(),
             source_label: "/synthetic/local.jsonl".into(),

@@ -5,7 +5,6 @@ import {
   type CloudPort,
   type CloudSnapshot,
   type CloudStatus,
-  type SyncResult,
   type CloudOngoingStatus,
   type DesktopCloudProjectGroup,
 } from "../lib/cloud"
@@ -42,17 +41,7 @@ export function createCloudDevPort(scenario: CloudDevScenario): CloudPort {
   const completion = scenario.startsWith("complete-")
   const signedIn =
     completion || ["identity", "folders", "empty", "unavailable"].includes(scenario)
-  const identity = { id: "cloud-dev-account", login: "example", avatar }
-  const result = (status: string): SyncResult => {
-    if (["accepted", "syncing", "complete", "partial"].includes(status))
-      return {
-        status: status as "accepted" | "syncing" | "complete" | "partial",
-        operationId: "cloud-dev-operation",
-        completed: status === "complete" ? 2 : status === "accepted" ? 0 : 1,
-        total: 2,
-      }
-    return { status: status as "failed" | "ambiguous" | "cancelled" }
-  }
+  const identity = { id: "cloud-dev-account", login: "example", avatarUrl: avatar }
   let value: CloudSnapshot = {
     ...emptyCloudSnapshot,
     authEnabled: scenario !== "marketing",
@@ -64,6 +53,8 @@ export function createCloudDevPort(scenario: CloudDevScenario): CloudPort {
         ? "idle"
         : (scenario as CloudStatus),
     identity: signedIn ? identity : null,
+    grantId: signedIn ? "cloud-dev-grant" : null,
+    grantExpiresAt: signedIn ? 10_000 : null,
     destination: {
       id: "cloud-dev-personal",
       name: "Example personal workspace",
@@ -108,6 +99,7 @@ export function createCloudDevPort(scenario: CloudDevScenario): CloudPort {
             },
           ],
         }))
+  let devicePreference: boolean | undefined
   let ongoing: CloudOngoingStatus = {
     storageKnown: completion,
     status: completion ? "ready" : "consent_required",
@@ -115,6 +107,7 @@ export function createCloudDevPort(scenario: CloudDevScenario): CloudPort {
     destinationId: "cloud-dev-personal",
     consentVersion: completion ? "desktop-project-sync-v1" : null,
     policyRevision: "preview-policy",
+    deviceUploadEnabled: completion,
     paused: false,
     selectedSources: completion
       ? groups.flatMap((group) =>
@@ -155,18 +148,6 @@ export function createCloudDevPort(scenario: CloudDevScenario): CloudPort {
     }, delay)
     timers.add(timer)
   }
-  const progress = (requestId: string) => {
-    for (const [delay, status] of [
-      [1500, "syncing"],
-      [3500, "complete"],
-    ] as const) {
-      if (scenario === "walkthrough" && status === "complete") continue
-      later(() => {
-        value = { ...value, pendingSync: { requestId, result: result(status) } }
-        publish()
-      }, delay)
-    }
-  }
   const ongoingProgress = () => {
     later(() => {
       ongoing = { ...ongoing, status: "syncing", queuedCount: 2 }
@@ -179,6 +160,7 @@ export function createCloudDevPort(scenario: CloudDevScenario): CloudPort {
       }, 3500)
   }
   return {
+    workspaces: async () => (value.destination ? [value.destination] : null),
     ongoing: {
       groups: async () => ({
         groups,
@@ -201,20 +183,22 @@ export function createCloudDevPort(scenario: CloudDevScenario): CloudPort {
       },
       enable: async (consent) => {
         clear()
+        const enabled = devicePreference ?? true
         ongoing = {
           ...ongoing,
           storageKnown: true,
-          status: "ready",
+          status: enabled ? "ready" : "paused",
+          deviceUploadEnabled: enabled,
           consentVersion: consent.version,
           selectedSources: consent.selectedSources,
           projects: consent.projects,
           projectChoices: consent.projectChoices,
-          paused: false,
+          paused: !enabled,
         }
-        value = { ...value, syncEnabled: true }
+        value = { ...value, syncEnabled: enabled }
         publish()
         publishSync()
-        ongoingProgress()
+        if (enabled) ongoingProgress()
         return ongoing
       },
       setProject: async ({ groupId, selected, projects }) => {
@@ -228,16 +212,23 @@ export function createCloudDevPort(scenario: CloudDevScenario): CloudPort {
         publishSync()
         return ongoing
       },
-      pause: async () => {
+      setEnabled: async (enabled) => {
         clear()
-        ongoing = { ...ongoing, status: "paused", paused: true }
-        value = { ...value, syncEnabled: false }
+        devicePreference = enabled
+        ongoing = {
+          ...ongoing,
+          deviceUploadEnabled: enabled,
+          status: !ongoing.consentVersion ? "consent_required" : enabled ? "ready" : "paused",
+          paused: !!ongoing.consentVersion && !enabled,
+        }
+        value = { ...value, syncEnabled: enabled && !!ongoing.consentVersion }
         publish()
         publishSync()
+        if (value.syncEnabled) ongoingProgress()
         return ongoing
       },
       retry: async () => {
-        if (!ongoing.consentVersion) throw new Error("Confirm Cloud sync first.")
+        if (!value.syncEnabled) throw new Error("Enable uploads before retrying.")
         ongoing = { ...ongoing, status: "ready", paused: false }
         value = { ...value, syncEnabled: true }
         publish()
@@ -257,12 +248,14 @@ export function createCloudDevPort(scenario: CloudDevScenario): CloudPort {
     begin: async () => {
       clear()
       if (scenario === "marketing") return value
-      value = { ...value, status: "waiting", identity: null, pendingSync: null }
+      value = { ...value, status: "waiting", identity: null }
       later(() => {
         value = {
           ...value,
           status: "signed_in",
           identity,
+          grantId: "cloud-dev-grant",
+          grantExpiresAt: 10_000,
           draft: { ...value.draft, screen: "identity" },
         }
         publish()
@@ -275,28 +268,14 @@ export function createCloudDevPort(scenario: CloudDevScenario): CloudPort {
       return value
     },
     save: async (draft) => {
-      value = { ...value, draft, pendingSync: null }
+      value = { ...value, draft }
       return value
     },
     signOut: async () => {
       clear()
-      value = { ...value, status: "signed_out", identity: null, pendingSync: null }
+      value = { ...value, status: "signed_out", identity: null }
       return value
     },
-    resetLocal: async () => {
-      clear()
-      value = {
-        ...value,
-        status: "signed_out",
-        identity: null,
-        pendingSync: null,
-        revocationPending: false,
-        localResetAvailable: false,
-        remoteRevocationUnconfirmed: true,
-      }
-      return value
-    },
-    pick: async () => ["/Example/New folder"],
     localTools: {
       read: async () => {
         const phase =
@@ -313,30 +292,12 @@ export function createCloudDevPort(scenario: CloudDevScenario): CloudPort {
           cliInstalled: phase === "ready",
           cliTested: phase === "ready",
           skillInstalled: phase === "ready",
-          reason: phase === "failed" ? "setup_unavailable" : null,
+          terminal:
+            phase === "ready" ? { command: "antiburn-dev", availability: "ready" } : null,
+          reason: phase === "failed" ? "cli_unavailable" : null,
         }
       },
       watch: async () => () => {},
-    },
-    prepareSync: async () => {},
-    start: async (_folders, requestId) => {
-      clear()
-      const accepted = result("accepted")
-      value = { ...value, pendingSync: { requestId, result: accepted } }
-      progress(requestId)
-      return accepted
-    },
-    reconcile: async (requestId) => {
-      clear()
-      value = { ...value, pendingSync: { requestId, result: result("accepted") } }
-      progress(requestId)
-      return value.pendingSync!.result
-    },
-    cancelSync: async (requestId) => {
-      clear()
-      const cancelled = { status: "cancelled" } as const
-      value = { ...value, pendingSync: { requestId, result: cancelled } }
-      return cancelled
     },
   }
 }

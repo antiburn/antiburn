@@ -1,15 +1,8 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
-import { expect, it, vi } from "vitest"
-import {
-  emptyCloudSnapshot,
-  CLOUD_BUSY_MESSAGE,
-  desktopCloudPort,
-  type CloudPort,
-  type CloudProjectGroup,
-  type CloudSnapshot,
-} from "../lib/cloud"
-import { CloudOnboarding, CloudProjectFolders } from "./CloudOnboarding"
-import { localToolsFixture } from "./__tests__/cloudProjectFixtures"
+import { beforeEach, expect, it, vi } from "vitest"
+import { emptyCloudSnapshot, type CloudSnapshot, type CloudWorkspace } from "../lib/cloud"
+import { CloudOnboarding } from "./CloudOnboarding"
+import { cloudProjectFixture, ongoingStatus } from "./__tests__/cloudProjectFixtures"
 
 const analytics = vi.hoisted(() => ({ action: vi.fn(), view: vi.fn() }))
 vi.mock("../lib/onboardingAnalytics", () => ({
@@ -17,196 +10,346 @@ vi.mock("../lib/onboardingAnalytics", () => ({
   noteCloudScreenViewed: analytics.view,
 }))
 
+beforeEach(() => vi.clearAllMocks())
+
 function fixture(patch: Partial<CloudSnapshot> = {}) {
-  let notify: (next: CloudSnapshot) => void = () => {}
-  let value: CloudSnapshot = {
-    ...emptyCloudSnapshot,
-    authEnabled: true,
-    captureEnabled: true,
-    status: "signed_in",
-    identity: { id: "synthetic", login: "Example" },
-    destination: { id: "personal", name: "Personal", kind: "personal" },
-    draft: {
-      screen: "folders",
-      folders: [{ path: "/Example/claude/projects/project", selected: true }],
-    },
+  const fixture = cloudProjectFixture()
+  fixture.emit({
+    grantId: "synthetic-grant",
+    grantExpiresAt: 10_000,
     ...patch,
-  }
-  const start = vi.fn<CloudPort["start"]>(async () => ({ status: "upload_unavailable" }))
-  const port: CloudPort = {
-    ...desktopCloudPort,
-    ongoing: undefined,
-    read: async () => value,
-    watch: async (listener) => {
-      notify = listener
-      return () => {}
-    },
-    localTools: localToolsFixture().port,
-    prepareSync: vi.fn(async () => {}),
-    start,
-    reconcile: async () => value.pendingSync?.result ?? { status: "upload_unavailable" },
-    save: async (draft) => {
-      value = { ...value, draft }
-      return value
-    },
-  }
-  return {
-    port,
-    start,
-    emit: (patch: Partial<CloudSnapshot> = {}) => {
-      value = { ...value, ...patch }
-      notify(value)
-    },
-  }
+  })
+  return fixture
 }
 
-it("saves desktop capture requests with truthful completion copy", async () => {
-  const { port, start } = fixture()
+it("offers folder selection or local completion after sign-in without another browser step", async () => {
+  const { port, ongoing } = fixture({
+    draft: { screen: "identity", folders: [] },
+  })
   const done = vi.fn()
   render(<CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={done} />)
-  const save = await screen.findByRole("button", { name: "Save capture request" })
-  expect(save).toBeEnabled()
-  expect(screen.getByText(/Choose the folders where Claude saves sessions/)).toBeVisible()
-  expect(screen.queryByText(/existing and future coding sessions/)).not.toBeInTheDocument()
-  expect(screen.queryByRole("checkbox")).not.toBeInTheDocument()
-  fireEvent.click(save)
-  expect(await screen.findByRole("heading", { name: "Capture request saved" })).toBeVisible()
-  expect(start).toHaveBeenCalledOnce()
-  expect(screen.getByText("Upload unavailable")).toBeVisible()
-  expect(screen.queryByText(/Sessions syncing/)).not.toBeInTheDocument()
-  fireEvent.click(screen.getByRole("button", { name: "Done" }))
+  await screen.findByRole("heading", { name: "You’re signed in to antiburn" })
+  expect(screen.getByRole("button", { name: "Continue to folders" })).toBeEnabled()
+  expect(screen.queryByRole("button", { name: /setup in browser/i })).not.toBeInTheDocument()
+  expect(screen.queryByRole("textbox")).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole("button", { name: "Continue locally" }))
   expect(done).toHaveBeenCalledOnce()
+  expect(port.save).not.toHaveBeenCalled()
+  expect(ongoing.enable).not.toHaveBeenCalled()
 })
 
-it("does not claim a desktop request was saved when its result is unknown", async () => {
-  const { port } = fixture()
-  vi.mocked(port.prepareSync).mockRejectedValue(new Error("save response lost"))
-  render(
-    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
-  )
-  const save = await screen.findByRole("button", { name: "Save capture request" })
-  fireEvent.click(save)
-  await waitFor(() => expect(screen.getByText("Capture request not confirmed")).toBeVisible())
-  expect(
-    screen.queryByRole("heading", { name: "Capture request saved" }),
-  ).not.toBeInTheDocument()
-  expect(screen.getByRole("button", { name: "Done" })).toBeEnabled()
-})
-
-it("keeps source-listing recovery out of onboarding", async () => {
-  const { port, start } = fixture()
-  start.mockRejectedValueOnce(new Error("listing failed"))
-  render(
-    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
-  )
-  const save = await screen.findByRole("button", { name: "Save capture request" })
-  fireEvent.click(save)
-  expect(await screen.findByRole("heading", { name: "Capture request saved" })).toBeVisible()
-  expect(screen.queryByRole("button", { name: /Retry/ })).not.toBeInTheDocument()
-  expect(screen.queryByText(/Could not finish listing sources/)).not.toBeInTheDocument()
-  expect(screen.getByRole("button", { name: "Done" })).toBeEnabled()
-  expect(start).toHaveBeenCalledOnce()
-  expect(vi.mocked(port.prepareSync)).toHaveBeenCalledOnce()
-})
-
-it("keeps Done available after a background busy rejection", async () => {
-  const { port, start, emit } = fixture()
-  port.prepareSync = vi.fn(async (_folders, requestId) => {
-    emit({ pendingSync: { requestId, result: { status: "upload_unavailable" } } })
-  })
-  start.mockRejectedValueOnce(CLOUD_BUSY_MESSAGE)
-  render(
-    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
-  )
-  const save = await screen.findByRole("button", { name: "Save capture request" })
-  fireEvent.click(save)
-  await waitFor(() => expect(start).toHaveBeenCalledOnce())
-  expect(screen.queryByText(CLOUD_BUSY_MESSAGE)).not.toBeInTheDocument()
-  act(() => emit())
-  expect(screen.queryByText(CLOUD_BUSY_MESSAGE)).not.toBeInTheDocument()
-  expect(screen.getByRole("button", { name: "Done" })).toBeEnabled()
-  expect(port.prepareSync).toHaveBeenCalledOnce()
-  expect(screen.queryByRole("button", { name: /Retry/ })).not.toBeInTheDocument()
-})
-
-it("keeps sync wording for simulated accepted operations", async () => {
-  const { port, start } = fixture({ captureEnabled: false, syncEnabled: true })
-  start.mockResolvedValue({
-    status: "accepted",
-    operationId: "simulated",
-    completed: 0,
-    total: 1,
-  })
-  render(
-    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
-  )
-  const sync = await screen.findByRole("button", { name: "Start syncing" })
-  fireEvent.click(sync)
-  expect(
-    await screen.findByRole("heading", { name: "Sessions sync in the background" }),
-  ).toBeVisible()
-  expect(screen.getByText("Syncing 1 folder")).toBeVisible()
-  expect(screen.queryByText("Upload unavailable")).not.toBeInTheDocument()
-  expect(screen.queryByText(/not repositories/)).not.toBeInTheDocument()
-  expect(screen.queryByText(/Ask your agent/)).not.toBeInTheDocument()
-  expect(screen.getByText("Local tools unavailable")).toBeVisible()
-})
-
-it("keeps Done available while desktop preparation is pending", async () => {
-  const { port, start } = fixture()
-  port.prepareSync = vi.fn(() => new Promise<void>(() => {}))
-  const done = vi.fn()
-  render(<CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={done} />)
-  const save = await screen.findByRole("button", { name: "Save capture request" })
-  fireEvent.click(save)
-  expect(screen.getByRole("button", { name: "Done" })).toBeEnabled()
-  expect(screen.queryByRole("progressbar")).not.toBeInTheDocument()
-  expect(
-    screen.queryByRole("button", { name: /Retry|Remove|Cancel sync/ }),
-  ).not.toBeInTheDocument()
-  fireEvent.click(screen.getByRole("button", { name: "Done" }))
-  expect(done).toHaveBeenCalledOnce()
-  expect(start).not.toHaveBeenCalled()
-})
-
-it("does not claim syncing when desktop capture is unavailable on the platform", async () => {
+it("shows the signed-in avatar and keeps the verified mark and focus on image failure", async () => {
+  const avatarUrl = "https://avatars.githubusercontent.com/u/42?v=4"
   const { port } = fixture({
-    captureEnabled: false,
-    syncEnabled: false,
-    setupError: "Desktop capture is not supported on this platform.",
-    pendingSync: { requestId: "saved", result: { status: "upload_unavailable" } },
+    identity: { id: "account", login: "Example", avatarUrl },
+    draft: { screen: "identity", folders: [] },
   })
-  render(
+  const { container } = render(
     <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
   )
-  expect(
-    await screen.findByRole("heading", { name: "Continue using Antiburn locally" }),
-  ).toBeVisible()
-  expect(screen.getByText("Desktop capture is not supported on this platform.")).toBeVisible()
-  expect(screen.queryByText(/Sessions syncing/)).not.toBeInTheDocument()
+  const heading = await screen.findByRole("heading", { name: "You’re signed in to antiburn" })
+  const avatar = container.querySelector(".cloud-identity-icon img")!
+  expect(avatar).toHaveAttribute("src", avatarUrl)
+  fireEvent.load(avatar)
+  expect(avatar).toBeVisible()
+  fireEvent.error(avatar)
+  expect(avatar).not.toBeInTheDocument()
+  expect(container.querySelector(".cloud-identity-icon > svg")).toBeVisible()
+  expect(container.querySelector(".cloud-verified")).toBeVisible()
+  expect(heading).toHaveFocus()
 })
 
-it.each([{ draft: { screen: "folders" as const, folders: [] } }, {}])(
-  "allows local completion without source or content consent: %j",
-  async (patch) => {
-    const { port, start } = fixture(patch)
-    const done = vi.fn()
-    render(<CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={done} />)
-    const local = await screen.findByRole("button", { name: "Continue locally" })
-    fireEvent.click(local)
-    expect(done).toHaveBeenCalledOnce()
-    expect(port.prepareSync).not.toHaveBeenCalled()
-    expect(start).not.toHaveBeenCalled()
+it("explains why folders are unavailable without a verified Personal workspace", async () => {
+  const { port, ongoing } = fixture({
+    destination: null,
+    draft: { screen: "identity", folders: [] },
+  })
+  const done = vi.fn()
+  render(<CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={done} />)
+  await screen.findByRole("heading", { name: "You’re signed in to antiburn" })
+  expect(screen.getByRole("status")).toHaveTextContent(
+    "Desktop could not verify your Personal workspace.",
+  )
+  const next = screen.getByRole("button", { name: "Continue to folders" })
+  expect(next).toHaveAttribute("aria-disabled", "true")
+  fireEvent.click(next)
+  expect(port.workspaces).not.toHaveBeenCalled()
+  expect(port.save).not.toHaveBeenCalled()
+
+  fireEvent.click(screen.getByRole("button", { name: "Continue locally" }))
+  expect(done).toHaveBeenCalledOnce()
+  expect(ongoing.enable).not.toHaveBeenCalled()
+})
+
+it("lets Back leave folders when a setup error prevents saving the draft", async () => {
+  const { port } = fixture({
+    draft: { screen: "folders", folders: [] },
+    setupError: "Folders are unavailable.",
+  })
+  const onBack = vi.fn()
+  render(<CloudOnboarding port={port} analytics={false} onBack={onBack} onComplete={vi.fn()} />)
+  await screen.findByRole("heading", { name: "Choose sources for antiburn" })
+  fireEvent.click(screen.getByRole("button", { name: "Back" }))
+  await waitFor(() => expect(onBack).toHaveBeenCalledOnce())
+  expect(port.save).not.toHaveBeenCalled()
+})
+
+it("lets Back leave folders when saving the draft fails", async () => {
+  const { port, ongoing } = fixture()
+  vi.mocked(port.save).mockRejectedValueOnce(new Error("Could not save Cloud setup."))
+  const onBack = vi.fn()
+  render(<CloudOnboarding port={port} onBack={onBack} onComplete={vi.fn()} />)
+  await screen.findByRole("heading", { name: "Choose sources for antiburn" })
+  fireEvent.click(screen.getByRole("button", { name: "Back" }))
+  await waitFor(() => expect(onBack).toHaveBeenCalledOnce())
+  expect(port.save).toHaveBeenCalledOnce()
+  expect(ongoing.enable).not.toHaveBeenCalled()
+  expect(analytics.action).toHaveBeenCalledExactlyOnceWith("folders", "back")
+})
+
+it("returns from folders to sign-in when the account needs reauthentication", async () => {
+  const { port, emit, ongoing } = fixture({ status: "reauth_required" })
+  const onBack = vi.fn()
+  render(<CloudOnboarding port={port} analytics={false} onBack={onBack} onComplete={vi.fn()} />)
+  await screen.findByRole("heading", { name: "Choose sources for antiburn" })
+  fireEvent.click(screen.getByRole("button", { name: "Back" }))
+  expect(await screen.findByRole("button", { name: "Sign in with GitHub" })).toBeEnabled()
+  expect(screen.getByText("Sign in again to use Antiburn Cloud.")).toBeVisible()
+
+  act(() => emit({ status: "reauth_required" }))
+  expect(screen.getByRole("button", { name: "Sign in with GitHub" })).toBeEnabled()
+  act(() => emit({ status: "signed_in" }))
+  expect(screen.getByRole("heading", { name: "You’re signed in to antiburn" })).toHaveFocus()
+  expect(screen.getByRole("button", { name: "Continue to folders" })).toBeEnabled()
+  expect(onBack).not.toHaveBeenCalled()
+  expect(port.save).not.toHaveBeenCalled()
+  expect(ongoing.enable).not.toHaveBeenCalled()
+})
+
+it.each(["before", "after"])(
+  "reopens folders when the save event arrives %s its reply after a workspace check event",
+  async (eventOrder) => {
+    const personal: CloudWorkspace = {
+      id: "synthetic-personal",
+      name: "Personal",
+      kind: "personal",
+    }
+    const { port, emit, ongoing } = fixture({ destination: null })
+    const workspaces = vi
+      .fn<NonNullable<typeof port.workspaces>>()
+      .mockResolvedValue([personal])
+    port.workspaces = workspaces
+    const onBack = vi.fn()
+    render(
+      <CloudOnboarding port={port} analytics={false} onBack={onBack} onComplete={vi.fn()} />,
+    )
+    await screen.findByRole("heading", { name: "Choose sources for antiburn" })
+    fireEvent.click(screen.getByRole("button", { name: "Back" }))
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Desktop could not verify your Personal workspace.",
+    )
+    expect(port.save).not.toHaveBeenCalled()
+
+    act(() => emit({ destination: personal }))
+    await waitFor(() => expect(workspaces).toHaveBeenCalledOnce())
+    workspaces.mockImplementationOnce(async () => {
+      emit({ accessUpdateAvailable: true })
+      return [personal]
+    })
+    const saved: CloudSnapshot = { ...(await port.read()), accessUpdateAvailable: false }
+    vi.mocked(port.save).mockImplementationOnce(async (draft) => {
+      if (eventOrder === "before") emit({ ...saved, draft })
+      return { ...saved, draft }
+    })
+    const next = screen.getByRole("button", { name: "Continue to folders" })
+    expect(next).toBeEnabled()
+    fireEvent.click(next)
+    await screen.findByRole("heading", { name: "Choose sources for antiburn" })
+    if (eventOrder === "after") act(() => emit(saved))
+    expect(screen.getByRole("heading", { name: "Choose sources for antiburn" })).toBeVisible()
+    expect(workspaces).toHaveBeenCalledTimes(2)
+    expect(port.save).toHaveBeenCalledExactlyOnceWith(
+      { screen: "folders", folders: [] },
+      { accountId: "synthetic-account", destinationId: personal.id },
+      false,
+      { grantId: "synthetic-grant", grantExpiresAt: 10_000 },
+    )
+    expect(onBack).not.toHaveBeenCalled()
+    expect(ongoing.enable).not.toHaveBeenCalled()
   },
 )
 
+it("leaves access upgrades to Settings for an incomplete grant", async () => {
+  const { port, emit } = cloudProjectFixture()
+  const begin = vi.spyOn(port, "begin").mockResolvedValue(await port.read())
+  emit({ accessUpdateAvailable: true, draft: { screen: "identity", folders: [] } })
+  render(
+    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+  )
+  await screen.findByRole("heading", { name: "You’re signed in to antiburn" })
+  expect(screen.queryByRole("button", { name: "Update device access" })).toBeNull()
+  expect(screen.getByRole("button", { name: "Continue to folders" })).toBeEnabled()
+
+  act(() =>
+    emit({
+      ...emptyCloudSnapshot,
+      authEnabled: true,
+      identity: null,
+      status: "signed_out",
+      accessUpdate: "waiting",
+    }),
+  )
+  expect(screen.getByRole("heading", { name: "Sign in to Antiburn" })).toBeVisible()
+  expect(screen.queryByRole("button", { name: "Cancel access update" })).toBeNull()
+  expect(screen.getByRole("status")).toHaveTextContent("open Settings to cancel")
+  expect(screen.getByRole("button", { name: "Continue locally" })).toBeEnabled()
+  act(() => emit({ accessUpdate: null }))
+  fireEvent.click(screen.getByRole("button", { name: "Sign in with GitHub" }))
+  await waitFor(() => expect(begin).toHaveBeenCalledExactlyOnceWith(undefined))
+})
+
+it("waits for a fresh workspace list before showing folder choices", async () => {
+  const { port, ongoing } = fixture({
+    draft: { screen: "identity", folders: [] },
+  })
+  const personal: CloudWorkspace = {
+    id: "synthetic-personal",
+    name: "Personal",
+    kind: "personal",
+  }
+  const team: CloudWorkspace = { id: "synthetic-team", name: "Example Team", kind: "team" }
+  let resolveWorkspaces!: (result: CloudWorkspace[]) => void
+  const response = new Promise<CloudWorkspace[]>((resolve) => {
+    resolveWorkspaces = resolve
+  })
+  const workspaces = vi.fn<NonNullable<typeof port.workspaces>>().mockResolvedValue([personal])
+  port.workspaces = workspaces
+  render(
+    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+  )
+  const next = await screen.findByRole("button", { name: "Continue to folders" })
+  await waitFor(() => expect(workspaces).toHaveBeenCalledOnce())
+
+  workspaces.mockResolvedValue([personal, team]).mockReturnValueOnce(response)
+  vi.useFakeTimers()
+  try {
+    fireEvent.click(next)
+    await act(() => vi.advanceTimersByTimeAsync(16_000))
+    expect(next).toHaveAttribute("aria-disabled", "true")
+    expect(port.save).not.toHaveBeenCalled()
+    expect(screen.queryByRole("button", { name: "Start syncing" })).not.toBeInTheDocument()
+  } finally {
+    vi.useRealTimers()
+  }
+
+  await act(async () => resolveWorkspaces([personal, team]))
+  expect(await screen.findByRole("button", { name: "Start syncing" })).toBeVisible()
+  expect(await screen.findByRole("option", { name: "Example Team" })).toBeInTheDocument()
+  expect(workspaces).toHaveBeenLastCalledWith({
+    accountId: "synthetic-account",
+    destinationId: personal.id,
+  })
+  expect(port.save).toHaveBeenCalledExactlyOnceWith(
+    { screen: "folders", folders: [] },
+    { accountId: "synthetic-account", destinationId: personal.id },
+    false,
+    { grantId: "synthetic-grant", grantExpiresAt: 10_000 },
+  )
+  expect(ongoing.enable).not.toHaveBeenCalled()
+})
+
+it("keeps the signed-in screen and retries the workspace check", async () => {
+  const { port } = fixture({ draft: { screen: "identity", folders: [] } })
+  const personal: CloudWorkspace = {
+    id: "synthetic-personal",
+    name: "Personal",
+    kind: "personal",
+  }
+  const workspaces = vi.fn<NonNullable<typeof port.workspaces>>().mockResolvedValue([personal])
+  port.workspaces = workspaces
+  render(
+    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+  )
+  const next = await screen.findByRole("button", { name: "Continue to folders" })
+  await waitFor(() => expect(workspaces).toHaveBeenCalledOnce())
+  workspaces.mockRejectedValueOnce(new Error("Could not verify Cloud workspaces."))
+  fireEvent.click(next)
+  expect(await screen.findByRole("alert")).toHaveTextContent("Try again")
+  expect(screen.getByRole("heading", { name: "You’re signed in to antiburn" })).toBeVisible()
+  expect(screen.getByRole("button", { name: "Continue locally" })).toBeEnabled()
+  expect(next).toBeEnabled()
+  expect(port.save).not.toHaveBeenCalled()
+  fireEvent.click(next)
+  expect(await screen.findByRole("button", { name: "Start syncing" })).toBeVisible()
+  expect(port.save).toHaveBeenCalledOnce()
+})
+
+it("offers sign-in instead of retrying an unauthorized workspace check", async () => {
+  const { port, emit } = fixture({ draft: { screen: "identity", folders: [] } })
+  const workspaces = vi
+    .fn<NonNullable<typeof port.workspaces>>()
+    .mockResolvedValue([{ id: "synthetic-personal", name: "Personal", kind: "personal" }])
+  port.workspaces = workspaces
+  render(
+    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+  )
+  const next = await screen.findByRole("button", { name: "Continue to folders" })
+  await waitFor(() => expect(workspaces).toHaveBeenCalledOnce())
+  workspaces.mockImplementationOnce(async () => {
+    emit({ status: "reauth_required", identity: null, destination: null })
+    throw new Error("Cloud workspace sign-in required.")
+  })
+  fireEvent.click(next)
+  expect(await screen.findByText("Sign in again to use Antiburn Cloud.")).toBeVisible()
+  expect(screen.getByRole("button", { name: "Sign in with GitHub" })).toBeEnabled()
+  expect(workspaces).toHaveBeenCalledTimes(2)
+  expect(port.save).not.toHaveBeenCalled()
+})
+
+it("ignores a workspace list from a replaced grant", async () => {
+  const { port, emit } = fixture({ draft: { screen: "identity", folders: [] }, grantId: "old" })
+  const personal: CloudWorkspace = {
+    id: "synthetic-personal",
+    name: "Personal",
+    kind: "personal",
+  }
+  const workspaces = vi.fn<NonNullable<typeof port.workspaces>>().mockResolvedValue([personal])
+  port.workspaces = workspaces
+  render(
+    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+  )
+  const next = await screen.findByRole("button", { name: "Continue to folders" })
+  await waitFor(() => expect(workspaces).toHaveBeenCalledOnce())
+
+  let resolveWorkspaces!: (result: CloudWorkspace[]) => void
+  workspaces.mockReturnValueOnce(new Promise((resolve) => (resolveWorkspaces = resolve)))
+  fireEvent.click(next)
+  await waitFor(() => expect(workspaces).toHaveBeenCalledTimes(2))
+  act(() => emit({ grantId: "replacement" }))
+  await act(async () => resolveWorkspaces([personal]))
+
+  expect(port.save).not.toHaveBeenCalled()
+  expect(next).toBeEnabled()
+  expect(screen.queryByRole("button", { name: "Start syncing" })).not.toBeInTheDocument()
+})
+
+it("does not claim syncing when capture is unavailable on the platform", async () => {
+  const { port, ongoing } = fixture({ captureEnabled: false })
+  render(
+    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+  )
+  expect(await screen.findByText("Uploads are unavailable on this device.")).toBeVisible()
+  expect(screen.getByRole("button", { name: "Start syncing" })).toBeDisabled()
+  expect(ongoing.enable).not.toHaveBeenCalled()
+})
+
 it("names unsupported capture after a fresh connection without trying to save navigation", async () => {
-  const { port, start } = fixture({
+  const { port, ongoing } = fixture({
     captureEnabled: false,
     setupError: "Desktop capture is not supported on this platform.",
     draft: { screen: "handoff", folders: [] },
   })
-  port.save = vi.fn()
+  const save = vi.spyOn(port, "save")
   const done = vi.fn()
   render(<CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={done} />)
   expect(
@@ -214,143 +357,69 @@ it("names unsupported capture after a fresh connection without trying to save na
   ).toBeVisible()
   fireEvent.click(screen.getByRole("button", { name: "Continue locally" }))
   expect(done).toHaveBeenCalledOnce()
-  expect(port.save).not.toHaveBeenCalled()
-  expect(start).not.toHaveBeenCalled()
+  expect(save).not.toHaveBeenCalled()
+  expect(ongoing.enable).not.toHaveBeenCalled()
 })
 
 it("allows local completion while configured Cloud is offline", async () => {
-  const { port } = fixture({ status: "offline", identity: null, destination: null })
+  const { port, ongoing } = fixture({ status: "offline", identity: null, destination: null })
   const done = vi.fn()
   render(<CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={done} />)
   fireEvent.click(await screen.findByRole("button", { name: "Continue locally" }))
   expect(done).toHaveBeenCalledOnce()
-  expect(port.prepareSync).not.toHaveBeenCalled()
+  expect(ongoing.enable).not.toHaveBeenCalled()
 })
 
-it("records a local choice without reporting request or upload success", async () => {
-  const { port } = fixture()
+it("records a local choice without reporting upload consent", async () => {
+  const { port, ongoing } = fixture()
   render(<CloudOnboarding port={port} onBack={vi.fn()} onComplete={vi.fn()} />)
   fireEvent.click(await screen.findByRole("button", { name: "Continue locally" }))
   expect(analytics.action).toHaveBeenCalledExactlyOnceWith("folders", "use_locally")
-  expect(port.prepareSync).not.toHaveBeenCalled()
+  expect(ongoing.enable).not.toHaveBeenCalled()
 })
 
 it("cancels only the pending browser attempt before local completion", async () => {
-  const { port } = fixture({ status: "waiting", identity: null, destination: null })
+  const { port, ongoing } = fixture({ status: "waiting", identity: null, destination: null })
   port.cancel = vi.fn(async () => ({
     ...emptyCloudSnapshot,
     authEnabled: true,
-    status: "revocation_unconfirmed" as const,
-    revocationPending: true,
+    status: "cancelled" as const,
   }))
-  port.cancelSync = vi.fn()
   const done = vi.fn()
   render(<CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={done} />)
-  fireEvent.click(await screen.findByRole("button", { name: "Continue locally" }))
+  expect(
+    await screen.findByText("Complete sign-in in your browser, then return here."),
+  ).toBeVisible()
+  expect(screen.getByRole("button", { name: "Cancel sign-in" })).toBeEnabled()
+  fireEvent.click(screen.getByRole("button", { name: "Continue locally" }))
   await waitFor(() => expect(done).toHaveBeenCalledOnce())
   expect(port.cancel).toHaveBeenCalledOnce()
-  expect(port.cancelSync).not.toHaveBeenCalled()
-  expect(port.prepareSync).not.toHaveBeenCalled()
+  expect(ongoing.setEnabled).not.toHaveBeenCalled()
+  expect(ongoing.enable).not.toHaveBeenCalled()
 })
 
-it("offers explicit OpenCode database selection and stored-content consent without upload", async () => {
-  const { port, start } = fixture({ draft: { screen: "folders", folders: [] } })
-  port.pick = vi.fn(async () => ["/Example/opencode/opencode.db"])
+it("waits for sign-in verification after the browser returns", async () => {
+  const { port } = fixture({ status: "returned", identity: null, destination: null })
   render(
     <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
   )
-  fireEvent.click(await screen.findByRole("button", { name: "Add OpenCode databases…" }))
-  await waitFor(() =>
-    expect(screen.getByText("OpenCode V2: /Example/opencode/opencode.db")).toBeVisible(),
-  )
-  expect(port.pick).toHaveBeenCalledWith("opencode_sqlite_v2")
-  const save = screen.getByRole("button", { name: "Save capture request" })
-  expect(save).toBeEnabled()
-  fireEvent.click(save)
-  expect(await screen.findByRole("heading", { name: "Capture request saved" })).toBeVisible()
-  expect(port.prepareSync).toHaveBeenCalledWith(expect.any(Array), expect.any(String), {
-    version: "native-full-content-v2",
-    accountId: "synthetic",
-    destinationId: "personal",
-    fullContent: true,
-    attachments: false,
-    selectedSources: [
-      { sourceKind: "opencode_sqlite_v2", path: "/Example/opencode/opencode.db" },
-    ],
+  expect(await screen.findByText("Approval received. Checking your sign-in…")).toBeVisible()
+  expect(screen.queryByRole("button", { name: "Sign in with GitHub" })).not.toBeInTheDocument()
+  expect(screen.getByRole("button", { name: "Continue locally" })).toBeEnabled()
+})
+
+it("shows current Desktop sync status without submitting consent on reopen", async () => {
+  const { port, ongoing, emitSync } = fixture({
+    syncEnabled: true,
+    draft: { screen: "complete", folders: [] },
   })
-  expect(start).toHaveBeenCalledOnce()
-  expect(screen.getByText("Upload unavailable")).toBeVisible()
-})
-
-const projectGroups: readonly CloudProjectGroup[] = [
-  {
-    id: "studio",
-    name: "Studio",
-    path: "/Example/Studio",
-    memberPaths: [
-      "/Example/Studio",
-      "/Example/worktrees/studio-fix",
-      "/Example/external/studio-review",
-    ],
-    sessionCount: 12,
-    worktreeCount: 2,
-  },
-  {
-    id: "website",
-    name: "Website",
-    path: "/Example/Website",
-    memberPaths: ["/Example/Website"],
-    sessionCount: 1,
-    worktreeCount: 0,
-  },
-]
-
-it("keeps one existing-style row and selection control per project group", () => {
-  const select = vi.fn()
-  render(<CloudProjectFolders groups={projectGroups} choices={{}} onSelect={select} />)
-  expect(screen.getByText("Studio")).toBeVisible()
-  expect(screen.getByText("/Example/Studio")).toBeVisible()
-  expect(screen.getByText(/12 sessions/)).toBeVisible()
-  expect(screen.getByText("2 worktrees")).toBeVisible()
-  expect(screen.getByText("1 session")).toBeVisible()
-  expect(screen.getAllByRole("switch")).toHaveLength(2)
-  for (const control of screen.getAllByRole("switch")) expect(control).toBeChecked()
-  expect(select).not.toHaveBeenCalled()
-  expect(screen.queryByText(/database|Claude source|OpenCode/i)).not.toBeInTheDocument()
-  expect(screen.getByText("/Example/Studio")).toHaveAttribute("title", projectGroups[0]!.path)
-  fireEvent.click(screen.getByRole("switch", { name: "Sync Studio: /Example/Studio" }))
-  expect(select).toHaveBeenCalledExactlyOnceWith("studio", false)
-})
-
-it("preserves an explicit group opt-out while new groups show selected without a write", () => {
-  const select = vi.fn()
-  const choices = { studio: false }
-  const { rerender } = render(
-    <CloudProjectFolders groups={[projectGroups[0]!]} choices={choices} onSelect={select} />,
+  render(
+    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
   )
-  rerender(<CloudProjectFolders groups={projectGroups} choices={choices} onSelect={select} />)
-  expect(screen.getByRole("switch", { name: /Sync Studio:/ })).not.toBeChecked()
-  expect(screen.getByRole("switch", { name: /Sync Website:/ })).toBeChecked()
-  expect(select).not.toHaveBeenCalled()
-})
-
-it("does not create child controls when worktrees or recorded CWD members change", () => {
-  const select = vi.fn()
-  const { rerender } = render(
-    <CloudProjectFolders groups={projectGroups} choices={{}} onSelect={select} />,
-  )
-  const updated = projectGroups.map((project) =>
-    project.id === "studio"
-      ? {
-          ...project,
-          memberPaths: [...project.memberPaths, "/Example/new-cwd"],
-          sessionCount: 13,
-        }
-      : project,
-  )
-  rerender(<CloudProjectFolders groups={updated} choices={{}} onSelect={select} />)
-  expect(screen.getAllByRole("switch")).toHaveLength(2)
-  expect(screen.getByText("13 sessions")).toBeVisible()
-  expect(screen.getByText("/Example/Studio")).toHaveAttribute("title", updated[0]!.path)
-  expect(select).not.toHaveBeenCalled()
+  await waitFor(() => expect(screen.getByRole("button", { name: "Done" })).toBeEnabled())
+  act(() => emitSync(ongoingStatus({ status: "syncing", queuedCount: 2 })))
+  expect(screen.getByRole("heading", { name: "Syncing your sessions" })).toBeVisible()
+  expect(screen.getByRole("button", { name: "Done" })).toBeEnabled()
+  expect(ongoing.enable).not.toHaveBeenCalled()
+  expect(ongoing.setProject).not.toHaveBeenCalled()
 })

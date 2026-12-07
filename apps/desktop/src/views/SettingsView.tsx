@@ -86,7 +86,7 @@ export function SettingsView() {
   const [targetFocus] = useState(() => new SettingsTargetFocus())
   const paneRenderers: Record<SettingsPane, () => ReactNode> = {
     general: () => <GeneralPane {...controller} />,
-    cli: () => <CliSection />,
+    cli: () => <CliSection showDebugSkill={info?.debugSkillSupported === true} />,
     agents: () => (
       <Pane
         title="Agents"
@@ -100,7 +100,7 @@ export function SettingsView() {
         title="Sessions"
         description="Where antiburn looks for sessions, how far back it reads, and how long it keeps data."
       >
-        <SessionsStepSettings />
+        <SessionsStepSettings sharedCloudSession={session.cloudFolders} />
       </Pane>
     ),
     checks: () => (

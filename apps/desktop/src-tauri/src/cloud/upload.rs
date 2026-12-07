@@ -2,13 +2,18 @@
 //! Signed upload locations exist only for one request and never enter storage,
 //! renderer state, tracing, or errors.
 
-use super::{auth, engine::Engine};
+use super::{auth, engine::RequestAuthority};
+use crate::store::cloud_capture::SourceKind;
 use antiburn_cloud_capture::{
-    CaptureIdentity, CaptureManifest, Chunk, ChunkKey, ServerStatus, Transport, TransportError,
-    UploadPlan,
+    CaptureIdentity, CaptureManifest, Chunk, ChunkKey, Error as CaptureError, Limits, ServerStatus,
+    Transport, TransportError, UploadPlan,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{collections::BTreeMap, io::Read, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Read,
+    time::Duration,
+};
 
 const MAX_API_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -22,20 +27,33 @@ pub(super) enum Route {
     Parts,
     Finalize,
     Renew,
+    Cancel,
 }
 
 impl Route {
     fn path(self, capture: &str) -> String {
         match self {
-            Self::Capabilities => "/v1/desktop/captures/capabilities".into(),
-            Self::Reserve => "/v1/desktop/captures/reserve".into(),
-            Self::Manifest => format!("/v1/desktop/captures/{capture}/manifest"),
-            Self::Status => format!("/v1/desktop/captures/{capture}/status"),
-            Self::Parts => format!("/v1/desktop/captures/{capture}/parts"),
-            Self::Finalize => format!("/v1/desktop/captures/{capture}/finalize"),
-            Self::Renew => format!("/v1/desktop/captures/{capture}/renew"),
+            Self::Capabilities => "/v1/captures/capabilities".into(),
+            Self::Reserve => "/v1/captures".into(),
+            Self::Manifest => format!("/v1/captures/{capture}/manifest"),
+            Self::Status => format!("/v1/captures/{capture}"),
+            Self::Parts => format!("/v1/captures/{capture}/part-urls"),
+            Self::Finalize => format!("/v1/captures/{capture}/finalize"),
+            Self::Renew => format!("/v1/captures/{capture}/renew-lease"),
+            Self::Cancel => format!("/v1/captures/{capture}/cancel"),
         }
     }
+}
+
+/// Build the exact status target for the frozen plan, both to poll and to
+/// check the finalization response. Never use a response URL to send a request.
+fn status_target(capture: &str, plan: &str, manifest: &str) -> String {
+    let path = Route::Status.path(capture);
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("plan_id", plan)
+        .append_pair("manifest_sha256", manifest)
+        .finish();
+    format!("{path}?{query}")
 }
 
 /// A bounded response without request URLs, headers, or credentials.
@@ -54,17 +72,14 @@ pub(super) fn api_request(
     route: Route,
     body: &impl Serialize,
 ) -> Result<ApiResponse, TransportError> {
-    if !super::capture::valid_request_id(&identity.capture_id) {
+    if !super::capture::valid_capture_id(&identity.capture_id) {
         return Err(TransportError::Rejected);
     }
-    let mut url = url::Url::parse(&config.resource)
-        .and_then(|origin| origin.join(&route.path(&identity.capture_id)))
-        .map_err(|_| TransportError::Rejected)?;
     let bytes = serde_json::to_vec(body).map_err(|_| TransportError::Rejected)?;
     if bytes.len() as u64 > MAX_API_BYTES {
         return Err(TransportError::Rejected);
     }
-    if matches!(route, Route::Status) {
+    let target = if matches!(route, Route::Status) {
         let context: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|_| TransportError::Rejected)?;
         let plan = context["plan_id"]
@@ -73,10 +88,13 @@ pub(super) fn api_request(
         let manifest = context["manifest_sha256"]
             .as_str()
             .ok_or(TransportError::Rejected)?;
-        url.query_pairs_mut()
-            .append_pair("plan_id", plan)
-            .append_pair("manifest_sha256", manifest);
-    }
+        status_target(&identity.capture_id, plan, manifest)
+    } else {
+        route.path(&identity.capture_id)
+    };
+    let url = url::Url::parse(&config.resource)
+        .and_then(|origin| origin.join(&target))
+        .map_err(|_| TransportError::Rejected)?;
     let client = auth::client(&url).map_err(|_| TransportError::Offline)?;
     let request = if matches!(route, Route::Status | Route::Capabilities) {
         client.get(url)
@@ -97,12 +115,14 @@ pub(super) fn api_request(
         .and_then(|value| value.to_str().ok())
         .and_then(retry_delay);
     let mut body = Vec::new();
-    response
-        .take(MAX_API_BYTES + 1)
-        .read_to_end(&mut body)
-        .map_err(|_| TransportError::Offline)?;
-    if body.len() as u64 > MAX_API_BYTES {
-        return Err(TransportError::Rejected);
+    if !matches!(status, 401 | 403) {
+        response
+            .take(MAX_API_BYTES + 1)
+            .read_to_end(&mut body)
+            .map_err(|_| TransportError::Offline)?;
+        if body.len() as u64 > MAX_API_BYTES {
+            return Err(TransportError::Rejected);
+        }
     }
     Ok(ApiResponse {
         status,
@@ -132,6 +152,7 @@ pub(super) enum Failure {
     Backpressure,
     Offline,
     Unauthorized,
+    RouteDenied,
     Conflict,
     SourceSuppressed,
     Unavailable,
@@ -141,7 +162,6 @@ pub(super) enum Failure {
 /// Verified upload bounds. Missing or disabled service support never selects a
 /// local default. The profile leaves room for both native companion and metadata.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Capabilities {
     enabled: bool,
     max_expanded_bytes: u64,
@@ -149,28 +169,50 @@ pub(super) struct Capabilities {
     source_formats: Vec<String>,
 }
 
+/// Validated service bounds and exact format names.
+pub(super) struct UploadCapabilities {
+    pub limits: Limits,
+    formats: BTreeSet<String>,
+}
+
+impl UploadCapabilities {
+    /// An advertised format must match a local exporter exactly.
+    pub(super) fn supports(&self, kind: SourceKind) -> bool {
+        self.formats.contains(kind.upload_names().1)
+    }
+}
+
 impl Capabilities {
     /// Keep capture below the current service bound without clipping source.
-    pub(super) fn limits(&self) -> Result<antiburn_cloud_capture::Limits, Failure> {
+    pub(super) fn validate(self) -> Result<UploadCapabilities, Failure> {
         use antiburn_cloud_capture::{CHUNK_BYTES, METADATA_BYTES};
-        let formats = self
-            .source_formats
-            .iter()
-            .map(String::as_str)
-            .collect::<std::collections::BTreeSet<_>>();
+        let format_count = self.source_formats.len();
+        let formats = self.source_formats.into_iter().collect::<BTreeSet<_>>();
         if !self.enabled
             || self.max_expanded_bytes > 1024 * 1024 * 1024
             || self.max_expanded_bytes <= 2 * METADATA_BYTES
             || self.chunk_expanded_bytes != CHUNK_BYTES
-            || formats.len() != self.source_formats.len()
-            || formats != std::collections::BTreeSet::from(["ClaudeJsonl", "OpenCodeSqliteV2"])
+            || formats.len() != format_count
+            || ![
+                SourceKind::ClaudeJsonl,
+                SourceKind::OpenCodeSqliteV2,
+                SourceKind::CodexJsonl,
+                SourceKind::PiJsonl,
+                SourceKind::CursorIdeComposer,
+                SourceKind::CursorCliAgentJsonl,
+            ]
+            .iter()
+            .any(|kind| formats.contains(kind.upload_names().1))
         {
             return Err(Failure::Unavailable);
         }
-        Ok(antiburn_cloud_capture::Limits {
-            source_bytes: (self.max_expanded_bytes - 2 * METADATA_BYTES).min(128 * 1024 * 1024),
-            capture_bytes: self.max_expanded_bytes,
-            ..antiburn_cloud_capture::Limits::default()
+        Ok(UploadCapabilities {
+            limits: Limits {
+                source_bytes: (self.max_expanded_bytes - 2 * METADATA_BYTES).min(128 * 1024 * 1024),
+                capture_bytes: self.max_expanded_bytes,
+                ..Limits::default()
+            },
+            formats,
         })
     }
 }
@@ -184,26 +226,28 @@ pub(super) struct CapabilityFailure {
 
 /// Keep server backoff with capability failures before any capture job exists.
 pub(super) fn capabilities(
-    engine: &mut Engine,
+    engine: &mut impl RequestAuthority,
     account: &str,
-    destination: &str,
+    destination: (&str, Option<&str>),
     account_current: &dyn Fn() -> bool,
     current: &dyn Fn() -> bool,
-) -> Result<antiburn_cloud_capture::Limits, CapabilityFailure> {
+) -> Result<UploadCapabilities, CapabilityFailure> {
     let identity = CaptureIdentity {
         capture_id: "capabilities".into(),
         account_id: account.into(),
-        destination_id: destination.into(),
+        destination_id: destination.0.into(),
         source_id: "capabilities".into(),
     };
     let origin = engine
-        .resource_origin()
+        .with_engine(|engine| engine.resource_origin().map(str::to_owned))
+        .ok()
+        .flatten()
         .ok_or(CapabilityFailure {
             failure: Failure::Unavailable,
             retry_after: None,
-        })?
-        .to_owned();
-    let mut transport = HttpTransport::new(engine, account_current, current, &origin, None);
+        })?;
+    let mut transport = HttpTransport::new(engine, account_current, current, &origin, None)
+        .with_membership_generation(destination.1);
     let response = transport
         .request(&identity, Route::Capabilities, &())
         .map_err(|_| CapabilityFailure {
@@ -214,7 +258,7 @@ pub(super) fn capabilities(
         failure: transport.failure.unwrap_or(Failure::Rejected),
         retry_after: transport.retry_after,
     })?;
-    value.limits().map_err(|failure| CapabilityFailure {
+    value.validate().map_err(|failure| CapabilityFailure {
         failure,
         retry_after: None,
     })
@@ -230,11 +274,7 @@ pub(super) struct Source {
 impl Source {
     /// Select exact public provider names, not an installed producer version.
     pub(super) fn from_candidate(candidate: &antiburn_cloud_capture::Candidate) -> Self {
-        use antiburn_cloud_capture::CaptureSourceKind;
-        let (agent, source_format) = match candidate.source_kind() {
-            CaptureSourceKind::ClaudeJsonl => ("claude-code", "ClaudeJsonl"),
-            CaptureSourceKind::OpenCodeSqliteV2 => ("opencode", "OpenCodeSqliteV2"),
-        };
+        let (agent, source_format) = SourceKind::from(candidate.source_kind()).upload_names();
         Self {
             agent,
             source_format,
@@ -243,24 +283,31 @@ impl Source {
     }
 }
 
-/// A short-lived adapter borrows account authority for one capture or resume step.
-/// A single controller admission slot bounds API calls and part uploads globally.
-pub(super) struct HttpTransport<'a> {
-    engine: &'a mut Engine,
+/// A short-lived adapter uses account authority for one capture or resume step.
+/// One sync worker bounds API calls and part uploads.
+pub(super) struct HttpTransport<'a, A> {
+    engine: &'a mut A,
     account_current: &'a dyn Fn() -> bool,
     current: &'a dyn Fn() -> bool,
     source: Option<Source>,
     resource_origin: String,
+    membership_generation: Option<String>,
+    expected_file_generation: Option<&'a str>,
+    source_authority: Option<&'a dyn Fn() -> bool>,
+    codex_state: Option<&'a dyn Fn() -> Result<(), CaptureError>>,
+    pub(super) codex_failure: Option<CaptureError>,
     pub failure: Option<Failure>,
     pub retry_after: Option<Duration>,
+    /// Status and renewal both refused the exact frozen binding with a conflict.
+    pub status_renewal_conflict: bool,
 }
 
-impl<'a> HttpTransport<'a> {
-    /// Borrow the engine without copying or exposing its private access proof.
+impl<'a, A: RequestAuthority> HttpTransport<'a, A> {
+    /// Use the engine without exposing its private access proof.
     /// `account_current` excludes content pause. `current` checks both account
     /// and content-policy generations before service or object-storage work.
     pub(super) fn new(
-        engine: &'a mut Engine,
+        engine: &'a mut A,
         account_current: &'a dyn Fn() -> bool,
         current: &'a dyn Fn() -> bool,
         resource_origin: &str,
@@ -272,9 +319,60 @@ impl<'a> HttpTransport<'a> {
             current,
             source,
             resource_origin: resource_origin.into(),
+            membership_generation: None,
+            expected_file_generation: None,
+            source_authority: None,
+            codex_state: None,
+            codex_failure: None,
             failure: None,
             retry_after: None,
+            status_renewal_conflict: false,
         }
+    }
+
+    /// Pin the Team membership from the saved job or explicit folder approval.
+    pub(super) fn with_membership_generation(mut self, generation: Option<&str>) -> Self {
+        self.membership_generation = generation.map(str::to_owned);
+        self
+    }
+
+    /// Bind the local job observation to the file handles the spool pins.
+    pub(super) fn with_expected_file_generation(mut self, observation: &'a str) -> Self {
+        self.expected_file_generation = observation
+            .starts_with(antiburn_cloud_capture::FILE_GENERATION_PREFIX)
+            .then_some(observation);
+        self
+    }
+
+    /// Recheck a live repository rule before reading content, sending a PUT, or finalizing.
+    pub(super) fn with_source_authority(mut self, check: &'a dyn Fn() -> bool) -> Self {
+        self.source_authority = Some(check);
+        self
+    }
+
+    /// Check mutable Codex state before requests that create or publish a capture.
+    pub(super) fn with_codex_state(
+        mut self,
+        check: &'a dyn Fn() -> Result<(), CaptureError>,
+    ) -> Self {
+        self.codex_state = Some(check);
+        self
+    }
+
+    /// Keep a local pause or policy change separate from loss of account access.
+    fn check_current_authority(&self) -> Result<(), TransportError> {
+        if !(self.account_current)()
+            || !self
+                .engine
+                .with_engine(|engine| engine.session().is_some())
+                .unwrap_or(false)
+        {
+            return Err(TransportError::Unauthorized);
+        }
+        if !(self.current)() {
+            return Err(TransportError::Rejected);
+        }
+        Ok(())
     }
 
     fn request(
@@ -283,13 +381,32 @@ impl<'a> HttpTransport<'a> {
         route: Route,
         body: &impl Serialize,
     ) -> Result<ApiResponse, TransportError> {
+        if matches!(route, Route::Finalize)
+            && let Err(error) = self.check_source_authority()
+        {
+            self.failure = Some(if error == TransportError::Unauthorized {
+                Failure::Unauthorized
+            } else {
+                Failure::Rejected
+            });
+            return Err(error);
+        }
+        let codex_state = if matches!(
+            route,
+            Route::Reserve | Route::Finalize | Route::Manifest | Route::Parts
+        ) {
+            self.codex_state
+        } else {
+            None
+        };
+        let codex_failure = &mut self.codex_failure;
         match self.engine.capture_request(
             identity,
-            &self.resource_origin,
+            (&self.resource_origin, self.membership_generation.as_deref()),
             route,
             body,
-            self.account_current,
-            self.current,
+            (self.account_current, self.current),
+            || check_codex_state(codex_state, codex_failure),
         ) {
             Ok(response) => {
                 self.retry_after = response.retry_after;
@@ -298,7 +415,8 @@ impl<'a> HttpTransport<'a> {
                         self.failure = None;
                         return Ok(response);
                     }
-                    401 | 403 => (Failure::Unauthorized, TransportError::Unauthorized),
+                    401 => (Failure::Unauthorized, TransportError::Unauthorized),
+                    403 => (Failure::RouteDenied, TransportError::Rejected),
                     409 if matches!(route, Route::Reserve) && source_suppressed(&response.body) => {
                         (Failure::SourceSuppressed, TransportError::Conflict)
                     }
@@ -363,7 +481,9 @@ impl<'a> HttpTransport<'a> {
         match self.request(identity, route, body) {
             Err(_) if self.failure == Some(Failure::Conflict) => {
                 tracing::info!(event = "cloud_capture_renewal_started", route = ?route);
-                if let Err(error) = self.renew(identity, binding) {
+                if let Err(error) = self.request_no_content(identity, Route::Renew, binding) {
+                    self.status_renewal_conflict =
+                        matches!(route, Route::Status) && self.failure == Some(Failure::Conflict);
                     tracing::warn!(
                         event = "cloud_capture_renewal_failed",
                         route = ?route,
@@ -378,13 +498,33 @@ impl<'a> HttpTransport<'a> {
         }
     }
 
-    /// Renew only the given reservation and immutable registered plan.
-    fn renew(
+    /// Cancel only an empty preparation under its exact saved reservation.
+    /// The caller saves intent before this call and checks current authority
+    /// again before releasing the local entry. A conflict does not renew or
+    /// confirm the cancellation.
+    pub(super) fn cancel_preparation(
         &mut self,
         identity: &CaptureIdentity,
+        reservation_id: &str,
+    ) -> Result<(), TransportError> {
+        self.request_no_content(
+            identity,
+            Route::Cancel,
+            &serde_json::json!({
+                "reservation_id": reservation_id,
+                "manifest_sha256": null,
+                "plan_id": null,
+            }),
+        )
+    }
+
+    fn request_no_content(
+        &mut self,
+        identity: &CaptureIdentity,
+        route: Route,
         binding: &impl Serialize,
     ) -> Result<(), TransportError> {
-        let response = self.request(identity, Route::Renew, binding)?;
+        let response = self.request(identity, route, binding)?;
         if response.status != 204 || !response.body.is_empty() {
             self.failure = Some(Failure::Rejected);
             return Err(TransportError::Rejected);
@@ -402,6 +542,40 @@ impl<'a> HttpTransport<'a> {
             TransportError::Rejected
         })
     }
+
+    /// Replay only the saved finalization. Do not try to renew from this path.
+    pub(super) fn replay_saved_finalization(
+        &mut self,
+        reservation: &str,
+        manifest: &CaptureManifest,
+        plan: &UploadPlan,
+    ) -> Result<(), TransportError> {
+        let binding = Context::new(reservation, plan);
+        let response = self.request(&manifest.identity, Route::Finalize, &binding)?;
+        self.check_finalization_response(&response, &manifest.identity.capture_id, &binding)
+    }
+
+    fn check_finalization_response(
+        &mut self,
+        response: &ApiResponse,
+        capture: &str,
+        binding: &Context<'_>,
+    ) -> Result<(), TransportError> {
+        #[derive(Deserialize)]
+        struct Finalization {
+            status_url: String,
+        }
+
+        if response.status == 202
+            && let Ok(finalization) = serde_json::from_slice::<Finalization>(&response.body)
+            && finalization.status_url
+                == status_target(capture, binding.plan_id, binding.manifest_sha256)
+        {
+            return Ok(());
+        }
+        self.failure = Some(Failure::Rejected);
+        Err(TransportError::Rejected)
+    }
 }
 
 /// Only the closed capacity refusal proves that reserve created no reservation.
@@ -412,13 +586,12 @@ fn capacity_refused(body: &[u8]) -> bool {
 /// Check only a closed API error, not message text from a server or proxy.
 fn api_error_is(body: &[u8], code: &str, retryable: bool) -> bool {
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
     struct ApiError {
         code: String,
         retryable: bool,
         #[serde(rename = "message")]
         _message: String,
-        #[serde(rename = "requestId")]
+        #[serde(rename = "request_id")]
         _request_id: String,
     }
     serde_json::from_slice::<ApiError>(body)
@@ -448,7 +621,6 @@ impl<'a> Context<'a> {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Part {
     url: String,
     headers: BTreeMap<String, String>,
@@ -544,7 +716,36 @@ fn signed_request(
     Ok((url, headers))
 }
 
-impl Transport for HttpTransport<'_> {
+fn check_codex_state(
+    check: Option<&dyn Fn() -> Result<(), CaptureError>>,
+    failure: &mut Option<CaptureError>,
+) -> Result<(), TransportError> {
+    if let Some(check) = check
+        && let Err(error) = check()
+    {
+        *failure = Some(error);
+        return Err(TransportError::Rejected);
+    }
+    Ok(())
+}
+
+impl<A: RequestAuthority> Transport for HttpTransport<'_, A> {
+    fn check_source_authority(&self) -> Result<(), TransportError> {
+        self.check_current_authority()?;
+        if let Some(check) = self.source_authority {
+            let allowed = check();
+            self.check_current_authority()?;
+            if !allowed {
+                return Err(TransportError::Rejected);
+            }
+        }
+        Ok(())
+    }
+
+    fn expected_file_generation(&self) -> Option<&str> {
+        self.expected_file_generation
+    }
+
     fn reserve(
         &mut self,
         identity: &CaptureIdentity,
@@ -557,9 +758,9 @@ impl Transport for HttpTransport<'_> {
             "agent": source.agent,
             "source_format": source.source_format,
             "native_session_id": source.native_session_id,
+            "membership_generation": self.membership_generation,
         });
         #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
         struct Reservation {
             reservation_id: String,
         }
@@ -619,6 +820,7 @@ impl Transport for HttpTransport<'_> {
         )?;
         let part: Part = self.decode(response)?;
         let (url, headers) = signed_request(part, chunk)?;
+        self.check_source_authority()?;
         let mut bytes = Vec::with_capacity(chunk.compressed_bytes as usize);
         body.take(chunk.compressed_bytes + 1)
             .read_to_end(&mut bytes)
@@ -626,20 +828,17 @@ impl Transport for HttpTransport<'_> {
         if bytes.len() as u64 != chunk.compressed_bytes {
             return Err(TransportError::Rejected);
         }
-        if !(self.current)() || self.engine.session().is_none() {
-            return Err(TransportError::Unauthorized);
-        }
         // This client has no default bearer or cookie storage.
-        let response = auth::client(&url)
+        let request = auth::client(&url)
             .map_err(|_| TransportError::Rejected)?
             .put(url)
             .headers(headers)
-            .body(bytes)
-            .send()
-            .map_err(|_| TransportError::Offline)?;
-        if !(self.current)() {
-            return Err(TransportError::Unauthorized);
-        }
+            .body(bytes);
+        self.check_source_authority()?;
+        check_codex_state(self.codex_state, &mut self.codex_failure)?;
+        self.check_current_authority()?;
+        let response = request.send().map_err(|_| TransportError::Offline)?;
+        self.check_current_authority()?;
         if response.status().is_success() {
             Ok(())
         } else {
@@ -656,10 +855,6 @@ impl Transport for HttpTransport<'_> {
         let binding = Context::new(reservation_id, plan);
         let response =
             self.request_with_renewal(&manifest.identity, Route::Finalize, &binding, &binding)?;
-        if response.status == 202 {
-            Ok(())
-        } else {
-            Err(TransportError::Rejected)
-        }
+        self.check_finalization_response(&response, &manifest.identity.capture_id, &binding)
     }
 }

@@ -1,12 +1,14 @@
-import { useState, useSyncExternalStore } from "react"
+import { useMemo, useState, useSyncExternalStore } from "react"
 import { CloudOnboarding } from "./CloudOnboarding"
+import { CloudSession } from "./CloudSession"
 import appIcon from "../assets/app-icon.png"
 import { renderAgentIcon } from "../lib/agentIcon"
+import { openSettingsWindow } from "../lib/ipc"
 import "./onboarding.css"
 
 type OnboardingStep =
   "welcome" | "sessions" | "limits" | "hud" | "checks" | "cloud" | "cloudUnavailable"
-/** Host-owned local progress and visibility. Only desktop build info can expose Cloud steps. */
+/** Host-owned local progress, visibility, and access to Cloud setup. */
 export interface OnboardingViewProps {
   step: OnboardingStep
   onStepChange: (step: OnboardingStep) => void
@@ -16,7 +18,7 @@ export interface OnboardingViewProps {
   hudSupported?: boolean
   hudVariant?: "notch" | "floating" | "unsupported"
   visible?: boolean
-  /** Desktop AppInfo.cloudEnabled only. Service availability must not hide this flow. */
+  /** Desktop build capability for Sync setup. */
   cloudEnabled?: boolean
 }
 
@@ -51,9 +53,9 @@ const slides = {
     duration: 4000,
   },
   cloud: {
-    title: "Set up Antiburn Cloud",
+    title: "Sync all your sessions",
     body: "Connect in your browser and choose project folders. Confirm full-content sync to upload existing and new sessions.",
-    support: "antiburn cloud is optional. You can keep using Antiburn locally.",
+    support: "Syncing is optional. You can keep using Antiburn locally.",
     times: [700, 1100, 1600, 2200, 2900],
     duration: 4200,
   },
@@ -302,7 +304,7 @@ function Demo({
         onError={channel.fail}
       />
       {status === "error" && (
-        <p className="onboarding-demo-error" role="status">
+        <p className="onboarding-demo-error text-system-red-text" role="status">
           The example could not load. You can continue.
         </p>
       )}
@@ -322,6 +324,11 @@ export function OnboardingView({
   visible = true,
   cloudEnabled = false,
 }: OnboardingViewProps) {
+  // Fast Refresh reruns this factory when the controller changes.
+  const cloudSession = useMemo(
+    () => new CloudSession(undefined, { analytics: true, projectMode: "onboarding" }),
+    [],
+  )
   const step =
     !cloudEnabled && (requestedStep === "cloud" || requestedStep === "cloudUnavailable")
       ? "checks"
@@ -329,8 +336,10 @@ export function OnboardingView({
   if (step === "cloudUnavailable")
     return (
       <CloudOnboarding
+        session={cloudSession}
         onBack={() => onStepChange("cloud")}
         onComplete={onComplete}
+        onOpenSettings={openSettingsWindow}
         busy={busy}
         error={error}
         visible={visible}
@@ -416,7 +425,11 @@ export function OnboardingView({
           )}
         </div>
         <div className="onboarding-actions">
-          {error && <span role="alert">{error}</span>}
+          {error && (
+            <span className="text-system-red-text" role="alert">
+              {error}
+            </span>
+          )}
           {step === "cloud" ? (
             <button className="onboarding-secondary" disabled={busy} onClick={onComplete}>
               Use locally for now
@@ -434,7 +447,7 @@ export function OnboardingView({
               {step === "welcome"
                 ? "Get started"
                 : step === "cloud"
-                  ? "Set up Cloud"
+                  ? "Set up Sync"
                   : step === "checks" && !cloudEnabled
                     ? "Done"
                     : "Continue"}

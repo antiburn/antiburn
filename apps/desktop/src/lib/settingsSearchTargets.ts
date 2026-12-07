@@ -27,11 +27,12 @@ export const SETTINGS_SEARCH_TARGETS = {
   startAtLogin: { pane: "general", label: "Start at login", aliases: ["startup", "launch"] },
   cloudUpload: {
     pane: "sessions",
-    label: "Upload sessions",
-    aliases: ["Antiburn Cloud", "cloud upload"],
+    label: "Upload sessions to Antiburn Cloud",
+    aliases: ["Upload sessions", "Antiburn Cloud", "cloud upload"],
     feature: "cloud",
   },
   cloudFolders: {
+    legacy: true,
     pane: "sessions",
     label: "Cloud folders",
     aliases: ["Cloud sources", "capture consent", "full-content capture"],
@@ -60,22 +61,26 @@ export const SETTINGS_SEARCH_TARGETS = {
       "extensions",
     ],
   },
-  sourceRemoteHosts: {
-    pane: "sessions",
-    label: "Remote hosts",
-    aliases: ["ssh", "remote sessions", "other computers"],
-  },
-  sourceAutomaticSync: {
-    pane: "sessions",
-    label: "Sync frequency",
-    aliases: ["automatic sync", "remote schedule", "sync interval"],
-  },
   sourceFolders: {
+    legacy: true,
     pane: "sessions",
     label: "Scan folders",
     aliases: ["directories", "folder access", "paths"],
   },
+  sessionFolders: {
+    pane: "sessions",
+    label: "Session folders",
+    aliases: [
+      "Cloud folders",
+      "Cloud sources",
+      "scan folders",
+      "repositories",
+      "projects",
+      "folder access",
+    ],
+  },
   sourceRepositories: {
+    legacy: true,
     pane: "sessions",
     label: "Repositories",
     aliases: ["projects", "repo", "enabled repositories"],
@@ -84,11 +89,6 @@ export const SETTINGS_SEARCH_TARGETS = {
     pane: "sessions",
     label: "Include folders without Git",
     aliases: ["non-repo folders", "missing sessions", "not a repository"],
-  },
-  historicalScan: {
-    pane: "sessions",
-    label: "Older sessions",
-    aliases: ["historical scan", "history", "import", "rescan"],
   },
   recentDays: {
     pane: "sessions",
@@ -102,8 +102,15 @@ export const SETTINGS_SEARCH_TARGETS = {
   },
   retention: {
     pane: "sessions",
-    label: "Keep session data",
-    aliases: ["retention", "storage", "history"],
+    label: "Session retention",
+    aliases: [
+      "retention",
+      "storage",
+      "history",
+      "keep session data",
+      "older sessions",
+      "historical scan",
+    ],
   },
   sessionsOverDepthCheck: {
     pane: "checks",
@@ -365,6 +372,7 @@ export const SETTINGS_SEARCH_TARGETS = {
     aliases: readonly string[]
     platform?: "macos"
     feature?: "cloud"
+    legacy?: true
     platformLabels?: Partial<Record<Platform, string>>
   }
 >

@@ -13,6 +13,7 @@ mod admission_tests {
             title: None,
             title_source: None,
             cwd: Some("/synthetic".into()),
+            recorded_cwd: Some(String::new()),
             surface: "cli".into(),
             updated_at_epoch: Some(1000),
             activity_cursor: "opencode-admission-v1:database-one:revision-one".into(),
@@ -103,8 +104,20 @@ mod admission_tests {
                 .complete_source_fingerprint(&current, "duplicate-strict", 2000)
                 .unwrap()
         );
+        let due = store
+            .evidence(&record.key)
+            .unwrap()
+            .unwrap()
+            .next_attempt_at_epoch
+            .unwrap();
+        assert!(
+            store
+                .claim_next_evidence(&["opencode"], due - 1, 60)
+                .unwrap()
+                .is_none()
+        );
         let next = store
-            .claim_next_evidence(&["opencode"], 2000, 60)
+            .claim_next_evidence(&["opencode"], due, 60)
             .unwrap()
             .unwrap();
         assert!(next.source_generation > claim.source_generation);
@@ -266,31 +279,22 @@ pub(super) fn upsert_sessions_locked(
     connection: &mut Connection,
     records: &[SessionRecord],
     evidence_agents: &[&str],
+    source_confirmed: bool,
 ) -> Result<SessionUpsertResult> {
     let tx = connection.transaction()?;
     let mut incarnations = Vec::with_capacity(records.len());
+    let now = crate::retention::unix_now();
     for record in records {
-        let source_returned = tx.query_row(
-            "SELECT EXISTS (
-                 SELECT 1 FROM session_evidence
-                  WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3
-                    AND status = 'failed' AND last_error = 'source-missing'
-             )",
-            params![
-                record.key.environment_key,
-                record.key.agent,
-                record.key.session_id
-            ],
-            |row| row.get::<_, i64>(0),
-        )? != 0;
         let upserted = upsert_session_in(&tx, record)?;
         let generation_increased = upserted
             .previous_generation
             .is_none_or(|previous| upserted.source_generation > previous);
-        let evidence_marked_pending = evidence_agents.contains(&record.key.agent.as_str())
-            && (generation_increased || upserted.activity_cursor_changed || source_returned);
-        if evidence_marked_pending {
-            mark_evidence_pending_in(&tx, &record.key)?;
+        if evidence_agents.contains(&record.key.agent.as_str())
+            && (generation_increased
+                || upserted.activity_cursor_changed
+                || (source_confirmed && evidence_source_missing_in(&tx, &record.key)?))
+        {
+            enroll_evidence_after_source_update_in(&tx, &record.key, now, source_confirmed)?;
         }
         incarnations.push((record.key.clone(), upserted.incarnation));
     }
@@ -354,12 +358,13 @@ fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<
              title, title_source, cwd, surface, updated_at_epoch,
              activity_cursor, activity_source, subagent_count,
              first_seen_at, last_seen_at, source_fingerprint, source_generation,
-               incarnation, admission_revision, strict_fingerprint_pending, fingerprint_source_path, source_format)
+               incarnation, admission_revision, strict_fingerprint_pending, fingerprint_source_path,
+               source_format, recorded_cwd)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7,
                  CASE WHEN ?7 IS NOT NULL THEN ?8 ELSE NULL END,
                  ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15, ?16,
                  CASE WHEN ?16 IS NOT NULL THEN 1 ELSE 0 END,
-                   ?17, ?18, CASE WHEN ?18 IS NOT NULL THEN 1 ELSE 0 END, ?19, ?20)
+                   ?17, ?18, CASE WHEN ?18 IS NOT NULL THEN 1 ELSE 0 END, ?19, ?20, ?21)
          ON CONFLICT(environment_key, agent, session_id) DO UPDATE SET
              source_kind = excluded.source_kind,
               source_label = excluded.source_label,
@@ -372,6 +377,7 @@ fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<
                  ELSE NULL
              END,
              cwd = COALESCE(excluded.cwd, session.cwd),
+             recorded_cwd = COALESCE(excluded.recorded_cwd, session.recorded_cwd),
              surface = excluded.surface,
              updated_at_epoch = CASE
                  WHEN session.activity_source = 'event'
@@ -471,6 +477,7 @@ fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<
             admission_revision,
             source_path,
             source_format,
+            record.recorded_cwd,
         ],
     )?;
 
@@ -554,6 +561,63 @@ pub(super) fn replace_relations_in(
     Ok(())
 }
 
+pub(super) fn evidence_source_missing_in(
+    connection: &Connection,
+    key: &SessionKey,
+) -> Result<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM session_evidence
+              WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3
+                AND status = 'failed' AND last_error = ?4
+         )",
+        params![
+            key.environment_key,
+            key.agent,
+            key.session_id,
+            crate::insights_worker::EVIDENCE_ERROR_SOURCE_MISSING,
+        ],
+        |row| row.get(0),
+    )?)
+}
+
+pub(super) fn enroll_evidence_after_source_update_in(
+    connection: &Connection,
+    key: &SessionKey,
+    now: i64,
+    source_confirmed: bool,
+) -> Result<()> {
+    use crate::insights_worker::{
+        BACKOFF_BASE_SECS, EVIDENCE_ERROR_SOURCE_CHANGED, EVIDENCE_ERROR_SOURCE_MISSING,
+    };
+    connection.execute(
+        "INSERT INTO session_evidence (environment_key, agent, session_id)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(environment_key, agent, session_id) DO UPDATE SET
+             status = 'pending',
+             last_error = CASE
+                 WHEN status = 'processing' OR last_error = ?4 THEN ?4 ELSE NULL END,
+             next_attempt_at_epoch = CASE
+                 WHEN status = 'processing' THEN ?5
+                 WHEN last_error = ?4 THEN next_attempt_at_epoch ELSE NULL END,
+             retry_count = CASE WHEN last_error = ?4 THEN retry_count ELSE 0 END,
+             claimed_at_epoch = NULL,
+             lease_expires_at_epoch = NULL
+         WHERE ?6 OR status <> 'failed' OR last_error IS NOT ?7",
+        params![
+            key.environment_key,
+            key.agent,
+            key.session_id,
+            EVIDENCE_ERROR_SOURCE_CHANGED,
+            now.saturating_add(BACKOFF_BASE_SECS),
+            source_confirmed,
+            EVIDENCE_ERROR_SOURCE_MISSING,
+        ],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
 pub(super) fn mark_evidence_pending_in(connection: &Connection, key: &SessionKey) -> Result<()> {
     connection.execute(
         "INSERT INTO session_evidence (environment_key, agent, session_id)
@@ -624,11 +688,6 @@ pub(crate) fn apply_session_retention_in(
     retention_days: i32,
     now_epoch: i64,
 ) -> Result<usize> {
-    if retention_days == RETAIN_SESSION_DATA_FOREVER {
-        Store::apply_provider_usage_retention_in(connection, retention_days, now_epoch)?;
-        return Ok(0);
-    }
-
     let cutoff = now_epoch.saturating_sub(i64::from(retention_days).saturating_mul(86_400));
     let mut statement = connection.prepare(
         "SELECT environment_key, agent, session_id
@@ -661,7 +720,6 @@ pub(crate) fn apply_session_retention_in(
         reconcile_project_deferrals(connection)?;
     }
     Store::prune_burn_check_candidate_payloads_in(connection, cutoff)?;
-    Store::apply_provider_usage_retention_in(connection, retention_days, now_epoch)?;
     Ok(removed)
 }
 
@@ -737,7 +795,7 @@ pub(super) const SESSION_SELECT_SQL: &str =
                          AND r.session_id = s.session_id
                          AND r.kind = 'forkParent'
                        LIMIT 1),
-                    s.source_fingerprint
+                    s.source_fingerprint, s.recorded_cwd
                FROM session s";
 
 pub(super) fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
@@ -760,6 +818,7 @@ pub(super) fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sess
         subagent_count: row.get(13)?,
         fork_parent_session_id: row.get(14)?,
         source_fingerprint: row.get(15)?,
+        recorded_cwd: row.get(16)?,
     })
 }
 

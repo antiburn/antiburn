@@ -4,12 +4,14 @@ import {
   addScanRoot,
   getConsentDiagnostics,
   getFolderPermissions,
-  listRepositories,
+  listSessionFolders,
   listScanRoots,
   recheckFolderPermissions,
   refreshRepositories,
   removeScanRoot,
   setRepositoryEnabled,
+  setScanRootEnabled,
+  type ScanRootItem,
   type RepositoryItemPayload,
 } from "../../../../lib/ipc"
 import type {
@@ -17,20 +19,6 @@ import type {
   LocalRepositoryItem,
   LocalRepositoryStatus,
 } from "../../../../lib/types/repository"
-import {
-  addRemoteHost,
-  checkRemoteHost,
-  remoteHosts,
-  removeRemoteHost,
-  scanRemoteHost,
-  setRemoteHostSyncEnabled,
-  updateRemoteHost,
-  type RemoteHost,
-  type RemoteHostPreflight,
-  type RemoteHostsSnapshot,
-  type RemoteSyncIntervalSecs,
-} from "../../../../lib/remoteHosts"
-
 const EMPTY_PERMISSIONS: FolderPermissions = {
   deferred: [],
   granted: [],
@@ -39,11 +27,11 @@ const EMPTY_PERMISSIONS: FolderPermissions = {
 
 export type SourcesSnapshot = {
   repositories: LocalRepositoryItem[]
-  scanRoots: string[]
+  scanRoots: ScanRootItem[]
+  folderError?: string | undefined
   permissions: FolderPermissions
   /** True while the repository list is being (re)built from disk. */
   scanning: boolean
-  remote: RemoteHostsSnapshot
 }
 
 /** Narrow the shell's status string to the list's union. */
@@ -71,6 +59,7 @@ function toItems(payloads: readonly RepositoryItemPayload[]): LocalRepositoryIte
     sessionCount: payload.sessionCount,
     wslDistro: payload.wslDistro,
     enabled: payload.enabled,
+    isRepository: payload.isRepository ?? true,
   }))
 }
 
@@ -88,14 +77,18 @@ export class SourcesSession {
   private listeners = new Set<() => void>()
   private started = false
   private generation = 0
-  private stopRemote: (() => void) | null = null
 
   private snapshot: SourcesSnapshot = {
     repositories: [],
     scanRoots: [],
     permissions: EMPTY_PERMISSIONS,
     scanning: true,
-    remote: remoteHosts.getSnapshot(),
+  }
+
+  private readonly onFoldersRefreshed: (() => void) | undefined
+
+  constructor(onFoldersRefreshed?: () => void) {
+    this.onFoldersRefreshed = onFoldersRefreshed
   }
 
   getSnapshot = (): SourcesSnapshot => this.snapshot
@@ -118,9 +111,21 @@ export class SourcesSession {
    */
   refresh = async (): Promise<void> => {
     this.update({ scanning: true })
-    const repos = await refreshRepositories().catch(() => [])
-    this.update({ repositories: toItems(repos), scanning: false })
-    await this.loadPermissions()
+    await refreshRepositories().catch(() => [])
+    try {
+      await this.readFolders()
+      this.onFoldersRefreshed?.()
+    } catch {
+      this.update({ folderError: "Could not refresh scan folders. Try again." })
+    } finally {
+      this.update({ scanning: false })
+      await this.loadPermissions()
+    }
+  }
+
+  private async readFolders(folderError?: string): Promise<void> {
+    const repos = await listSessionFolders()
+    this.update({ repositories: toItems(repos), folderError })
   }
 
   loadPermissions = async (): Promise<void> => {
@@ -128,11 +133,35 @@ export class SourcesSession {
     if (next) this.update({ permissions: next })
   }
 
-  toggleRepository = async (item: LocalRepositoryItem, enabled: boolean): Promise<void> => {
-    const repos = await setRepositoryEnabled(item.key, enabled).catch(
-      () => [] as RepositoryItemPayload[],
-    )
-    if (repos.length > 0) this.update({ repositories: toItems(repos) })
+  toggleRepositories = async (
+    items: LocalRepositoryItem[],
+    enabled: boolean,
+  ): Promise<void> => {
+    const fallback = "Could not update scan folders. Try again."
+    let folderError: string | undefined
+    for (const item of items) {
+      if (item.enabled === enabled) continue
+      try {
+        await setRepositoryEnabled(item.key, enabled)
+      } catch (error) {
+        folderError =
+          typeof error === "object" &&
+          error !== null &&
+          "code" in error &&
+          error.code === "scan_folder_policy" &&
+          "message" in error &&
+          typeof error.message === "string"
+            ? error.message
+            : (folderError ?? fallback)
+      }
+    }
+    // A failed write can still have changed part of the repository policy.
+    if (items.length) this.onFoldersRefreshed?.()
+    try {
+      await this.readFolders(folderError)
+    } catch {
+      this.update({ folderError: folderError ?? fallback })
+    }
   }
 
   /**
@@ -144,12 +173,25 @@ export class SourcesSession {
   locate = async (): Promise<void> => {
     const picked = await open({ directory: true, multiple: false })
     if (typeof picked !== "string") return
-    this.update({ scanRoots: await addScanRoot(picked) })
-    await this.refresh()
+    if (await this.editScanRoots(() => addScanRoot(picked))) await this.refresh()
   }
 
   removeRoot = async (path: string): Promise<void> => {
-    this.update({ scanRoots: await removeScanRoot(path) })
+    await this.editScanRoots(() => removeScanRoot(path))
+  }
+
+  toggleRoot = async (path: string, enabled: boolean): Promise<void> => {
+    await this.editScanRoots(() => setScanRootEnabled(path, enabled))
+  }
+
+  private async editScanRoots(change: () => Promise<ScanRootItem[]>) {
+    try {
+      this.update({ scanRoots: await change(), folderError: undefined })
+      return true
+    } catch {
+      this.update({ folderError: "Could not update scan folders. Try again." })
+      return false
+    }
   }
 
   /**
@@ -174,38 +216,12 @@ export class SourcesSession {
     await navigator.clipboard.writeText(text || "No folder-access probes this run.")
   }
 
-  checkRemoteHost = (sshAlias: string): Promise<RemoteHostPreflight> =>
-    checkRemoteHost(sshAlias)
-
-  addRemoteHost = (sshAlias: string, displayName: string | null): Promise<RemoteHost> =>
-    addRemoteHost(sshAlias, displayName)
-
-  updateRemoteHost = (
-    id: string,
-    sshAlias: string,
-    displayName: string | null,
-  ): Promise<RemoteHost> => updateRemoteHost(id, sshAlias, displayName)
-
-  removeRemoteHost = (id: string): Promise<void> => removeRemoteHost(id)
-
-  setRemoteHostSyncEnabled = (id: string, enabled: boolean): Promise<void> =>
-    setRemoteHostSyncEnabled(id, enabled)
-
-  scanRemoteHost = (id: string): Promise<void> => scanRemoteHost(id)
-
-  setRemoteSyncInterval = (seconds: RemoteSyncIntervalSecs): Promise<void> =>
-    remoteHosts.setInterval(seconds)
-
   private start = async (): Promise<void> => {
     this.started = true
     const generation = ++this.generation
-    this.stopRemote = remoteHosts.subscribe(() => {
-      if (generation === this.generation) this.update({ remote: remoteHosts.getSnapshot() })
-    })
-
     const [repos, scanRoots, permissions] = await Promise.all([
-      listRepositories().catch(() => []),
-      listScanRoots().catch(() => []),
+      listSessionFolders().catch(() => undefined),
+      listScanRoots().catch(() => undefined),
       getFolderPermissions()
         .then((value) => value ?? EMPTY_PERMISSIONS)
         .catch(() => EMPTY_PERMISSIONS),
@@ -213,8 +229,12 @@ export class SourcesSession {
     if (generation !== this.generation) return
 
     this.update({
-      repositories: toItems(repos),
-      scanRoots,
+      repositories: repos ? toItems(repos) : this.snapshot.repositories,
+      scanRoots: scanRoots ?? this.snapshot.scanRoots,
+      folderError:
+        repos && scanRoots
+          ? undefined
+          : "Could not load scan folders. Reopen Settings to try again.",
       permissions,
       scanning: false,
     })
@@ -223,8 +243,6 @@ export class SourcesSession {
   private stop(): void {
     this.started = false
     this.generation += 1
-    this.stopRemote?.()
-    this.stopRemote = null
   }
 
   private update(change: Partial<SourcesSnapshot>): void {

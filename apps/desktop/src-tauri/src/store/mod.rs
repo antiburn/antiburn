@@ -40,8 +40,8 @@ pub(crate) mod memories;
 pub(crate) mod native_tool_results;
 pub use native_tool_results::{ToolResultBatch, ToolResultPublishOptions};
 pub(crate) mod burn_checks;
+mod leftover_rows;
 mod maintenance;
-pub use maintenance::VacuumThreshold;
 pub mod model;
 mod onboarding;
 mod project_deferrals;
@@ -50,6 +50,7 @@ pub(crate) mod provider_usage_history;
 use project_deferrals::{ProjectDeferrals, reconcile_stored as reconcile_project_deferrals};
 pub(crate) use project_deferrals::{RepositoryDeferral, RepositoryDeferralSource};
 mod remediation;
+mod repositories;
 mod retired_checks_migration;
 pub(crate) mod revision_sql;
 mod schema;
@@ -108,22 +109,23 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, named_params, params, p
 
 use crate::dto::{BurnCheckSnoozePayload, DeferredPermissionDir};
 pub use onboarding::{OnboardingState, PromotionReadiness};
+#[cfg(test)]
 pub(crate) use session_persistence::apply_session_retention_in;
 use session_persistence::*;
 pub use session_persistence::{FencedTurnRowStore, HygieneSummaryRow, iso_from_epoch, now_rfc3339};
-use settings::read_settings;
 
 pub use model::{
     ActiveCursor, AnalysisRecord, AppSettings, DisabledAgents, DiskSpaceDisplay, EvidenceClaim,
     EvidenceCompletion, EvidenceFailure, EvidenceRow, EvidenceStatus, HiddenMeters, Incarnation,
     MAX_ACTIVITY_DAYS, MILESTONE_OPTIONS, MIN_ACTIVITY_DAYS, Milestones, NudgePlacement,
-    OwningSession, Presence, ProjectionRevisions, PublishedEvidence, PublishedModel,
-    RETAIN_SESSION_DATA_FOREVER, RelationKind, RelationRecord, Remediation,
-    RemediationEvidenceGuard, RemediationRecord, RemediationResult, RemediationState,
-    RepositoryRecord, Revision, SessionActivityKey, SessionBadgeMetric, SessionKey, SessionRecord,
-    SidebarUsagePatch, SourcePublishMode, SourcePublishOutcome, SourceVersionState,
-    ThemePreference, UsageEvidenceRecord, WorkingWeek,
+    OwningSession, Presence, ProjectionRevisions, PublishedEvidence, PublishedModel, RelationKind,
+    RelationRecord, Remediation, RemediationEvidenceGuard, RemediationRecord, RemediationResult,
+    RemediationState, RepositoryRecord, Revision, SessionActivityKey, SessionBadgeMetric,
+    SessionKey, SessionRecord, SidebarUsagePatch, SourcePublishMode, SourcePublishOutcome,
+    SourceVersionState, ThemePreference, UsageEvidenceRecord, WorkingWeek,
 };
+#[cfg(test)]
+pub(crate) use provider_usage_history::PROVIDER_USAGE_RETENTION_KEY;
 pub(crate) use remediation::{
     PassiveRemediation, RemediationContribution, RemediationDisplaySnapshot,
 };
@@ -148,6 +150,15 @@ pub const DEFERRED_PERMISSION_DIRS_KEY: &str = "internal:deferredPermissionDirs"
 const PROVIDER_ACCOUNT_SECRET_KEY: &str = "internal:providerAccountHmacSecretV1";
 const BURN_CHECK_SNOOZES_KEY: &str = "internal:burnCheckSnoozesV1";
 const REPOSITORY_POLICY_GENERATION_KEY: &str = "internal:repositoryPolicyGenerationV1";
+
+/// Read an internal value with the caller's connection or transaction.
+fn read_internal_value_in(connection: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    connection
+        .query_row("SELECT value FROM setting WHERE key = ?1", [key], |row| {
+            row.get(0)
+        })
+        .optional()
+}
 
 fn encode_secret(secret: &[u8; 32]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -227,6 +238,13 @@ pub type ActivityIdentities = HashMap<SessionActivityKey, (SessionKey, Incarnati
 
 /// Session identities and the writer revision returned by one upsert batch.
 pub type SessionUpsertResult = (Vec<(SessionKey, Incarnation)>, Revision);
+
+/// Evidence state that makes a session eligible for retry-triggered discovery.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum EvidenceSourceRefresh {
+    Changed,
+    Missing,
+}
 
 /// Persisted policy inputs used by scans and repository refreshes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -342,21 +360,24 @@ pub struct Store {
     state_dir: PathBuf,
 }
 
-fn recent_sessions_sql(origin_filter: &str, exclusion_filter: &str) -> String {
+const ACTIVITY_AGENTS_SQL: &str = "
+    WITH RECURSIVE agents(agent) AS (
+        SELECT min(agent) FROM session
+        UNION ALL
+        SELECT (SELECT min(agent) FROM session WHERE agent > agents.agent)
+        FROM agents WHERE agents.agent IS NOT NULL
+    )
+    SELECT agent FROM agents WHERE agent IS NOT NULL
+      AND EXISTS (
+          SELECT 1 FROM session
+           WHERE session.agent = agents.agent AND COALESCE(updated_at_epoch, 0) >= ?1
+      )";
+
+fn recent_sessions_sql(origin_filter: &str, exclusion_filter: &str, continuation: &str) -> String {
     format!(
-        "SELECT environment_key, agent, session_id, source_kind,
-                source_label, wsl_distro, title, title_source, cwd, surface, updated_at_epoch,
-                activity_cursor, activity_source, subagent_count,
-                (SELECT related_id FROM session_relation r
-                   WHERE r.environment_key = s.environment_key
-                     AND r.agent = s.agent
-                     AND r.session_id = s.session_id
-                     AND r.kind = 'forkParent'
-                   LIMIT 1),
-                s.source_fingerprint
-           FROM session s
-          WHERE COALESCE(updated_at_epoch, 0) >= :since_epoch{origin_filter}{exclusion_filter}
-          ORDER BY COALESCE(updated_at_epoch, 0) DESC, session_id DESC
+        "{SESSION_SELECT_SQL}
+          WHERE COALESCE(updated_at_epoch, 0) >= :since_epoch{origin_filter}{exclusion_filter}{continuation}
+          ORDER BY COALESCE(updated_at_epoch, 0) DESC, session_id DESC, environment_key DESC, agent DESC
           LIMIT :limit"
     )
 }
@@ -857,14 +878,7 @@ impl Store {
     /// [`Store::settings`]. `None` covers both "never written" and an
     /// unreadable store — callers treat absence as "act as if new".
     pub fn internal_value(&self, key: &str) -> Option<String> {
-        let connection = self.lock();
-        connection
-            .query_row(
-                "SELECT value FROM setting WHERE key = ?1",
-                params![key],
-                |row| row.get::<_, String>(0),
-            )
-            .ok()
+        read_internal_value_in(&self.lock(), key).ok().flatten()
     }
 
     /// Write (or replace) an internal scalar. Errors are swallowed by design:
@@ -1045,16 +1059,17 @@ impl Store {
         Ok(secret)
     }
 
-    /// Apply the stored session-data retention policy.
+    /// Expire local sessions and apply the separate provider usage policy.
     ///
     /// Returns how many sessions it removed and the revision after the
     /// commit. Every removed row is absent at that revision.
     pub fn apply_session_retention(&self, now_epoch: i64) -> Result<(usize, Revision)> {
         let mut connection = self.lock();
         let tx = connection.transaction()?;
-        let settings = read_settings(&tx)?;
         let removed =
-            apply_session_retention_in(&tx, settings.session_data_retention_days, now_epoch)?;
+            apply_session_retention_in(&tx, model::SESSION_DATA_RETENTION_DAYS_30, now_epoch)?;
+        let usage_retention = provider_usage_history::provider_usage_retention_days(&tx)?;
+        Self::apply_provider_usage_retention_in(&tx, usage_retention, now_epoch)?;
         let surviving_keys = if removed > 0 {
             let mut statement =
                 tx.prepare("SELECT environment_key, agent, session_id FROM session")?;
@@ -1092,13 +1107,46 @@ impl Store {
     /// The extra directories the user pointed the scanner at, oldest first.
     pub fn scan_roots(&self) -> Result<Vec<String>> {
         let connection = self.lock();
-        let mut statement =
-            connection.prepare("SELECT path FROM scan_root ORDER BY added_at, path")?;
+        let mut statement = connection
+            .prepare("SELECT path FROM scan_root WHERE enabled = 1 ORDER BY added_at, path")?;
         let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// Record a scan root. Idempotent, and a no-op for an empty path.
+    pub fn scan_root_entries(&self) -> Result<Vec<crate::dto::ScanRootItem>> {
+        let connection = self.lock();
+        let mut statement =
+            connection.prepare("SELECT path, enabled FROM scan_root ORDER BY added_at, path")?;
+        let rows = statement.query_map([], |row| {
+            Ok(crate::dto::ScanRootItem {
+                path: row.get(0)?,
+                enabled: row.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn set_scan_root_enabled(&self, path: &str, enabled: bool) -> Result<()> {
+        let mut connection = self.lock();
+        let tx = connection.transaction()?;
+        let changed = tx.execute(
+            "UPDATE scan_root SET enabled = ?2 WHERE path = ?1 AND enabled <> ?2",
+            params![path.trim_end_matches(['/', '\\']), enabled],
+        )?;
+        if changed > 0 {
+            if !enabled {
+                reconcile_project_deferrals(&tx)?;
+            }
+            bump_repository_policy_generation_in(&tx)?;
+        }
+        tx.commit()?;
+        if changed > 0 {
+            self.destructive_write_epoch.fetch_add(1, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// Enable a scan root. An empty path leaves the scan roots unchanged.
     pub fn add_scan_root(&self, path: &str) -> Result<()> {
         let path = path.trim_end_matches(['/', '\\']);
         if path.is_empty() {
@@ -1108,7 +1156,7 @@ impl Store {
         let tx = connection.transaction()?;
         let changed = tx.execute(
             "INSERT INTO scan_root (path, added_at) VALUES (?1, ?2)
-             ON CONFLICT(path) DO NOTHING",
+             ON CONFLICT(path) DO UPDATE SET enabled = 1 WHERE scan_root.enabled = 0",
             params![path, now_rfc3339()],
         )?;
         if changed > 0 {
@@ -1482,7 +1530,7 @@ impl Store {
         evidence_agents: &[&str],
     ) -> Result<SessionUpsertResult> {
         let mut connection = self.lock();
-        upsert_sessions_locked(&mut connection, records, evidence_agents)
+        upsert_sessions_locked(&mut connection, records, evidence_agents, false)
     }
 
     /// Sessions whose activity falls at or after `since_epoch`, newest first.
@@ -1501,7 +1549,7 @@ impl Store {
         limit: usize,
         excluded_agents: &DisabledAgents,
     ) -> Result<Vec<SessionRecord>> {
-        self.recent_sessions_with_origin(since_epoch, limit, excluded_agents, false)
+        self.recent_sessions_with_origin(since_epoch, limit, excluded_agents, false, None)
     }
 
     /// Filter local origins before the row limit so remote rows cannot hide them.
@@ -1511,7 +1559,140 @@ impl Store {
         limit: usize,
         excluded_agents: &DisabledAgents,
     ) -> Result<Vec<SessionRecord>> {
-        self.recent_sessions_with_origin(since_epoch, limit, excluded_agents, true)
+        self.recent_sessions_with_origin(since_epoch, limit, excluded_agents, true, None)
+    }
+
+    /// List the agents with sessions in the activity window without loading summaries.
+    /// Seek past each distinct agent instead of scanning its session rows.
+    pub(crate) fn activity_agents(
+        &self,
+        since_epoch: i64,
+        excluded_agents: &DisabledAgents,
+    ) -> Result<Vec<String>> {
+        let connection = self.lock();
+        let mut statement = connection.prepare(ACTIVITY_AGENTS_SQL)?;
+        let rows = statement.query_map([since_epoch], |row| row.get::<_, String>(0))?;
+        let excluded = excluded_agents.slugs();
+        let mut agents = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        agents.retain(|agent| !excluded.contains(agent));
+        agents.sort_unstable();
+        Ok(agents)
+    }
+
+    /// Count indexed sessions in the visible date range without reading their summaries.
+    pub(crate) fn activity_session_count(
+        &self,
+        since_epoch: i64,
+        through_epoch: i64,
+        excluded_agents: &DisabledAgents,
+    ) -> Result<u64> {
+        let excluded = serde_json::to_string(excluded_agents.slugs())?;
+        Ok(self.lock().query_row(
+            "SELECT COUNT(*) FROM session
+             WHERE COALESCE(updated_at_epoch, 0) BETWEEN ?1 AND ?2
+               AND agent NOT IN (SELECT value FROM json_each(?3))",
+            params![since_epoch, through_epoch, excluded],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Start observing summary changes before reading a new stream head.
+    /// A staged interval leaves the active interval intact if the refresh fails.
+    pub(crate) fn start_activity_tracking(
+        &self,
+        excluded: &DisabledAgents,
+        staged: bool,
+    ) -> Result<()> {
+        let connection = self.lock();
+        connection.execute_batch(include_str!("activity_changes.sql"))?;
+        connection.execute(
+            "INSERT OR REPLACE INTO activity_stream_changes VALUES (?1, ?2, -1)",
+            params![staged, serde_json::to_string(excluded.slugs())?],
+        )?;
+        Ok(())
+    }
+
+    /// Promote the interval for a fresh head after all its summaries are ready.
+    pub(crate) fn publish_activity_tracking(&self) -> Result<()> {
+        let mut connection = self.lock();
+        let tx = connection.transaction()?;
+        tx.execute("DELETE FROM activity_stream_changes WHERE slot = 0", [])?;
+        tx.execute(
+            "UPDATE activity_stream_changes SET slot = 0 WHERE slot = 1",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Stop collecting changes when the main window closes its stream.
+    pub(crate) fn stop_activity_tracking(&self) -> Result<()> {
+        self.lock()
+            .execute("DELETE FROM activity_stream_changes", [])?;
+        Ok(())
+    }
+
+    /// Check if a summary write touched the loaded range since the head was read.
+    pub(crate) fn activity_range_changed(&self, oldest_epoch: i64) -> Result<bool> {
+        Ok(self.lock().query_row(
+            "SELECT newest_epoch >= ?1 FROM activity_stream_changes WHERE slot = 0",
+            [oldest_epoch],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Identify the repository labels observed by the current activity stream.
+    pub(crate) fn activity_repository_revision(&self) -> Result<i64> {
+        Ok(self.lock().query_row(
+            "SELECT revision FROM activity_repository_revision",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Read the sequence of the last allocated session incarnation.
+    pub(crate) fn activity_membership_sequence(&self) -> Result<i64> {
+        Ok(self.lock().query_row(
+            "SELECT value FROM session_incarnation_seq WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Find admissions inside the retained range that a head refresh cannot surface.
+    /// Equal timestamps are included so a tie cannot hide a new identity.
+    pub(crate) fn activity_has_admissions(
+        &self,
+        after_sequence: i64,
+        oldest_epoch: i64,
+        newest_epoch: i64,
+        excluded: &DisabledAgents,
+    ) -> Result<bool> {
+        let connection = self.lock();
+        let mut statement = connection.prepare(
+            "SELECT DISTINCT agent FROM session
+             WHERE COALESCE(updated_at_epoch, 0) BETWEEN ?1 AND ?2 AND incarnation > ?3",
+        )?;
+        let mut rows = statement.query(params![oldest_epoch, newest_epoch, after_sequence])?;
+        while let Some(row) = rows.next()? {
+            let agent: String = row.get(0)?;
+            if !excluded.slugs().contains(&agent) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Read a bounded batch for the activity stream in strict recency order.
+    /// Keep the continuation on the native side and advance it only after delivery.
+    pub(crate) fn stream_recent_sessions(
+        &self,
+        since_epoch: i64,
+        limit: usize,
+        excluded_agents: &DisabledAgents,
+        after: Option<&ActiveCursor>,
+    ) -> Result<Vec<SessionRecord>> {
+        self.recent_sessions_with_origin(since_epoch, limit, excluded_agents, false, after)
     }
 
     fn recent_sessions_with_origin(
@@ -1520,6 +1701,7 @@ impl Store {
         limit: usize,
         excluded_agents: &DisabledAgents,
         local_only: bool,
+        after: Option<&ActiveCursor>,
     ) -> Result<Vec<SessionRecord>> {
         let excluded = excluded_agents.slugs();
         let origin_filter = if local_only {
@@ -1536,7 +1718,14 @@ impl Store {
             format!(" AND agent NOT IN ({})", exclusion_placeholders.join(", "))
         };
         let connection = self.lock();
-        let sql = recent_sessions_sql(origin_filter, &exclusion_filter);
+        let continuation = if after.is_some() {
+            " AND COALESCE(updated_at_epoch, 0) <= :epoch
+              AND (COALESCE(updated_at_epoch, 0) < :epoch
+                   OR (session_id, environment_key, agent) < (:id, :environment, :agent))"
+        } else {
+            ""
+        };
+        let sql = recent_sessions_sql(origin_filter, &exclusion_filter, continuation);
         let mut statement = connection.prepare(&sql)?;
         let limit = limit as i64;
         let mut bindings = named_params![":since_epoch": since_epoch, ":limit": limit].to_vec();
@@ -1546,6 +1735,14 @@ impl Store {
                 .zip(excluded)
                 .map(|(name, agent)| (name.as_str(), agent as &dyn rusqlite::ToSql)),
         );
+        if let Some(after) = after {
+            bindings.extend(named_params![
+                ":epoch": after.epoch,
+                ":id": after.session_id,
+                ":environment": after.environment_key,
+                ":agent": after.agent,
+            ]);
+        }
         let rows = statement.query_map(bindings.as_slice(), session_from_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
@@ -1902,6 +2099,70 @@ impl Store {
             .optional()?)
     }
 
+    /// Check if a retry request has work for the local discovery scheduler.
+    pub(crate) fn has_local_evidence_source_refresh_targets(&self, agent: &str) -> Result<bool> {
+        let connection = self.lock();
+        let mut statement = connection.prepare_cached(
+            "SELECT EXISTS (
+                SELECT 1 FROM session_evidence
+                WHERE agent = ?1 AND environment_key NOT GLOB 'ssh:?*'
+                  AND ((status IN ('pending', 'processing') AND last_error = ?2)
+                    OR (status = 'failed' AND last_error = ?3))
+             )",
+        )?;
+        Ok(statement.query_row(
+            params![
+                agent,
+                crate::insights_worker::EVIDENCE_ERROR_SOURCE_CHANGED,
+                crate::insights_worker::EVIDENCE_ERROR_SOURCE_MISSING,
+            ],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Read retry eligibility for one discovered identity.
+    ///
+    /// The scanner checks this after discovery identifies the session. It
+    /// still must confirm the selected source before it writes.
+    pub(crate) fn evidence_source_refresh_reason(
+        &self,
+        key: &SessionKey,
+    ) -> Result<Option<EvidenceSourceRefresh>> {
+        use crate::insights_worker::{
+            EVIDENCE_ERROR_SOURCE_CHANGED, EVIDENCE_ERROR_SOURCE_MISSING,
+        };
+
+        if key.remote_host_id().is_some() {
+            return Ok(None);
+        }
+        let connection = self.lock();
+        let mut statement = connection.prepare_cached(
+            "SELECT last_error = ?4
+             FROM session_evidence
+             WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3
+               AND ((status IN ('pending', 'processing') AND last_error = ?4)
+                 OR (status = 'failed' AND last_error = ?5))",
+        )?;
+        Ok(statement
+            .query_row(
+                params![
+                    key.environment_key,
+                    key.agent,
+                    key.session_id,
+                    EVIDENCE_ERROR_SOURCE_CHANGED,
+                    EVIDENCE_ERROR_SOURCE_MISSING,
+                ],
+                |row| {
+                    Ok(if row.get::<_, bool>(0)? {
+                        EvidenceSourceRefresh::Changed
+                    } else {
+                        EvidenceSourceRefresh::Missing
+                    })
+                },
+            )
+            .optional()?)
+    }
+
     /// Keys in `sessions` whose evidence last failed because its source was
     /// missing.
     ///
@@ -1909,8 +2170,7 @@ impl Store {
     /// would otherwise leave a session stuck once its source returns —
     /// nothing else would notice and re-queue its evidence. The scan pass
     /// persists these rows through `upsert_sessions` even when the row
-    /// itself is unchanged, so its own `source_returned` check runs and
-    /// clears the failure.
+    /// itself is unchanged, after it confirms that the source has returned.
     pub fn sessions_with_missing_source_for(
         &self,
         sessions: &[SessionKey],
@@ -2106,6 +2366,9 @@ impl Store {
                 SET status = 'pending', last_error = NULL,
                     next_attempt_at_epoch = NULL, retry_count = 0
               WHERE evidence.agent IN ({agent_placeholders})
+                AND NOT (evidence.status = 'failed' AND evidence.last_error IS :source_missing)
+                AND NOT (evidence.status = 'pending' AND evidence.last_error IS :source_changed
+                         AND evidence.next_attempt_at_epoch IS NOT NULL)
                 AND (
                     evidence.status <> 'pending'
                     OR evidence.last_error IS NOT NULL
@@ -2136,6 +2399,8 @@ impl Store {
         );
         let mut update_bindings = agent_bindings;
         update_bindings.extend(named_params![
+            ":source_missing": crate::insights_worker::EVIDENCE_ERROR_SOURCE_MISSING,
+            ":source_changed": crate::insights_worker::EVIDENCE_ERROR_SOURCE_CHANGED,
             ":parser_revision": revisions.parser_revision,
             ":analyzer_revision": revisions.analyzer_revision,
             ":evidence_schema_revision": revisions.evidence_schema_revision,
@@ -2262,51 +2527,35 @@ impl Store {
         Ok(removed.map(|incarnation| (incarnation, revision_of(&connection))))
     }
 
-    /// Count saved sessions by immutable host identity, without a discovery window.
-    pub(crate) fn remote_session_counts(&self) -> Result<HashMap<String, u32>> {
-        let connection = self.lock();
-        let mut statement = connection.prepare(
-            "SELECT substr(environment_key, 5), COUNT(*) FROM session
-             WHERE environment_key LIKE 'ssh:%' GROUP BY environment_key",
-        )?;
-        Ok(statement
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<rusqlite::Result<HashMap<_, _>>>()?)
-    }
-
-    /// Delete every indexed row owned by one immutable remote-host identity.
-    pub fn delete_remote_host(&self, host_id: &str) -> Result<(usize, Revision)> {
-        anyhow::ensure!(
-            !host_id.is_empty() && !host_id.contains(['/', '\\']),
-            "invalid remote host ID"
-        );
-        let environment = format!("ssh:{host_id}");
-        let mut connection = self.lock();
-        let tx = connection.transaction()?;
-        let keys = {
-            let mut statement =
-                tx.prepare("SELECT agent, session_id FROM session WHERE environment_key = ?1")?;
-            statement
-                .query_map([&environment], |row| {
-                    Ok(SessionKey::new(
-                        &environment,
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
+    /// Remove retired SSH sessions in bounded batches through normal owned-row deletion.
+    /// Call on a blocking worker before session consumers start. Other origins and
+    /// preferences remain unchanged; each committed deletion is safe to retry.
+    pub(crate) fn purge_ssh_sessions(&self) -> Result<usize> {
         let mut removed = 0;
-        for key in &keys {
-            if delete_session_in(&tx, key)?.is_some() {
-                removed += 1;
+        loop {
+            let keys = {
+                let connection = self.lock();
+                let mut statement = connection.prepare(
+                    "SELECT environment_key, agent, session_id FROM session
+                     WHERE environment_key GLOB 'ssh:*' LIMIT 256",
+                )?;
+                statement
+                    .query_map([], |row| {
+                        Ok(SessionKey::new(
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            if keys.is_empty() {
+                return Ok(removed);
+            }
+            for key in keys {
+                removed += usize::from(self.delete_session(&key)?.is_some());
             }
         }
-        tx.commit()?;
-        for key in &keys {
-            self.bump_session_key_fence(key);
-        }
-        Ok((removed, revision_of(&connection)))
     }
 
     /* --------------------------------------------------------------------
@@ -2687,20 +2936,37 @@ impl Store {
         Ok(true)
     }
 
-    /// Requeues one session's evidence row for the durable worker.
-    ///
-    /// Wraps [`mark_evidence_pending_in`] in its own connection lock, for a
-    /// caller outside a transaction this module already holds open — the
-    /// drilldown command switch nudges the worker this way when it finds
-    /// the stored analysis fingerprint no longer matches the live
-    /// transcript's. Idempotent: requeuing a session already `pending` (or
-    /// already claimed) just clears its retry state again.
-    pub fn requeue_session_evidence(&self, key: &SessionKey) -> Result<()> {
-        let mut connection = self.lock();
-        let transaction = connection.transaction()?;
-        mark_evidence_pending_in(&transaction, key)?;
-        transaction.commit()?;
+    pub(crate) fn request_drilldown_evidence(&self, key: &SessionKey) -> Result<()> {
+        let connection = self.lock();
+        connection.execute(
+            "INSERT INTO session_evidence (environment_key, agent, session_id)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(environment_key, agent, session_id) DO UPDATE SET
+                 status = 'pending', last_error = NULL, next_attempt_at_epoch = NULL, retry_count = 0
+             WHERE status NOT IN ('pending', 'processing')
+               AND last_error IS NOT ?4",
+            params![
+                key.environment_key,
+                key.agent,
+                key.session_id,
+                crate::insights_worker::EVIDENCE_ERROR_SOURCE_MISSING,
+            ],
+        )?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn requeue_session_evidence(&self, key: &SessionKey) -> Result<()> {
+        mark_evidence_pending_in(&self.lock(), key)
+    }
+
+    pub(crate) fn requeue_evidence_after_source_update(&self, key: &SessionKey) -> Result<()> {
+        enroll_evidence_after_source_update_in(
+            &self.lock(),
+            key,
+            crate::retention::unix_now(),
+            false,
+        )
     }
 
     /// Counts one session's turn rows stamped with `claim_fence`.
@@ -3447,168 +3713,6 @@ impl Store {
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
-
-    /* --------------------------------------------------------------------
-     * Repositories
-     * ----------------------------------------------------------------- */
-
-    /// Remove excluded sessions in one transaction. A failed purge can be retried.
-    pub fn purge_ignored_sessions(&self) -> Result<usize> {
-        let mut connection = self.lock();
-        let tx = connection.transaction()?;
-        let ignored = ignored_repository_paths_in(&tx)?;
-        let keys = {
-            let mut statement = tx.prepare(
-                "SELECT environment_key, agent, session_id, cwd FROM session WHERE cwd IS NOT NULL",
-            )?;
-            let rows = statement.query_map([], |row| {
-                Ok((
-                    SessionKey::new(
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ),
-                    row.get::<_, String>(3)?,
-                ))
-            })?;
-            let mut keys = Vec::new();
-            for row in rows {
-                let (key, cwd) = row?;
-                if key.remote_host_id().is_none()
-                    && antiburn_local::paths::ignored_paths::set_contains(&ignored, &cwd)
-                {
-                    keys.push(key);
-                }
-            }
-            keys
-        };
-        for key in &keys {
-            delete_session_in(&tx, key)?;
-        }
-        if !keys.is_empty() {
-            reconcile_project_deferrals(&tx)?;
-        }
-        tx.commit()?;
-        for key in &keys {
-            self.bump_session_key_fence(key);
-        }
-        if !ignored.is_empty() {
-            self.destructive_write_epoch.fetch_add(1, Ordering::Release);
-        }
-        Ok(keys.len())
-    }
-
-    /// Update counts without replacing repository paths or include choices.
-    pub fn update_repository_session_counts(&self, counts: &[(String, u32)]) -> Result<()> {
-        let mut connection = self.lock();
-        let tx = connection.transaction()?;
-        for (key, count) in counts {
-            tx.execute(
-                "UPDATE repository SET session_count = ?2 WHERE key = ?1",
-                params![key, count],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Refresh the located repositories, preserving each one's include choice.
-    ///
-    /// A repository the user turned off stays off across rescans: the incoming
-    /// records describe what is on disk, never what the user decided.
-    pub fn replace_repositories(&self, records: &[RepositoryRecord]) -> Result<()> {
-        let mut connection = self.lock();
-        let tx = connection.transaction()?;
-        let generation = read_repository_policy_generation(&tx)?;
-        replace_repositories_in(&tx, records)?;
-        let policy_changed = read_repository_policy_generation(&tx)? != generation;
-        tx.commit()?;
-        if policy_changed {
-            self.destructive_write_epoch.fetch_add(1, Ordering::Release);
-        }
-        Ok(())
-    }
-
-    /// Publish repository and deferred-folder results only if the policy used
-    /// to build them is still current. Both result sets share one commit.
-    pub(crate) fn publish_repository_refresh(
-        &self,
-        expected_generation: u64,
-        records: &[RepositoryRecord],
-        deferred: Vec<RepositoryDeferral>,
-    ) -> Result<RepositoryPolicyPublishOutcome> {
-        let mut connection = self.lock();
-        let tx = connection.transaction()?;
-        if read_repository_policy_generation(&tx)? != expected_generation {
-            return Ok(RepositoryPolicyPublishOutcome::Superseded);
-        }
-        replace_repositories_in(&tx, records)?;
-        let mut observations = ProjectDeferrals::read(&tx)?.unwrap_or_default();
-        observations.replace_repositories(deferred);
-        observations.reconcile(&tx)?;
-        observations.write(&tx)?;
-        let policy_changed = read_repository_policy_generation(&tx)? != expected_generation;
-        tx.commit()?;
-        if policy_changed {
-            self.destructive_write_epoch.fetch_add(1, Ordering::Release);
-        }
-        Ok(RepositoryPolicyPublishOutcome::Published)
-    }
-
-    /// Every known repository, by owner-qualified name.
-    pub fn repositories(&self) -> Result<Vec<RepositoryRecord>> {
-        let connection = self.lock();
-        let mut statement = connection.prepare(
-            "SELECT key, repo_name, full_name, status, repo_root, suspected_path,
-                    worktree_count, session_count, wsl_distro, enabled
-               FROM repository ORDER BY full_name, key",
-        )?;
-        let rows = statement.query_map([], |row| {
-            Ok(RepositoryRecord {
-                key: row.get(0)?,
-                repo_name: row.get(1)?,
-                full_name: row.get(2)?,
-                status: row.get(3)?,
-                repo_root: row.get(4)?,
-                suspected_path: row.get(5)?,
-                worktree_count: row.get(6)?,
-                session_count: row.get(7)?,
-                wsl_distro: row.get(8)?,
-                enabled: row.get(9)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-    }
-
-    /// Include or ignore one repository.
-    pub fn set_repository_enabled(&self, key: &str, enabled: bool) -> Result<bool> {
-        let mut connection = self.lock();
-        let tx = connection.transaction()?;
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM repository WHERE key = ?1)",
-            params![key],
-            |row| row.get(0),
-        )?;
-        if !exists {
-            tx.commit()?;
-            return Ok(false);
-        }
-        let changed = tx.execute(
-            "UPDATE repository SET enabled = ?2 WHERE key = ?1 AND enabled <> ?2",
-            params![key, enabled],
-        )?;
-        if changed > 0 {
-            if !enabled {
-                reconcile_project_deferrals(&tx)?;
-            }
-            bump_repository_policy_generation_in(&tx)?;
-        }
-        tx.commit()?;
-        if changed > 0 {
-            self.destructive_write_epoch.fetch_add(1, Ordering::Release);
-        }
-        Ok(true)
-    }
 }
 
 fn published_turn_rows_in(
@@ -3748,56 +3852,9 @@ fn bump_repository_policy_generation_in(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn replace_repositories_in(
-    transaction: &rusqlite::Transaction<'_>,
-    records: &[RepositoryRecord],
-) -> Result<()> {
-    let previous_policy = ignored_repository_paths_in(transaction)?;
-    let seen_at = now_rfc3339();
-    for record in records {
-        transaction.execute(
-            "INSERT INTO repository (
-                 key, repo_name, full_name, status, repo_root, suspected_path,
-                 worktree_count, session_count, wsl_distro, enabled, last_seen_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-             ON CONFLICT(key) DO UPDATE SET
-                 repo_name = excluded.repo_name,
-                 full_name = excluded.full_name,
-                 status = excluded.status,
-                 repo_root = excluded.repo_root,
-                 suspected_path = excluded.suspected_path,
-                 worktree_count = excluded.worktree_count,
-                 session_count = excluded.session_count,
-                 wsl_distro = excluded.wsl_distro,
-                 last_seen_at = excluded.last_seen_at",
-            params![
-                record.key,
-                record.repo_name,
-                record.full_name,
-                record.status,
-                record.repo_root,
-                record.suspected_path,
-                record.worktree_count,
-                record.session_count,
-                record.wsl_distro,
-                record.enabled,
-                seen_at,
-            ],
-        )?;
-    }
-    transaction.execute(
-        "DELETE FROM repository WHERE last_seen_at <> ?1",
-        params![seen_at],
-    )?;
-    if previous_policy != ignored_repository_paths_in(transaction)? {
-        bump_repository_policy_generation_in(transaction)?;
-    }
-    Ok(())
-}
-
 pub(crate) fn ignored_repository_paths_in(connection: &Connection) -> Result<HashSet<String>> {
     let mut statement = connection
-        .prepare("SELECT COALESCE(repo_root, suspected_path) FROM repository WHERE enabled = 0")?;
+        .prepare("SELECT COALESCE(repo_root, suspected_path) FROM repository WHERE enabled = 0 UNION SELECT path FROM excluded_session_folder")?;
     let paths = statement
         .query_map([], |row| row.get::<_, Option<String>>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;

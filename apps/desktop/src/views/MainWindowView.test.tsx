@@ -140,6 +140,7 @@ const activityMocks = vi.hoisted(() => {
       activityMocks.listSubscriptions += 1
       return this.subscribe(listener)
     }
+    subscribeLocalEntries = vi.fn(this.subscribe)
     setEntries(entries: SessionListEntry[] | null) {
       this.snapshot = { ...this.snapshot, entries }
       this.notify()
@@ -280,7 +281,7 @@ describe("MainWindowView", () => {
     fireEvent.keyDown(document, { key: "k", metaKey: isMacOS(), ctrlKey: !isMacOS() })
     fireEvent.change(screen.getByRole("combobox"), { target: { value: "scan folders" } })
     await act(async () => fireEvent.keyDown(screen.getByRole("combobox"), { key: "Enter" }))
-    expect(openSettingsWindow).toHaveBeenCalledWith("sessions", "sourceFolders")
+    expect(openSettingsWindow).toHaveBeenCalledWith("sessions", "sessionFolders")
     expect(screen.getByRole("tabpanel", { name: "Sessions" })).toBeVisible()
     expect(noteInteraction).toHaveBeenCalledWith({
       kind: "appSearchResultOpened",
@@ -499,8 +500,10 @@ describe("MainWindowView", () => {
 
   it("opens the Agents page and its settings action", async () => {
     render(<MainWindowView />)
+    expect(activitySession().subscribeLocalEntries).not.toHaveBeenCalled()
     await openView("Agents")
     expect(screen.getByRole("tabpanel", { name: "Agents" })).toBeVisible()
+    expect(activitySession().subscribeLocalEntries).toHaveBeenCalledOnce()
     fireEvent.click(screen.getByRole("button", { name: "Agent settings" }))
     expect(openSettingsWindow).toHaveBeenCalledExactlyOnceWith("agents")
   })
@@ -527,7 +530,6 @@ describe("MainWindowView", () => {
       fireEvent.click(screen.getByRole("button", { name: "View Codex sessions" }))
       expect(tab("Sessions")).toHaveAttribute("aria-selected", "true")
       expect(activitySession().getSnapshot().filters).toEqual({
-        source: { kind: "selected", includeLocal: true, remote: [] },
         agents: ["codex"],
         result: "all",
         spend: "all",

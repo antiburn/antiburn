@@ -2,7 +2,7 @@
 
 Native tools for getting more from your coding-agent sessions. antiburn is vendor-agnostic, with a shared foundation and an adapter for each agent. **Claude Code is the first rollout:** account usage, reset times and pace above its prompt, in both Terminal and the Code tab of Claude Desktop.
 
-The plugin works without the antiburn desktop app or CLI. The current repository candidate is **0.2.7**; other agent adapters are not published yet.
+The plugin works without the antiburn desktop app or CLI. The current repository candidate is **0.2.8**; other agent adapters are not published yet.
 
 [Install](#install) · [Usage](#use-the-claude-mod) · [Supported agents](#supported-agents) · [Privacy](#privacy)
 
@@ -39,7 +39,7 @@ The usage-state demos use synthetic preview data; the hover examples show reset 
 
 | Agent                          | Rollout status                 | What is available                                                                       |
 | ------------------------------ | ------------------------------ | --------------------------------------------------------------------------------------- |
-| Claude Code                    | 0.2.7 repository candidate     | Native usage mod in Terminal and Desktop Code; install below                            |
+| Claude Code                    | 0.2.8 repository candidate     | Native usage mod in Terminal and Desktop Code; install below                            |
 | Codex, Cursor, OpenCode and Pi | Unpublished adapter candidates | Shared development foundation; no public installation or native compatibility claim yet |
 
 Each adapter connects the shared product to its agent's package format, lifecycle and UI. Features depend on what that host exposes. Claude's usage meters do not imply equivalent quota access on other vendors.
@@ -57,15 +57,13 @@ claude plugin install antiburn@antiburn --scope user
 
 Open a new Claude Code session. In an existing session, run `/reload-plugins`; restart Claude Code if the mod does not appear. Installation needs no antiburn configuration flags. In Desktop, use the **Code** tab. The mod appears once the session initializes; the blank new-session landing page has no active mod UI.
 
-The repository candidate is **0.2.7**, with a shared Desktop usage fade and compact
-mod spacing. It retains responsive meters and anchored reset/pace hover details. Its candidate catalog selects artifact
-`8b2e7fd22c40e69021088fe079d2bf50c472c312`. The catalog on `main`
-determines the version installed by these commands; preparing a candidate does
-not promote it. The submitted 0.2.4 artifact remains unchanged. Installation
-does not depend on the feature branch. See the
-[distribution guide](../docs/plugins/distribution.md) for promotion requirements
-and the [validation scope](../docs/plugins/validation.md) for remaining native
-Desktop and hosted-delivery acceptance.
+The repository marketplace catalog pins **0.2.8** at
+`0c8495b031b3cbff1ce2baf46f872cc29fe1c365`. This version gives the Weekly meter
+the full strip when the account limit list confirms there is no 5-hour limit.
+It retains the Desktop usage fade, compact mod spacing, responsive meters, and
+anchored reset and pace details. See the
+[distribution guide](../docs/plugins/distribution.md) for how the catalog selects
+the installed version.
 
 ## Use the Claude mod
 
@@ -83,7 +81,7 @@ In Terminal, press **Ctrl+X**, then **Tab** to focus the usage strip. Use **Tab*
 
 ## Privacy
 
-The public Claude mod reads native host quota measurements first. In Desktop Code, if those readings are empty or unavailable, it can request account usage from Anthropic through Claude Code's authenticated HTTP API. Claude Code keeps the credential; the mod receives an opaque authorization handle.
+The public Claude mod reads native host quota measurements first. In Desktop Code, if those readings are empty or unavailable, it can request account usage from Anthropic through Claude Code's authenticated HTTP API. In Terminal and Claude Desktop’s Code tab, a Weekly reading without a 5-hour reading can also trigger an account usage request to check whether the account has a 5-hour limit. Claude Code keeps the credential; the mod receives an opaque authorization handle.
 
 - No model calls, prompt submissions, usage polling or automatic retry timers.
 - No reading of transcripts, project files, CLI caches or credentials files.
@@ -130,7 +128,7 @@ claude --plugin-dir ./plugins/antiburn
 
 For contributor documentation, see the [development guide](antiburn-live/README.md), [shared core](../packages/antiburn-plugin-core/README.md) and [plugin architecture](../docs/plugins/architecture.md).
 
-This is the plugin's page within the **antiburn/antiburn** repository. The [bundled 0.2.7 README](antiburn/README.md) describes the current repository candidate; the catalog's exact artifact SHA identifies the reviewed snapshot. This page is the current installation and usage guide. Plugin versions are independent of desktop app versions.
+This is the plugin's page within the **antiburn/antiburn** repository. The [bundled 0.2.8 README](antiburn/README.md) describes the current repository candidate; the catalog's exact artifact SHA identifies the reviewed snapshot. This page is the current installation and usage guide. Plugin versions are independent of desktop app versions.
 
 [Open an issue](https://github.com/antiburn/antiburn/issues) with the plugin and host versions, the affected surface and steps to reproduce. Leave credentials and private session content out of public reports. Contributions follow [CONTRIBUTING.md](../CONTRIBUTING.md). Licensed under [MIT](../LICENSE); bundled Bitcount lettering retains its [SIL OFL notice](antiburn/assets/bitcount/OFL.txt).
 

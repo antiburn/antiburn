@@ -30,6 +30,7 @@ fn repository_policy_fixture() -> (tempfile::TempDir, Store) {
                 title: None,
                 title_source: None,
                 cwd: Some(format!("{REPOSITORY_ROOT}/src")),
+                recorded_cwd: Some(String::new()),
                 surface: "cli".into(),
                 updated_at_epoch: Some(1),
                 activity_cursor: String::new(),
@@ -182,18 +183,27 @@ async fn repository_policy_write_failure_leaves_file_and_sessions_unchanged() {
     assert!(store.recent_sessions(0, 10).unwrap().is_empty());
 }
 
-#[test]
-fn retrying_repository_toggle_repairs_a_failed_ignored_path_write() {
-    use std::future::{Future, poll_fn};
-    use std::task::Poll;
+#[tokio::test]
+async fn retrying_repository_toggle_repairs_a_failed_ignored_path_write() {
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::OpenOptionsExt;
+    #[cfg(windows)]
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .max_blocking_threads(1)
-        .build()
-        .unwrap();
+    #[cfg(unix)]
+    // SAFETY: geteuid only reads the current process identity.
+    if unsafe { libc::geteuid() } == 0 {
+        // Root bypasses directory write permissions.
+        return;
+    }
+
     for enabled in [false, true] {
         let (_dir, store) = repository_policy_fixture();
         store.set_repository_enabled("widgets", !enabled).unwrap();
+        let before = store.repository_policy_snapshot().unwrap().generation;
         let file = ignored_paths::state_path(store.state_dir());
         let entries = if enabled {
             vec![serde_json::json!({ "path": REPOSITORY_ROOT })]
@@ -204,59 +214,53 @@ fn retrying_repository_toggle_repairs_a_failed_ignored_path_write() {
             "orgs": { (IGNORE_SCOPE): entries }
         }))
         .unwrap();
-        std::fs::write(&file, &saved).unwrap();
+        fs::write(&file, &saved).unwrap();
 
-        runtime.block_on(async {
-            let (started_tx, started_rx) = std::sync::mpsc::channel();
-            let (release_tx, release_rx) = std::sync::mpsc::channel();
-            // Hold the only blocking worker until the file read and policy
-            // commit finish. The next file write cannot start before release.
-            let blocker = tokio::task::spawn_blocking(move || {
-                started_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-            });
-            started_rx.recv().unwrap();
-            let mut request = Box::pin(set_enabled(&store, "widgets", enabled));
-            poll_fn(|context| {
-                assert!(request.as_mut().poll(context).is_pending());
-                if store.repositories().unwrap()[0].enabled == enabled {
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                }
-            })
-            .await;
-            let generation = store.repository_policy_snapshot().unwrap().generation;
-            std::fs::remove_file(&file).unwrap();
-            std::fs::create_dir(&file).unwrap();
-            release_tx.send(()).unwrap();
+        // Keep the existing file readable but prevent its atomic update.
+        #[cfg(unix)]
+        let original_permissions = fs::metadata(store.state_dir()).unwrap().permissions();
+        #[cfg(unix)]
+        fs::set_permissions(store.state_dir(), fs::Permissions::from_mode(0o500)).unwrap();
+        #[cfg(windows)]
+        let read_handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&file)
+            .unwrap();
 
-            let error = request.await.unwrap_err();
-            blocker.await.unwrap();
+        let result = set_enabled(&store, "widgets", enabled).await;
 
-            assert!(error.to_string().contains("failed to atomically replace"));
-            assert_eq!(store.repositories().unwrap()[0].enabled, enabled);
-            assert_eq!(store.recent_sessions(0, 10).unwrap().len(), 1);
-            assert!(file.is_dir());
-            std::fs::remove_dir(&file).unwrap();
-            std::fs::write(&file, &saved).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(store.state_dir(), original_permissions).unwrap();
+        #[cfg(windows)]
+        drop(read_handle);
 
-            assert!(set_enabled(&store, "widgets", enabled).await.unwrap());
+        let error = result.unwrap_err().to_string();
+        #[cfg(unix)]
+        assert!(error.contains("failed to create temporary file"), "{error}");
+        #[cfg(windows)]
+        assert!(error.contains("failed to atomically replace"), "{error}");
+        let policy = store.repository_policy_snapshot().unwrap();
+        assert!(policy.generation > before);
+        assert_eq!(policy.ignored_paths.contains(REPOSITORY_ROOT), !enabled);
+        assert_eq!(store.repositories().unwrap()[0].enabled, enabled);
+        assert_eq!(store.recent_sessions(0, 10).unwrap().len(), 1);
+        assert_eq!(fs::read(&file).unwrap(), saved);
 
-            assert_eq!(
-                ignored_paths::load_ignored(store.state_dir(), IGNORE_SCOPE)
-                    .contains(REPOSITORY_ROOT),
-                !enabled
-            );
-            assert_eq!(
-                store.repository_policy_snapshot().unwrap().generation,
-                generation
-            );
-            assert_eq!(
-                store.recent_sessions(0, 10).unwrap().len(),
-                usize::from(enabled)
-            );
-        });
+        assert!(set_enabled(&store, "widgets", enabled).await.unwrap());
+
+        assert_eq!(
+            ignored_paths::load_ignored(store.state_dir(), IGNORE_SCOPE).contains(REPOSITORY_ROOT),
+            !enabled
+        );
+        assert_eq!(
+            store.repository_policy_snapshot().unwrap().generation,
+            policy.generation
+        );
+        assert_eq!(
+            store.recent_sessions(0, 10).unwrap().len(),
+            usize::from(enabled)
+        );
     }
 }
 

@@ -2,14 +2,96 @@
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
-use std::{io::Read, time::Duration};
+use std::{collections::BTreeSet, ffi::OsStr, io::Read, time::Duration};
 use url::Url;
 
-/// Display metadata for browser consent, not a physical-device identity.
-pub const DEVICE_NAME: &str = "Antiburn desktop";
-/// The only first-party permission accepted by this desktop connection.
-pub const SCOPE: &str = "capture:write";
+const DEFAULT_DEVICE_NAME: &str = "Antiburn Desktop";
+
+/// Returns display metadata for the browser consent page, not a device ID.
+/// Run on a blocking worker. The lookup uses local OS settings, not DNS.
+pub(super) fn device_name() -> String {
+    hostname::get()
+        .ok()
+        .as_deref()
+        .and_then(short_hostname)
+        .unwrap_or(DEFAULT_DEVICE_NAME)
+        .to_owned()
+}
+
+/// Shares only the first hostname segment, and never a domain suffix or IP.
+fn short_hostname(hostname: &OsStr) -> Option<&str> {
+    let label = hostname.to_str()?.split('.').next()?;
+    let bytes = label.as_bytes();
+    (bytes.len() <= 63
+        && bytes.first()?.is_ascii_alphanumeric()
+        && bytes.last()?.is_ascii_alphanumeric()
+        && bytes.iter().any(u8::is_ascii_alphabetic)
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        && !label.eq_ignore_ascii_case("localhost"))
+    .then_some(label)
+}
+#[cfg(test)]
+pub const CAPTURE_SCOPE: &str = "capture:write";
+#[cfg(test)]
+pub const CAPTURE_AND_SESSION_SCOPE: &str = "capture:write sessions:list sessions:read";
+#[cfg(test)]
+pub const CAPTURE_SESSION_AND_TEAM_JOIN_SCOPE: &str =
+    "capture:write sessions:list sessions:read workspaces:join";
+/// CLI read scope plus workspace member listing. Used only in tests.
+#[cfg(test)]
+pub const CAPTURE_SESSION_AND_MEMBERS_SCOPE: &str =
+    "capture:write sessions:list sessions:read members:read";
+
+/// Device actions this version understands. Unknown names never enable a feature.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DeviceAction {
+    CaptureWrite,
+    SessionList,
+    SessionRead,
+    MembersRead,
+}
+
+/// Actions this release needs for Desktop and its bundled CLI. The server checks workspace permissions separately.
+pub(super) const REQUIRED_ACTIONS: &[DeviceAction] = &[
+    #[cfg(unix)]
+    DeviceAction::CaptureWrite,
+    DeviceAction::SessionList,
+    DeviceAction::SessionRead,
+    DeviceAction::MembersRead,
+];
+
+impl DeviceAction {
+    pub(super) const fn name(self) -> &'static str {
+        match self {
+            Self::CaptureWrite => "capture:write",
+            Self::SessionList => "sessions:list",
+            Self::SessionRead => "sessions:read",
+            Self::MembersRead => "members:read",
+        }
+    }
+}
+
+/// Keep unknown names when comparing grants so refresh cannot widen their scope.
+pub(super) fn scope_names(scope: &str) -> Option<BTreeSet<&str>> {
+    if !bounded(scope, 256) {
+        return None;
+    }
+    let names: BTreeSet<_> = scope.split_ascii_whitespace().collect();
+    (!names.is_empty()
+        && names
+            .iter()
+            .all(|name| name.bytes().all(|b| b.is_ascii_graphic())))
+    .then_some(names)
+}
+
+fn same_actions(left: &str, right: &str) -> bool {
+    scope_names(left).is_some_and(|names| scope_names(right).as_ref() == Some(&names))
+}
+
 /// Maximum opaque access lifetime in seconds; refresh does not extend the grant deadline.
 pub const MAX_ACCESS_SECONDS: u64 = 900;
 /// Maximum initial fixed grant lifetime in seconds.
@@ -23,26 +105,37 @@ pub struct Config {
     pub issuer: String,
     pub resource: String,
     pub authorization: Url,
+    /// Device endpoint for exchanging an approval code or rotating credentials.
     pub token: Url,
     pub session: Url,
+    pub workspaces: Url,
     pub revocation: Url,
+    /// Canonical browser dashboard origin. Never send device proof to it.
+    pub dashboard: Option<Url>,
 }
 
 impl Config {
-    /// Use local defaults with debug assertions only when both origins are absent.
-    /// Partial or invalid overrides disable authentication. Other builds need explicit HTTPS.
+    /// Default both origins to localhost in debug and to Antiburn Cloud in release.
+    /// Partial or invalid overrides disable authentication.
     pub fn from_build() -> Option<Self> {
-        Self::from_origins(
+        let mut config = Self::from_origins(
             option_env!("ANTIBURN_CLOUD_ISSUER"),
             option_env!("ANTIBURN_CLOUD_RESOURCE"),
-        )
+        )?;
+        config.dashboard = option_env!("ANTIBURN_CLOUD_DASHBOARD").and_then(canonical_origin);
+        Some(config)
     }
 
     /// Keep explicit origins as one complete pair; never fill a missing override.
     fn from_origins(issuer: Option<&str>, resource: Option<&str>) -> Option<Self> {
         match (issuer, resource) {
-            (None, None) if cfg!(debug_assertions) => {
-                Self::parse("http://localhost:3000", "http://localhost:3000")
+            (None, None) => {
+                let origin = if cfg!(debug_assertions) {
+                    "http://localhost:3000"
+                } else {
+                    "https://api.antiburn.com"
+                };
+                Self::parse(origin, origin)
             }
             (Some(issuer), Some(resource)) => Self::parse(issuer, resource),
             _ => None,
@@ -51,30 +144,33 @@ impl Config {
 
     /// Reject aliases, credentials, paths, and remote HTTP rather than normalizing authority.
     pub fn parse(issuer: &str, resource: &str) -> Option<Self> {
-        /// Require the exact public origin string used by callback and response proofs.
-        fn canonical(value: &str) -> Option<Url> {
-            let url = Url::parse(value).ok()?;
-            ((url.scheme() == "https" || debug_loopback_http(&url))
-                && url.host_str().is_some()
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none()
-                && url.path() == "/"
-                && url.origin().ascii_serialization() == value)
-                .then_some(url)
-        }
-        canonical(issuer)?;
-        let resource_url = canonical(resource)?;
+        canonical_origin(issuer)?;
+        let resource_url = canonical_origin(resource)?;
         Some(Self {
             issuer: issuer.to_owned(),
             resource: resource.to_owned(),
-            authorization: resource_url.join("desktop/authorize").ok()?,
-            token: resource_url.join("v1/desktop/token").ok()?,
-            revocation: resource_url.join("v1/desktop/logout").ok()?,
-            session: resource_url.join("v1/desktop/session").ok()?,
+            authorization: resource_url.join("devices/authorize/account").ok()?,
+            token: resource_url.join("v1/devices/token").ok()?,
+            revocation: resource_url.join("v1/devices/grants/current/revoke").ok()?,
+            session: resource_url.join("v1/devices/grants/current").ok()?,
+            workspaces: resource_url.join("v1/captures/destinations").ok()?,
+            dashboard: None,
         })
     }
+}
+
+/// Accept an exact origin, not a route, a credential, or a redirect target.
+fn canonical_origin(value: &str) -> Option<Url> {
+    let url = Url::parse(value).ok()?;
+    ((url.scheme() == "https" || debug_loopback_http(&url))
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.path() == "/"
+        && url.origin().ascii_serialization() == value)
+        .then_some(url)
 }
 
 /// Admit plaintext only for exact loopback hosts when debug assertions are enabled.
@@ -111,9 +207,11 @@ pub enum Failure {
 pub struct User {
     pub id: String,
     pub display_name: String,
+    #[serde(skip)]
+    pub avatar_url: Option<String>,
 }
 
-/// Destination kind used to reject team grants in the personal-only native path.
+/// The kind of a verified workspace or an available destination in its list.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceKind {
@@ -121,7 +219,7 @@ pub enum WorkspaceKind {
     Team,
 }
 
-/// Granted destination and display metadata, not a user-selectable upload fallback.
+/// Destination and display metadata. This is not a grant or upload fallback.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Workspace {
@@ -130,8 +228,36 @@ pub struct Workspace {
     pub kind: WorkspaceKind,
 }
 
-/// Desktop grant authority, not captured coding-session metadata.
-/// Validation must precede use; access and fixed grant deadlines stay separate.
+impl Workspace {
+    /// Validate display data before it reaches grant selection or the renderer.
+    pub(super) fn valid(&self) -> bool {
+        bounded(&self.id, 256) && bounded(&self.name, 256)
+    }
+}
+
+/// One destination in the server's current eligible list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EligibleWorkspace {
+    #[serde(flatten)]
+    pub workspace: Workspace,
+    /// Opaque membership fence for Team; Personal has no membership generation.
+    #[serde(skip_serializing)]
+    pub membership_generation: Option<String>,
+    /// The Team's verified GitHub organization, if the list has exactly one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) github_organization: Option<GithubOrganization>,
+}
+
+/// Verified display identity. It does not prove membership or grant consent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(super) struct GithubOrganization {
+    subject: String,
+    login: String,
+}
+
+/// Account session plus the local Personal anchor used by older desktop adapters.
+/// The anchor comes from the eligible list, not from the token or session wire.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Session {
@@ -156,17 +282,16 @@ impl Session {
         Ok(())
     }
 
-    /// Validate stable grant bindings even when the previous access token has expired.
+    /// Validate the saved account binding and its local Personal anchor.
     pub fn validate_grant(&self, config: &Config, now: i64) -> Result<(), Failure> {
         if !bounded(&self.user.id, 256)
             || !bounded(&self.user.display_name, 256)
             || !bounded(&self.grant_id, 256)
             || !bounded(&self.device_name, 100)
-            || !bounded(&self.workspace.id, 256)
-            || !bounded(&self.workspace.name, 256)
             || self.workspace.kind != WorkspaceKind::Personal
+            || !self.workspace.valid()
             || self.resource != config.resource
-            || self.scope != SCOPE
+            || scope_names(&self.scope).is_none()
             || self.iss != config.issuer
             || self.expires_at <= now
             || self.expires_at > now.saturating_add(MAX_GRANT_SECONDS)
@@ -176,17 +301,30 @@ impl Session {
         Ok(())
     }
 
-    /// Pin ownership, scope, origin, and the fixed deadline across refresh rotation.
-    /// Renamed account/workspace display labels do not change authority.
+    /// Check one known action, independently of new actions sent by the service.
+    pub(super) fn allows(&self, action: DeviceAction) -> bool {
+        scope_names(&self.scope).is_some_and(|names| names.contains(action.name()))
+    }
+
+    /// Match the grant ID and fixed deadline exposed to the renderer.
+    /// Callers must check account and destination authority separately.
+    pub(super) fn matches_grant_identity(&self, grant_id: &str, expires_at: i64) -> bool {
+        self.grant_id == grant_id && self.expires_at == expires_at
+    }
+
+    pub(super) fn needs_access_update(&self) -> bool {
+        REQUIRED_ACTIONS.iter().any(|&action| !self.allows(action))
+    }
+
+    /// Pin account grant authority and the local Personal anchor across rotation.
     pub fn same_grant(&self, other: &Self) -> bool {
         self.user.id == other.user.id
-            && self.grant_id == other.grant_id
+            && self.matches_grant_identity(&other.grant_id, other.expires_at)
             && self.workspace.id == other.workspace.id
             && self.workspace.kind == other.workspace.kind
             && self.resource == other.resource
-            && self.scope == other.scope
+            && same_actions(&self.scope, &other.scope)
             && self.iss == other.iss
-            && self.expires_at == other.expires_at
     }
 }
 
@@ -196,6 +334,7 @@ impl Session {
 pub struct Identity {
     pub id: String,
     pub login: String,
+    pub avatar_url: Option<String>,
 }
 
 impl From<&Session> for Identity {
@@ -203,6 +342,7 @@ impl From<&Session> for Identity {
         Self {
             id: value.user.id.clone(),
             login: value.user.display_name.clone(),
+            avatar_url: value.user.avatar_url.clone(),
         }
     }
 }
@@ -210,6 +350,46 @@ impl From<&Session> for Identity {
 /// Reject empty, oversized, or control-bearing wire strings without logging their values.
 fn bounded(value: &str, maximum: usize) -> bool {
     !value.is_empty() && value.len() <= maximum && !value.chars().any(char::is_control)
+}
+
+const AVATAR_SCHEME: &str = "https";
+const AVATAR_HOST: &str = "avatars.githubusercontent.com";
+const AVATAR_PATH_PREFIX: &str = "/u/";
+
+/// Ignore unusable display metadata and request a small image.
+fn deserialize_avatar_url<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let value = Box::<RawValue>::deserialize(deserializer)?;
+    let avatar_url = serde_json::from_str::<String>(value.get())
+        .ok()
+        .filter(|value| bounded(value, 2048))
+        .and_then(|value| url::Url::parse(&value).ok())
+        .filter(|url| {
+            url.scheme() == AVATAR_SCHEME
+                && url.host_str() == Some(AVATAR_HOST)
+                && url.port().is_none()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none()
+                && url
+                    .path()
+                    .strip_prefix(AVATAR_PATH_PREFIX)
+                    .is_some_and(|path| !path.is_empty())
+        })
+        .map(|mut url| {
+            let query = url
+                .query_pairs()
+                .filter(|(name, _)| name != "s")
+                .map(|(name, value)| (name.into_owned(), value.into_owned()))
+                .collect::<Vec<_>>();
+            url.query_pairs_mut()
+                .clear()
+                .extend_pairs(query)
+                .append_pair("s", "128");
+            url.into()
+        });
+    Ok(avatar_url)
 }
 
 /// Parse the wire deadline to UTC seconds; malformed input cannot restore access.
@@ -222,7 +402,6 @@ fn deadline(value: &str) -> Result<i64, Failure> {
 /// Untrusted token response. Decoding is not acceptance; retain bounded refresh
 /// proof for cleanup even when another field fails authority validation.
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Tokens {
     pub access_token: String,
     pub refresh_token: String,
@@ -230,11 +409,19 @@ pub struct Tokens {
     pub token_type: String,
     pub grant_id: String,
     pub user_id: String,
-    pub workspace_id: String,
+    // Decode old responses only so their bounded refresh proof can be revoked.
+    #[serde(rename = "workspace_id", default, deserialize_with = "legacy_claim")]
+    pub(super) legacy_workspace_id: bool,
+    #[serde(rename = "workspace", default, deserialize_with = "legacy_claim")]
+    pub(super) legacy_workspace: bool,
     pub grant_expires_at: String,
     pub scope: String,
     pub resource: String,
     pub iss: String,
+}
+
+fn legacy_claim<'de, D: serde::Deserializer<'de>>(value: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(value).map(|_| true)
 }
 
 impl Tokens {
@@ -257,8 +444,9 @@ impl Tokens {
         let expires_at = deadline(&self.grant_expires_at)?;
         if !bounded(&self.grant_id, 256)
             || !bounded(&self.user_id, 256)
-            || !bounded(&self.workspace_id, 256)
-            || self.scope != SCOPE
+            || self.legacy_workspace_id
+            || self.legacy_workspace
+            || scope_names(&self.scope).is_none()
             || self.resource != config.resource
             || self.iss != config.issuer
             || expires_at <= now
@@ -270,56 +458,93 @@ impl Tokens {
     }
 
     /// Require the independently verified session to confirm every token grant binding.
-    pub fn matches_session(&self, session: &Session) -> bool {
+    pub fn matches_session(&self, session: &AccountSession) -> bool {
         self.grant_id == session.grant_id
-            && self.user_id == session.user.id
-            && self.workspace_id == session.workspace.id
-            && deadline(&self.grant_expires_at).ok() == Some(session.expires_at)
-            && self.scope == session.scope
+            && self.user_id == session.user_id
+            && deadline(&self.grant_expires_at)
+                .is_ok_and(|expires_at| deadline(&session.grant_expires_at) == Ok(expires_at))
+            && same_actions(&self.scope, &session.scope)
             && self.resource == session.resource
             && self.iss == session.iss
     }
 }
 
-/// Exact flat session wire shape; deadline conversion does not itself validate authority.
+/// Account session wire response. Reject legacy workspace authority claims.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SessionResponse {
-    user_id: String,
-    display_name: Option<String>,
-    workspace_id: String,
-    workspace_name: String,
-    grant_id: String,
-    device_name: String,
-    scope: String,
-    resource: String,
-    grant_expires_at: String,
-    access_expires_at: String,
-    iss: String,
+pub struct AccountSession {
+    pub user_id: String,
+    pub display_name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_avatar_url")]
+    pub avatar_url: Option<String>,
+    pub grant_id: String,
+    pub device_name: String,
+    pub scope: String,
+    pub resource: String,
+    pub grant_expires_at: String,
+    pub access_expires_at: String,
+    pub iss: String,
+    #[serde(
+        rename = "workspace_id",
+        default,
+        deserialize_with = "reject_workspace_claim"
+    )]
+    _legacy_workspace_id: (),
+    #[serde(
+        rename = "workspace",
+        default,
+        deserialize_with = "reject_workspace_claim"
+    )]
+    _legacy_workspace: (),
 }
 
-impl TryFrom<SessionResponse> for Session {
-    type Error = Failure;
+fn reject_workspace_claim<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom("legacy workspace claim"))
+}
 
-    fn try_from(value: SessionResponse) -> Result<Self, Self::Error> {
-        Ok(Self {
+impl AccountSession {
+    /// Attach the verified Personal adapter destination. The caller validates the result.
+    pub(super) fn with_personal(self, workspace: Workspace) -> Result<Session, Failure> {
+        Ok(Session {
             user: User {
-                id: value.user_id,
-                display_name: value.display_name.unwrap_or_else(|| "Cloud account".into()),
+                id: self.user_id,
+                display_name: self.display_name.unwrap_or_else(|| "Cloud account".into()),
+                avatar_url: self.avatar_url,
             },
-            grant_id: value.grant_id,
-            device_name: value.device_name,
-            workspace: Workspace {
-                id: value.workspace_id,
-                name: value.workspace_name,
-                kind: WorkspaceKind::Personal,
-            },
-            resource: value.resource,
-            scope: value.scope,
-            iss: value.iss,
-            expires_at: deadline(&value.grant_expires_at)?,
-            access_expires_at: deadline(&value.access_expires_at)?,
+            grant_id: self.grant_id,
+            device_name: self.device_name,
+            workspace,
+            resource: self.resource,
+            scope: self.scope,
+            iss: self.iss,
+            expires_at: deadline(&self.grant_expires_at)?,
+            access_expires_at: deadline(&self.access_expires_at)?,
         })
+    }
+}
+
+#[cfg(test)]
+impl From<Session> for AccountSession {
+    fn from(session: Session) -> Self {
+        fn format(seconds: i64) -> String {
+            time::OffsetDateTime::from_unix_timestamp(seconds)
+                .unwrap()
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap()
+        }
+        Self {
+            user_id: session.user.id,
+            display_name: Some(session.user.display_name),
+            avatar_url: session.user.avatar_url,
+            grant_id: session.grant_id,
+            device_name: session.device_name,
+            scope: session.scope,
+            resource: session.resource,
+            grant_expires_at: format(session.expires_at),
+            access_expires_at: format(session.access_expires_at),
+            iss: session.iss,
+            _legacy_workspace_id: (),
+            _legacy_workspace: (),
+        }
     }
 }
 
@@ -332,20 +557,69 @@ pub struct Attempt {
     pub expires_at: i64,
     pub epoch: String,
     pub generation: u64,
+    pub(super) upgrade: Option<AccessUpgrade>,
 }
 
-/// OS-only refresh record. `session: None` permits logout only, never authentication;
-/// cleanup can retain one extra returned proof without replacing the original.
+/// Pin a replacement to the grant and account that requested the additional actions.
+#[derive(Clone)]
+pub(super) struct AccessUpgrade {
+    pub grant_id: String,
+    pub account_id: String,
+    pub requested_scope: String,
+}
+
+/// Store verified grant authority and its rotating refresh proof only in the OS vault.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Credential {
+    pub version: u8,
+    #[serde(rename = "generation")]
     pub epoch: String,
     pub issuer: String,
     pub resource: String,
     pub refresh_token: String,
-    #[serde(default)]
-    pub cleanup_refresh_tokens: Vec<String>,
-    pub session: Option<Session>,
+    pub session: Session,
+    /// Keep the previous credential intact until the new epoch is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) replacement: Option<ReplacementCredential>,
+    /// Keep both proofs for logout when neither may restore access.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) logout_only: bool,
+}
+
+/// Verified candidate saved alongside the previous credential in the same OS entry.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReplacementCredential {
+    #[serde(rename = "generation")]
+    pub epoch: String,
+    pub refresh_token: String,
+    pub session: Session,
+}
+
+impl Credential {
+    /// Select only the committed proof. Keep the other proof for revocation after a crash.
+    pub(super) fn for_epoch(mut self, epoch: &str) -> Option<Self> {
+        if self.logout_only {
+            return None;
+        }
+        if self.epoch != epoch {
+            self.select_replacement(|other| other == epoch);
+        }
+        (self.epoch == epoch).then_some(self)
+    }
+
+    pub(super) fn select_replacement(&mut self, matches: impl FnOnce(&str) -> bool) {
+        if let Some(other) = self
+            .replacement
+            .as_mut()
+            .filter(|other| matches(&other.epoch))
+        {
+            std::mem::swap(&mut self.epoch, &mut other.epoch);
+            std::mem::swap(&mut self.refresh_token, &mut other.refresh_token);
+            std::mem::swap(&mut self.session, &mut other.session);
+        }
+    }
 }
 
 /// Store one engine's rotating refresh credential and logout-only proofs.
@@ -354,13 +628,12 @@ pub struct Credential {
 /// Implementors must use secure storage, replace the whole record on write, and
 /// return errors without secrets. A read failure is not an absent credential.
 /// A successful write must be durable before it returns. Failed writes must not
-/// claim success; the engine closes access and keeps revocation uncertainty.
+/// claim success. Local state selects the generation that can restore access.
 /// These synchronous calls require the Cloud blocking-work permit.
 pub trait Vault: Send + Sync {
     /// Return absence only for a missing entry; malformed or inaccessible storage is an error.
     fn read(&self) -> Result<Option<Credential>, Failure>;
     /// Delete only when given `None`; deleting an absent credential succeeds.
-    /// The engine records confirmed revocation before requesting deletion.
     fn write(&self, credential: Option<&Credential>) -> Result<(), Failure>;
 }
 
@@ -372,15 +645,22 @@ pub struct KeyringVault {
 }
 impl KeyringVault {
     /// Derive the namespace in memory without opening the keyring during UI setup.
-    pub fn new(service: String, directory: &std::path::Path) -> Self {
-        let namespace =
-            URL_SAFE_NO_PAD.encode(Sha256::digest(directory.as_os_str().as_encoded_bytes()));
+    pub fn new(service: String, directory: &std::path::Path, config: Option<&Config>) -> Self {
+        let mut hash = Sha256::new();
+        hash.update(directory.as_os_str().as_encoded_bytes());
+        if let Some(config) = config {
+            hash.update([0]);
+            hash.update(&config.issuer);
+            hash.update([0]);
+            hash.update(&config.resource);
+        }
         Self {
             service,
-            account: format!("cloud-grant-v2-{namespace}"),
+            account: format!("cloud-grant-{}", URL_SAFE_NO_PAD.encode(hash.finalize())),
         }
     }
 }
+
 impl Vault for KeyringVault {
     fn read(&self) -> Result<Option<Credential>, Failure> {
         let entry = keyring::Entry::new(&self.service, &self.account)
@@ -389,12 +669,12 @@ impl Vault for KeyringVault {
             Ok(value) => {
                 let credential: Credential =
                     serde_json::from_str(&value).map_err(|_| Failure::CredentialFailed)?;
-                if credential.cleanup_refresh_tokens.len() > 1
+                if credential.version != 1
                     || !bounded(&credential.refresh_token, 16_384)
                     || credential
-                        .cleanup_refresh_tokens
-                        .iter()
-                        .any(|proof| !bounded(proof, 16_384))
+                        .replacement
+                        .as_ref()
+                        .is_some_and(|replacement| !bounded(&replacement.refresh_token, 16_384))
                 {
                     return Err(Failure::CredentialFailed);
                 }
@@ -437,7 +717,7 @@ pub enum TokenRequest<'a> {
 /// Send the desktop engine's first-party requests without retries or redirects.
 ///
 /// Implementors must bound responses and keep cookies, Origin, and raw errors
-/// out of this boundary. Only `session` sends access bearer proof. The controller
+/// out of this boundary. Only reads of session and workspace state send access bearer proof. The controller
 /// serializes credential operations; transport success does not grant access.
 /// Implementors can block only inside admitted Cloud blocking work.
 pub trait Transport: Send + Sync {
@@ -447,7 +727,9 @@ pub trait Transport: Send + Sync {
     /// An uncertain exchange must not retry the predecessor.
     fn exchange(&self, config: &Config, request: &TokenRequest<'_>) -> Result<Tokens, Failure>;
     /// Read current server authority; the engine checks all returned bindings.
-    fn session(&self, config: &Config, access: &str) -> Result<Session, Failure>;
+    fn session(&self, config: &Config, access: &str) -> Result<AccountSession, Failure>;
+    /// Return the current eligible list. A missing route or invalid list is an error.
+    fn workspaces(&self, config: &Config, access: &str) -> Result<Vec<EligibleWorkspace>, Failure>;
     /// Return success only for synchronous HTTP 204 confirming this proof's grant.
     fn revoke(&self, config: &Config, refresh: &str) -> Result<(), Failure>;
 }
@@ -494,6 +776,13 @@ fn decode<T: serde::de::DeserializeOwned>(
     if status != reqwest::StatusCode::OK {
         return Err(Failure::Offline);
     }
+    decode_json(response)
+}
+
+/// Decode a successful response after the caller checks its HTTP status.
+pub(super) fn decode_json<T: serde::de::DeserializeOwned>(
+    response: reqwest::blocking::Response,
+) -> Result<T, Failure> {
     let mut bytes = Vec::new();
     response
         .take(65_537)
@@ -531,15 +820,30 @@ impl Transport for HttpTransport {
         }
         Ok(tokens)
     }
-    fn session(&self, config: &Config, access: &str) -> Result<Session, Failure> {
-        let response: SessionResponse = decode(
-            client(&config.session)?
-                .get(config.session.clone())
-                .bearer_auth(access)
-                .send()
-                .map_err(|_| Failure::Offline)?,
-        )?;
-        response.try_into()
+    fn session(&self, config: &Config, access: &str) -> Result<AccountSession, Failure> {
+        let response = client(&config.session)?
+            .get(config.session.clone())
+            .bearer_auth(access)
+            .send()
+            .map_err(|_| Failure::Offline)?;
+        let session: AccountSession = decode(response)?;
+        deadline(&session.grant_expires_at)?;
+        deadline(&session.access_expires_at)?;
+        Ok(session)
+    }
+    fn workspaces(&self, config: &Config, access: &str) -> Result<Vec<EligibleWorkspace>, Failure> {
+        let response = client(&config.workspaces)?
+            .get(config.workspaces.clone())
+            .bearer_auth(access)
+            .send()
+            .map_err(|_| Failure::Offline)?;
+        match response.status() {
+            reqwest::StatusCode::UNAUTHORIZED => return Err(Failure::ReauthRequired),
+            reqwest::StatusCode::BAD_REQUEST => return Err(Failure::InvalidResponse),
+            reqwest::StatusCode::NOT_FOUND => return Err(Failure::Unavailable),
+            _ => {}
+        }
+        decode::<WorkspaceResponse>(response)?.try_into()
     }
     fn revoke(&self, config: &Config, refresh: &str) -> Result<(), Failure> {
         let response = client(&config.revocation)?
@@ -552,6 +856,138 @@ impl Transport for HttpTransport {
         } else {
             Err(Failure::Offline)
         }
+    }
+}
+
+#[derive(Deserialize)]
+struct WorkspaceResponse {
+    workspaces: Vec<WorkspaceEntry>,
+}
+
+#[derive(Deserialize)]
+struct WorkspaceEntry {
+    workspace_id: String,
+    name: String,
+    #[serde(rename = "type")]
+    kind: WorkspaceKind,
+    // This field is required, including when its value is null.
+    #[serde(deserialize_with = "Option::deserialize")]
+    membership_generation: Option<String>,
+    identities: Option<Box<RawValue>>,
+}
+
+/// Accept a single GitHub account slug without aliases or path components.
+pub(super) fn github_organization_slug(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    (bytes.len() <= 39
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+        && !value.contains("--"))
+    .then(|| value.to_ascii_lowercase())
+}
+
+/// Retain one verified GitHub organization on a Team. Other identity kinds do not affect the match.
+fn workspace_github_organization(
+    kind: &WorkspaceKind,
+    value: Option<Box<RawValue>>,
+) -> Option<GithubOrganization> {
+    if *kind != WorkspaceKind::Team {
+        return None;
+    }
+    #[derive(Deserialize)]
+    struct IdentityEntry<'a> {
+        provider: String,
+        #[serde(borrow)]
+        metadata: &'a RawValue,
+        #[serde(borrow)]
+        authority: Option<&'a RawValue>,
+        #[serde(borrow)]
+        subject: Option<&'a RawValue>,
+    }
+    #[derive(Deserialize)]
+    struct OrganizationMetadata<'a> {
+        kind: String,
+        #[serde(borrow)]
+        login: Option<&'a RawValue>,
+    }
+    let value = value?;
+    let identities = serde_json::from_str::<Vec<&RawValue>>(value.get()).ok()?;
+    let mut organizations = identities.into_iter().filter_map(|identity| {
+        // Serde accepts arrays for structs. The API requires objects.
+        if !identity.get().starts_with('{') {
+            return None;
+        }
+        let entry: IdentityEntry<'_> = serde_json::from_str(identity.get()).ok()?;
+        if entry.provider != "github" || !entry.metadata.get().starts_with('{') {
+            return None;
+        }
+        let metadata: OrganizationMetadata<'_> = serde_json::from_str(entry.metadata.get()).ok()?;
+        (metadata.kind == "organization").then_some((entry, metadata))
+    });
+    // Count candidates before validating their display fields.
+    let (entry, metadata) = organizations.next()?;
+    if organizations.next().is_some() {
+        return None;
+    }
+    let authority: String = serde_json::from_str(entry.authority?.get()).ok()?;
+    let subject: String = serde_json::from_str(entry.subject?.get()).ok()?;
+    let login: String = serde_json::from_str(metadata.login?.get()).ok()?;
+    if authority != "https://github.com" || !bounded(&subject, 256) || subject.trim() != subject {
+        return None;
+    }
+    Some(GithubOrganization {
+        subject,
+        login: github_organization_slug(&login)?,
+    })
+}
+
+impl TryFrom<WorkspaceResponse> for Vec<EligibleWorkspace> {
+    type Error = Failure;
+
+    fn try_from(response: WorkspaceResponse) -> Result<Self, Failure> {
+        if response.workspaces.len() > 100 {
+            return Err(Failure::InvalidResponse);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        response
+            .workspaces
+            .into_iter()
+            .map(|entry| {
+                let workspace = Workspace {
+                    id: entry.workspace_id,
+                    name: entry.name,
+                    kind: entry.kind,
+                };
+                if !workspace.valid()
+                    || !workspace.id.bytes().enumerate().all(|(index, byte)| {
+                        if matches!(index, 8 | 13 | 18 | 23) {
+                            byte == b'-'
+                        } else {
+                            byte.is_ascii_hexdigit()
+                        }
+                    })
+                    || workspace.id.len() != 36
+                    || !seen.insert(workspace.id.to_ascii_lowercase())
+                    || !match (&workspace.kind, &entry.membership_generation) {
+                        (WorkspaceKind::Personal, None) => true,
+                        (WorkspaceKind::Team, Some(value)) => bounded(value, 256),
+                        _ => false,
+                    }
+                {
+                    return Err(Failure::InvalidResponse);
+                }
+                let github_organization =
+                    workspace_github_organization(&workspace.kind, entry.identities);
+                Ok(EligibleWorkspace {
+                    workspace,
+                    membership_generation: entry.membership_generation,
+                    github_organization,
+                })
+            })
+            .collect()
     }
 }
 

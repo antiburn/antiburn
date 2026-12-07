@@ -97,9 +97,6 @@ mod popover_peek;
 mod provider_accounts;
 mod provider_usage;
 pub mod remediation;
-mod remote_cache;
-mod remote_sessions;
-mod remote_sync;
 #[cfg(test)]
 #[path = "../eval/replay/mod.rs"]
 mod replay;
@@ -108,9 +105,11 @@ mod retention;
 mod runtime_pricing;
 mod runtime_pricing_config;
 mod scan;
+mod session_folder_paths;
 mod session_lifecycle;
 mod session_projection;
 mod settings;
+mod ssh_cleanup;
 mod startup_registration;
 mod storage_health;
 mod store;
@@ -264,7 +263,8 @@ pub fn run() {
         // never chooses this location; the shell does, and hands it to the
         // engine's state helpers as an explicit argument.
         let data_dir = app.path().app_data_dir()?;
-        app.manage(store::Store::open(&data_dir)?);
+        let store = tauri::async_runtime::block_on(retention::open_store(data_dir.clone()))?;
+        app.manage(store);
         app.manage(remediation::RemediationController::new(data_dir.clone()));
         let main_window_state = main_window::MainWindowState::load(&app.state::<store::Store>());
         app.manage(main_window_state);
@@ -331,15 +331,15 @@ pub fn run() {
         // Apply the persisted theme before any window shows, so the first
         // paint is already in the reader's chosen appearance. "system" and
         // anything unrecognized mean: follow the OS.
-        if let Ok(settings) = app.state::<store::Store>().settings() {
-            app.set_theme(match settings.theme.as_str() {
-                "light" => Some(tauri::Theme::Light),
-                "dark" => Some(tauri::Theme::Dark),
-                _ => None,
-            });
-            startup_registration::reconcile(app.handle(), settings.launch_at_login);
-        }
+        let settings = app.state::<store::Store>().settings_snapshot();
+        app.set_theme(match settings.theme.as_str() {
+            "light" => Some(tauri::Theme::Light),
+            "dark" => Some(tauri::Theme::Dark),
+            _ => None,
+        });
+        startup_registration::reconcile(app.handle(), settings.launch_at_login);
         app.manage(scan::ScanController::default());
+        app.manage(commands::session_stream::ActivityStreamState::default());
         app.manage(session_lifecycle::SessionEvents::default());
         app.manage(Schedulers::default());
         app.manage(popover::PopoverState::default());
@@ -356,9 +356,7 @@ pub fn run() {
 
         tray::create(app.handle())?;
         tray::install_usage_meter(app.handle());
-        if let Ok(settings) = app.state::<store::Store>().settings() {
-            app_presence::apply_at_launch(app.handle(), &settings);
-        }
+        app_presence::apply_at_launch(app.handle(), &settings);
         // After the tray, and on the main thread: the monitor reaches the
         // menu-bar item to unlight it. The popover itself is lazy, and its
         // dismissal path already treats a missing window as idle.
@@ -417,14 +415,8 @@ pub fn run() {
         });
         // Only file metadata, but keep it off the launch path.
         tauri::async_runtime::spawn_blocking(provider_usage::live::sources::log_cli_location);
-        let settings = app.state::<store::Store>().settings().ok();
         let snapshot = app.state::<usage_alerts::LiveUsage>().snapshot();
-        tray::sync_usage(
-            app.handle(),
-            &snapshot,
-            settings.is_some_and(|settings| settings.live_usage_active()),
-            true,
-        );
+        tray::sync_usage(app.handle(), &snapshot, settings.live_usage_active(), true);
         if let Some(schedulers) = app.try_state::<Schedulers>() {
             analytics::install_schedulers(app.handle(), &schedulers);
             schedulers.push(runtime_pricing::spawn_scheduler(app.handle()));
@@ -433,7 +425,6 @@ pub fn run() {
             schedulers.push(session_lifecycle::spawn(app.handle()));
             schedulers.push(session_projection::spawn(app.handle()));
             schedulers.push(scan::spawn_scheduler(app.handle()));
-            schedulers.push(remote_sync::spawn(app.handle()));
             schedulers.push(scan::live_poll::spawn_live_poll(app.handle()));
             schedulers.push(retention::spawn_scheduler(app.handle()));
             schedulers.push(insights_worker::spawn(app.handle()));
@@ -837,6 +828,8 @@ mod tests {
             "allow-add-scan-root",
             "allow-remove-scan-root",
             "allow-list-scan-roots",
+            "allow-list-session-folders",
+            "allow-set-scan-root-enabled",
             "allow-list-repositories",
             "allow-refresh-repositories",
             "allow-set-repository-enabled",
@@ -845,16 +838,6 @@ mod tests {
             "allow-get-consent-diagnostics",
             "allow-open-folder-access-settings",
             "allow-request-folder-access",
-            "allow-get-remote-hosts",
-            "allow-get-remote-sync-status",
-            "allow-check-remote-host",
-            "allow-add-remote-host",
-            "allow-update-remote-host",
-            "allow-set-remote-host-sync-enabled",
-            "allow-remove-remote-host",
-            "allow-scan-remote-host",
-            "allow-set-remote-sync-interval",
-            "allow-open-remote-helper-downloads",
             "allow-get-check-availability",
             "allow-open-main-window-section",
         ] {
@@ -867,6 +850,59 @@ mod tests {
         let default_capability = include_str!("../capabilities/default.json");
         assert!(default_capability.contains("\"settings\""));
         assert!(default_capability.contains("\"default\""));
+    }
+
+    #[test]
+    fn sessions_settings_windows_can_open_the_cloud_waitlist() {
+        let capability: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/sessions-waitlist.json")).unwrap();
+        assert_eq!(
+            capability["windows"],
+            serde_json::json!(["main", "settings"])
+        );
+        assert_eq!(
+            capability["permissions"],
+            serde_json::json!(["allow-open-cloud-waitlist"])
+        );
+        for source in [
+            include_str!("../tauri.conf.json"),
+            include_str!("../tauri.debug.conf.json"),
+        ] {
+            let config: serde_json::Value = serde_json::from_str(source).unwrap();
+            assert!(
+                config["app"]["security"]["capabilities"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&capability["identifier"])
+            );
+        }
+    }
+
+    #[test]
+    fn retired_ssh_commands_have_no_registered_handlers_or_default_permissions() {
+        let defaults = include_str!("../permissions/default.toml");
+        let main = include_str!("../capabilities/main.json");
+        let commands = include_str!("app_commands.rs");
+        for retired in [
+            "get_remote_hosts",
+            "get_remote_sync_status",
+            "check_remote_host",
+            "add_remote_host",
+            "update_remote_host",
+            "set_remote_host_sync_enabled",
+            "remove_remote_host",
+            "scan_remote_host",
+            "set_remote_sync_interval",
+            "open_remote_helper_downloads",
+        ] {
+            let permission = format!("\"allow-{}\"", retired.replace('_', "-"));
+            assert!(!defaults.contains(&permission), "retired {permission}");
+            assert!(!main.contains(&permission), "retired main {permission}");
+            assert!(
+                !commands.contains(&format!("\"{retired}\"")),
+                "retired {retired}"
+            );
+        }
     }
 
     #[test]
@@ -913,19 +949,12 @@ mod tests {
             "\"allow-get-folder-permissions\"",
             "\"allow-list-repositories\"",
             "\"allow-list-scan-roots\"",
+            "\"allow-list-session-folders\"",
+            "\"allow-set-scan-root-enabled\"",
             "\"allow-recheck-folder-permissions\"",
             "\"allow-refresh-repositories\"",
             "\"allow-remove-scan-root\"",
             "\"allow-set-repository-enabled\"",
-            "\"allow-get-remote-hosts\"",
-            "\"allow-check-remote-host\"",
-            "\"allow-add-remote-host\"",
-            "\"allow-update-remote-host\"",
-            "\"allow-set-remote-host-sync-enabled\"",
-            "\"allow-remove-remote-host\"",
-            "\"allow-scan-remote-host\"",
-            "\"allow-get-remote-sync-status\"",
-            "\"allow-set-remote-sync-interval\"",
             "\"allow-app-info\"",
             "\"allow-scan-history\"",
             "\"allow-cancel-scan\"",
@@ -939,6 +968,25 @@ mod tests {
         }
     }
 
+    const CLOUD_ACCOUNT_COMMANDS: &[&str] = &[
+        "cloud_backfill_sync",
+        "cloud_begin",
+        "cloud_cancel",
+        "cloud_enable_sync",
+        "cloud_open_dashboard",
+        "cloud_open_project_folder",
+        "cloud_project_groups",
+        "cloud_reapprove_team_sync",
+        "cloud_retry_sync",
+        "cloud_save_draft",
+        "cloud_set_sync_enabled",
+        "cloud_set_sync_project",
+        "cloud_sign_out",
+        "cloud_status",
+        "cloud_sync_status",
+        "cloud_workspaces",
+    ];
+
     #[test]
     fn cloud_commands_require_the_explicit_feature() {
         macro_rules! names {
@@ -947,14 +995,19 @@ mod tests {
             };
         }
         let commands: &[&str] = with_app_commands!(names);
-        assert_eq!(commands.contains(&"cloud_begin"), cfg!(feature = "cloud"));
-        assert_eq!(
-            commands
-                .iter()
-                .filter(|name| name.starts_with("cloud_"))
-                .count(),
-            if cfg!(feature = "cloud") { 19 } else { 0 }
-        );
+        let mut registered = commands
+            .iter()
+            .copied()
+            .filter(|name| name.starts_with("cloud_"))
+            .collect::<Vec<_>>();
+        registered.sort_unstable();
+        let mut expected = Vec::new();
+        if cfg!(feature = "cloud") {
+            expected.extend_from_slice(CLOUD_ACCOUNT_COMMANDS);
+            expected.push("cloud_preview_window");
+            expected.sort_unstable();
+        }
+        assert_eq!(registered, expected);
     }
 
     #[test]
@@ -992,22 +1045,19 @@ mod tests {
             capability["windows"],
             serde_json::json!(["main", "settings", "onboarding"])
         );
-        for permission in [
-            "allow-cloud-status",
-            "allow-cloud-begin",
-            "allow-cloud-cancel",
-            "allow-cloud-sign-out",
-            "allow-cloud-prepare-sync",
-            "allow-cloud-start-sync",
-        ] {
-            assert!(
-                capability["permissions"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|value| value == permission)
-            );
-        }
+        let mut permissions = capability["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect::<Vec<_>>();
+        permissions.sort_unstable();
+        let mut expected = CLOUD_ACCOUNT_COMMANDS
+            .iter()
+            .map(|command| format!("allow-{}", command.replace('_', "-")))
+            .collect::<Vec<_>>();
+        expected.sort_unstable();
+        assert_eq!(permissions, expected);
     }
 
     #[test]
@@ -1096,6 +1146,7 @@ mod tests {
                     title: None,
                     title_source: None,
                     cwd: None,
+                    recorded_cwd: Some(String::new()),
                     surface: "cli".into(),
                     updated_at_epoch: Some(100),
                     activity_cursor: String::new(),

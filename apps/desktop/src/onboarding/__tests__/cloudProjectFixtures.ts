@@ -11,6 +11,8 @@ import {
 } from "../../lib/cloud"
 import type { LocalToolsStatus } from "../../lib/ipcPayloads"
 
+type MockCloudOngoing = Mocked<CloudOngoingPort & Required<Pick<CloudOngoingPort, "backfill">>>
+
 /** Synthetic tool evidence. This helper never reads an installed CLI or skill. */
 export function localToolsStatus(
   phase: LocalToolsStatus["phase"] = "unavailable",
@@ -19,9 +21,10 @@ export function localToolsStatus(
   return {
     revision,
     phase,
-    cliInstalled: phase === "ready",
+    cliInstalled: phase === "installed" || phase === "ready",
     cliTested: phase === "ready",
     skillInstalled: phase === "ready",
+    terminal: phase === "ready" ? { command: "antiburn-dev", availability: "ready" } : null,
     reason: phase === "failed" ? "setup_unavailable" : null,
   }
 }
@@ -104,7 +107,7 @@ export function ongoingStatus(patch: Partial<CloudOngoingStatus> = {}): CloudOng
 /** Mock desktop IPC at its renderer boundary. DOM tests do not prove service integration. */
 export function cloudProjectFixture(): {
   port: CloudPort
-  ongoing: Mocked<CloudOngoingPort>
+  ongoing: MockCloudOngoing
   emit: (patch: Partial<CloudSnapshot>) => void
   emitSync: (status: CloudOngoingStatus) => void
   emitLocalTools: (status: LocalToolsStatus) => void
@@ -121,7 +124,7 @@ export function cloudProjectFixture(): {
   let changed: (next: CloudSnapshot) => void = () => {}
   let syncChanged: (next: CloudOngoingStatus) => void = () => {}
   const root = { sourceKind: "claude_jsonl" as const, path: "/Example/claude/projects/studio" }
-  const ongoing: Mocked<CloudOngoingPort> = {
+  const ongoing: MockCloudOngoing = {
     groups: vi.fn<CloudOngoingPort["groups"]>(async () => ({
       groups: [projectGroup()],
       sourceRoots: [root],
@@ -142,6 +145,15 @@ export function cloudProjectFixture(): {
         projectChoices: consent.projectChoices,
       }),
     ),
+    confirmTeamFolders: vi.fn<NonNullable<CloudOngoingPort["confirmTeamFolders"]>>(
+      async ({ destinationId }) =>
+        ongoingStatus({
+          status: "ready",
+          destinationId,
+          consentVersion: "desktop-project-sync-v1",
+          policyRevision: "renewed-policy",
+        }),
+    ),
     setProject: vi.fn<CloudOngoingPort["setProject"]>(async (change) =>
       ongoingStatus({
         status: "ready",
@@ -150,21 +162,26 @@ export function cloudProjectFixture(): {
         projects: change.selected ? change.projects : [],
       }),
     ),
-    pause: vi.fn<CloudOngoingPort["pause"]>(async () =>
+    setEnabled: vi.fn<CloudOngoingPort["setEnabled"]>(async (enabled) =>
       ongoingStatus({
-        status: "paused",
-        paused: true,
+        status: enabled ? "ready" : "paused",
+        deviceUploadEnabled: enabled,
+        paused: !enabled,
         consentVersion: "desktop-project-sync-v1",
       }),
     ),
     retry: vi.fn<CloudOngoingPort["retry"]>(async () =>
       ongoingStatus({ status: "ready", consentVersion: "desktop-project-sync-v1" }),
     ),
+    backfill: vi.fn<NonNullable<CloudOngoingPort["backfill"]>>(async () =>
+      ongoingStatus({ backfillInProgress: true }),
+    ),
   }
   const localTools = localToolsFixture()
   const port: CloudPort = {
     ...desktopCloudPort,
     ongoing,
+    workspaces: vi.fn(async () => null),
     read: vi.fn(async () => value),
     watch: vi.fn(async (listener) => {
       changed = listener
@@ -175,8 +192,6 @@ export function cloudProjectFixture(): {
       return value
     }),
     localTools: localTools.port,
-    prepareSync: vi.fn(async () => {}),
-    start: vi.fn(async () => ({ status: "upload_unavailable" as const })),
   }
   return {
     port,

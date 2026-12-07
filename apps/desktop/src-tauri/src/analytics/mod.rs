@@ -29,6 +29,7 @@ pub mod event;
 pub mod ingested_incidents;
 #[cfg(feature = "analytics")]
 mod resources;
+pub mod session;
 
 pub fn record_cli_operation(
     app: &tauri::AppHandle,
@@ -66,6 +67,8 @@ pub fn install_schedulers(_app: &tauri::AppHandle, _schedulers: &crate::Schedule
 #[cfg(not(feature = "analytics"))]
 pub fn record(_app: &tauri::AppHandle, _name: event::EventName, facts: event::Facts) {
     let _ = (
+        facts.session_context,
+        facts.session_visit_id,
         facts.bucket,
         facts.label,
         facts.detail,
@@ -94,6 +97,49 @@ pub fn record_interaction(_app: &tauri::AppHandle, interaction: event::Interacti
     match interaction {
         event::Interaction::SessionOpened { agent, environment } => {
             let _ = (agent, environment);
+        }
+        event::Interaction::PopoverSessionOpened { context, visit } => {
+            let _ = (context, visit);
+        }
+        event::Interaction::SessionDetailViewed {
+            context,
+            visit,
+            origin,
+        } => {
+            let _ = (context, visit, origin);
+        }
+        event::Interaction::SessionDetailStateObserved {
+            visit,
+            state,
+            origin,
+        } => {
+            let _ = (visit, state, origin);
+        }
+        event::Interaction::SessionDetailTabSelected {
+            tab,
+            context,
+            visit,
+        } => {
+            let _ = (tab, context, visit);
+        }
+        event::Interaction::SessionDetailUsed {
+            action,
+            context,
+            visit,
+        } => {
+            let _ = (action, context, visit);
+        }
+        event::Interaction::SessionFilterUsed { action } => {
+            let _ = action;
+        }
+        event::Interaction::SessionFilterResultsObserved { result } => {
+            let _ = result;
+        }
+        event::Interaction::SessionMetricSelected { metric, surface } => {
+            let _ = (metric, surface);
+        }
+        event::Interaction::BurnCheckReminderCompleted { action, outcome } => {
+            let _ = (action, outcome);
         }
         event::Interaction::SurfaceViewed { surface, origin } => {
             let _ = (surface, origin);
@@ -280,30 +326,6 @@ pub(crate) fn record_check_enablement_saved(
     _enabled: bool,
 ) {
     let _ = event::CheckEnablementId::from(detector);
-}
-
-#[cfg(not(feature = "analytics"))]
-pub fn record_remote_host_connection_checked(
-    _app: &tauri::AppHandle,
-    _outcome: event::RemoteConnectionOutcome,
-) {
-}
-
-#[cfg(not(feature = "analytics"))]
-pub fn record_remote_host_changed(
-    _app: &tauri::AppHandle,
-    _change: event::RemoteHostChange,
-    _configured_hosts: usize,
-) {
-}
-
-#[cfg(not(feature = "analytics"))]
-pub fn record_remote_sync_completed(
-    _app: &tauri::AppHandle,
-    _outcome: event::RemoteSyncOutcome,
-    _origin: event::RemoteSyncOrigin,
-    _cached_sessions: usize,
-) {
 }
 
 #[cfg(not(feature = "analytics"))]
@@ -522,6 +544,8 @@ mod enabled {
             original_timestamp: crate::store::now_rfc3339(),
             properties: event::Properties {
                 arch: event::arch(),
+                session_context: None,
+                session_visit_id: None,
                 bucket: None,
                 label: None,
                 detail: None,
@@ -603,78 +627,6 @@ mod enabled {
         let _ = record_event(app, name, facts);
     }
 
-    pub fn record_remote_host_connection_checked(
-        app: &tauri::AppHandle,
-        outcome: event::RemoteConnectionOutcome,
-    ) {
-        let label = match outcome {
-            event::RemoteConnectionOutcome::Ready => "ready",
-            event::RemoteConnectionOutcome::Authentication => "authentication",
-            event::RemoteConnectionOutcome::HostKey => "host_key",
-            event::RemoteConnectionOutcome::HelperMissing => "helper_missing",
-            event::RemoteConnectionOutcome::Incompatible => "incompatible",
-            event::RemoteConnectionOutcome::Connection => "connection",
-            event::RemoteConnectionOutcome::Invalid => "invalid",
-        };
-        record(
-            app,
-            EventName::RemoteHostConnectionChecked,
-            Facts {
-                label: Some(label),
-                ..Facts::default()
-            },
-        );
-    }
-
-    pub fn record_remote_host_changed(
-        app: &tauri::AppHandle,
-        change: event::RemoteHostChange,
-        configured_hosts: usize,
-    ) {
-        let label = match change {
-            event::RemoteHostChange::Added => "added",
-            event::RemoteHostChange::Edited => "edited",
-            event::RemoteHostChange::Removed => "removed",
-            event::RemoteHostChange::SyncEnabled => "sync_enabled",
-            event::RemoteHostChange::SyncDisabled => "sync_disabled",
-        };
-        record(
-            app,
-            EventName::RemoteHostChanged,
-            Facts {
-                label: Some(label),
-                bucket: Some(event::bucket(configured_hosts as u64)),
-                ..Facts::default()
-            },
-        );
-    }
-
-    pub fn record_remote_sync_completed(
-        app: &tauri::AppHandle,
-        outcome: event::RemoteSyncOutcome,
-        origin: event::RemoteSyncOrigin,
-        cached_sessions: usize,
-    ) {
-        let label = match outcome {
-            event::RemoteSyncOutcome::Succeeded => "succeeded",
-            event::RemoteSyncOutcome::Failed => "failed",
-        };
-        let detail = match origin {
-            event::RemoteSyncOrigin::Manual => "manual",
-            event::RemoteSyncOrigin::Automatic => "automatic",
-        };
-        record(
-            app,
-            EventName::RemoteSyncCompleted,
-            Facts {
-                label: Some(label),
-                detail: Some(detail),
-                bucket: Some(event::bucket(cached_sessions as u64)),
-                ..Facts::default()
-            },
-        );
-    }
-
     fn record_event(app: &tauri::AppHandle, name: EventName, facts: Facts) -> bool {
         let _lifecycle = lock_settings_transition();
         let _capture = CAPTURE_LOCK
@@ -706,6 +658,8 @@ mod enabled {
             original_timestamp: crate::store::now_rfc3339(),
             properties: event::Properties {
                 arch: event::arch(),
+                session_context: facts.session_context,
+                session_visit_id: facts.session_visit_id,
                 bucket: facts.bucket,
                 label: facts.label,
                 detail: facts.detail,

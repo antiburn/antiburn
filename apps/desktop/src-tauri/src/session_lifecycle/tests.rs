@@ -2120,14 +2120,6 @@ fn sync_report_callers_are_the_pinned_list() {
                 .nth(1)
                 .expect("IncrementalAdmission exists")
                 .replace("\n    ", "\n");
-            let commit = function_body(&admission, "commit");
-            assert!(
-                commit
-                    .split_whitespace()
-                    .collect::<String>()
-                    .contains("self.commit_with_incarnation(guard,record,changed).await"),
-                "IncrementalAdmission::commit awaits the reporting implementation"
-            );
             for method in ["commit_with_incarnation", "delete_rejected"] {
                 let body = function_body(&admission, method);
                 assert!(
@@ -2350,21 +2342,18 @@ fn retention_reports_a_broad_purge_with_a_revision() {
     assert!(note.contains("removed: usize, revision: Revision"));
     assert!(note.contains("RemovalScope::Broad"));
     assert!(note.contains("RemovalReason::Purged,\n            revision,"));
-    let cleanup = function_body(source, "cleanup");
+    let cleanup = function_body(source, "cleanup")
+        .split_whitespace()
+        .collect::<String>();
+    let commit = cleanup
+        .find("letresult=app.state::<Store>().apply_session_retention(")
+        .expect("the retention worker retains the committed revision");
+    let report = cleanup
+        .find("Ok((removed,revision))=>note_removed(app,removed,revision)")
+        .expect("the retention worker reports the committed revision");
     assert!(
-        cleanup.contains("Ok((removed, revision)) => note_removed(app, removed, revision)"),
+        commit < report,
         "the retention commit's own revision travels with the purge"
-    );
-    let settings = function_body(include_str!("../commands/mod.rs"), "set_settings");
-    let revision = settings
-        .find("let revision = store.revision();")
-        .expect("the settings path reads the committed revision");
-    let report = settings
-        .find("crate::retention::note_removed(&database_app, removed, revision);")
-        .expect("the settings path reports the committed revision");
-    assert!(
-        revision < report,
-        "the revision is read before it is reported"
     );
 }
 

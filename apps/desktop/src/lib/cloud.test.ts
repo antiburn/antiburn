@@ -3,17 +3,18 @@ import {
   cloudProjectSelectionKey,
   cloudProjectChoices,
   cloudDisplayPath,
+  mergeCloudProjectGroups,
   selectedCloudProjectPaths,
   desktopCloudPort,
-  type CaptureConsent,
   type CloudProjectGroup,
+  type DesktopCloudProjectGroup,
 } from "./cloud"
-import type { AppInfo } from "./ipcPayloads"
+import type { AppInfo, LocalToolsStatus } from "./ipcPayloads"
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
-  open: vi.fn(),
   hasShell: vi.fn(() => true),
+  currentWindow: vi.fn(() => ({ label: "onboarding" })),
   appInfo: vi.fn(async (): Promise<Pick<AppInfo, "cloudEnabled" | "homeDirectory">> => ({
     cloudEnabled: true,
   })),
@@ -22,26 +23,15 @@ const mocks = vi.hoisted(() => ({
   ),
 }))
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }))
-vi.mock("@tauri-apps/plugin-dialog", () => ({ open: mocks.open }))
+vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: mocks.currentWindow }))
 vi.mock("./ipc", () => ({ hasShell: mocks.hasShell, appInfo: mocks.appInfo }))
 vi.mock("./tauriEvents", () => ({ listen: mocks.listen }))
-
-const folders = [{ path: "/Example/claude/projects/project", selected: true }]
-const consent: CaptureConsent = {
-  version: "native-full-content-v1",
-  accountId: "synthetic-account",
-  destinationId: "synthetic-personal",
-  fullContent: true,
-  attachments: false,
-  selectedRoots: ["/Example/claude/projects/project"],
-}
 
 beforeEach(() => {
   vi.clearAllMocks()
   mocks.hasShell.mockReturnValue(true)
   mocks.appInfo.mockResolvedValue({ cloudEnabled: true })
-  mocks.invoke.mockResolvedValue({ status: "upload_unavailable" })
-  mocks.open.mockResolvedValue(null)
+  mocks.invoke.mockResolvedValue({ status: "unavailable" })
 })
 
 it.each([
@@ -66,26 +56,33 @@ it("reads the display home from the shared desktop AppInfo contract", async () =
   expect(await desktopCloudPort.displayHome?.()).toBeNull()
 })
 
-it("reads and observes local tools without using vendor integration status", async () => {
-  const status = {
-    revision: 3,
-    phase: "ready",
-    cliInstalled: true,
-    cliTested: true,
-    skillInstalled: true,
-    reason: null,
-  } as const
-  mocks.appInfo.mockResolvedValue({ cloudEnabled: false })
-  mocks.invoke.mockResolvedValue(status)
-  expect(await desktopCloudPort.localTools.read()).toEqual(status)
-  expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("get_local_tools_status")
-  const listener = vi.fn()
-  const stop = await desktopCloudPort.localTools.watch(listener)
-  expect(mocks.listen).toHaveBeenCalledWith("local-tools:changed", expect.any(Function))
-  mocks.listen.mock.calls[0]![1]({ payload: status })
-  expect(listener).toHaveBeenCalledExactlyOnceWith(status)
-  stop()
-})
+it.each(["onboarding", "settings"])(
+  "reads local tools and listens only for %s",
+  async (label) => {
+    mocks.currentWindow.mockReturnValue({ label })
+    const status: LocalToolsStatus = {
+      revision: 3,
+      phase: "failed",
+      cliInstalled: true,
+      cliTested: true,
+      skillInstalled: false,
+      terminal: { command: "antiburn-dev", availability: "path_unverified" },
+      reason: "ownership_conflict",
+    }
+    mocks.appInfo.mockResolvedValue({ cloudEnabled: false })
+    mocks.invoke.mockResolvedValue(status)
+    expect(await desktopCloudPort.localTools.read()).toEqual(status)
+    expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("get_local_tools_status")
+    const listener = vi.fn()
+    const stop = await desktopCloudPort.localTools.watch(listener)
+    expect(mocks.listen).toHaveBeenCalledWith("local-tools:changed", expect.any(Function), {
+      target: label,
+    })
+    mocks.listen.mock.calls[0]![1]({ payload: status })
+    expect(listener).toHaveBeenCalledExactlyOnceWith(status)
+    stop()
+  },
+)
 
 it("does not read or observe desktop tools in a browser preview", async () => {
   mocks.hasShell.mockReturnValue(false)
@@ -94,6 +91,7 @@ it("does not read or observe desktop tools in a browser preview", async () => {
     cliInstalled: false,
     cliTested: false,
     skillInstalled: false,
+    terminal: null,
   })
   const stop = await desktopCloudPort.localTools.watch(vi.fn())
   stop()
@@ -101,88 +99,64 @@ it("does not read or observe desktop tools in a browser preview", async () => {
   expect(mocks.listen).not.toHaveBeenCalled()
 })
 
-it("passes exact request bindings to desktop capture commands and returns their results", async () => {
-  expect(await desktopCloudPort.prepareSync(folders, "request", consent)).toBeUndefined()
-  expect(mocks.invoke).toHaveBeenLastCalledWith("cloud_prepare_sync", {
-    folders,
-    requestId: "request",
-    consent,
+it("opens the dashboard without passing a URL or account proof", async () => {
+  await desktopCloudPort.openDashboard?.()
+  expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("cloud_open_dashboard")
+})
+
+it("sends the exact grant only for the folder continuation draft", async () => {
+  const binding = { accountId: "synthetic-account", destinationId: "synthetic-personal" }
+  const value = { screen: "folders" as const, folders: [] }
+  const expectedGrant = { grantId: "synthetic-grant", grantExpiresAt: 10_000 }
+  await desktopCloudPort.save(value, binding, false, expectedGrant)
+  expect(mocks.invoke).toHaveBeenLastCalledWith("cloud_save_draft", {
+    value,
+    binding,
+    foldersEdited: false,
+    expectedGrant,
   })
-  expect(await desktopCloudPort.start(folders, "request", consent)).toEqual({
-    status: "upload_unavailable",
+  const back = { ...value, screen: "identity" as const }
+  await desktopCloudPort.save(back, binding, false)
+  expect(mocks.invoke).toHaveBeenLastCalledWith("cloud_save_draft", {
+    value: back,
+    binding,
+    foldersEdited: false,
   })
-  expect(mocks.invoke).toHaveBeenLastCalledWith("cloud_start_sync", { requestId: "request" })
-  expect(await desktopCloudPort.reconcile("request")).toEqual({ status: "upload_unavailable" })
-  expect(mocks.invoke).toHaveBeenLastCalledWith("cloud_reconcile_sync", {
-    requestId: "request",
+})
+
+it("passes an access update only when starting a scoped reapproval", async () => {
+  await desktopCloudPort.begin()
+  expect(mocks.invoke).toHaveBeenLastCalledWith("cloud_begin")
+  await desktopCloudPort.begin("required")
+  expect(mocks.invoke).toHaveBeenLastCalledWith("cloud_begin", {
+    accessUpdate: "required",
   })
-  mocks.invoke.mockResolvedValue({ status: "cancelled" })
-  expect(await desktopCloudPort.cancelSync("request")).toEqual({ status: "cancelled" })
-  expect(mocks.invoke).toHaveBeenLastCalledWith("cloud_cancel_sync", { requestId: "request" })
 })
 
 it.each(["browser", "ordinary build"])(
-  "does not invoke capture commands in %s",
+  "does not invoke capture or dashboard commands in %s",
   async (build) => {
     if (build === "browser") mocks.hasShell.mockReturnValue(false)
     else mocks.appInfo.mockResolvedValue({ cloudEnabled: false })
-    await desktopCloudPort.prepareSync(folders, "request", consent)
-    expect(await desktopCloudPort.start(folders, "request", consent)).toEqual({
-      status: "unavailable",
+    expect(await desktopCloudPort.ongoing.status()).toBeNull()
+    await expect(desktopCloudPort.ongoing.setEnabled(true)).rejects.toThrow(
+      "Cloud is unavailable",
+    )
+    await expect(
+      desktopCloudPort.ongoing.groups(
+        {
+          accountId: "synthetic-account",
+          destinationId: "synthetic-personal",
+        },
+        null,
+      ),
+    ).resolves.toMatchObject({
+      groups: [],
     })
-    expect(await desktopCloudPort.reconcile("request")).toEqual({ status: "unavailable" })
-    expect(await desktopCloudPort.cancelSync("request")).toEqual({ status: "unavailable" })
-    expect(await desktopCloudPort.pick("opencode_sqlite_v2")).toEqual([])
+    await expect(desktopCloudPort.openDashboard?.()).rejects.toThrow("Cloud is unavailable.")
     expect(mocks.invoke).not.toHaveBeenCalled()
-    expect(mocks.open).not.toHaveBeenCalled()
   },
 )
-
-it("does not turn a desktop save failure into acceptance", async () => {
-  mocks.invoke.mockRejectedValue(new Error("write failed"))
-  await expect(desktopCloudPort.prepareSync(folders, "request", consent)).rejects.toThrow(
-    "write failed",
-  )
-  await expect(desktopCloudPort.start(folders, "request", consent)).rejects.toThrow(
-    "write failed",
-  )
-})
-
-it("keeps legacy Claude directory selection separate from OpenCode file selection", async () => {
-  mocks.open.mockResolvedValue("/Example/claude/projects/project")
-  expect(await desktopCloudPort.pick()).toEqual(["/Example/claude/projects/project"])
-  expect(mocks.open).toHaveBeenLastCalledWith({
-    directory: true,
-    multiple: true,
-    title: "Choose Claude projects/<project> source directories",
-  })
-  expect(mocks.invoke).not.toHaveBeenCalled()
-  mocks.invoke.mockResolvedValue("/Example/opencode")
-  mocks.open.mockResolvedValue("/Example/opencode/opencode.db")
-  expect(await desktopCloudPort.pick("opencode_sqlite_v2")).toEqual([
-    "/Example/opencode/opencode.db",
-  ])
-  expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("cloud_source_picker_directory")
-  expect(mocks.open).toHaveBeenLastCalledWith({
-    directory: false,
-    multiple: true,
-    title: "Choose OpenCode V2 databases",
-    defaultPath: "/Example/opencode",
-  })
-})
-
-it("does not replace a failed picker hint with another provider or enroll a default", async () => {
-  mocks.invoke.mockRejectedValueOnce(new Error("busy"))
-  await expect(desktopCloudPort.pick("opencode_sqlite_v2")).rejects.toThrow("busy")
-  expect(mocks.open).not.toHaveBeenCalled()
-  mocks.invoke.mockResolvedValue(null)
-  expect(await desktopCloudPort.pick("opencode_sqlite_v2")).toEqual([])
-  expect(mocks.open).toHaveBeenLastCalledWith({
-    directory: false,
-    multiple: true,
-    title: "Choose OpenCode V2 databases",
-  })
-})
 
 const projects: readonly CloudProjectGroup[] = [
   {
@@ -203,6 +177,61 @@ const projects: readonly CloudProjectGroup[] = [
   },
 ]
 
+it("caps merged repository paths in page order and keeps verified selection anchors", () => {
+  const path = "/Example/Studio"
+  const firstAnchor = {
+    sourceKind: "codex_jsonl" as const,
+    sourcePath: "/Example/codex/sessions",
+    projectPath: path,
+  }
+  const firstPaths = Array.from({ length: 511 }, (_, index) => `/worktrees/studio-${index}`)
+  const firstPage: DesktopCloudProjectGroup = {
+    id: "studio",
+    environment: "native",
+    path,
+    label: "Studio",
+    folderPaths: [...firstPaths, path],
+    worktreeCount: 511,
+    repositoryWide: true,
+    agents: ["codex"],
+    sessionCount: 1,
+    captureSessionCount: 1,
+    captureSupported: true,
+    groupingComplete: true,
+    projects: [firstAnchor],
+  }
+  const laterAnchor = {
+    ...firstAnchor,
+    sourcePath: "/Example/other-codex/sessions",
+    projectPath: "/elsewhere/studio",
+  }
+  const unverifiedAnchor = {
+    ...firstAnchor,
+    sourcePath: "/Example/unverified-codex/sessions",
+    projectPath: "/ignored/studio",
+  }
+  const laterPage = {
+    ...firstPage,
+    path: laterAnchor.projectPath,
+    folderPaths: [
+      ...firstPaths.slice(0, 510),
+      "/worktrees/studio-later",
+      laterAnchor.projectPath,
+    ],
+    projects: [laterAnchor, unverifiedAnchor],
+  }
+
+  const [merged] = mergeCloudProjectGroups([firstPage], [laterPage])
+
+  expect(merged?.path).toBe(path)
+  expect(merged?.folderPaths).toEqual([
+    ...firstPaths.slice(0, 510),
+    path,
+    laterAnchor.projectPath,
+  ])
+  expect(merged?.projects).toEqual([firstAnchor, laterAnchor, unverifiedAnchor])
+})
+
 it("selects new project groups in memory without saving or granting consent", () => {
   const choices = Object.freeze({})
   expect(selectedCloudProjectPaths(projects, choices)).toEqual([
@@ -212,7 +241,6 @@ it("selects new project groups in memory without saving or granting consent", ()
   ])
   expect(choices).toEqual({})
   expect(mocks.invoke).not.toHaveBeenCalled()
-  expect(mocks.open).not.toHaveBeenCalled()
 })
 
 it("excludes a whole project and its worktrees after an explicit local opt-out", () => {
@@ -223,6 +251,13 @@ it("keeps a confirmed group exclusion ahead of defaults until it is explicitly s
   const saved = { studio: false }
   expect(cloudProjectChoices(projects, saved, {}).studio).toBe(false)
   expect(cloudProjectChoices(projects, saved, { studio: true }).studio).toBe(true)
+})
+
+it("carries an old group opt-out without carrying an old opt-in", () => {
+  const updated = projects.map((project) => ({ ...project, legacyOptOutId: "old-id" }))
+  expect(cloudProjectChoices(updated, { "old-id": false }, {}).studio).toBe(false)
+  expect(cloudProjectChoices(updated, { "old-id": true }, {}, false).studio).toBe(false)
+  expect(cloudProjectChoices(updated, { "old-id": false, studio: true }, {}).studio).toBe(true)
 })
 
 it("freezes only current member paths and requires a new key for an external worktree", () => {

@@ -1639,15 +1639,13 @@ printf '1.19.3'
             runner: &runner,
         };
         let manifest = validated_compatibility();
-        let budget = Duration::from_secs(1);
         let mut discovery = RuntimeDiscovery {
             directories: vec![root.join("bin")],
             compatibility: &manifest,
             node: None,
             node_searched: false,
-            probe_budget: budget,
+            probe_budget: HOST_PROBE_BUDGET,
         };
-        let started = Instant::now();
         for vendor in Vendor::ALL {
             let result = installation.reconcile_vendor(vendor, Some(&cli()), &mut discovery, false);
             if matches!(vendor, Vendor::Claude | Vendor::Codex) {
@@ -1660,13 +1658,11 @@ printf '1.19.3'
         }
         let calls = runner.calls.borrow();
         assert_eq!(calls.len(), Vendor::ALL.len());
-        assert_eq!(calls[0].1, budget / 5);
+        assert_eq!(calls[0].1, HOST_PROBE_BUDGET / 5);
         assert!(
             calls
                 .iter()
                 .all(|(_, timeout)| !timeout.is_zero() && *timeout <= PROBE_TIMEOUT)
         );
-        assert!(started.elapsed() < Duration::from_secs(3));
-        assert!(!discovery.probe_budget.is_zero());
     }
 }

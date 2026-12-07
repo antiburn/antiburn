@@ -52,6 +52,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
+use tokio::sync::OwnedMutexGuard;
 
 use crate::store::Store;
 
@@ -111,7 +112,7 @@ fn download_stall_wait(elapsed: Duration) -> Option<Duration> {
 #[derive(Default)]
 pub struct UpdaterState {
     registered: AtomicBool,
-    operation: tokio::sync::Mutex<()>,
+    operation: Arc<tokio::sync::Mutex<()>>,
     installed_version: Mutex<Option<String>>,
     latest_status: Mutex<Option<UpdateStatus>>,
     next_revision: AtomicU64,
@@ -370,13 +371,10 @@ fn should_update(app: &AppHandle) -> bool {
             .is_some_and(|state| state.installed_version().is_none())
 }
 
-/// Read the automatic-update preference.
-///
-/// A failed store read does not authorize an installation.
+/// Read the last committed automatic-update preference without querying SQLite.
 fn auto_update_enabled(app: &AppHandle) -> bool {
     app.try_state::<Store>()
-        .and_then(|store| store.settings().ok())
-        .is_some_and(|settings| settings.auto_update)
+        .is_some_and(|store| store.settings_snapshot().auto_update)
 }
 
 /// Ask the release feed whether there is a newer version.
@@ -460,7 +458,7 @@ pub async fn install(app: &AppHandle, expected_version: &str) -> UpdateStatus {
     let Some(state) = app.try_state::<UpdaterState>() else {
         return UpdateStatus::new("unsupported", false);
     };
-    let _operation = state.operation.lock().await;
+    let operation = Arc::clone(&state.operation).lock_owned().await;
     if let Some(phase) = state.simulation_phase() {
         return install_simulation(app, &state, phase, expected_version).await;
     }
@@ -471,7 +469,7 @@ pub async fn install(app: &AppHandle, expected_version: &str) -> UpdateStatus {
         let status = UpdateStatus::installed(version, false);
         return emit_status(app, status);
     }
-    install_with_plugin(app, expected_version).await
+    install_with_plugin(app, expected_version, operation).await
 }
 
 /// Restart only after an update has installed successfully.
@@ -564,7 +562,7 @@ async fn automatic_update(app: &AppHandle) {
         ::tracing::warn!(event = "auto_update_state_unavailable");
         return;
     };
-    let Ok(_operation) = state.operation.try_lock() else {
+    let Ok(operation) = Arc::clone(&state.operation).try_lock_owned() else {
         ::tracing::debug!(event = "auto_update_skip_busy");
         return;
     };
@@ -592,7 +590,7 @@ async fn automatic_update(app: &AppHandle) {
     let available = emit_status(app, UpdateStatus::available(version.clone(), true));
     crate::notifications::note_automatic_update(app, &available);
 
-    let status = download_and_install(app, update, true).await;
+    let status = download_and_install(app, update, true, operation).await;
     if status.kind == "installed" {
         ::tracing::info!(event = "auto_update_installed", version = %version);
         crate::main_window::restart_after_placement_flush(app);
@@ -620,7 +618,11 @@ async fn find_update(app: &AppHandle) -> Result<Option<tauri_plugin_updater::Upd
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-async fn install_with_plugin(app: &AppHandle, expected_version: &str) -> UpdateStatus {
+async fn install_with_plugin(
+    app: &AppHandle,
+    expected_version: &str,
+    operation: OwnedMutexGuard<()>,
+) -> UpdateStatus {
     let update = match find_update(app).await {
         Ok(Some(update)) if update.version == expected_version => update,
         Ok(Some(update)) => {
@@ -642,7 +644,7 @@ async fn install_with_plugin(app: &AppHandle, expected_version: &str) -> UpdateS
         }
     };
 
-    download_and_install(app, update, false).await
+    download_and_install(app, update, false, operation).await
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -650,6 +652,7 @@ async fn download_and_install(
     app: &AppHandle,
     update: tauri_plugin_updater::Update,
     automatic: bool,
+    operation: OwnedMutexGuard<()>,
 ) -> UpdateStatus {
     let version = update.version.clone();
     ::tracing::info!(event = "updater_download_started", version = %version, automatic);
@@ -750,29 +753,65 @@ async fn download_and_install(
         UpdateStatus::installing(version.clone(), downloaded_bytes, total_bytes, automatic),
     );
     ::tracing::info!(event = "updater_install_started", version = %version, automatic);
-    let status = match update.install(bytes) {
-        Ok(()) => {
-            if let Some(state) = app.try_state::<UpdaterState>() {
-                state.note_installed(&version);
+    let install_app = app.clone();
+    let install_version = version.clone();
+    let worker = tauri::async_runtime::spawn_blocking(move || {
+        // The install can outlive its async caller. Keep the guard until the
+        // worker has recorded the outcome so another update cannot race it.
+        let _operation = operation;
+        let status = match update.install(bytes) {
+            Ok(()) => {
+                if let Some(state) = install_app.try_state::<UpdaterState>() {
+                    state.note_installed(&install_version);
+                }
+                ::tracing::info!(event = "updater_install_succeeded", version = %install_version, automatic);
+                UpdateStatus::installed(install_version, automatic)
             }
-            ::tracing::info!(event = "updater_install_succeeded", version = %version, automatic);
-            UpdateStatus::installed(version, automatic)
-        }
+            Err(error) => {
+                ::tracing::warn!(
+                    event = "updater_install_failed",
+                    version = %install_version,
+                    automatic,
+                    error = %error
+                );
+                UpdateStatus::failed(
+                    error.to_string(),
+                    automatic,
+                    "install",
+                    Some(install_version),
+                )
+            }
+        };
+        emit_status(&install_app, status)
+    });
+    match worker.await {
+        Ok(status) => status,
         Err(error) => {
-            ::tracing::warn!(
-                event = "updater_install_failed",
+            ::tracing::error!(
+                event = "updater_install_worker_failed",
                 version = %version,
                 automatic,
                 error = %error
             );
-            UpdateStatus::failed(error.to_string(), automatic, "install", Some(version))
+            emit_status(
+                app,
+                UpdateStatus::failed(
+                    "The update installer stopped before reporting a result.".to_string(),
+                    automatic,
+                    "install",
+                    Some(version),
+                ),
+            )
         }
-    };
-    emit_status(app, status)
+    }
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
-async fn install_with_plugin(_app: &AppHandle, _expected_version: &str) -> UpdateStatus {
+async fn install_with_plugin(
+    _app: &AppHandle,
+    _expected_version: &str,
+    _operation: OwnedMutexGuard<()>,
+) -> UpdateStatus {
     UpdateStatus::new("unsupported", false)
 }
 

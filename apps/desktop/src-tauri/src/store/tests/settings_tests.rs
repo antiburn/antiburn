@@ -1,6 +1,72 @@
 use super::*;
 
 #[test]
+fn upgraded_store_caps_sessions_and_preserves_provider_usage_retention() {
+    const NOW: i64 = 2_000_000_000;
+    const DAY: i64 = 86_400;
+    for (legacy_value, usage_days) in [
+        (Some("30"), Some(30)),
+        (Some("90"), Some(90)),
+        (Some("-1"), None),
+        (None, None),
+        (Some("malformed"), None),
+        (Some("60"), None),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let original = Store::open(directory.path()).unwrap();
+        {
+            let connection = original.lock();
+            connection.pragma_update(None, "user_version", 97).unwrap();
+            connection
+                .execute(
+                    "DELETE FROM setting WHERE key IN ('sessionDataRetentionDays', ?1)",
+                    [PROVIDER_USAGE_RETENTION_KEY],
+                )
+                .unwrap();
+            if let Some(value) = legacy_value {
+                connection
+                    .execute(
+                        "INSERT INTO setting (key, value) VALUES ('sessionDataRetentionDays', ?1)",
+                        [value],
+                    )
+                    .unwrap();
+            }
+        }
+        original
+            .upsert_sessions(
+                &[
+                    session("expired", NOW - 30 * DAY - 1),
+                    session("boundary", NOW - 30 * DAY),
+                ],
+                &crate::agents::evidence_cohort(),
+            )
+            .unwrap();
+        drop(original);
+
+        let store = Store::open(directory.path()).unwrap();
+        assert_eq!(
+            store.settings_snapshot().session_data_retention_days,
+            SESSION_DATA_RETENTION_DAYS_30,
+            "{legacy_value:?}",
+        );
+        assert_eq!(store.apply_session_retention(NOW).unwrap().0, 1);
+        assert_eq!(store.apply_session_retention(NOW).unwrap().0, 0);
+        assert_eq!(
+            store.recent_sessions(0, 100).unwrap()[0].key.session_id,
+            "boundary"
+        );
+        drop(store);
+
+        let reopened = Store::open(directory.path()).unwrap();
+        assert_eq!(
+            reopened.provider_usage_retention_cutoff_epoch(NOW).unwrap(),
+            usage_days.map(|days| NOW - days * DAY),
+            "{legacy_value:?}",
+        );
+    }
+}
+
+#[test]
 #[cfg(feature = "analytics")]
 fn settings_and_opt_out_signal_can_commit_as_one_durable_transition() {
     let store = store();
@@ -207,6 +273,9 @@ fn explicit_scan_root_removal_and_refresh_reconcile_project_deferrals() {
         )
         .unwrap();
     assert_eq!(store.deferred_permission_dirs().unwrap().len(), 2);
+    store.set_scan_root_enabled(desktop, false).unwrap();
+    assert_eq!(store.deferred_permission_dirs().unwrap().len(), 1);
+    assert_eq!(store.scan_root_entries().unwrap().len(), 2);
     store.remove_scan_root(desktop).unwrap();
     assert_eq!(
         store.deferred_permission_dirs().unwrap()[0].dir,
@@ -276,7 +345,7 @@ fn settings_default_before_anything_is_written_and_round_trip_after() {
     assert_eq!(defaults.session_filter, "all");
     assert_eq!(
         defaults.session_data_retention_days,
-        RETAIN_SESSION_DATA_FOREVER
+        SESSION_DATA_RETENTION_DAYS_30
     );
 
     // Notifications default on, both kinds with them, so the two per-kind
@@ -338,7 +407,7 @@ fn settings_default_before_anything_is_written_and_round_trip_after() {
     assert!(saved.dock_icon_visible);
     assert_eq!(
         saved.session_data_retention_days,
-        SESSION_DATA_RETENTION_DAYS_90
+        SESSION_DATA_RETENTION_DAYS_30
     );
     assert_eq!(saved.nudge_placement, NudgePlacement::TopRight);
     assert_eq!(saved.nudge_auto_dismiss_secs, 25);
@@ -921,7 +990,10 @@ fn v72_keeps_only_disabled_agents_that_have_sessions() {
          VALUES ('disabledAgents', 'amp-code, Cursor,,codex,pi,cursor');"
     ));
 
-    assert_eq!(store.schema_version().unwrap(), 94);
+    assert_eq!(
+        store.schema_version().unwrap(),
+        crate::store::schema::MIGRATIONS.len() as i64
+    );
     assert_eq!(
         store.settings().unwrap().disabled_agents.as_str(),
         "codex,cursor"
@@ -934,7 +1006,10 @@ fn v72_clears_a_disabled_list_with_no_session_agents() {
         "INSERT INTO setting (key, value) VALUES ('disabledAgents', 'amp-code,pi');",
     );
 
-    assert_eq!(store.schema_version().unwrap(), 94);
+    assert_eq!(
+        store.schema_version().unwrap(),
+        crate::store::schema::MIGRATIONS.len() as i64
+    );
     assert!(!store.settings().unwrap().disabled_agents.any());
 }
 

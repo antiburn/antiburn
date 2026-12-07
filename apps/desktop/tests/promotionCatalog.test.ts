@@ -33,6 +33,7 @@ describe("promotion YAML definitions", () => {
     const definition = parsePromotionYaml(source, "claude-mod/promo.yaml")
 
     expect(definition.id).toBe("claude-mod")
+    expect(definition.local_only).toBeUndefined()
     expect(definition.screens.announcement.features).toHaveLength(2)
     expect(definition.screens.setup?.steps).toHaveLength(3)
     expect(definition.screens.announcement.primary_action).toEqual({
@@ -40,6 +41,19 @@ describe("promotion YAML definitions", () => {
       type: "screen",
       target: "setup",
     })
+  })
+
+  it("accepts only a boolean for the opt-in build rule", () => {
+    expect(validatePromotionDefinition(baseDefinition()).local_only).toBeUndefined()
+    expect(validatePromotionDefinition(baseDefinition({ local_only: false })).local_only).toBe(
+      false,
+    )
+    expect(validatePromotionDefinition(baseDefinition({ local_only: true })).local_only).toBe(
+      true,
+    )
+    expect(() => validatePromotionDefinition(baseDefinition({ local_only: "true" }))).toThrow(
+      "local_only: expected a boolean",
+    )
   })
 
   it("rejects unknown keys, unsafe links, and missing setup destinations", () => {

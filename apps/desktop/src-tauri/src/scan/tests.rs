@@ -1532,6 +1532,23 @@ async fn a_sidechain_transcript_is_rejected_not_listed() {
     );
 }
 
+#[test]
+fn a_codex_fork_ignores_replayed_subagent_metadata() {
+    let transcript = concat!(
+        r#"{"type":"session_meta","payload":{"id":"fork","source":"cli","forked_from_id":"parent"}}"#,
+        "\n",
+        r#"{"type":"session_meta","payload":{"id":"parent","source":{"subagent":"review"}}}"#,
+        "\n",
+    );
+    let rollout = log(
+        AgentKind::Codex,
+        PathBuf::from("/synthetic/rollout-fork.jsonl"),
+        1_800_000_000,
+    );
+
+    assert!(!is_subagent_transcript(&rollout, Some(transcript)));
+}
+
 #[tokio::test]
 async fn a_codex_subagent_thread_is_rejected_not_listed() {
     let home = tempfile::TempDir::new().unwrap();
@@ -1710,6 +1727,7 @@ fn record(agent: &str, session_id: &str, updated_at: Option<i64>) -> SessionReco
         title: None,
         title_source: None,
         cwd: None,
+        recorded_cwd: Some(String::new()),
         surface: "cli".into(),
         updated_at_epoch: updated_at,
         activity_cursor: String::new(),
@@ -2187,25 +2205,7 @@ async fn a_second_request_before_the_scheduler_wakes_is_coalesced() {
     assert!(second.is_err(), "only one notify should have been queued");
 }
 
-#[test]
-fn a_historical_scan_replaces_a_pending_automatic_trigger() {
-    let controller = ScanController::default();
-    controller.request(ScanTrigger::SettingsTransition);
-    controller.request(ScanTrigger::HistoricalScan);
-
-    let pending = controller
-        .pending_trigger
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    assert!(
-        matches!(pending.as_ref(), Some(ScanTrigger::HistoricalScan)),
-        "the historical scan must survive, because it is the only trigger that widens discovery \
-         past the current window"
-    );
-}
-
-/// A manual rescan used to have the same priority as a historical scan; now
-/// it coalesces like any other explicit, current-window trigger.
+/// A manual rescan coalesces like any other explicit trigger.
 #[test]
 fn a_manual_rescan_coalesces_like_any_other_trigger() {
     let controller = ScanController::default();
@@ -2244,21 +2244,123 @@ fn source_refreshes_merge_separately_from_one_shot_triggers() {
     controller.request_source_refresh(AgentKind::OpenCode);
     controller.request_source_refresh(AgentKind::Claude);
     assert_eq!(
-        controller.take_source_refreshes(),
+        controller
+            .source_refreshes()
+            .take_due(tokio::time::Instant::now())
+            .into_keys()
+            .collect::<BTreeSet<_>>(),
         BTreeSet::from([AgentKind::OpenCode, AgentKind::Claude])
     );
 
     controller.request_source_refresh(AgentKind::OpenCode);
     controller.request(ScanTrigger::ManualRescan);
     assert!(matches!(
-        controller.take_pending_trigger().0,
+        controller.take_pending_trigger(),
         Some(ScanTrigger::ManualRescan)
     ));
     assert_eq!(
-        controller.take_source_refreshes(),
+        controller
+            .source_refreshes()
+            .take_due(tokio::time::Instant::now())
+            .into_keys()
+            .collect::<BTreeSet<_>>(),
         BTreeSet::from([AgentKind::OpenCode]),
         "a pending full trigger cannot discard a source refresh"
     );
+}
+
+#[test]
+fn a_source_refresh_waits_for_its_vendor_deadline() {
+    let controller = ScanController::default();
+    let now = tokio::time::Instant::now();
+    controller.request_source_refresh(AgentKind::Claude);
+    assert_eq!(
+        controller
+            .source_refreshes()
+            .take_due(now)
+            .into_keys()
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([AgentKind::Claude])
+    );
+    controller
+        .source_refreshes()
+        .next_allowed
+        .insert(AgentKind::Claude, now + TICK);
+    for _ in 0..10 {
+        controller.request_source_refresh(AgentKind::Claude);
+    }
+    controller.request_source_refresh(AgentKind::Codex);
+    assert_eq!(
+        controller
+            .source_refreshes()
+            .take_due(now)
+            .into_keys()
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([AgentKind::Codex])
+    );
+    assert_eq!(
+        controller.source_refreshes().next_due(now),
+        Some(now + TICK)
+    );
+    assert!(
+        controller
+            .source_refreshes()
+            .take_due(now + TICK - Duration::from_secs(1))
+            .is_empty()
+    );
+    assert_eq!(
+        controller
+            .source_refreshes()
+            .take_due(now + TICK)
+            .into_keys()
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([AgentKind::Claude])
+    );
+    assert_eq!(controller.source_refreshes().next_due(now + TICK), None);
+}
+
+#[test]
+fn incomplete_source_refresh_requeues_replay_keys_at_the_agent_deadline() {
+    let now = tokio::time::Instant::now();
+    let agent = AgentKind::Codex;
+    let due = now + TICK;
+    let key = SessionKey::new("native", agent.slug(), "deferred");
+    let trigger = ScanTrigger::SourceRefresh {
+        agents: vec![agent.slug()],
+        project_deferral_replays: Arc::new(HashSet::from([key.clone()])),
+    };
+    let summary = || PassSummary {
+        sessions: 0,
+        list_changed: false,
+        re_described: 0,
+        superseded_project_deferrals: None,
+    };
+    for (outcome, cancelled, expected) in [
+        (Err(anyhow::anyhow!("transient scan failure")), false, true),
+        (Ok(summary()), true, true),
+        (Ok(summary()), false, false),
+    ] {
+        let controller = ScanController::default();
+        controller
+            .source_refreshes()
+            .next_allowed
+            .insert(agent, due);
+        assert!(!retry_project_deferrals_after_pass(
+            &controller,
+            &trigger,
+            &outcome,
+            cancelled,
+        ));
+        assert!(controller.take_pending_trigger().is_none());
+        let mut queue = controller.source_refreshes();
+        assert!(queue.take_due(now).is_empty());
+        let expected_keys = if expected {
+            BTreeMap::from([(agent, HashSet::from([key.clone()]))])
+        } else {
+            BTreeMap::new()
+        };
+        assert_eq!(queue.take_due(due), expected_keys, "cancelled={cancelled}");
+    }
 }
 
 #[test]
@@ -2272,12 +2374,6 @@ fn source_refresh_runs_only_the_requested_agent_scope() {
         source_refresh_scope(&BTreeSet::new()),
         PassScope::Agents(agents) if agents.is_empty()
     ));
-    assert!(uses_history_window(&ScanTrigger::SourceRefresh {
-        agents: vec!["opencode"],
-    }));
-    assert!(!uses_history_window(&ScanTrigger::WatcherAgents {
-        agents: vec!["opencode"],
-    }));
 }
 
 #[test]
@@ -2339,7 +2435,6 @@ fn refreshes_repositories_is_false_only_for_the_tick_and_the_watcher_triggers() 
         ScanTrigger::FolderAccessGranted,
         ScanTrigger::IndexCleared,
         ScanTrigger::ManualRescan,
-        ScanTrigger::HistoricalScan,
     ];
     for trigger in &refreshing {
         assert!(
@@ -2545,6 +2640,7 @@ fn record_for_facets(session_id: &str, title: Option<&str>, at: i64) -> SessionR
         title: title.map(str::to_string),
         title_source: title.map(|_| "vendor".to_string()),
         cwd: Some("/home/avery/code/widgets".into()),
+        recorded_cwd: Some(String::new()),
         surface: "cli".into(),
         updated_at_epoch: Some(at),
         activity_cursor: "cursor".into(),
@@ -2943,7 +3039,7 @@ fn assert_scheduler_source_contract(source: &str) {
         .find("ledger.capture(&scope)")
         .expect("captures at start");
     let run = covered
-        .find("try_run_pass(app, None, trigger, scope, history_dispatch).await?")
+        .find("try_run_pass(app, None, trigger, scope).await?")
         .expect("runs the pass");
     let gate = covered
         .find("if pass_covers(&status) {")
@@ -2954,17 +3050,18 @@ fn assert_scheduler_source_contract(source: &str) {
         .expect("covers");
     assert!(capture < run && run < gate && gate < settle && settle < report);
 
-    // Every scheduler pass goes through the covered helper; nothing else
-    // sends a cover.
-    assert_eq!(
-        production.matches("run_covered_pass(").count(),
-        5,
-        "one definition, four call sites"
-    );
-    assert!(
-        !production.contains("run_pass(&app, None, "),
-        "the scheduler runs no uncovered pass"
-    );
+    // Complete discovery passes use the covered helper. A retry pass checks
+    // selected sessions and cannot cover anonymous agent activity.
+    assert_eq!(production.matches("run_covered_pass(").count(), 4);
+    let retry_dispatch = production
+        .split_once("if !source_refreshes.is_empty() {")
+        .unwrap()
+        .1
+        .split_once("let full_trigger = controller.take_pending_trigger()")
+        .unwrap()
+        .0;
+    assert!(retry_dispatch.contains("if try_run_pass("));
+    assert!(!retry_dispatch.contains("run_covered_pass("));
     assert_eq!(
         production.matches("report_covered(").count(),
         2,

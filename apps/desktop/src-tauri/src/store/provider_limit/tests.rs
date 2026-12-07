@@ -3,7 +3,7 @@ use std::path::Path;
 use rusqlite::params;
 
 use super::*;
-use crate::store::{RETAIN_SESSION_DATA_FOREVER, SessionRecord};
+use crate::store::{SessionRecord, model::RETAIN_SESSION_DATA_FOREVER};
 
 const PROVIDER: &str = "anthropic";
 const AGENT: &str = "claude-code";
@@ -42,6 +42,7 @@ fn insert_session_in_environment(
                 title: None,
                 title_source: None,
                 cwd: None,
+                recorded_cwd: Some(String::new()),
                 surface: "unknown".to_string(),
                 updated_at_epoch: Some(1),
                 activity_cursor: "synthetic".to_string(),

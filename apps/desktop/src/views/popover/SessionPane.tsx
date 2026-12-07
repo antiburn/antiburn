@@ -1,6 +1,12 @@
+import {
+  sessionCheckBadge,
+  type SessionContext,
+  type SessionDetailAction,
+  type SessionDetailTab,
+} from "../../lib/sessionAnalytics"
 import { environmentKey } from "../../lib/presentation/localIdentity"
 import { confirm } from "@tauri-apps/plugin-dialog"
-import { useCallback, useSyncExternalStore } from "react"
+import { useCallback } from "react"
 
 import { SessionDetailPresentation } from "../../components/session/SessionDetailPresentation"
 import type { SessionMemoriesPayload } from "../../lib/memoriesIpc"
@@ -32,7 +38,6 @@ import type {
   LocalSessionRelation,
   LocalSessionRelations,
 } from "../../lib/types/session"
-import { remoteHostLabel, remoteHosts } from "../../lib/remoteHosts"
 
 /**
  * One session's analysis, loaded and wired to the actions a reader can take.
@@ -71,6 +76,13 @@ export interface SessionPaneProps {
   onOpenMemory?: (target: { slug: string; path: string }) => void
   /** The session's local records were deleted, so it can no longer be shown. */
   onDeleted: () => void
+  /** Report an explicit action from the main-window detail visit. */
+  onDetailInteraction?: (
+    interaction:
+      | { kind: "sessionDetailTabSelected"; tab: SessionDetailTab }
+      | { kind: "sessionDetailInteraction"; action: SessionDetailAction },
+    badge?: SessionContext["checkBadge"],
+  ) => void
   /** Remove popover-only chrome when the pane sits in another window. */
   embedded?: boolean
   /** Pause hidden hygiene work while keeping the pane mounted. */
@@ -232,17 +244,10 @@ export function SessionPane({
   sessionMemories = null,
   onOpenMemory,
   onDeleted,
+  onDetailInteraction,
   embedded = false,
   active = true,
 }: SessionPaneProps) {
-  const remoteState = useSyncExternalStore(
-    remoteHosts.subscribe,
-    remoteHosts.getSnapshot,
-    remoteHosts.getSnapshot,
-  )
-  const remoteHost = subject.remoteHostId
-    ? remoteState.hosts.find((host) => host.id === subject.remoteHostId)
-    : undefined
   /**
    * Delete: antiburn's own records only.
    *
@@ -253,9 +258,7 @@ export function SessionPane({
   const handleDelete = useCallback(async () => {
     const requestConfirmation = () =>
       confirm(
-        subject.remoteHostId
-          ? "This removes this cached session and its analysis from this Mac. The original transcript on the remote computer is unchanged, and a later sync can find it again."
-          : "This removes antiburn’s stored analysis for the session. The agent’s own transcript file is not touched, and a later scan will find the session again.",
+        "This removes antiburn’s stored analysis for the session. The agent’s own transcript file is not touched, and a later scan will find the session again.",
         { title: "Remove this session from antiburn?", kind: "warning", okLabel: "Remove" },
       )
     const proceed = embedded
@@ -370,6 +373,13 @@ export function SessionPane({
     })
   }, [onOpenSession, subject])
 
+  function noteAction(action: SessionDetailAction) {
+    onDetailInteraction?.(
+      { kind: "sessionDetailInteraction", action },
+      sessionCheckBadge(snoozes.status === "ready" ? hygiene : undefined, snoozedDetectors),
+    )
+  }
+
   return (
     <SessionDetailPresentation
       summary={payload?.summary ?? null}
@@ -385,12 +395,6 @@ export function SessionPane({
         ...(title ? { title } : {}),
         wslDistro: subject.wslDistro ?? null,
         remoteHostId: subject.remoteHostId ?? null,
-        ...(remoteHost
-          ? {
-              remoteHostName: remoteHostLabel(remoteHost),
-              remoteLastSuccessfulSyncEpoch: remoteHost.lastSuccessfulSyncEpoch,
-            }
-          : {}),
         ...(subject.subagent
           ? {
               subagent: subject.subagent.parentTitle
@@ -409,22 +413,63 @@ export function SessionPane({
       relations={relations}
       calledTools={payload?.calledTools ?? null}
       sessionQuota={subject.remoteHostId ? null : sessionQuota}
-      {...(onOpenQuota ? { onOpenQuota } : {})}
+      {...(onOpenQuota
+        ? {
+            onOpenQuota: (target) => {
+              noteAction("open_quota")
+              onOpenQuota(target)
+            },
+          }
+        : {})}
       sessionMemories={subject.remoteHostId ? null : sessionMemories}
-      {...(onOpenMemory ? { onOpenMemory } : {})}
+      {...(onOpenMemory
+        ? {
+            onOpenMemory: (target) => {
+              noteAction("open_memory")
+              onOpenMemory(target)
+            },
+          }
+        : {})}
       {...(onBack ? { onBack } : {})}
       {...(onPrev ? { onPrev } : {})}
       {...(onNext ? { onNext } : {})}
       onOpenSubagent={openSubagent}
       onOpenOrchestrator={openOrchestrator}
       onOpenRelatedSession={openRelated}
-      onDeleteSession={() => void handleDelete()}
+      onDeleteSession={() => {
+        noteAction("request_removal")
+        void handleDelete()
+      }}
+      {...(onDetailInteraction
+        ? {
+            onDetailAction: noteAction,
+            onDetailTab: (tab) =>
+              onDetailInteraction(
+                { kind: "sessionDetailTabSelected", tab },
+                sessionCheckBadge(
+                  snoozes.status === "ready" ? hygiene : undefined,
+                  snoozedDetectors,
+                ),
+              ),
+          }
+        : {})}
       {...(sourcePath && !subject.remoteHostId
         ? {
-            onRevealSource: handleReveal,
-            onCopySourcePath: handleCopyPath,
+            onRevealSource: () => {
+              noteAction("reveal_transcript")
+              handleReveal()
+            },
+            onCopySourcePath: () => {
+              noteAction("copy_path")
+              return handleCopyPath()
+            },
             ...(snoozes.status === "ready"
-              ? { onCopyDiscussionPrompt: handleCopyDiscussionPrompt }
+              ? {
+                  onCopyDiscussionPrompt: () => {
+                    noteAction("copy_discussion_prompt")
+                    return handleCopyDiscussionPrompt()
+                  },
+                }
               : {}),
           }
         : {})}
@@ -432,20 +477,24 @@ export function SessionPane({
         ? {
             projectFolder: {
               path: projectPath,
-              onOpen: () =>
-                performProjectFolderAction(projectPath, "open", {
+              onOpen: () => {
+                noteAction("open_project_folder")
+                return performProjectFolderAction(projectPath, "open", {
                   kind: "session",
                   environmentKey: environmentKey(subject.wslDistro, subject.remoteHostId),
                   agent: subject.agent,
                   sessionId: subject.sessionId,
-                }),
-              onCopy: () =>
-                performProjectFolderAction(projectPath, "copy", {
+                })
+              },
+              onCopy: () => {
+                noteAction("copy_project_path")
+                return performProjectFolderAction(projectPath, "copy", {
                   kind: "session",
                   environmentKey: environmentKey(subject.wslDistro, subject.remoteHostId),
                   agent: subject.agent,
                   sessionId: subject.sessionId,
-                }),
+                })
+              },
             },
           }
         : {})}

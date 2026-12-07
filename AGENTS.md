@@ -58,8 +58,11 @@ maintainer agreement first.
 
 ## Rust
 
-Use Tokio async I/O. Run blocking filesystem, SQLite, or library work with bounded
-`spawn_blocking` tasks or workers, never on UI or async runtime threads.
+Use Tokio for async network, process, and timer work. Keep blocking filesystem,
+SQLite, and library calls off the UI thread and Tokio's async worker threads.
+Use `tokio::fs` for isolated file operations. Group a directory walk or other
+sequence of related file operations in one bounded `spawn_blocking` task with
+`std::fs`. See [Tokio's file I/O guide](https://docs.rs/tokio/latest/tokio/fs/#tuning-your-file-io).
 
 Do not suppress dead-code or deprecated-code lints. Remove dead code and replace
 deprecated APIs instead.
@@ -80,6 +83,17 @@ radii, or durations.
 When a token or stylesheet changes, update `apps/desktop/design.md` in the same
 change. Add each new stylesheet to its `sources:` list. CI checks this contract
 with `scripts/check-design-drift.mjs`.
+
+Design for the normal task first. Show actions the user can take and status
+that changes what they do next. Hide empty optional sections, obsolete warnings,
+and background recovery that needs no action. Do not ask users to manage
+internal cleanup. Keep actions and focus stable as data loads. Keep the same
+editor after Save when a saved choice can still change. See the
+[Desktop design principles](apps/desktop/design.md#desktop-design-principles).
+Show a switch only when it can change the setting. Use a setup action or a
+short status when the setting is not ready.
+Recover automatically when it is safe. Otherwise, give each actionable error a
+button or link that starts the next step.
 
 ## Desktop navigation
 

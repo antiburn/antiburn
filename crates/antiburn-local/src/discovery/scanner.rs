@@ -24,6 +24,9 @@ pub struct SessionMetadata {
     pub session_id: Option<String>,
     /// The working directory where the agent was running.
     pub cwd: Option<String>,
+    /// Working directory from a session record. Workspace and path fallbacks
+    /// do not set this field.
+    pub recorded_cwd: Option<String>,
     /// The agent type, if determinable from the log content.
     pub agent_type: Option<AgentKind>,
     // Diverged for Desktop: title surfaced for the recent activity list.
@@ -881,6 +884,24 @@ fn apply_metadata_from_value(metadata: &mut SessionMetadata, value: &serde_json:
         metadata.cwd = Some(cwd.to_string());
         saw_direct_cwd = true;
     }
+    let kind = value.get("type").and_then(serde_json::Value::as_str);
+    let recorded_cwd = match kind {
+        Some("session_meta" | "turn_context") => value.pointer("/payload/cwd"),
+        Some("session.start") => value.pointer("/data/context/cwd"),
+        Some(_) if is_non_title_top_level(value) || is_non_title_payload(value) => None,
+        Some("response_item" | "event_msg") => None,
+        _ => value
+            .get("cwd")
+            .or_else(|| value.get("workdir"))
+            .or_else(|| value.get("working_directory"))
+            .or_else(|| value.get("directory")),
+    };
+    if let Some(cwd) = recorded_cwd
+        .and_then(serde_json::Value::as_str)
+        .filter(|cwd| !cwd.trim().is_empty())
+    {
+        metadata.recorded_cwd = Some(cwd.to_owned());
+    }
 
     if metadata.session_id.is_none()
         && let Some(id) = value.get("sessionId").and_then(|v| v.as_str())
@@ -1426,6 +1447,35 @@ mod tests {
     use tempfile::TempDir;
     use time::OffsetDateTime;
     use time::format_description::well_known::Rfc3339;
+
+    #[test]
+    fn recorded_cwd_excludes_workspace_fallbacks_and_tool_paths() {
+        let mut metadata = SessionMetadata::default();
+        apply_metadata_from_value(
+            &mut metadata,
+            &serde_json::json!({
+                "sessionId": "synthetic", "workspacePath": "/Example/inferred"
+            }),
+        );
+        assert_eq!(metadata.cwd.as_deref(), Some("/Example/inferred"));
+        assert_eq!(metadata.recorded_cwd, None);
+
+        apply_metadata_from_value(
+            &mut metadata,
+            &serde_json::json!({
+                "type": "tool_use", "directory": "/Example/tool"
+            }),
+        );
+        assert_eq!(metadata.recorded_cwd, None);
+
+        apply_metadata_from_value(
+            &mut metadata,
+            &serde_json::json!({
+                "type": "session_meta", "payload": { "cwd": "/Example/proven" }
+            }),
+        );
+        assert_eq!(metadata.recorded_cwd.as_deref(), Some("/Example/proven"));
+    }
 
     #[test]
     fn max_event_epoch_returns_latest_rfc3339_across_jsonl_records() {

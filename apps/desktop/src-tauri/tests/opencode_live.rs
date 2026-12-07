@@ -223,7 +223,6 @@ async fn missing_registration_and_unreachable_service_fail_without_starting_a_pr
     );
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    drop(listener);
     assert_eq!(
         probe_registration(
             &registration(&format!("http://{address}")),
@@ -232,6 +231,7 @@ async fn missing_registration_and_unreachable_service_fail_without_starting_a_pr
         .await,
         Err(ProbeError::Request)
     );
+    drop(listener);
 }
 
 #[tokio::test]

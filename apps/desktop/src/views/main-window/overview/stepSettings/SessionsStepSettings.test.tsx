@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import { emptyCloudSnapshot } from "../../../../lib/cloud"
@@ -8,21 +8,20 @@ import { localToolsStatus } from "../../../../onboarding/__tests__/cloudProjectF
 
 /**
  * The Sessions step owns the activity window, monitoring, scanning, folders,
- * repositories, remote hosts, the historical scan, indexed sessions, and
+ * repositories, indexed sessions, and
  * retention now that the General, Privacy, and Sources panes are gone: this
  * file keeps the coverage those panes' tests used to hold, plus the coverage
  * `AgentsStepSettings.test.tsx` held for the sections that moved here.
  */
 
 const invoke = vi.hoisted(() => vi.fn())
-const confirmDialog = vi.hoisted(() => vi.fn())
 const openDialog = vi.hoisted(() => vi.fn())
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke, isTauri: () => true }))
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(async () => () => {}),
 }))
-vi.mock("@tauri-apps/plugin-dialog", () => ({ confirm: confirmDialog, open: openDialog }))
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: openDialog }))
 
 const SCAN_STATUS = {
   running: false,
@@ -68,6 +67,7 @@ function mockCommands(overrides: Record<string, unknown> = {}) {
       case "app_info":
         return Promise.resolve(INFO)
       case "list_scan_roots":
+      case "list_session_folders":
       case "list_repositories":
       case "refresh_repositories":
         return Promise.resolve([])
@@ -81,66 +81,26 @@ function mockCommands(overrides: Record<string, unknown> = {}) {
 
 beforeEach(() => {
   vi.clearAllMocks()
-  confirmDialog.mockReset()
   openDialog.mockReset()
   mockCommands()
 })
 
 describe("SessionsStepSettings scanning and indexing", () => {
-  it("reports what the index holds and starts the older-sessions scan", async () => {
-    mockCommands({
-      get_scan_status: {
-        ...SCAN_STATUS,
-        history: { state: "done", completed: 300, total: 300, passRunning: false },
-      },
-    })
+  it("reports what the index holds and offers only a recent rescan", async () => {
     render(<SessionsStepSettings />)
 
     expect(await screen.findByText("42 sessions · 3.5 MB")).toBeInTheDocument()
-    expect(screen.getByText("Scanned 5m ago")).toBeInTheDocument()
-    expect(screen.getByText("300 older sessions processed")).toBeInTheDocument()
-
-    fireEvent.click(screen.getByRole("button", { name: "Scan now" }))
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith("scan_history"))
-  })
-
-  it("offers Stop only while the older-sessions scan itself runs", async () => {
-    mockCommands({
-      get_scan_status: {
-        ...SCAN_STATUS,
-        running: true,
-        history: { state: "running", completed: 10, total: 300, passRunning: false },
-      },
-    })
-    const { unmount } = render(<SessionsStepSettings />)
-
-    // A routine pass: the recent row is busy, and there is nothing to stop.
-    expect(await screen.findByRole("button", { name: /scanning/i })).toBeDisabled()
-    expect(screen.queryByRole("button", { name: "Stop" })).not.toBeInTheDocument()
-    expect(screen.getByRole("button", { name: "Scan now" })).toBeInTheDocument()
-    unmount()
-
-    mockCommands({
-      get_scan_status: {
-        ...SCAN_STATUS,
-        running: true,
-        history: { state: "running", completed: 0, total: 0, passRunning: true },
-      },
-    })
-    render(<SessionsStepSettings />)
-
-    // The historical pass: the recent row keeps its last result.
-    fireEvent.click(await screen.findByRole("button", { name: "Stop" }))
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith("cancel_scan"))
-    expect(screen.getByText("Scanned 5m ago")).toBeInTheDocument()
-    expect(screen.getByText("Looking for older sessions…")).toBeInTheDocument()
-    expect(screen.getByRole("button", { name: "Rescan" })).toBeDisabled()
+    expect(await screen.findByText("Scanned 5m ago")).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Rescan" })).toBeInTheDocument()
+    expect(screen.queryByText("Older sessions")).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Scan now" })).not.toBeInTheDocument()
   })
 
   it("persists the activity window", async () => {
     render(<SessionsStepSettings />)
 
     const slider = await screen.findByRole("slider", { name: "Days of activity to show" })
+    expect(screen.getByText(/See Session retention for how long/)).toBeInTheDocument()
     fireEvent.change(slider, { target: { value: "14" } })
 
     await waitFor(() =>
@@ -151,7 +111,6 @@ describe("SessionsStepSettings scanning and indexing", () => {
   })
 
   it("does not let an older failed write replace a newer saved value", async () => {
-    confirmDialog.mockResolvedValue(true)
     let rejectFirst: (error: Error) => void = () => {}
     let resolveSecond: (settings: typeof DEFAULT_SETTINGS) => void = () => {}
     let write = 0
@@ -171,90 +130,64 @@ describe("SessionsStepSettings scanning and indexing", () => {
     render(<SessionsStepSettings />)
 
     const slider = await screen.findByRole("slider", { name: "Days of activity to show" })
-    const retention = await screen.findByRole("radiogroup", { name: "Session data retention" })
     fireEvent.change(slider, { target: { value: "14" } })
-    fireEvent.click(within(retention).getByRole("radio", { name: "90 days" }))
+    fireEvent.change(slider, { target: { value: "12" } })
     await waitFor(() => expect(write).toBe(2))
 
     await act(async () => {
       resolveSecond({
         ...DEFAULT_SETTINGS,
-        activityWindowDays: 14,
-        sessionDataRetentionDays: 90,
+        activityWindowDays: 12,
       })
     })
     await act(async () => {
       rejectFirst(new Error("disk full"))
     })
 
-    expect(slider).toHaveValue("14")
-    expect(within(retention).getByRole("radio", { name: "90 days" })).toHaveAttribute(
-      "aria-checked",
-      "true",
-    )
+    expect(slider).toHaveValue("12")
   })
 })
 
 describe("SessionsStepSettings retention", () => {
-  it("defaults session retention to forever and confirms a shorter period", async () => {
-    confirmDialog.mockResolvedValue(true)
+  it("shows the fixed policy and opens the waitlist in a standard build", async () => {
     render(<SessionsStepSettings />)
 
-    const retention = await screen.findByRole("radiogroup", { name: "Session data retention" })
-    expect(within(retention).getByRole("radio", { name: "Forever" })).toHaveAttribute(
-      "aria-checked",
-      "true",
-    )
+    expect(screen.getByText("Session retention")).toBeInTheDocument()
+    expect(screen.getByText(/30 days after their last activity/)).toBeInTheDocument()
+    expect(screen.getByText(/Unlimited session history is planned/)).toBeInTheDocument()
+    expect(
+      screen.queryByRole("radiogroup", { name: "Session data retention" }),
+    ).not.toBeInTheDocument()
 
-    fireEvent.click(within(retention).getByRole("radio", { name: "30 days" }))
-
-    await waitFor(() => expect(confirmDialog).toHaveBeenCalledTimes(1))
-    const [message] = confirmDialog.mock.calls[0] as [string]
-    expect(message).toMatch(/providers retain session history for only 30 days/i)
-    expect(message).toMatch(/transcript files are not touched/i)
-    await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("set_settings", {
-        settings: expect.objectContaining({ sessionDataRetentionDays: 30 }),
-      }),
-    )
-  })
-
-  it("keeps retention unchanged when shortening is declined", async () => {
-    confirmDialog.mockResolvedValue(false)
-    render(<SessionsStepSettings />)
-
-    const retention = await screen.findByRole("radiogroup", { name: "Session data retention" })
-    invoke.mockClear()
-    fireEvent.click(within(retention).getByRole("radio", { name: "90 days" }))
-
-    await waitFor(() => expect(confirmDialog).toHaveBeenCalledTimes(1))
+    fireEvent.click(screen.getByRole("button", { name: "Join the Cloud waitlist" }))
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("open_cloud_waitlist"))
     expect(invoke).not.toHaveBeenCalledWith("set_settings", expect.anything())
-    expect(within(retention).getByRole("radio", { name: "Forever" })).toHaveAttribute(
-      "aria-checked",
-      "true",
-    )
   })
 
-  it("widens retention to 90 days without confirmation", async () => {
-    mockCommands({ get_settings: { ...DEFAULT_SETTINGS, sessionDataRetentionDays: 30 } })
+  it("blocks repeat clicks during the handoff and lets the focused button retry", async () => {
+    let rejectOpen!: (error: Error) => void
+    const pending = new Promise<void>((_, reject) => {
+      rejectOpen = reject
+    })
+    const open = vi.fn().mockReturnValueOnce(pending).mockResolvedValueOnce(null)
+    mockCommands({ open_cloud_waitlist: open })
     render(<SessionsStepSettings />)
 
-    const retention = await screen.findByRole("radiogroup", { name: "Session data retention" })
-    await waitFor(() =>
-      expect(within(retention).getByRole("radio", { name: "30 days" })).toHaveAttribute(
-        "aria-checked",
-        "true",
-      ),
+    const button = screen.getByRole("button", { name: "Join the Cloud waitlist" })
+    button.focus()
+    fireEvent.click(button)
+    fireEvent.click(button)
+    expect(open).toHaveBeenCalledOnce()
+    await act(async () => rejectOpen(new Error("No browser")))
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Couldn’t open your browser. Try again.",
     )
-    invoke.mockClear()
-    fireEvent.click(within(retention).getByRole("radio", { name: "90 days" }))
+    expect(button).toHaveFocus()
 
-    expect(confirmDialog).not.toHaveBeenCalled()
-    await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("set_settings", {
-        settings: expect.objectContaining({ sessionDataRetentionDays: 90 }),
-      }),
-    )
+    fireEvent.click(button)
+    await waitFor(() => expect(open).toHaveBeenCalledTimes(2))
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+    expect(button).toHaveFocus()
   })
 })
 
@@ -274,13 +207,12 @@ describe("SessionsStepSettings scanning", () => {
     render(<SessionsStepSettings />)
 
     expect(await screen.findByText("Scanned 2m ago")).toBeInTheDocument()
-    // The permission notice leads this step's sections, ahead of Remote
-    // hosts, so a blocked folder is the first thing a reader sees here.
+    // Show folder access guidance before the repository settings.
     const warning = await screen.findByText("antiburn can’t read Documents yet.")
-    const remote = screen.getByRole("heading", { name: "Remote hosts" })
-    expect(warning.compareDocumentPosition(remote) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(
-      0,
-    )
+    const folders = screen.getByRole("heading", { name: "Session folders" })
+    expect(
+      warning.compareDocumentPosition(folders) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).not.toBe(0)
 
     fireEvent.click(screen.getByRole("button", { name: "Rescan" }))
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("scan_now"))
@@ -321,6 +253,7 @@ describe("SessionsStepSettings folders without Git", () => {
         case "app_info":
           return Promise.resolve(INFO)
         case "list_scan_roots":
+        case "list_session_folders":
         case "list_repositories":
           return Promise.resolve([])
         case "get_folder_permissions":
@@ -359,6 +292,7 @@ describe("SessionsStepSettings monitoring", () => {
         case "app_info":
           return Promise.resolve(INFO)
         case "list_scan_roots":
+        case "list_session_folders":
         case "list_repositories":
           return Promise.resolve([])
         case "get_folder_permissions":
@@ -387,30 +321,54 @@ describe("SessionsStepSettings monitoring", () => {
 })
 
 describe("SessionsStepSettings scan folders", () => {
-  it("adds a scan folder through the directory picker", async () => {
-    let roots: string[] = []
-    invoke.mockImplementation((command: string, args?: { path?: string }) => {
-      switch (command) {
-        case "get_settings":
-          return Promise.resolve(DEFAULT_SETTINGS)
-        case "get_scan_status":
-          return Promise.resolve(SCAN_STATUS)
-        case "app_info":
-          return Promise.resolve(INFO)
-        case "list_repositories":
-        case "refresh_repositories":
-          return Promise.resolve([])
-        case "list_scan_roots":
-          return Promise.resolve(roots)
-        case "add_scan_root":
-          roots = [...roots, args!.path!]
-          return Promise.resolve(roots)
-        case "get_folder_permissions":
-          return Promise.resolve({ supported: false, deferred: [], granted: [] })
-        default:
-          return Promise.resolve(null)
-      }
+  it("keeps a folder-add error visible without refreshing", async () => {
+    mockCommands({
+      add_scan_root: () => Promise.reject(new Error("Could not add folder")),
     })
+    openDialog.mockResolvedValue("/home/avery/work")
+    render(<SessionsStepSettings />)
+
+    fireEvent.click(await screen.findByRole("button", { name: "Add a folder…" }))
+
+    expect(await screen.findByText("Could not update scan folders. Try again.")).toBeVisible()
+    expect(invoke).not.toHaveBeenCalledWith("refresh_repositories")
+  })
+
+  it("adds a scan folder through the directory picker", async () => {
+    let roots: { path: string; enabled: boolean }[] = []
+    invoke.mockImplementation(
+      (command: string, args?: { path?: string; enabled?: boolean }) => {
+        switch (command) {
+          case "get_settings":
+            return Promise.resolve(DEFAULT_SETTINGS)
+          case "get_scan_status":
+            return Promise.resolve(SCAN_STATUS)
+          case "app_info":
+            return Promise.resolve(INFO)
+          case "list_session_folders":
+          case "list_repositories":
+          case "refresh_repositories":
+            return Promise.resolve([])
+          case "list_scan_roots":
+            return Promise.resolve(roots)
+          case "add_scan_root":
+            roots = [...roots, { path: args!.path!, enabled: true }]
+            return Promise.resolve(roots)
+          case "set_scan_root_enabled":
+            roots = roots.map((root) =>
+              root.path === args?.path ? { ...root, enabled: args.enabled! } : root,
+            )
+            return Promise.resolve(roots)
+          case "remove_scan_root":
+            roots = roots.filter((root) => root.path !== args?.path)
+            return Promise.resolve(roots)
+          case "get_folder_permissions":
+            return Promise.resolve({ supported: false, deferred: [], granted: [] })
+          default:
+            return Promise.resolve(null)
+        }
+      },
+    )
     openDialog.mockResolvedValue("/home/avery/work")
     render(<SessionsStepSettings />)
 
@@ -419,7 +377,22 @@ describe("SessionsStepSettings scan folders", () => {
     await waitFor(() =>
       expect(invoke).toHaveBeenCalledWith("add_scan_root", { path: "/home/avery/work" }),
     )
-    expect(await screen.findByText("/home/avery/work")).toBeInTheDocument()
+    expect(await screen.findByTitle("/home/avery/work")).toHaveTextContent("/home/avery/work")
+    expect(screen.getByText("Added by you")).toBeInTheDocument()
+    const toggle = screen.getByRole("switch", { name: "Scan search location /home/avery/work" })
+    expect(toggle).toBeChecked()
+    fireEvent.click(toggle)
+    await waitFor(() => expect(toggle).not.toBeChecked())
+    const remove = screen.getByRole("button", { name: "Remove folder /home/avery/work" })
+    fireEvent.focus(remove)
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("Remove folder")
+    fireEvent.click(remove)
+    await waitFor(() => expect(remove).not.toBeInTheDocument())
+    expect(invoke).toHaveBeenCalledWith("remove_scan_root", { path: "/home/avery/work" })
+    expect(screen.getByRole("button", { name: "Add a folder…" })).toBeVisible()
+    expect(
+      screen.queryByRole("combobox", { name: /sync destination/i }),
+    ).not.toBeInTheDocument()
   })
 })
 
@@ -434,7 +407,7 @@ describe("SessionsStepSettings Cloud preference", () => {
     )
   })
 
-  it("disables unavailable uploads without changing saved intent and opens Learn more", async () => {
+  it("shows unavailable uploads without a switch and opens Learn more", async () => {
     mockCommands({
       app_info: { ...INFO, cloudEnabled: true },
       get_settings: { ...DEFAULT_SETTINGS, cloudUploadEnabled: true },
@@ -443,9 +416,11 @@ describe("SessionsStepSettings Cloud preference", () => {
     render(<SessionsStepSettings />)
     const learnMore = await screen.findByRole("button", { name: "Learn more" })
     await waitFor(() => expect(learnMore).toBeEnabled())
-    const toggle = screen.getByRole("switch", { name: "Upload sessions" })
-    expect(toggle).toHaveAttribute("aria-disabled", "true")
-    expect(toggle).not.toBeChecked()
+    expect(await screen.findByText("Uploads are unavailable on this device.")).toBeVisible()
+    expect(
+      screen.queryByRole("switch", { name: "Upload sessions to Antiburn Cloud" }),
+    ).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Choose folders" })).not.toBeInTheDocument()
     expect(
       screen.queryByText("Your sessions stay on this device. No sessions are uploaded."),
     ).not.toBeInTheDocument()
@@ -453,31 +428,25 @@ describe("SessionsStepSettings Cloud preference", () => {
       screen.queryByText("Available when Antiburn Cloud launches."),
     ).not.toBeInTheDocument()
     expect(screen.queryByText(/Saved preference only/)).not.toBeInTheDocument()
-    fireEvent.focus(toggle)
-    expect(await screen.findByRole("tooltip")).toHaveTextContent(
-      "Uploads are unavailable in this build. You can turn this on when Antiburn Cloud becomes available.",
-    )
-    fireEvent.click(toggle)
-    fireEvent.keyDown(toggle, { key: " " })
-    fireEvent.keyDown(toggle, { key: "Enter" })
-    expect(invoke.mock.calls.some(([command]) => command === "set_settings")).toBe(false)
     fireEvent.click(learnMore)
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("cloud_begin"))
-    expect(invoke.mock.calls.some(([command]) => command === "cloud_start_sync")).toBe(false)
+    expect(invoke.mock.calls.some(([command]) => command === "cloud_enable_sync")).toBe(false)
+    expect(invoke.mock.calls.some(([command]) => command === "set_settings")).toBe(false)
   })
 
   it("preserves configured account controls", async () => {
     mockCommands({
       app_info: { ...INFO, cloudEnabled: true },
       cloud_status: { ...emptyCloudSnapshot, authEnabled: true, status: "signed_out" },
-      cloud_sign_out: { ...emptyCloudSnapshot, authEnabled: true, status: "signed_out" },
+      cloud_begin: { ...emptyCloudSnapshot, authEnabled: true, status: "waiting" },
     })
     render(<SessionsStepSettings />)
-    const signIn = await screen.findByRole("button", { name: "Sign in" })
+    const signIn = await screen.findByRole("button", { name: "Sign in with GitHub" })
     expect(screen.queryByRole("button", { name: "Learn more" })).not.toBeInTheDocument()
     expect(screen.getByText("Not signed in")).toBeVisible()
     expect(screen.queryByText("You’re signed out on this device.")).not.toBeInTheDocument()
     fireEvent.click(signIn)
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("cloud_begin"))
+    expect(await screen.findByRole("button", { name: "Cancel sign-in" })).toBeVisible()
   })
 })

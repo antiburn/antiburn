@@ -4,7 +4,11 @@ use antiburn_cloud_capture::{
     CaptureIdentity, CaptureManifest, Chunk, ChunkKey, ServerStatus, Spool, Transport,
     TransportError, UploadPlan,
 };
-use std::{fs, io::Read, path::PathBuf};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::PathBuf,
+};
 
 fn write_session(root: &Path, id: &str, cwd: &Path, tool_path: &Path) {
     fs::write(
@@ -33,6 +37,10 @@ fn fixture() -> (tempfile::TempDir, Policy, PathBuf, PathBuf) {
         account_id: "account".into(),
         destination_id: "personal".into(),
         resource_origin: Some("https://api.example".into()),
+        issuer_origin: Some("https://api.example".into()),
+        team_grant_id: None,
+        membership_generation: None,
+        workspace_name: None,
         consent_version: ONGOING_CONSENT_VERSION.into(),
         revision: "revision".into(),
         roots: vec![RootScope {
@@ -46,9 +54,226 @@ fn fixture() -> (tempfile::TempDir, Policy, PathBuf, PathBuf) {
             project_path: selected.to_str().unwrap().into(),
         }],
         project_choices: BTreeMap::new(),
+        repository_rules: Vec::new(),
         paused: false,
     };
     (directory, policy, selected, outside)
+}
+
+fn retry_policy(
+    store: &Store,
+    root: &Path,
+    project: &Path,
+    destination: &str,
+    team: Option<(&str, &str)>,
+) -> Policy {
+    let root = root.to_str().unwrap();
+    store
+        .save_cloud_sync_policy_for_membership(
+            (
+                "account",
+                destination,
+                "https://api.example",
+                "https://api.example",
+                team,
+            ),
+            &[SourceSelection {
+                source_kind: SourceKind::ClaudeJsonl,
+                path: root.into(),
+            }],
+            &[ProjectSelection {
+                source_kind: SourceKind::ClaudeJsonl,
+                source_path: root.into(),
+                project_path: project.to_str().unwrap().into(),
+            }],
+            &BTreeMap::new(),
+            || true,
+        )
+        .unwrap()
+}
+
+fn interrupted_upload(store: &Store, spool: &mut Spool, policy: &Policy, id: &str) -> Job {
+    let project = &policy.projects[0].project_path;
+    write_session(
+        Path::new(&policy.roots[0].path),
+        id,
+        Path::new(project),
+        Path::new(project),
+    );
+    let selection = discover_policy(policy, &|| true)
+        .unwrap()
+        .into_iter()
+        .find(|selection| selection.candidate.native_session_id() == id)
+        .unwrap();
+    let candidate = antiburn_cloud_capture::ProjectSelection::new(vec![project.into()])
+        .unwrap()
+        .admit_with_limits(&selection.candidate, &metadata_limits())
+        .unwrap()
+        .unwrap();
+    let job = store
+        .enqueue_cloud_sync_with_paths(
+            policy,
+            &selection.scope,
+            project,
+            candidate.source_id(),
+            id,
+            Some(std::slice::from_ref(project)),
+        )
+        .unwrap()
+        .unwrap();
+    spool
+        .capture(
+            job.identity.clone(),
+            &candidate,
+            MetadataSections::new(),
+            &mut ReserveOnly {
+                reservations: 0,
+                maximum: 0,
+            },
+        )
+        .unwrap();
+    store
+        .set_cloud_sync_job_state(&job, JobState::Interrupted)
+        .unwrap();
+    job
+}
+
+#[test]
+fn cloud_project_directory_validation_keeps_aliases_visible() {
+    let (_directory, policy, project, _) = fixture();
+    let mut alias = policy.projects[0].clone();
+    alias.project_path = format!("{}/.", project.display());
+    assert_eq!(
+        validate_project_directories([policy.projects[0].clone(), alias].iter()),
+        Err("Choose existing project directories without path aliases.".into())
+    );
+}
+
+#[test]
+fn cloud_retry_preserves_the_policy_pause_from_changed_provider_roots() {
+    let (directory, original, project, _) = fixture();
+    let base = directory.path().canonicalize().unwrap();
+    let store = Store::open_in_memory(&base).unwrap();
+    store.initialize_cloud_setup().unwrap();
+    let policy = retry_policy(
+        &store,
+        Path::new(&original.roots[0].path),
+        &project,
+        "personal",
+        None,
+    );
+    let mut spool = Spool::open(&base.join("spool"), metadata_limits()).unwrap();
+    let job = interrupted_upload(&store, &mut spool, &policy, "personal-saved");
+    // The draft command saves this pause when provider roots change.
+    store.set_cloud_sync_paused(&policy, true).unwrap();
+    let load = || {
+        store
+            .cloud_sync_policy("account", "personal", "https://api.example")
+            .unwrap()
+            .unwrap()
+    };
+    let paused = load();
+    assert!(retry_saved_jobs(&store, &mut spool, &paused, &|| true).is_err());
+    assert!(paused.paused);
+    assert_eq!(load(), paused);
+    assert!(store.cloud_device_upload_enabled().unwrap());
+    assert_eq!(
+        store
+            .cloud_sync_job(&job.identity.capture_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        JobState::Interrupted
+    );
+}
+
+#[test]
+fn cloud_retry_rejects_a_stale_team_revision_and_only_changes_exact_saved_jobs() {
+    let (directory, original, personal_project, team_project) = fixture();
+    let base = directory.path().canonicalize().unwrap();
+    let root = Path::new(&original.roots[0].path);
+    let store = Store::open_in_memory(&base).unwrap();
+    store.initialize_cloud_setup().unwrap();
+    let mut spool = Spool::open(&base.join("spool"), metadata_limits()).unwrap();
+    let personal = retry_policy(&store, root, &personal_project, "personal", None);
+    let previous = retry_policy(
+        &store,
+        root,
+        &team_project,
+        "team",
+        Some(("old-membership", "Example")),
+    );
+    let personal_job = interrupted_upload(&store, &mut spool, &personal, "personal-saved");
+    let stale = interrupted_upload(&store, &mut spool, &previous, "old-team-saved");
+    let stale = store
+        .cloud_sync_job(&stale.identity.capture_id)
+        .unwrap()
+        .unwrap();
+    let before_renewal = spool.entries().unwrap();
+    let team = store
+        .renew_cloud_team_sync_policy(
+            (
+                "account",
+                "team",
+                "https://api.example",
+                "https://api.example",
+                Some(("new-membership", "Example")),
+            ),
+            &previous.revision,
+            &[team_project.to_str().unwrap().to_owned()].into(),
+            None,
+            || true,
+        )
+        .unwrap();
+    assert_eq!(spool.entries().unwrap(), before_renewal);
+    assert_eq!(
+        store.cloud_sync_job(&stale.identity.capture_id).unwrap(),
+        Some(stale.clone())
+    );
+    let current = interrupted_upload(&store, &mut spool, &team, "current-team-saved");
+    let before = spool.entries().unwrap();
+    let mut session = crate::cloud::tests::session();
+    session.user.id = team.account_id.clone();
+    let binding = DestinationBinding {
+        account_id: team.account_id.clone(),
+        destination_id: team.destination_id.clone(),
+    };
+    let mut retry_from_window = |revision: &str| {
+        let policy = retry_policy_for_revision(&store, &session, &binding, revision)?;
+        retry_saved_jobs(&store, &mut spool, &policy, &|| true)
+    };
+    // Another window reapproved the same Team after this window saw the old policy.
+    assert_eq!(
+        retry_from_window(&previous.revision).unwrap_err(),
+        "Cloud folder choices changed. Reload before retrying saved work."
+    );
+    assert_eq!(
+        store
+            .cloud_sync_job(&current.identity.capture_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        JobState::Interrupted
+    );
+    assert_eq!(
+        retry_from_window(&team.revision).unwrap().capture_ids,
+        BTreeSet::from([current.identity.capture_id.clone()]),
+    );
+    for (job, state) in [
+        (current, JobState::Queued),
+        (stale, JobState::Interrupted),
+        (personal_job, JobState::Interrupted),
+    ] {
+        assert_eq!(
+            store
+                .cloud_sync_job(&job.identity.capture_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            state
+        );
+    }
+    assert_eq!(spool.entries().unwrap(), before);
 }
 
 #[test]
@@ -73,7 +298,193 @@ fn cloud_sync_allowlist_uses_recorded_cwd_and_descendants_not_tool_paths_or_work
             .iter()
             .all(|source| policy.allows(&source.scope, &source.project))
     );
+    let folders = saved_folders(&policy);
+    assert_eq!(folders.len(), 1);
+    assert!(
+        sources
+            .iter()
+            .all(|source| source.folder_group_id.as_ref() == Some(&folders[0].group_id))
+    );
     assert!(discover_policy(&policy, &|| false).unwrap().is_empty());
+}
+
+#[test]
+fn exact_folder_count_omits_a_session_that_matches_overlapping_saved_folders() {
+    let (_directory, mut policy, selected, outside) = fixture();
+    policy.projects.push(ProjectSelection {
+        project_path: selected.join("src").to_str().unwrap().into(),
+        ..policy.projects[0].clone()
+    });
+    let root = Path::new(&policy.roots[0].path);
+    write_session(
+        root,
+        "overlap",
+        &selected.join("src"),
+        &outside.join("file"),
+    );
+    let sources = discover_policy(&policy, &|| true).unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].folder_group_id, None);
+}
+
+#[test]
+fn exact_folder_count_uses_distinct_saved_rule_ids_for_separate_paths() {
+    let (_directory, mut policy, main, checkout) = fixture();
+    policy.projects.push(ProjectSelection {
+        project_path: checkout.to_str().unwrap().into(),
+        ..policy.projects[0].clone()
+    });
+    let root = Path::new(&policy.roots[0].path);
+    write_session(root, "main", &main, &checkout.join("file"));
+    write_session(root, "worktree", &checkout, &main.join("file"));
+    let sources = discover_policy(&policy, &|| true).unwrap();
+    assert_eq!(sources.len(), 2);
+    let folders = saved_folders(&policy);
+    assert_eq!(folders.len(), 2);
+    assert_ne!(folders[0].group_id, folders[1].group_id);
+    for source in sources {
+        let folder = folders
+            .iter()
+            .find(|folder| folder.path == source.project)
+            .unwrap();
+        assert_eq!(source.folder_group_id.as_ref(), Some(&folder.group_id));
+    }
+}
+
+#[test]
+fn repository_approval_captures_a_matching_clone_and_rechecks_its_origin() {
+    use crate::store::cloud_capture::sync::RepositoryRule;
+    let (_directory, mut policy, anchor, checkout) = fixture();
+    let git = |path: &Path, args: &[&str]| {
+        let status = tauri::async_runtime::block_on(async {
+            tokio::process::Command::new("git")
+                .current_dir(path)
+                .args(args)
+                .status()
+                .await
+        })
+        .expect("run Git in the synthetic checkout");
+        assert!(status.success());
+    };
+    git(&checkout, &["init", "--quiet"]);
+    git(
+        &checkout,
+        &[
+            "config",
+            "--local",
+            "remote.origin.url",
+            "git@github.com:Example/Project.git",
+        ],
+    );
+    policy.projects.clear();
+    policy.repository_rules.push(RepositoryRule {
+        origin: "github.com/Example/Project".into(),
+        anchor_path: anchor.to_str().unwrap().into(),
+        scopes: BTreeSet::from(["scope".into()]),
+    });
+    let folders = saved_folders(&policy);
+    assert_eq!(folders.len(), 1);
+    assert_eq!(
+        policy.repository_rule_for_group(&folders[0].group_id),
+        policy.repository_rules.first()
+    );
+    let root = Path::new(&policy.roots[0].path);
+    write_session(root, "matching", &checkout, &anchor.join("file"));
+    write_session(root, "plain", &anchor, &checkout.join("file"));
+    let matches = discover_policy(&policy, &|| true).unwrap();
+    assert_eq!(matches.len(), 1);
+    let selection = &matches[0];
+    assert_eq!(selection.candidate.native_session_id(), "matching");
+    assert_eq!(
+        selection.folder_group_id.as_ref(),
+        Some(&folders[0].group_id)
+    );
+    let origin = selection.repository_origin.as_ref().unwrap();
+    assert!(repository_capture::recheck_repository_project(
+        &policy,
+        &selection.scope,
+        origin,
+        &selection.project,
+        std::slice::from_ref(&checkout)
+    ));
+    git(
+        &checkout,
+        &[
+            "config",
+            "--local",
+            "remote.origin.url",
+            "https://github.com/Example/Other.git",
+        ],
+    );
+    assert!(!repository_capture::recheck_repository_project(
+        &policy,
+        &selection.scope,
+        origin,
+        &selection.project,
+        std::slice::from_ref(&checkout)
+    ));
+    let mut cache = crate::cloud::projects::Cache::default();
+    let (matches, next, coverage) =
+        discover_policy_page(&policy, &|| true, &mut cache, &DiscoveryCursor::default()).unwrap();
+    assert!(matches.is_empty());
+    assert!(next.is_none());
+    assert!(!coverage.partial);
+    assert!(!coverage.blocked);
+
+    let damaged = anchor.join("damaged");
+    fs::create_dir(&damaged).unwrap();
+    fs::write(damaged.join(".git"), "invalid pointer\n").unwrap();
+    fs::remove_file(root.join("matching.jsonl")).unwrap();
+    write_session(root, "mixed", &damaged, &anchor.join("file"));
+    assert!(damaged < checkout);
+    writeln!(
+        fs::OpenOptions::new()
+            .append(true)
+            .open(root.join("mixed.jsonl"))
+            .unwrap(),
+        "{}",
+        serde_json::json!({
+            "sessionId": "mixed", "cwd": checkout, "version": "2.1.55", "type": "user",
+            "message": {"role": "user", "content": "changed directory"},
+        })
+    )
+    .unwrap();
+
+    for (fetch_url, expected_partial) in [
+        ("https://github.com/Example/Other.git", true),
+        ("https://github.com/Example/Project.git", false),
+    ] {
+        git(
+            &checkout,
+            &["config", "--local", "remote.origin.url", fetch_url],
+        );
+        let mut cursor = DiscoveryCursor::default();
+        let mut selected = Vec::new();
+        let mut partial = false;
+        loop {
+            let (matches, next, coverage) =
+                discover_policy_page(&policy, &|| true, &mut cache, &cursor).unwrap();
+            assert!(!coverage.blocked);
+            partial |= coverage.partial;
+            selected.extend(matches);
+            let Some(next) = next else {
+                break;
+            };
+            assert_ne!(next, cursor);
+            cursor = next;
+        }
+        assert_eq!(partial, expected_partial);
+        if expected_partial {
+            assert!(selected.is_empty());
+        } else {
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].candidate.native_session_id(), "mixed");
+            assert_eq!(
+                selected[0].repository_origin.as_deref(),
+                Some(origin.as_str())
+            );
+        }
+    }
 }
 
 #[test]
@@ -309,8 +720,9 @@ fn cloud_sync_opencode_reservation_uses_verified_service_limits() {
         "source_formats": ["ClaudeJsonl", "OpenCodeSqliteV2"],
     }))
     .unwrap()
-    .limits()
-    .unwrap();
+    .validate()
+    .unwrap()
+    .limits;
     let candidate = discover_opencode(&database, &limits)
         .unwrap()
         .into_iter()

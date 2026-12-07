@@ -1,5 +1,6 @@
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -29,6 +30,30 @@ pub struct CliRuntime {
     pub sha256: String,
     pub delivery_protocols: Vec<String>,
 }
+
+/// Resolution confirmed that the managed CLI is missing or unusable.
+/// An existing command without a matching receipt and an incomplete inspection
+/// do not establish that the CLI is broken.
+#[derive(Debug)]
+pub struct RuntimeUnavailable {
+    diagnostic: &'static str,
+    has_installation_record: bool,
+}
+
+impl RuntimeUnavailable {
+    /// Return true if the validated receipt records an active, pending, or previous CLI.
+    pub fn has_installation_record(&self) -> bool {
+        self.has_installation_record
+    }
+}
+
+impl fmt::Display for RuntimeUnavailable {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.diagnostic)
+    }
+}
+
+impl std::error::Error for RuntimeUnavailable {}
 
 /// Retain one verified binary digest for repeated status reads.
 #[derive(Default)]
@@ -140,8 +165,18 @@ impl Default for Receipt {
 pub struct Installation {
     pub root: PathBuf,
     pub terminal: PathBuf,
-    pub payload: PathBuf,
+    /// Set only for installation or repair. Runtime reads do not use the payload.
+    pub payload: Option<PathBuf>,
     pub target: String,
+}
+
+/// State of a Unix terminal entry for an installed runtime.
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+pub enum TerminalLink {
+    Missing,
+    Managed,
+    Conflict,
 }
 
 pub fn file_name() -> &'static str {
@@ -227,6 +262,31 @@ fn present(path: &Path) -> Result<bool> {
     }
 }
 
+/// Mark a missing required entry only at its metadata lookup.
+fn runtime_metadata(path: &Path, has_installation_record: bool) -> Result<fs::Metadata> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            Err(error).context(RuntimeUnavailable {
+                diagnostic: "CLI runtime is not installed",
+                has_installation_record,
+            })
+        }
+        result => Ok(result?),
+    }
+}
+
+/// Check parents first so a redirect or a failed lookup cannot be reported as a missing child.
+fn check_runtime_directory(path: &Path, has_installation_record: bool) -> Result<()> {
+    let ancestors: Vec<_> = path.ancestors().skip(1).collect();
+    for ancestor in ancestors.into_iter().rev() {
+        check_directory_ancestor(
+            ancestor,
+            &runtime_metadata(ancestor, has_installation_record)?,
+        )?;
+    }
+    check_owned_directory(path, &runtime_metadata(path, has_installation_record)?)
+}
+
 fn check_owner(path: &Path, metadata: &fs::Metadata) -> Result<()> {
     #[cfg(windows)]
     super::windows::check_owned(path, metadata)?;
@@ -262,7 +322,7 @@ fn check_owner(path: &Path, metadata: &fs::Metadata) -> Result<()> {
 }
 
 // Check every installation ancestor. Do not follow redirected directories.
-fn safe_dir(path: &Path, create: bool) -> Result<()> {
+pub(crate) fn safe_dir(path: &Path, create: bool) -> Result<()> {
     ensure!(
         path.is_absolute(),
         "CLI installation paths must be absolute"
@@ -285,12 +345,15 @@ fn safe_dir(path: &Path, create: bool) -> Result<()> {
             check_ancestors(parent)?;
         }
     }
-    let m = fs::symlink_metadata(path)?;
+    check_owned_directory(path, &fs::symlink_metadata(path)?)
+}
+
+fn check_owned_directory(path: &Path, metadata: &fs::Metadata) -> Result<()> {
     ensure!(
-        m.is_dir() && !m.file_type().is_symlink(),
+        metadata.is_dir() && !metadata.file_type().is_symlink(),
         "CLI directory is redirected or is not a directory"
     );
-    check_owner(path, &m)
+    check_owner(path, metadata)
 }
 
 fn check_ancestors(path: &Path) -> Result<()> {
@@ -532,15 +595,37 @@ impl Installation {
         )
     }
 
-    fn matches(&self, path: &Path, m: &Manifest) -> bool {
+    /// Compare one stable entry with the receipt generations in priority order.
+    fn matching_manifest<'a>(
+        &self,
+        path: &Path,
+        mut manifests: impl Iterator<Item = &'a Manifest>,
+    ) -> Result<Option<&'a Manifest>> {
         #[cfg(unix)]
         {
-            fs::read_link(path).is_ok_and(|p| p == self.immutable(m))
+            use std::os::unix::fs::MetadataExt;
+            let metadata = fs::symlink_metadata(path)?;
+            ensure!(
+                metadata.uid() == unsafe { libc::geteuid() },
+                "CLI path belongs to another user"
+            );
+            if !metadata.is_symlink() {
+                return Ok(None);
+            }
+            let target = fs::read_link(path)?;
+            Ok(manifests.find(|m| self.immutable(m) == target))
         }
         #[cfg(windows)]
         {
-            hash(path).is_ok_and(|h| h == m.sha256)
+            let digest = hash(path)?;
+            Ok(manifests.find(|m| m.sha256 == digest))
         }
+    }
+
+    fn matches(&self, path: &Path, m: &Manifest) -> bool {
+        // Install and repair preserve a destination they cannot identify.
+        self.matching_manifest(path, std::iter::once(m))
+            .is_ok_and(|matched| matched.is_some())
     }
 
     fn owned_entry(&self, path: &Path, r: &Receipt) -> bool {
@@ -555,8 +640,9 @@ impl Installation {
             path.parent().context("CLI destination has no parent")?,
             true,
         )?;
+        let destination_exists = present(path)?;
         ensure!(
-            !present(path)? || self.owned_entry(path, r),
+            !destination_exists || self.owned_entry(path, r),
             "CLI destination collides with an unrelated or modified command; move it yourself before Repair"
         );
         if self.matches(path, m) {
@@ -564,15 +650,22 @@ impl Installation {
         }
         #[cfg(unix)]
         {
-            if !present(path)? {
-                std::os::unix::fs::symlink(self.immutable(m), path)?;
+            if !destination_exists {
+                std::os::unix::fs::symlink(self.immutable(m), path)
+                    .context("Cannot create CLI link without replacing another entry")?;
                 return sync_dir(parent(path)?);
             }
             let mut random = [0u8; 16];
             getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("CLI temporary name: {e}"))?;
             let temp = path.with_file_name(format!(".cli-link-{:x}", u128::from_le_bytes(random)));
             std::os::unix::fs::symlink(self.immutable(m), &temp)?;
-            let result = fs::rename(&temp, path).context("Could not publish CLI link");
+            let result = if self.owned_entry(path, r) {
+                fs::rename(&temp, path).context("Could not publish CLI link")
+            } else {
+                Err(anyhow::anyhow!(
+                    "CLI destination changed during link publication"
+                ))
+            };
             let _ = fs::remove_file(&temp);
             result?;
             sync_dir(parent(path)?)?;
@@ -583,7 +676,7 @@ impl Installation {
             &read_file(&self.immutable(m), MAX_BINARY)?,
             true,
             Some(&self.immutable(m)),
-            present(path)?,
+            destination_exists,
         )?;
         Ok(())
     }
@@ -593,33 +686,47 @@ impl Installation {
         r: &Receipt,
         cache: &mut RuntimeDigestCache,
     ) -> Result<CliRuntime> {
-        let m = [&r.active, &r.pending, &r.previous]
+        let mut manifests = [&r.active, &r.pending, &r.previous]
             .into_iter()
             .flatten()
-            .find(|m| self.matches(&self.stable(), m))
-            .context("CLI runtime is not installed")?;
-        safe_dir(&self.root.join("bin"), false)?;
-        safe_dir(parent(&self.immutable(m))?, false)?;
-        check_owner(
-            &self.immutable(m),
-            &fs::symlink_metadata(self.immutable(m))?,
-        )?;
+            .peekable();
+        let has_installation_record = manifests.peek().is_some();
+        let stable = self.stable();
+        check_runtime_directory(parent(&stable)?, has_installation_record)?;
+        runtime_metadata(&stable, has_installation_record)?;
+        let m = if has_installation_record {
+            self.matching_manifest(&stable, manifests)?
+        } else {
+            None
+        }
+        .context("Cannot verify the existing CLI against an installation receipt")?;
         #[cfg(windows)]
-        check_owner(&self.stable(), &fs::symlink_metadata(self.stable())?)?;
-        ensure!(
-            cache.hash(&self.immutable(m))? == m.sha256,
-            "CLI runtime digest does not match its receipt"
-        );
+        check_owner(&stable, &fs::symlink_metadata(&stable)?)?;
+        let immutable = self.immutable(m);
+        check_runtime_directory(parent(&immutable)?, has_installation_record)?;
+        let metadata = runtime_metadata(&immutable, has_installation_record)?;
+        check_owner(&immutable, &metadata)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            ensure!(metadata.is_file(), "Expected a regular CLI file");
             ensure!(
-                fs::metadata(self.immutable(m))?.permissions().mode() & 0o100 != 0,
-                "CLI runtime is not executable"
+                metadata.permissions().mode() & 0o100 != 0,
+                RuntimeUnavailable {
+                    diagnostic: "CLI runtime is not executable",
+                    has_installation_record,
+                }
             );
         }
+        ensure!(
+            cache.hash(&immutable)? == m.sha256,
+            RuntimeUnavailable {
+                diagnostic: "CLI runtime digest does not match its receipt",
+                has_installation_record,
+            }
+        );
         Ok(CliRuntime {
-            executable: self.stable(),
+            executable: stable,
             version: m.version.clone(),
             sha256: m.sha256.clone(),
             delivery_protocols: m.delivery_protocols.clone(),
@@ -630,17 +737,21 @@ impl Installation {
         self.runtime_with_cache(r, &mut RuntimeDigestCache::default())
     }
 
+    /// Resolve the receipt-validated runtime. Only confirmed absence or damage
+    /// returns a [`RuntimeUnavailable`] error.
     pub fn resolve(&self) -> Result<CliRuntime> {
         let _lock = self.lock()?;
         self.runtime(&self.receipt()?)
     }
 
-    /// Recheck ownership and receipts, but reuse an unchanged binary's verified digest.
+    /// Apply the same checks and error classification as [`Self::resolve`].
+    /// Reuse a verified digest when the binary has not changed.
     pub fn resolve_cached(&self, cache: &mut RuntimeDigestCache) -> Result<CliRuntime> {
         let _lock = self.lock()?;
         self.runtime_with_cache(&self.receipt()?, cache)
     }
 
+    /// Resolve as in [`Self::resolve`]. Keep the returned lock until the test ends.
     pub fn runtime_for_test(&self) -> Result<(File, CliRuntime)> {
         let lock = self.lock()?;
         let runtime = self.runtime(&self.receipt()?)?;
@@ -666,15 +777,20 @@ impl Installation {
 
     pub fn reconcile(&self) -> Result<()> {
         let _lock = self.lock()?;
-        self.reconcile_locked()
+        self.reconcile_locked(None)
     }
 
     /// Stage and validate the runtime under one lock. Keep the returned lock
     /// alive until any files that bind this runtime have been published.
-    pub fn reconcile_for_binding(&self, startup: bool) -> Result<(File, CliRuntime)> {
+    /// If supplied, the sealed digest must match the payload before publication.
+    pub fn reconcile_for_binding(
+        &self,
+        startup: bool,
+        sealed_digest: Option<&str>,
+    ) -> Result<(File, CliRuntime)> {
         let stage = || {
             let lock = self.lock()?;
-            self.reconcile_locked()?;
+            self.reconcile_locked(sealed_digest)?;
             Ok((lock, self.runtime(&self.receipt()?)?))
         };
         if startup {
@@ -684,18 +800,79 @@ impl Installation {
         }
     }
 
-    fn reconcile_locked(&self) -> Result<()> {
+    /// Publish a Unix terminal link after successful reconciliation. Keep the
+    /// reconciliation lock alive while calling this method. The link follows
+    /// the stable runtime across upgrades and never replaces unrelated entries.
+    /// Return true only when this call creates the link.
+    #[cfg(unix)]
+    pub fn link_terminal(&self, path: &Path) -> Result<bool> {
+        use std::os::unix::fs::symlink;
+
+        let directory = parent(path)?;
+        safe_dir(directory, true)?;
+        let stable = self.stable();
+        match symlink(&stable, path) {
+            Ok(()) => {
+                sync_dir(directory)?;
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                ensure!(
+                    self.terminal_link(path)? == TerminalLink::Managed,
+                    "Terminal command at {} already exists; move it before using CLI Repair",
+                    path.display()
+                );
+                Ok(false)
+            }
+            Err(error) => Err(error).context("Cannot create the terminal CLI link"),
+        }
+    }
+
+    /// Read the terminal link without creating or following a competing entry.
+    /// The caller separately validates the runtime at the stable target.
+    #[cfg(unix)]
+    pub fn terminal_link(&self, path: &Path) -> Result<TerminalLink> {
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(TerminalLink::Missing);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        safe_dir(parent(path)?, false)?;
+        if metadata.is_symlink()
+            && metadata.uid() == unsafe { libc::geteuid() }
+            && fs::read_link(path)? == self.stable()
+        {
+            Ok(TerminalLink::Managed)
+        } else {
+            Ok(TerminalLink::Conflict)
+        }
+    }
+
+    fn reconcile_locked(&self, sealed_digest: Option<&str>) -> Result<()> {
         let mut r = self.receipt()?;
         let obsolete = r.previous.clone();
+        let payload = self
+            .payload
+            .as_deref()
+            .context("Bundled CLI resources are unavailable. Quit and reopen Desktop. If the problem continues, reinstall it.")?;
         let m: Manifest = serde_json::from_slice(
-            &read_file(&self.payload.join("manifest.json"), MAX_JSON).context(
-                "Bundled CLI manifest is missing or unreadable; reinstall the desktop app",
+            &read_file(&payload.join("manifest.json"), MAX_JSON).context(
+                "Bundled CLI manifest is missing or unreadable. Quit and reopen Desktop. If the problem continues, reinstall it.",
             )?,
         )
         .context("Bundled CLI manifest is invalid; reinstall the desktop app")?;
         validate_manifest(&m, &self.target)?;
-        let bytes = read_file(&self.payload.join(file_name()), MAX_BINARY).context(
-            "Bundled CLI executable is missing or unreadable; reinstall the desktop app",
+        ensure!(
+            sealed_digest.is_none_or(|digest| digest == m.sha256),
+            "The CLI payload does not match this Desktop build. Quit and launch the current build, then use CLI Repair."
+        );
+        let source = payload.join(file_name());
+        let bytes = read_file(&source, MAX_BINARY).context(
+            "Bundled CLI executable is missing or unreadable. Quit and reopen Desktop. If the problem continues, reinstall it.",
         )?;
         ensure!(
             digest(&bytes) == m.sha256,
@@ -710,13 +887,7 @@ impl Installation {
                 "Immutable CLI payload was modified; preserve it for review"
             );
         } else {
-            atomic_bytes(
-                &immutable,
-                &bytes,
-                true,
-                Some(&self.payload.join(file_name())),
-                false,
-            )?;
+            atomic_bytes(&immutable, &bytes, true, Some(&source), false)?;
         }
         ensure!(
             !present(&self.stable())? || self.owned_entry(&self.stable(), &r),
@@ -812,6 +983,8 @@ impl Installation {
 mod tests {
     use super::*;
 
+    mod resolution_tests;
+
     #[cfg(target_os = "macos")]
     #[test]
     fn first_receipt_publication_keeps_one_name_and_preserves_collisions() {
@@ -846,13 +1019,16 @@ mod tests {
             let i = Installation {
                 root: base.join("data/cli"),
                 terminal: base.join("local/bin").join(file_name()),
-                payload: base.join("bundle"),
+                payload: Some(base.join("bundle")),
                 target: "synthetic-target".into(),
             };
-            fs::create_dir(&i.payload).unwrap();
+            fs::create_dir(i.payload.as_ref().unwrap()).unwrap();
             let f = Self { _temp: temp, i };
             f.payload(b"synthetic native CLI one");
             f
+        }
+        fn payload_path(&self) -> &Path {
+            self.i.payload.as_deref().unwrap()
         }
         fn payload(&self, bytes: &[u8]) {
             let m = Manifest {
@@ -863,9 +1039,9 @@ mod tests {
                 sha256: digest(bytes),
                 delivery_protocols: vec!["delivery-v1".into()],
             };
-            fs::write(self.i.payload.join(file_name()), bytes).unwrap();
+            fs::write(self.payload_path().join(file_name()), bytes).unwrap();
             fs::write(
-                self.i.payload.join("manifest.json"),
+                self.payload_path().join("manifest.json"),
                 serde_json::to_vec(&m).unwrap(),
             )
             .unwrap();
@@ -882,9 +1058,9 @@ mod tests {
         f.i.reconcile().unwrap();
         assert_eq!(fs::read(f.i.root.join("receipt.json")).unwrap(), receipt);
         assert!(f.i.state(None).runtime.is_some());
-        fs::remove_dir_all(&f.i.payload).unwrap();
+        fs::remove_dir_all(f.payload_path()).unwrap();
         assert_eq!(f.i.resolve().unwrap().executable, first.executable);
-        assert!(!first.executable.starts_with(&f.i.payload));
+        assert!(!first.executable.starts_with(f.payload_path()));
     }
 
     #[test]
@@ -938,12 +1114,9 @@ mod tests {
             .unwrap()
             .set_modified(modified)
             .unwrap();
-        assert!(
-            f.i.resolve_cached(&mut cache)
-                .unwrap_err()
-                .to_string()
-                .contains("digest")
-        );
+        let error = f.i.resolve_cached(&mut cache).unwrap_err();
+        assert!(error.is::<RuntimeUnavailable>());
+        assert!(error.to_string().contains("digest"));
     }
 
     #[cfg(unix)]
@@ -957,12 +1130,18 @@ mod tests {
         let manifest = f.i.receipt().unwrap().active.unwrap();
         let path = f.i.immutable(&manifest);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(f.i.resolve_cached(&mut cache).is_err());
+        let error = f.i.resolve_cached(&mut cache).unwrap_err();
+        assert!(error.is::<RuntimeUnavailable>());
+        assert_eq!(error.to_string(), "CLI runtime is not executable");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         f.i.resolve_cached(&mut cache).unwrap();
         let bin = f.i.root.join("bin");
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(f.i.resolve_cached(&mut cache).is_err());
+        assert!(
+            !f.i.resolve_cached(&mut cache)
+                .unwrap_err()
+                .is::<RuntimeUnavailable>()
+        );
     }
 
     #[cfg(unix)]
@@ -976,7 +1155,7 @@ mod tests {
         let path = f.i.immutable(&manifest);
         let original = path.with_extension("original");
         fs::rename(&path, &original).unwrap();
-        fs::copy(f.i.payload.join(file_name()), &path).unwrap();
+        fs::copy(f.payload_path().join(file_name()), &path).unwrap();
         fs::set_permissions(&path, fs::metadata(&original).unwrap().permissions()).unwrap();
         f.i.resolve_cached(&mut cache).unwrap();
         fs::remove_file(&path).unwrap();
@@ -1010,7 +1189,7 @@ mod tests {
         f.i.reconcile().unwrap();
         let receipt = fs::read(f.i.root.join("receipt.json")).unwrap();
         let bin = f.i.stable().parent().unwrap().to_path_buf();
-        let outside = f.i.payload.join("redirected-bin");
+        let outside = f.payload_path().join("redirected-bin");
         fs::rename(&bin, &outside).unwrap();
         std::os::unix::fs::symlink(&outside, &bin).unwrap();
         assert!(f.i.matches(
@@ -1102,16 +1281,79 @@ mod tests {
         assert!(f.i.resolve().is_ok());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn terminal_link_follows_the_stable_runtime_and_preserves_collisions() {
+        let f = Fixture::new();
+        let path = f.i.terminal.with_file_name("antiburn-dev");
+        let (lock, runtime) = f.i.reconcile_for_binding(true, None).unwrap();
+        assert_eq!(f.i.terminal_link(&path).unwrap(), TerminalLink::Missing);
+        assert!(f.i.link_terminal(&path).unwrap());
+        assert_eq!(f.i.terminal_link(&path).unwrap(), TerminalLink::Managed);
+        assert!(!f.i.link_terminal(&path).unwrap());
+        assert_eq!(fs::read_link(&path).unwrap(), runtime.executable);
+        assert_eq!(fs::read(&path).unwrap(), b"synthetic native CLI one");
+        drop(lock);
+
+        f.payload(b"new runtime");
+        let (_lock, _) = f.i.reconcile_for_binding(false, None).unwrap();
+        assert!(!f.i.link_terminal(&path).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"new runtime");
+
+        fs::remove_file(&path).unwrap();
+        let unrelated = path.with_file_name("unrelated");
+        std::os::unix::fs::symlink(&unrelated, &path).unwrap();
+        assert_eq!(f.i.terminal_link(&path).unwrap(), TerminalLink::Conflict);
+        assert!(f.i.link_terminal(&path).is_err());
+        assert_eq!(fs::read_link(&path).unwrap(), unrelated);
+    }
+
+    #[test]
+    fn repair_rejects_a_replaced_payload_from_another_desktop_build() {
+        let f = Fixture::new();
+        let expected = digest(b"synthetic native CLI one");
+        let (lock, runtime) = f.i.reconcile_for_binding(true, Some(&expected)).unwrap();
+        drop(lock);
+        f.payload(b"different Desktop build");
+        let error =
+            f.i.reconcile_for_binding(false, Some(&expected))
+                .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("does not match this Desktop build")
+        );
+        assert_eq!(f.i.resolve().unwrap().sha256, runtime.sha256);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repair_preserves_an_unrelated_dangling_link() {
+        let f = Fixture::new();
+        f.i.reconcile().unwrap();
+        let stable = f.i.stable();
+        let unrelated = f._temp.path().join("missing-user-file");
+        fs::remove_file(&stable).unwrap();
+        std::os::unix::fs::symlink(&unrelated, &stable).unwrap();
+
+        let error = f.i.reconcile().unwrap_err();
+        assert!(error.to_string().contains("unrelated or changed"));
+        assert_eq!(fs::read_link(&stable).unwrap(), unrelated);
+        assert!(!unrelated.exists());
+        assert!(f.i.state(Some(error.to_string())).runtime.is_none());
+    }
+
     #[test]
     fn state_keeps_the_actionable_reconciliation_error() {
         let f = Fixture::new();
-        let state =
-            f.i.state(Some("Bundled runtime is corrupt; reinstall the app".into()));
-        assert!(state.runtime.is_none());
-        assert_eq!(
-            state.diagnostic.as_deref(),
-            Some("Bundled runtime is corrupt; reinstall the app")
+        fs::remove_file(f.payload_path().join("manifest.json")).unwrap();
+        let diagnostic = f.i.reconcile().unwrap_err().to_string();
+        assert!(
+            diagnostic.contains("Quit and reopen Desktop. If the problem continues, reinstall it.")
         );
+        let state = f.i.state(Some(diagnostic.clone()));
+        assert!(state.runtime.is_none());
+        assert_eq!(state.diagnostic, Some(diagnostic));
     }
 
     #[test]
@@ -1224,7 +1466,7 @@ mod tests {
         let r = f.i.receipt().unwrap();
         assert_eq!(r.previous.as_ref().unwrap().sha256, first.sha256);
         assert!(f.i.immutable(r.previous.as_ref().unwrap()).is_file());
-        fs::write(f.i.payload.join(file_name()), b"corrupt").unwrap();
+        fs::write(f.payload_path().join(file_name()), b"corrupt").unwrap();
         assert!(f.i.reconcile().is_err());
         assert_eq!(f.i.resolve().unwrap().sha256, second.sha256);
     }
@@ -1330,7 +1572,7 @@ mod tests {
     #[test]
     fn startup_does_not_retry_payload_or_ownership_errors() {
         let f = Fixture::new();
-        fs::write(f.i.payload.join(file_name()), b"corrupt").unwrap();
+        fs::write(f.payload_path().join(file_name()), b"corrupt").unwrap();
         let mut attempts = 0;
         let error = retry_startup(
             || {
@@ -1396,7 +1638,7 @@ mod tests {
     fn staging_preserves_quarantine_attributes() {
         use std::process::Command;
         let f = Fixture::new();
-        let source = f.i.payload.join(file_name());
+        let source = f.payload_path().join(file_name());
         let quarantine = "0081;00000000;Antiburn synthetic fixture;";
         assert!(
             Command::new("/usr/bin/xattr")
@@ -1428,13 +1670,17 @@ mod tests {
         let bundle = f._temp.path().join("Antiburn.app");
         let payload = bundle.join("Contents/Resources/cli-payload");
         fs::create_dir_all(&payload).unwrap();
-        fs::rename(f.i.payload.join(file_name()), payload.join(file_name())).unwrap();
         fs::rename(
-            f.i.payload.join("manifest.json"),
+            f.payload_path().join(file_name()),
+            payload.join(file_name()),
+        )
+        .unwrap();
+        fs::rename(
+            f.payload_path().join("manifest.json"),
             payload.join("manifest.json"),
         )
         .unwrap();
-        f.i.payload = payload;
+        f.i.payload = Some(payload);
         assert!(
             Command::new("/usr/bin/xattr")
                 .args([
@@ -1565,17 +1811,36 @@ mod tests {
 
     #[test]
     #[ignore = "Build a native CLI payload with scripts/build-cli-sidecar.mjs first"]
-    fn native_payload_runs_offline_with_a_minimal_path_after_bundle_removal() {
+    fn native_payload_installs_repairs_and_runs_after_bundle_removal() {
         let mut f = Fixture::new();
         let original =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/desktop/src-tauri/cli-payload");
         for name in [file_name(), "manifest.json"] {
-            fs::copy(original.join(name), f.i.payload.join(name)).unwrap();
+            fs::copy(original.join(name), f.payload_path().join(name)).unwrap();
         }
         f.i.target = crate::TARGET.into();
+        f.i.reconcile_at_startup().unwrap();
+        let installed = f.i.resolve().unwrap();
+        #[cfg(unix)]
+        {
+            let target =
+                f.i.immutable(f.i.receipt().unwrap().active.as_ref().unwrap());
+            assert_eq!(fs::read_link(&installed.executable).unwrap(), target);
+            fs::remove_file(&target).unwrap();
+            assert!(!installed.executable.exists());
+            assert!(f.i.state(None).runtime.is_none());
+            f.i.reconcile().unwrap();
+            assert_eq!(fs::read_link(&installed.executable).unwrap(), target);
+        }
+        fs::remove_file(&installed.executable).unwrap();
+        assert!(f.i.state(None).runtime.is_none());
         f.i.reconcile().unwrap();
-        fs::remove_dir_all(&f.i.payload).unwrap();
-        let runtime = f.i.resolve().unwrap();
+        assert!(!present(&f.i.terminal).unwrap());
+        fs::remove_dir_all(f.payload_path()).unwrap();
+        f.i.payload = None;
+        assert!(f.i.reconcile().is_err());
+        let runtime = f.i.state(None).runtime.unwrap();
+        assert_eq!(runtime.sha256, installed.sha256);
         let output = std::process::Command::new(&runtime.executable)
             .args(["capabilities", "--json"])
             .env_clear()
@@ -1603,7 +1868,7 @@ mod tests {
         f.i.target = "another-target".into();
         assert!(f.i.reconcile().is_err());
         fs::write(
-            f.i.payload.join("manifest.json"),
+            f.payload_path().join("manifest.json"),
             vec![b' '; MAX_JSON as usize + 1],
         )
         .unwrap();
@@ -1617,7 +1882,8 @@ mod tests {
         f.i.reconcile().unwrap();
         f.payload(b"synthetic next runtime");
         let m: Manifest =
-            serde_json::from_slice(&fs::read(f.i.payload.join("manifest.json")).unwrap()).unwrap();
+            serde_json::from_slice(&fs::read(f.payload_path().join("manifest.json")).unwrap())
+                .unwrap();
         let mut r = f.i.receipt().unwrap();
         safe_dir(f.i.immutable(&m).parent().unwrap(), true).unwrap();
         atomic_bytes(
@@ -1640,7 +1906,7 @@ mod tests {
     #[test]
     fn redirected_directories_locks_and_commands_are_preserved() {
         let f = Fixture::new();
-        let outside = f.i.payload.join("outside");
+        let outside = f.payload_path().join("outside");
         fs::create_dir(&outside).unwrap();
         fs::create_dir_all(f.i.root.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&outside, &f.i.root).unwrap();
@@ -1648,8 +1914,11 @@ mod tests {
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
         fs::remove_file(&f.i.root).unwrap();
         safe_dir(&f.i.root, true).unwrap();
-        std::os::unix::fs::symlink(f.i.payload.join(file_name()), f.i.root.join("install.lock"))
-            .unwrap();
+        std::os::unix::fs::symlink(
+            f.payload_path().join(file_name()),
+            f.i.root.join("install.lock"),
+        )
+        .unwrap();
         assert!(f.i.reconcile().is_err());
     }
 
@@ -1665,7 +1934,7 @@ mod tests {
 
         seed_legacy_export(&f);
         fs::remove_file(&f.i.terminal).unwrap();
-        let changed_target = f.i.payload.join(file_name());
+        let changed_target = f.payload_path().join(file_name());
         std::os::unix::fs::symlink(&changed_target, &f.i.terminal).unwrap();
         f.i.reconcile().unwrap();
         assert_eq!(fs::read_link(&f.i.terminal).unwrap(), changed_target);

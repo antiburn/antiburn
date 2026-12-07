@@ -39,9 +39,11 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags, params};
+
+use super::codex::{CodexState, CodexThreadState};
 
 use super::codex::{
     all_log_dirs, find_session_file_by_id, session_title_text, state_db_paths_resolved,
@@ -60,8 +62,7 @@ pub(super) async fn list_subagents(parent_transcript: &Path) -> Vec<PathBuf> {
     {
         return list_subagents_from_rollouts(parent_transcript).await;
     }
-    let dirs = all_log_dirs().await;
-    list_subagents_in(parent_transcript, &state_db_paths_resolved(), &dirs).await
+    list_subagents_in(parent_transcript, &state_db_paths_resolved(), all_log_dirs).await
 }
 
 /// Resolve a single sub-agent's rollout by `(parent_transcript, subagent_id)`,
@@ -181,16 +182,19 @@ pub(super) async fn top_level_excluded_thread_ids() -> HashSet<String> {
     top_level_excluded_thread_ids_in(&state_db_paths_resolved()).await
 }
 
-async fn list_subagents_in(
+/// Resolve recorded paths first. Load the directory list once if fallback is needed.
+async fn list_subagents_in<F: Future<Output = Vec<PathBuf>>>(
     parent_transcript: &Path,
     db_paths: &[PathBuf],
-    log_dirs: &[PathBuf],
+    discover_log_dirs: impl FnOnce() -> F,
 ) -> Vec<PathBuf> {
     let Some(parent_id) = parent_thread_id(parent_transcript).await else {
         return Vec::new();
     };
     let rows = children_with_paths_in(&parent_id, db_paths).await;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(rows.len());
+    let mut discover_log_dirs = Some(discover_log_dirs);
+    let mut log_dirs = Vec::new();
     for (child_id, db_path) in rows {
         if let Some(path) = db_path
             && crate::discovery::source_fs::asynchronous::try_exists(&path)
@@ -200,7 +204,10 @@ async fn list_subagents_in(
             out.push(path);
             continue;
         }
-        if let Some(path) = find_session_file_by_id(log_dirs, &child_id).await {
+        if let Some(discover) = discover_log_dirs.take() {
+            log_dirs = discover().await;
+        }
+        if let Some(path) = find_session_file_by_id(&log_dirs, &child_id).await {
             out.push(path);
         }
     }
@@ -300,11 +307,14 @@ fn truncate_chars(s: &str, max: usize) -> String {
 }
 
 fn open_ro(path: &Path) -> Option<Connection> {
+    open_state_db(path).ok()
+}
+
+fn open_state_db(path: &Path) -> rusqlite::Result<Connection> {
     let conn = crate::discovery::source_fs::open_database(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
+    )?;
     // Codex Desktop holds a write lock on `state_5.sqlite` while it spawns
     // sub-agents — exactly when the leak-prevention read in
     // `top_level_excluded_thread_ids` matters most. A generous busy_timeout
@@ -312,7 +322,7 @@ fn open_ro(path: &Path) -> Option<Connection> {
     // that tick's sub-agents leak into discovery). Runs on the blocking pool,
     // so the wait is cheap.
     let _ = conn.busy_timeout(Duration::from_millis(1000));
-    Some(conn)
+    Ok(conn)
 }
 
 /// Direct children of `parent_id` paired with their recorded `rollout_path`
@@ -426,16 +436,12 @@ async fn top_level_excluded_thread_ids_in(db_paths: &[PathBuf]) -> HashSet<Strin
         let mut out = HashSet::new();
         for db in &db_paths {
             let Some(conn) = open_ro(db) else { continue };
-            insert_string_column_query(
-                &conn,
-                "SELECT child_thread_id FROM thread_spawn_edges",
-                &mut out,
-            );
-            insert_string_column_query(
-                &conn,
-                "SELECT id FROM threads WHERE thread_source = 'subagent'",
-                &mut out,
-            );
+            let Ok(snapshot) = conn.unchecked_transaction() else {
+                continue;
+            };
+            for query in [SPAWN_EXCLUSIONS, THREAD_EXCLUSIONS] {
+                let _ = collect_exclusions(&snapshot, query, &mut out);
+            }
         }
         out
     })
@@ -443,15 +449,161 @@ async fn top_level_excluded_thread_ids_in(db_paths: &[PathBuf]) -> HashSet<Strin
     .unwrap_or_default()
 }
 
-fn insert_string_column_query(conn: &Connection, sql: &str, out: &mut HashSet<String>) {
-    let Ok(mut stmt) = conn.prepare(sql) else {
-        return;
-    };
-    if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
-        for id in rows.flatten() {
-            out.insert(id);
+const SPAWN_EXCLUSIONS: &str = "SELECT child_thread_id FROM thread_spawn_edges";
+const THREAD_EXCLUSIONS: &str = "SELECT id FROM threads WHERE thread_source = 'subagent'";
+
+#[cfg(test)]
+fn top_level_excluded_thread_ids_for_db(path: &Path) -> std::io::Result<HashSet<String>> {
+    match scoped_codex_state_exclusions(path, None)? {
+        CodexState::Missing => Ok(HashSet::new()),
+        CodexState::Present(result) => result,
+    }
+}
+
+pub(super) fn scoped_codex_state_exclusions(
+    path: &Path,
+    deadline: Option<Instant>,
+) -> std::io::Result<CodexState<HashSet<String>>> {
+    with_scoped_state(
+        path,
+        deadline,
+        |snapshot, has_thread_source, has_spawn_edges| {
+            let mut out = HashSet::new();
+            if has_thread_source {
+                collect_exclusions(snapshot, THREAD_EXCLUSIONS, &mut out)?;
+            }
+            if has_spawn_edges {
+                collect_exclusions(snapshot, SPAWN_EXCLUSIONS, &mut out)?;
+            }
+            Ok(out)
+        },
+    )
+}
+
+pub(super) fn codex_thread_state_in_db(
+    path: &Path,
+    id: &str,
+) -> std::io::Result<CodexState<CodexThreadState>> {
+    with_scoped_state(
+        path,
+        None,
+        |snapshot, has_thread_source, has_spawn_edges| {
+            if has_spawn_edges
+                && snapshot.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM thread_spawn_edges WHERE child_thread_id = ?1)",
+                    [id],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                return Ok(CodexThreadState::Excluded);
+            }
+            let query = if has_thread_source {
+                "SELECT max(thread_source IS 'subagent') FROM threads WHERE id = ?1"
+            } else {
+                "SELECT max(0) FROM threads WHERE id = ?1"
+            };
+            let excluded = snapshot.query_row(query, [id], |row| row.get(0))?;
+            Ok(match excluded {
+                Some(true) => CodexThreadState::Excluded,
+                Some(false) => CodexThreadState::Eligible,
+                None => CodexThreadState::Unrecorded,
+            })
+        },
+    )
+}
+
+fn state_read_error(error: rusqlite::Error) -> std::io::Error {
+    let retryable = matches!(
+        error.sqlite_error_code(),
+        Some(
+            rusqlite::ErrorCode::DatabaseBusy
+                | rusqlite::ErrorCode::DatabaseLocked
+                | rusqlite::ErrorCode::OperationInterrupted
+        )
+    );
+    if retryable {
+        std::io::ErrorKind::WouldBlock.into()
+    } else {
+        std::io::Error::other("Codex state is unavailable")
+    }
+}
+
+fn with_scoped_state<T>(
+    path: &Path,
+    deadline: Option<Instant>,
+    read: impl FnOnce(&Connection, bool, bool) -> rusqlite::Result<T>,
+) -> std::io::Result<CodexState<T>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let sessions = path.with_file_name("sessions");
+            match crate::discovery::source_fs::read_dir(sessions) {
+                Ok(_) => return Ok(CodexState::Missing),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(std::io::ErrorKind::WouldBlock.into());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(error) => return Err(error),
+        Ok(_) => return Err(std::io::Error::other("Invalid Codex state file")),
+    }
+    Ok(CodexState::Present(read_scoped_state(path, deadline, read)))
+}
+
+fn read_scoped_state<T>(
+    path: &Path,
+    deadline: Option<Instant>,
+    read: impl FnOnce(&Connection, bool, bool) -> rusqlite::Result<T>,
+) -> std::io::Result<T> {
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
+    let conn = open_state_db(path).map_err(state_read_error)?;
+    if let Some(deadline) = deadline {
+        conn.busy_timeout(Duration::ZERO)
+            .map_err(state_read_error)?;
+        conn.progress_handler(256, Some(move || Instant::now() >= deadline));
+    }
+    let snapshot = conn.unchecked_transaction().map_err(state_read_error)?;
+    let threads = table_columns(&snapshot, "threads").map_err(state_read_error)?;
+    let spawn = table_columns(&snapshot, "thread_spawn_edges").map_err(state_read_error)?;
+    let has_thread_source = threads.contains("thread_source");
+    let has_spawn_edges = spawn.contains("child_thread_id");
+    if !threads.contains("id")
+        || (!has_thread_source && !threads.contains("title"))
+        || (!has_spawn_edges && !spawn.is_empty())
+    {
+        return Err(std::io::Error::other("Unsupported Codex state schema"));
+    }
+
+    read(&snapshot, has_thread_source, has_spawn_edges).map_err(state_read_error)
+}
+
+fn table_columns(conn: &Connection, table: &str) -> rusqlite::Result<HashSet<String>> {
+    let mut statement = conn.prepare("SELECT name FROM pragma_table_info(?1)")?;
+    statement
+        .query_map([table], |row| row.get::<_, String>(0))?
+        .collect()
+}
+
+fn collect_exclusions(
+    conn: &Connection,
+    query: &str,
+    out: &mut HashSet<String>,
+) -> rusqlite::Result<()> {
+    let mut statement = conn.prepare(query)?;
+    let mut row_error = None;
+    for row in statement.query_map([], |row| row.get::<_, Option<String>>(0))? {
+        match row {
+            Ok(Some(id)) => {
+                out.insert(id);
+            }
+            Ok(None) => {}
+            Err(error) => row_error = Some(error),
         }
     }
+    row_error.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]
@@ -575,14 +727,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_subagents_resolves_children_via_db_path_and_fallback() {
+    async fn list_subagents_walks_once_for_missing_and_unrecorded_paths() {
         let tmp = TempDir::new().unwrap();
         let day = tmp.path().join("2026").join("05").join("28");
         tokio::fs::create_dir_all(&day).await.unwrap();
 
         let parent_path = day.join(rollout_name(PARENT));
         tokio::fs::write(&parent_path, "{}").await.unwrap();
-        // CHILD_A resolved via threads.rollout_path; CHILD_B via filename fallback.
+        // Both children need fallback. Only CHILD_A has a recorded path.
         let child_a_path = day.join(rollout_name(CHILD_A));
         let child_b_path = day.join(rollout_name(CHILD_B));
         tokio::fs::write(&child_a_path, "{}").await.unwrap();
@@ -595,14 +747,17 @@ mod tests {
                 (PARENT, CHILD_A, "completed"),
                 (PARENT, CHILD_B, "completed"),
             ],
-            // CHILD_A has a recorded rollout_path; CHILD_B intentionally absent.
-            &[(CHILD_A, child_a_path.to_str().unwrap())],
+            &[(CHILD_A, tmp.path().join("removed.jsonl").to_str().unwrap())],
         );
 
-        let found = list_subagents_in(&parent_path, &[db], std::slice::from_ref(&day)).await;
-        assert_eq!(found.len(), 2);
-        assert!(found.contains(&child_a_path));
-        assert!(found.contains(&child_b_path));
+        let mut walks = 0;
+        let found = list_subagents_in(&parent_path, &[db], || {
+            walks += 1;
+            async { vec![day] }
+        })
+        .await;
+        assert_eq!(walks, 1);
+        assert_eq!(found, vec![child_a_path, child_b_path]);
     }
 
     #[tokio::test]
@@ -613,10 +768,32 @@ mod tests {
         let db = tmp.path().join("state_5.sqlite");
         seed_spawn_db(&db, &[], &[]);
         assert!(
-            list_subagents_in(&parent_path, &[db], &[tmp.path().to_path_buf()])
-                .await
-                .is_empty()
+            list_subagents_in(&parent_path, &[db], || async {
+                panic!("no child needs a directory walk")
+            })
+            .await
+            .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn list_subagents_uses_recorded_paths_without_walking() {
+        let tmp = TempDir::new().unwrap();
+        let parent_path = tmp.path().join(rollout_name(PARENT));
+        let child_path = tmp.path().join(rollout_name(CHILD_A));
+        tokio::fs::write(&child_path, "{}").await.unwrap();
+        let db = tmp.path().join("state_5.sqlite");
+        seed_spawn_db(
+            &db,
+            &[(PARENT, CHILD_A, "completed")],
+            &[(CHILD_A, child_path.to_str().unwrap())],
+        );
+
+        let found = list_subagents_in(&parent_path, &[db], || async {
+            panic!("the recorded child path resolves")
+        })
+        .await;
+        assert_eq!(found, vec![child_path]);
     }
 
     #[tokio::test]
@@ -674,6 +851,48 @@ mod tests {
         assert!(ids.contains(CHILD_A));
         assert!(ids.contains(CHILD_B));
         assert!(ids.contains(GUARDIAN));
+    }
+
+    #[test]
+    fn scoped_state_exclusions_distinguish_absent_legacy_and_unreadable_state() {
+        let temporary = TempDir::new().unwrap();
+        let database = temporary.path().join("state_5.sqlite");
+        let missing_root = top_level_excluded_thread_ids_for_db(&database).unwrap_err();
+        assert_eq!(missing_root.kind(), std::io::ErrorKind::WouldBlock);
+        std::fs::create_dir(temporary.path().join("sessions")).unwrap();
+        assert!(
+            top_level_excluded_thread_ids_for_db(&database)
+                .unwrap()
+                .is_empty()
+        );
+
+        let conn = Connection::open(&database).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE threads(id TEXT, title TEXT);
+             CREATE TABLE thread_spawn_edges(child_thread_id TEXT);
+             INSERT INTO thread_spawn_edges VALUES ('synthetic-child');",
+        )
+        .unwrap();
+        assert_eq!(
+            top_level_excluded_thread_ids_for_db(&database).unwrap(),
+            HashSet::from(["synthetic-child".into()])
+        );
+        conn.execute_batch("DROP TABLE thread_spawn_edges").unwrap();
+        assert!(
+            top_level_excluded_thread_ids_for_db(&database)
+                .unwrap()
+                .is_empty()
+        );
+        conn.execute_batch("CREATE TABLE thread_spawn_edges(parent_thread_id TEXT)")
+            .unwrap();
+        assert!(top_level_excluded_thread_ids_for_db(&database).is_err());
+        conn.execute_batch("DROP TABLE thread_spawn_edges; DROP TABLE threads")
+            .unwrap();
+        assert!(top_level_excluded_thread_ids_for_db(&database).is_err());
+        drop(conn);
+
+        std::fs::write(&database, [b'x'; 128]).unwrap();
+        assert!(top_level_excluded_thread_ids_for_db(&database).is_err());
     }
 
     #[tokio::test]

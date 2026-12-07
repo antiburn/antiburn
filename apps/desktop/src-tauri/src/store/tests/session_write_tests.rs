@@ -145,12 +145,19 @@ fn retention_preserves_physical_bindings_for_surviving_sessions() {
         ));
     }
     let pending = source_guard(&store, &recent, "sqlite:/one/opencode.db");
+    let pending_expired = source_guard(&store, &expired, "sqlite:/one/opencode.db");
     let epoch = store.capture_destructive_write_epoch();
 
     assert_eq!(store.apply_session_retention(NOW).unwrap().0, 1);
     assert_ne!(store.capture_destructive_write_epoch(), epoch);
     assert_eq!(
         store.delete_session_if_current(&pending).unwrap(),
+        SessionCommitOutcome::Rejected(SessionCommitRejection::GlobalFenceChanged)
+    );
+    assert_eq!(
+        store
+            .upsert_session_if_current(&pending_expired, &expired, &[])
+            .unwrap(),
         SessionCommitOutcome::Rejected(SessionCommitRejection::GlobalFenceChanged)
     );
     assert!(store.session(&expired.key).unwrap().is_none());
@@ -388,7 +395,7 @@ fn local_exclusion_keeps_remote_sessions_with_the_same_working_directory() {
 }
 
 #[test]
-fn failed_remote_host_delete_keeps_rows_and_source_bindings() {
+fn failed_saved_session_delete_keeps_rows_and_source_bindings() {
     let store = store();
     let mut first = session("remote-one", 1000);
     first.key = SessionKey::new("ssh:host", "claude-code", "remote-one");
@@ -409,7 +416,7 @@ fn failed_remote_host_delete_keeps_rows_and_source_bindings() {
          BEGIN SELECT RAISE(ABORT, 'remote delete failed'); END;",
         )
         .unwrap();
-    assert!(store.delete_remote_host("host").is_err());
+    assert!(store.delete_session(&second.key).is_err());
     assert_eq!(store.session_count().unwrap(), 2);
     assert_eq!(
         store

@@ -162,17 +162,31 @@ export interface AppSettings {
   workingWeek: "five" | "six" | "seven"
 }
 
-/** Read-only CLI and skill setup. Ready does not prove host discovery or callbacks. */
+/** Terminal link and supported PATH checks. No startup scripts run. */
+export interface TerminalStatus {
+  command: "antiburn" | "antiburn-dev"
+  availability:
+    | "ready"
+    | "link_unavailable"
+    | "link_conflict"
+    | "path_missing"
+    | "path_unverified"
+    | "command_shadowed"
+}
+
+/** Read-only CLI and skill status. Installation alone does not prove the CLI ran. */
 export interface LocalToolsStatus {
   /** Ordering within the current desktop process. Keep this value in memory only. */
   revision: number
-  phase: "pending" | "ready" | "unavailable" | "failed"
+  phase: "pending" | "installed" | "ready" | "unavailable" | "failed"
   /** The desktop resolved its receipt-validated CLI runtime. */
   cliInstalled: boolean
   /** That runtime passed the bounded CLI capability test. */
   cliTested: boolean
   /** The generated skill and bound config match their ownership receipts. */
   skillInstalled: boolean
+  /** Separate from the phase of the CLI and skill. */
+  terminal: TerminalStatus | null
   /** A setup failure class, not a raw error or filesystem path. */
   reason: string | null
 }
@@ -184,6 +198,8 @@ export interface AppInfo {
   cloudEnabled?: boolean
   /** True when the binary enables Rust debug assertions. */
   debugBuild: boolean
+  /** Only the macOS debug profile can prepare and report the debug skill. */
+  debugSkillSupported?: boolean
   /** CPU architecture this binary was compiled for, e.g. `aarch64`. */
   arch: string
   pricingCatalogVersion: string
@@ -223,6 +239,7 @@ export interface RepositoryItemPayload {
   sessionCount: number
   wslDistro: string | null
   enabled: boolean
+  isRepository?: boolean
 }
 
 /** What one agent's last pass saw. */
@@ -328,14 +345,12 @@ export interface ScanStatus {
   /** The read stage's repository gate outcome. `null` until a pass has
    *  completed that stage at least once. */
   gate: ReadGateCounts | null
-  /** Progress of the dedicated historical pass, under the current retention. */
-  history?: ScanHistoryProgress
+  /** Legacy historical-scan progress. Current desktop builds report null. */
+  history?: ScanHistoryProgress | null
 }
 
 /**
- * Progress of the dedicated historical pass, which widens discovery past
- * the current window up to the retention limit. Mirrors Rust
- * `ScanHistoryProgress`.
+ * Progress from older desktop builds that supported historical scans.
  */
 export interface ScanHistoryProgress {
   state: "none" | "pending" | "running" | "done"

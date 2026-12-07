@@ -237,12 +237,12 @@ percentage over matching local session work, so this is an estimate and can exce
 account or provider-history evidence. This session estimate remains after a provider
 reset. The provider meter still shows only the current allowance period.
 
-For Codex, antiburn can also read the rate-limit metadata a session's own rollout
-file already recorded, so a directly or singly attributed account has meter history
-from before this app was installed, not only from readings taken while it ran. This
+For Codex, antiburn can also read the rate-limit metadata already recorded in the
+rollout files of indexed sessions. A directly or singly attributed account can
+therefore have meter history from before this app was installed. This
 bounded, resumable local read looks only at each rollout file's `token_count` rate-
 limit events; it does not read or retain transcript message content. A rollout
-reading older than the local data retention setting is never imported. An account
+reading older than the provider usage retention period is never imported. An account
 that resolves to more than one Codex login on this machine is skipped, the same as
 for a live reading.
 
@@ -257,8 +257,9 @@ evidence — bounded facts about which models, tools, skills, and MCP servers a
 session used, and any limits it recorded hitting, never the transcript's
 text — session relations, the last successful plan-limit reading, and timestamped
 provider usage readings for an opaque account key. Provider usage readings follow
-the selected session-data retention period, the same as other local data; a
-forever setting keeps them indefinitely. Clearing local data removes them.
+their own retention policy. New installs keep provider usage readings indefinitely.
+Upgraded installs preserve the provider usage period derived from their previous
+session retention setting. Clearing local data removes the readings.
 antiburn retains compact per-session allowance estimates while their sessions
 remain, even after the raw provider readings expire. This data stays on the
 device and is never uploaded.
@@ -266,12 +267,12 @@ device and is never uploaded.
 The coding agents' source transcripts remain their files. antiburn may copy data from
 them into its own local store, but it never modifies or deletes the source files.
 
-**Session retention is configurable.** Settings → Privacy can keep antiburn's local
-session data for 30 days, 90 days, or forever. Forever is the default and can preserve
-history after providers' 30-day retention window. A shorter period keeps the local
-index lighter. Deleting a transcript from disk does not immediately delete what
-antiburn derived from it; that data follows the selected retention period unless the
-session or local index is deleted first. The agents' own files are never touched.
+**Desktop keeps 30 days of sessions.** On launch and once a day while it runs,
+antiburn removes its saved sessions and analysis more than 30 days past their
+last activity. This starts on the first launch after updating. If the original
+transcript is already gone, this can remove the only saved history of a session.
+Settings → Sessions explains the local limit and links to the
+[Antiburn Cloud waitlist](https://antiburn.com/cloud/) for planned unlimited session history.
 
 **The local store gives unused space back.** Removed data leaves free space inside the
 database file. About 10 minutes after launch, and then once a day, antiburn compacts
@@ -285,17 +286,8 @@ large store.
 launch, the periodic tick, a watcher burst, a settings change, an explicit rescan —
 discovers sessions last active within 30 days, the same window the checks report
 covers, so the number of sessions a pass reads always equals the number the report
-checks. Settings → General › Show the last changes a shorter display window on top
+checks. Settings → Sessions › Show the last changes a shorter display window on top
 of that; it does not change what is indexed.
-
-**A separate historical pass covers retention beyond the current window.** A 90-day
-or forever retention setting keeps more than the current window can show on its own,
-so a dedicated pass widens discovery to the retention limit: 90 days for a 90-day
-setting, every age the app can reach for forever. Settings → General › Historical
-scan runs this pass on demand; antiburn also runs it once automatically, after the
-first current-window pass and its analysis have settled, for a retention that has not
-had its history read yet. A 30-day retention keeps only what the current window
-already covers, so there is no historical pass to run.
 
 **Deletion.** antiburn removes only records it created itself. It cannot and will not
 delete a coding agent's own transcript — that is the agent's file, and removing a
@@ -366,11 +358,14 @@ signed bundle and restarts antiburn. The app never depends on either connection.
   and require the next package to be installed manually.
 - **Anonymised product analytics** are the one thing antiburn reports to us.
   Official release builds start with it on, including during the first run. The switch
-  is in Settings → Privacy. The event schema has thirty-one fields and
+  is in Settings → Privacy. The event schema has thirty-three fields and
   no others: the constant `desktop`; a random per-message id used to discard
   duplicate deliveries; a random installation identifier that persists across
   restarts and upgrades without scheduled replacement;
-  a random analytics-session identifier; the event name; the time it happened and the time it was delivered; the
+  a random analytics-session identifier; a random ID for events from one visible
+  session detail visit; coarse context about the selected session, including
+  the agent, environment, activity, kind, entry route, recency range, and combined
+  check badge category; the event name; the time it happened and the time it was delivered; the
   processor architecture; a count rounded into a range where the event has one;
   a short label naming a surface, Settings pane, provider, setting, agent
   category, or failure category, never work content or an entered value; a

@@ -70,8 +70,14 @@ pub struct SessionTarget {
 pub struct NavigationDestination {
     section: MainWindowSection,
     target: Option<SessionTarget>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    remote_host_id: Option<String>,
+}
+
+/// The entry path of a targeted session request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SessionEntry {
+    Popover,
+    BurnCheckSample,
 }
 
 /// Revisioned request shared by the event and renderer recovery paths.
@@ -80,6 +86,10 @@ pub struct NavigationDestination {
 pub struct NavigationTargetRequest {
     revision: u64,
     destination: NavigationDestination,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_entry: Option<SessionEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_visit: Option<crate::analytics::session::SessionVisitId>,
 }
 
 #[derive(Clone, Debug)]
@@ -506,9 +516,20 @@ impl MainWindowState {
         &self,
         destination: NavigationDestination,
     ) -> NavigationTargetRequest {
+        self.request_navigation(destination, None, None)
+    }
+
+    fn request_navigation(
+        &self,
+        destination: NavigationDestination,
+        session_entry: Option<SessionEntry>,
+        session_visit: Option<crate::analytics::session::SessionVisitId>,
+    ) -> NavigationTargetRequest {
         let request = NavigationTargetRequest {
             revision: next_atomic_nonzero(&self.navigation_target_revision),
             destination,
+            session_entry,
+            session_visit,
         };
         let mut state = lock(&self.navigation_target);
         state.pending = Some(request.clone());
@@ -901,8 +922,22 @@ pub fn open(app: &AppHandle, trigger: OpenTrigger) -> tauri::Result<()> {
 /// [`crate::commands::open_settings_window`] for what a synchronous command
 /// costs on Windows.
 #[tauri::command]
-pub async fn open_main_window_session(app: AppHandle, target: SessionTarget) -> Result<(), String> {
-    on_main_value(&app, move |app| route_session_target(app, target)).await?
+pub async fn open_main_window_session(
+    app: AppHandle,
+    target: SessionTarget,
+    session_visit: Option<crate::analytics::session::SessionVisitId>,
+) -> Result<(), String> {
+    let completion = crate::onboarding_window::completion_revision(&app);
+    on_main_value(&app, move |app| {
+        if !crate::onboarding_window::is_completed(app) {
+            return crate::onboarding_window::open(app).map_err(|error| error.to_string());
+        }
+        if crate::onboarding_window::completion_revision(app) != completion {
+            return Ok(());
+        }
+        route_session_target(app, target, SessionEntry::Popover, session_visit)
+    })
+    .await?
 }
 
 /// Return the bounded navigation targets that still exist in the local index.
@@ -951,17 +986,28 @@ fn existing_session_targets(
         .collect()
 }
 
-fn route_session_target(app: &AppHandle, target: SessionTarget) -> Result<(), String> {
+fn route_session_target(
+    app: &AppHandle,
+    target: SessionTarget,
+    entry: SessionEntry,
+    visit: Option<crate::analytics::session::SessionVisitId>,
+) -> Result<(), String> {
     ::tracing::info!(
         event = "main_window_open_source",
-        source = "popover_session"
+        source = match entry {
+            SessionEntry::Popover => "popover_session",
+            SessionEntry::BurnCheckSample => "burn_check_sample",
+        }
     );
     let state = app.state::<MainWindowState>();
-    let request = state.request_navigation_target(NavigationDestination {
-        section: MainWindowSection::Activity,
-        target: Some(target),
-        remote_host_id: None,
-    });
+    let request = state.request_navigation(
+        NavigationDestination {
+            section: MainWindowSection::Activity,
+            target: Some(target),
+        },
+        Some(entry),
+        visit,
+    );
     if let Err(error) = open(app, OpenTrigger::Interaction) {
         state.clear_navigation_target(request.revision);
         return Err(error.to_string());
@@ -1149,7 +1195,10 @@ pub async fn open_burn_check_sample(
         Ok(target) => target,
         Err(outcome) => return Ok(outcome),
     };
-    on_main_value(&app, move |app| route_session_target(app, target)).await??;
+    on_main_value(&app, move |app| {
+        route_session_target(app, target, SessionEntry::BurnCheckSample, None)
+    })
+    .await??;
     Ok(OpenBurnCheckSampleOutcome::Opened)
 }
 
@@ -1202,16 +1251,17 @@ pub async fn open_main_window_section(
     window: WebviewWindow,
     app: AppHandle,
     section: MainWindowSection,
-    remote_host_id: Option<String>,
 ) -> Result<(), String> {
-    let destination = section_navigation_destination(window.label(), section, remote_host_id)?;
-    let source = if destination.remote_host_id.is_some() {
-        "settings_remote_host"
-    } else {
-        "popover_section"
-    };
+    let destination = section_navigation_destination(window.label(), section)?;
+    let completion = crate::onboarding_window::completion_revision(&app);
     on_main_value(&app, move |app| {
-        route_section_target(app, destination, source).map(|_| ())
+        if !crate::onboarding_window::is_completed(app) {
+            return crate::onboarding_window::open(app).map_err(|error| error.to_string());
+        }
+        if crate::onboarding_window::completion_revision(app) != completion {
+            return Ok(());
+        }
+        route_section_target(app, destination, "popover_section").map(|_| ())
     })
     .await?
 }
@@ -1222,7 +1272,6 @@ pub(crate) fn open_sessions_after_onboarding(app: &AppHandle) -> Result<u64, Str
         NavigationDestination {
             section: MainWindowSection::Activity,
             target: None,
-            remote_host_id: None,
         },
         "onboarding",
     )
@@ -1231,21 +1280,13 @@ pub(crate) fn open_sessions_after_onboarding(app: &AppHandle) -> Result<u64, Str
 fn section_navigation_destination(
     caller: &str,
     section: MainWindowSection,
-    remote_host_id: Option<String>,
 ) -> Result<NavigationDestination, String> {
-    let settings_host = caller == crate::settings::LABEL
-        && section == MainWindowSection::Activity
-        && remote_host_id.is_some();
-    if !settings_host && (caller != crate::popover::LABEL || remote_host_id.is_some()) {
+    if caller != crate::popover::LABEL {
         return Err("main-window sections are unavailable to this window".to_owned());
-    }
-    if let Some(id) = remote_host_id.as_deref() {
-        crate::remote_sessions::validate_host_id(id)?;
     }
     Ok(NavigationDestination {
         section,
         target: None,
-        remote_host_id,
     })
 }
 
@@ -1608,6 +1649,9 @@ fn reveal(window: Option<&WebviewWindow>) -> tauri::Result<()> {
     let Some(window) = window else {
         return Ok(());
     };
+    if !crate::onboarding_window::is_completed(window.app_handle()) {
+        return Ok(());
+    }
     antiburn_main_window::reveal(window)?;
     let state = window.app_handle().state::<MainWindowState>();
     let ready_generation = state.readiness().ready_generation();
@@ -1904,6 +1948,18 @@ fn handle_dialog_result(app: &AppHandle, token: u64, try_again: bool) {
 fn begin_terminal_retry_build(state: &MainWindowState, now: Instant) -> Option<u64> {
     let mut readiness = state.readiness();
     readiness.begin_deferred_build(now)
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn reset_for_onboarding(app: &AppHandle) {
+    let state = app.state::<MainWindowState>();
+    *lock(&state.navigation_target) = NavigationTargetState::default();
+    if let Some(window) = app.get_webview_window(LABEL) {
+        close(&window);
+    } else {
+        state.readiness().cancel_pending_reveal();
+    }
+    crate::onboarding_window::notify_main_presentation_changed(app);
 }
 
 /// Cancel pending reveal and verification requests, then hide the renderer.
@@ -2235,6 +2291,7 @@ mod tests {
             title: None,
             title_source: None,
             cwd: None,
+            recorded_cwd: Some(String::new()),
             surface: "cli".to_owned(),
             updated_at_epoch: Some(1),
             activity_cursor: String::new(),
@@ -2249,7 +2306,6 @@ mod tests {
         NavigationDestination {
             section: MainWindowSection::Activity,
             target: Some(target(id)),
-            remote_host_id: None,
         }
     }
 
@@ -2257,7 +2313,6 @@ mod tests {
         NavigationDestination {
             section,
             target: None,
-            remote_host_id: None,
         }
     }
 
@@ -2874,6 +2929,7 @@ mod tests {
                 title: Some(format!("{} review", sample.agent)),
                 title_source: Some("explicit".to_owned()),
                 cwd: Some("/synthetic/demo".to_owned()),
+                recorded_cwd: Some(String::new()),
                 surface: "cli".to_owned(),
                 updated_at_epoch: Some(10),
                 activity_cursor: String::new(),
@@ -3045,6 +3101,7 @@ mod tests {
             title: None,
             title_source: None,
             cwd: None,
+            recorded_cwd: Some(String::new()),
             surface: "cli".into(),
             updated_at_epoch: Some(1),
             activity_cursor: "first".into(),
@@ -3082,60 +3139,30 @@ mod tests {
     }
 
     #[test]
-    fn settings_host_navigation_is_scoped_and_recoverable() {
-        let id = "11111111-1111-1111-1111-111111111111".to_owned();
-        let destination = section_navigation_destination(
-            crate::settings::LABEL,
+    fn popover_section_navigation_is_scoped_and_recoverable() {
+        for section in [
+            MainWindowSection::Overview,
             MainWindowSection::Activity,
-            Some(id.clone()),
-        )
-        .unwrap();
-        assert_eq!(destination.remote_host_id, Some(id.clone()));
-        assert!(destination.target.is_none());
+            MainWindowSection::BurnChecks,
+        ] {
+            let destination =
+                section_navigation_destination(crate::popover::LABEL, section).unwrap();
+            assert_eq!(destination, section_destination(section));
+            for caller in [crate::settings::LABEL, LABEL, "untrusted"] {
+                assert!(section_navigation_destination(caller, section).is_err());
+            }
+        }
         let state = state();
+        let destination =
+            section_navigation_destination(crate::popover::LABEL, MainWindowSection::Activity)
+                .unwrap();
         let request = state.request_navigation_target(destination);
         assert_eq!(
             lock(&state.navigation_target).pending,
             Some(request.clone())
         );
         let json = serde_json::to_value(request).unwrap();
-        assert_eq!(json["destination"]["remoteHostId"], id);
-        assert!(
-            section_navigation_destination(
-                crate::settings::LABEL,
-                MainWindowSection::Activity,
-                None
-            )
-            .is_err()
-        );
-        assert!(
-            section_navigation_destination(
-                crate::settings::LABEL,
-                MainWindowSection::Activity,
-                Some("invalid".to_owned())
-            )
-            .is_err()
-        );
-        assert!(
-            section_navigation_destination(
-                crate::popover::LABEL,
-                MainWindowSection::Activity,
-                Some(id.clone())
-            )
-            .is_err()
-        );
-        assert!(
-            section_navigation_destination("untrusted", MainWindowSection::Activity, Some(id))
-                .is_err()
-        );
-        assert!(
-            section_navigation_destination(
-                crate::popover::LABEL,
-                MainWindowSection::Activity,
-                None
-            )
-            .is_ok()
-        );
+        assert!(json["destination"].get("remoteHostId").is_none());
     }
 
     #[test]
@@ -3150,7 +3177,6 @@ mod tests {
                 wsl_distro: None,
                 remote_host_id: None,
             }),
-            remote_host_id: None,
         });
 
         assert!(external.revision > sample.revision);

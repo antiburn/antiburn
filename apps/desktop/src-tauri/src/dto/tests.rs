@@ -6,6 +6,7 @@ fn app_info_names_the_optional_display_home_without_changing_absolute_paths() {
         app_version: "0.0.0".into(),
         cloud_enabled: true,
         debug_build: true,
+        debug_skill_supported: false,
         arch: "aarch64".into(),
         pricing_catalog_version: "synthetic".into(),
         schema_version: 1,

@@ -1,10 +1,12 @@
 //! Explicit source discovery and provider-bound candidate identities.
 //!
 //! Callers authorize the source first and schedule blocking discovery on bounded
-//! workers. Discovery never searches homes or reads session payload.
+//! workers. Discovery never searches homes. Codex and Pi admission use only the
+//! bounded first record.
 
 use crate::contract::safe_id;
 use crate::directory::{Directory, EntryKind};
+use crate::header_file::HeaderFileSource;
 use crate::{Error, Limits, Relationship, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,16 +16,28 @@ use std::sync::Arc;
 pub enum CaptureSourceKind {
     /// An exact Claude JSONL file with its optional owned child companion.
     ClaudeJsonl,
+    /// One exact Codex rollout with a proved first header.
+    CodexJsonl,
+    /// One exact Pi session file with a proved first header.
+    PiJsonl,
     /// Session-owned OpenCode V2 SQLite cells in the typed native stream.
     OpenCodeSqliteV2,
+    /// Selected native Cursor IDE composer and bubble rows.
+    CursorIdeComposer,
+    /// Exact Cursor CLI JSONL with a separately proved project sidecar.
+    CursorCliAgentJsonl,
 }
 
 #[derive(Clone, Debug)]
 /// Keep each provider's admission state without mixing file and database inputs.
 pub(crate) enum CandidateSource {
     Claude(ClaudeSource),
+    Codex(HeaderFileSource, Option<crate::CodexHeaderPolicy>),
+    Pi(HeaderFileSource),
     #[cfg(unix)]
     OpenCode(crate::opencode::OpenCodeSource),
+    #[cfg(unix)]
+    Cursor(crate::cursor::CursorSource),
 }
 
 #[derive(Clone, Debug)]
@@ -41,7 +55,8 @@ pub(crate) struct ClaudeSource {
 /// A provider-bound source identity, not an open session body.
 ///
 /// Claude discovery reads directory metadata and retains admitted handles.
-/// OpenCode discovery reads bounded session IDs, not session payload. Capture
+/// Codex and Pi admit a bounded first header. OpenCode discovery reads bounded
+/// session IDs, not session payload. Capture
 /// uses the provider binding; callers must not read payload through a display
 /// path. Rediscover when the host needs a new source listing.
 #[derive(Clone, Debug)]
@@ -66,8 +81,12 @@ impl Candidate {
     pub fn source_kind(&self) -> CaptureSourceKind {
         match &self.source {
             CandidateSource::Claude(_) => CaptureSourceKind::ClaudeJsonl,
+            CandidateSource::Codex(..) => CaptureSourceKind::CodexJsonl,
+            CandidateSource::Pi(_) => CaptureSourceKind::PiJsonl,
             #[cfg(unix)]
             CandidateSource::OpenCode(_) => CaptureSourceKind::OpenCodeSqliteV2,
+            #[cfg(unix)]
+            CandidateSource::Cursor(source) => source.kind(),
         }
     }
 
@@ -77,8 +96,11 @@ impl Candidate {
     pub fn source_path(&self) -> &Path {
         match &self.source {
             CandidateSource::Claude(source) => &source.path,
+            CandidateSource::Codex(source, _) | CandidateSource::Pi(source) => &source.path,
             #[cfg(unix)]
             CandidateSource::OpenCode(source) => source.source_path(),
+            #[cfg(unix)]
+            CandidateSource::Cursor(source) => source.path(),
         }
     }
 
@@ -86,17 +108,23 @@ impl Candidate {
     pub fn native_session_id(&self) -> &str {
         match &self.source {
             CandidateSource::Claude(source) => &source.native_session_id,
+            CandidateSource::Codex(source, _) | CandidateSource::Pi(source) => {
+                &source.native_session_id
+            }
             #[cfg(unix)]
             CandidateSource::OpenCode(source) => source.native_session_id(),
+            #[cfg(unix)]
+            CandidateSource::Cursor(source) => source.id(),
         }
     }
 
-    /// Return a Claude child filename ID; OpenCode personas are not source agents.
+    /// Return a Claude child filename ID. Other sources use session IDs only.
     pub fn native_agent_id(&self) -> Option<&str> {
         match &self.source {
             CandidateSource::Claude(source) => source.native_agent_id.as_deref(),
+            CandidateSource::Codex(..) | CandidateSource::Pi(_) => None,
             #[cfg(unix)]
-            CandidateSource::OpenCode(_) => None,
+            CandidateSource::OpenCode(_) | CandidateSource::Cursor(_) => None,
         }
     }
 
@@ -132,6 +160,31 @@ impl Candidate {
         Err(Error::UnsupportedSource)
     }
 
+    /// Hash the same bounded Cursor native stream capture would save under current folder consent.
+    ///
+    /// The caller checks current account, source and full-content authority.
+    /// The export rechecks folder evidence. This local read creates no capture,
+    /// reservation or upload and ignores unrelated database writes. Run it on a
+    /// bounded blocking worker. Never log or publish the digest.
+    #[cfg(unix)]
+    pub fn cursor_content_digest(
+        &self,
+        limits: &Limits,
+        selection: &crate::ProjectSelection,
+    ) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let CandidateSource::Cursor(source) = &self.source else {
+            return Err(Error::UnsupportedSource);
+        };
+        limits.validate()?;
+        let mut digest = Sha256::new();
+        source.export(limits, selection, source.pin(limits)?, |bytes| {
+            digest.update(bytes);
+            Ok(())
+        })?;
+        Ok(crate::contract::hex(&digest.finalize()))
+    }
+
     /// Bind native keys to one stable account and device-local source root.
     /// Keep this source_scope_id when a directory access grant is replaced.
     ///
@@ -154,8 +207,9 @@ impl Candidate {
                     *parent_source_id = format!("{scope}/{parent_source_id}");
                 }
             }
+            CandidateSource::Codex(..) | CandidateSource::Pi(_) => {}
             #[cfg(unix)]
-            CandidateSource::OpenCode(_) => {}
+            CandidateSource::OpenCode(_) | CandidateSource::Cursor(_) => {}
         }
         Ok(candidate)
     }
@@ -186,8 +240,23 @@ pub fn discover_claude(project: &Path, limits: &Limits) -> Result<Vec<Candidate>
         Arc::new(Directory::source(project)?),
         limits,
         None,
-        false,
+        ClaudeDiscoveryMode::Full,
     )
+}
+
+/// Sample candidates within the entry budget for a provisional folder preview.
+/// Use full discovery to verify the inventory before saving any selection.
+pub fn preview_claude(project: &Path, limits: &Limits) -> Result<Vec<Candidate>> {
+    limits.validate()?;
+    let mut candidates = discover_directory(
+        project,
+        Arc::new(Directory::source(project)?),
+        limits,
+        None,
+        ClaudeDiscoveryMode::Preview,
+    )?;
+    candidates.truncate(limits.discovery_sessions);
+    Ok(candidates)
 }
 
 /// One bounded Claude filename page. A cursor grants no source or project access.
@@ -222,7 +291,7 @@ pub fn discover_claude_page(
         Arc::new(Directory::source(project)?),
         limits,
         after,
-        true,
+        ClaudeDiscoveryMode::Page,
     )?;
     let next_cursor = if candidates.len() > limits.discovery_sessions {
         candidates.pop();
@@ -432,14 +501,27 @@ pub fn reopen_opencode(
     }
 }
 
+enum ClaudeDiscoveryMode {
+    Full,
+    Page,
+    Preview,
+}
+
 fn discover_directory(
     project: &Path,
     root: Arc<Directory>,
     limits: &Limits,
     after: Option<&str>,
-    paged: bool,
+    mode: ClaudeDiscoveryMode,
 ) -> Result<Vec<Candidate>> {
-    let names = root.source_names(limits.discovery_entries)?;
+    let paged = !matches!(mode, ClaudeDiscoveryMode::Full);
+    let preview = matches!(mode, ClaudeDiscoveryMode::Preview);
+    let source_names = if preview {
+        Directory::source_names_for_preview
+    } else {
+        Directory::source_names
+    };
+    let names = source_names(&root, limits.discovery_entries)?;
     let mut visited = names.len();
     let mut candidates = Vec::new();
     for name in names {
@@ -476,7 +558,10 @@ fn discover_directory(
             }
             continue;
         }
-        if kind != EntryKind::Directory || !safe_id(&name) {
+        if kind != EntryKind::Directory
+            || !safe_id(&name)
+            || (preview && visited == limits.discovery_entries)
+        {
             continue;
         }
         let id = name.as_str();
@@ -486,7 +571,7 @@ fn discover_directory(
             Err(Error::Io(std::io::ErrorKind::NotFound)) => continue,
             Err(error) => return Err(error),
         };
-        let child_names = children.source_names(limits.discovery_entries - visited)?;
+        let child_names = source_names(&children, limits.discovery_entries - visited)?;
         visited += child_names.len();
         for child_name in child_names {
             let Ok(child_name) = child_name.into_string() else {
@@ -576,6 +661,30 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     #[test]
+    fn claude_preview_samples_a_large_directory_without_relaxing_full_discovery() {
+        let temporary = tempfile::tempdir().unwrap();
+        let project = temporary.path().canonicalize().unwrap();
+        for index in 0..300 {
+            fs::write(project.join(format!("session-{index:03}.jsonl")), b"{}\n").unwrap();
+        }
+        let limits = Limits {
+            discovery_entries: 256,
+            discovery_sessions: 4,
+            ..Limits::default()
+        };
+
+        assert_eq!(preview_claude(&project, &limits).unwrap().len(), 4);
+        assert!(matches!(
+            discover_claude_page(&project, None, &limits),
+            Err(Error::Limit)
+        ));
+        assert!(matches!(
+            discover_claude(&project, &limits),
+            Err(Error::Limit)
+        ));
+    }
+
+    #[test]
     fn discovery_enumerates_the_admitted_handle_after_ancestor_replacement() {
         let temporary = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let project = temporary.path().join("project");
@@ -587,8 +696,14 @@ mod tests {
         fs::create_dir(&decoy).unwrap();
         fs::write(decoy.join("outside.jsonl"), b"{}\n").unwrap();
         symlink(&decoy, &project).unwrap();
-        let candidates =
-            discover_directory(&project, admitted, &Limits::default(), None, false).unwrap();
+        let candidates = discover_directory(
+            &project,
+            admitted,
+            &Limits::default(),
+            None,
+            ClaudeDiscoveryMode::Full,
+        )
+        .unwrap();
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].source_id(), "original");
     }

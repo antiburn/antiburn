@@ -1,6 +1,8 @@
 //! Guard the one-use browser callback with async socket reads and bounded timers.
 //! The listener handles callback proof, not access/refresh tokens or keyring work.
 
+mod page;
+
 use super::auth::{Attempt, Callback, Config, Failure, validate_callback};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
@@ -67,20 +69,7 @@ impl Listener {
                     let result = request(&mut stream).await.and_then(|(target, host)| {
                         validate_callback(&target, &host, config, attempt, super::now())
                     });
-                    let status = if result.is_some() {
-                        "200 OK"
-                    } else {
-                        "400 Bad Request"
-                    };
-                    let body = if result.is_some() {
-                        "Return to Antiburn. You can close this page."
-                    } else {
-                        "This callback is not valid."
-                    };
-                    let response = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-                        body.len()
-                    );
+                    let response = page::response(result.as_ref());
                     // A browser response failure must not repeat a valid callback.
                     let _ = timeout(
                         Duration::from_millis(250),
@@ -163,11 +152,106 @@ mod tests {
                 epoch: "synthetic-epoch".into(),
                 expires_at: super::super::now() + 600,
                 generation: 0,
+                upgrade: None,
             };
             (listener, attempt)
         })
         .await
         .unwrap()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cloud_async_loopback_shows_denial_from_a_valid_callback() {
+        let (listener, attempt) = pending_listener().await;
+        let address = attempt
+            .callback
+            .strip_prefix("http://")
+            .unwrap()
+            .strip_suffix("/cloud/callback")
+            .unwrap()
+            .to_owned();
+        let target = format!(
+            "/cloud/callback?state={}&iss=https%3A%2F%2Fapi.example&error=access_denied",
+            attempt.state
+        );
+        let task = tokio::spawn(async move {
+            listener
+                .wait(
+                    &Config::parse("https://api.example", "https://api.example").unwrap(),
+                    &attempt,
+                    || true,
+                )
+                .await
+        });
+        let mut stream = TcpStream::connect(&address).await.unwrap();
+        stream
+            .write_all(format!("GET {target} HTTP/1.1\r\nHost: {address}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        timeout(Duration::from_secs(2), stream.read_to_string(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(reply.contains("<h1>Device access denied</h1>"));
+        assert!(!reply.contains("synthetic-state"));
+        assert!(!reply.contains("<a "));
+        assert!(matches!(task.await.unwrap(), Some(Callback::Cancelled)));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cloud_async_loopback_returns_to_desktop_after_initial_approval_or_update() {
+        for access_update in [false, true] {
+            let (listener, mut attempt) = pending_listener().await;
+            if access_update {
+                attempt.upgrade = Some(super::super::auth::AccessUpgrade {
+                    grant_id: "synthetic-grant".into(),
+                    account_id: "synthetic-account".into(),
+                    requested_scope: "capture:write".into(),
+                });
+            }
+            let address = attempt
+                .callback
+                .strip_prefix("http://")
+                .unwrap()
+                .strip_suffix("/cloud/callback")
+                .unwrap()
+                .to_owned();
+            let target = format!(
+                "/cloud/callback?state={}&iss=https%3A%2F%2Fissuer.example&code=synthetic-code",
+                attempt.state
+            );
+            let task = tokio::spawn(async move {
+                listener
+                    .wait(
+                        &Config::parse("https://issuer.example", "https://api.example").unwrap(),
+                        &attempt,
+                        || true,
+                    )
+                    .await
+            });
+            let mut stream = TcpStream::connect(&address).await.unwrap();
+            stream
+                .write_all(format!("GET {target} HTTP/1.1\r\nHost: {address}\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut reply = String::new();
+            timeout(Duration::from_secs(2), stream.read_to_string(&mut reply))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(reply.contains("<h1>Device approval received</h1>"));
+            assert!(reply.contains("Your approval reached Antiburn Desktop."));
+            assert!(reply.contains("Return to the app to check your connection."));
+            assert!(!reply.contains("<a "));
+            assert!(!reply.contains("synthetic-code"));
+            assert!(!reply.contains("synthetic-state"));
+            assert!(
+                matches!(task.await.unwrap(), Some(Callback::Code(code)) if code == "synthetic-code")
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -186,7 +270,7 @@ mod tests {
         });
         tokio::task::yield_now().await;
         super::super::work::BlockingWork::default()
-            .run(super::super::work::Priority::Normal, || Ok(()))
+            .run(|| Ok(()))
             .await
             .unwrap();
         assert!(!task.is_finished());
@@ -246,6 +330,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(reply.starts_with("HTTP/1.1 400"));
+        assert!(reply.contains("<h1>Could not finish sign-in</h1>"));
+        assert!(!reply.contains("<a "));
         active.store(false, Ordering::Release);
         assert!(
             timeout(Duration::from_secs(1), task)

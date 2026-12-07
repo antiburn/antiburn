@@ -17,7 +17,8 @@ fn public_command_help_and_version_use_antiburn_name() {
     let help = Command::new(executable).arg("--help").output().unwrap();
     assert!(help.status.success());
     let help = String::from_utf8(help.stdout).unwrap();
-    assert!(help.starts_with("Read Antiburn check updates"));
+    assert!(help.contains("check updates"));
+    assert!(help.contains("Search for sessions"));
     assert!(help.contains("Usage: antiburn "));
     assert!(!help.contains("antiburn-cli"));
 
@@ -28,6 +29,91 @@ fn public_command_help_and_version_use_antiburn_name() {
             .unwrap()
             .starts_with("antiburn ")
     );
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn debug_command_uses_its_installed_profile_and_allows_an_override() {
+    let temp = tempdir().unwrap();
+    let debug = temp.path().join("antiburn-dev");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_antiburn"), &debug).unwrap();
+    let data_root = platform_data_root(temp.path());
+    let call = |args: &[&str]| {
+        let mut command = Command::new(&debug);
+        configure_data_directory(&mut command, temp.path(), &data_root);
+        command.args(args).output().unwrap()
+    };
+
+    let help = call(&["--help"]);
+    assert!(help.status.success());
+    assert!(
+        String::from_utf8(help.stdout)
+            .unwrap()
+            .contains("Usage: antiburn-dev ")
+    );
+
+    let release = data_root.join("ai.antiburn.desktop");
+    std::fs::create_dir_all(&release).unwrap();
+    create_fixture_database(&release.join("antiburn.sqlite3"));
+    for args in [
+        ["checks", "argument-session"],
+        ["search", "argument-session"],
+        ["get", "argument-session"],
+    ] {
+        let output = call(&args);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("pass --config PATH"));
+    }
+    assert!(call(&["capabilities", "--json"]).status.success());
+
+    let debug_data = data_root.join("custom-debug-profile");
+    let version = debug_data.join("cli/versions").join("0".repeat(64));
+    std::fs::create_dir_all(&version).unwrap();
+    let runtime = version.join("antiburn-cli");
+    std::fs::copy(env!("CARGO_BIN_EXE_antiburn"), &runtime).unwrap();
+    std::fs::remove_file(&debug).unwrap();
+    std::os::unix::fs::symlink(&runtime, &debug).unwrap();
+
+    let missing = call(&["checks", "argument-session"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("antiburn-debug.sqlite3"));
+
+    create_fixture_database(&debug_data.join("antiburn-debug.sqlite3"));
+    let output = call(&["checks", "argument-session"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(debug_data.join("cli/terminal-calls.log").is_file());
+    assert!(debug_data.join("cli/terminal-state.json").is_file());
+
+    let config = temp.path().join("debug.json");
+    std::fs::write(
+        &config,
+        json!({
+            "data_root": data_root,
+            "app_identifier": "custom-debug-profile",
+            "database_filename":"antiburn-debug.sqlite3",
+            "state_file": temp.path().join("debug-state.json"),
+            "log_file": temp.path().join("debug-calls.log"),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let output = call(&[
+        "--config",
+        config.to_str().unwrap(),
+        "checks",
+        "argument-session",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(temp.path().join("debug-calls.log").exists());
 }
 
 #[test]

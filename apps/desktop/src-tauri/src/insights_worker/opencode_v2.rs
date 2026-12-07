@@ -2537,6 +2537,7 @@ mod tests {
             title: Some("V2 test".into()),
             title_source: Some("explicit".into()),
             cwd: Some("/repo".into()),
+            recorded_cwd: Some(String::new()),
             surface: "cli".into(),
             updated_at_epoch: Some(now),
             activity_cursor: format!(

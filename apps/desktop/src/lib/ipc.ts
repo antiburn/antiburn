@@ -1,3 +1,12 @@
+import type {
+  SessionContext,
+  SessionDetailAction,
+  SessionDetailTab,
+  SessionFilterControl,
+  SessionFilterResult,
+  SessionMetric,
+  SessionMetricSurface,
+} from "./sessionAnalytics"
 import { settingsSearchRequest, type SettingsControlId } from "./settingsSearchTargets"
 /**
  * Typed shell IPC edge, including re-exported feature edges.
@@ -58,7 +67,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   interfaceScalePercent: DEFAULT_INTERFACE_SCALE_PERCENT,
   theme: "system",
   activityWindowDays: 7,
-  sessionDataRetentionDays: -1,
+  sessionDataRetentionDays: 30,
   launchAtLogin: true,
   trayIconVisible: true,
   dockIconVisible: true,
@@ -303,12 +312,38 @@ export async function patchSidebarUsage(
   return invoke<AppSettings>("patch_sidebar_usage", { patch })
 }
 
-export async function getPromotionReadiness(): Promise<{
+/** Local inputs for selecting promotions. Null retirement history means the read is unavailable. */
+export interface PromotionReadiness {
   manual: boolean
   automatic: boolean
-}> {
-  if (!hasShell()) return { manual: true, automatic: true }
+  seenPromotions: readonly string[]
+  retiredPromotions: readonly string[] | null
+  cloudEnabled: boolean | null
+  claudeModInstalled: boolean
+}
+
+export async function getPromotionReadiness(): Promise<PromotionReadiness> {
+  if (!hasShell()) {
+    return {
+      manual: true,
+      automatic: true,
+      seenPromotions: [],
+      retiredPromotions: [],
+      cloudEnabled: false,
+      claudeModInstalled: false,
+    }
+  }
   return invoke("get_promotion_readiness")
+}
+
+/** Resolve after the desktop store commits the seen revisions. */
+export async function markPromotionsSeen(keys: readonly string[]): Promise<void> {
+  await invoke("mark_promotions_seen", { keys })
+}
+
+/** Return true when the desktop commits a new campaign retirement. */
+export async function retirePromotion(id: string): Promise<boolean> {
+  return invoke("retire_promotion", { id })
 }
 
 export async function onOnboardingChanged(listener: () => void): Promise<UnlistenFn> {
@@ -323,7 +358,10 @@ export async function getOnboardingState(): Promise<OnboardingState> {
 
 export async function setOnboardingState(state: OnboardingState): Promise<OnboardingState> {
   if (!hasShell()) return state
-  return invoke<OnboardingState>("set_onboarding_state", { state })
+  return invoke<OnboardingState>("set_onboarding_state", {
+    state,
+    generation: window.__ANTIBURN_WINDOW_GENERATION__,
+  })
 }
 
 /** Change only interface size using the shell's atomic preference update. */
@@ -339,6 +377,11 @@ export async function setInterfaceScale(
 export async function openClaudeDesktopLimitsDocs(): Promise<void> {
   if (!hasShell()) return
   await invoke("open_claude_desktop_limits_docs")
+}
+
+/** Open the Antiburn Cloud waitlist in the system browser. */
+export async function openCloudWaitlist(): Promise<void> {
+  await invoke("open_cloud_waitlist")
 }
 
 /** Open the public analytics documentation in the system browser. */
@@ -383,9 +426,43 @@ export type Interaction =
         | "learn_more_activated"
         | "command_copied"
         | "dismissed"
+        | "launcher_dismissed"
       origin: SurfaceOrigin
     }
   | { kind: "sessionOpened"; agent: string; environment: "native" | "wsl" | "remote" }
+  | { kind: "popoverSessionOpened"; context: SessionContext; visit?: string }
+  | {
+      kind: "sessionDetailViewed"
+      context: SessionContext
+      visit?: string
+      origin: SurfaceOrigin
+    }
+  | {
+      kind: "sessionDetailStateObserved"
+      visit: string
+      state: SurfaceState
+      origin: SurfaceOrigin
+    }
+  | {
+      kind: "sessionDetailTabSelected"
+      tab: SessionDetailTab
+      context: SessionContext
+      visit?: string
+    }
+  | {
+      kind: "sessionDetailInteraction"
+      action: SessionDetailAction
+      context: SessionContext
+      visit?: string
+    }
+  | { kind: "sessionFilterInteraction"; action: SessionFilterControl }
+  | { kind: "sessionFilterResultsObserved"; result: SessionFilterResult }
+  | { kind: "sessionMetricSelected"; metric: SessionMetric; surface: SessionMetricSurface }
+  | {
+      kind: "burnCheckReminderCompleted"
+      action: "week" | "month" | "forever" | "unsnooze"
+      outcome: "succeeded" | "failed"
+    }
   | { kind: "surfaceViewed"; surface: Surface; origin: SurfaceOrigin }
   | {
       kind: "surfaceStateObserved"
@@ -501,13 +578,6 @@ export type SessionFilterAction =
   | "spend_notable"
   | "spend_material"
   | "spend_all"
-  | "source_all"
-  | "source_local_added"
-  | "source_local_removed"
-  | "source_remote_all_added"
-  | "source_remote_all_removed"
-  | "source_remote_host_added"
-  | "source_remote_host_removed"
   | "cleared_all"
 
 function isNativePeekInteraction(interaction: Interaction): boolean {
@@ -753,16 +823,6 @@ export async function scanNow(activityWindowDays?: number): Promise<ScanStatus |
     : invoke<ScanStatus>("scan_now", { activityWindowDays })
 }
 
-/**
- * Run the dedicated historical pass now (Sessions step > Scanning > Older
- * sessions). Widens discovery past the current window, up to the retention
- * limit, instead of {@link scanNow}'s current-window-only rescan.
- */
-export async function scanHistory(): Promise<ScanStatus | null> {
-  if (!hasShell()) return null
-  return invoke<ScanStatus>("scan_history")
-}
-
 /** What the current or last scan is doing. */
 export async function getScanStatus(): Promise<ScanStatus | null> {
   if (!hasShell()) return null
@@ -776,21 +836,10 @@ export async function getInsightsBacklog(): Promise<InsightsBacklog | null> {
 }
 
 /**
- * Ask the scan in flight to stop at its next phase boundary.
- *
- * Everything it already found stays indexed: a cancelled pass is a shorter
- * pass, not an undone one.
- */
-export async function cancelScan(): Promise<ScanStatus | null> {
-  if (!hasShell()) return null
-  return invoke<ScanStatus>("cancel_scan")
-}
-
-/**
  * Forget all session data in antiburn's local store, returning how many sessions went.
  *
- * antiburn's own records only. The agents' transcripts are never touched, and a
- * later scan finds all of this again.
+ * Original agent transcripts stay on disk. A later scan can rediscover sessions
+ * active within the retention window.
  */
 export async function clearLocalIndex(): Promise<number> {
   if (!hasShell()) return 0
@@ -833,22 +882,36 @@ export async function refreshRepositories(): Promise<RepositoryItemPayload[]> {
   return invoke<RepositoryItemPayload[]>("refresh_repositories")
 }
 
-/** The extra directories the reader pointed the scanner at. */
-export async function listScanRoots(): Promise<string[]> {
+export async function listSessionFolders(): Promise<RepositoryItemPayload[]> {
   if (!hasShell()) return []
-  return invoke<string[]>("list_scan_roots")
+  return (await invoke<RepositoryItemPayload[]>("list_session_folders")) ?? []
 }
 
-/** Add a directory to scan. */
-export async function addScanRoot(path: string): Promise<string[]> {
-  if (!hasShell()) return []
-  return invoke<string[]>("add_scan_root", { path })
+export interface ScanRootItem {
+  path: string
+  enabled: boolean
 }
 
-/** Stop scanning a directory. */
-export async function removeScanRoot(path: string): Promise<string[]> {
+async function scanRootCommand(command: string, args?: Record<string, unknown>) {
   if (!hasShell()) return []
-  return invoke<string[]>("remove_scan_root", { path })
+  const roots = await invoke<(ScanRootItem | string)[]>(command, args)
+  return roots.map((root) => (typeof root === "string" ? { path: root, enabled: true } : root))
+}
+
+export function listScanRoots() {
+  return scanRootCommand("list_scan_roots")
+}
+
+export function addScanRoot(path: string) {
+  return scanRootCommand("add_scan_root", { path })
+}
+
+export function removeScanRoot(path: string) {
+  return scanRootCommand("remove_scan_root", { path })
+}
+
+export function setScanRootEnabled(path: string, enabled: boolean) {
+  return scanRootCommand("set_scan_root_enabled", { path, enabled })
 }
 
 /** Open the project directory through the native file manager. */

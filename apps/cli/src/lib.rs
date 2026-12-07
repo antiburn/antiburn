@@ -1,8 +1,14 @@
 pub mod checks;
 pub mod cli;
+#[cfg(feature = "cloud")]
+mod cloud;
 mod config;
 mod delivery;
+mod document;
 mod logging;
+pub mod search;
+mod sessions;
+mod terminal;
 
 use crate::cli::Command;
 
@@ -50,23 +56,36 @@ pub enum Response {
     Capabilities(Capabilities),
     Checks(checks::PendingChecks),
     Delivery(delivery::DeliveryResponse),
+    Sessions(sessions::SessionOutput),
+    #[cfg(feature = "cloud")]
+    Workspaces(String),
 }
 
 impl Response {
-    pub async fn write_json<W: tokio::io::AsyncWrite + Unpin>(
+    /// Write the command response. Checks and capabilities always use JSON.
+    pub async fn write<W: tokio::io::AsyncWrite + Unpin>(
         self,
         writer: &mut W,
+    ) -> Result<(), String> {
+        self.write_summary(writer, terminal::Terminal::default())
+            .await
+    }
+
+    pub async fn write_stdout(self) -> Result<(), String> {
+        self.write_summary(&mut tokio::io::stdout(), terminal::Terminal::stdout())
+            .await
+    }
+
+    async fn write_summary<W: tokio::io::AsyncWrite + Unpin>(
+        self,
+        writer: &mut W,
+        terminal: terminal::Terminal,
     ) -> Result<(), String> {
         use tokio::io::AsyncWriteExt;
 
         match self {
             Self::Checks(pending) => pending.write_json(writer).await,
-            Self::Capabilities(response) => {
-                let mut output = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
-                output.push(b'\n');
-                writer.write_all(&output).await.map_err(|e| e.to_string())?;
-                writer.flush().await.map_err(|e| e.to_string())
-            }
+            Self::Capabilities(response) => write_response(writer, &response).await,
             Self::Delivery(response) => {
                 let mut output = serde_json::to_vec(&response)
                     .map_err(|error| format!("could not serialize delivery response: {error}"))?;
@@ -80,39 +99,121 @@ impl Response {
                     .await
                     .map_err(|error| format!("could not flush delivery response: {error}"))
             }
+            #[cfg(feature = "cloud")]
+            Self::Workspaces(text) => write_output(writer, text.as_bytes()).await,
+            Self::Sessions(response) => response.write(writer, terminal).await,
         }
     }
 }
 
+async fn write_response(
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    response: &impl serde::Serialize,
+) -> Result<(), String> {
+    let mut output = serde_json::to_vec(response).map_err(|error| error.to_string())?;
+    output.push(b'\n');
+    write_output(writer, &output).await
+}
+
+async fn write_output(
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    output: &[u8],
+) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+
+    writer
+        .write_all(output)
+        .await
+        .map_err(|error| error.to_string())?;
+    writer.flush().await.map_err(|error| error.to_string())
+}
+
 pub async fn run(cli: cli::Cli) -> Result<Response, CliError> {
-    run_command(cli, false).await
+    run_command(cli, false, false).await
 }
 
 pub async fn run_with_tracing(cli: cli::Cli) -> Result<Response, CliError> {
-    run_command(cli, true).await
+    let debug_terminal = std::env::args_os().next().is_some_and(|name| {
+        std::path::Path::new(&name)
+            .file_name()
+            .is_some_and(|name| name == "antiburn-dev")
+    });
+    run_command(cli, true, debug_terminal).await
 }
 
-async fn run_command(cli: cli::Cli, tracing: bool) -> Result<Response, CliError> {
+async fn run_command(
+    cli: cli::Cli,
+    tracing: bool,
+    debug_terminal: bool,
+) -> Result<Response, CliError> {
     let cli::Cli { config, command } = cli;
-    if matches!(command, Command::Capabilities { .. }) {
-        return Ok(Response::Capabilities(Capabilities {
-            version: env!("CARGO_PKG_VERSION"),
-            delivery_protocols: ["delivery-v1"],
-        }));
-    }
-    let Command::Checks {
-        session_id,
-        delivery_v1,
-        consumer,
-        ack,
-    } = command
-    else {
-        unreachable!()
+    let (session_id, delivery_v1, consumer, ack) = match command {
+        Command::Capabilities { .. } => {
+            return Ok(Response::Capabilities(Capabilities {
+                version: env!("CARGO_PKG_VERSION"),
+                delivery_protocols: ["delivery-v1"],
+            }));
+        }
+        Command::Search(args) => {
+            let profile = load_config(config.as_deref(), debug_terminal).await?;
+            let limit = args.limit.unwrap_or(profile.search_limit);
+            let response = sessions::search(&args, limit, profile)
+                .await
+                .map_err(CliError::runtime)?;
+            return Ok(Response::Sessions(sessions::SessionOutput::from_search(
+                args,
+                response,
+                #[cfg(feature = "cloud")]
+                limit,
+                #[cfg(feature = "cloud")]
+                config,
+                #[cfg(feature = "cloud")]
+                debug_terminal,
+            )));
+        }
+        #[cfg(feature = "cloud")]
+        Command::Workspaces(args) => {
+            let config = load_config(config.as_deref(), debug_terminal).await?;
+            return cloud::workspaces::list(args, &config)
+                .await
+                .map(Response::Workspaces)
+                .map_err(CliError::runtime);
+        }
+        #[cfg(feature = "cloud")]
+        Command::Members(args) => {
+            let config = load_config(config.as_deref(), debug_terminal).await?;
+            return cloud::members::list(args, &config)
+                .await
+                .map(Response::Workspaces)
+                .map_err(CliError::runtime);
+        }
+        Command::Get(args) => {
+            #[cfg(feature = "cloud")]
+            if matches!(args.source, cli::GetSource::Local) {
+                if args.workspace.is_some() {
+                    return Err(CliError::usage("--workspace requires --source cloud"));
+                }
+                if args.matched_revision.is_some() {
+                    return Err(CliError::usage(
+                        "--matched-revision requires --source cloud",
+                    ));
+                }
+            }
+            validate_id(&args.session_id).map_err(CliError::usage)?;
+            return sessions::get(args, load_config(config.as_deref(), debug_terminal).await?)
+                .await
+                .map(Response::Sessions)
+                .map_err(CliError::runtime);
+        }
+        Command::Checks {
+            session_id,
+            delivery_v1,
+            consumer,
+            ack,
+        } => (session_id, delivery_v1, consumer, ack),
     };
     validate_id(&session_id).map_err(CliError::usage)?;
-    let config = config::Config::load(config)
-        .await
-        .map_err(CliError::runtime)?;
+    let config = load_config(config.as_deref(), debug_terminal).await?;
 
     if tracing {
         let tracing = config
@@ -143,6 +244,18 @@ async fn run_command(cli: cli::Cli, tracing: bool) -> Result<Response, CliError>
     );
 
     Ok(Response::Checks(response))
+}
+
+async fn load_config(
+    path: Option<&std::path::Path>,
+    debug_terminal: bool,
+) -> Result<config::Config, CliError> {
+    if debug_terminal && path.is_none() {
+        return config::Config::installed_debug()
+            .await
+            .map_err(CliError::runtime);
+    }
+    config::Config::load(path).await.map_err(CliError::runtime)
 }
 
 fn validate_id(value: &str) -> Result<(), String> {

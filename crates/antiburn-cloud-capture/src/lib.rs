@@ -15,7 +15,11 @@
 //! `Spool::acknowledge_accepted`. Stopping an executor never cancels its entries.
 
 #[cfg(feature = "cloud")]
+mod codex;
+#[cfg(feature = "cloud")]
 mod contract;
+#[cfg(all(feature = "cloud", unix))]
+mod cursor;
 #[cfg(feature = "cloud")]
 mod directory;
 #[cfg(feature = "cloud")]
@@ -23,9 +27,13 @@ mod discovery;
 #[cfg(feature = "cloud")]
 mod filesystem;
 #[cfg(feature = "cloud")]
+mod header_file;
+#[cfg(feature = "cloud")]
 mod metadata;
 #[cfg(all(feature = "cloud", unix))]
 mod opencode;
+#[cfg(feature = "cloud")]
+mod pi;
 #[cfg(feature = "cloud")]
 mod project;
 #[cfg(feature = "cloud")]
@@ -38,17 +46,30 @@ mod sqlite_native;
 mod stream;
 
 #[cfg(feature = "cloud")]
+pub use codex::{CodexHeaderPolicy, reopen_codex, reopen_codex_with_policy};
+#[cfg(feature = "cloud")]
 pub use contract::*;
+#[cfg(all(feature = "cloud", unix))]
+pub use cursor::{
+    CursorCliDiscoveryPage, CursorIdeDiscoveryPage, discover_cursor_cli_page,
+    discover_cursor_ide_page, reopen_cursor_cli, reopen_cursor_ide,
+};
+#[cfg(feature = "cloud")]
+pub use directory::{
+    EntryKind, SourceDirectoryEntries, SourceDirectoryEntry, SourceDirectoryGeneration,
+};
 #[cfg(feature = "cloud")]
 pub use discovery::{Candidate, CaptureSourceKind, discover_claude, discover_opencode};
 #[cfg(feature = "cloud")]
-pub use discovery::{ClaudeDiscoveryPage, discover_claude_page};
+pub use discovery::{ClaudeDiscoveryPage, discover_claude_page, preview_claude};
 #[cfg(feature = "cloud")]
 pub use discovery::{OpenCodeDiscoveryPage, discover_opencode_page};
 #[cfg(feature = "cloud")]
 pub use discovery::{reopen_claude, reopen_opencode};
 #[cfg(feature = "cloud")]
 pub use metadata::*;
+#[cfg(feature = "cloud")]
+pub use pi::reopen_pi;
 #[cfg(feature = "cloud")]
 pub use project::{PROJECT_RECORD_BYTES, ProjectEvidence, ProjectSelection};
 #[cfg(feature = "cloud")]
