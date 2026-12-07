@@ -174,11 +174,11 @@ export interface TerminalStatus {
     | "command_shadowed"
 }
 
-/** Read-only CLI and skill setup. Ready does not prove host discovery or callbacks. */
+/** Read-only CLI and skill status. Installation alone does not prove the CLI ran. */
 export interface LocalToolsStatus {
   /** Ordering within the current desktop process. Keep this value in memory only. */
   revision: number
-  phase: "pending" | "ready" | "unavailable" | "failed"
+  phase: "pending" | "installed" | "ready" | "unavailable" | "failed"
   /** The desktop resolved its receipt-validated CLI runtime. */
   cliInstalled: boolean
   /** That runtime passed the bounded CLI capability test. */
@@ -198,6 +198,8 @@ export interface AppInfo {
   cloudEnabled?: boolean
   /** True when the binary enables Rust debug assertions. */
   debugBuild: boolean
+  /** Only the macOS debug profile can prepare and report the debug skill. */
+  debugSkillSupported?: boolean
   /** CPU architecture this binary was compiled for, e.g. `aarch64`. */
   arch: string
   pricingCatalogVersion: string

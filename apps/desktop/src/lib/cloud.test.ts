@@ -14,6 +14,7 @@ import type { AppInfo, LocalToolsStatus } from "./ipcPayloads"
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
   hasShell: vi.fn(() => true),
+  currentWindow: vi.fn(() => ({ label: "onboarding" })),
   appInfo: vi.fn(async (): Promise<Pick<AppInfo, "cloudEnabled" | "homeDirectory">> => ({
     cloudEnabled: true,
   })),
@@ -22,6 +23,7 @@ const mocks = vi.hoisted(() => ({
   ),
 }))
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }))
+vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: mocks.currentWindow }))
 vi.mock("./ipc", () => ({ hasShell: mocks.hasShell, appInfo: mocks.appInfo }))
 vi.mock("./tauriEvents", () => ({ listen: mocks.listen }))
 
@@ -54,27 +56,33 @@ it("reads the display home from the shared desktop AppInfo contract", async () =
   expect(await desktopCloudPort.displayHome?.()).toBeNull()
 })
 
-it("reads and observes local tools without using vendor integration status", async () => {
-  const status: LocalToolsStatus = {
-    revision: 3,
-    phase: "failed",
-    cliInstalled: true,
-    cliTested: true,
-    skillInstalled: false,
-    terminal: { command: "antiburn-dev", availability: "path_unverified" },
-    reason: "ownership_conflict",
-  }
-  mocks.appInfo.mockResolvedValue({ cloudEnabled: false })
-  mocks.invoke.mockResolvedValue(status)
-  expect(await desktopCloudPort.localTools.read()).toEqual(status)
-  expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("get_local_tools_status")
-  const listener = vi.fn()
-  const stop = await desktopCloudPort.localTools.watch(listener)
-  expect(mocks.listen).toHaveBeenCalledWith("local-tools:changed", expect.any(Function))
-  mocks.listen.mock.calls[0]![1]({ payload: status })
-  expect(listener).toHaveBeenCalledExactlyOnceWith(status)
-  stop()
-})
+it.each(["onboarding", "settings"])(
+  "reads local tools and listens only for %s",
+  async (label) => {
+    mocks.currentWindow.mockReturnValue({ label })
+    const status: LocalToolsStatus = {
+      revision: 3,
+      phase: "failed",
+      cliInstalled: true,
+      cliTested: true,
+      skillInstalled: false,
+      terminal: { command: "antiburn-dev", availability: "path_unverified" },
+      reason: "ownership_conflict",
+    }
+    mocks.appInfo.mockResolvedValue({ cloudEnabled: false })
+    mocks.invoke.mockResolvedValue(status)
+    expect(await desktopCloudPort.localTools.read()).toEqual(status)
+    expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("get_local_tools_status")
+    const listener = vi.fn()
+    const stop = await desktopCloudPort.localTools.watch(listener)
+    expect(mocks.listen).toHaveBeenCalledWith("local-tools:changed", expect.any(Function), {
+      target: label,
+    })
+    mocks.listen.mock.calls[0]![1]({ payload: status })
+    expect(listener).toHaveBeenCalledExactlyOnceWith(status)
+    stop()
+  },
+)
 
 it("does not read or observe desktop tools in a browser preview", async () => {
   mocks.hasShell.mockReturnValue(false)

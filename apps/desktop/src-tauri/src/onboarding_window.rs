@@ -375,6 +375,8 @@ mod tests {
         let permissions = capability["permissions"].as_array().unwrap();
         for required in [
             "allow-get-onboarding-state",
+            "allow-get-local-tools-status",
+            "allow-open-settings-window",
             "allow-set-onboarding-state",
             "allow-get-onboarding-window-visible",
             "allow-get-settings",
@@ -384,7 +386,14 @@ mod tests {
         ] {
             assert!(permissions.contains(&serde_json::json!(required)));
         }
-        for excluded in ["default", "allow-set-settings", "allow-scan-now"] {
+        for excluded in [
+            "default",
+            "allow-set-settings",
+            "allow-scan-now",
+            "allow-get-cli-install-state",
+            "allow-test-cli-installation",
+            "allow-repair-cli-installation",
+        ] {
             assert!(!permissions.contains(&serde_json::json!(excluded)));
         }
         for config in [

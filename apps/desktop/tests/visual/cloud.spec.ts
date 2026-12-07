@@ -239,7 +239,7 @@ test("Cloud keyboard navigation and reduced-motion completion remain usable at l
   await openCloud(page, "complete", "dark", 125)
   await expect(page.getByRole("button", { name: "Done", exact: true })).toBeInViewport()
   await expect(page.getByText("Cloud sync not started", { exact: true })).toBeVisible()
-  await expect(page.getByText("Setting up local tools", { exact: true })).toBeVisible()
+  await expect(page.getByText("Ready to continue", { exact: true })).toBeVisible()
   await expect(page.locator(".cloud-ready-questions li")).toHaveCount(2)
   await expect(page.locator(".cloud-ready-questions li").first()).toHaveCSS(
     "animation-name",
@@ -300,11 +300,10 @@ test("Cloud Dev walkthrough signs in and syncs simulated folders", async ({ page
   await page.getByRole("button", { name: "Start syncing", exact: true }).click()
   await expect(page.getByRole("heading", { name: "Syncing your sessions" })).toBeVisible()
   await expect(page.getByText("Syncing to Personal", { exact: true })).toBeVisible()
-  await expect(page.getByText("Local tools ready", { exact: true })).toBeVisible()
-  await expect(page.getByText("CLI installed", { exact: true })).toBeVisible()
-  await expect(page.getByText("Skill installed", { exact: true })).toBeVisible()
+  await expect(page.getByText("CLI installed", { exact: true })).toBeInViewport({ ratio: 1 })
+  await expect(page.getByText("Skill installed", { exact: true })).toBeInViewport({ ratio: 1 })
   await expect(page.locator(".cloud-sync-dot.is-syncing")).toHaveCount(0)
-  await expect(page.locator(".cloud-agent-tick")).toHaveCount(1)
+  await expect(page.locator("svg.lucide-check.cloud-agent-tick")).toBeInViewport({ ratio: 1 })
   await page.getByRole("button", { name: "Done", exact: true }).click()
   await expect(page.locator("body")).toHaveAttribute("data-completed", "true")
 })
@@ -323,7 +322,8 @@ test("prototype completion indicators pulse only for active sync", async ({ page
     await page.emulateMedia({ reducedMotion: "reduce" })
     await expect(dot).toHaveCSS("animation-name", "none")
     await openCloud(page, "dev-complete-pending", theme)
-    await expect(page.locator(".cloud-agent-tick")).toHaveCount(0)
+    await expect(page.getByText("Ready to continue", { exact: true })).toBeInViewport()
+    await expect(page.locator("svg.lucide-check.cloud-agent-tick")).toBeInViewport()
     await expect(page.locator(".cloud-sync-dot.is-syncing")).toHaveCount(0)
   }
 })
@@ -1480,40 +1480,62 @@ for (const theme of ["light", "dark"] as const) {
   }) => {
     await openCloud(page, "tools-live", theme)
     await page.setViewportSize({ width: 640, height: 620 })
-    for (const [phase, title] of [
-      ["pending", "Setting up local tools"],
-      ["ready", "Local tools ready"],
-      ["failed", "Local tools setup failed"],
+    const tick = page.locator("svg.lucide-check.cloud-agent-tick")
+    const green = await page.evaluate(() => {
+      const sample = document.createElement("span")
+      sample.style.color = "var(--color-system-green)"
+      document.body.append(sample)
+      const color = getComputedStyle(sample).color
+      sample.remove()
+      return color
+    })
+    const done = page.getByRole("button", { name: "Done", exact: true })
+    const settings = page.getByRole("button", { name: "Open CLI settings", exact: true })
+    for (const [outcome, title, detail] of [
+      ["pending", "Ready to continue", "You can check the CLI later in Settings."],
+      ["installed", "CLI installed", "Antiburn manages updates."],
+      ["ready", "CLI installed", "Skill installed"],
+      ["failed", "CLI needs repair", "Open CLI settings and choose Repair."],
+      [
+        "test-failed",
+        "CLI installed",
+        "CLI test failed. Open CLI settings, expand Technical details, then choose Repair.",
+      ],
     ] as const) {
-      await page.evaluate((phase) => {
-        window.dispatchEvent(new Event(`fixture:local-tools-${phase}`))
-      }, phase)
+      await page.evaluate((outcome) => {
+        window.dispatchEvent(new Event(`fixture:local-tools-${outcome}`))
+      }, outcome)
       await expect(page.getByText(title, { exact: true })).toBeInViewport({ ratio: 1 })
-      await expect(page.getByRole("button", { name: "Done", exact: true })).toBeInViewport({
-        ratio: 1,
-      })
+      await expect(page.getByText(detail, { exact: true })).toBeInViewport({ ratio: 1 })
+      await expect(done).toBeInViewport({ ratio: 1 })
+      await expect(done).toBeEnabled()
       await expect(page.getByRole("button", { name: "Refresh folders" })).toHaveCount(0)
       await expect(page.getByText("Local integration is active", { exact: true })).toHaveCount(
         0,
       )
       await expect(page.getByText("Local agent ready", { exact: true })).toHaveCount(0)
-      if (phase === "ready") {
-        for (const status of [
-          "CLI installed",
-          "Skill installed",
-          "Terminal command ready: antiburn-dev",
-        ]) {
-          await expect(page.getByText(status, { exact: true })).toBeInViewport({ ratio: 1 })
-        }
-      }
-      if (phase === "failed")
+      if (outcome === "failed") {
+        await expect(tick).toHaveCount(0)
         await expect(
-          page.getByText("CLI installed but could not start. Try Repair in Settings → CLI.", {
-            exact: true,
-          }),
-        ).toBeInViewport({ ratio: 1 })
-      await capture(page, `${theme}-local-tools-${phase}`)
+          page.locator(".cloud-outcomes svg.lucide-circle-alert.text-system-red-text"),
+        ).toBeInViewport()
+      } else {
+        await expect(tick).toBeInViewport({ ratio: 1 })
+        await expect(tick).toHaveCSS("color", green)
+      }
+      if (outcome === "failed" || outcome === "test-failed")
+        await expect(settings).toBeInViewport({ ratio: 1 })
+      await capture(page, `${theme}-local-tools-${outcome}`)
     }
+    await page.keyboard.press("Tab")
+    await expect(settings).toBeFocused()
+    await expect(page.locator("body")).not.toHaveAttribute("data-opened-settings-pane", "cli")
+    await page.keyboard.press("Enter")
+    await expect(page.locator("body")).toHaveAttribute("data-opened-settings-pane", "cli")
+    await page.keyboard.press("Tab")
+    await expect(done).toBeFocused()
+    await page.keyboard.press("Enter")
+    await expect(page.locator("body")).toHaveAttribute("data-completed", "true")
   })
 
   test(`incomplete empty discovery stays neutral with pinned actions in ${theme}`, async ({

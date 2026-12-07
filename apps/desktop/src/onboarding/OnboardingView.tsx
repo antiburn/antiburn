@@ -3,6 +3,7 @@ import { CloudOnboarding } from "./CloudOnboarding"
 import { CloudSession } from "./CloudSession"
 import appIcon from "../assets/app-icon.png"
 import { renderAgentIcon } from "../lib/agentIcon"
+import { openSettingsWindow } from "../lib/ipc"
 import "./onboarding.css"
 
 type OnboardingStep =
@@ -338,6 +339,7 @@ export function OnboardingView({
         session={cloudSession}
         onBack={() => onStepChange("cloud")}
         onComplete={onComplete}
+        onOpenSettings={openSettingsWindow}
         busy={busy}
         error={error}
         visible={visible}

@@ -73,7 +73,7 @@ beforeEach(() => {
 })
 
 async function ready() {
-  const rendered = render(<CliSection />)
+  const rendered = render(<CliSection showDebugSkill />)
   await screen.findByText("CLI installed")
   return rendered
 }
@@ -92,6 +92,14 @@ function repairButton() {
 }
 
 describe("CLI Settings", () => {
+  it("skips the debug skill check in release builds", async () => {
+    render(<CliSection />)
+    expect(await screen.findByText("CLI installed")).toBeVisible()
+    expect(desktopLocalTools.read).not.toHaveBeenCalled()
+    expect(desktopLocalTools.watch).not.toHaveBeenCalled()
+    expect(screen.queryByText(/debug skill/i)).not.toBeInTheDocument()
+  })
+
   it("shows loading with Test disabled until inspection completes", async () => {
     let finish: ((value: CliInstallState) => void) | undefined
     vi.mocked(getCliInstallState).mockImplementation(
@@ -539,6 +547,21 @@ describe("CLI Settings", () => {
     expect(screen.queryByText("Checking debug skill…")).not.toBeInTheDocument()
   })
 
+  it("shows the installed CLI without a skill warning when only the runtime was checked", async () => {
+    await ready()
+    act(() =>
+      publishTools?.({
+        ...tools,
+        phase: "installed",
+        cliTested: false,
+        skillInstalled: false,
+        terminal: null,
+      }),
+    )
+    expect(screen.getByText("CLI installed")).toBeVisible()
+    expect(screen.queryByText(/debug skill/i)).not.toBeInTheDocument()
+  })
+
   it.each([
     { revision: 8, expected: "Debug skill installed" },
     { revision: 10, expected: "Checking debug skill…" },
@@ -594,7 +617,7 @@ describe("CLI Settings", () => {
     )
 
     await act(async () => {
-      render(<CliSection />)
+      render(<CliSection showDebugSkill />)
     })
 
     expect(desktopLocalTools.read).toHaveBeenCalledOnce()

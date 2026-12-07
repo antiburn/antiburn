@@ -287,6 +287,80 @@ fn successful_startup_and_repair_reconcile_the_skill_under_the_runtime_lock() {
 }
 
 #[test]
+#[ignore = "Build a release distribution with a staged CLI payload first"]
+fn packaged_release_cli_status_survives_a_skill_conflict_and_detects_removal() -> anyhow::Result<()>
+{
+    use crate::local_tools::{
+        Phase, inspect_runtime,
+        state::{Observation, State},
+    };
+    use anyhow::Context;
+
+    assert!(automatic_installation(
+        cfg!(feature = "distribution"),
+        cfg!(debug_assertions),
+        RELEASE_IDENTIFIER
+    ));
+    let f = Fixture::new();
+    let cli = antiburn_cli_runtime::Installation {
+        root: f.data.join("cli"),
+        terminal: f.home.join(".local/bin/antiburn-cli"),
+        payload: Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("cli-payload")),
+        target: antiburn_cli_runtime::TARGET.into(),
+    };
+    let sealed = option_env!("ANTIBURN_CLI_PAYLOAD_SHA256")
+        .context("Map the release CLI payload into the Desktop build")?;
+    let mut state = State::new();
+    assert_eq!(state.begin_staging().phase, Phase::Pending);
+    let (lock, runtime) = cli.reconcile_for_binding(true, Some(sealed)).unwrap();
+    state.observe(None, Observation::Installed(runtime.sha256.clone()));
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(f.skill().parent().unwrap())
+        .unwrap();
+    fs::write(f.skill(), b"Existing skill").unwrap();
+    assert_eq!(
+        reconcile_bound(&f.data, &f.home, &runtime),
+        Err(Reason::OwnershipConflict)
+    );
+    drop(lock);
+    let (installed, worker) = state.finish_staging(false);
+    assert!(worker.is_none());
+    assert_eq!(installed.phase, Phase::Installed);
+    assert!(installed.cli_installed && !installed.cli_tested && !installed.skill_installed);
+
+    let mut cache = antiburn_cli_runtime::RuntimeDigestCache::default();
+    let mut read = |state: &mut State| {
+        let snapshot = state.snapshot();
+        let observation = inspect_runtime(&snapshot, cli.resolve_cached(&mut cache), |_| {
+            panic!("Release status must not inspect the debug skill")
+        });
+        state.observe(Some(snapshot.status.revision), observation).0
+    };
+    let (lock, _) = cli.runtime_for_test().unwrap();
+    assert_eq!(read(&mut state), installed);
+    drop(lock);
+
+    // A failed upgrade keeps the previous runtime. A late subscriber can verify it from disk.
+    assert!(
+        cli.reconcile_for_binding(false, Some(&"0".repeat(64)))
+            .is_err()
+    );
+    let mut late = State::new();
+    let current = read(&mut late);
+    assert_eq!(current.phase, Phase::Installed);
+    fs::remove_file(&runtime.executable).unwrap();
+    let missing = read(&mut late);
+    assert!(missing.revision > current.revision);
+    assert_eq!(missing.phase, Phase::Failed);
+    assert_eq!(missing.reason, Some(Reason::CliUnavailable));
+    assert!(!missing.cli_installed && !runtime.executable.exists());
+    assert_eq!(fs::read(f.skill()).unwrap(), b"Existing skill");
+    Ok(())
+}
+
+#[test]
 fn a_conflict_in_either_location_does_not_block_the_other_skill() {
     for claude_conflict in [true, false] {
         let f = Fixture::new();
