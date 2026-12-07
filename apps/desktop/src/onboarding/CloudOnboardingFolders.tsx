@@ -153,7 +153,7 @@ export function CloudProjectFolderSummary({
       {group.discoveryMissing || destinationStatus ? null : showCountTooltips ? (
         <Tooltip
           label={
-            group.sessionCount == null
+            syncFound === undefined && group.sessionCount == null
               ? "Antiburn could not determine the session count for this folder."
               : "Sessions Antiburn found for this project."
           }
@@ -348,6 +348,7 @@ function cloudFolderDestinationLabel({ kind, name }: CloudWorkspace) {
   return name.trim().toLowerCase() === "personal" ? `${name} (Team)` : name
 }
 
+/** Render a folder and connect its displayed counts to the row controls. */
 export function SessionFolderIdentity({
   group,
   homeDirectory,
@@ -355,6 +356,7 @@ export function SessionFolderIdentity({
   workspaces,
   autoSelected = false,
   stackPath = false,
+  syncFound,
   compact = false,
   showCountTooltips = false,
   onOpenFolder,
@@ -366,6 +368,8 @@ export function SessionFolderIdentity({
   workspaces?: readonly CloudWorkspace[] | undefined
   autoSelected?: boolean
   stackPath?: boolean
+  /** A verified scan count, when the caller has one for this row. */
+  syncFound?: number | undefined
   compact?: boolean
   showCountTooltips?: boolean
   onOpenFolder?: (() => Promise<void>) | undefined
@@ -432,6 +436,7 @@ export function SessionFolderIdentity({
           group={group}
           homeDirectory={homeDirectory}
           stackPath={stackPath}
+          syncFound={syncFound}
           compact={compact}
           showCountTooltips={showCountTooltips}
           onOpenFolder={onOpenFolder}

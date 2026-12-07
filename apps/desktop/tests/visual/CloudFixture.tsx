@@ -504,8 +504,12 @@ export function cloudFixture(name: string, refreshFolders?: () => void): CloudPo
           delete ongoing.uploadTransfer
           listener(ongoingStatus())
         }
-        const failTransfer = () => {
-          ongoing = { ...ongoing, status: "offline", queuedCount: 1 }
+        const failTransfer = (event: Event) => {
+          const status =
+            event instanceof CustomEvent && event.detail === "upload_unavailable"
+              ? "upload_unavailable"
+              : "offline"
+          ongoing = { ...ongoing, status, queuedCount: 1 }
           listener(ongoingStatus())
         }
         const transferEvent = "cloud-fixture:update-transfer"

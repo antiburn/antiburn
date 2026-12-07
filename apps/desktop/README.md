@@ -156,9 +156,9 @@ Settings provides explicit provider-source access when a supported source is mis
 
 **Start syncing** does not wait for capture or upload to finish. **Done** remains
 available, and closing onboarding does not pause the saved background policy.
-In Settings → Sessions, **Upload sessions to Personal** pauses only Personal
-uploads. Turn off a team folder in its workspace controls to stop new work for
-that folder. **Retry saved uploads** retries work under its original bindings.
+In Settings → Sessions, **Upload sessions to Antiburn Cloud** pauses all
+destinations on this device. Turn off a folder to stop new work for that folder.
+**Retry saved uploads** retries work under its original bindings.
 Pausing, signing out, or changing accounts does not retarget saved capture bytes.
 Automatic spool release requires verified integrity acceptance, not a successful
 transfer or progress count. Interrupted captures need recovery rather than

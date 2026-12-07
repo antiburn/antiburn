@@ -11,6 +11,7 @@ import { ToggleSwitch } from "../../../../components/ui/ToggleSwitch"
 import {
   cloudDisplayPath,
   cloudFolderLocalOnlyReason,
+  type CloudOngoingStatus,
   type CloudProjectGroup,
   type CloudWorkspace,
 } from "../../../../lib/cloud"
@@ -23,11 +24,18 @@ import {
 } from "../../../../onboarding/CloudSession"
 import {
   CloudFolderSyncControl,
+  folderSessionsFoundLabel,
   SessionFolderIdentity,
   teamUploadPrivacyNotice,
 } from "../../../../onboarding/CloudOnboardingFolders"
 import { cloudCaptureUnsupported } from "../../../../onboarding/cloudProjectScope"
 import { changeFolderWithFocus } from "../../../../onboarding/cloudFolderFocus"
+import {
+  folderSyncFoundCount,
+  matchesSavedFolderRule,
+  savedFolderSyncFoundCount,
+  workspaceProgressPolicies,
+} from "../../../settings/CloudDestinationSyncStatus"
 import { SettingsSectionGroup, SettingsToggleRow } from "../../../settings/SettingsSearchRows"
 import type { SourcesSession, SourcesSnapshot } from "./SourcesSession"
 
@@ -193,6 +201,7 @@ function AccountSessionFolders({
       ? connection
       : undefined
   const projects = personal ? value?.projects : undefined
+  const { folderPolicies } = workspaceProgressPolicies(value)
   const workspaces: readonly CloudWorkspace[] = personal
     ? (projects?.workspaces ?? [personal])
     : []
@@ -258,18 +267,32 @@ function AccountSessionFolders({
       return [group.id, destinations.length === 1 ? destinations[0] : undefined]
     }),
   )
+  // Keep the exact stop control if a discovered row cannot remove this saved rule.
+  const managesSavedPolicy = (group: CloudProjectGroup, policy: CloudOngoingStatus) =>
+    !!value?.ongoing &&
+    !cloudUploadStatusUnknown(value.ongoing) &&
+    !!group.confirmation &&
+    !group.discoveryStale &&
+    group.groupingComplete !== false &&
+    policy.accountId === value.cloud.identity?.id &&
+    policy.destinationId === mergedDestinations.get(group.id) &&
+    policy.consentVersion === "desktop-project-sync-v1" &&
+    !!policy.policyRevision
   const unmatchedSaved = policies
-    .flatMap(([destination, policy]) =>
-      (policy?.savedFolders ?? []).flatMap((saved) => {
-        const merged = rows.some(
-          ({ group, discovered }) =>
-            discovered &&
-            mergedDestinations.get(group.id) === destination &&
-            (group.path === saved.path || group.memberPaths.includes(saved.path)),
-        )
-        return merged ? [] : [{ ...saved, destination, revision: policy?.policyRevision }]
-      }),
-    )
+    .flatMap(([destination, policy]) => {
+      if (!policy?.savedFolders) return []
+      return policy.savedFolders.flatMap((saved) => {
+        const merged =
+          policy.destinationId === destination &&
+          rows.some(
+            ({ group, discovered }) =>
+              discovered &&
+              managesSavedPolicy(group, policy) &&
+              matchesSavedFolderRule(group, policy, saved),
+          )
+        return merged ? [] : [{ ...saved, destination, revision: policy.policyRevision }]
+      })
+    })
     .sort((a, b) => a.path.localeCompare(b.path) || a.destination.localeCompare(b.destination))
   const exactByPath = new Map<string, typeof unmatchedSaved>()
   for (const saved of unmatchedSaved) {
@@ -461,6 +484,12 @@ function AccountSessionFolders({
             const savedTarget = discovered
               ? mergedDestinations.get(group.id)
               : exactSaved?.destination
+            const countPolicy = savedTarget ? folderPolicies.get(savedTarget) : undefined
+            const syncFound = exactSaved
+              ? savedFolderSyncFoundCount(exactSaved.groupId, countPolicy)
+              : countPolicy && managesSavedPolicy(group, countPolicy)
+                ? folderSyncFoundCount(group, countPolicy)
+                : undefined
             const action = actions.get(key)
             const saving = action?.phase === "saving"
             const confirming = action?.phase === "confirming"
@@ -515,6 +544,7 @@ function AccountSessionFolders({
                     descriptionId={descriptionId}
                     homeDirectory={value?.homeDirectory}
                     workspaces={workspaces}
+                    syncFound={syncFound}
                     compact
                     showCountTooltips
                   />
@@ -711,6 +741,10 @@ function AccountSessionFolders({
           {remaining.map(({ groupId, path, destination, revision }) => {
             const key = savedFolderKey(destination, groupId)
             const action = actions.get(key)
+            const syncFound = savedFolderSyncFoundCount(
+              groupId,
+              folderPolicies.get(destination),
+            )
             return (
               <li key={key} data-cloud-folder={key} className={rowClass}>
                 <div className={identityClass}>
@@ -726,6 +760,11 @@ function AccountSessionFolders({
                         ? "Stopping sync…"
                         : `Saved sync · ${nameFor(destination)}`}
                     </div>
+                    {syncFound !== undefined && (
+                      <p className="type-footnote text-label-secondary">
+                        {folderSessionsFoundLabel(syncFound)}
+                      </p>
+                    )}
                   </div>
                 </div>
                 <PushButton

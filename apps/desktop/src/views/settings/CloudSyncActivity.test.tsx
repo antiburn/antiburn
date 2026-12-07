@@ -75,6 +75,54 @@ describe("currentUploadProgressMessage", () => {
     ).toBe("Syncing 4 of 4 sessions found")
   })
 
+  it.each([null, 0])(
+    "leaves room for a status when the scan has no counts or bytes sent",
+    (total) => {
+      expect(
+        currentUploadProgressMessage([
+          {
+            ...background,
+            backgroundProgress: {
+              uploaded: 0,
+              total,
+              transfer: { sentBytes: 0, totalBytes: total },
+            },
+          },
+        ]),
+      ).toBeNull()
+    },
+  )
+
+  it("shows a measured zero-byte total beside a session count", () => {
+    expect(
+      currentUploadProgressMessage([
+        {
+          ...background,
+          backgroundProgress: {
+            uploaded: 4,
+            total: 4,
+            transfer: { sentBytes: 0, totalBytes: 0 },
+          },
+        },
+      ]),
+    ).toBe("Syncing 4 of 4 sessions (0 B to transfer)")
+  })
+
+  it("shows confirmed bytes before the scan has a session count", () => {
+    expect(
+      currentUploadProgressMessage([
+        {
+          ...background,
+          backgroundProgress: {
+            uploaded: 0,
+            total: null,
+            transfer: { sentBytes: 12_000_000, totalBytes: null },
+          },
+        },
+      ]),
+    ).toBe("Syncing (12 MB transferred)")
+  })
+
   it("does not show a previous full scan as progress during saved-upload recovery", () => {
     expect(
       currentUploadProgressMessage([
@@ -121,7 +169,7 @@ describe("uploadProgressMessage", () => {
       uploadProgressMessage([
         ongoingStatus({ uploadProgress: { ...progress, total: null, found: 5 } }),
       ]),
-    ).toBe("1 session uploaded • 5 sessions found • 12 MB of 85 MB transferred")
+    ).toBe("1 session uploaded • 5 sessions found • 12 MB transferred")
   })
 
   it("keeps an observed zero acceptance count when the session total is unknown", () => {
@@ -129,7 +177,7 @@ describe("uploadProgressMessage", () => {
       uploadProgressMessage([
         ongoingStatus({ uploadProgress: { ...progress, uploaded: 0, total: null } }),
       ]),
-    ).toBe("0 sessions uploaded • 12 MB of 85 MB transferred")
+    ).toBe("0 sessions uploaded • 12 MB transferred")
   })
 
   it("does not replace an unknown byte total with zero", () => {
@@ -193,7 +241,7 @@ describe("uploadProgressMessage", () => {
           },
         }),
       ]),
-    ).toBe("No sessions to upload")
+    ).toBe("No sessions to upload • 0 B to transfer")
   })
 
   it("shows zero sent bytes when cumulative transfer proves no bytes were sent", () => {
@@ -222,7 +270,7 @@ describe("uploadProgressMessage", () => {
     ).toBe("1 of 5 sessions uploaded • 0 B transferred")
   })
 
-  it("omits zero-byte transfer work for sessions with matching acceptance receipts", () => {
+  it("shows zero-byte transfer work for sessions with matching acceptance receipts", () => {
     expect(
       uploadProgressMessage([
         ongoingStatus({
@@ -233,7 +281,7 @@ describe("uploadProgressMessage", () => {
           },
         }),
       ]),
-    ).toBe("5 of 5 sessions uploaded")
+    ).toBe("5 of 5 sessions uploaded • 0 B to transfer")
   })
 
   it("does not use completed byte transfer to claim session acceptance", () => {
@@ -330,9 +378,7 @@ describe("uploadProgressMessage", () => {
           uploadProgress: { ...progress, scanIncomplete: true, found: 5 },
         }),
       ]),
-    ).toBe(
-      "2 session uploads complete • 10 session uploads found • 24 MB of 170 MB transferred",
-    )
+    ).toBe("2 session uploads complete • 10 session uploads found • 24 MB transferred")
   })
 
   it("omits partial combined counts and bytes if a workspace has no progress", () => {
@@ -456,36 +502,57 @@ describe("uploadProgressMessage", () => {
 })
 
 describe("CloudSyncActivity", () => {
-  it("keeps one live region and text node through progress, recovery, and errors", () => {
+  it("keeps the visible status and live announcement mounted through progress and errors", () => {
     const initialMessage = "Starting sync"
-    const { rerender } = render(<CloudSyncActivity message={initialMessage} active />)
+    const { container, rerender } = render(
+      <CloudSyncActivity message={initialMessage} announcement={initialMessage} active />,
+    )
     const status = screen.getByRole("status")
     const messageElement = screen.getByTitle(initialMessage)
     const textNode = messageElement.firstChild
+    const liveRegion = container.querySelector('[aria-live="polite"]')
 
     expect(status).toBeVisible()
+    expect(status).toHaveAttribute("aria-live", "off")
     expect(status.textContent).toBe(initialMessage)
     expect(status).toContainElement(messageElement)
     expect(textNode?.nodeType).toBe(Node.TEXT_NODE)
     expect(status.querySelector('[aria-hidden="true"]')).not.toBeNull()
 
-    for (const { message, active } of [
+    for (const { message, announcement, active } of [
       {
         message:
           "2 of 5 sessions uploaded • 24 MB of 85 MB transferred • Checking saved uploads",
+        announcement: "Syncing sessions",
         active: true,
       },
-      { message: "Recovering saved uploads…", active: true },
-      { message: "Could not upload sessions. Try again.", active: false },
-      { message: "5 of 5 sessions uploaded • 85 MB of 85 MB transferred", active: false },
+      {
+        message: "Recovering saved uploads…",
+        announcement: "Syncing sessions",
+        active: true,
+      },
+      {
+        message: "Could not upload sessions. Try again.",
+        announcement: "Cloud offline",
+        active: false,
+      },
+      {
+        message: "5 of 5 sessions uploaded • 85 MB of 85 MB transferred",
+        announcement: "Folder sync is idle",
+        active: false,
+      },
     ]) {
-      rerender(<CloudSyncActivity message={message} active={active} />)
+      rerender(
+        <CloudSyncActivity message={message} announcement={announcement} active={active} />,
+      )
 
       expect(screen.getAllByRole("status")).toHaveLength(1)
       expect(screen.getByRole("status")).toBe(status)
       expect(status.textContent).toBe(message)
       expect(screen.getByTitle(message)).toBe(messageElement)
       expect(messageElement.firstChild).toBe(textNode)
+      expect(container.querySelector('[aria-live="polite"]')).toBe(liveRegion)
+      expect(liveRegion).toHaveTextContent(announcement)
     }
 
     expect(status.querySelector('[aria-hidden="true"]')).toBeNull()
@@ -494,7 +561,7 @@ describe("CloudSyncActivity", () => {
   it("allows the complete progress message to wrap instead of truncating it", () => {
     const message =
       "123 of 456 session uploads complete • 12 MB of 85 MB transferred • Checking saved uploads"
-    render(<CloudSyncActivity message={message} active />)
+    render(<CloudSyncActivity message={message} announcement="Checking folders" active />)
 
     const status = screen.getByRole("status")
     const messageElement = screen.getByTitle(message)

@@ -258,6 +258,16 @@ test("real Settings keeps the folder picker and scan switch during discovery and
   await expect(notesPicker).toHaveValue("")
   await expect(checking).toHaveCount(0)
   expect(await position()).toEqual(beforeRefresh)
+  const progress = page.getByRole("region", { name: "Personal upload progress" })
+  await expect(progress).toContainText("1 of 2 sessions accepted")
+  await expect(progress).toContainText("Compressed transfer: Unknown")
+  await expect(progress).not.toHaveAttribute("aria-live")
+  const foldersBottom = await section.evaluate(
+    (element) => element.getBoundingClientRect().bottom,
+  )
+  expect(
+    await progress.evaluate((element) => element.getBoundingClientRect().top),
+  ).toBeGreaterThanOrEqual(foldersBottom)
   await expect(section.getByText("Obsolete")).toHaveCount(0)
   await reply(page, null)
   await expect(row.getByText("Sync unavailable", { exact: true })).toBeVisible()
