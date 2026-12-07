@@ -896,8 +896,10 @@ In Cloud-enabled release and debug builds, completion reads `get_local_tools_sta
 and observes `local-tools:changed`. Both report the
 [CLI installation status](../cli-installation.md#onboarding-status).
 Onboarding tries to attach the listener first. It still reads the status if it
-cannot attach the listener. It ignores older revisions and late replies after
-the observer closes. A read error does not replace a confirmed result.
+cannot attach the listener. Without a listener, onboarding checks the CLI
+again when the user returns to the completion window. It ignores older
+revisions and late replies after the observer closes. A read error does not
+replace a confirmed result.
 
 A green **CLI installed** means Desktop verified the installed executable.
 A separate skill conflict or terminal PATH issue does not remove that check.

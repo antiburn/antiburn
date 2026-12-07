@@ -14,6 +14,7 @@ it("keeps automatic folder sessions out of tool observation, including after an 
     await session.load()
     expect(session.getSnapshot().screen).toBe("complete")
     expect(session.getSnapshot().projects?.loaded).toBe(true)
+    window.dispatchEvent(new Event("focus"))
     expect(port.localTools.watch).not.toHaveBeenCalled()
     expect(port.localTools.read).not.toHaveBeenCalled()
   } finally {
@@ -367,6 +368,116 @@ it("rechecks an unreadable status on completion with the existing listener", asy
     expect(port.localTools.read).toHaveBeenCalledTimes(2)
     expect(port.read).toHaveBeenCalledOnce()
     expect(ongoing.groups).toHaveBeenCalledOnce()
+  } finally {
+    stop()
+  }
+})
+
+it("reads a CLI repair on completion focus when it could not attach a listener", async () => {
+  const { port, ongoing, emit, emitLocalTools } = cloudProjectFixture()
+  const missing = { ...localToolsStatus("failed", 1), reason: "cli_unavailable" }
+  const installed = localToolsStatus("installed", 2)
+  emit({ draft: { screen: "complete", folders: [] } })
+  emitLocalTools(missing)
+  const watchError = new Error("Synthetic event failure")
+  vi.mocked(port.localTools.watch)
+    .mockRejectedValueOnce(watchError)
+    .mockRejectedValueOnce(watchError)
+  let finishEarlierRead!: (status: LocalToolsStatus) => void
+  const beforeRepair = new Promise<LocalToolsStatus>((resolve) => {
+    finishEarlierRead = resolve
+  })
+  vi.mocked(port.localTools.read)
+    .mockResolvedValueOnce(missing)
+    .mockReturnValueOnce(beforeRepair)
+  ongoing.groups.mockResolvedValue({
+    groups: [],
+    sourceRoots: [],
+    nextCursor: null,
+    partial: false,
+  })
+  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() => {
+      expect(port.localTools.read).toHaveBeenCalledTimes(2)
+      expect(session.getSnapshot().projects?.loaded).toBe(true)
+    })
+    emitLocalTools(installed)
+    expect(session.getSnapshot().localTools).toBe(missing)
+    window.dispatchEvent(new Event("focus"))
+    window.dispatchEvent(new Event("focus"))
+    await vi.waitFor(() => expect(session.getSnapshot().localTools).toBe(installed))
+    finishEarlierRead(missing)
+    await beforeRepair
+    window.dispatchEvent(new Event("focus"))
+    expect(session.getSnapshot().localTools).toBe(installed)
+    expect(port.localTools.watch).toHaveBeenCalledTimes(3)
+    expect(port.localTools.read).toHaveBeenCalledTimes(3)
+    expect(port.read).toHaveBeenCalledOnce()
+    expect(ongoing.groups).toHaveBeenCalledOnce()
+  } finally {
+    stop()
+  }
+})
+
+it("rechecks on completion when only a read before listener registration succeeded", async () => {
+  const { port, emit } = cloudProjectFixture()
+  const missing = { ...localToolsStatus("failed", 1), reason: "cli_unavailable" }
+  const installed = localToolsStatus("installed", 2)
+  vi.mocked(port.localTools.watch).mockRejectedValueOnce(new Error("Synthetic event failure"))
+  vi.mocked(port.localTools.read)
+    .mockResolvedValueOnce(missing)
+    .mockRejectedValueOnce(new Error("Synthetic read failure"))
+    .mockResolvedValueOnce(installed)
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() => expect(session.getSnapshot().localTools).toBe(missing))
+    await session.load()
+    expect(port.localTools.watch).toHaveBeenCalledTimes(2)
+    expect(port.localTools.read).toHaveBeenCalledTimes(2)
+    expect(session.getSnapshot().localTools).toBe(missing)
+    emit({ draft: { screen: "complete", folders: [] } })
+    await vi.waitFor(() => expect(session.getSnapshot().localTools).toBe(installed))
+    expect(port.localTools.read).toHaveBeenCalledTimes(3)
+    expect(port.localTools.watch).toHaveBeenCalledTimes(2)
+  } finally {
+    stop()
+  }
+})
+
+it("keeps the completion retry when an earlier read returns after the listener attaches", async () => {
+  const { port, emit } = cloudProjectFixture()
+  vi.mocked(port.localTools.watch).mockRejectedValueOnce(new Error("Synthetic event failure"))
+  const missing = { ...localToolsStatus("failed", 1), reason: "cli_unavailable" }
+  const installed = localToolsStatus("installed", 2)
+  let finishEarlierRead!: (status: LocalToolsStatus) => void
+  let failListenerRead!: () => void
+  vi.mocked(port.localTools.read)
+    .mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishEarlierRead = resolve
+      }),
+    )
+    .mockReturnValueOnce(
+      new Promise((_, reject) => {
+        failListenerRead = () => reject(new Error("Synthetic read failure"))
+      }),
+    )
+    .mockResolvedValueOnce(installed)
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.waitFor(() => expect(port.localTools.read).toHaveBeenCalledOnce())
+    emit({ draft: { screen: "complete", folders: [] } })
+    await vi.waitFor(() => expect(port.localTools.read).toHaveBeenCalledTimes(2))
+    finishEarlierRead(missing)
+    await vi.waitFor(() => expect(session.getSnapshot().localTools).toBe(missing))
+    failListenerRead()
+    await vi.waitFor(() => expect(session.getSnapshot().localTools).toBe(installed))
+    expect(port.localTools.read).toHaveBeenCalledTimes(3)
+    expect(port.localTools.watch).toHaveBeenCalledTimes(2)
   } finally {
     stop()
   }
