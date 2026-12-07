@@ -27,7 +27,13 @@ import {
 interface FolderMoveSession {
   getPort: () => CloudOngoingPort | undefined
   getSnapshot: () => CloudViewSnapshot
-  getDiscovery: () => { pages: ProjectPages | undefined; choices: CloudProjectChoices }
+  /** Saved choices, plus staged choices and their targets that are not saved yet. */
+  getDiscovery: () => {
+    pages: ProjectPages | undefined
+    choices: CloudProjectChoices
+    staged: CloudProjectChoices
+    targets: Readonly<Record<string, string>>
+  }
   canStart: (context: CloudViewSnapshot) => boolean
   scope: () => FolderMoveScope & { generation: number }
   setInFlight: (busy: boolean) => void
@@ -277,7 +283,14 @@ export function createFolderMove(session: FolderMoveSession) {
                     : {}),
                   [id]: true,
                 },
-                { choices: targetPolicy?.projectChoices },
+                {
+                  choices: targetPolicy?.projectChoices,
+                  staged: {
+                    choices: getDiscovery().staged,
+                    destinationFor: (groupId) =>
+                      getDiscovery().targets[groupId] ?? anchor.destinationId,
+                  },
+                },
               ),
               moveFrom,
             })

@@ -9,18 +9,24 @@ it("keeps the saved choices of the destination when a save replaces the map", ()
     [],
     [],
     { website: true },
-    { choices: { studio: true, docs: false }, targets: {} },
+    { choices: { studio: true, docs: false } },
   )
   expect(consent.projectChoices).toEqual({ studio: true, docs: false, website: true })
 })
 
-it("drops a saved opt-in that the draft sends to another destination", () => {
+it.each([
+  ["sends to the default destination", true],
+  ["turns off", false],
+])("drops a saved opt-in that a staged choice %s", (_, selected) => {
   const consent = projectSyncConsent(
     target,
     [],
     [],
     { website: true },
-    { choices: { studio: true, docs: false }, targets: { studio: "personal" } },
+    {
+      choices: { studio: true, docs: false },
+      staged: { choices: { studio: selected }, destinationFor: () => "personal" },
+    },
   )
   expect(consent.projectChoices).toEqual({ docs: false, website: true })
 })

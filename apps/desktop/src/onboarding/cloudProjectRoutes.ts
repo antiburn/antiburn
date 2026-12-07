@@ -10,7 +10,7 @@ import type {
   CloudWorkspace,
   SyncResult,
 } from "../lib/cloud"
-import { cloudSavedChoices } from "../lib/cloud"
+import { cloudSavedChoices, type CloudStagedChoices } from "../lib/cloud"
 import type { ProjectPages } from "./cloudProjectPages"
 import {
   checkOnboardingFolderRoutes,
@@ -84,10 +84,10 @@ function isCurrentProjectFolderRoute(
   )
 }
 
-/** The saved choice map of the target destination and the draft destinations of groups. */
+/** The saved choice map of the target destination and the staged choices of the draft. */
 export interface SavedDestinationChoices {
   choices: CloudProjectChoices | undefined
-  targets?: Readonly<Record<string, string>>
+  staged?: CloudStagedChoices
 }
 
 /**
@@ -103,7 +103,7 @@ export function projectSyncConsent(
   saved: SavedDestinationChoices,
 ): CloudOngoingConsent {
   const projectChoices = {
-    ...cloudSavedChoices(saved.choices, target.destinationId, saved.targets),
+    ...cloudSavedChoices(saved.choices, target.destinationId, saved.staged),
     ...newChoices,
   }
   return {
@@ -305,7 +305,7 @@ export function createFolderRouteWriter(session: FolderRouteSession) {
                 pages?.sources ?? [],
                 selected,
                 { ...singleWorkspaceChoices, ...choices },
-                { choices: policy?.projectChoices, targets },
+                { choices: policy?.projectChoices, staged: { choices: draft, destinationFor } },
               ),
             )
             if (!current()) return

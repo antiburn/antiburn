@@ -161,21 +161,29 @@ export function cloudGroupHasDecision(
       (!!legacyId && Object.hasOwn(choice, legacyId) && choice[legacyId] === false),
   )
 }
+/** Staged choices that are not saved yet, and the destination each staged group goes to. */
+export interface CloudStagedChoices {
+  choices: CloudProjectChoices
+  destinationFor: (groupId: string) => string
+}
+
 /**
  * The saved choices of one destination to keep in its next save. A save replaces the whole
- * map, so the next map starts from these. Opt-outs always stay. An opt-in stays unless the
- * draft now sends the group to another destination.
+ * map, so the next map starts from these. Opt-outs always stay. An opt-in stays unless a
+ * staged choice turns the group off or sends it to another destination. A group without a
+ * staged choice keeps its saved opt-in, because staged targets hold only unsaved edits.
  */
 export function cloudSavedChoices(
   choices: CloudProjectChoices | undefined,
   destinationId: string,
-  targets?: Readonly<Record<string, string>>,
+  staged?: CloudStagedChoices,
 ): CloudProjectChoices {
   return Object.fromEntries(
     Object.entries(choices ?? {}).filter(([groupId, selected]) => {
-      if (!selected) return true
-      const target = cloudGroupTarget(targets, groupId)
-      return target === undefined || target === destinationId
+      if (!selected || !staged || !Object.hasOwn(staged.choices, groupId)) return true
+      return (
+        staged.choices[groupId] === true && staged.destinationFor(groupId) === destinationId
+      )
     }),
   )
 }

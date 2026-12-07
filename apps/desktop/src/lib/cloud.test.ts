@@ -297,16 +297,22 @@ it("counts a group as decided when any choice set records it", () => {
   expect(cloudGroupHasDecision({ id: "constructor" }, {})).toBe(false)
 })
 
-it("keeps saved choices unless the draft sends an opt-in elsewhere", () => {
-  const saved = { studio: true, website: false, docs: true }
+it("keeps saved choices unless a staged choice turns an opt-in off or sends it elsewhere", () => {
+  const saved = { studio: true, website: false, docs: true, notes: true, api: true }
+  const targets: Record<string, string> = { docs: "team" }
+  const staged = {
+    // Studio goes to the default destination, notes is turned off, and api has no staged
+    // choice, so only docs and api keep their saved opt-ins.
+    choices: { studio: true, docs: true, notes: false, website: true },
+    destinationFor: (id: string) => targets[id] ?? "personal",
+  }
   expect(cloudSavedChoices(saved, "team")).toEqual(saved)
-  expect(
-    cloudSavedChoices(saved, "team", { studio: "personal", website: "personal", docs: "team" }),
-  ).toEqual({
+  expect(cloudSavedChoices(saved, "team", staged)).toEqual({
     website: false,
     docs: true,
+    api: true,
   })
-  expect(cloudSavedChoices(undefined, "team")).toEqual({})
+  expect(cloudSavedChoices(undefined, "team", staged)).toEqual({})
 })
 
 it("freezes only current member paths and requires a new key for an external worktree", () => {

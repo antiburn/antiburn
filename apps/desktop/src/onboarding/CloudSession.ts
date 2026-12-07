@@ -709,6 +709,8 @@ export class CloudSession {
     getDiscovery: () => ({
       pages: this.projectDraft.pages,
       choices: this.projectDraft.confirmedChoices,
+      staged: this.projectDraft.choices,
+      targets: this.projectDraft.targets,
     }),
     canStart: (context) => !this.syncInFlight && this.isCurrentConfirmation(context),
     scope: () => ({ ...this.folderMoveScope, generation: this.active ? this.generation : -1 }),
@@ -1387,7 +1389,13 @@ export class CloudSession {
                 : {}),
               ...choices,
             },
-            { choices: this.projectPolicy(destinationId)?.projectChoices, targets },
+            {
+              choices: this.projectPolicy(destinationId)?.projectChoices,
+              staged: {
+                choices: draft,
+                destinationFor: (id) => targets[id] ?? binding.destinationId,
+              },
+            },
           ),
         )
         if (!stillBound()) return

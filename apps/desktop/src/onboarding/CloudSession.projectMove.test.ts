@@ -22,13 +22,18 @@ const policy = (destinationId: string, policyRevision: string, selected: boolean
   })
 
 /** Start a session with workspace and folder evidence from synthetic desktop responses. */
-async function savedProjectFixture(from = personal, targetExists = true) {
+async function savedProjectFixture(
+  from = personal,
+  targetExists = true,
+  personalStatus?: ReturnType<typeof ongoingStatus>,
+) {
   const fixture = cloudProjectFixture()
   const { port, ongoing } = fixture
   const savedPersonal =
-    from === personal || targetExists
+    personalStatus ??
+    (from === personal || targetExists
       ? policy(personal, "personal-before", from === personal)
-      : ongoingStatus()
+      : ongoingStatus())
   const savedTeam =
     from === team || targetExists ? policy(team, "team-before", from === team) : undefined
   ongoing.status.mockResolvedValue({
@@ -123,6 +128,31 @@ it("creates only the new workspace policy after removal", async () => {
     )
     expect(ongoing.setProject.mock.invocationCallOrder[0]).toBeLessThan(
       ongoing.enable.mock.invocationCallOrder[0]!,
+    )
+  } finally {
+    stop()
+  }
+})
+
+it("keeps the other saved choices of an older target policy after a move", async () => {
+  // Only Personal can hold an older saved policy: Team policies load only in the current format.
+  const olderPersonal = ongoingStatus({
+    policyRevision: "personal-older",
+    status: "ready",
+    projectChoices: { website: true, docs: false },
+  })
+  const { session, ongoing, stop } = await savedProjectFixture(team, false, olderPersonal)
+  try {
+    ongoing.setProject.mockResolvedValueOnce(policy(team, "removed", false))
+    ongoing.enable.mockResolvedValueOnce(policy(personal, "created", true))
+
+    await session.moveSavedProject(session.getSnapshot(), group.id, team, personal)
+
+    expect(ongoing.enable).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        destinationId: personal,
+        projectChoices: { website: true, docs: false, [group.id]: true },
+      }),
     )
   } finally {
     stop()
