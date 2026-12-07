@@ -1619,7 +1619,7 @@ Dedicated reader registration alone does not establish usable session analysis.
 
 ## Source Matrix
 
-The table lists all 35 `SourceFormat` names from
+The table lists all 36 `SourceFormat` names from
 `crates/antiburn-local/src/analysis/evidence.rs`, each exactly once.
 
 Parsed content in a row does not by itself authorize a live event. The

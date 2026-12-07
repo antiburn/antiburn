@@ -839,7 +839,7 @@ fences still invalidate stale work through the normal revision contract.
 
 ## Source Inventory
 
-The tables list all 35 `SourceFormat` keys. Known source shape and release
+The tables list all 36 `SourceFormat` keys. Known source shape and release
 version are separate facts. A version range is not always available; an accepted
 schema, header, or pinned producer commit with synthetic fixtures can establish
 a bounded contract. No row promises parity across all historical versions.
