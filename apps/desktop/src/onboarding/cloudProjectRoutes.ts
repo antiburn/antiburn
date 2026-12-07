@@ -10,7 +10,12 @@ import type {
   CloudWorkspace,
   SyncResult,
 } from "../lib/cloud"
-import { cloudSavedChoices, cloudStagedChoices, type CloudStagedChoices } from "../lib/cloud"
+import {
+  cloudGroupTarget,
+  cloudSavedChoices,
+  cloudStagedChoices,
+  type CloudStagedChoices,
+} from "../lib/cloud"
 import type { ProjectPages } from "./cloudProjectPages"
 import {
   checkOnboardingFolderRoutes,
@@ -174,7 +179,8 @@ export function createFolderRouteWriter(session: FolderRouteSession) {
         !projectProofMatches(session.getSnapshot().projects, group.id, key) ||
         !selected ||
         key !== projectConfirmationKey(member, selected) ||
-        (targets[group.id] ?? (settings ? undefined : personal)) !== binding.destinationId ||
+        (cloudGroupTarget(targets, group.id) ?? (settings ? undefined : personal)) !==
+          binding.destinationId ||
         session.hasSavedProject(group.id, settings) ||
         !policy?.policyRevision ||
         (binding.destinationId === personal && !policy.storageKnown)

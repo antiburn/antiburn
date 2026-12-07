@@ -245,3 +245,22 @@ it("does not turn an undecided group into a saved opt-out when sync starts", () 
   )
   expect(choicesForStart).toEqual({ chosen: true, declined: false, stale: false })
 })
+
+it("does not read an Object prototype key as a staged target", () => {
+  const snapshot = {
+    projects: { groups: [{ id: "constructor" }], choices: { constructor: true } },
+  } as unknown as Parameters<typeof projectSyncChoices>[0]
+
+  expect(
+    projectSyncChoices(
+      snapshot,
+      {},
+      {
+        pendingOnly: false,
+        hasSavedProject: () => false,
+        decided: () => true,
+        requireExplicitTargets: true,
+      },
+    ).choicesForStart,
+  ).toEqual({ constructor: false })
+})

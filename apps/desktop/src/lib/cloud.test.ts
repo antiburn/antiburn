@@ -312,6 +312,7 @@ it("keeps saved choices, saves a staged off as an opt-out, and drops an opt-in s
       "personal",
     ),
   }
+  expect(staged.destinationFor("constructor")).toBe("personal")
   expect(cloudSavedChoices(saved, "team")).toEqual(saved)
   expect(cloudSavedChoices(saved, "team", staged)).toEqual({
     website: false,

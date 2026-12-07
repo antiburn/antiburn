@@ -15,6 +15,7 @@ import {
   type DesktopCloudProjectGroup,
   type SyncResult,
   cloudGroupSelected,
+  cloudGroupTarget,
 } from "../lib/cloud"
 import { personalCloudDestination } from "../lib/cloudDestination"
 import { NATIVE_ENVIRONMENT_KEY } from "../lib/presentation/localIdentity"
@@ -981,7 +982,10 @@ export function projectSyncChoices(
   for (const group of snapshot.projects?.groups ?? []) {
     if (!Object.hasOwn(choicesForStart, group.id)) continue
     if (group.discoveryStale || group.confirmationPending) choicesForStart[group.id] = false
-    else if (hasSavedProject(group.id) || (explicitOnly && !targets[group.id]))
+    else if (
+      hasSavedProject(group.id) ||
+      (explicitOnly && !cloudGroupTarget(targets, group.id))
+    )
       choicesForStart[group.id] = false
   }
   return { choicesForStart, explicitOnly }

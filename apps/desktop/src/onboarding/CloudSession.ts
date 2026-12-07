@@ -11,6 +11,7 @@ import {
   type CloudDestinationBinding,
   type CloudProjectGroup,
   cloudGroupHasDecision,
+  cloudGroupTarget,
   cloudStagedChoices,
 } from "../lib/cloud"
 import { noteCloudAction, noteCloudScreenViewed } from "../lib/onboardingAnalytics"
@@ -1207,7 +1208,7 @@ export class CloudSession {
       this.selectProject(id, true, destination, true)
       return (
         this.projectDraft.choices[id] === true &&
-        this.projectDraft.targets[id] === destination &&
+        cloudGroupTarget(this.projectDraft.targets, id) === destination &&
         (await this.startProjectSync(true, true, id)) === true
       )
     },
@@ -1286,15 +1287,14 @@ export class CloudSession {
       const group = available.get(id)
       return group?.captureSupported && choicesForStart[id] ? [group] : []
     })
-    const destinations = [
-      ...new Set(groups.map(({ id }) => targets[id] ?? binding.destinationId)),
-    ]
+    const staged = cloudStagedChoices(draft, targets, binding.destinationId)
+    const destinations = [...new Set(groups.map(({ id }) => staged.destinationFor(id)))]
     if (!settings) {
       const singleWorkspaceChoices =
         destinations.length === 1 && !explicitOnly
           ? Object.fromEntries(
               Object.entries(choicesForStart).filter(
-                ([id]) => (targets[id] ?? binding.destinationId) === destinations[0],
+                ([id]) => staged.destinationFor(id) === destinations[0],
               ),
             )
           : undefined
@@ -1376,7 +1376,7 @@ export class CloudSession {
           ? Object.fromEntries(groups.map(({ id }) => [id, true]))
           : Object.fromEntries(
               Object.entries(choicesForStart).filter(
-                ([id]) => (targets[id] ?? binding.destinationId) === destinationId,
+                ([id]) => staged.destinationFor(id) === destinationId,
               ),
             )
         const status = await port.enable(
@@ -1392,7 +1392,7 @@ export class CloudSession {
             },
             {
               choices: this.projectPolicy(destinationId)?.projectChoices,
-              staged: cloudStagedChoices(draft, targets, binding.destinationId),
+              staged,
             },
           ),
         )
