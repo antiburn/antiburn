@@ -10,7 +10,7 @@ import type {
   CloudWorkspace,
   SyncResult,
 } from "../lib/cloud"
-import { cloudSavedChoices, type CloudStagedChoices } from "../lib/cloud"
+import { cloudSavedChoices, cloudStagedChoices, type CloudStagedChoices } from "../lib/cloud"
 import type { ProjectPages } from "./cloudProjectPages"
 import {
   checkOnboardingFolderRoutes,
@@ -241,7 +241,8 @@ export function createFolderRouteWriter(session: FolderRouteSession) {
   ) {
     const snapshot = session.getSnapshot()
     const { choices: draft, targets } = session.getDraft()
-    const destinationFor = (id: string) => targets[id] ?? binding.destinationId
+    const staged = cloudStagedChoices(draft, targets, binding.destinationId)
+    const { destinationFor } = staged
     const routes = projectFolderRoutes(snapshot, groups, destinations, destinationFor)
     if (!routes) return
     const generation = session.generation()
@@ -305,7 +306,7 @@ export function createFolderRouteWriter(session: FolderRouteSession) {
                 pages?.sources ?? [],
                 selected,
                 { ...singleWorkspaceChoices, ...choices },
-                { choices: policy?.projectChoices, staged: { choices: draft, destinationFor } },
+                { choices: policy?.projectChoices, staged },
               ),
             )
             if (!current()) return

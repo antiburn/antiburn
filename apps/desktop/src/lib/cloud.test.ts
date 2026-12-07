@@ -8,6 +8,7 @@ import {
   mergeCloudProjectGroups,
   cloudGroupHasDecision,
   cloudSavedChoices,
+  cloudStagedChoices,
   cloudGroupSelected,
   cloudGroupTarget,
   selectedCloudProjectPaths,
@@ -297,21 +298,28 @@ it("counts a group as decided when any choice set records it", () => {
   expect(cloudGroupHasDecision({ id: "constructor" }, {})).toBe(false)
 })
 
-it("keeps saved choices unless a staged choice turns an opt-in off or sends it elsewhere", () => {
+it("keeps saved choices, saves a staged off as an opt-out, and drops an opt-in sent elsewhere", () => {
   const saved = { studio: true, website: false, docs: true, notes: true, api: true }
+  const savedPersonal = { constructor: true }
   const targets: Record<string, string> = { docs: "team" }
   const staged = {
     // Studio goes to the default destination, notes is turned off, and api has no staged
-    // choice, so only docs and api keep their saved opt-ins.
-    choices: { studio: true, docs: true, notes: false, website: true },
-    destinationFor: (id: string) => targets[id] ?? "personal",
+    // choice. Docs and api keep their saved opt-ins, and notes becomes an opt-out.
+    // "constructor" must not read an Object prototype key as a target.
+    ...cloudStagedChoices(
+      { studio: true, docs: true, notes: false, website: true, constructor: true },
+      targets,
+      "personal",
+    ),
   }
   expect(cloudSavedChoices(saved, "team")).toEqual(saved)
   expect(cloudSavedChoices(saved, "team", staged)).toEqual({
     website: false,
     docs: true,
+    notes: false,
     api: true,
   })
+  expect(cloudSavedChoices(savedPersonal, "personal", staged)).toEqual(savedPersonal)
   expect(cloudSavedChoices(undefined, "team", staged)).toEqual({})
 })
 

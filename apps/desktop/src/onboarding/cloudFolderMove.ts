@@ -7,6 +7,7 @@ import type {
   CloudSnapshot,
   DesktopCloudProjectGroup,
 } from "../lib/cloud"
+import { cloudStagedChoices } from "../lib/cloud"
 import type { ProjectPages } from "./cloudProjectPages"
 import { projectSyncConsent } from "./cloudProjectRoutes"
 import {
@@ -285,11 +286,11 @@ export function createFolderMove(session: FolderMoveSession) {
                 },
                 {
                   choices: targetPolicy?.projectChoices,
-                  staged: {
-                    choices: getDiscovery().staged,
-                    destinationFor: (groupId) =>
-                      getDiscovery().targets[groupId] ?? anchor.destinationId,
-                  },
+                  staged: cloudStagedChoices(
+                    getDiscovery().staged,
+                    getDiscovery().targets,
+                    anchor.destinationId,
+                  ),
                 },
               ),
               moveFrom,

@@ -168,24 +168,43 @@ export interface CloudStagedChoices {
 }
 
 /**
+ * Pair staged choices with their staged targets. A group without a staged target goes to
+ * the default destination. Use this for every staged lookup, so all callers share one rule.
+ */
+export function cloudStagedChoices(
+  choices: CloudProjectChoices,
+  targets: Readonly<Record<string, string>>,
+  defaultDestination: string,
+): CloudStagedChoices {
+  return {
+    choices,
+    destinationFor: (groupId) => cloudGroupTarget(targets, groupId) ?? defaultDestination,
+  }
+}
+
+/**
  * The saved choices of one destination to keep in its next save. A save replaces the whole
- * map, so the next map starts from these. Opt-outs always stay. An opt-in stays unless a
- * staged choice turns the group off or sends it to another destination. A group without a
- * staged choice keeps its saved opt-in, because staged targets hold only unsaved edits.
+ * map, so the next map starts from these. Opt-outs always stay. A staged "off" replaces a
+ * saved opt-in with an opt-out, so the group stays declined. A staged opt-in to another
+ * destination removes the saved opt-in. A group without a staged choice keeps its saved
+ * opt-in, because staged targets hold only unsaved edits.
  */
 export function cloudSavedChoices(
   choices: CloudProjectChoices | undefined,
   destinationId: string,
   staged?: CloudStagedChoices,
 ): CloudProjectChoices {
-  return Object.fromEntries(
-    Object.entries(choices ?? {}).filter(([groupId, selected]) => {
-      if (!selected || !staged || !Object.hasOwn(staged.choices, groupId)) return true
-      return (
-        staged.choices[groupId] === true && staged.destinationFor(groupId) === destinationId
-      )
-    }),
-  )
+  const kept: [string, boolean][] = []
+  for (const [groupId, selected] of Object.entries(choices ?? {})) {
+    if (!selected || !staged || !Object.hasOwn(staged.choices, groupId)) {
+      kept.push([groupId, selected])
+    } else if (staged.choices[groupId] !== true) {
+      kept.push([groupId, false])
+    } else if (staged.destinationFor(groupId) === destinationId) {
+      kept.push([groupId, true])
+    }
+  }
+  return Object.fromEntries(kept)
 }
 /** Shorten the exact home prefix for display. Keep raw paths for selections and consent. */
 export function cloudDisplayPath(

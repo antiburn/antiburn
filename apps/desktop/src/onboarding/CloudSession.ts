@@ -11,6 +11,7 @@ import {
   type CloudDestinationBinding,
   type CloudProjectGroup,
   cloudGroupHasDecision,
+  cloudStagedChoices,
 } from "../lib/cloud"
 import { noteCloudAction, noteCloudScreenViewed } from "../lib/onboardingAnalytics"
 import { advanceFolderMoveScope, createFolderMove } from "./cloudFolderMove"
@@ -1391,10 +1392,7 @@ export class CloudSession {
             },
             {
               choices: this.projectPolicy(destinationId)?.projectChoices,
-              staged: {
-                choices: draft,
-                destinationFor: (id) => targets[id] ?? binding.destinationId,
-              },
+              staged: cloudStagedChoices(draft, targets, binding.destinationId),
             },
           ),
         )
