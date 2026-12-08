@@ -1,0 +1,360 @@
+import { describe, expect, it } from "vitest"
+import {
+  addFolderToDraft,
+  confirmFolderOverlap,
+  createFolderSyncDraft,
+  getFolderSyncMembership,
+  getFolderSyncOverlap,
+  getFolderSyncReady,
+  getFolderSyncRemoval,
+  getFolderSyncRows,
+  getFolderSyncSuggestions,
+  getFolderSyncWorkspace,
+  isFolderAncestor,
+  removeFolderFromDraft,
+  restoreFolderInDraft,
+  setFolderAccess,
+  setFolderExpanded,
+  setFolderWorkspace,
+} from "./folderSyncDraft"
+import {
+  createFolderSyncFixture,
+  personalWorkspaceId,
+  teamWorkspaceId,
+} from "./folderSyncFixtures"
+
+const ids = (value: readonly { folderId: string }[]) => value.map((item) => item.folderId)
+
+it("keeps empty suggestions separate and accepts a zero-session folder", () => {
+  const { inputs, seed } = createFolderSyncFixture("empty")
+  let draft = createFolderSyncDraft(inputs, seed)
+  expect(draft.roots).toEqual([])
+  expect(getFolderSyncSuggestions(inputs, draft).map((item) => item.id)).toEqual([
+    "studio",
+    "sandbox",
+    "archive",
+    "design",
+  ])
+  expect(getFolderSyncReady(inputs, draft)).toEqual([])
+  draft = addFolderToDraft(inputs, draft, "new-project")
+  expect(getFolderSyncReady(inputs, draft)).toEqual([
+    { folderId: "new-project", workspaceId: personalWorkspaceId, assignment: "explicit" },
+  ])
+  expect(inputs.folders.find((item) => item.id === "new-project")?.counts?.sessions).toBe(0)
+})
+
+it("uses exact catalog ancestry and prevents duplicates under collapsed and blocked parents", () => {
+  const { inputs } = createFolderSyncFixture("empty")
+  expect(isFolderAncestor(inputs, "projects", "app")).toBe(true)
+  expect(isFolderAncestor(inputs, "projects", "projects-archive")).toBe(false)
+  let draft = addFolderToDraft(inputs, createFolderSyncDraft(inputs), "projects")
+  draft = setFolderExpanded(draft, "antiburn", false)
+  const before = draft.roots
+  draft = addFolderToDraft(inputs, draft, "app")
+  expect(draft.roots).toEqual(before)
+  expect(draft.expansion.antiburn).toBe(true)
+  draft = addFolderToDraft(inputs, draft, "protected-parent")
+  expect(getFolderSyncMembership(inputs, draft, "protected-child")).toEqual({
+    covered: true,
+    rootId: "protected-parent",
+    excludedBy: null,
+    blockedBy: "protected-parent",
+  })
+  draft = addFolderToDraft(inputs, draft, "protected-child")
+  expect(ids(draft.roots)).toEqual(["projects", "protected-parent"])
+  expect(getFolderSyncRows(inputs, draft).at(-1)?.children).toEqual([])
+})
+
+describe("workspace inheritance", () => {
+  it("propagates through descendants, preserves explicit branches, and restores mock-parity inheritance", () => {
+    const { inputs, seed } = createFolderSyncFixture("removal")
+    let draft = createFolderSyncDraft(inputs, seed)
+    expect(getFolderSyncWorkspace(inputs, draft, "studio-brand")).toEqual({
+      folderId: "studio-brand",
+      workspaceId: teamWorkspaceId,
+      assignment: "inherited",
+    })
+    draft = setFolderWorkspace(inputs, draft, "studio-brand", personalWorkspaceId)
+    expect(getFolderSyncWorkspace(inputs, draft, "studio-brand")?.assignment).toBe("explicit")
+    draft = setFolderWorkspace(inputs, draft, "studio", personalWorkspaceId)
+    expect(getFolderSyncWorkspace(inputs, draft, "studio-brand")?.workspaceId).toBe(
+      personalWorkspaceId,
+    )
+    expect(getFolderSyncWorkspace(inputs, draft, "studio-brand")?.assignment).toBe("explicit")
+    draft = setFolderWorkspace(inputs, draft, "studio-brand", personalWorkspaceId)
+    expect(getFolderSyncWorkspace(inputs, draft, "studio-brand")?.assignment).toBe("inherited")
+  })
+
+  it("keeps a collapsed explicit grandchild in the ready payload", () => {
+    const { inputs } = createFolderSyncFixture("empty")
+    let draft = addFolderToDraft(inputs, createFolderSyncDraft(inputs), "work")
+    draft = setFolderWorkspace(inputs, draft, "projects", teamWorkspaceId)
+    draft = setFolderWorkspace(inputs, draft, "antiburn", personalWorkspaceId)
+    draft = setFolderExpanded(draft, "projects", false)
+    expect(
+      getFolderSyncReady(inputs, draft).find((item) => item.folderId === "antiburn"),
+    ).toEqual({
+      folderId: "antiburn",
+      workspaceId: personalWorkspaceId,
+      assignment: "explicit",
+    })
+    expect(
+      getFolderSyncReady(inputs, draft).find((item) => item.folderId === "app")?.workspaceId,
+    ).toBe(personalWorkspaceId)
+  })
+})
+
+describe("overlap", () => {
+  it("does not mutate on a proposal or cancellation and preserves shared explicit choices", () => {
+    const { inputs, seed } = createFolderSyncFixture("overlap-shared")
+    const draft = createFolderSyncDraft(inputs, seed)
+    const overlap = getFolderSyncOverlap(inputs, draft, "studio")
+    expect(ids(overlap.affectedRoots)).toEqual(["studio-brand", "studio-campaigns"])
+    expect(overlap.sharedWorkspaceId).toBe(personalWorkspaceId)
+    expect(addFolderToDraft(inputs, draft, "studio")).toBe(draft)
+    expect(ids(draft.roots)).toEqual(["studio-brand", "studio-campaigns"])
+    const confirmed = confirmFolderOverlap(inputs, draft, "studio", personalWorkspaceId)
+    expect(ids(confirmed.roots)).toEqual(["studio"])
+    expect(getFolderSyncWorkspace(inputs, confirmed, "studio-brand")?.assignment).toBe(
+      "explicit",
+    )
+    expect(getFolderSyncWorkspace(inputs, confirmed, "studio-campaigns")?.assignment).toBe(
+      "explicit",
+    )
+    expect(confirmed.expansion.studio).toBe(true)
+  })
+
+  it("requires a chosen parent destination for mixed roots and preserves their order", () => {
+    const { inputs, seed } = createFolderSyncFixture("overlap-mixed")
+    const draft = createFolderSyncDraft(inputs, seed)
+    expect(getFolderSyncOverlap(inputs, draft, "studio").sharedWorkspaceId).toBeNull()
+    const confirmed = confirmFolderOverlap(inputs, draft, "studio", teamWorkspaceId)
+    expect(ids(getFolderSyncReady(inputs, confirmed))).toEqual([
+      "studio",
+      "studio-brand",
+      "studio-campaigns",
+    ])
+    expect(getFolderSyncReady(inputs, confirmed).map((item) => item.workspaceId)).toEqual([
+      teamWorkspaceId,
+      personalWorkspaceId,
+      teamWorkspaceId,
+    ])
+    expect(getFolderSyncReady(inputs, confirmed).map((item) => item.assignment)).toEqual([
+      "explicit",
+      "explicit",
+      "explicit",
+    ])
+  })
+})
+
+describe("removal and restoration", () => {
+  it("excludes a deep branch without excluding its sibling and restores only that branch", () => {
+    const { inputs } = createFolderSyncFixture("empty")
+    let draft = addFolderToDraft(inputs, createFolderSyncDraft(inputs), "work")
+    draft = removeFolderFromDraft(inputs, draft, "antiburn")
+    expect(ids(getFolderSyncReady(inputs, draft))).not.toContain("antiburn")
+    expect(ids(getFolderSyncReady(inputs, draft))).toContain("website")
+    expect(getFolderSyncMembership(inputs, draft, "app").excludedBy).toBe("antiburn")
+    draft = restoreFolderInDraft(inputs, draft, "antiburn")
+    expect(ids(getFolderSyncReady(inputs, draft))).toContain("app")
+    expect(draft.expansion.projects).toBe(true)
+  })
+
+  it("re-adds an excluded leaf as a usable root when its parent is also excluded", () => {
+    const { inputs } = createFolderSyncFixture("empty")
+    let draft = addFolderToDraft(inputs, createFolderSyncDraft(inputs), "projects")
+    draft = removeFolderFromDraft(inputs, draft, "app")
+    draft = removeFolderFromDraft(inputs, draft, "antiburn")
+    draft = addFolderToDraft(inputs, draft, "app")
+    expect(getFolderSyncMembership(inputs, draft, "app")).toMatchObject({
+      covered: true,
+      rootId: "app",
+    })
+    expect(ids(getFolderSyncReady(inputs, draft))).toContain("app")
+    expect(ids(getFolderSyncReady(inputs, draft))).not.toContain("antiburn")
+    expect(ids(removeFolderFromDraft(inputs, draft, "app").roots)).toEqual(["projects"])
+  })
+
+  it("keeps an independent root behind an unrelated exclusion when restoring an ancestor", () => {
+    const { inputs } = createFolderSyncFixture("empty")
+    let draft = addFolderToDraft(inputs, createFolderSyncDraft(inputs), "work")
+    draft = removeFolderFromDraft(inputs, draft, "antiburn")
+    draft = removeFolderFromDraft(inputs, draft, "projects")
+    draft = addFolderToDraft(inputs, draft, "app", teamWorkspaceId)
+    draft = addFolderToDraft(inputs, draft, "website")
+
+    expect(getFolderSyncOverlap(inputs, draft, "work").affectedRoots).toEqual([])
+    expect(ids(getFolderSyncOverlap(inputs, draft, "projects").affectedRoots)).toEqual([
+      "website",
+    ])
+    const restored = confirmFolderOverlap(inputs, draft, "projects", personalWorkspaceId)
+    expect(ids(restored.roots)).toEqual(["work", "app"])
+    expect(getFolderSyncReady(inputs, restored)).toContainEqual({
+      folderId: "app",
+      workspaceId: teamWorkspaceId,
+      assignment: "explicit",
+    })
+    expect(ids(getFolderSyncReady(inputs, restored))).not.toContain("antiburn")
+  })
+
+  it("clears a parent’s own exclusion when it absorbs a root outside its excluded ancestor", () => {
+    const { inputs } = createFolderSyncFixture("empty")
+    let draft = addFolderToDraft(inputs, createFolderSyncDraft(inputs), "work")
+    draft = removeFolderFromDraft(inputs, draft, "antiburn")
+    draft = removeFolderFromDraft(inputs, draft, "projects")
+    draft = addFolderToDraft(inputs, draft, "app", teamWorkspaceId)
+    draft = confirmFolderOverlap(inputs, draft, "antiburn", teamWorkspaceId)
+    expect(ids(draft.roots)).toEqual(["work", "antiburn"])
+    expect(getFolderSyncReady(inputs, draft)).toContainEqual({
+      folderId: "app",
+      workspaceId: teamWorkspaceId,
+      assignment: "explicit",
+    })
+    expect(ids(getFolderSyncReady(inputs, draft))).not.toContain("projects")
+  })
+
+  it("removes inherited children in one click and clears top-level draft choices", () => {
+    const { inputs, seed } = createFolderSyncFixture("removal")
+    const draft = createFolderSyncDraft(inputs, seed)
+    expect(getFolderSyncRemoval(inputs, draft, "studio").requiresChoice).toBe(false)
+    const removed = removeFolderFromDraft(inputs, draft, "studio")
+    expect(ids(removed.roots)).toEqual(["projects"])
+    expect(getFolderSyncSuggestions(inputs, removed).map((item) => item.id)).toContain("studio")
+    expect(ids(addFolderToDraft(inputs, removed, "studio").roots)).toEqual([
+      "projects",
+      "studio",
+    ])
+  })
+
+  it("offers all-or-nothing when an explicit descendant is collapsed", () => {
+    const { inputs } = createFolderSyncFixture("empty")
+    let draft = addFolderToDraft(inputs, createFolderSyncDraft(inputs), "work")
+    draft = setFolderWorkspace(inputs, draft, "antiburn", teamWorkspaceId)
+    draft = setFolderExpanded(draft, "projects", false)
+    draft = removeFolderFromDraft(inputs, draft, "website")
+    const decision = getFolderSyncRemoval(inputs, draft, "projects")
+    expect(decision.requiresChoice).toBe(true)
+    expect(ids(decision.immediateChildren)).toEqual(["antiburn", "experiments"])
+    expect(decision.includedCount).toBe(4)
+    expect(ids(getFolderSyncReady(inputs, draft))).toContain("antiburn")
+    const all = removeFolderFromDraft(inputs, draft, "projects", "all")
+    expect(ids(getFolderSyncReady(inputs, all))).toEqual([
+      "work",
+      "design",
+      "research",
+      "prototypes",
+    ])
+    expect(all.excludedIds).toContain("projects")
+    const restored = restoreFolderInDraft(inputs, all, "projects")
+    expect(ids(getFolderSyncReady(inputs, restored))).not.toContain("website")
+    expect(getFolderSyncWorkspace(inputs, restored, "antiburn")?.workspaceId).toBe(
+      teamWorkspaceId,
+    )
+  })
+
+  it("keeps all immediate children of a root with effective destinations", () => {
+    const { inputs, seed } = createFolderSyncFixture("removal")
+    let draft = createFolderSyncDraft(inputs, seed)
+    draft = setFolderWorkspace(inputs, draft, "studio-brand", personalWorkspaceId)
+    const kept = removeFolderFromDraft(inputs, draft, "studio", "keep")
+    expect(ids(kept.roots)).toEqual(["projects", "studio-brand", "studio-campaigns"])
+    expect(
+      getFolderSyncReady(inputs, kept).filter((item) => item.folderId.startsWith("studio-")),
+    ).toEqual([
+      { folderId: "studio-brand", workspaceId: personalWorkspaceId, assignment: "explicit" },
+      { folderId: "studio-campaigns", workspaceId: teamWorkspaceId, assignment: "explicit" },
+    ])
+    expect(ids(getFolderSyncOverlap(inputs, kept, "studio").affectedRoots)).toEqual([
+      "studio-brand",
+      "studio-campaigns",
+    ])
+  })
+
+  it("preserves deeper overrides under children retained from a root", () => {
+    const { inputs } = createFolderSyncFixture("empty")
+    let draft = addFolderToDraft(inputs, createFolderSyncDraft(inputs), "projects")
+    draft = setFolderWorkspace(inputs, draft, "app", teamWorkspaceId)
+    const kept = removeFolderFromDraft(inputs, draft, "projects", "keep")
+    expect(ids(kept.roots)).toEqual(["antiburn", "website", "experiments"])
+    expect(getFolderSyncWorkspace(inputs, kept, "app")).toEqual({
+      folderId: "app",
+      workspaceId: teamWorkspaceId,
+      assignment: "explicit",
+    })
+  })
+
+  it("keeps excluded siblings out when re-adding a root after Keep all subfolders", () => {
+    const { inputs } = createFolderSyncFixture("empty")
+    let draft = addFolderToDraft(inputs, createFolderSyncDraft(inputs), "projects")
+    draft = removeFolderFromDraft(inputs, draft, "website")
+    draft = setFolderWorkspace(inputs, draft, "antiburn", teamWorkspaceId)
+    const kept = removeFolderFromDraft(inputs, draft, "projects", "keep")
+    const restored = confirmFolderOverlap(inputs, kept, "projects", personalWorkspaceId)
+    expect(ids(getFolderSyncReady(inputs, restored))).not.toContain("website")
+    expect(getFolderSyncWorkspace(inputs, restored, "antiburn")?.workspaceId).toBe(
+      teamWorkspaceId,
+    )
+  })
+
+  it("keeps nested children outside an excluded parent and restores through overlap", () => {
+    const { inputs } = createFolderSyncFixture("empty")
+    let draft = addFolderToDraft(inputs, createFolderSyncDraft(inputs), "work")
+    draft = setFolderWorkspace(inputs, draft, "antiburn", teamWorkspaceId)
+    const kept = removeFolderFromDraft(inputs, draft, "projects", "keep")
+    expect(ids(kept.roots)).toEqual(["work", "antiburn", "website", "experiments"])
+    expect(getFolderSyncMembership(inputs, kept, "antiburn").rootId).toBe("antiburn")
+    expect(ids(getFolderSyncReady(inputs, kept))).toContain("app")
+    expect(ids(getFolderSyncOverlap(inputs, kept, "projects").affectedRoots)).toEqual([
+      "antiburn",
+      "website",
+      "experiments",
+    ])
+    const restored = confirmFolderOverlap(inputs, kept, "projects", personalWorkspaceId)
+    expect(ids(restored.roots)).toEqual(["work"])
+    expect(getFolderSyncMembership(inputs, restored, "projects").covered).toBe(true)
+    expect(getFolderSyncWorkspace(inputs, restored, "antiburn")?.workspaceId).toBe(
+      teamWorkspaceId,
+    )
+  })
+})
+
+it("gates a protected branch until access and includes ready siblings", () => {
+  const { inputs, seed } = createFolderSyncFixture("access-parent")
+  let draft = createFolderSyncDraft(inputs, seed)
+  draft = addFolderToDraft(inputs, draft, "new-project")
+  expect(getFolderSyncReady(inputs, draft)).toEqual([
+    { folderId: "new-project", workspaceId: personalWorkspaceId, assignment: "explicit" },
+  ])
+  expect(getFolderSyncMembership(inputs, draft, "protected-child").blockedBy).toBe(
+    "protected-parent",
+  )
+  draft = setFolderAccess(draft, "protected-parent", true)
+  expect(ids(getFolderSyncReady(inputs, draft))).toEqual([
+    "protected-parent",
+    "protected-child",
+    "new-project",
+  ])
+  expect(getFolderSyncRows(inputs, draft)[0]?.children.map((row) => row.folder.id)).toEqual([
+    "protected-child",
+  ])
+})
+
+it("preserves a protected ancestor gate for independently kept or picked children", () => {
+  const { inputs, seed } = createFolderSyncFixture("access-parent")
+  const original = createFolderSyncDraft(inputs, seed)
+  const kept = removeFolderFromDraft(inputs, original, "protected-parent", "keep")
+  expect(ids(kept.roots)).toEqual(["protected-child"])
+  expect(getFolderSyncMembership(inputs, kept, "protected-child").blockedBy).toBe(
+    "protected-parent",
+  )
+  expect(getFolderSyncRows(inputs, kept)[0]?.blockedBy).toBe("protected-parent")
+  expect(getFolderSyncReady(inputs, kept)).toEqual([])
+  const picked = addFolderToDraft(inputs, createFolderSyncDraft(inputs), "protected-child")
+  expect(getFolderSyncMembership(inputs, picked, "protected-child").blockedBy).toBe(
+    "protected-parent",
+  )
+  expect(getFolderSyncReady(inputs, picked)).toEqual([])
+  expect(
+    ids(getFolderSyncReady(inputs, setFolderAccess(kept, "protected-parent", true))),
+  ).toEqual(["protected-child"])
+})
