@@ -4,18 +4,6 @@ import type { Folder, FolderSyncInputs, FolderSyncSeed, Workspace } from "./fold
 export type FolderSyncScenario =
   "empty" | "large" | "overlap-shared" | "overlap-mixed" | "removal" | "access-parent"
 
-/** Accept only known preview names from a browser route. */
-export function isFolderSyncScenario(value: unknown): value is FolderSyncScenario {
-  return (
-    value === "empty" ||
-    value === "large" ||
-    value === "overlap-shared" ||
-    value === "overlap-mixed" ||
-    value === "removal" ||
-    value === "access-parent"
-  )
-}
-
 /** Synthetic scenarios supply catalog data and initial folder choices. */
 export type FolderSyncFixture = {
   inputs: FolderSyncInputs

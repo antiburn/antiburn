@@ -178,7 +178,7 @@ export function getFolderSyncWorkspace(
   return effective(indexFolders(inputs), draft, folderId)
 }
 /** Roots expand by default; nested branches collapse by default. */
-export function isFolderExpanded(draft: FolderSyncDraft, folderId: FolderId): boolean {
+function isFolderExpanded(draft: FolderSyncDraft, folderId: FolderId): boolean {
   return draft.expansion[folderId] ?? draft.roots.some((root) => root.folderId === folderId)
 }
 /** Derive the list tree. Access hides a blocked branch's children. */
@@ -350,10 +350,7 @@ export function setFolderWorkspace(
   return { ...draft, assignments: { ...draft.assignments, [folderId]: workspaceId } }
 }
 /** Remove a nested assignment so it follows its parent. */
-export function restoreFolderInheritance(
-  draft: FolderSyncDraft,
-  folderId: FolderId,
-): FolderSyncDraft {
+function restoreFolderInheritance(draft: FolderSyncDraft, folderId: FolderId): FolderSyncDraft {
   const assignments = { ...draft.assignments }
   delete assignments[folderId]
   return { ...draft, assignments }

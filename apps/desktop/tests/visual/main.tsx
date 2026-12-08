@@ -2,6 +2,7 @@ import { StrictMode, type ComponentType } from "react"
 import { createRoot } from "react-dom/client"
 import { installFocusModality } from "../../src/lib/focusModality"
 import { setHudTokenMapEnabled } from "../../src/lib/overlayWindow"
+import type { FolderSyncScenario } from "../../src/onboarding/folderSyncFixtures"
 
 import "../../src/styles.css"
 import "./visual.css"
@@ -71,14 +72,18 @@ async function loadSurface(surface: Surface): Promise<ComponentType> {
     case "folder-sync": {
       const { CloudFolderSyncPreview } =
         await import("../../src/onboarding/CloudFolderSyncPreview")
-      const { isFolderSyncScenario } = await import("../../src/onboarding/folderSyncFixtures")
-      const scenario = new URLSearchParams(window.location.search).get("state")
+      const scenarios = [
+        "empty",
+        "large",
+        "overlap-shared",
+        "overlap-mixed",
+        "removal",
+        "access-parent",
+      ] as const satisfies readonly FolderSyncScenario[]
+      const requested = new URLSearchParams(window.location.search).get("state")
+      const scenario = scenarios.find((state) => state === requested) ?? "empty"
       return function FolderSyncFixture() {
-        return (
-          <CloudFolderSyncPreview
-            scenario={isFolderSyncScenario(scenario) ? scenario : "empty"}
-          />
-        )
+        return <CloudFolderSyncPreview scenario={scenario} />
       }
     }
     case "cloud":
