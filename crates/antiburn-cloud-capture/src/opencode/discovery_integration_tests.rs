@@ -2,6 +2,110 @@ use super::*;
 use crate::{discover_opencode, discover_opencode_page, reopen_opencode};
 use std::fs;
 
+const OPENCODE_2_4_5: &str =
+    include_str!("../../../../fixtures/cloud/six-routes/opencode/opencode.sql");
+
+fn migrated_fixture() -> (tempfile::TempDir, PathBuf, Connection) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap().join("opencode.db");
+    let connection = Connection::open(&path).unwrap();
+    connection.execute_batch(OPENCODE_2_4_5).unwrap();
+    (directory, path, connection)
+}
+
+#[test]
+fn inbox_restart_column_requires_the_native_false_default() {
+    let (_directory, path, connection) = migrated_fixture();
+    let id = "synthetic-opencode-session";
+    let limits = Limits::default();
+    let admitted = reopen(&path, id, &limits).unwrap();
+    connection
+        .execute_batch(
+            "DELETE FROM session_inbox; ALTER TABLE session_inbox DROP COLUMN wake_on_restart",
+        )
+        .unwrap();
+    assert_eq!(
+        discover_opencode_page(&path, None, &limits)
+            .unwrap()
+            .candidates
+            .len(),
+        2
+    );
+    for (declaration, supported) in [
+        ("INTEGER DEFAULT 0 NOT NULL", true),
+        ("INTEGER DEFAULT 1 NOT NULL", false),
+        ("INTEGER DEFAULT false", false),
+        ("TEXT DEFAULT false NOT NULL", false),
+        ("INTEGER NOT NULL", false),
+    ] {
+        connection
+            .execute_batch(&format!(
+                "ALTER TABLE session_inbox ADD COLUMN wake_on_restart {declaration}"
+            ))
+            .unwrap();
+        if supported {
+            assert!(discover_opencode_page(&path, None, &limits).is_ok());
+            assert!(reopen_opencode(&path, id, &limits).is_ok());
+        } else {
+            assert!(matches!(
+                discover_opencode_page(&path, None, &limits),
+                Err(Error::UnsupportedSource)
+            ));
+            assert!(matches!(
+                reopen_opencode(&path, id, &limits),
+                Err(Error::UnsupportedSource)
+            ));
+            assert!(matches!(
+                export(&admitted, &limits, |_| panic!(
+                    "emitted bytes with an unsupported inbox default"
+                )),
+                Err(Error::UnsupportedSource)
+            ));
+        }
+        connection
+            .execute_batch("ALTER TABLE session_inbox DROP COLUMN wake_on_restart")
+            .unwrap();
+    }
+}
+
+#[test]
+fn changed_blob_catalog_schema_fails_discovery_reopen_and_export() {
+    let id = "synthetic-opencode-session";
+    let limits = Limits::default();
+    for change in [
+        "ALTER TABLE blob_v2 ADD COLUMN payload BLOB",
+        "ALTER TABLE blob_v2 DROP COLUMN metadata",
+        "DROP TABLE blob_v2; CREATE VIEW blob_v2 AS SELECT * FROM session_message",
+        "DROP INDEX blob_v2_session_idx;
+         ALTER TABLE blob_v2 RENAME TO old_catalog;
+         CREATE TABLE blob_v2 (
+             id TEXT PRIMARY KEY, session_id TEXT REFERENCES session_v2(id),
+             hash TEXT NOT NULL, mime TEXT NOT NULL, bytes INTEGER NOT NULL,
+             name TEXT, width INTEGER, height INTEGER, duration_ms INTEGER,
+             metadata TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL
+         );
+         DROP TABLE old_catalog",
+    ] {
+        let (_directory, path, connection) = migrated_fixture();
+        let admitted = reopen(&path, id, &limits).unwrap();
+        connection.execute_batch(change).unwrap();
+        assert!(matches!(
+            discover_opencode_page(&path, None, &limits),
+            Err(Error::UnsupportedSource)
+        ));
+        assert!(matches!(
+            reopen_opencode(&path, id, &limits),
+            Err(Error::UnsupportedSource)
+        ));
+        assert!(matches!(
+            export(&admitted, &limits, |_| panic!(
+                "emitted bytes for an unsupported schema"
+            )),
+            Err(Error::UnsupportedSource)
+        ));
+    }
+}
+
 fn fixture() -> (tempfile::TempDir, PathBuf, Connection) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().canonicalize().unwrap().join("opencode.db");
