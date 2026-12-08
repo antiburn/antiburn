@@ -676,7 +676,8 @@ pub(in crate::cloud) fn discover_root_page(
                 next_cursor: page.next_cursor,
                 partial: false,
             })
-            .map_err(|_| {
+            .map_err(|error| {
+                tracing::debug!(event = "cloud_opencode_discovery_failed", reason = ?error);
                 "Could not list the selected session source. Check its access and supported format."
                     .into()
             }),

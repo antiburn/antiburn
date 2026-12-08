@@ -188,6 +188,11 @@ impl Schema {
                 columns.insert(name, BTreeSet::new());
                 continue;
             }
+            if name.eq_ignore_ascii_case("blob_v2") {
+                validate_blob_catalog(connection)?;
+                columns.insert(name, BTreeSet::new());
+                continue;
+            }
             let known = TABLES.iter().any(|spec| spec.name == name)
                 || matches!(name.as_str(), "blob" | "instruction_blob");
             if known {
@@ -219,6 +224,9 @@ impl Schema {
             if !unique_key(connection, spec.name, spec.keys)? {
                 return Err(Error::UnsupportedSource);
             }
+        }
+        if schema.has("session_inbox") {
+            validate_inbox_restart_default(connection)?;
         }
         for (table, fields) in [
             ("blob", &["hash", "data"][..]),
@@ -716,6 +724,81 @@ fn validate_automation_table(connection: &Connection, columns: &BTreeSet<String>
         || !unique_key(connection, "automation", &["id"])?
         || references_owned_table(connection, "automation")?
     {
+        return Err(Error::UnsupportedSource);
+    }
+    Ok(())
+}
+
+/// The typed stream omits defaults. Verify the added inbox column before a
+/// reader can use the native false default for rows captured before migration.
+fn validate_inbox_restart_default(connection: &Connection) -> Result<()> {
+    let supported: Option<bool> = connection
+        .query_row(
+            "SELECT name = 'wake_on_restart' COLLATE BINARY AND upper(type) = 'INTEGER'
+                    AND \"notnull\" = 1 AND coalesce(lower(trim(dflt_value)), '') IN ('false', '0')
+             FROM pragma_table_xinfo('session_inbox')
+             WHERE name = 'wake_on_restart' COLLATE NOCASE",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error)?;
+    if supported == Some(false) {
+        return Err(Error::UnsupportedSource);
+    }
+    Ok(())
+}
+
+/// Exclude the OpenCode 2.4.5 file catalog. Its session ID is a label, and
+/// the file bytes are outside SQLite. Check the schema without reading rows.
+fn validate_blob_catalog(connection: &Connection) -> Result<()> {
+    const TABLE: &str = "blob_v2";
+    ordinary_table(connection, TABLE)?;
+    let has_foreign_keys: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_list(?1))",
+            [TABLE],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    if has_foreign_keys {
+        return Err(Error::UnsupportedSource);
+    }
+    let mut statement = connection
+        .prepare(
+            "SELECT name, upper(type), \"notnull\", pk, dflt_value IS NULL
+             FROM pragma_table_xinfo(?1) ORDER BY cid",
+        )
+        .map_err(sql_error)?;
+    let mut rows = statement.query([TABLE]).map_err(sql_error)?;
+    for (name, declared_type, required) in [
+        ("id", "TEXT", false),
+        ("session_id", "TEXT", false),
+        ("hash", "TEXT", true),
+        ("mime", "TEXT", true),
+        ("bytes", "INTEGER", true),
+        ("name", "TEXT", false),
+        ("width", "INTEGER", false),
+        ("height", "INTEGER", false),
+        ("duration_ms", "INTEGER", false),
+        ("metadata", "TEXT", false),
+        ("time_created", "INTEGER", true),
+        ("time_updated", "INTEGER", true),
+    ] {
+        let row = rows
+            .next()
+            .map_err(sql_error)?
+            .ok_or(Error::UnsupportedSource)?;
+        if row.get_ref(0).map_err(sql_error)?.as_str().ok() != Some(name)
+            || row.get_ref(1).map_err(sql_error)?.as_str().ok() != Some(declared_type)
+            || row.get::<_, bool>(2).map_err(sql_error)? != required
+            || row.get::<_, i64>(3).map_err(sql_error)? != i64::from(name == "id")
+            || !row.get::<_, bool>(4).map_err(sql_error)?
+        {
+            return Err(Error::UnsupportedSource);
+        }
+    }
+    if rows.next().map_err(sql_error)?.is_some() {
         return Err(Error::UnsupportedSource);
     }
     Ok(())

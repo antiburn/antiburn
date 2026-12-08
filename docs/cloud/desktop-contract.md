@@ -679,8 +679,12 @@ current folder consent and source evidence before capturing a saved selection.
 If a source's complete folder binding exceeds the local record limit, Desktop
 reports a scan gap and continues with the other sources on the page.
 When it reaches the last discovery page, it schedules the next discovery
-60 seconds later. After an
-upgrade, an unchanged Claude, Codex, or Pi file can be offered again if its
+60 seconds later. On restart, Desktop rechecks previously skipped sources
+under the current saved folder rules. If an updated build can admit a source,
+its matching sessions can upload without new folder approval. **Sync now**
+also starts a new discovery pass when the scheduler is idle.
+
+After an upgrade, an unchanged Claude, Codex, or Pi file can be offered again if its
 receipt uses the old observation format. That receipt does not prove a match with
 `file-generation-v1`, so the re-offer can require more capture and transfer work.
 If the same scan is already active, Desktop reports its progress. Before
