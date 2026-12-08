@@ -181,15 +181,15 @@ impl Schema {
                 columns.insert(name, BTreeSet::new());
                 continue;
             }
+            if name.eq_ignore_ascii_case("blob_v2") {
+                validate_blob_catalog(connection, &mut schema_bytes)?;
+                columns.insert(name, BTreeSet::new());
+                continue;
+            }
             let fields = table_columns(connection, &name, &mut schema_bytes)?;
             if name == "automation" {
                 // The creator session does not own scheduler state.
                 validate_automation_table(connection, &fields)?;
-                columns.insert(name, BTreeSet::new());
-                continue;
-            }
-            if name.eq_ignore_ascii_case("blob_v2") {
-                validate_blob_catalog(connection)?;
                 columns.insert(name, BTreeSet::new());
                 continue;
             }
@@ -751,7 +751,7 @@ fn validate_inbox_restart_default(connection: &Connection) -> Result<()> {
 
 /// Exclude the OpenCode 2.4.5 file catalog. Its session ID is a label, and
 /// the file bytes are outside SQLite. Check the schema without reading rows.
-fn validate_blob_catalog(connection: &Connection) -> Result<()> {
+fn validate_blob_catalog(connection: &Connection, schema_bytes: &mut usize) -> Result<()> {
     const TABLE: &str = "blob_v2";
     ordinary_table(connection, TABLE)?;
     let has_foreign_keys: bool = connection
@@ -772,6 +772,7 @@ fn validate_blob_catalog(connection: &Connection) -> Result<()> {
         .map_err(sql_error)?;
     let mut rows = statement.query([TABLE]).map_err(sql_error)?;
     for (name, declared_type, required) in [
+        // The hash migration declares `TEXT PRIMARY KEY` without `NOT NULL`.
         ("id", "TEXT", false),
         ("session_id", "TEXT", false),
         ("hash", "TEXT", true),
@@ -797,9 +798,13 @@ fn validate_blob_catalog(connection: &Connection) -> Result<()> {
         {
             return Err(Error::UnsupportedSource);
         }
+        *schema_bytes += name.len();
     }
     if rows.next().map_err(sql_error)?.is_some() {
         return Err(Error::UnsupportedSource);
+    }
+    if *schema_bytes > MAX_SCHEMA_BYTES {
+        return Err(Error::Limit);
     }
     Ok(())
 }
