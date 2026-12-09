@@ -81,7 +81,7 @@ fn native_pi_path(log: &SessionLog) -> Option<&Path> {
 #[cfg(test)]
 #[tokio::test]
 async fn old_pi_cache_reopens_when_the_same_file_changes() {
-    use super::super::{DiscoveryEnvironment, SessionKey, session_log_read};
+    use super::{DiscoveryEnvironment, SessionKey, session_log_read};
     use std::fs::{File, FileTimes};
     use std::time::{Duration, UNIX_EPOCH};
 
