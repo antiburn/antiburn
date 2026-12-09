@@ -7,11 +7,12 @@ fn cloud_folder_queries_use_their_page_indexes() {
     store.initialize_cloud_setup().unwrap();
     let connection = store.lock();
     let recent_projects = format!("{RECENT_SESSIONS}{RECENT_PROJECTS}");
+    let opencode_hints = opencode_hints_sql();
     for (query, keys, index) in [
         (SUGGESTION_PAGE, &["", "", "32"][..], "cloud_session_cwd"),
         (recent_projects.as_str(), &["32"][..], "cloud_session_cwd"),
         (
-            OPENCODE_HINTS,
+            opencode_hints.as_str(),
             &["/Example/project", "32"][..],
             "cloud_opencode_cwd",
         ),
@@ -32,6 +33,34 @@ fn cloud_folder_queries_use_their_page_indexes() {
             "Expected {index}: {steps:?}"
         );
     }
+}
+
+#[test]
+fn cloud_project_hint_returns_the_raw_id_for_a_scoped_opencode_session() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory(directory.path()).unwrap();
+    let key = crate::store::selected_source::OpenCodeDatabaseBinding {
+        database_path: directory.path().join("opencode.db"),
+        file_identity: "fixture".into(),
+    }
+    .session_key(&"x".repeat(128));
+    let label = crate::store::selected_source::opencode_v2_source_label(&key.session_id);
+    store
+        .lock()
+        .execute(
+            "INSERT INTO session (environment_key, agent, session_id, source_kind, source_label,
+            source_format, cwd, first_seen_at, last_seen_at)
+          VALUES ('native', 'opencode', ?1, 'providerDb', ?2,
+            '\"open_code_v2_sqlite\"', '/Example/project', 'now', 'now')",
+            params![key.session_id, label],
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .cloud_opencode_session_ids(&["/Example/project".into()], 1)
+            .unwrap(),
+        ["x".repeat(128)],
+    );
 }
 
 #[test]

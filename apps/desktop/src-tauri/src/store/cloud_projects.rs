@@ -14,6 +14,11 @@ const OPENCODE_HINT_FILTER: &str = "WHERE environment_key='native' AND wsl_distr
       AND length(CAST(native_id AS BLOB)) BETWEEN 1 AND 128
       AND cwd=?1
     ORDER BY session_id COLLATE BINARY LIMIT ?2";
+
+fn opencode_hints_sql() -> String {
+    let native_id = antiburn_checks_store::opencode_native_session_id_sql("session_id");
+    format!("SELECT ({native_id}) AS native_id FROM session {OPENCODE_HINT_FILTER}")
+}
 const SUGGESTION_PAGE: &str =
     "SELECT environment_key, cwd, json_group_array(DISTINCT agent), count(*),
             MAX(updated_at_epoch)
@@ -107,10 +112,7 @@ impl Store {
             "Choose bounded cached project metadata"
         );
         let connection = self.lock();
-        let native_id = antiburn_checks_store::opencode_native_session_id_sql("session_id");
-        let mut statement = connection.prepare(&format!(
-            "SELECT ({native_id}) AS native_id FROM session {OPENCODE_HINT_FILTER}"
-        ))?;
+        let mut statement = connection.prepare(&opencode_hints_sql())?;
         let mut ids = Vec::new();
         for (index, cwd) in cwds.iter().enumerate() {
             let remaining = limit - ids.len();
