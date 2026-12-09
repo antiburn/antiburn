@@ -532,18 +532,31 @@ describe("removal and restoration", () => {
     )
   })
 
-  it("includes a previously excluded sibling after the last retained root is removed", () => {
-    const { inputs } = createFolderSyncFixture("empty")
-    let draft = addFolderToDraft(inputs, createFolderSyncDraft(inputs), "projects")
-    draft = removeFolderFromDraft(inputs, draft, "website")
-    draft = setFolderWorkspace(inputs, draft, "antiburn", teamWorkspaceId)
-    draft = removeFolderFromDraft(inputs, draft, "projects", "keep")
-    draft = removeFolderFromDraft(inputs, draft, "antiburn")
-    draft = removeFolderFromDraft(inputs, draft, "experiments")
-    expect(draft.excludedIds).not.toContain("website")
-    draft = addFolderToDraft(inputs, draft, "work")
-    expect(ids(getFolderSyncReady(inputs, draft))).toContain("website")
-  })
+  it.each(["preview", "reloaded saved choices"] as const)(
+    "clears an orphaned sibling exclusion only in the preview: %s",
+    (mode) => {
+      const { inputs } = createFolderSyncFixture("empty")
+      const preview = mode === "preview"
+      let draft = addFolderToDraft(
+        inputs,
+        createFolderSyncDraft(inputs, undefined, { preview }),
+        "projects",
+      )
+      draft = removeFolderFromDraft(inputs, draft, "website")
+      draft = setFolderWorkspace(inputs, draft, "antiburn", teamWorkspaceId)
+      draft = removeFolderFromDraft(inputs, draft, "projects", "keep")
+      if (!preview) {
+        const { roots, assignments, excludedIds, reviewedIds = [] } = draft
+        draft = createFolderSyncDraft(inputs, { roots, assignments, excludedIds, reviewedIds })
+      }
+      draft = removeFolderFromDraft(inputs, draft, "antiburn")
+      expect(draft.excludedIds).toContain("website")
+      draft = removeFolderFromDraft(inputs, draft, "experiments")
+      expect(draft.excludedIds.includes("website")).toBe(!preview)
+      draft = addFolderToDraft(inputs, draft, "work")
+      expect(ids(getFolderSyncReady(inputs, draft)).includes("website")).toBe(preview)
+    },
+  )
 
   it("keeps nested children outside an excluded parent and restores through overlap", () => {
     const { inputs } = createFolderSyncFixture("empty")

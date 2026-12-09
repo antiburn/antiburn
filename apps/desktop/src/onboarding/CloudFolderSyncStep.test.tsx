@@ -390,6 +390,78 @@ it("returns picker cancellation to its opener and ignores a late result after un
   await act(async () => resolve({ kind: "picked", folderId: "locked" }))
   expect(actions.requestAccess).not.toHaveBeenCalled()
 })
+
+it("keeps a picked preview parent and uses host catalog updates during and after the pick", async () => {
+  let resolve!: (value: PickerOutcome) => void
+  const actions = callbacks({
+    pickFolder: () =>
+      new Promise((done) => {
+        resolve = done
+      }),
+  })
+  const seed = { roots: [{ folderId: "brand", workspaceId: "personal" }] }
+  const picked = {
+    id: "picked",
+    parentId: "studio",
+    name: "Picked parent",
+    displayPath: "/Example/Picked",
+    kind: "folder",
+    access: "ready",
+  } as const
+  const discovered = {
+    ...picked,
+    id: "discovered",
+    parentId: null,
+    name: "Discovered",
+    displayPath: "/Example/Discovered",
+  }
+  const updated = {
+    ...inputs,
+    folders: [
+      ...inputs.folders.map((folder) =>
+        folder.id === "brand" ? { ...folder, counts: { sessions: 7 } } : folder,
+      ),
+      discovered,
+    ],
+    suggestionIds: [discovered.id],
+  }
+  const view = render(<CloudFolderSyncStep inputs={inputs} seed={seed} actions={actions} />)
+  fireEvent.click(screen.getByRole("button", { name: "Add folder" }))
+  view.rerender(<CloudFolderSyncStep inputs={updated} seed={seed} actions={actions} />)
+  await act(async () =>
+    resolve({
+      kind: "picked",
+      folderId: picked.id,
+      folders: [
+        ...inputs.folders.map((folder) =>
+          folder.id === "brand" ? { ...folder, parentId: picked.id } : folder,
+        ),
+        picked,
+      ],
+    }),
+  )
+  const dialog = screen.getByRole("dialog", { name: "Add Picked parent?" })
+  expect(within(dialog).getByText("Brand")).toBeVisible()
+  fireEvent.click(within(dialog).getByRole("button", { name: "Add Picked parent" }))
+  expect(screen.getByRole("button", { name: "Remove Picked parent" })).toBeVisible()
+  expect(screen.getByRole("button", { name: "Remove Brand" })).toBeVisible()
+  expect(screen.getByText("7 sessions")).toBeVisible()
+  expect(screen.getByRole("button", { name: "Add Discovered" })).toBeVisible()
+
+  view.rerender(
+    <CloudFolderSyncStep
+      inputs={{
+        ...updated,
+        folders: [...updated.folders, { ...picked, access: "requires-access" }],
+      }}
+      seed={seed}
+      actions={actions}
+    />,
+  )
+  expect(screen.getByRole("button", { name: "Resolve access for Picked parent" })).toBeVisible()
+  expect(screen.getByRole("button", { name: "Start syncing" })).toBeDisabled()
+})
+
 it("keeps denied branches blocked until access is granted", async () => {
   const requestAccess = vi
     .fn<FolderSyncActions["requestAccess"]>()

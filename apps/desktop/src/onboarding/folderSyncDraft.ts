@@ -77,6 +77,8 @@ export type FolderSyncDraft = {
   roots: readonly { folderId: FolderId; workspaceId: WorkspaceId }[]
   assignments: Readonly<Record<FolderId, WorkspaceId>>
   excludedIds: readonly FolderId[]
+  /** Preview only. Map an excluded folder to the former root that still has retained children. */
+  retainedExclusionScopes?: Readonly<Record<FolderId, FolderId>>
   reviewedIds?: readonly FolderId[] | undefined
   grantedAccessIds: readonly FolderId[]
   expansion: Readonly<Record<FolderId, boolean>>
@@ -159,15 +161,17 @@ export function isFolderAncestor(
 ): boolean {
   return ancestry(indexFolders(inputs), folderId).includes(ancestorId)
 }
-/** Start an independent draft from a host seed. */
+/** Start an independent draft. Only previews track exclusions under removed roots. */
 export function createFolderSyncDraft(
   inputs: FolderSyncInputs,
   seed?: FolderSyncSeed,
+  { preview = false } = {},
 ): FolderSyncDraft {
   const draft: FolderSyncDraft = {
     roots: seed?.roots.map((root) => ({ ...root })) ?? [],
     assignments: seed?.assignments ?? {},
     excludedIds: seed?.excludedIds ?? [],
+    ...(preview ? { retainedExclusionScopes: {} } : {}),
     reviewedIds: seed?.reviewedIds ?? [],
     grantedAccessIds: [],
     expansion: {},
@@ -514,12 +518,21 @@ export function addFolderToDraft(
   return reviewBranch(
     index,
     {
-      ...draft,
+      ...clearFolderExclusion(draft, folderId),
       roots: [...draft.roots, { folderId, workspaceId }],
-      excludedIds: draft.excludedIds.filter((id) => id !== folderId),
     },
     folderId,
   )
+}
+function clearFolderExclusion(draft: FolderSyncDraft, folderId: FolderId): FolderSyncDraft {
+  if (!draft.excludedIds.includes(folderId)) return draft
+  const next = { ...draft, excludedIds: draft.excludedIds.filter((id) => id !== folderId) }
+  if (draft.retainedExclusionScopes?.[folderId] !== undefined) {
+    const retainedExclusionScopes = { ...draft.retainedExclusionScopes }
+    delete retainedExclusionScopes[folderId]
+    next.retainedExclusionScopes = retainedExclusionScopes
+  }
+  return next
 }
 /** Clear one exclusion while preserving unrelated excluded branches. */
 export function restoreFolderInDraft(
@@ -531,11 +544,7 @@ export function restoreFolderInDraft(
   if (membership(index, draft, folderId).excludedBy !== folderId) return draft
   return reveal(
     index,
-    reviewBranch(
-      index,
-      { ...draft, excludedIds: draft.excludedIds.filter((id) => id !== folderId) },
-      folderId,
-    ),
+    reviewBranch(index, clearFolderExclusion(draft, folderId), folderId),
     folderId,
   )
 }
@@ -558,10 +567,9 @@ export function confirmFolderOverlap(
   if (excludedParent) assignments[folderId] = workspaceId
   for (const root of overlap.affectedRoots) assignments[root.folderId] = root.workspaceId
   let next: FolderSyncDraft = {
-    ...draft,
+    ...clearFolderExclusion(draft, folderId),
     roots,
     assignments,
-    excludedIds: draft.excludedIds.filter((id) => id !== folderId),
   }
   next = reviewBranch(index, next, folderId)
   for (const root of overlap.affectedRoots) next = reveal(index, next, root.folderId)
@@ -670,7 +678,7 @@ export function removeFolderFromDraft(
     delete assignments[folderId]
     if (!needsExclusion) reviewed?.delete(folderId)
   }
-  const excludedIds = needsExclusion
+  let excludedIds = needsExclusion
     ? [...new Set([...draft.excludedIds, folderId])]
     : [...draft.excludedIds]
   if (isRoot && choice === "all")
@@ -684,8 +692,35 @@ export function removeFolderFromDraft(
       if (excludedAt >= 0) excludedIds.splice(excludedAt, 1)
     }
   for (const child of retained) delete assignments[child.folderId]
+  const previewScopes = draft.retainedExclusionScopes
+  const retainedExclusionScopes: Record<FolderId, FolderId> = {}
+  if (previewScopes) {
+    const remainingBranches = new Set(roots.flatMap((root) => ancestry(index, root.folderId)))
+    const rootIds = new Set(roots.map((root) => root.folderId))
+    excludedIds = excludedIds.filter((id) => {
+      const chain = ancestry(index, id)
+      if (chain.some((ancestor) => rootIds.has(ancestor))) return true
+      const scope =
+        isRoot && retained.length && chain.includes(folderId) ? folderId : previewScopes[id]
+      if (!scope) return true
+      if (remainingBranches.has(scope)) {
+        retainedExclusionScopes[id] = scope
+        return true
+      }
+      delete assignments[id]
+      reviewed?.delete(id)
+      return false
+    })
+  }
   const reviewedIds = reviewed && [...reviewed]
-  return { ...draft, roots, assignments, excludedIds, reviewedIds }
+  return {
+    ...draft,
+    roots,
+    assignments,
+    excludedIds,
+    reviewedIds,
+    ...(previewScopes ? { retainedExclusionScopes } : {}),
+  }
 }
 
 /** Return the effective assignments that the user reviewed, including blocked folders. */

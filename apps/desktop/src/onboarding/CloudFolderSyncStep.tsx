@@ -58,6 +58,11 @@ import {
   type FolderSyncSeed,
   type Workspace,
 } from "./folderSyncDraft"
+import {
+  mergePickedFolders,
+  recordPickedFolders,
+  type PickedFolders,
+} from "./folderSyncCatalog"
 import "./onboarding.css"
 import "./folder-sync-step.css"
 
@@ -617,19 +622,15 @@ export function CloudFolderSyncStep({
   notice?: ReactNode
   addFolderButton?: RefObject<HTMLButtonElement | null>
 }) {
-  const [pickedCatalog, setPickedCatalog] = useState<readonly Folder[] | null>(null)
-  const inputs = pickedCatalog
-    ? {
-        ...hostInputs,
-        folders: [
-          ...hostInputs.folders,
-          ...pickedCatalog.filter(
-            (folder) => !hostInputs.folders.some(({ id }) => id === folder.id),
-          ),
-        ],
-      }
-    : hostInputs
-  const [draft, setDraft] = useState(() => createFolderSyncDraft(inputs, seed))
+  const [pickedFolders, setPickedFolders] = useState<PickedFolders | null>(null)
+  const latestHostInputs = useRef(hostInputs)
+  const inputs =
+    !confirmation && pickedFolders
+      ? { ...hostInputs, folders: mergePickedFolders(hostInputs.folders, pickedFolders) }
+      : hostInputs
+  const [draft, setDraft] = useState(() =>
+    createFolderSyncDraft(inputs, seed, { preview: !confirmation }),
+  )
   const [revision, setRevision] = useState(confirmation?.revision)
   const [pending, setPending] = useState<Pending | null>(null)
   const [busy, setBusy] = useState(false)
@@ -884,8 +885,8 @@ export function CloudFolderSyncStep({
     setDraft(next)
     if (membership.covered || membership.excludedBy) focusRow(next, id, true, catalog)
     else setFocusRequest({ kind: "ordinary", id })
-    if (membership.covered && membership.blockedBy)
-      announce(`${folder.name} is under ${byId.get(membership.blockedBy)!.name}.`)
+    const blocker = catalog.folders.find((entry) => entry.id === membership.blockedBy)
+    if (membership.covered && blocker) announce(`${folder.name} is under ${blocker.name}.`)
     else
       announce(
         `${folder.name} ${membership.covered ? "is already on the sync list" : "added"}.`,
@@ -908,11 +909,26 @@ export function CloudFolderSyncStep({
       inFlight.current = false
       setBusy(false)
       if (outcome.kind === "picked") {
-        if (outcome.folders && !confirmation) setPickedCatalog(outcome.folders)
-        addFolder(
-          outcome.folderId,
-          outcome.folders ? { ...inputs, folders: outcome.folders } : inputs,
-        )
+        if (confirmation) {
+          addFolder(
+            outcome.folderId,
+            outcome.folders ? { ...inputs, folders: outcome.folders } : inputs,
+          )
+        } else {
+          const nextPicked = outcome.folders
+            ? recordPickedFolders(
+                pickedFolders ?? { additions: new Map(), parents: new Map() },
+                inputs.folders,
+                outcome.folders,
+              )
+            : pickedFolders
+          const host = latestHostInputs.current
+          setPickedFolders(nextPicked)
+          addFolder(outcome.folderId, {
+            ...host,
+            folders: nextPicked ? mergePickedFolders(host.folders, nextPicked) : host.folders,
+          })
+        }
       } else setFocusRequest({ kind: "picker", element })
     } catch {
       if (mounted.current && generation.current === token) {
@@ -1691,7 +1707,9 @@ export function CloudFolderSyncStep({
       )}
       <span
         hidden
-        ref={() => {
+        ref={(node) => {
+          if (!node) return
+          latestHostInputs.current = hostInputs
           const request = focusRequest
           if (
             !request ||
