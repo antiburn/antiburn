@@ -84,6 +84,18 @@ async fn index(store: &Store, home: &Path, logs: Vec<SessionLog>, now: i64) {
     writer.finish().unwrap();
 }
 
+fn indexed_pi_ids(store: &Store) -> Vec<String> {
+    let connection = store.lock();
+    let mut query = connection
+        .prepare("SELECT session_id FROM session WHERE agent = 'pi' ORDER BY session_id")
+        .unwrap();
+    query
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
 #[tokio::test]
 async fn pi_history_preserves_verified_grouping_after_worktree_removal_and_expires() {
     const FIXTURE_HOME: &str = "ANTIBURN_TEST_PI_HISTORY_HOME";
@@ -146,12 +158,14 @@ async fn pi_history_preserves_verified_grouping_after_worktree_removal_and_expir
     let expired = "019e61cd-aaaa-7bbb-8ccc-dddddddddddf";
     let excluded = "019e61cd-aaaa-7bbb-8ccc-dddddddddddc";
     let key = |id| SessionKey::new("native", AgentKind::Pi.slug(), id);
-    pi_session(&home, observed, &cwd, boundary, now);
+    let observed_path = pi_session(&home, observed, &cwd, boundary, now);
+    let observed_bytes = std::fs::read(&observed_path).unwrap();
     let excluded_path = pi_session(&home, excluded, &cwd, now, now);
     let discovered = discover_pi(now).await;
     assert_eq!(discovered.len(), 2);
     assert!(discovered.iter().all(|log| log.updated_at == Some(now)));
     index(&store, &home, discovered, now).await;
+    assert_eq!(indexed_pi_ids(&store), [excluded, observed]);
 
     let row = store.session(&key(observed)).unwrap().unwrap();
     assert_eq!(row.cwd.as_deref(), cwd.to_str());
@@ -161,12 +175,13 @@ async fn pi_history_preserves_verified_grouping_after_worktree_removal_and_expir
     assert_eq!(row.activity_source, "event");
     assert_eq!(store.apply_session_retention(now).unwrap().0, 0);
 
+    let cold_path = pi_session(&home, cold, &cwd, now, now);
+    let cold_bytes = std::fs::read(&cold_path).unwrap();
     git(
         &main,
         &["worktree", "remove", "--force", worktree.to_str().unwrap()],
     );
     assert!(!cwd.exists());
-    pi_session(&home, cold, &cwd, now, now);
     let expired_path = pi_session(&home, expired, &cwd, boundary - 1, now);
     let discovered = discover_pi(now).await;
     assert_eq!(discovered.len(), 4);
@@ -174,12 +189,27 @@ async fn pi_history_preserves_verified_grouping_after_worktree_removal_and_expir
         matches!(&log.source, SessionSource::File(path) if path == &expired_path)
             && log.updated_at == Some(now)
     }));
+    let fresh_store = Store::open(&home.join("fresh-store")).unwrap();
+    assert!(indexed_pi_ids(&fresh_store).is_empty());
+    index(&fresh_store, &home, discovered.clone(), now).await;
+    assert_eq!(indexed_pi_ids(&fresh_store), [excluded, observed, cold]);
+    let cold_row = fresh_store.session(&key(cold)).unwrap().unwrap();
+    assert_eq!(cold_row.recorded_cwd.as_deref(), cwd.to_str());
+    assert!(cold_row.project_root.is_none());
+    drop(fresh_store);
+
+    drop(store);
+    let store = Store::open(&data_dir).unwrap();
     index(&store, &home, discovered, now).await;
+    index(&store, &home, discover_pi(now).await, now).await;
+    assert_eq!(indexed_pi_ids(&store), [excluded, observed, cold]);
     assert_eq!(store.session(&key(observed)).unwrap(), Some(row));
     let row = store.session(&key(cold)).unwrap().unwrap();
     assert_eq!(row.cwd.as_deref(), cwd.to_str());
     assert!(row.project_root.is_none());
     assert!(store.session(&key(expired)).unwrap().is_none());
+    assert_eq!(std::fs::read(&observed_path).unwrap(), observed_bytes);
+    assert_eq!(std::fs::read(&cold_path).unwrap(), cold_bytes);
 
     store
         .replace_repositories(&[crate::store::RepositoryRecord {
