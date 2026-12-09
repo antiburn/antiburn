@@ -15,7 +15,7 @@ const MAX_REVIEWED_FOLDERS: usize = 512;
 /// workspace authority come from the desktop.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct Confirmation {
+pub(crate) struct Confirmation {
     pub(super) expected_revision: String,
     pub(super) mode: Mode,
     pub(super) selection: Selection,
@@ -33,7 +33,7 @@ pub(super) enum Mode {
 /// Keep explicit root order and the exact set the editor reviewed.
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct Selection {
+pub(crate) struct Selection {
     pub(super) roots: Vec<Root>,
     #[serde(default)]
     pub(super) assignments: BTreeMap<String, String>,
@@ -186,18 +186,10 @@ pub(super) fn bind(
     for assignment in &request.assignments {
         let id = &assignment.folder_id;
         let stored = previous.choices.get(id);
-        if !approve.contains(id)
-            && let Some(stored) = stored
-            && matches!(&stored.decision, FolderDecision::LegacyConflict { assignments, .. }
-                if assignments.iter().any(|entry| entry.workspace.id == assignment.workspace_id))
-        {
-            choices.insert(id.clone(), stored.clone());
-            continue;
-        }
         let same_destination = stored.filter(|choice| match &choice.decision {
-            FolderDecision::Approved { workspace, .. }
-            | FolderDecision::Blocked { workspace }
-            | FolderDecision::NeedsReview { workspace } => workspace.id == assignment.workspace_id,
+            FolderDecision::Approved { workspace, .. } | FolderDecision::Blocked { workspace } => {
+                workspace.id == assignment.workspace_id
+            }
             _ => false,
         });
         let workspace = workspaces.get(&assignment.workspace_id);

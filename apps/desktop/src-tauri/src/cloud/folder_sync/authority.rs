@@ -1,9 +1,6 @@
 //! Provide current device authority to the standalone capture worker.
 
-use super::super::{
-    Controller,
-    engine::{RequestAuthority, SharedEngine},
-};
+use super::super::{Controller, engine::SharedEngine};
 use antiburn_cloud_capture::TransportError;
 use antiburn_cloud_sync::{
     policy::{PolicyOwner, PolicyStore},
@@ -31,23 +28,47 @@ impl Authority for DesktopAuthority {
     async fn authorize(
         &self,
         delivery: &Delivery,
-        _operation: Operation,
+        operation: Operation,
     ) -> Result<String, TransportError> {
         let app = self.0.clone();
         let delivery = delivery.clone();
-        let generation = app.state::<Controller>().account_generation.load(Ordering::Acquire);
+        let generation = app
+            .state::<Controller>()
+            .account_generation
+            .load(Ordering::Acquire);
         let read = app.state::<Controller>().reads.clone();
         read.run(move || {
             let controller = app.state::<Controller>();
+            let reconcile = matches!(
+                operation,
+                Operation::ReconcileReserve | Operation::ReconcileStatus | Operation::Cancel
+            );
             let current = || {
                 controller.account_generation.load(Ordering::Acquire) == generation
-                    && upload_allowed(&app, &delivery).unwrap_or(false)
+                    && (reconcile || upload_allowed(&app, &delivery).unwrap_or(false))
             };
             let mut engine = SharedEngine::new(&controller.engine, generation);
             Ok(engine.capture_token(&delivery, &current))
         })
         .await
         .map_err(|_| TransportError::Offline)?
+    }
+
+    fn authorize_upload_target(
+        &self,
+        delivery: &Delivery,
+        origin: &str,
+        path: &str,
+    ) -> Result<(), TransportError> {
+        // Only an authenticated response from the configured API can supply
+        // this signed target. The transport checks the full request binding.
+        let https = origin.starts_with("https://");
+        let local = cfg!(debug_assertions) && origin == delivery.service.resource;
+        if path.starts_with('/') && (https || local) && upload_allowed(&self.0, delivery)? {
+            Ok(())
+        } else {
+            Err(TransportError::Unauthorized)
+        }
     }
 }
 
@@ -59,7 +80,9 @@ fn upload_allowed(app: &AppHandle, delivery: &Delivery) -> Result<bool, Transpor
     };
     let store = app.state::<crate::store::Store>();
     let mut connection = store.lock();
-    let transaction = connection.transaction().map_err(|_| TransportError::Offline)?;
+    let transaction = connection
+        .transaction()
+        .map_err(|_| TransportError::Offline)?;
     let saved = super::read_saved(&transaction, &owner).map_err(|_| TransportError::Offline)?;
     if saved.paused {
         return Ok(false);

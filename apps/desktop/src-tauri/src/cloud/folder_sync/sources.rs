@@ -4,16 +4,13 @@
 //! provider metadata only. A listing does not approve a root or any project.
 
 use crate::{
-    cloud::{
-        file_sources::{self, CursorRoots, TreeScan},
-        sync::discover_root_page,
-    },
+    cloud::file_sources::{self, CursorRoots, TreeScan},
     store::cloud_capture::{RootScope, SourceKind, SourceSelection, sync::valid_project_path},
 };
 use antiburn_cloud_capture::{
     Candidate, CaptureSourceKind, EntryKind, Error, Limits, ProjectEvidence,
     SourceDirectoryEntries, SourceDirectoryGeneration, SourceLocator, activity::ActivityEvidence,
-    file_generation_key, routing::RoutingEvidence,
+    discover_claude_page, discover_opencode_page, file_generation_key, routing::RoutingEvidence,
 };
 use antiburn_local::discovery::{
     AgentExplorer,
@@ -276,6 +273,13 @@ pub(super) struct ListedSource {
     candidate: Candidate,
 }
 
+impl ListedSource {
+    /// Use this scoped key to acquire the durable observation fence.
+    pub(super) fn source_id(&self) -> &str {
+        self.candidate.source_id()
+    }
+}
+
 /// A page safe to retry at the same input cursor. Save page results before
 /// advancing `next_cursor`. An unfinished tree can return no new cursor.
 pub(super) struct ProviderPage {
@@ -345,8 +349,11 @@ impl ProviderScan {
             }
             tree.unique_page(after, size, &tree_limits)?
         } else {
-            discover_root_page(kind, &self.root.path, after, size)
-                .map_err(|_| Error::UnsupportedSource)?
+            let limits = Limits {
+                discovery_sessions: size,
+                ..limits.clone()
+            };
+            read_root_page(kind, Path::new(&self.root.path), after, &limits)?
         };
         require_current(current)?;
         let mut partial = page.partial;
@@ -370,6 +377,41 @@ impl ProviderScan {
             partial,
             visited: page.visited,
         })
+    }
+}
+
+/// Read one page from the provider's own file or database key order.
+fn read_root_page(
+    kind: SourceKind,
+    path: &Path,
+    after: Option<&str>,
+    limits: &Limits,
+) -> Result<file_sources::Page, Error> {
+    match kind {
+        SourceKind::ClaudeJsonl => {
+            let page = discover_claude_page(path, after, limits)?;
+            Ok(file_sources::Page {
+                visited: page.candidates.len(),
+                candidates: page.candidates,
+                next_cursor: page.next_cursor,
+                partial: false,
+            })
+        }
+        SourceKind::OpenCodeSqliteV2 => {
+            let page = discover_opencode_page(path, after, limits)?;
+            Ok(file_sources::Page {
+                visited: page.candidates.len(),
+                candidates: page.candidates,
+                next_cursor: page.next_cursor,
+                partial: false,
+            })
+        }
+        _ => file_sources::discover_page(
+            kind,
+            path,
+            after,
+            &file_sources::root_limits(kind, limits.clone()),
+        ),
     }
 }
 

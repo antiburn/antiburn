@@ -961,21 +961,18 @@ mod tests {
     }
 
     const CLOUD_ACCOUNT_COMMANDS: &[&str] = &[
-        "cloud_backfill_sync",
         "cloud_begin",
         "cloud_cancel",
-        "cloud_enable_sync",
+        "cloud_folder_sync_inspect",
+        "cloud_folder_sync_now",
+        "cloud_folder_sync_read",
+        "cloud_folder_sync_request_access",
+        "cloud_folder_sync_save",
+        "cloud_folder_sync_set_paused",
         "cloud_open_dashboard",
-        "cloud_open_project_folder",
-        "cloud_project_groups",
-        "cloud_reapprove_team_sync",
-        "cloud_retry_sync",
         "cloud_save_draft",
-        "cloud_set_sync_enabled",
-        "cloud_set_sync_project",
         "cloud_sign_out",
         "cloud_status",
-        "cloud_sync_status",
         "cloud_workspaces",
     ];
 

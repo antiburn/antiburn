@@ -68,6 +68,7 @@ pub(super) struct Catalog {
     finished: Option<CatalogStatus>,
     rows: Rows,
     picked: BTreeSet<PathBuf>,
+    retired: BTreeSet<String>,
     directory_ids: BTreeMap<String, FolderId>,
     counts: BTreeMap<String, u64>,
     worktrees: BTreeMap<String, u32>,
@@ -76,6 +77,14 @@ pub(super) struct Catalog {
 impl Catalog {
     pub(super) fn folders(&self) -> &Rows {
         &self.rows
+    }
+
+    pub(super) fn suggestion_ids(&self) -> Vec<String> {
+        self.rows
+            .keys()
+            .filter(|id| !self.retired.contains(*id))
+            .cloned()
+            .collect()
     }
 
     /// Keep saved choices visible even when the current crawl cannot open them.
@@ -159,6 +168,14 @@ impl Catalog {
             .next_page()
             .await
             .map_err(|_| "Could not check work folders.")?;
+        for id in page.removed_ids {
+            if let Some(row) = self.rows.get_mut(id.as_str())
+                && !self.directory_ids.contains_key(id.as_str())
+            {
+                self.retired.insert(id.as_str().into());
+                row.access = FolderAccess::Unavailable;
+            }
+        }
         for folder in page.folders {
             self.insert(folder)?;
         }
@@ -177,8 +194,9 @@ impl Catalog {
     /// Upgrade the same editor row only if the opened directory agrees with
     /// its earlier identity. A replacement needs a new explicit choice.
     pub(super) fn recover_access(&mut self, id: &str, checked: Folder) -> Result<(), String> {
-        let old = self.rows.get(id).ok_or("The folder list changed.")?;
+        let old = self.rows.get_mut(id).ok_or("The folder list changed.")?;
         if checked.access != FolderAccess::Ready {
+            old.access = checked.access;
             return Ok(());
         }
         if self
@@ -186,6 +204,7 @@ impl Catalog {
             .get(id)
             .is_some_and(|expected| expected != &checked.id)
         {
+            old.access = FolderAccess::Unavailable;
             return Err("The folder changed. Choose it again.".into());
         }
         self.directory_ids.insert(id.into(), checked.id.clone());
@@ -193,6 +212,9 @@ impl Catalog {
         checked.id = old.id.clone();
         checked.parent_id = old.parent_id.clone();
         self.rows.insert(id.into(), checked);
+        self.retired.remove(id);
+        self.walk = None;
+        self.finished = None;
         self.refresh_parents();
         Ok(())
     }
@@ -211,14 +233,25 @@ impl Catalog {
         if self.rows.len() == MAX_ROWS && !self.rows.contains_key(&id) {
             return Err("The work folder list reached its limit.".into());
         }
+        if matches!(folder.access, FolderAccess::RequiresGrant(_))
+            && self
+                .rows
+                .get(&id)
+                .is_some_and(|row| row.access == FolderAccess::Ready)
+        {
+            // A background probe defers protected paths even after access.
+            return Ok(id);
+        }
         if verified {
             self.directory_ids.insert(id.clone(), folder.id);
             for (key, row) in &mut self.rows {
                 if key != &id && row.path == folder.path {
                     row.access = FolderAccess::Unavailable;
+                    self.retired.insert(key.clone());
                 }
             }
         }
+        self.retired.remove(&id);
         folder.id = editor_id;
         self.rows.insert(id.clone(), folder);
         Ok(id)
