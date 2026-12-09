@@ -98,10 +98,6 @@ pub(super) fn is_file(path: impl AsRef<Path>) -> bool {
 pub(super) fn exists(path: impl AsRef<Path>) -> bool {
     metadata(path).is_ok()
 }
-pub(super) fn read_to_string(path: impl AsRef<Path>) -> std::io::Result<String> {
-    admit(path.as_ref())?;
-    std::fs::read_to_string(path)
-}
 pub(super) fn open(path: impl AsRef<Path>) -> std::io::Result<std::fs::File> {
     admit(path.as_ref())?;
     std::fs::File::open(path)
