@@ -68,8 +68,15 @@ pub trait RequestFence: Send + Sync {
         Ok(())
     }
 
-    /// Admit one poll against the account access that issued this authorization.
+    /// Admit the first poll against the account that issued this authorization.
     fn admit(&self, start: &mut dyn FnMut()) -> Result<(), TransportError>;
+
+    /// Check the account before polling the body of an admitted PUT. A host
+    /// can use an atomic account check here so other authorized work does not
+    /// interrupt the admitted request.
+    fn admit_body(&self, start: &mut dyn FnMut()) -> Result<(), TransportError> {
+        self.admit(start)
+    }
 
     /// Observe a signed PUT only after its body supplies bytes to HTTP.
     /// The adapter drops the guard when the body ends or the request stops.
@@ -433,7 +440,10 @@ impl HttpTransport {
                             return Err(TransportError::Offline.into());
                         }
                         fence.check_dispatch(tx)?;
-                        Ok(poll_admitted(fence, || response.as_mut().poll(context))?)
+                        Ok(poll_admitted(
+                            |start| fence.admit(start),
+                            || response.as_mut().poll(context),
+                        )?)
                     }) {
                         Ok(progress) => {
                             started = true;
@@ -922,12 +932,12 @@ fn read_part_body(body: &mut dyn Read, chunk: &Chunk) -> Result<io::Cursor<Vec<u
 
 /// Poll once while the host holds the fence. A successful fence must call back.
 fn poll_admitted<T>(
-    fence: &dyn RequestFence,
+    admit: impl FnOnce(&mut dyn FnMut()) -> Result<(), TransportError>,
     poll: impl FnOnce() -> T,
 ) -> Result<T, TransportError> {
     let mut poll = Some(poll);
     let mut progress = None;
-    fence.admit(&mut || {
+    admit(&mut || {
         if let Some(poll) = poll.take() {
             progress = Some(poll());
         }
@@ -957,9 +967,10 @@ impl<R: AsyncRead + Unpin> AsyncRead for FencedReader<R> {
             body_activity,
         } = self.get_mut();
         let previous = buffer.filled().len();
-        match poll_admitted(fence.as_ref(), || {
-            Pin::new(reader).poll_read(context, buffer)
-        }) {
+        match poll_admitted(
+            |start| fence.admit_body(start),
+            || Pin::new(reader).poll_read(context, buffer),
+        ) {
             Ok(Poll::Ready(Ok(()))) if buffer.filled().len() > previous => {
                 progress.send_replace(Instant::now());
                 if body_activity.is_none() {
@@ -1140,15 +1151,28 @@ fn upload_attempt(headers: &HeaderMap) -> Result<Option<UploadAttempt>, Transpor
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
     use tokio::io::AsyncWriteExt as _;
 
-    struct AccountFence(Mutex<bool>);
+    struct AccountFence {
+        admission: Mutex<()>,
+        current: AtomicBool,
+    }
 
     impl RequestFence for AccountFence {
         fn admit(&self, start: &mut dyn FnMut()) -> Result<(), TransportError> {
-            let signed_in = self.0.try_lock().map_err(|_| TransportError::Offline)?;
-            if !*signed_in {
+            let _admission = self
+                .admission
+                .try_lock()
+                .map_err(|_| TransportError::Backpressure)?;
+            self.admit_body(start)
+        }
+
+        fn admit_body(&self, start: &mut dyn FnMut()) -> Result<(), TransportError> {
+            if !self.current.load(Ordering::Acquire) {
                 return Err(TransportError::Unauthorized);
             }
             start();
@@ -1186,7 +1210,10 @@ mod tests {
 
     #[tokio::test]
     async fn put_reader_rechecks_account_access_after_pending() {
-        let fence = Arc::new(AccountFence(Mutex::new(true)));
+        let fence = Arc::new(AccountFence {
+            admission: Mutex::new(()),
+            current: AtomicBool::new(true),
+        });
         let (reader, mut writer) = tokio::io::duplex(8);
         let mut reader = FencedReader {
             reader,
@@ -1196,7 +1223,17 @@ mod tests {
         };
         let mut byte = [0];
         writer.write_all(&[1]).await.unwrap();
-        reader.read_exact(&mut byte).await.unwrap();
+        let progress = poll_fn(|context| {
+            let _held = fence.admission.lock().unwrap();
+            let mut buffer = ReadBuf::new(&mut byte);
+            assert_eq!(
+                fence.admit(&mut || panic!("first poll must wait for admission")),
+                Err(TransportError::Backpressure)
+            );
+            Poll::Ready(Pin::new(&mut reader).poll_read(context, &mut buffer))
+        })
+        .await;
+        assert!(matches!(progress, Poll::Ready(Ok(()))));
         assert_eq!(byte, [1]);
 
         let progress = poll_fn(|context| {
@@ -1205,7 +1242,7 @@ mod tests {
         })
         .await;
         assert!(progress.is_pending());
-        *fence.0.try_lock().unwrap() = false;
+        fence.current.store(false, Ordering::Release);
         writer.write_all(&[2]).await.unwrap();
         let error = reader.read_exact(&mut byte).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
