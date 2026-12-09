@@ -736,6 +736,37 @@ async fn lost_reservation_replays_exact_request_after_restart() {
 }
 
 #[tokio::test]
+async fn new_capture_retries_when_an_earlier_upload_releases_the_source() {
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    server.state.lock().unwrap().refuse_first_reservation = true;
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let delivery = tree.pi(&server.service, "reinstall", 1);
+    queue.enqueue(vec![delivery.clone()]).await.unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+
+    until(async || released(&queue, "reinstall").await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+
+    let receipt = queue
+        .status("reinstall")
+        .await
+        .unwrap()
+        .unwrap()
+        .receipt
+        .unwrap();
+    assert_eq!(receipt.status.identity, delivery.identity);
+    assert!(receipt.status.integrity_accepted);
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.reserves.len(), 2);
+    assert_eq!(state.reserves[0], state.reserves[1]);
+}
+
+#[tokio::test]
 async fn verified_receipt_survives_failed_sqlite_commit_and_source_removal() {
     let server = Loopback::start().await;
     let service = server.service.clone();
