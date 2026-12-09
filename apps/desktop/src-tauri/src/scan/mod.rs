@@ -118,6 +118,7 @@ use crate::store::{
 };
 
 mod fingerprint;
+mod folder_evidence;
 pub mod live_poll;
 pub mod scoped;
 pub mod watch;
@@ -1842,12 +1843,23 @@ impl IncrementalAdmission<'_> {
                 Some(source) => source_is_available(source, record).await,
                 None => false,
             };
+        let folder_evidence = match source {
+            Some(source) => folder_evidence::read(self.store, record, source, self.io.now()).await,
+            None => Ok(None),
+        };
+        let folder_evidence = match self.io.checked(folder_evidence) {
+            Ok(evidence) => evidence,
+            Err(error) => {
+                self.fail(error);
+                return None;
+            }
+        };
         if self.io.cancelled() {
             return None;
         }
         let write_guard = Arc::clone(guard);
         let io = self.io.clone();
-        if !changed && !source_confirmed {
+        if !changed && !source_confirmed && folder_evidence.is_none() {
             let accepted = store_task(self.store, move |store| {
                 if io.cancelled() {
                     return Ok(false);
@@ -1881,7 +1893,15 @@ impl IncrementalAdmission<'_> {
             if io.cancelled() {
                 return Ok(None);
             }
-            let outcome = if source_confirmed {
+            let outcome = if let Some(evidence) = &folder_evidence {
+                store.upsert_scanned_session_if_current(
+                    &write_guard,
+                    &write_record,
+                    &evidence_agents,
+                    source_confirmed,
+                    Some(evidence),
+                )
+            } else if source_confirmed {
                 store.upsert_discovered_session_if_current(
                     &write_guard,
                     &write_record,

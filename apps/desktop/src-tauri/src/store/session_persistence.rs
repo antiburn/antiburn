@@ -277,12 +277,16 @@ pub(super) fn upsert_sessions_locked(
     records: &[SessionRecord],
     evidence_agents: &[&str],
     source_confirmed: bool,
+    folder_evidence: Option<&folder_session_evidence::FolderSessionEvidence>,
 ) -> Result<SessionUpsertResult> {
     let tx = connection.transaction()?;
     let mut incarnations = Vec::with_capacity(records.len());
     let now = crate::retention::unix_now();
     for record in records {
         let upserted = upsert_session_in(&tx, record)?;
+        if let Some(evidence) = folder_evidence {
+            folder_session_evidence::replace_in(&tx, &record.key, evidence)?;
+        }
         let generation_increased = upserted
             .previous_generation
             .is_none_or(|previous| upserted.source_generation > previous);
