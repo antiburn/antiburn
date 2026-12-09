@@ -5,7 +5,7 @@ use super::{
     sources::{ListedSource, SourceRead, read_source},
 };
 use crate::cloud::{
-    folder_catalog::{FolderAccess, inspect_folder, inspect_write_parent},
+    folder_catalog::{FolderAccess, inspect_folder, inspect_route_folders, missing_route_folder},
     repository_checkout::{CheckoutOrigin, lookup_checkout_origin},
     repository_origin::RepositoryOrigin,
     work::BlockingWork,
@@ -16,10 +16,10 @@ use antiburn_cloud_sync::{
         Activity, CoverageGap, FolderEvidence, ObservationFence, PolicySnapshot, RepositoryId,
         RouteEvidence, Routing, SourceEvidence, resolve,
     },
-    queue::{Queue, SourceObservation},
+    queue::{FolderProof, Queue, SourceObservation},
 };
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeSet, HashSet},
     path::{Path, PathBuf},
 };
 use tauri::{AppHandle, Manager};
@@ -97,38 +97,38 @@ async fn make_observation(
     } = read;
     let mut routes = Vec::new();
     let mut capture_folders = Vec::new();
+    let mut folder_proofs = BTreeSet::new();
+    let mut pi_origin_cwd = None;
     let mut routes_complete = project.scan_complete();
-    let known: BTreeMap<_, _> = saved
-        .folders
-        .iter()
-        .filter_map(|(id, folder)| Some((folder.directory_id.as_deref()?, id.as_str())))
-        .collect();
 
     for path in project.project_paths() {
-        match cwd_route(path, &known).await {
-            Ok(Some((evidence, path))) => {
-                capture_folders.push(path);
+        match cwd_route(path, saved, policy).await {
+            Ok(Some((evidence, proofs))) => {
+                capture_folders.push(path.to_owned());
+                folder_proofs.extend(proofs);
                 routes.push(RouteEvidence::OwnedCwd(evidence));
             }
             Ok(None) => {}
-            Err(()) => routes_complete = false,
+            Err(()) => {
+                routes_complete = false;
+                break;
+            }
+        }
+        if capture_folders.len() > 100 || folder_proofs.len() > 128 {
+            routes_complete = false;
+            break;
         }
     }
     if let Some(pi) = pi_routing {
         if capture_folders.is_empty()
             && routes_complete
-            && !saved
-                .folders
-                .values()
-                .any(|folder| folder.path == pi.recorded_cwd)
             && let Some(proof) = pi.git_origin
             && let Some(origin) = repository(&proof.fetch_url)
+            && missing_route_folder(pi.recorded_cwd.clone()).await
         {
+            pi_origin_cwd = Some(pi.recorded_cwd.clone());
             routes.push(RouteEvidence::PiOrigin(
-                FolderEvidence {
-                    folders: Vec::new(),
-                    checkout_origin: Some(origin),
-                },
+                historical_origin_route(&pi.recorded_cwd, saved, policy, origin),
                 proof,
             ));
         }
@@ -137,20 +137,20 @@ async fn make_observation(
                 routes.push(RouteEvidence::PiRepositoryAction(target, action));
             }
         }
-        for write in pi.successful_writes {
-            let Some(parent) = inspect_write_parent(&write.path).await else {
-                continue;
-            };
-            match cwd_route(&parent.path, &known).await {
-                Ok(Some((evidence, _))) => routes.push(RouteEvidence::PiWrite(evidence, write)),
-                Ok(None) => {}
-                Err(()) => routes_complete = false,
-            }
-        }
+        // A Pi write records a lexical target. Today's directory cannot prove
+        // which directory the tool wrote to.
     }
-    if !serde_json::to_vec(&routes).is_ok_and(|encoded| encoded.len() <= 8 * 1024) {
-        routes.clear();
+    if !serde_json::to_vec(&routes).is_ok_and(|encoded| encoded.len() <= 8 * 1024)
+        || !serde_json::to_vec(&(&capture_folders, &folder_proofs))
+            .is_ok_and(|encoded| encoded.len() <= 24 * 1024)
+    {
         routes_complete = false;
+    }
+    if !routes_complete {
+        routes.clear();
+        capture_folders.clear();
+        folder_proofs.clear();
+        pi_origin_cwd = None;
     }
     let activity = match activity {
         ActivityEvidence::Verified {
@@ -204,6 +204,8 @@ async fn make_observation(
         source_version,
         evidence,
         capture_folders,
+        folder_proofs: folder_proofs.into_iter().collect(),
+        pi_origin_cwd,
     }
 }
 
@@ -211,52 +213,114 @@ async fn make_observation(
 /// ancestry across an unreviewed checkout, a link, or an unreadable directory.
 async fn cwd_route(
     path: &Path,
-    known: &BTreeMap<&str, &str>,
-) -> Result<Option<(FolderEvidence, PathBuf)>, ()> {
+    saved: &SavedEditor,
+    policy: &PolicySnapshot,
+) -> Result<Option<(FolderEvidence, Vec<FolderProof>)>, ()> {
     let grants = HashSet::new();
     let folder = inspect_folder(path, &grants).await;
     match folder.access {
         FolderAccess::Missing => return Ok(None),
-        FolderAccess::Ready => {}
+        FolderAccess::Ready if folder.path == path => {}
         _ => return Err(()),
     }
-    let mut folders = vec![folder_key(&folder, known)];
-    let origin = match lookup_checkout_origin(&folder.path).await {
+    let checkout = match lookup_checkout_origin(path).await {
         CheckoutOrigin::Plain => None,
         CheckoutOrigin::UnverifiedGit => return Err(()),
-        CheckoutOrigin::Verified { checkout, origin } => {
-            if checkout != folder.path {
-                let checkout = inspect_folder(&checkout, &grants).await;
-                if checkout.access != FolderAccess::Ready {
-                    return Err(());
-                }
-                folders.push(folder_key(&checkout, known));
-            }
-            origin.map(|origin| RepositoryId(origin.as_label().into()))
-        }
+        CheckoutOrigin::Verified { checkout, .. } => Some(checkout),
     };
-    let current = inspect_folder(path, &grants).await;
-    if current.access != FolderAccess::Ready || current.id != folder.id {
+    let proofs = inspect_route_folders(path.to_owned(), checkout)
+        .await
+        .ok_or(())?;
+    if proofs
+        .first()
+        .is_none_or(|proof| proof.directory_id != folder.id.as_str())
+    {
         return Err(());
     }
+    let folders = proofs
+        .iter()
+        .map(|proof| folder_key(proof, saved, policy))
+        .collect::<Result<_, _>>()?;
     Ok(Some((
         FolderEvidence {
             folders,
-            checkout_origin: origin,
+            checkout_origin: None,
         },
-        folder.path,
+        proofs,
     )))
 }
 
 fn folder_key(
-    folder: &crate::cloud::folder_catalog::Folder,
-    known: &BTreeMap<&str, &str>,
-) -> String {
-    known
-        .get(folder.id.as_str())
-        .copied()
-        .unwrap_or(folder.id.as_str())
-        .into()
+    proof: &FolderProof,
+    saved: &SavedEditor,
+    policy: &PolicySnapshot,
+) -> Result<String, ()> {
+    let mut choices = saved
+        .folders
+        .iter()
+        .filter(|(id, folder)| folder.path == proof.path && policy.choices.contains_key(*id));
+    let mut mismatched = false;
+    for (id, folder) in &mut choices {
+        if folder.directory_id.as_ref() == Some(&proof.directory_id) {
+            return Ok(id.clone());
+        }
+        mismatched = true;
+    }
+    if mismatched {
+        return Err(());
+    }
+    Ok(proof.directory_id.clone())
+}
+
+/// A historical route can use a repository approval only where it does not
+/// bypass an existing folder choice. Compare paths for this restriction only.
+fn historical_origin_route(
+    cwd: &Path,
+    saved: &SavedEditor,
+    policy: &PolicySnapshot,
+    origin: RepositoryId,
+) -> FolderEvidence {
+    let folders = saved
+        .folders
+        .iter()
+        .filter(|(id, folder)| {
+            policy.choices.contains_key(*id) && historical_path_is_under(cwd, &folder.path)
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    FolderEvidence {
+        folders,
+        checkout_origin: Some(origin),
+    }
+}
+
+fn historical_path_is_under(cwd: &Path, folder: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        // A missing path cannot tell us which spelling the volume would open.
+        fn normalize(path: &Path) -> PathBuf {
+            let folded = PathBuf::from(path.to_string_lossy().to_lowercase());
+            for alias in ["/etc", "/tmp", "/var"] {
+                if let Ok(suffix) = folded.strip_prefix(alias) {
+                    return Path::new("/private").join(&alias[1..]).join(suffix);
+                }
+            }
+            folded
+        }
+        let cwd = normalize(cwd);
+        let folder = normalize(folder);
+        let mut path = cwd.components();
+        folder.components().all(|component| {
+            path.next().is_some_and(|part| {
+                // The file system can treat distinct Unicode spellings as equal.
+                part == component
+                    || !part.as_os_str().to_string_lossy().is_ascii()
+                    || !component.as_os_str().to_string_lossy().is_ascii()
+            })
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    cwd.starts_with(folder)
 }
 
 fn repository(value: &str) -> Option<RepositoryId> {
@@ -269,3 +333,7 @@ pub(super) fn unix_millis() -> i64 {
     let now = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
     i64::try_from(now).unwrap_or(i64::MAX)
 }
+
+#[cfg(all(test, unix))]
+#[path = "tests/observe_integration_tests.rs"]
+mod tests;

@@ -2,12 +2,14 @@
 
 mod access;
 mod roots;
+mod route;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix_paths;
 mod walk;
 mod worktrees;
 
 pub use roots::FolderRoots;
+pub(super) use route::{inspect_route_folders, missing_route_folder, verify_delivery_folders};
 pub use worktrees::WorktreeCount;
 
 use std::{
@@ -116,33 +118,6 @@ pub async fn inspect_folder(path: &Path, granted_dirs: &HashSet<String>) -> Fold
 /// or from a background refresh.
 pub async fn inspect_selected_folder(path: &Path, granted_dirs: &HashSet<String>) -> Folder {
     inspect(path, granted_dirs.clone()).await
-}
-
-/// Verify that a recorded write names a regular file under this exact opened
-/// parent. Do not open file contents or follow a link.
-pub(super) async fn inspect_write_parent(path: &Path) -> Option<Folder> {
-    let deadline = Instant::now() + INSPECT_TIME;
-    let permit = timeout_at(deadline, FILESYSTEM_SLOTS.acquire())
-        .await
-        .ok()?
-        .ok()?;
-    let path = path.to_owned();
-    let task = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let policy = access::AccessPolicy {
-            home: antiburn_local::paths::home_dir(),
-            granted_dirs: HashSet::new(),
-        };
-        let path_parent = path.parent()?;
-        let parent = policy.inspect_folder(path_parent).ok()?;
-        if policy.kind(&path).ok()? != Some(access::EntryKind::File)
-            || policy.inspect_folder(path_parent).ok()?.id != parent.id
-        {
-            return None;
-        }
-        Some(parent)
-    });
-    timeout_at(deadline, task).await.ok()?.ok()?
 }
 
 async fn inspect(path: &Path, granted_dirs: HashSet<String>) -> Folder {

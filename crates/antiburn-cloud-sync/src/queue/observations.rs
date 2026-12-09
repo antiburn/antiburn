@@ -1,16 +1,20 @@
 //! Durable source pages and revision-checked reevaluation behind the cursor.
 
 use super::{
-    Delivery, MAX_BATCH_BYTES, MAX_BATCH_DELIVERIES, MAX_DELIVERY_BYTES, Queue, Service, now_ms,
+    Delivery, FolderProof, MAX_BATCH_BYTES, MAX_BATCH_DELIVERIES, MAX_DELIVERY_BYTES, Queue,
+    Service, now_ms, valid_folder_proofs,
 };
 use crate::policy::{
     ApprovalRule, Coverage, CoverageGap, ObservationFence, PolicyError, PolicyOwner,
-    PolicySnapshot, PolicyStore, Routing, SourceEvidence, Workspace, resolve,
+    PolicySnapshot, PolicyStore, RouteEvidence, Routing, SourceEvidence, Workspace, resolve,
 };
 use antiburn_cloud_capture::{CaptureIdentity, CaptureSourceKind, SourceLocator};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 type Result<T> = std::result::Result<T, PolicyError>;
 
@@ -35,6 +39,10 @@ pub struct SourceObservation {
     /// Exact CWD paths checked by the reader. These constrain the provider
     /// export, but only the resolver's saved approval IDs grant upload consent.
     pub capture_folders: Vec<PathBuf>,
+    /// The complete directory identities and boundaries checked for owned CWDs.
+    pub folder_proofs: Vec<FolderProof>,
+    /// The CWD whose absence the host verified for a historical Pi origin.
+    pub pi_origin_cwd: Option<PathBuf>,
 }
 
 /// One ordered source page for one current policy revision and scoped root.
@@ -63,6 +71,12 @@ struct SavedObservation {
     source_version: String,
     evidence: SourceEvidence,
     capture_folders: Vec<PathBuf>,
+    #[serde(default)]
+    folder_proofs: Vec<FolderProof>,
+    #[serde(default)]
+    pi_origin_cwd: Option<PathBuf>,
+    #[serde(default)]
+    policy_revision: Option<i64>,
 }
 
 pub(super) fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
@@ -310,7 +324,7 @@ fn submit_page(tx: &Transaction<'_>, page: SourcePage) -> Result<SourcePageResul
     let mut new_deliveries = 0;
     let mut bytes = 0;
     for observation in page.observations {
-        let read = make_observation(tx, &page.owner, &page.root, observation)?;
+        let read = make_observation(tx, &page.owner, &page.root, page.revision, observation)?;
         let encoded = super::encode_bounded(&read, MAX_DELIVERY_BYTES)?;
         bytes += encoded.len();
         if encoded.len() > MAX_DELIVERY_BYTES || bytes > MAX_BATCH_BYTES {
@@ -352,6 +366,7 @@ fn make_observation(
     tx: &Transaction<'_>,
     owner: &PolicyOwner,
     root: &str,
+    policy_revision: i64,
     observation: SourceObservation,
 ) -> Result<SavedObservation> {
     let SourceObservation {
@@ -361,6 +376,8 @@ fn make_observation(
         source_version,
         mut evidence,
         capture_folders,
+        folder_proofs,
+        pi_origin_cwd,
     } = observation;
     if !fence.matches(&observation_key(owner, &source_id)?)
         || !locator.location.is_absolute()
@@ -371,6 +388,10 @@ fn make_observation(
         || source_version.len() > 512
         || capture_folders.len() > 100
         || capture_folders.iter().any(|path| !path.is_absolute())
+        || !valid_folder_proofs(&folder_proofs)
+        || pi_origin_cwd
+            .as_ref()
+            .is_some_and(|path| !path.is_absolute())
     {
         return Err(PolicyError::InvalidActivity);
     }
@@ -402,6 +423,9 @@ fn make_observation(
         source_version,
         evidence,
         capture_folders,
+        folder_proofs,
+        pi_origin_cwd,
+        policy_revision: Some(policy_revision),
     })
 }
 
@@ -415,31 +439,50 @@ fn route_observation(
         Routing::Matched(destinations) => {
             let mut added = 0;
             let mut gap = None;
-            let pi_routes = if read.locator.format == CaptureSourceKind::PiJsonl {
+            let resolve_pi = |keep: fn(&RouteEvidence) -> bool| {
                 let mut evidence = read.evidence.clone();
-                evidence
-                    .routes
-                    .retain(crate::policy::RouteEvidence::is_pinned_pi);
+                evidence.routes.retain(keep);
                 match resolve(policy, &evidence) {
                     Routing::Matched(routes) => routes,
                     _ => Default::default(),
                 }
+            };
+            let pi = read.locator.format == CaptureSourceKind::PiJsonl;
+            let pi_actions = if pi {
+                resolve_pi(|route| matches!(route, RouteEvidence::PiRepositoryAction(..)))
             } else {
                 Default::default()
             };
+            let pi_origin = read
+                .pi_origin_cwd
+                .as_deref()
+                .filter(|_| pi && read.policy_revision == Some(policy.revision));
+            let pi_origins = pi_origin
+                .map(|_| resolve_pi(|route| matches!(route, RouteEvidence::PiOrigin(..))))
+                .unwrap_or_default();
             for (workspace, approvals) in destinations {
-                let has_cwd = policy.approvals.iter().any(|approval| {
-                    approvals.contains(&approval.id)
-                        && matches!(approval.rule, ApprovalRule::OwnedCwd(_))
-                });
-                if has_cwd && !read.capture_folders.is_empty() {
+                let cwd_grants: BTreeSet<_> = policy
+                    .approvals
+                    .iter()
+                    .filter(|approval| {
+                        approvals.contains(&approval.id)
+                            && matches!(approval.rule, ApprovalRule::OwnedCwd(_))
+                    })
+                    .map(|approval| approval.id)
+                    .collect();
+                if !cwd_grants.is_empty() && !read.capture_folders.is_empty() {
+                    added += select_delivery(tx, read, workspace, cwd_grants, DeliveryRoute::Cwd)?;
+                } else if let Some(ids) = pi_actions.get(&workspace) {
                     added +=
-                        select_delivery(tx, read, workspace, approvals, &read.capture_folders)?;
-                } else if pi_routes
-                    .get(&workspace)
-                    .is_some_and(|ids| !ids.is_disjoint(&approvals))
-                {
-                    added += select_delivery(tx, read, workspace, approvals, &[])?;
+                        select_delivery(tx, read, workspace, ids.clone(), DeliveryRoute::PiAction)?;
+                } else if let Some((cwd, ids)) = pi_origin.zip(pi_origins.get(&workspace)) {
+                    added += select_delivery(
+                        tx,
+                        read,
+                        workspace,
+                        ids.clone(),
+                        DeliveryRoute::PiOrigin(cwd),
+                    )?;
                 } else {
                     gap = Some(CoverageGap::IncompleteEvidence);
                 }
@@ -460,12 +503,18 @@ fn route_observation(
     Ok(new_deliveries)
 }
 
+enum DeliveryRoute<'a> {
+    Cwd,
+    PiAction,
+    PiOrigin(&'a Path),
+}
+
 fn select_delivery(
     tx: &Transaction<'_>,
     read: &SavedObservation,
     workspace: Workspace,
-    approval_ids: std::collections::BTreeSet<i64>,
-    approved_folders: &[PathBuf],
+    approval_ids: BTreeSet<i64>,
+    route: DeliveryRoute<'_>,
 ) -> Result<usize> {
     let activity = read
         .evidence
@@ -513,6 +562,21 @@ fn select_delivery(
         Some(_) => return Ok(0),
         None => tx.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?,
     };
+    let (approved_folders, folder_proofs, pi_origin_cwd, pi_origin_revision) = match route {
+        DeliveryRoute::Cwd => (
+            read.capture_folders.clone(),
+            read.folder_proofs.clone(),
+            None,
+            None,
+        ),
+        DeliveryRoute::PiAction => (Vec::new(), Vec::new(), None, None),
+        DeliveryRoute::PiOrigin(cwd) => (
+            Vec::new(),
+            Vec::new(),
+            Some(cwd.to_owned()),
+            read.policy_revision,
+        ),
+    };
     let delivery = Delivery {
         identity: CaptureIdentity {
             capture_id: capture_id.clone(),
@@ -530,7 +594,10 @@ fn select_delivery(
         activity_key: activity.id.clone(),
         activity_at_ms: activity.unix_millis,
         approval_ids,
-        approved_folders: approved_folders.to_vec(),
+        approved_folders,
+        folder_proofs,
+        pi_origin_cwd,
+        pi_origin_revision,
     };
     // New activity replaces older selections that did not dispatch. A
     // dispatched reservation still uses its old ID for recovery.

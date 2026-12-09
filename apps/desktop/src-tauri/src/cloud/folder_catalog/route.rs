@@ -1,0 +1,134 @@
+//! Check the live directory identities used by Cloud folder routes.
+
+use super::{
+    FILESYSTEM_SLOTS, INSPECT_TIME,
+    access::{AccessPolicy, EntryKind},
+};
+use crate::store::cloud_capture::valid_project_path;
+use antiburn_cloud_sync::queue::{Delivery, FolderProof};
+use std::{
+    collections::HashSet,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
+use tokio::time::{Instant, timeout_at};
+
+/// Open each directory in nearest-first order. Stop at the checkout root the
+/// Git lookup verified. A different or unreadable boundary invalidates the read.
+pub(in crate::cloud) async fn inspect_route_folders(
+    cwd: PathBuf,
+    checkout: Option<PathBuf>,
+) -> Option<Vec<FolderProof>> {
+    let deadline = Instant::now() + INSPECT_TIME;
+    let permit = timeout_at(deadline, FILESYSTEM_SLOTS.acquire())
+        .await
+        .ok()?
+        .ok()?;
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let access = background_access();
+        let mut proofs = Vec::new();
+        for path in cwd.ancestors() {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            let proof = inspect_proof(&access, path)?;
+            if proof.checkout_root != (checkout.as_deref() == Some(path)) {
+                return None;
+            }
+            let stop = proof.checkout_root;
+            proofs.push(proof);
+            if stop {
+                break;
+            }
+        }
+        if checkout.is_some() && !proofs.last()?.checkout_root {
+            return None;
+        }
+        Some(proofs)
+    });
+    timeout_at(deadline, task).await.ok()?.ok()?
+}
+
+/// Confirm that a missing CWD is absent, rather than an unreadable directory,
+/// another file type, or a link. Use the background folder access policy.
+pub(in crate::cloud) async fn missing_route_folder(path: PathBuf) -> bool {
+    let deadline = Instant::now() + INSPECT_TIME;
+    let Ok(Ok(permit)) = timeout_at(deadline, FILESYSTEM_SLOTS.acquire()).await else {
+        return false;
+    };
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        Instant::now() < deadline && folder_is_missing(&background_access(), &path)
+    });
+    matches!(timeout_at(deadline, task).await, Ok(Ok(true)))
+}
+
+/// Recheck saved directory proofs on a blocking worker before content I/O.
+/// Old path-only selections need fresh evidence. A pinned Pi repository
+/// action uses no live folder. A historical Pi origin requires continued absence.
+pub(in crate::cloud) fn verify_delivery_folders(
+    delivery: &Delivery,
+    granted_dirs: &HashSet<String>,
+) -> bool {
+    let access = AccessPolicy {
+        home: antiburn_local::paths::home_dir(),
+        granted_dirs: granted_dirs.clone(),
+    };
+    if let Some(path) = &delivery.pi_origin_cwd {
+        return folder_is_missing(&access, path);
+    }
+    delivery.approved_folders.iter().all(|cwd| {
+        delivery
+            .folder_proofs
+            .iter()
+            .any(|proof| &proof.path == cwd)
+    }) && delivery
+        .folder_proofs
+        .iter()
+        .all(|proof| inspect_proof(&access, &proof.path).as_ref() == Some(proof))
+}
+
+fn background_access() -> AccessPolicy {
+    AccessPolicy {
+        home: antiburn_local::paths::home_dir(),
+        granted_dirs: HashSet::new(),
+    }
+}
+
+fn inspect_proof(access: &AccessPolicy, path: &Path) -> Option<FolderProof> {
+    let folder = access.inspect_folder(path).ok()?;
+    if folder.path != path {
+        return None;
+    }
+    let checkout_root = match access.kind(&path.join(".git")).ok()? {
+        Some(EntryKind::File | EntryKind::Directory) => true,
+        None => false,
+        _ => return None,
+    };
+    if folder.has_git_marker != checkout_root {
+        return None;
+    }
+    Some(FolderProof {
+        path: folder.path,
+        directory_id: folder.id.as_str().into(),
+        checkout_root,
+    })
+}
+
+fn folder_is_missing(access: &AccessPolicy, path: &Path) -> bool {
+    if !path.to_str().is_some_and(valid_project_path) || access.check(path).is_err() {
+        return false;
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let missing = super::unix_paths::open_directory(path)
+        .is_err_and(|error| error.kind() == ErrorKind::NotFound);
+    #[cfg(windows)]
+    let missing =
+        std::fs::symlink_metadata(path).is_err_and(|error| error.kind() == ErrorKind::NotFound);
+    missing
+}
+
+#[cfg(all(test, unix))]
+#[path = "tests/route_integration_tests.rs"]
+mod tests;

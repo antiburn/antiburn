@@ -92,18 +92,10 @@ pub enum RouteEvidence {
 }
 
 impl RouteEvidence {
-    pub(crate) fn is_pinned_pi(&self) -> bool {
-        matches!(
-            self,
-            Self::PiOrigin(..) | Self::PiRepositoryAction(..) | Self::PiWrite(..)
-        )
-    }
-
     pub(crate) fn matches_pi(&self, read: &RoutingEvidence) -> bool {
         match self {
             Self::PiOrigin(_, origin) => read.git_origin.as_ref() == Some(origin),
             Self::PiRepositoryAction(_, action) => read.repository_actions.contains(action),
-            Self::PiWrite(_, write) => read.successful_writes.contains(write),
             _ => false,
         }
     }
@@ -154,7 +146,6 @@ pub fn resolve(policy: &PolicySnapshot, source: &SourceEvidence) -> Routing {
             RouteEvidence::OwnedCwd(path)
             | RouteEvidence::SuccessfulWrite(path)
             | RouteEvidence::VerifiedCheckoutOrigin(path)
-            | RouteEvidence::PiOrigin(path, _)
             | RouteEvidence::PiWrite(path, _) => {
                 let reviewed = path.folders.iter().find_map(|id| policy.choices.get(id));
                 let workspace = match reviewed {
@@ -180,6 +171,24 @@ pub fn resolve(policy: &PolicySnapshot, source: &SourceEvidence) -> Routing {
                         _ => continue,
                     },
                     None => None,
+                };
+                if let Some(origin) = &path.checkout_origin {
+                    rules.insert((ApprovalRule::Origin(origin.clone()), workspace));
+                }
+            }
+            RouteEvidence::PiOrigin(path, _) => {
+                let mut choices = path.folders.iter().filter_map(|id| policy.choices.get(id));
+                let workspace = match choices.next().map(|choice| &choice.decision) {
+                    None => None,
+                    Some(FolderDecision::Approved { workspace, .. })
+                        if choices.all(|choice| {
+                            matches!(&choice.decision,
+                                FolderDecision::Approved { workspace: other, .. } if other == workspace)
+                        }) =>
+                    {
+                        Some(workspace)
+                    }
+                    _ => continue,
                 };
                 if let Some(origin) = &path.checkout_origin {
                     rules.insert((ApprovalRule::Origin(origin.clone()), workspace));

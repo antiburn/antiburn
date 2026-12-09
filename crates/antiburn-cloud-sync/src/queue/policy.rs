@@ -3,7 +3,8 @@
 use super::{Delivery, DeliveryState, Queue, QueueError, open};
 use crate::policy::{
     BytesLeft, FolderChoice, PolicyError, PolicyOwner, PolicySnapshot, PolicyStore,
-    RetryPermission, SaveAuthority, SourceEvidence, SyncProgress, Workspace, retry_permission,
+    RetryPermission, RouteEvidence, SaveAuthority, SourceEvidence, SyncProgress, Workspace,
+    retry_permission,
 };
 use antiburn_cloud_capture::TransportError;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -121,7 +122,12 @@ impl DispatchGuard {
         delivery: &Delivery,
         read: &antiburn_cloud_capture::routing::RoutingEvidence,
     ) -> std::result::Result<(), TransportError> {
-        if read.file_generation != delivery.source_version {
+        if read.file_generation != delivery.source_version
+            || delivery
+                .pi_origin_cwd
+                .as_ref()
+                .is_some_and(|cwd| cwd != &read.recorded_cwd)
+        {
             return Err(TransportError::Unauthorized);
         }
         self.check_owner()?;
@@ -457,7 +463,22 @@ fn permission(
         id: delivery.identity.destination_id.clone(),
         membership_generation: delivery.membership_generation.clone(),
     };
-    retry_permission(policy, &workspace, evidence, &delivery.approval_ids, true)
+    if !delivery.approved_folders.is_empty() && delivery.folder_proofs.is_empty() {
+        // Standalone callers can check their own folder identities in the adapter.
+        return retry_permission(policy, &workspace, evidence, &delivery.approval_ids, true);
+    }
+    let mut evidence = evidence.clone();
+    evidence.routes.retain(|route| {
+        if !delivery.approved_folders.is_empty() {
+            matches!(route, RouteEvidence::OwnedCwd(_))
+        } else if delivery.pi_origin_revision == Some(policy.revision) {
+            matches!(route, RouteEvidence::PiOrigin(..))
+        } else {
+            delivery.pi_origin_cwd.is_none()
+                && matches!(route, RouteEvidence::PiRepositoryAction(..))
+        }
+    });
+    retry_permission(policy, &workspace, &evidence, &delivery.approval_ids, true)
 }
 
 #[cfg(all(test, unix))]

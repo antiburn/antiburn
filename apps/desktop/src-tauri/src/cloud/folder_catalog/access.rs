@@ -103,7 +103,7 @@ pub(super) fn bounded_path(path: &Path) -> bool {
 impl AccessPolicy {
     /// Check policy before inspecting path components. In particular, do not
     /// open protected paths to find out whether the OS would display a prompt.
-    fn check(&self, path: &Path) -> Result<(), FolderAccess> {
+    pub(super) fn check(&self, path: &Path) -> Result<(), FolderAccess> {
         if !bounded_path(path) {
             return Err(FolderAccess::Unsupported);
         }

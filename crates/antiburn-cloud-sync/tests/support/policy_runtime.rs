@@ -125,6 +125,8 @@ async fn observe(
             routes_complete: true,
         },
         capture_folders: delivery.approved_folders.clone(),
+        folder_proofs: Vec::new(),
+        pi_origin_cwd: None,
     }
 }
 
@@ -237,7 +239,9 @@ async fn recorded_pi_origin_qualifies_after_the_checkout_is_deleted() {
     )
     .await;
     observation.capture_folders.clear();
+    observation.pi_origin_cwd = Some(tree.project.clone());
     fs::remove_dir(&tree.project).unwrap();
+    let mut reread = observation.clone();
     assert_eq!(
         queue
             .submit_source_page(page(&owner, revision, 0, observation))
@@ -248,22 +252,120 @@ async fn recorded_pi_origin_qualifies_after_the_checkout_is_deleted() {
     );
     let (capture_id, delivery) = selected(&tree);
     assert!(delivery.approved_folders.is_empty());
+    assert_eq!(
+        delivery.pi_origin_cwd.as_deref(),
+        Some(tree.project.as_path())
+    );
+    assert_eq!(delivery.pi_origin_revision, Some(revision));
+
+    let mut choices = queue.load_policy(&owner).await.unwrap().choices;
+    choices.insert(
+        "other".into(),
+        FolderChoice {
+            id: "other".into(),
+            parent: None,
+            decision: FolderDecision::Excluded,
+        },
+    );
+    let revision = save(&queue, &owner, revision, choices).await;
+    assert_eq!(
+        queue.status(&capture_id).await.unwrap().unwrap().state,
+        DeliveryState::Revoked
+    );
+    while queue.reevaluate_saved_page().await.unwrap() {}
+    assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 0);
+
+    reread.fence = queue
+        .begin_observation(&owner, &reread.source_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        queue
+            .submit_source_page(page(&owner, revision, 1, reread))
+            .await
+            .unwrap()
+            .new_deliveries,
+        1
+    );
+    let current = |row: &rusqlite::Row<'_>| row.get::<_, String>(0);
+    let current_capture_id = rusqlite::Connection::open(tree.db_path())
+        .unwrap()
+        .query_row(
+            "SELECT capture_id FROM sync_deliveries WHERE state = 'selected'",
+            [],
+            current,
+        )
+        .unwrap();
+    assert_ne!(current_capture_id, capture_id);
     let (stop, worker) = start(
         tree.open(queue.clone(), &server.service, providers(), true)
             .await,
     );
-    until(async || released(&queue, &capture_id).await).await;
+    until(async || released(&queue, &current_capture_id).await).await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
     let receipt = queue
-        .status(&capture_id)
+        .status(&current_capture_id)
         .await
         .unwrap()
         .unwrap()
         .receipt
         .unwrap();
-    assert_eq!(receipt.status.identity, delivery.identity);
+    assert_eq!(receipt.status.identity.capture_id, current_capture_id);
+    assert_eq!(
+        receipt.status.identity.destination_id,
+        delivery.identity.destination_id
+    );
     assert_eq!(fs::read_to_string(path).unwrap(), journal);
+}
+
+#[tokio::test]
+async fn pi_write_without_historical_directory_identity_stays_local() {
+    use antiburn_cloud_capture::routing::{SuccessfulWrite, ToolRecordBinding};
+
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    let owner = policy_owner(&server);
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let source = tree.pi(&server.service, SCOPE, 1);
+    let revision = save(
+        &queue,
+        &owner,
+        0,
+        [folder(&owner, "approved", "synthetic-personal")].into(),
+    )
+    .await;
+    let mut observation = observe(
+        &queue,
+        &owner,
+        &source,
+        READ_AT,
+        vec![RouteEvidence::PiWrite(
+            FolderEvidence {
+                folders: vec!["approved".into()],
+                checkout_origin: None,
+            },
+            SuccessfulWrite {
+                path: tree.project.join("output.txt"),
+                tool: ToolRecordBinding {
+                    call_entry_id: "entry".into(),
+                    call_id: "call".into(),
+                    result_entry_id: "result".into(),
+                },
+            },
+        )],
+    )
+    .await;
+    observation.capture_folders.clear();
+    assert_eq!(
+        queue
+            .submit_source_page(page(&owner, revision, 0, observation))
+            .await
+            .unwrap()
+            .new_deliveries,
+        0
+    );
 }
 
 #[tokio::test]

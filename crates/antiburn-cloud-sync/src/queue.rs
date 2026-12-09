@@ -69,6 +69,15 @@ pub struct Service {
     pub resource: String,
 }
 
+/// A directory the host must recheck before one of its saved routes can send.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct FolderProof {
+    pub path: PathBuf,
+    pub directory_id: String,
+    /// The route stops here if the directory has a Git marker.
+    pub checkout_root: bool,
+}
+
 /// One selected source activity for one destination. Only a host that has
 /// verified the source version, activity evidence, and current approval can
 /// submit a delivery. The queue never derives authority from these fields.
@@ -88,6 +97,27 @@ pub struct Delivery {
     pub approval_ids: BTreeSet<i64>,
     /// Folder roots that must still match the owned evidence at export.
     pub approved_folders: Vec<PathBuf>,
+    /// Exact live directories and checkout boundaries behind the saved routes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folder_proofs: Vec<FolderProof>,
+    /// The missing recorded directory for a historical Pi origin route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_origin_cwd: Option<PathBuf>,
+    /// Historical origin fallback requires a fresh folder policy review after
+    /// every revision because a new choice can cover the missing directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_origin_revision: Option<i64>,
+}
+
+const MAX_FOLDER_PROOFS: usize = 128;
+
+fn valid_folder_proofs(proofs: &[FolderProof]) -> bool {
+    proofs.len() <= MAX_FOLDER_PROOFS
+        && proofs.iter().all(|proof| {
+            proof.path.is_absolute()
+                && !proof.directory_id.is_empty()
+                && proof.directory_id.len() <= 128
+        })
 }
 
 impl Delivery {
@@ -120,6 +150,14 @@ impl Delivery {
             || self.approval_ids.iter().any(|id| *id <= 0)
             || self.approved_folders.len() > 100
             || self.approved_folders.iter().any(|path| !path.is_absolute())
+            || !valid_folder_proofs(&self.folder_proofs)
+            || self.pi_origin_cwd.is_some() != self.pi_origin_revision.is_some()
+            || self.pi_origin_cwd.as_ref().is_some_and(|cwd| {
+                !cwd.is_absolute()
+                    || self.locator.format != antiburn_cloud_capture::CaptureSourceKind::PiJsonl
+                    || !self.approved_folders.is_empty()
+                    || !self.folder_proofs.is_empty()
+            })
             || self
                 .membership_generation
                 .as_ref()
