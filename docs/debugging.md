@@ -264,6 +264,9 @@ On macOS, the reset also clears the selected app's Files and Folders decisions
 for Documents, Desktop, and Downloads. It uses `ai.antiburn.desktop.debug` for
 debug and `ai.antiburn.desktop` for release. Rerun the same command if a service
 fails, even if the database has already been removed.
+If macOS cannot find the debug bundle, the dev reset may offer to clear the
+same folder decisions for the detected terminal app. This affects every
+command in that terminal and requires a separate typed confirmation.
 The reset leaves the other profile, original provider transcripts, and Cloud
 data alone. The separate login registration stays in place, including
 `autostart/antiburn.desktop` on Linux. To remove it, turn off **Start at login**

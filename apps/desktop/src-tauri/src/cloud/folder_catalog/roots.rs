@@ -27,7 +27,8 @@ pub struct FolderRoots {
 impl FolderRoots {
     /// Resolve the OS home and Documents folders, including XDG user dirs on
     /// Linux. Use `GHQ_ROOT` if set. Otherwise read roots from the user's
-    /// local Git config. Skip Git includes that can point to unchecked files.
+    /// local Git config. Skip Git includes and symlinked configs. Report an
+    /// incomplete scan because those files can contain more roots.
     pub async fn from_desktop<R: Runtime>(
         app: &AppHandle<R>,
         granted_dirs: &HashSet<String>,

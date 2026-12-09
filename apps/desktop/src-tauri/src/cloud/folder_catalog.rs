@@ -206,7 +206,8 @@ impl FolderCatalog {
     pub async fn next_page(&mut self) -> Result<FolderPage, tokio::task::JoinError> {
         let now = Instant::now();
         let progress_deadline = *self.progress_deadline.get_or_insert(now + STALL_TIME);
-        if now >= progress_deadline {
+        if now >= progress_deadline && self.pending.as_ref().is_none_or(|task| !task.is_finished())
+        {
             if let Some(task) = self.pending.take() {
                 task.abort();
             }
@@ -242,10 +243,13 @@ impl FolderCatalog {
                 return Err(error);
             }
         };
-        self.walk = Some(walk);
         if progressed || page.status != CatalogStatus::More {
             self.progress_deadline = None;
+        } else if Instant::now() >= progress_deadline {
+            self.walk = Some(Walk::failed());
+            return Ok(empty_page(CatalogStatus::Incomplete));
         }
+        self.walk = Some(walk);
         Ok(page)
     }
 

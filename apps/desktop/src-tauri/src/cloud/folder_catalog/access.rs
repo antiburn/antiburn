@@ -7,6 +7,8 @@ use std::{
 };
 
 use antiburn_local::paths::protected::{ProjectAccessDecision, project_access_decision_in};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::ffi::OsStr;
 #[cfg(windows)]
 use {antiburn_local::paths::protected::project_path_access_in, std::fs};
 
@@ -174,12 +176,36 @@ impl AccessPolicy {
         &self,
         path: &Path,
     ) -> Result<(Folder, DirectoryEntries), FolderAccess> {
+        self.inspect_with_handle(path, |path, opened| self.directory_entries(path, opened))
+    }
+
+    /// Check folder access and identity without keeping a directory iterator.
+    pub(super) fn inspect_folder(&self, path: &Path) -> Result<Folder, FolderAccess> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let (folder, _) = self.inspect_with_handle(path, |_, opened| Ok(opened))?;
+        #[cfg(windows)]
+        let (folder, _) = self.inspect_directory(path)?;
+        Ok(folder)
+    }
+
+    /// Prepare the handle or iterator before rechecking the directory name.
+    fn inspect_with_handle<T>(
+        &self,
+        path: &Path,
+        prepare: impl FnOnce(&Path, File) -> Result<T, FolderAccess>,
+    ) -> Result<(Folder, T), FolderAccess> {
         let (path, opened) = self.open_handle(path)?;
         let identity = directory_identity(&opened)?;
+        let marker = path.join(".git");
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let has_git_marker = self.check(&marker).is_ok()
+            && unix_paths::entry_mode(&opened, OsStr::new(".git"))
+                .is_ok_and(|mode| matches!(mode, libc::S_IFDIR | libc::S_IFREG));
+        #[cfg(windows)]
         let has_git_marker = self
-            .kind(&path.join(".git"))
+            .kind(&marker)
             .is_ok_and(|kind| matches!(kind, Some(EntryKind::Directory | EntryKind::File)));
-        let entries = self.directory_entries(&path, opened)?;
+        let prepared = prepare(&path, opened)?;
         if self.directory_identity(&path)? != identity {
             return Err(FolderAccess::Unavailable);
         }
@@ -191,12 +217,8 @@ impl AccessPolicy {
                 parent_id: None,
                 has_git_marker,
             },
-            entries,
+            prepared,
         ))
-    }
-
-    pub(super) fn inspect_folder(&self, path: &Path) -> Result<Folder, FolderAccess> {
-        self.inspect_directory(path).map(|(folder, _)| folder)
     }
 
     pub(super) fn directory_identity(

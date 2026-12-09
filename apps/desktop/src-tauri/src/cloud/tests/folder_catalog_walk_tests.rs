@@ -126,3 +126,32 @@ async fn a_stalled_worker_ends_the_continuation() {
     );
     assert!(catalog.pending.is_none());
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_finished_page_survives_a_late_poll() {
+    use super::super::{FolderCatalog, STALL_TIME};
+
+    let (_temp, policy) = fixture();
+    let selected = policy.home.clone().unwrap();
+    let mut catalog = FolderCatalog::new(
+        FolderRoots::default(),
+        [selected.clone()],
+        [],
+        Default::default(),
+    );
+    let mut walk = catalog.walk.take().unwrap();
+    let page = walk.advance(&policy, 1, Duration::from_secs(1));
+    let (done, finished) = tokio::sync::oneshot::channel();
+    catalog.pending = Some(tokio::spawn(async move {
+        done.send(()).unwrap();
+        (walk, page, true)
+    }));
+    finished.await.unwrap();
+    catalog.progress_deadline = Some(tokio::time::Instant::now());
+    tokio::time::advance(STALL_TIME).await;
+
+    let page = catalog.next_page().await.unwrap();
+    assert_eq!(page.status, CatalogStatus::More);
+    assert_eq!(page.folders[0].path, selected);
+    assert!(catalog.progress_deadline.is_none());
+}

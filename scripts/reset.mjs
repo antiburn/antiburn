@@ -725,8 +725,8 @@ async function reset(profile, signal) {
           `The macOS preferences cleanup did not finish. Swift helper exited with status ${status}.`,
         );
     }
-    let protectedCookies = await verifyRemoval();
     if (macos) {
+      await verifyRemoval();
       const failure = await resetMacosFolderAccess(id, signal);
       if (failure) {
         if (!failure.unknownBundle) stop(failure.message);
@@ -748,8 +748,8 @@ async function reset(profile, signal) {
         const terminalFailure = await resetMacosFolderAccess(terminal.id, signal);
         if (terminalFailure) stop(terminalFailure.message);
       }
-      protectedCookies = await verifyRemoval();
     }
+    const protectedCookies = await verifyRemoval();
     if (protectedCookies) {
       console.error(
         `macOS denied access to ~/Library/Cookies/${id}.binarycookies. This legacy cookie may remain. Check that exact file from a terminal with access.`,
@@ -815,6 +815,7 @@ if (process.geteuid?.() === 0 || env.SUDO_UID) {
     );
     process.exitCode = 1;
   } finally {
+    process.stdin.destroy();
     process.off("SIGINT", onInterrupt);
   }
 }
