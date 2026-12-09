@@ -1,8 +1,8 @@
 //! Durable source pages and revision-checked reevaluation behind the cursor.
 
 use super::{
-    Delivery, FolderProof, MAX_BATCH_BYTES, MAX_BATCH_DELIVERIES, MAX_DELIVERY_BYTES, Queue,
-    Service, now_ms, valid_folder_proofs,
+    Delivery, FolderProof, LiveOriginProof, MAX_BATCH_BYTES, MAX_BATCH_DELIVERIES,
+    MAX_DELIVERY_BYTES, Queue, Service, now_ms, valid_folder_proofs,
 };
 use crate::policy::{
     ApprovalRule, Coverage, CoverageGap, ObservationFence, PolicyError, PolicyOwner,
@@ -439,6 +439,14 @@ fn route_observation(
         Routing::Matched(destinations) => {
             let mut added = 0;
             let mut gap = None;
+            let folders_current = destinations.is_empty()
+                || !super::policy::unknown_reviewed_folders(
+                    tx,
+                    owner,
+                    policy,
+                    &read.folder_proofs,
+                    &read.evidence,
+                )?;
             let resolve_pi = |keep: fn(&RouteEvidence) -> bool| {
                 let mut evidence = read.evidence.clone();
                 evidence.routes.retain(keep);
@@ -470,11 +478,21 @@ fn route_observation(
                     })
                     .map(|approval| approval.id)
                     .collect();
-                if !cwd_grants.is_empty() && !read.capture_folders.is_empty() {
+                if folders_current && !cwd_grants.is_empty() && !read.capture_folders.is_empty() {
                     added += select_delivery(tx, read, workspace, cwd_grants, DeliveryRoute::Cwd)?;
                 } else if let Some(ids) = pi_actions.get(&workspace) {
                     added +=
                         select_delivery(tx, read, workspace, ids.clone(), DeliveryRoute::PiAction)?;
+                } else if folders_current
+                    && let Some((ids, proofs)) = live_origin_grants(policy, read, &approvals)
+                {
+                    added += select_delivery(
+                        tx,
+                        read,
+                        workspace,
+                        ids,
+                        DeliveryRoute::LiveOrigin(proofs),
+                    )?;
                 } else if let Some((cwd, ids)) = pi_origin.zip(pi_origins.get(&workspace)) {
                     added += select_delivery(
                         tx,
@@ -503,8 +521,37 @@ fn route_observation(
     Ok(new_deliveries)
 }
 
+fn live_origin_grants(
+    policy: &PolicySnapshot,
+    read: &SavedObservation,
+    approvals: &BTreeSet<i64>,
+) -> Option<(BTreeSet<i64>, Vec<LiveOriginProof>)> {
+    let mut ids = BTreeSet::new();
+    let mut proofs = BTreeSet::new();
+    for proof in read
+        .evidence
+        .routes
+        .iter()
+        .filter_map(|route| route.live_origin(policy))
+    {
+        if read.capture_folders.contains(&proof.cwd) && read.folder_proofs.contains(&proof.checkout)
+        {
+            let grants: Vec<_> = policy.approvals.iter().filter(|approval| {
+                approvals.contains(&approval.id)
+                    && matches!(&approval.rule, ApprovalRule::Origin(origin) if origin == &proof.repository)
+            }).map(|approval| approval.id).collect();
+            if !grants.is_empty() {
+                ids.extend(grants);
+                proofs.insert(proof.clone());
+            }
+        }
+    }
+    (!ids.is_empty()).then(|| (ids, proofs.into_iter().collect()))
+}
+
 enum DeliveryRoute<'a> {
     Cwd,
+    LiveOrigin(Vec<LiveOriginProof>),
     PiAction,
     PiOrigin(&'a Path),
 }
@@ -562,21 +609,31 @@ fn select_delivery(
         Some(_) => return Ok(0),
         None => tx.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?,
     };
-    let (approved_folders, folder_proofs, pi_origin_cwd, pi_origin_revision) = match route {
-        DeliveryRoute::Cwd => (
-            read.capture_folders.clone(),
-            read.folder_proofs.clone(),
-            None,
-            None,
-        ),
-        DeliveryRoute::PiAction => (Vec::new(), Vec::new(), None, None),
-        DeliveryRoute::PiOrigin(cwd) => (
-            Vec::new(),
-            Vec::new(),
-            Some(cwd.to_owned()),
-            read.policy_revision,
-        ),
-    };
+    let (approved_folders, folder_proofs, live_origins, pi_origin_cwd, pi_origin_revision) =
+        match route {
+            DeliveryRoute::Cwd => (
+                read.capture_folders.clone(),
+                read.folder_proofs.clone(),
+                Vec::new(),
+                None,
+                None,
+            ),
+            DeliveryRoute::LiveOrigin(proofs) => (
+                proofs.iter().map(|proof| proof.cwd.clone()).collect(),
+                read.folder_proofs.clone(),
+                proofs,
+                None,
+                None,
+            ),
+            DeliveryRoute::PiAction => (Vec::new(), Vec::new(), Vec::new(), None, None),
+            DeliveryRoute::PiOrigin(cwd) => (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Some(cwd.to_owned()),
+                read.policy_revision,
+            ),
+        };
     let delivery = Delivery {
         identity: CaptureIdentity {
             capture_id: capture_id.clone(),
@@ -596,6 +653,7 @@ fn select_delivery(
         approval_ids,
         approved_folders,
         folder_proofs,
+        live_origins,
         pi_origin_cwd,
         pi_origin_revision,
     };

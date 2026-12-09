@@ -9,7 +9,10 @@ mod walk;
 mod worktrees;
 
 pub use roots::FolderRoots;
-pub(super) use route::{inspect_route_folders, missing_route_folder, verify_delivery_folders};
+pub(super) use route::{
+    inspect_route_folders, missing_route_folder, verify_delivery_folders,
+    verify_delivery_live_origins,
+};
 pub use worktrees::WorktreeCount;
 
 use std::{

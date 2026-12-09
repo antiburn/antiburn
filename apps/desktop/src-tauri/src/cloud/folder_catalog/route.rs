@@ -1,9 +1,11 @@
 //! Check the live directory identities used by Cloud folder routes.
 
 use super::{
-    FILESYSTEM_SLOTS, INSPECT_TIME,
+    FILESYSTEM_SLOTS, FolderAccess, INSPECT_TIME,
     access::{AccessPolicy, EntryKind},
+    background_grants, inspect_folder,
 };
+use crate::cloud::repository_checkout::{CheckoutOrigin, lookup_checkout_origin};
 use crate::store::cloud_capture::valid_project_path;
 use antiburn_cloud_sync::queue::{Delivery, FolderProof};
 use std::{
@@ -73,7 +75,7 @@ pub(in crate::cloud) fn verify_delivery_folders(
 ) -> bool {
     let access = AccessPolicy {
         home: antiburn_local::paths::home_dir(),
-        granted_dirs: granted_dirs.clone(),
+        granted_dirs: background_grants(granted_dirs.clone()),
     };
     if let Some(path) = &delivery.pi_origin_cwd {
         return folder_is_missing(&access, path);
@@ -87,6 +89,30 @@ pub(in crate::cloud) fn verify_delivery_folders(
         .folder_proofs
         .iter()
         .all(|proof| inspect_proof(&access, &proof.path).as_ref() == Some(proof))
+}
+
+/// Recheck the live Git origin for each checkout-based delivery. Call before
+/// bearer authorization. A missing or changed checkout cannot send content.
+pub(in crate::cloud) async fn verify_delivery_live_origins(delivery: &Delivery) -> bool {
+    let grants = HashSet::new();
+    for proof in &delivery.live_origins {
+        let matches = |folder: super::Folder| {
+            folder.access == FolderAccess::Ready
+                && folder.path == proof.checkout.path
+                && folder.id.as_str() == proof.checkout.directory_id
+        };
+        if !matches(inspect_folder(&proof.checkout.path, &grants).await)
+            || !matches!(
+                lookup_checkout_origin(&proof.cwd).await,
+                CheckoutOrigin::Verified { checkout, origin: Some(origin) }
+                    if checkout == proof.checkout.path && origin.as_label() == proof.repository.0
+            )
+            || !matches(inspect_folder(&proof.checkout.path, &grants).await)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn background_access() -> AccessPolicy {

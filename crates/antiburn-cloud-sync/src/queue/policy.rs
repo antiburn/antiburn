@@ -1,14 +1,15 @@
 //! Apply folder policy and dispatch fences to the durable delivery queue.
 
-use super::{Delivery, DeliveryState, Queue, QueueError, open};
+use super::{Delivery, DeliveryState, FolderProof, Queue, QueueError, open};
 use crate::policy::{
     BytesLeft, FolderChoice, PolicyError, PolicyOwner, PolicySnapshot, PolicyStore,
     RetryPermission, RouteEvidence, SaveAuthority, SourceEvidence, SyncProgress, Workspace,
-    retry_permission,
+    historical_path_is_under, retry_permission,
 };
 use antiburn_cloud_capture::TransportError;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 type Result<T> = std::result::Result<T, PolicyError>;
@@ -35,6 +36,10 @@ pub(super) fn migrate(connection: &mut Connection) -> Result<()> {
              resource TEXT NOT NULL,
              account_id TEXT NOT NULL,
              PRIMARY KEY (issuer, resource, account_id)
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS sync_policy_folder_paths (
+             owner TEXT PRIMARY KEY NOT NULL,
+             paths BLOB NOT NULL
          ) STRICT;
          CREATE TABLE IF NOT EXISTS sync_transfer_replays (
             capture_id TEXT NOT NULL,
@@ -148,7 +153,9 @@ impl DispatchGuard {
         evidence.routes.retain(|route| route.matches_pi(read));
         let policy =
             PolicyStore::load(&tx, &owner(delivery)).map_err(|_| TransportError::Offline)?;
-        if permission(&policy, delivery, &evidence) == RetryPermission::Send {
+        if permission(&tx, &policy, delivery, &evidence).map_err(|_| TransportError::Offline)?
+            == RetryPermission::Send
+        {
             Ok(())
         } else {
             Err(TransportError::Unauthorized)
@@ -190,7 +197,7 @@ impl DispatchGuard {
             match evidence {
                 Some(evidence) => {
                     let evidence = serde_json::from_slice(&evidence)?;
-                    Ok(permission(&policy, delivery, &evidence) == RetryPermission::Send)
+                    Ok(permission(tx, &policy, delivery, &evidence)? == RetryPermission::Send)
                 }
                 None => Ok(!has_policy(tx, &owner)?),
             }
@@ -233,6 +240,28 @@ impl DispatchGuard {
 }
 
 impl Queue {
+    /// Bind the editor's current folder locators to the same transaction as
+    /// the policy. Call before saving choices so dispatch and revocation see
+    /// the exact paths that restrict historical Pi origin fallback.
+    pub fn set_folder_paths_in(
+        tx: &Transaction<'_>,
+        owner: &PolicyOwner,
+        paths: &BTreeMap<String, PathBuf>,
+    ) -> Result<()> {
+        if paths.len() > 512 || paths.values().any(|path| !path.is_absolute()) {
+            return Err(PolicyError::InvalidChoice);
+        }
+        tx.execute(
+            "INSERT INTO sync_policy_folder_paths (owner, paths) VALUES (?1, ?2)
+             ON CONFLICT (owner) DO UPDATE SET paths = excluded.paths",
+            params![
+                serde_json::to_string(owner)?,
+                super::encode_bounded(paths, 512 * 1024)?
+            ],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn dispatch_guard(
         &self,
         owner_lock: Arc<super::QueueOwner>,
@@ -415,7 +444,7 @@ fn fence_revoked(tx: &Transaction<'_>, owner: &PolicyOwner, policy: &PolicySnaps
             let allowed = match evidence {
                 Some(evidence) => {
                     let evidence = serde_json::from_slice(&evidence)?;
-                    permission(policy, &delivery, &evidence) == RetryPermission::Send
+                    permission(tx, policy, &delivery, &evidence)? != RetryPermission::Revoked
                 }
                 None => false,
             };
@@ -454,10 +483,11 @@ pub(super) fn owner(delivery: &Delivery) -> PolicyOwner {
 }
 
 fn permission(
+    tx: &Transaction<'_>,
     policy: &PolicySnapshot,
     delivery: &Delivery,
     evidence: &SourceEvidence,
-) -> RetryPermission {
+) -> Result<RetryPermission> {
     let workspace = Workspace {
         owner: owner(delivery),
         id: delivery.identity.destination_id.clone(),
@@ -465,20 +495,123 @@ fn permission(
     };
     if !delivery.approved_folders.is_empty() && delivery.folder_proofs.is_empty() {
         // Standalone callers can check their own folder identities in the adapter.
-        return retry_permission(policy, &workspace, evidence, &delivery.approval_ids, true);
+        return Ok(retry_permission(
+            policy,
+            &workspace,
+            evidence,
+            &delivery.approval_ids,
+            true,
+        ));
+    }
+    if !delivery.approved_folders.is_empty()
+        && unknown_reviewed_folders(
+            tx,
+            &serde_json::to_string(&workspace.owner)?,
+            policy,
+            &delivery.folder_proofs,
+            evidence,
+        )?
+    {
+        return Ok(RetryPermission::Revoked);
     }
     let mut evidence = evidence.clone();
-    evidence.routes.retain(|route| {
-        if !delivery.approved_folders.is_empty() {
-            matches!(route, RouteEvidence::OwnedCwd(_))
-        } else if delivery.pi_origin_revision == Some(policy.revision) {
-            matches!(route, RouteEvidence::PiOrigin(..))
+    let mut available = true;
+    if !delivery.live_origins.is_empty() {
+        evidence.routes.retain(|route| {
+            route
+                .live_origin(policy)
+                .is_some_and(|proof| delivery.live_origins.contains(proof))
+        });
+    } else if !delivery.approved_folders.is_empty() {
+        evidence
+            .routes
+            .retain(|route| matches!(route, RouteEvidence::OwnedCwd(_)));
+    } else if let Some(cwd) = &delivery.pi_origin_cwd {
+        evidence
+            .routes
+            .retain(|route| matches!(route, RouteEvidence::PiOrigin(..)));
+        let paths = folder_paths(tx, &serde_json::to_string(&workspace.owner)?)?;
+        if let Some(paths) =
+            paths.filter(|paths| policy.choices.keys().all(|id| paths.contains_key(id)))
+        {
+            let folders: Vec<_> = policy
+                .choices
+                .keys()
+                .filter(|id| historical_path_is_under(cwd, &paths[*id]))
+                .cloned()
+                .collect();
+            for route in &mut evidence.routes {
+                if let RouteEvidence::PiOrigin(folder, _) = route {
+                    folder.folders.clone_from(&folders);
+                }
+            }
         } else {
-            delivery.pi_origin_cwd.is_none()
-                && matches!(route, RouteEvidence::PiRepositoryAction(..))
+            available = delivery.pi_origin_revision == Some(policy.revision);
         }
-    });
-    retry_permission(policy, &workspace, &evidence, &delivery.approval_ids, true)
+    } else {
+        evidence
+            .routes
+            .retain(|route| matches!(route, RouteEvidence::PiRepositoryAction(..)));
+    }
+    Ok(retry_permission(
+        policy,
+        &workspace,
+        &evidence,
+        &delivery.approval_ids,
+        available,
+    ))
+}
+
+/// A new editor ID can identify an ancestor recorded under its raw directory
+/// ID. Do not let that older evidence skip the choice. Let discovery rebuild it.
+pub(super) fn unknown_reviewed_folders(
+    tx: &Transaction<'_>,
+    owner_key: &str,
+    policy: &PolicySnapshot,
+    proofs: &[FolderProof],
+    evidence: &SourceEvidence,
+) -> Result<bool> {
+    if proofs.is_empty() {
+        return Ok(false);
+    }
+    let Some(paths) = folder_paths(tx, owner_key)? else {
+        return Ok(false);
+    };
+    let recorded: std::collections::BTreeSet<_> = evidence
+        .routes
+        .iter()
+        .filter_map(|route| match route {
+            RouteEvidence::OwnedCwd(folder) => Some(&folder.folders),
+            RouteEvidence::LiveCheckoutOrigin { folders, .. } => Some(folders),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    Ok(policy.choices.keys().any(|id| {
+        !recorded.contains(id)
+            && paths.get(id).is_some_and(|path| {
+                proofs.iter().any(|proof| {
+                    historical_path_is_under(&proof.path, path)
+                        && historical_path_is_under(path, &proof.path)
+                })
+            })
+    }))
+}
+
+fn folder_paths(
+    tx: &Transaction<'_>,
+    owner_key: &str,
+) -> Result<Option<BTreeMap<String, PathBuf>>> {
+    let paths: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT paths FROM sync_policy_folder_paths WHERE owner = ?1",
+            [owner_key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    paths
+        .map(|paths| serde_json::from_slice(&paths).map_err(PolicyError::from))
+        .transpose()
 }
 
 #[cfg(all(test, unix))]

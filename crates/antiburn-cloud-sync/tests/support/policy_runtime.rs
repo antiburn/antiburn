@@ -241,7 +241,6 @@ async fn recorded_pi_origin_qualifies_after_the_checkout_is_deleted() {
     observation.capture_folders.clear();
     observation.pi_origin_cwd = Some(tree.project.clone());
     fs::remove_dir(&tree.project).unwrap();
-    let mut reread = observation.clone();
     assert_eq!(
         queue
             .submit_source_page(page(&owner, revision, 0, observation))
@@ -258,6 +257,13 @@ async fn recorded_pi_origin_qualifies_after_the_checkout_is_deleted() {
     );
     assert_eq!(delivery.pi_origin_revision, Some(revision));
 
+    let gate = server.stall_first_put(&capture_id);
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until(async || server.state.lock().unwrap().in_flight == 1).await;
+
     let mut choices = queue.load_policy(&owner).await.unwrap().choices;
     choices.insert(
         "other".into(),
@@ -267,57 +273,194 @@ async fn recorded_pi_origin_qualifies_after_the_checkout_is_deleted() {
             decision: FolderDecision::Excluded,
         },
     );
-    let revision = save(&queue, &owner, revision, choices).await;
+    let paths = [
+        ("approved-checkout".into(), tree.root.join("alternate")),
+        ("other".into(), tree.root.join("unrelated")),
+    ]
+    .into();
+    queue
+        .write({
+            let owner = owner.clone();
+            move |tx| {
+                Queue::set_paused_in(tx, &owner, true)?;
+                Queue::set_folder_paths_in(tx, &owner, &paths)?;
+                let proof = authority(&choices);
+                Queue::save_policy_in(tx, &owner, revision, choices, &proof, READ_AT + 1)
+            }
+        })
+        .await
+        .unwrap();
+    gate.add_permits(1);
     assert_eq!(
         queue.status(&capture_id).await.unwrap().unwrap().state,
-        DeliveryState::Revoked
+        DeliveryState::Frozen
     );
-    while queue.reevaluate_saved_page().await.unwrap() {}
-    assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 0);
-
-    reread.fence = queue
-        .begin_observation(&owner, &reread.source_id)
+    queue
+        .write(move |tx| Queue::set_paused_in(tx, &owner, false))
         .await
-        .unwrap()
         .unwrap();
-    assert_eq!(
-        queue
-            .submit_source_page(page(&owner, revision, 1, reread))
-            .await
-            .unwrap()
-            .new_deliveries,
-        1
-    );
-    let current = |row: &rusqlite::Row<'_>| row.get::<_, String>(0);
-    let current_capture_id = rusqlite::Connection::open(tree.db_path())
-        .unwrap()
-        .query_row(
-            "SELECT capture_id FROM sync_deliveries WHERE state = 'selected'",
-            [],
-            current,
-        )
-        .unwrap();
-    assert_ne!(current_capture_id, capture_id);
-    let (stop, worker) = start(
-        tree.open(queue.clone(), &server.service, providers(), true)
-            .await,
-    );
-    until(async || released(&queue, &current_capture_id).await).await;
+    until(async || released(&queue, &capture_id).await).await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
     let receipt = queue
-        .status(&current_capture_id)
+        .status(&capture_id)
         .await
         .unwrap()
         .unwrap()
         .receipt
         .unwrap();
-    assert_eq!(receipt.status.identity.capture_id, current_capture_id);
-    assert_eq!(
-        receipt.status.identity.destination_id,
-        delivery.identity.destination_id
-    );
+    assert_eq!(receipt.status.identity, delivery.identity);
     assert_eq!(fs::read_to_string(path).unwrap(), journal);
+}
+
+#[tokio::test]
+async fn live_checkout_origin_persists_the_exact_checkout_and_captures_the_owned_cwd() {
+    use antiburn_cloud_sync::queue::{FolderProof, LiveOriginProof};
+
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    let owner = policy_owner(&server);
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let source = tree.pi(&server.service, SCOPE, 1);
+    let (id, mut choice) = folder(&owner, "approved-checkout", "synthetic-personal");
+    let repository = RepositoryId("github.com/example/project".into());
+    let FolderDecision::Approved { routes, .. } = &mut choice.decision else {
+        unreachable!()
+    };
+    *routes = FolderRoutes::Full {
+        origin: Some(repository.clone()),
+    };
+    let revision = save(&queue, &owner, 0, [(id, choice)].into()).await;
+    let proof = LiveOriginProof {
+        cwd: tree.project.clone(),
+        checkout: FolderProof {
+            path: tree.project.clone(),
+            directory_id: "alternate-checkout".into(),
+            checkout_root: true,
+        },
+        repository,
+    };
+    let mut observation = observe(
+        &queue,
+        &owner,
+        &source,
+        READ_AT,
+        vec![RouteEvidence::LiveCheckoutOrigin {
+            folders: vec!["alternate-checkout".into()],
+            proof: proof.clone(),
+        }],
+    )
+    .await;
+    observation.folder_proofs.push(proof.checkout.clone());
+    assert_eq!(
+        queue
+            .submit_source_page(page(&owner, revision, 0, observation))
+            .await
+            .unwrap()
+            .new_deliveries,
+        1
+    );
+    let (capture_id, delivery) = selected(&tree);
+    assert_eq!(delivery.approved_folders, [tree.project.clone()]);
+    assert_eq!(delivery.live_origins, [proof]);
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until(async || released(&queue, &capture_id).await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let receipt = queue
+        .status(&capture_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .receipt
+        .unwrap();
+    assert_eq!(receipt.status.identity, delivery.identity);
+}
+
+#[tokio::test]
+async fn new_editor_id_fences_saved_raw_ancestor_evidence() {
+    use antiburn_cloud_sync::queue::FolderProof;
+
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    let owner = policy_owner(&server);
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let source = tree.pi(&server.service, SCOPE, 1);
+    let child = tree.project.join("private");
+    fs::create_dir(&child).unwrap();
+    let transcript = fs::read_to_string(&source.locator.location)
+        .unwrap()
+        .replace(tree.project.to_str().unwrap(), child.to_str().unwrap());
+    fs::write(&source.locator.location, transcript).unwrap();
+    let root = folder(&owner, "root", "synthetic-personal");
+    let revision = save(&queue, &owner, 0, [root.clone()].into()).await;
+    let mut read = observe(
+        &queue,
+        &owner,
+        &source,
+        READ_AT,
+        vec![RouteEvidence::OwnedCwd(FolderEvidence {
+            folders: vec!["raw-child".into(), "root".into()],
+            checkout_origin: None,
+        })],
+    )
+    .await;
+    read.capture_folders = vec![child.clone()];
+    read.folder_proofs = [(child.clone(), "raw-child"), (tree.project.clone(), "root")]
+        .into_iter()
+        .map(|(path, id)| FolderProof {
+            path,
+            directory_id: id.into(),
+            checkout_root: false,
+        })
+        .collect();
+    assert_eq!(
+        queue
+            .submit_source_page(page(&owner, revision, 0, read))
+            .await
+            .unwrap()
+            .new_deliveries,
+        1
+    );
+    let (capture_id, _) = selected(&tree);
+    let exclusion = FolderChoice {
+        id: "editor-child".into(),
+        parent: Some("root".into()),
+        decision: FolderDecision::Excluded,
+    };
+    queue
+        .write(move |tx| {
+            Queue::set_folder_paths_in(
+                tx,
+                &owner,
+                &[
+                    ("root".into(), tree.project),
+                    ("editor-child".into(), child),
+                ]
+                .into(),
+            )?;
+            let choices = [root, ("editor-child".into(), exclusion)].into();
+            let proof = authority(&choices);
+            Queue::save_policy_in(tx, &owner, revision, choices, &proof, READ_AT + 1)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        queue.status(&capture_id).await.unwrap().unwrap().state,
+        DeliveryState::Revoked
+    );
+    while queue.reevaluate_saved_page().await.unwrap() {}
+    assert_eq!(
+        queue
+            .policy_progress(&policy_owner(&server))
+            .await
+            .unwrap()
+            .uploads_left,
+        0
+    );
 }
 
 #[tokio::test]

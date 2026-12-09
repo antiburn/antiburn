@@ -4,6 +4,7 @@ mod observations;
 mod owner;
 mod policy;
 
+pub use crate::policy::{FolderProof, LiveOriginProof};
 pub use observations::{SourceCursor, SourceObservation, SourcePage, SourcePageResult};
 pub(crate) use owner::{QueueOwner, WorkerOwner};
 pub use policy::DispatchGuard;
@@ -69,15 +70,6 @@ pub struct Service {
     pub resource: String,
 }
 
-/// A directory the host must recheck before one of its saved routes can send.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-pub struct FolderProof {
-    pub path: PathBuf,
-    pub directory_id: String,
-    /// The route stops here if the directory has a Git marker.
-    pub checkout_root: bool,
-}
-
 /// One selected source activity for one destination. Only a host that has
 /// verified the source version, activity evidence, and current approval can
 /// submit a delivery. The queue never derives authority from these fields.
@@ -100,11 +92,14 @@ pub struct Delivery {
     /// Exact live directories and checkout boundaries behind the saved routes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub folder_proofs: Vec<FolderProof>,
+    /// Live origin routes that the host verifies again before content dispatch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live_origins: Vec<LiveOriginProof>,
     /// The missing recorded directory for a historical Pi origin route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pi_origin_cwd: Option<PathBuf>,
-    /// Historical origin fallback requires a fresh folder policy review after
-    /// every revision because a new choice can cover the missing directory.
+    /// Policy revision used by the observation. A host without saved folder
+    /// paths can reuse this proof only within that revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pi_origin_revision: Option<i64>,
 }
@@ -151,6 +146,14 @@ impl Delivery {
             || self.approved_folders.len() > 100
             || self.approved_folders.iter().any(|path| !path.is_absolute())
             || !valid_folder_proofs(&self.folder_proofs)
+            || self.live_origins.len() > self.approved_folders.len()
+            || self.live_origins.iter().any(|origin| {
+                !self.approved_folders.contains(&origin.cwd)
+                    || !origin.cwd.starts_with(&origin.checkout.path)
+                    || !origin.checkout.checkout_root
+                    || !self.folder_proofs.contains(&origin.checkout)
+                    || origin.repository.0.is_empty()
+            })
             || self.pi_origin_cwd.is_some() != self.pi_origin_revision.is_some()
             || self.pi_origin_cwd.as_ref().is_some_and(|cwd| {
                 !cwd.is_absolute()

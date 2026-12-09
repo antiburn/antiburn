@@ -108,15 +108,15 @@ async fn nested_cwd_routes_to_the_nearest_reviewed_folder_without_crossing_a_che
         });
     }
 
-    let (evidence, proofs) = cwd_route(&cwd, &saved, &policy).await.unwrap().unwrap();
+    let CwdRoute { routes, proofs } = cwd_route(&cwd, &saved, &policy).await.unwrap().unwrap();
+    let RouteEvidence::OwnedCwd(evidence) = &routes[0] else {
+        panic!("expected CWD evidence");
+    };
     assert_eq!(&evidence.folders[1..3], ["private", "root"]);
     assert_eq!(proofs[1].path, child);
-    assert_eq!(
-        resolve_routes(&policy, vec![RouteEvidence::OwnedCwd(evidence.clone())]),
-        [workspace("team")]
-    );
+    assert_eq!(resolve_routes(&policy, routes.clone()), [workspace("team")]);
     policy.choices.get_mut("private").unwrap().decision = FolderDecision::Excluded;
-    assert!(resolve_routes(&policy, vec![RouteEvidence::OwnedCwd(evidence)]).is_empty());
+    assert!(resolve_routes(&policy, routes).is_empty());
 
     assert!(
         Command::new("git")
@@ -126,10 +126,71 @@ async fn nested_cwd_routes_to_the_nearest_reviewed_folder_without_crossing_a_che
             .unwrap()
             .success()
     );
-    let (evidence, proofs) = cwd_route(&cwd, &saved, &policy).await.unwrap().unwrap();
+    let CwdRoute { routes, proofs } = cwd_route(&cwd, &saved, &policy).await.unwrap().unwrap();
     assert_eq!(proofs.len(), 1);
     assert!(proofs[0].checkout_root);
-    assert!(resolve_routes(&policy, vec![RouteEvidence::OwnedCwd(evidence)]).is_empty());
+    assert!(resolve_routes(&policy, routes).is_empty());
+}
+
+#[tokio::test]
+async fn live_origin_matches_an_alternate_checkout_until_a_saved_child_controls_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let checkout = root.join("alternate");
+    let child = checkout.join("private");
+    let cwd = child.join("src");
+    fs::create_dir_all(&cwd).unwrap();
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&checkout)
+            .args(["init", "--quiet"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&checkout)
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/example/project.git"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut saved = SavedEditor::default();
+    let mut policy = PolicySnapshot {
+        approvals: vec![Approval {
+            id: 1,
+            workspace: workspace("personal"),
+            source_scope: SOURCE_SCOPE.into(),
+            rule: ApprovalRule::Origin(RepositoryId("github.com/example/project".into())),
+            approved_at_ms: 10,
+            folders: ["checkout".into()].into(),
+        }],
+        ..Default::default()
+    };
+
+    let initial = cwd_route(&cwd, &saved, &policy).await.unwrap().unwrap();
+    assert_eq!(
+        resolve_routes(&policy, initial.routes),
+        [workspace("personal")]
+    );
+    save_choice(
+        &mut saved,
+        &mut policy,
+        &child,
+        "private",
+        approved(workspace("team")),
+    )
+    .await;
+    let reviewed = cwd_route(&cwd, &saved, &policy).await.unwrap().unwrap();
+    assert!(resolve_routes(&policy, reviewed.routes).is_empty());
 }
 
 #[tokio::test]

@@ -119,8 +119,9 @@ pub(super) async fn scan_root(
     policy: &PolicySnapshot,
     inventory: &Inventory,
     scope: &str,
-    reads: &BlockingWork,
 ) -> Result<(), String> {
+    let controller = app.state::<Controller>();
+    let reads = &controller.sync_work;
     let root = inventory
         .roots
         .get(scope)
@@ -166,18 +167,7 @@ pub(super) async fn scan_root(
         let mut observations = Vec::with_capacity(page.sources.len());
         let mut defer = false;
         for source in page.sources {
-            match observe(
-                app,
-                queue,
-                account,
-                saved,
-                policy,
-                source,
-                limits.clone(),
-                reads,
-            )
-            .await
-            {
+            match observe(app, queue, account, saved, policy, source, limits.clone()).await {
                 Ok(Some(observation)) => observations.push(observation),
                 Ok(None) => defer = true,
                 Err(gap) => {

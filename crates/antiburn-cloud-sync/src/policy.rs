@@ -12,8 +12,9 @@ pub use progress::{
     BytesLeft, Coverage, CoverageGap, DeliveryProgress, SyncProgress, TransferBytes,
 };
 pub use resolver::{
-    Activity, Approval, ApprovalId, ApprovalRule, FolderEvidence, RetryPermission, RouteEvidence,
-    Routing, SourceEvidence, resolve, retry_permission,
+    Activity, Approval, ApprovalId, ApprovalRule, FolderEvidence, FolderProof, LiveOriginProof,
+    RetryPermission, RouteEvidence, Routing, SourceEvidence, historical_path_is_under, resolve,
+    retry_permission,
 };
 pub use store::{
     CoverageScan, ObservationFence, PolicyError, PolicySnapshot, PolicyStore, SaveAuthority,

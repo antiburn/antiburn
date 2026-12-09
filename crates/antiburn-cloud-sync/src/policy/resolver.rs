@@ -5,7 +5,10 @@ use antiburn_cloud_capture::routing::{
     RecordedGitOrigin, RepositoryActionTarget, RoutingEvidence, SuccessfulWrite,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
 
 const BACKFILL_MILLIS: i64 = 30 * 86_400 * 1_000;
 
@@ -72,6 +75,53 @@ pub struct FolderEvidence {
     pub checkout_origin: Option<RepositoryId>,
 }
 
+/// A directory the host must recheck before a saved folder route can send.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct FolderProof {
+    pub path: PathBuf,
+    pub directory_id: String,
+    /// The route stops here if the directory has a Git marker.
+    pub checkout_root: bool,
+}
+
+/// A live Git checkout that qualifies the source's exact owned CWD.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct LiveOriginProof {
+    pub cwd: PathBuf,
+    pub checkout: FolderProof,
+    pub repository: RepositoryId,
+}
+
+/// A missing directory has no live identity. Compare its path to saved
+/// choices only to restrict historical fallback, never to grant access.
+pub fn historical_path_is_under(cwd: &Path, folder: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        fn normalize(path: &Path) -> PathBuf {
+            let folded = PathBuf::from(path.to_string_lossy().to_lowercase());
+            for alias in ["/etc", "/tmp", "/var"] {
+                if let Ok(suffix) = folded.strip_prefix(alias) {
+                    return Path::new("/private").join(&alias[1..]).join(suffix);
+                }
+            }
+            folded
+        }
+        let cwd = normalize(cwd);
+        let folder = normalize(folder);
+        let mut path = cwd.components();
+        folder.components().all(|component| {
+            path.next().is_some_and(|part| {
+                // The file system can treat distinct Unicode spellings as equal.
+                part == component
+                    || !part.as_os_str().to_string_lossy().is_ascii()
+                    || !component.as_os_str().to_string_lossy().is_ascii()
+            })
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    cwd.starts_with(folder)
+}
+
 /// Routing facts the adapter proved for the selected source version.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum RouteEvidence {
@@ -79,6 +129,11 @@ pub enum RouteEvidence {
     SuccessfulWrite(FolderEvidence),
     /// A historical checkout association with a verified fetch origin.
     VerifiedCheckoutOrigin(FolderEvidence),
+    /// A live checkout with an exact directory identity and current fetch origin.
+    LiveCheckoutOrigin {
+        folders: Vec<String>,
+        proof: LiveOriginProof,
+    },
     /// The adapter verified the repository and exact PR link in owned content.
     PullRequest(RepositoryId),
     /// Owned recorded activity names this exact repository.
@@ -92,6 +147,18 @@ pub enum RouteEvidence {
 }
 
 impl RouteEvidence {
+    /// A live origin can qualify a CWD only where no reviewed folder controls it.
+    pub(crate) fn live_origin(&self, policy: &PolicySnapshot) -> Option<&LiveOriginProof> {
+        match self {
+            Self::LiveCheckoutOrigin { folders, proof }
+                if folders.iter().all(|id| !policy.choices.contains_key(id)) =>
+            {
+                Some(proof)
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn matches_pi(&self, read: &RoutingEvidence) -> bool {
         match self {
             Self::PiOrigin(_, origin) => read.git_origin.as_ref() == Some(origin),
@@ -192,6 +259,11 @@ pub fn resolve(policy: &PolicySnapshot, source: &SourceEvidence) -> Routing {
                 };
                 if let Some(origin) = &path.checkout_origin {
                     rules.insert((ApprovalRule::Origin(origin.clone()), workspace));
+                }
+            }
+            RouteEvidence::LiveCheckoutOrigin { .. } => {
+                if let Some(proof) = evidence.live_origin(policy) {
+                    rules.insert((ApprovalRule::Origin(proof.repository.clone()), None));
                 }
             }
             RouteEvidence::PullRequest(repo)

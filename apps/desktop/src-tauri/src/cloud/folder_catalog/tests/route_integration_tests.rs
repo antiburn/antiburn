@@ -1,7 +1,10 @@
 use super::*;
 use antiburn_cloud_capture::{CaptureIdentity, CaptureSourceKind, SourceLocator};
-use antiburn_cloud_sync::queue::Service;
-use std::{fs, os::unix::fs::symlink};
+use antiburn_cloud_sync::{
+    policy::RepositoryId,
+    queue::{LiveOriginProof, Service},
+};
+use std::{fs, os::unix::fs::symlink, process::Command};
 
 fn delivery(path: &Path) -> Delivery {
     Delivery {
@@ -29,6 +32,7 @@ fn delivery(path: &Path) -> Delivery {
         approval_ids: [1].into(),
         approved_folders: vec![path.to_owned()],
         folder_proofs: Vec::new(),
+        live_origins: Vec::new(),
         pi_origin_cwd: None,
         pi_origin_revision: None,
     }
@@ -81,4 +85,47 @@ async fn historical_cwd_must_be_missing_instead_of_a_link_or_a_replacement() {
     delivery.pi_origin_cwd = None;
     delivery.pi_origin_revision = None;
     assert!(verify_delivery_folders(&delivery, &grants));
+}
+
+#[tokio::test]
+async fn live_origin_verifier_rejects_a_changed_fetch_url() {
+    let temp = tempfile::tempdir().unwrap();
+    let checkout = temp.path().canonicalize().unwrap();
+    let cwd = checkout.join("src");
+    fs::create_dir(&cwd).unwrap();
+    let git = |args: &[&str]| {
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&checkout)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    git(&["init", "--quiet"]);
+    git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/example/project.git",
+    ]);
+    let mut delivery = delivery(&cwd);
+    delivery.folder_proofs = inspect_route_folders(cwd.clone(), Some(checkout))
+        .await
+        .unwrap();
+    delivery.live_origins.push(LiveOriginProof {
+        cwd,
+        checkout: delivery.folder_proofs.last().unwrap().clone(),
+        repository: RepositoryId("github.com/example/project".into()),
+    });
+    assert!(verify_delivery_live_origins(&delivery).await);
+    git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://github.com/example/other.git",
+    ]);
+    assert!(!verify_delivery_live_origins(&delivery).await);
 }

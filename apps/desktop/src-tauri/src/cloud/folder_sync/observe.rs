@@ -5,6 +5,7 @@ use super::{
     sources::{ListedSource, SourceRead, read_source},
 };
 use crate::cloud::{
+    Controller,
     folder_catalog::{FolderAccess, inspect_folder, inspect_route_folders, missing_route_folder},
     repository_checkout::{CheckoutOrigin, lookup_checkout_origin},
     repository_origin::RepositoryOrigin,
@@ -14,9 +15,9 @@ use antiburn_cloud_capture::{Limits, ProjectSelection, activity::ActivityEvidenc
 use antiburn_cloud_sync::{
     policy::{
         Activity, CoverageGap, FolderEvidence, ObservationFence, PolicySnapshot, RepositoryId,
-        RouteEvidence, Routing, SourceEvidence, resolve,
+        RouteEvidence, Routing, SourceEvidence, historical_path_is_under, resolve,
     },
-    queue::{FolderProof, Queue, SourceObservation},
+    queue::{FolderProof, LiveOriginProof, Queue, SourceObservation},
 };
 use std::{
     collections::{BTreeSet, HashSet},
@@ -34,8 +35,9 @@ pub(super) async fn observe(
     policy: &PolicySnapshot,
     source: ListedSource,
     limits: Limits,
-    reads: &BlockingWork,
 ) -> Result<Option<SourceObservation>, CoverageGap> {
+    let controller = app.state::<Controller>();
+    let reads = &controller.sync_work;
     let source_id = source.source_id().to_owned();
     let Some(fence) = queue
         .begin_observation(&account.owner, &source_id)
@@ -103,10 +105,13 @@ async fn make_observation(
 
     for path in project.project_paths() {
         match cwd_route(path, saved, policy).await {
-            Ok(Some((evidence, proofs))) => {
+            Ok(Some(CwdRoute {
+                routes: mut cwd_routes,
+                proofs,
+            })) => {
                 capture_folders.push(path.to_owned());
                 folder_proofs.extend(proofs);
-                routes.push(RouteEvidence::OwnedCwd(evidence));
+                routes.append(&mut cwd_routes);
             }
             Ok(None) => {}
             Err(()) => {
@@ -211,11 +216,16 @@ async fn make_observation(
 
 /// Use the exact live directory and the verified Git boundary. Never use
 /// ancestry across an unreviewed checkout, a link, or an unreadable directory.
+struct CwdRoute {
+    routes: Vec<RouteEvidence>,
+    proofs: Vec<FolderProof>,
+}
+
 async fn cwd_route(
     path: &Path,
     saved: &SavedEditor,
     policy: &PolicySnapshot,
-) -> Result<Option<(FolderEvidence, Vec<FolderProof>)>, ()> {
+) -> Result<Option<CwdRoute>, ()> {
     let grants = HashSet::new();
     let folder = inspect_folder(path, &grants).await;
     match folder.access {
@@ -223,10 +233,10 @@ async fn cwd_route(
         FolderAccess::Ready if folder.path == path => {}
         _ => return Err(()),
     }
-    let checkout = match lookup_checkout_origin(path).await {
-        CheckoutOrigin::Plain => None,
+    let (checkout, origin) = match lookup_checkout_origin(path).await {
+        CheckoutOrigin::Plain => (None, None),
         CheckoutOrigin::UnverifiedGit => return Err(()),
-        CheckoutOrigin::Verified { checkout, .. } => Some(checkout),
+        CheckoutOrigin::Verified { checkout, origin } => (Some(checkout), origin),
     };
     let proofs = inspect_route_folders(path.to_owned(), checkout)
         .await
@@ -237,17 +247,29 @@ async fn cwd_route(
     {
         return Err(());
     }
-    let folders = proofs
+    let folders: Vec<_> = proofs
         .iter()
         .map(|proof| folder_key(proof, saved, policy))
         .collect::<Result<_, _>>()?;
-    Ok(Some((
-        FolderEvidence {
+    let mut routes = vec![RouteEvidence::OwnedCwd(FolderEvidence {
+        folders: folders.clone(),
+        checkout_origin: None,
+    })];
+    if let Some(origin) = origin {
+        let checkout = proofs
+            .last()
+            .filter(|proof| proof.checkout_root)
+            .ok_or(())?;
+        routes.push(RouteEvidence::LiveCheckoutOrigin {
             folders,
-            checkout_origin: None,
-        },
-        proofs,
-    )))
+            proof: LiveOriginProof {
+                cwd: path.to_owned(),
+                checkout: checkout.clone(),
+                repository: RepositoryId(origin.as_label().into()),
+            },
+        });
+    }
+    Ok(Some(CwdRoute { routes, proofs }))
 }
 
 fn folder_key(
@@ -292,35 +314,6 @@ fn historical_origin_route(
         folders,
         checkout_origin: Some(origin),
     }
-}
-
-fn historical_path_is_under(cwd: &Path, folder: &Path) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        // A missing path cannot tell us which spelling the volume would open.
-        fn normalize(path: &Path) -> PathBuf {
-            let folded = PathBuf::from(path.to_string_lossy().to_lowercase());
-            for alias in ["/etc", "/tmp", "/var"] {
-                if let Ok(suffix) = folded.strip_prefix(alias) {
-                    return Path::new("/private").join(&alias[1..]).join(suffix);
-                }
-            }
-            folded
-        }
-        let cwd = normalize(cwd);
-        let folder = normalize(folder);
-        let mut path = cwd.components();
-        folder.components().all(|component| {
-            path.next().is_some_and(|part| {
-                // The file system can treat distinct Unicode spellings as equal.
-                part == component
-                    || !part.as_os_str().to_string_lossy().is_ascii()
-                    || !component.as_os_str().to_string_lossy().is_ascii()
-            })
-        })
-    }
-    #[cfg(not(target_os = "macos"))]
-    cwd.starts_with(folder)
 }
 
 fn repository(value: &str) -> Option<RepositoryId> {
