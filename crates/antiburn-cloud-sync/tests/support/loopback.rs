@@ -35,6 +35,8 @@ pub struct State {
     pub in_flight: usize,
     pub peak_puts: usize,
     pub lose_first_reservation: bool,
+    pub reservation_failures: BTreeMap<String, (&'static str, &'static str)>,
+    pub refused_reservations: Vec<String>,
     pub part_grant_requires_renewal: bool,
     pub defer_first_finalization: bool,
     pub renewals: usize,
@@ -170,13 +172,22 @@ async fn request(stream: &mut TcpStream) -> Option<Request> {
 }
 
 async fn write_response(stream: &mut TcpStream, status: &str, body: &impl Serialize) {
+    write_response_with_headers(stream, status, body, "").await;
+}
+
+async fn write_response_with_headers(
+    stream: &mut TcpStream,
+    status: &str,
+    body: &impl Serialize,
+    extra: &str,
+) {
     let body = if status == "204 No Content" {
         Vec::new()
     } else {
         serde_json::to_vec(body).unwrap()
     };
     let headers = format!(
-        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n{extra}\r\n",
         body.len()
     );
     stream.write_all(headers.as_bytes()).await.unwrap();
@@ -221,6 +232,23 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
         }
         write_response(&mut stream, "200 OK", &()).await;
     } else {
+        if request.method == "POST" && request.target == "/v1/captures" {
+            let reservation: ReservationRequest = serde_json::from_slice(&request.body).unwrap();
+            let id = reservation.identity.capture_id;
+            let refusal = {
+                let mut state = shared.lock().unwrap();
+                let refusal = state.reservation_failures.get(&id).copied();
+                if refusal.is_some() {
+                    state.refused_reservations.push(id);
+                }
+                refusal
+            };
+            if let Some((status, retry_after)) = refusal {
+                let headers = format!("Retry-After: {retry_after}\r\n");
+                write_response_with_headers(&mut stream, status, &(), &headers).await;
+                return;
+            }
+        }
         let (response, release) = {
             let mut state = shared.lock().unwrap();
             let release = request

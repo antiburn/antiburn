@@ -264,6 +264,14 @@ impl Queue {
                          id INTEGER PRIMARY KEY CHECK (id = 1),
                          physical_id TEXT NOT NULL
                      ) STRICT;
+                     CREATE TABLE IF NOT EXISTS sync_destination_retries (
+                         issuer TEXT NOT NULL,
+                         resource TEXT NOT NULL,
+                         account_id TEXT NOT NULL,
+                         destination_id TEXT NOT NULL,
+                         ready_at_ms INTEGER NOT NULL,
+                         PRIMARY KEY (issuer, resource, account_id, destination_id)
+                     ) STRICT;
                      CREATE TABLE IF NOT EXISTS sync_deliveries (
                          capture_id TEXT PRIMARY KEY NOT NULL,
                          issuer TEXT NOT NULL,
@@ -572,6 +580,13 @@ impl Queue {
                         WHERE (paused.issuer, paused.resource, paused.account_id) =
                               (sync_deliveries.issuer, sync_deliveries.resource, sync_deliveries.account_id)
                     ))
+                    AND (state IN ('accepted', 'cancelled') OR NOT EXISTS (
+                        SELECT 1 FROM sync_destination_retries AS retry
+                        WHERE (retry.issuer, retry.resource, retry.account_id, retry.destination_id) =
+                              (sync_deliveries.issuer, sync_deliveries.resource,
+                               sync_deliveries.account_id, sync_deliveries.destination_id)
+                          AND retry.ready_at_ms > ?1
+                    ))
                  ORDER BY activity_at_ms DESC, source_id, destination_id, issuer, resource, capture_id
                  LIMIT 1"
             );
@@ -790,6 +805,34 @@ impl Queue {
             )?)?;
             tx.commit()?;
             Ok(())
+        })
+        .await
+    }
+
+    /// Hold future requests for the saved destination, including new selections.
+    /// The worker can still release bytes after acceptance or cancellation.
+    pub(crate) async fn defer_destination(
+        &self,
+        capture_id: &str,
+        delay: Duration,
+        owner: WorkerOwner,
+    ) -> Result<()> {
+        let capture_id = capture_id.to_owned();
+        self.write(move |transaction| {
+            owner.check()?;
+            transaction.execute(
+                "DELETE FROM sync_destination_retries WHERE ready_at_ms <= ?1",
+                [now_ms()],
+            )?;
+            expect_one(transaction.execute(
+                "INSERT INTO sync_destination_retries
+                     (issuer, resource, account_id, destination_id, ready_at_ms)
+                 SELECT issuer, resource, account_id, destination_id, ?2
+                 FROM sync_deliveries WHERE capture_id = ?1
+                 ON CONFLICT (issuer, resource, account_id, destination_id)
+                 DO UPDATE SET ready_at_ms = max(ready_at_ms, excluded.ready_at_ms)",
+                params![capture_id, due_at(delay)],
+            )?)
         })
         .await
     }
