@@ -12,10 +12,13 @@ async fn configured_roots_keep_multiple_paths_without_following_includes() {
     );
     assert_eq!(
         configured_ghq_roots(config.as_bytes(), temp.path()).await,
-        [
-            PathBuf::from("~/repo store"),
-            PathBuf::from("~/second"),
-            PathBuf::from("~/url-specific")
-        ]
+        Some((
+            vec![
+                PathBuf::from("~/repo store"),
+                PathBuf::from("~/second"),
+                PathBuf::from("~/url-specific")
+            ],
+            true
+        ))
     );
 }

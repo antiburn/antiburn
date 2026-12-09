@@ -96,6 +96,7 @@ async fn discovers_known_roots_without_session_paths() {
             home: Some(home),
             documents: Some(documents),
             ghq_roots: vec![ghq.clone()],
+            ghq_incomplete: false,
         },
         [],
         [],
@@ -110,6 +111,26 @@ async fn discovers_known_roots_without_session_paths() {
     assert!(!has(&ghq));
     assert!(!has(&build));
     assert!(!has(&too_deep));
+}
+
+#[tokio::test]
+async fn ghq_gaps_do_not_hide_readable_selections() {
+    let (_temp, home) = temporary_home();
+    let selected = home.join("chosen");
+    fs::create_dir(&selected).unwrap();
+    let mut catalog = FolderCatalog::new(
+        FolderRoots {
+            ghq_incomplete: true,
+            ..roots(&home)
+        },
+        [selected],
+        [],
+        HashSet::new(),
+    );
+    let (folders, status) = finish(&mut catalog).await;
+    assert_eq!(status, CatalogStatus::Incomplete);
+    assert_eq!(folders.len(), 1);
+    assert_eq!(folders.values().next().unwrap().access, FolderAccess::Ready);
 }
 
 #[tokio::test]
@@ -160,7 +181,7 @@ async fn macos_system_aliases_resolve_to_the_same_folder_id() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn protected_root_waits_for_a_recorded_grant() {
+async fn protected_root_stays_deferred_even_with_a_recorded_grant() {
     let (_temp, home) = temporary_home();
     let documents = home.join("Documents");
     let checkout = documents.join("GitHub/project");
@@ -169,6 +190,7 @@ async fn protected_root_waits_for_a_recorded_grant() {
         home: Some(home.clone()),
         documents: Some(documents.clone()),
         ghq_roots: vec![],
+        ghq_incomplete: false,
     };
     let mut initial = FolderCatalog::new(roots(), [], [], HashSet::new());
     let (folders, status) = finish(&mut initial).await;
@@ -182,15 +204,9 @@ async fn protected_root_waits_for_a_recorded_grant() {
     );
     let mut granted = FolderCatalog::new(roots(), [], [], HashSet::from(["Documents".to_owned()]));
     let (folders, status) = finish(&mut granted).await;
-    assert_eq!(status, CatalogStatus::Complete);
-    let parent = folders
-        .values()
-        .find(|row| row.path == blocked.path)
-        .unwrap();
-    assert_eq!(parent.access, FolderAccess::Ready);
-    assert_ne!(parent.id, blocked.id);
-    let child = folders.values().find(|row| row.path == checkout).unwrap();
-    assert_eq!(child.parent_id, Some(parent.id.clone()));
+    assert_eq!(status, CatalogStatus::Incomplete);
+    assert_eq!(folders.len(), 1);
+    assert_eq!(folders[&blocked.id].access, blocked.access);
 }
 
 #[cfg(unix)]
@@ -228,25 +244,25 @@ async fn replacement_at_the_approved_path_cannot_match_the_saved_id() {
     let checked = home.join("approved");
     fs::create_dir(&checked).unwrap();
     let grants = HashSet::new();
-    let original = inspect_folder(&checked, Some(&home), &grants).await;
+    let original = inspect_folder(&checked, &grants).await;
     assert_eq!(original.access, FolderAccess::Ready);
     let old_id = original.id.as_str().to_owned();
     fs::write(checked.join("not-a-rename"), "").unwrap();
-    let unchanged = inspect_folder(&checked, Some(&home), &grants).await;
+    let unchanged = inspect_folder(&checked, &grants).await;
     assert_eq!(unchanged.id.as_str(), old_id);
 
     fs::rename(&checked, home.join("moved")).unwrap();
-    let missing = inspect_folder(&checked, Some(&home), &grants).await;
+    let missing = inspect_folder(&checked, &grants).await;
     assert_eq!(missing.access, FolderAccess::Missing);
     assert_ne!(missing.id.as_str(), old_id);
     fs::create_dir(&checked).unwrap();
-    let replacement = inspect_folder(&checked, Some(&home), &grants).await;
+    let replacement = inspect_folder(&checked, &grants).await;
     assert_eq!(replacement.access, FolderAccess::Ready);
     assert_eq!(replacement.path, original.path);
     assert_ne!(replacement.id.as_str(), old_id);
     fs::remove_dir(&checked).unwrap();
     fs::create_dir(&checked).unwrap();
-    let recreated = inspect_folder(&checked, Some(&home), &grants).await;
+    let recreated = inspect_folder(&checked, &grants).await;
     assert_eq!(recreated.access, FolderAccess::Ready);
     assert_ne!(recreated.id, replacement.id);
 
@@ -266,8 +282,8 @@ async fn inspect_folder_does_not_follow_user_supplied_symlinks() {
     fs::create_dir(&project).unwrap();
     std::os::unix::fs::symlink(&project, &alias).unwrap();
     let grants = HashSet::new();
-    let folder = inspect_folder(&alias, Some(&home), &grants).await;
-    let verified = inspect_folder(&project, Some(&home), &grants).await;
+    let folder = inspect_folder(&alias, &grants).await;
+    let verified = inspect_folder(&project, &grants).await;
     assert_ne!(folder.access, FolderAccess::Ready);
     assert_ne!(folder.id, verified.id);
 }

@@ -1,13 +1,12 @@
 use std::{
     ffi::OsStr,
-    fs, io,
     path::{Component, Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use super::{
     Folder, FolderAccess,
-    access::{AccessPolicy, bounded_path},
+    access::{AccessPolicy, DirectoryIdentity, EntryKind, bounded_path},
 };
 
 const MAX_REGISTRATIONS: usize = 512;
@@ -56,12 +55,19 @@ fn check(
     let Some(common) = common else {
         return Ok(None);
     };
+    let common_id = policy
+        .directory_identity(&common)
+        .map_err(|_| WorktreeCount::Unavailable)?;
     let registrations = common.join("worktrees");
     let kind = marker_kind(policy, &registrations)?;
     require_time(deadline)?;
     match kind {
-        None => return Ok(Some(0)),
-        Some(kind) if kind.is_dir() => {}
+        None => {
+            recheck_common(policy, &common, &common_id)?;
+            require_time(deadline)?;
+            return Ok(Some(0));
+        }
+        Some(EntryKind::Directory) => {}
         Some(_) => return Err(WorktreeCount::Unavailable),
     }
     let (_, entries) = policy
@@ -72,19 +78,31 @@ fn check(
     loop {
         require_time(deadline)?;
         let Some((index, entry)) = entries.next() else {
+            recheck_common(policy, &common, &common_id)?;
+            require_time(deadline)?;
             return Ok(Some(count));
         };
         if index == registration_limit {
             return Err(WorktreeCount::Incomplete);
         }
-        let entry = entry.map_err(|_| WorktreeCount::Unavailable)?;
-        let kind = entry.file_type().map_err(|_| WorktreeCount::Unavailable)?;
-        if kind.is_symlink() {
+        let (path, kind) = entry.map_err(|_| WorktreeCount::Unavailable)?;
+        if kind == EntryKind::Link {
             return Err(WorktreeCount::Unavailable);
         }
-        if kind.is_dir() && live_checkout(policy, &common, &entry.path())?.is_some() {
+        if kind == EntryKind::Directory && live_checkout(policy, &common, &path)?.is_some() {
             count += 1;
         }
+    }
+}
+
+fn recheck_common(
+    policy: &AccessPolicy,
+    common: &Path,
+    id: &DirectoryIdentity,
+) -> Result<(), WorktreeCount> {
+    match policy.directory_identity(common) {
+        Ok(current) if current == *id => Ok(()),
+        _ => Err(WorktreeCount::Unavailable),
     }
 }
 
@@ -96,10 +114,13 @@ fn common_directory(
     let Some(kind) = marker_kind(policy, &marker)? else {
         return Ok(None);
     };
-    let common = if kind.is_dir() {
+    let common = if kind == EntryKind::Directory {
+        if marker_kind(policy, &marker.join("commondir"))?.is_some() {
+            return Err(WorktreeCount::Unavailable);
+        }
         verify_head(policy, &marker)?;
         marker
-    } else {
+    } else if kind == EntryKind::File {
         let git_dir = checkout_reference(policy, checkout, &marker)?;
         let (git_dir, _) = policy
             .open_directory(&git_dir)
@@ -113,6 +134,8 @@ fn common_directory(
             return Err(WorktreeCount::Unavailable);
         }
         common.to_path_buf()
+    } else {
+        return Err(WorktreeCount::Unavailable);
     };
     for name in ["objects", "refs"] {
         policy
@@ -141,8 +164,10 @@ fn live_checkout(
         Err(_) => return Err(WorktreeCount::Unavailable),
     };
     let marker = checkout.join(".git");
-    if !marker_kind(policy, &marker)?.is_some_and(|kind| kind.is_file()) {
-        return Ok(None);
+    match marker_kind(policy, &marker)? {
+        Some(EntryKind::File) => {}
+        None | Some(EntryKind::Directory) => return Ok(None),
+        Some(_) => return Err(WorktreeCount::Unavailable),
     }
     let reference = checkout_reference(policy, &checkout, &marker)?;
     let (reference, _) = match policy.open_directory(&reference) {
@@ -165,25 +190,8 @@ fn live_checkout(
     Ok(Some(checkout))
 }
 
-fn marker_kind(
-    policy: &AccessPolicy,
-    marker: &Path,
-) -> Result<Option<fs::FileType>, WorktreeCount> {
-    policy
-        .check(marker)
-        .map_err(|_| WorktreeCount::Unavailable)?;
-    match fs::symlink_metadata(marker) {
-        Ok(metadata) if metadata.is_dir() || metadata.is_file() => Ok(Some(metadata.file_type())),
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
-        {
-            Ok(None)
-        }
-        Ok(_) | Err(_) => Err(WorktreeCount::Unavailable),
-    }
+fn marker_kind(policy: &AccessPolicy, marker: &Path) -> Result<Option<EntryKind>, WorktreeCount> {
+    policy.kind(marker).map_err(|_| WorktreeCount::Unavailable)
 }
 
 fn checkout_reference(

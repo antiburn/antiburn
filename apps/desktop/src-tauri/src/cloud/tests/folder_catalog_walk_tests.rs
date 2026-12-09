@@ -107,3 +107,22 @@ fn exhausted_visit_limit_releases_directory_handles_and_stays_limited() {
         CatalogStatus::Limited
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_worker_ends_the_continuation() {
+    use super::super::FolderCatalog;
+
+    let mut catalog = FolderCatalog::new(FolderRoots::default(), [], [], Default::default());
+    catalog.walk.take();
+    catalog.pending = Some(tokio::spawn(std::future::pending()));
+    assert_eq!(
+        catalog.next_page().await.unwrap().status,
+        CatalogStatus::More
+    );
+    tokio::time::advance(super::super::STALL_TIME).await;
+    assert_eq!(
+        catalog.next_page().await.unwrap().status,
+        CatalogStatus::Incomplete
+    );
+    assert!(catalog.pending.is_none());
+}
