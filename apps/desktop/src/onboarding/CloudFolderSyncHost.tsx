@@ -361,10 +361,10 @@ export function CloudFolderSyncHost({
     !uploadStatus || (upload.failed && !upload.recovering)
       ? {
           phase: uploadStatus?.paused
-            ? "Uploads paused."
+            ? "Sync paused"
             : upload.failed
               ? "Retrying soon."
-              : "Checking upload status…",
+              : "Checking sync status…",
         }
       : needsDeviceAccess && !uploadStatus.hasApprovals && !uploadStatus.paused
         ? { phase: "Update device access to sync." }
@@ -383,38 +383,33 @@ export function CloudFolderSyncHost({
           ? cloudSyncCheckMessage(uploadStatus, request.id)
           : undefined
       : undefined
+  const statusText = `${message.phase}${message.detail ? ` · ${message.detail}` : ""}${message.amount ? ` (${message.amount})` : ""}`
   const statusLine = (
-    <div className="mt-2 flex flex-wrap items-center gap-2 type-footnote text-label-secondary">
-      <span className="min-w-0 flex-1">
-        {message.phase}
-        {message.detail && ` · ${message.detail}`}
-        {message.amount && ` (${message.amount})`}
-      </span>
-      <span className="sr-only" role="status">
-        {message.announcement ?? message.phase}
-      </span>
-      {uploadActionEnabled && (
-        <button
-          type="button"
-          className="ui-push-button ms-auto shrink-0 aria-disabled:opacity-50"
-          aria-busy={syncPending || undefined}
-          aria-disabled={uploadStatus.paused || syncPending || upload.failed || undefined}
-          onClick={() => {
-            if (!upload.failed) void syncNow()
-          }}
-        >
-          Sync now
-        </button>
-      )}
-      {checkResult && checkResult !== message.phase && (
-        <span className="basis-full" role="status">
-          {checkResult}
+    <div className="mt-2 flex flex-col gap-2 type-footnote text-label-secondary">
+      <div className="flex items-center gap-2">
+        <span className="min-w-0 flex-1 truncate" title={statusText}>
+          {statusText}
         </span>
-      )}
+        <span className="sr-only" role="status">
+          {message.announcement ?? message.phase}
+        </span>
+        {uploadActionEnabled && (
+          <button
+            type="button"
+            className="ui-push-button shrink-0 aria-disabled:opacity-50"
+            aria-busy={syncPending || undefined}
+            aria-disabled={uploadStatus.paused || syncPending || upload.failed || undefined}
+            onClick={() => {
+              if (!upload.failed) void syncNow()
+            }}
+          >
+            Sync now
+          </button>
+        )}
+      </div>
+      {checkResult && checkResult !== message.phase && <span role="status">{checkResult}</span>}
       {uploadStatus && pauseErrorRevision === uploadStatus.savedRevision && (
-        <span className="basis-full" role="alert">
-          Could not change the upload setting.
-        </span>
+        <span role="alert">Could not change the sync setting.</span>
       )}
     </div>
   )

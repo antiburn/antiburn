@@ -139,7 +139,7 @@ export class CloudUploadStatusReader {
       status.workerReady &&
       status.deviceAccess &&
       !status.paused &&
-      status.uploadsLeft > 0
+      status.sessionsLeft > 0
     let measuredBytesLeft = showingProgress ? status.measuredBytesLeft : null
     if (measuredBytesLeft && !this.value.measuredBytesLeft) {
       // Skip measurements that disappear between closely spaced status reads.
@@ -162,7 +162,7 @@ export class CloudUploadStatusReader {
     // Keep a recent snapshot while reads recover. Failed reads cannot make it newer.
     const { status } = this.value
     const remaining = (this.lastReadAt ?? -Infinity) + readRecoveryDelay - performance.now()
-    const recovering = !!status && status.uploadsLeft > 0 && remaining > 0
+    const recovering = !!status && status.sessionsLeft > 0 && remaining > 0
     this.value = { ...this.value, failed: true, recovering }
     if (recovering) {
       this.readRecoveryTimer ??= setTimeout(() => this.endRecovery(), remaining)
@@ -200,8 +200,8 @@ function byteCount(bytes: number) {
   return `${byteNumbers.format(Math.floor(scaled * 10) / 10)} ${units[unit]}`
 }
 
-function uploads(count: number) {
-  return `${numbers.format(count)} ${count === 1 ? "upload" : "uploads"}`
+function sessions(count: number) {
+  return `${numbers.format(count)} ${count === 1 ? "session" : "sessions"}`
 }
 
 type UploadMessage = {
@@ -216,7 +216,7 @@ function coverageBlocker(gaps: readonly CloudSyncCoverageGap[]) {
 }
 
 function deferredCoverage(gaps: readonly CloudSyncCoverageGap[], pending: boolean) {
-  if (gaps.includes("StorageUnavailable")) return "Some uploads need another check."
+  if (gaps.includes("StorageUnavailable")) return "Some sessions need another check."
   if (gaps.includes("UnsupportedSource"))
     return "Some session formats aren't supported for sync."
   if (gaps.includes("SourceAccess")) return "Retrying soon."
@@ -234,30 +234,32 @@ export function cloudSyncCheckMessage(status: CloudFolderSyncStatus, requestId: 
   if (check.phase === "failed")
     return "This check was interrupted. Automatic checks will continue."
   if (check.phase !== "finished" || !check.result) return
-  const { coverageGaps, coveragePending, uploadsLeft } = check.result
+  const { coverageGaps, coveragePending, sessionsLeft } = check.result
   const notice =
     coverageBlocker(coverageGaps) ?? deferredCoverage(coverageGaps, coveragePending)
   if (notice)
-    return uploadsLeft > 0
-      ? `At least ${uploads(uploadsLeft)} left after the check. ${notice}`
+    return sessionsLeft > 0
+      ? `At least ${sessions(sessionsLeft)} left after the check. ${notice}`
       : notice
-  return uploadsLeft > 0
-    ? `${uploads(uploadsLeft)} left after the check.`
-    : "No uploads left after the check."
+  return sessionsLeft > 0
+    ? `${sessions(sessionsLeft)} left after the check.`
+    : "No sessions left to sync."
 }
 
-/** Keep known uploads visible during activity. Only complete coverage gives a total. */
+/** Keep known sessions visible during activity. Only complete coverage gives a total. */
 export function cloudUploadMessage(
   status: CloudFolderSyncStatus,
   requested: boolean,
   measuredBytesLeft = status.measuredBytesLeft,
 ): UploadMessage {
-  const { check, uploadsLeft, lastCheckedAt, uploading, awaitingConfirmation } = status
+  const { check, sessionsLeft, lastCheckedAt, uploading, awaitingConfirmation } = status
   const complete = status.coverageComplete && !status.discovering
   const total =
-    uploadsLeft > 0 ? `${complete ? "" : "At least "}${uploads(uploadsLeft)} left` : undefined
+    sessionsLeft > 0
+      ? `${complete ? "" : "At least "}${sessions(sessionsLeft)} left`
+      : undefined
   if (!status.hasApprovals) return { phase: "Choose a folder to start syncing." }
-  if (status.paused) return { phase: "Uploads paused.", detail: total }
+  if (status.paused) return { phase: "Sync paused", detail: total }
   if (!status.deviceAccess) return { phase: "Update device access to sync.", detail: total }
   if (!status.workerReady) return { phase: "Waiting for Cloud sync", detail: total }
 
@@ -277,11 +279,11 @@ export function cloudUploadMessage(
       uploading > 0
         ? `${numbers.format(uploading)} uploading`
         : awaitingConfirmation > 0
-          ? `${uploads(awaitingConfirmation)} awaiting Cloud confirmation`
+          ? "Verifying"
           : checkPhase
     return {
       phase: total,
-      announcement: blocker ?? "Uploads left",
+      announcement: blocker ?? "Sessions left",
       detail: [blocker, activity].filter(Boolean).join(" · ") || undefined,
       amount,
     }

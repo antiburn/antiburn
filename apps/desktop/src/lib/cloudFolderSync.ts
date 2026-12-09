@@ -38,7 +38,7 @@ export type CloudSyncCoverageGap =
 type CloudSyncCheckResult = {
   coveragePending: boolean
   coverageGaps: readonly CloudSyncCoverageGap[]
-  uploadsLeft: number
+  sessionsLeft: number
 }
 
 /** Queue work and worker activity for the current grant and saved revision. */
@@ -51,7 +51,7 @@ export type CloudFolderSyncStatus = CloudSyncCheckResult & {
   deviceAccess: boolean
   coverageComplete: boolean
   discovering: boolean
-  /** Owed deliveries with an active upload body. */
+  /** Distinct source sessions with an active upload body. */
   uploading: number
   lastCheckedAt: number | null
   check: {
@@ -62,7 +62,6 @@ export type CloudFolderSyncStatus = CloudSyncCheckResult & {
     finishedAt: number | null
     result: CloudSyncCheckResult | null
   } | null
-  sessionsLeft: number
   awaitingConfirmation: number
   /** Remaining compressed bytes for deliveries with a known size. Null means no measurement. */
   measuredBytesLeft: number | null

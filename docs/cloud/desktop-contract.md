@@ -562,27 +562,29 @@ Folder row counts do not contribute to these measurements.
 | --- | --- |
 | **Sessions left** | Distinct source sessions with at least one owed delivery. A child with its own source identity counts separately. |
 | **Uploads left** | Owed deliveries by source version and workspace. One session can owe two uploads to two workspaces. A retry of the same capture does not add another upload. |
-| **Uploading** | Owed deliveries whose upload body has started sending. |
+| **Uploading** | Distinct source sessions with at least one owed delivery whose upload body has started sending. |
 | **Bytes left** | Required compressed bytes minus current, confirmed part bytes. An exact total requires a current plan for every owed delivery and complete discovery. Reused bytes and expired receipts do not count as confirmed transfer. |
 
-During discovery, a known upload count is a lower bound. Access, source, or
+During discovery, a known session count is a lower bound. Access, source, or
 activity gaps cannot produce an exact total or **Up to date**. Settings shows
 **Up to date** only after discovery and routing finish without gaps under the
 current grant and saved folder choices, and the queue owes no deliveries.
 Desktop defers sessions it cannot check and continues automatic checks. A
 failed delivery backs off while other ready deliveries can proceed. Settings
-shows the number of uploads still owed during this work. Routine preparation
+shows the number of sessions still owed during this work. Routine preparation
 and scheduled retries do not replace the count.
 **Sync now** reports the result of that check, separate from later queue
-progress. The remaining data follows the upload count, for example
+progress. The remaining data follows the session count, for example
 `(at least 8 MB remaining)` when Desktop can measure only part of the work.
 Desktop waits briefly before showing a new byte count to avoid flashing
 short-lived measurements.
+The progress line stays on one line, and **Sync now** stays beside it. The
+full text remains available when the line is too narrow.
 A delivery can have zero bytes left while Cloud still verifies it.
 Accepted, canceled, excluded, and revoked deliveries are out of the owed
 counts, even if the worker keeps an old request to reconcile it. **Uploading**
-requires a part request that has started sending its body. Cloud confirmation
-status requires a successful finalization reply. Zero bytes alone does
+requires a part request that has started sending its body. **Verifying**
+requires a successful finalization reply. Zero bytes alone does
 not prove either state.
 
 ### Local tools status

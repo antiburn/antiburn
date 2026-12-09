@@ -58,7 +58,7 @@ pub(crate) struct Check {
 struct CheckResult {
     coverage_pending: bool,
     coverage_gaps: BTreeSet<CoverageGap>,
-    uploads_left: usize,
+    sessions_left: usize,
 }
 
 impl From<SyncProgress> for CheckResult {
@@ -66,7 +66,7 @@ impl From<SyncProgress> for CheckResult {
         Self {
             coverage_pending: progress.coverage.discovering,
             coverage_gaps: progress.coverage.gaps,
-            uploads_left: progress.uploads_left,
+            sessions_left: progress.sessions_left,
         }
     }
 }
@@ -282,7 +282,6 @@ pub(crate) struct UploadStatus {
     last_checked_at: Option<i64>,
     check: Option<Check>,
     sessions_left: usize,
-    uploads_left: usize,
     awaiting_confirmation: u64,
     measured_bytes_left: Option<u64>,
     bytes_complete: bool,
@@ -344,7 +343,7 @@ pub(crate) async fn cloud_folder_sync_status(
             let policy = PolicyStore::load(tx, owner)?;
             let progress = progress_with_access(tx, owner, &policy, editor_access.as_ref())?;
             let transfers = Queue::upload_progress_in(tx, &service, &owner.account_id)?;
-            let uploading = active_upload_count(tx, owner, active)?;
+            let uploading = uploading_session_count(tx, owner, active)?;
             let worker_ready = host.ready.load(Ordering::Acquire);
             let paused = Queue::paused_in(tx, owner)?;
             let routing = progress.routing_pending
@@ -382,7 +381,6 @@ pub(crate) async fn cloud_folder_sync_status(
                 last_checked_at: last_scan.map(|scan| scan.finished_at),
                 check,
                 sessions_left: progress.sessions_left,
-                uploads_left: progress.uploads_left,
                 awaiting_confirmation: transfers.awaiting_confirmation,
                 measured_bytes_left,
                 bytes_complete,
@@ -465,8 +463,8 @@ pub(crate) async fn cloud_folder_sync_now(
     Ok(id)
 }
 
-/// Count distinct owed deliveries whose transport has started sending a part body.
-fn active_upload_count(
+/// Count each source session once while any of its owed deliveries sends a part body.
+fn uploading_session_count(
     tx: &Transaction<'_>,
     owner: &PolicyOwner,
     active: BTreeSet<String>,
@@ -475,21 +473,21 @@ fn active_upload_count(
         return Ok(0);
     }
     let mut owed = tx.prepare_cached(
-        "SELECT EXISTS (
-            SELECT 1 FROM sync_deliveries
-            WHERE capture_id = ?1 AND issuer = ?2 AND resource = ?3 AND account_id = ?4
-              AND state = 'frozen'
-        )",
+        "SELECT source_id FROM sync_deliveries
+         WHERE capture_id = ?1 AND issuer = ?2 AND resource = ?3 AND account_id = ?4
+           AND state = 'frozen'",
     )?;
-    let mut count = 0;
+    let mut sessions = BTreeSet::new();
     for capture_id in active {
-        let is_owed = owed.query_row(
-            params![capture_id, owner.issuer, owner.resource, owner.account_id],
-            |row| row.get::<_, bool>(0),
-        )?;
-        count += usize::from(is_owed);
+        let source = owed
+            .query_row(
+                params![capture_id, owner.issuer, owner.resource, owner.account_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        sessions.extend(source);
     }
-    Ok(count)
+    Ok(sessions.len())
 }
 
 /// Identify one active PUT in the current account generation.
@@ -590,7 +588,7 @@ mod tests {
             Some(CheckResult {
                 coverage_pending: true,
                 coverage_gaps: [CoverageGap::UnknownActivity].into(),
-                uploads_left: 1,
+                sessions_left: 1,
             }),
         );
         checks.start(replacement.clone());
@@ -600,7 +598,7 @@ mod tests {
         let result = check.result.unwrap();
         assert!(result.coverage_pending);
         assert!(result.coverage_gaps.contains(&CoverageGap::UnknownActivity));
-        assert_eq!(result.uploads_left, 1);
+        assert_eq!(result.sessions_left, 1);
     }
 
     #[test]

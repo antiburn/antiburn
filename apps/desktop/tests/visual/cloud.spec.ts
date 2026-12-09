@@ -28,7 +28,7 @@ for (const theme of ["light", "dark"] as const) {
     const folders = page.locator('[data-settings-control="cloudFolders"]')
     await expect(upload.getByRole("switch")).toBeChecked()
     const sync = upload.getByRole("button", { name: "Sync now" })
-    const status = upload.getByText("3 uploads left · 2 uploading (8 MB remaining)")
+    const status = upload.getByText("3 sessions left · 2 uploading (8 MB remaining)")
     await expect(sync).toBeVisible()
     await expect(status).toBeVisible()
     await expect(folders.getByRole("heading", { name: "Cloud folders" })).toBeVisible()
@@ -53,12 +53,17 @@ test("shows only the primary checkout with a worktree count in narrow Settings",
   await page.setViewportSize({ width: 410, height: 720 })
   await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" })
   await page.goto(
-    "/tests/visual/?surface=settings&onboardingCloud=enabled&cloudSettings=ready&theme=dark&scale=200",
+    "/tests/visual/?surface=settings&onboardingCloud=enabled&cloudSettings=ready&theme=dark&scale=200&state=long",
   )
   await page.getByRole("button", { name: "Open Settings navigation" }).click()
   await page.getByRole("tab", { name: "Sessions", exact: true }).click()
   const toggle = page.getByRole("switch", { name: "Upload sessions to Antiburn Cloud" })
   const sync = page.getByRole("button", { name: "Sync now" })
+  const statusText = "At least 12,345 sessions left · 2 uploading (at least 8 MB remaining)"
+  const status = page.getByText(statusText)
+  await expect(status).toHaveCSS("white-space", "nowrap")
+  await expect(status).toHaveAttribute("title", statusText)
+  expect(await status.evaluate((line) => line.scrollWidth > line.clientWidth)).toBe(true)
   const [toggleBounds, syncBounds] = await Promise.all([
     toggle.boundingBox(),
     sync.boundingBox(),

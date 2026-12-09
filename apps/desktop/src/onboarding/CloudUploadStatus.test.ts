@@ -21,7 +21,6 @@ const initial: CloudFolderSyncStatus = {
   lastCheckedAt: null,
   check: null,
   sessionsLeft: 0,
-  uploadsLeft: 0,
   awaitingConfirmation: 0,
   measuredBytesLeft: null,
   bytesComplete: false,
@@ -44,7 +43,7 @@ it.each([
   ["IncompleteEvidence", "Some sessions are missing details needed to sync."],
   ["UnknownActivity", "Some sessions don't have a verified activity date."],
   ["WorkspaceAccess", "Some workspaces need access."],
-  ["StorageUnavailable", "Some uploads need another check."],
+  ["StorageUnavailable", "Some sessions need another check."],
 ] as const)("explains the %s gap without claiming the queue is complete", (gap, phase) => {
   expect(
     cloudUploadMessage({ ...initial, lastCheckedAt: 100, coverageGaps: [gap] }, false).phase,
@@ -60,13 +59,13 @@ it("keeps checking after the source scan while routing is active", () => {
       acceptedAt: 98,
       startedAt: 99,
       finishedAt: 100,
-      result: { coveragePending: true, coverageGaps: [], uploadsLeft: 0 },
+      result: { coveragePending: true, coverageGaps: [], sessionsLeft: 0 },
     },
     lastCheckedAt: 100,
     discovering: true,
   }
   expect(cloudUploadMessage(status, false).phase).toBe("Checking for sessions…")
-  expect(cloudUploadMessage({ ...status, paused: true }, false).phase).toBe("Uploads paused.")
+  expect(cloudUploadMessage({ ...status, paused: true }, false).phase).toBe("Sync paused")
   expect(cloudUploadMessage({ ...status, deviceAccess: false }, false).phase).toBe(
     "Update device access to sync.",
   )
@@ -79,12 +78,12 @@ it("reports the matching request's partial result even after the queue changes",
     acceptedAt: 98,
     startedAt: 99,
     finishedAt: 100,
-    result: { coveragePending: false, coverageGaps: ["UnknownActivity"], uploadsLeft: 2 },
+    result: { coveragePending: false, coverageGaps: ["UnknownActivity"], sessionsLeft: 2 },
   } as const
   const status = { ...initial, coverageComplete: true, check }
   expect(cloudSyncCheckMessage(status, 1)).toBeUndefined()
   expect(cloudSyncCheckMessage(status, 2)).toBe(
-    "At least 2 uploads left after the check. Some sessions don't have a verified activity date.",
+    "At least 2 sessions left after the check. Some sessions don't have a verified activity date.",
   )
   expect(
     cloudSyncCheckMessage(
@@ -92,7 +91,7 @@ it("reports the matching request's partial result even after the queue changes",
         ...status,
         check: {
           ...check,
-          result: { coveragePending: true, coverageGaps: ["SourceAccess"], uploadsLeft: 0 },
+          result: { coveragePending: true, coverageGaps: ["SourceAccess"], sessionsLeft: 0 },
         },
       },
       2,
@@ -101,7 +100,7 @@ it("reports the matching request's partial result even after the queue changes",
   expect(cloudUploadMessage(status, false).phase).toBe("Up to date")
 })
 
-it("distinguishes an interrupted request from a completed check with no uploads", () => {
+it("distinguishes an interrupted request from a completed check with no sessions left", () => {
   const check = { id: 1, acceptedAt: 98, startedAt: 99, finishedAt: 100 }
   expect(
     cloudSyncCheckMessage(
@@ -116,27 +115,27 @@ it("distinguishes an interrupted request from a completed check with no uploads"
         check: {
           ...check,
           phase: "finished",
-          result: { coveragePending: false, coverageGaps: [], uploadsLeft: 0 },
+          result: { coveragePending: false, coverageGaps: [], sessionsLeft: 0 },
         },
       },
       1,
     ),
-  ).toBe("No uploads left after the check.")
+  ).toBe("No sessions left to sync.")
 })
 
-it("states when an upload count is only a lower bound", () => {
-  const status = { ...initial, uploadsLeft: 3, sessionsLeft: 1 }
-  expect(cloudUploadMessage(status, false).phase).toBe("At least 3 uploads left")
+it("states when a session count is only a lower bound", () => {
+  const status = { ...initial, sessionsLeft: 1 }
+  expect(cloudUploadMessage(status, false).phase).toBe("At least 1 session left")
   expect(cloudUploadMessage({ ...status, coverageComplete: true }, false).phase).toBe(
-    "3 uploads left",
+    "1 session left",
   )
   expect(cloudUploadMessage({ ...status, discovering: true }, false).phase).toBe(
-    "At least 3 uploads left",
+    "At least 1 session left",
   )
   expect(cloudUploadMessage(status, true).detail).toBe("Check requested")
   expect(cloudUploadMessage({ ...status, paused: true }, false)).toEqual({
-    phase: "Uploads paused.",
-    detail: "At least 3 uploads left",
+    phase: "Sync paused",
+    detail: "At least 1 session left",
   })
 })
 
@@ -144,20 +143,20 @@ it("keeps the measured byte subtotal when discovery and transfer activity change
   const active = {
     ...initial,
     uploading: 2,
-    uploadsLeft: 4,
+    sessionsLeft: 4,
     measuredBytesLeft: 5_099_999,
   }
   expect(
     cloudUploadMessage({ ...active, coverageComplete: true, bytesComplete: true }, false),
   ).toMatchObject({
-    phase: "4 uploads left",
+    phase: "4 sessions left",
     detail: "2 uploading",
     amount: "5 MB remaining",
   })
   expect(
     cloudUploadMessage({ ...active, discovering: true, uploading: 0 }, false),
   ).toMatchObject({
-    phase: "At least 4 uploads left",
+    phase: "At least 4 sessions left",
     amount: "at least 5 MB remaining",
   })
   expect(
@@ -169,23 +168,23 @@ it("keeps the measured byte subtotal when discovery and transfer activity change
 })
 
 it("keeps the total while Cloud confirms an upload", () => {
-  const status = { ...initial, coverageComplete: true, uploadsLeft: 3, sessionsLeft: 1 }
+  const status = { ...initial, coverageComplete: true, sessionsLeft: 1 }
   expect(
     cloudUploadMessage({ ...status, measuredBytesLeft: 0, awaitingConfirmation: 1 }, false),
   ).toMatchObject({
-    phase: "3 uploads left",
-    detail: "1 upload awaiting Cloud confirmation",
+    phase: "1 session left",
+    detail: "Verifying",
   })
 })
 
 it("keeps a confirmed workspace blocker visible beside the upload count", () => {
   expect(
     cloudUploadMessage(
-      { ...initial, uploadsLeft: 1, coverageGaps: ["WorkspaceAccess"] },
+      { ...initial, sessionsLeft: 1, coverageGaps: ["WorkspaceAccess"] },
       false,
     ),
   ).toMatchObject({
-    phase: "At least 1 upload left",
+    phase: "At least 1 session left",
     detail: "Some workspaces need access.",
     announcement: "Some workspaces need access.",
   })
@@ -195,7 +194,7 @@ async function readUploadProgress() {
   vi.useFakeTimers({
     toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "performance"],
   })
-  const status = { ...initial, uploadsLeft: 4, sessionsLeft: 3, measuredBytesLeft: 4_000_000 }
+  const status = { ...initial, sessionsLeft: 3, measuredBytesLeft: 4_000_000 }
   const readStatus = vi.fn<() => Promise<CloudFolderSyncStatus>>(async () => status)
   const reader = new CloudUploadStatusReader(
     { readStatus, watchStatus: async () => () => {} },
@@ -251,8 +250,7 @@ it.each([
   { savedRevision: 2, measuredBytesLeft: null },
   { paused: true },
   { deviceAccess: false },
-  { uploadsLeft: 0 },
-  { uploadsLeft: 2, measuredBytesLeft: null },
+  { sessionsLeft: 0 },
   { sessionsLeft: 2, measuredBytesLeft: null },
   { measuredBytesLeft: 0 },
 ])("clears old byte data immediately after %j", async (patch) => {
@@ -276,14 +274,14 @@ it("keeps a saved pause when an older read returns", async () => {
 
 it("does not keep a clean status when a later read fails", async () => {
   const { reader, publish, fail } = await readUploadProgress()
-  await publish({ uploadsLeft: 0, coverageComplete: true })
+  await publish({ sessionsLeft: 0, coverageComplete: true })
   await fail()
   expect(reader.getSnapshot()).toMatchObject({ failed: true, recovering: false })
 })
 
 it("waits for a new queue read before showing a clean status after resume", async () => {
   const { reader, publish, fail } = await readUploadProgress()
-  await publish({ paused: true, uploadsLeft: 0, coverageComplete: true })
+  await publish({ paused: true, sessionsLeft: 0, coverageComplete: true })
   await fail()
   reader.applyPause(initial.savedRevision, false)
   expect(reader.getSnapshot()).toMatchObject({

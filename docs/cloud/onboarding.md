@@ -79,5 +79,5 @@ editor. Confirm each change in its dialog. If a saved row needs fresh
 approval, use **Sync folder**. **Sync now** checks for work under the current
 approvals. **Upload sessions to Antiburn Cloud** pauses or resumes the device.
 The [sync status](desktop-contract.md#sync-progress) reports remaining
-sessions, uploads, and bytes when it can verify them. It appears below the
+sessions and bytes when it can verify them. It appears below the
 upload switch. **Refresh workspaces** only checks which destinations you can use.

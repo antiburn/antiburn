@@ -1,11 +1,11 @@
-use super::active_upload_count;
+use super::uploading_session_count;
 use antiburn_cloud_sync::{
     policy::PolicyOwner,
     queue::{Queue, Service},
 };
 
 #[tokio::test]
-async fn counts_active_uploads_by_delivery_and_keeps_scheduled_work_in_the_total() {
+async fn counts_each_active_session_once_and_keeps_scheduled_work_in_the_total() {
     let directory = tempfile::tempdir().unwrap();
     let queue = Queue::open(directory.path().join("queue.sqlite3"))
         .await
@@ -48,7 +48,7 @@ async fn counts_active_uploads_by_delivery_and_keeps_scheduled_work_in_the_total
             .map(str::to_owned)
             .into_iter()
             .collect();
-            assert_eq!(active_upload_count(tx, &owner, active)?, 3);
+            assert_eq!(uploading_session_count(tx, &owner, active)?, 2);
 
             let service = Service {
                 issuer: owner.issuer,
