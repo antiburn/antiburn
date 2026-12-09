@@ -56,9 +56,9 @@ current project permission before new capture. Capture freezes that approved roo
 policy and checks it in the native export snapshot, after reservation. A changed
 directory still matches when it remains in an approved folder tree. An unknown
 or nonmatching CWD cannot publish an uploadable capture.
-The native stream still contains the full selected session, including stored
-content that names files outside the selected folder. Selection does not change
-SQLite types, native bytes, stream versions, or saved retry bytes.
+The native stream contains the selected session's supported rows, including
+stored content that names files outside the selected folder. Folder selection
+does not change SQLite types, native bytes, stream versions, or saved retry bytes.
 
 Local metadata reads are separate from full capture and ongoing upload consent.
 An authorized local Claude metadata scan can read bounded transcript content
@@ -78,9 +78,12 @@ Known optional tables enter capture when present and valid. Absence is different
 from a present malformed table. Unknown record kinds and unknown JSON fields
 remain opaque source; their text is not parsed and reserialized.
 
-Unknown session-linked tables stop capture with `UnsupportedSource`. Detection
-uses schema names, apparent ownership columns, and declared links into known
-source tables. Detection does not grant permission to export those tables.
+Discovery and capture skip unrecognized tables within the schema limits.
+They do not read or export rows from those tables, even when a column or
+foreign key links to the selected session. Capture logs one warning per process
+without table names, paths, or row values. Supported tables still require valid
+schema and ownership proof.
+
 Schedules, the verified `automation` layout, and retained V1 `session`,
 `message`, and `part` tables are explicit exclusions. Capture never falls back
 to them. An automation stores independent scheduler state. Its optional
@@ -317,6 +320,11 @@ about every historical producer.
   The [six-route fixture](../../fixtures/cloud/six-routes/README.md) covers a
   populated catalog, selected inbox rows, and a parent outside the approved
   folder.
+- OpenCode `v2.4.6`, commit
+  [`9f376361`](https://github.com/anomalyco/opencode/tree/9f37636147b5426080bb14cac524cca7ca71f116):
+  the [published schema](https://github.com/anomalyco/opencode/blob/9f37636147b5426080bb14cac524cca7ca71f116/packages/core/src/database/schema.gen.ts#L40-L125)
+  adds an artifact publishing catalog and three Code Mode REPL tables.
+  Capture skips these tables under the same rule as other unrecognized tables.
 
 Focused checks:
 

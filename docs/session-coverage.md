@@ -35,7 +35,8 @@ table holds scheduler state and does not contribute capture rows or project
 evidence. The verified OpenCode 2.4.5 `blob_v2` catalog uses session labels
 and separate files. Neither the catalog nor those files enter capture.
 Owned `blob_ref` rows and proved in-store `blob` values remain available.
-Unknown session-linked tables remain unsupported. See the
+Capture skips unknown tables and logs a warning. It still validates the
+supported tables and does not read rows from unknown tables. See the
 [OpenCode capture guide](cloud/opencode.md) for the public source pin and limits.
 This contract is separate from local parsing.
 
