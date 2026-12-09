@@ -215,7 +215,42 @@ impl Spool {
             directory,
             entry,
             entry.state == CaptureState::Accepted || pending_acceptance(entry),
+            false,
         )
+    }
+
+    /// Check a published preparation with a temporary record. It can only
+    /// reconcile or release after confirmed cancellation, never export again.
+    pub(super) fn check_preparation_write(
+        &self,
+        directory: &Directory,
+        entry: &QueueEntry,
+    ) -> Result<()> {
+        if entry.state != CaptureState::Preparing {
+            return Err(Error::InterruptedCapture);
+        }
+        let bytes = directory.read_bounded("record.next", RECORD_BYTES)?;
+        let identity = encode_bounded(&entry.identity, RECORD_BYTES)?;
+        let prefix = [br#"{"identity":"#.as_slice(), &identity, br#","state":"#].concat();
+        if !bytes.starts_with(&prefix) && !prefix.starts_with(&bytes) {
+            return Err(Error::CorruptSpool);
+        }
+        match serde_json::from_slice::<QueueEntry>(&bytes) {
+            Ok(next)
+                if next.identity == entry.identity
+                    && entry
+                        .reservation_id
+                        .as_ref()
+                        .is_none_or(|id| next.reservation_id.as_ref() == Some(id))
+                    && matches!(
+                        next.state,
+                        CaptureState::Preparing | CaptureState::Queued | CaptureState::Cancelled
+                    )
+                    && next.server_status.is_none() => {}
+            Err(error) if error.is_eof() => {}
+            _ => return Err(Error::CorruptSpool),
+        }
+        check_files(directory, entry, false, true)
     }
 
     pub(super) fn recover_terminal_entries(&mut self) -> Result<()> {
@@ -354,7 +389,7 @@ impl Spool {
             {
                 return Ok(());
             }
-            check_files(&directory, &entry, true)?;
+            check_files(&directory, &entry, true, false)?;
         }
         self.remove_entry(name)
     }
@@ -391,7 +426,12 @@ fn pending_acceptance(entry: &QueueEntry) -> bool {
         .is_some_and(|status| status.integrity_accepted)
 }
 
-fn check_files(directory: &Directory, entry: &QueueEntry, allow_missing: bool) -> Result<()> {
+fn check_files(
+    directory: &Directory,
+    entry: &QueueEntry,
+    allow_missing: bool,
+    allow_preparation_write: bool,
+) -> Result<()> {
     if entry.manifest.is_some()
         && (entry.reservation_id.is_none() || entry.state == CaptureState::Preparing)
         || entry.state == CaptureState::Cancelled
@@ -411,7 +451,10 @@ fn check_files(directory: &Directory, entry: &QueueEntry, allow_missing: bool) -
     for name in directory.names(MAX_DIRECTORY_FILES)? {
         // Rewriting a preparation would unlink this possible next record and
         // make an interrupted capture appear safe to retry from the source.
-        if name == "record.next" && entry.state == CaptureState::Preparing {
+        if name == "record.next"
+            && entry.state == CaptureState::Preparing
+            && !allow_preparation_write
+        {
             return Err(Error::CorruptSpool);
         }
         let size = directory.file(&name, false)?.metadata()?.len();

@@ -59,6 +59,7 @@ impl ConcurrentSpool {
 
     fn claim(&self, identity: CaptureIdentity, export: bool) -> Result<SpoolClaim> {
         identity.validate()?;
+        self.spool.check_lock()?;
         let mut active = lock_state(&self.active)?;
         if (export && active.exporting) || !active.capture_ids.insert(identity.capture_id.clone()) {
             return Err(Error::Busy);
@@ -107,6 +108,15 @@ impl SpoolClaim {
             Ok((directory, mut entry)) => {
                 if entry.identity != self.identity {
                     return Err(Error::IdentityMismatch);
+                }
+                if entry.state == CaptureState::Preparing
+                    && directory
+                        .names(MAX_DIRECTORY_FILES)?
+                        .iter()
+                        .any(|name| name == "record.next")
+                {
+                    self.spool.check_preparation_write(&directory, &entry)?;
+                    return Ok(Some(entry));
                 }
                 if !self.spool.recheck_damaged_entry(&directory, &mut entry)? {
                     return Ok(None);
@@ -268,6 +278,21 @@ impl SpoolClaim {
     pub fn acknowledge_cancelled(&mut self) -> Result<()> {
         if self.spool.is_absent(&self.identity)? || self.finish_deletion(CaptureState::Cancelled)? {
             return Ok(());
+        }
+        let (directory, entry) = self.spool.open_entry(&self.identity.capture_id)?;
+        if entry.identity != self.identity {
+            return Err(Error::IdentityMismatch);
+        }
+        if entry.state == CaptureState::Preparing
+            && directory
+                .names(MAX_DIRECTORY_FILES)?
+                .iter()
+                .any(|name| name == "record.next")
+        {
+            self.spool.check_preparation_write(&directory, &entry)?;
+            self.spool.check_lock()?;
+            directory.remove("record.next", false)?;
+            directory.sync()?;
         }
         self.spool.cancel(&self.identity)
     }

@@ -517,6 +517,18 @@ async fn interrupted_export_with_staged_bytes_cancels_before_release() {
         .unwrap()
         .write_all(b"synthetic staged bytes")
         .unwrap();
+    let original: antiburn_cloud_capture::QueueEntry = serde_json::from_value(saved).unwrap();
+    let mut partial = serde_json::to_vec(&original).unwrap();
+    partial.truncate(partial.len() - 8);
+    let temporary = record.with_file_name("record.next");
+    fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&temporary)
+        .unwrap()
+        .write_all(&partial)
+        .unwrap();
     server.state.lock().unwrap().refuse_cancel = true;
     let (stop, worker) = start(
         tree.open(queue.clone(), &server.service, providers(), true)
@@ -528,11 +540,13 @@ async fn interrupted_export_with_staged_bytes_cancels_before_release() {
         DeliveryState::RecoveryRequired
     );
     assert!(staged.exists());
+    assert!(temporary.exists());
     server.state.lock().unwrap().refuse_cancel = false;
     until(async || released(&queue, "interrupted").await).await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
     assert!(!staged.exists());
+    assert!(!temporary.exists());
     let state = server.state.lock().unwrap();
     assert_eq!(state.reserves.len(), 1);
     assert!(state.put_order.is_empty());
@@ -577,7 +591,7 @@ async fn late_integrity_receipt_wins_over_revocation_for_the_original_capture() 
     .unwrap();
     let (stop, worker) = start(runtime);
     until(async || !server.state.lock().unwrap().finalizations.is_empty()).await;
-    save(&queue, &owner, revision, BTreeMap::new()).await;
+    let revoked_revision = save(&queue, &owner, revision, BTreeMap::new()).await;
     assert_eq!(
         queue.status(&capture_id).await.unwrap().unwrap().state,
         DeliveryState::Revoked
@@ -591,4 +605,111 @@ async fn late_integrity_receipt_wins_over_revocation_for_the_original_capture() 
     assert_eq!(status.state, DeliveryState::Accepted);
     assert_eq!(status.receipt.unwrap().status.identity, original.identity);
     assert!(server.state.lock().unwrap().cancellations.is_empty());
+    save(
+        &queue,
+        &owner,
+        revoked_revision,
+        [folder(&owner, "a", "synthetic-team")].into(),
+    )
+    .await;
+    while queue.reevaluate_saved_page().await.unwrap() {}
+    assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 0);
+    assert_eq!(server.state.lock().unwrap().reserves.len(), 1);
+}
+
+#[tokio::test]
+async fn revoked_job_with_lost_manifest_reply_keeps_its_bytes_without_guessing_a_plan() {
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    server.state.lock().unwrap().lose_first_manifest = true;
+    let owner = policy_owner(&server);
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let source = tree.pi(&server.service, SCOPE, 1);
+    let revision = save(
+        &queue,
+        &owner,
+        0,
+        [folder(&owner, "a", "synthetic-personal")].into(),
+    )
+    .await;
+    let observation = observe(&queue, &owner, &source, READ_AT, vec![cwd("a")]).await;
+    queue
+        .submit_source_page(page(&owner, revision, 0, observation))
+        .await
+        .unwrap();
+    let (capture_id, _) = selected(&tree);
+    let worker = Runtime::open(
+        queue.clone(),
+        tree.spool(),
+        Limits::default(),
+        providers(),
+        factory(&server),
+    )
+    .await
+    .unwrap();
+    let (stop, worker) = start(worker);
+    let failed = || {
+        rusqlite::Connection::open(tree.db_path())
+            .unwrap()
+            .query_row(
+                "SELECT failures FROM sync_deliveries WHERE capture_id = ?1",
+                [&capture_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    until(async || failed() > 0).await;
+    assert_eq!(server.state.lock().unwrap().manifests, 1);
+    save(&queue, &owner, revision, BTreeMap::new()).await;
+    until(async || failed() > 1).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    assert_eq!(
+        queue.status(&capture_id).await.unwrap().unwrap().state,
+        DeliveryState::Revoked
+    );
+    assert!(
+        tree.spool()
+            .join(&capture_id)
+            .join("chunk-transcript-00000.gz")
+            .exists()
+    );
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.manifests, 1);
+    assert!(state.cancellations.is_empty());
+    assert!(state.put_order.is_empty());
+}
+
+#[tokio::test]
+async fn worker_stops_checkpointing_when_the_database_owner_name_disappears() {
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    queue
+        .enqueue(vec![tree.pi(&server.service, "owner-loss", 1)])
+        .await
+        .unwrap();
+    let release = server.stall_first_put("owner-loss");
+    let (_stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until(async || server.state.lock().unwrap().in_flight == 1).await;
+    fs::rename(
+        tree.root.join("cloud.sqlite.owner"),
+        tree.root.join("replaced.owner"),
+    )
+    .unwrap();
+    release.add_permits(1);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(10), worker)
+            .await
+            .unwrap()
+            .unwrap(),
+        Err(RuntimeError::Queue(QueueError::OwnerBusy))
+    ));
+    let status = queue.status("owner-loss").await.unwrap().unwrap();
+    assert_eq!(status.state, DeliveryState::Frozen);
+    assert!(!status.spool_released);
+    assert!(tree.spool().join("owner-loss/record.json").exists());
 }

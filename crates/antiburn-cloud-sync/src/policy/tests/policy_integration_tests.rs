@@ -8,6 +8,36 @@ const DAY: i64 = 86_400 * 1_000;
 const START: i64 = 100 * DAY;
 const SCOPE: &str = "device/pi/profile-a";
 
+#[test]
+fn restart_keeps_an_interrupted_read_as_the_first_possible_observation() {
+    let mut db = database();
+    let tx = db.transaction().unwrap();
+    let interrupted = PolicyStore::begin_observation_at(&tx, "source", START)
+        .unwrap()
+        .unwrap();
+    tx.commit().unwrap();
+    let tx = db.transaction().unwrap();
+    PolicyStore::recover_observations(&tx).unwrap();
+    assert_eq!(
+        PolicyStore::record_activity(&tx, &interrupted, "future", START + 1, START + 2),
+        Err(PolicyError::StaleObservation)
+    );
+    let retry = PolicyStore::begin_observation_at(&tx, "source", START + 2)
+        .unwrap()
+        .unwrap();
+    let first = PolicyStore::record_activity(&tx, &retry, "future", START + 1, START + 2).unwrap();
+    assert!(!first.verified_at(START + 2));
+    PolicyStore::finish_observation(&tx, &retry).unwrap();
+    let next = PolicyStore::begin_observation_at(&tx, "source", START + 3)
+        .unwrap()
+        .unwrap();
+    let same = PolicyStore::record_activity(&tx, &next, "future", START + 1, START + 3).unwrap();
+    let different =
+        PolicyStore::record_activity(&tx, &next, "new-turn", START + 2, START + 3).unwrap();
+    assert!(!same.verified_at(START + 3));
+    assert!(different.verified_at(START + 3));
+}
+
 fn workspace(id: &str) -> Workspace {
     Workspace {
         owner: PolicyOwner {

@@ -54,6 +54,9 @@ and verified route evidence. The queue commits each source page with its cursor
 and first-read activity times. It resolves the page against the current dated
 approvals. A new approval can select saved observations without a new store walk.
 The queue keeps one delivery per owned activity and destination.
+Before a source read, the queue saves when the read can start. If the process
+stops before saving the result, the next unseen activity uses that earlier time.
+An unchanged reread cannot make future-dated activity eligible.
 
 The worker reopens a source by format and checks the activity, version, and
 owned working directory against the selection. The current export path requires
@@ -74,11 +77,18 @@ The worker saves the exact reservation request before dispatch. After a lost
 reply it uses the same ID and body. It saves verified integrity acceptance and
 byte counts in SQLite before it releases the spool record and chunks. A restart
 can finish that commit from the spool receipt without access to the source.
+The first poll of a request shares the SQLite writer lock with approval saves.
+The worker releases that lock before it waits for the response. A save can stop
+new requests. It cannot undo a request that already started.
 When no saved approval survives, the worker stops content dispatch and removes
 the delivery from the owed counts. It keeps the original reservation and spool
 bytes until it can save a verified receipt or confirmed cancellation. An
 interrupted export with staged bytes uses the same recovery. It cannot create a
 replacement reservation from the new source.
+If a manifest may have reached the service, the worker needs the verified plan
+ID to reconcile that capture. If revocation happens before the plan reply is
+saved, it retains the bytes. The public routes do not provide a read-only plan
+lookup without the plan ID.
 
 The Unix loopback tests cover eight receipts: Claude Code root and child, Codex,
 Pi, OpenCode V2, Cursor CLI, Cursor IDE inline composer, and Cursor Desktop

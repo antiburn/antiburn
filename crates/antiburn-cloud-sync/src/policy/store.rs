@@ -150,6 +150,11 @@ impl PolicyStore {
                  generation INTEGER NOT NULL,
                  active INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS cloud_policy_observation_timing (
+                 source_key TEXT PRIMARY KEY NOT NULL,
+                 started_at_ms INTEGER NOT NULL,
+                 interrupted_before_ms INTEGER
+             );
              CREATE TABLE IF NOT EXISTS cloud_policy_activity (
                  source_key TEXT NOT NULL,
                  activity_id TEXT NOT NULL,

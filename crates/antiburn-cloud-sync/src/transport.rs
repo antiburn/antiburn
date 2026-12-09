@@ -12,7 +12,15 @@ use antiburn_cloud_capture::{
 use async_trait::async_trait;
 use reqwest::{Client, Method, RequestBuilder, Response, Url, header::HeaderMap};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{fs::File, io::Read, sync::Arc, time::Duration};
+use std::{
+    fs::File,
+    future::{Future, poll_fn},
+    io::Read,
+    pin::pin,
+    sync::Arc,
+    task::Poll,
+    time::Duration,
+};
 use tokio::{io::AsyncReadExt, runtime::Handle};
 use tokio_util::io::ReaderStream;
 
@@ -318,9 +326,39 @@ impl HttpTransport {
                 recovery,
             )?;
         }
-        self.dispatch.check(&self.delivery)?;
-        check_spool()?;
-        Ok(self.runtime.block_on(send_api(request, route))?)
+        let response = self.send(request, check_spool)?;
+        Ok(self.runtime.block_on(read_api(response, route))?)
+    }
+
+    /// The lane runs the first poll while SQLite fences policy writes. Later
+    /// polls and response reads have no database lock.
+    fn send<E: From<TransportError>>(
+        &self,
+        request: RequestBuilder,
+        check_spool: &dyn Fn() -> Result<(), E>,
+    ) -> Result<Response, E> {
+        self.runtime.block_on(async {
+            let mut response = pin!(async move { request.send().await });
+            let mut started = false;
+            poll_fn(|context| {
+                let progress = if started {
+                    response.as_mut().poll(context)
+                } else {
+                    match self.dispatch.admit(&self.delivery, || {
+                        check_spool()?;
+                        Ok(response.as_mut().poll(context))
+                    }) {
+                        Ok(progress) => {
+                            started = true;
+                            progress
+                        }
+                        Err(error) => return Poll::Ready(Err(error)),
+                    }
+                };
+                progress.map(|response| response.map_err(|_| TransportError::Offline.into()))
+            })
+            .await
+        })
     }
 
     fn decode<T: DeserializeOwned>(&mut self, response: ApiResponse) -> Result<T, TransportError> {
@@ -489,8 +527,6 @@ impl HttpTransport {
             &url.origin().ascii_serialization(),
             url.path(),
         )?;
-        self.dispatch.check(&self.delivery)?;
-        check_spool()?;
         let request = self
             .client
             .request(Method::PUT, url)
@@ -500,10 +536,7 @@ impl HttpTransport {
             )
             .headers(headers)
             .body(body);
-        let response = self
-            .runtime
-            .block_on(request.send())
-            .map_err(|_| TransportError::Offline)?;
+        let response = self.send(request, check_spool)?;
         if !response.status().is_success() {
             return Err(TransportError::Offline.into());
         }
@@ -561,7 +594,8 @@ impl Transport for HttpTransport {
     }
 
     fn check_source_authority(&self) -> Result<(), TransportError> {
-        self.authority.check_source(&self.delivery)
+        self.authority.check_source(&self.delivery)?;
+        self.dispatch.check(&self.delivery)
     }
 
     fn reservation_request(
@@ -815,11 +849,7 @@ fn debug_loopback_http(url: &Url) -> bool {
         }
 }
 
-async fn send_api(
-    request: RequestBuilder,
-    route: Route<'_>,
-) -> Result<ApiResponse, TransportError> {
-    let mut response = request.send().await.map_err(|_| TransportError::Offline)?;
+async fn read_api(mut response: Response, route: Route<'_>) -> Result<ApiResponse, TransportError> {
     let status = response.status().as_u16();
     match status {
         401 => return Err(TransportError::Unauthorized),

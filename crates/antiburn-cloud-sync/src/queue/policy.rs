@@ -6,7 +6,7 @@ use crate::policy::{
     RetryPermission, SaveAuthority, SourceEvidence, SyncProgress, Workspace, retry_permission,
 };
 use antiburn_cloud_capture::TransportError;
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -23,7 +23,8 @@ impl From<QueueError> for PolicyError {
 
 pub(super) fn migrate(connection: &mut Connection) -> Result<()> {
     PolicyStore::migrate(connection)?;
-    connection.execute_batch(
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS sync_delivery_policy (
             capture_id TEXT PRIMARY KEY NOT NULL,
             evidence BLOB NOT NULL
@@ -31,17 +32,31 @@ pub(super) fn migrate(connection: &mut Connection) -> Result<()> {
          CREATE TABLE IF NOT EXISTS sync_transfer_replays (
             capture_id TEXT NOT NULL,
             attempt TEXT NOT NULL,
-            operation TEXT NOT NULL,
-            sent INTEGER NOT NULL,
+             operation TEXT NOT NULL,
+             sent INTEGER NOT NULL,
+             last_sent_at_ms INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (capture_id, attempt, operation)
          ) STRICT;",
     )?;
+    let has_last_send = tx.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM pragma_table_info('sync_transfer_replays') WHERE name = 'last_sent_at_ms'
+         )",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !has_last_send {
+        tx.execute(
+            "ALTER TABLE sync_transfer_replays ADD COLUMN last_sent_at_ms INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
 /// Fence each transport operation against the current policy and the exact
-/// saved selection. The HTTP adapter calls this after refreshing host authority
-/// and just before dispatch. Use only on a blocking worker.
+/// saved selection. Use only on a blocking worker.
 #[derive(Clone)]
 pub struct DispatchGuard {
     queue: Queue,
@@ -59,10 +74,46 @@ impl DispatchGuard {
     /// Validate the saved destination, selection, and current approval.
     /// If a revision removed authority, stop before sending the request.
     pub fn check(&self, delivery: &Delivery) -> std::result::Result<(), TransportError> {
+        let offline = |_| TransportError::Offline;
+        self.owner_lock.check().map_err(offline)?;
+        let mut connection = open(&self.queue.path).map_err(offline)?;
+        let tx = connection
+            .transaction()
+            .map_err(|_| TransportError::Offline)?;
+        self.check_in(&tx, delivery)
+    }
+
+    /// Admit a request under the same SQLite writer lock as policy saves.
+    /// Call `start` for the first poll only. Never wait for the network in
+    /// `start`.
+    pub fn admit<T, E>(
+        &self,
+        delivery: &Delivery,
+        start: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E>
+    where
+        E: From<TransportError>,
+    {
+        self.owner_lock
+            .check()
+            .map_err(|_| TransportError::Offline)?;
+        let mut connection = open(&self.queue.path).map_err(|_| TransportError::Offline)?;
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| TransportError::Offline)?;
+        self.owner_lock
+            .check()
+            .map_err(|_| TransportError::Offline)?;
+        self.check_in(&tx, delivery)?;
+        start()
+    }
+
+    fn check_in(
+        &self,
+        tx: &Transaction<'_>,
+        delivery: &Delivery,
+    ) -> std::result::Result<(), TransportError> {
         let check = || -> Result<bool> {
-            self.owner_lock.check()?;
-            let mut connection = open(&self.queue.path)?;
-            let tx = connection.transaction()?;
             let id = &delivery.identity.capture_id;
             let row: Option<(String, Vec<u8>, Option<Vec<u8>>)> = tx
                 .query_row(
@@ -85,13 +136,13 @@ impl DispatchGuard {
                 return Ok(false);
             }
             let owner = owner(delivery);
-            let policy = PolicyStore::load(&tx, &owner)?;
+            let policy = PolicyStore::load(tx, &owner)?;
             match evidence {
                 Some(evidence) => {
                     let evidence = serde_json::from_slice(&evidence)?;
                     Ok(permission(&policy, delivery, &evidence) == RetryPermission::Send)
                 }
-                None => Ok(!has_policy(&tx, &owner)?),
+                None => Ok(!has_policy(tx, &owner)?),
             }
         };
         match check() {
@@ -111,10 +162,14 @@ impl DispatchGuard {
     ) -> std::result::Result<(), TransportError> {
         let connection = open(&self.queue.path).map_err(|_| TransportError::Offline)?;
         let changed = connection.execute(
-            "INSERT INTO sync_transfer_replays (capture_id, attempt, operation, sent)
-             VALUES (?1, ?2, ?3, 1)
-             ON CONFLICT (capture_id, attempt, operation) DO UPDATE SET sent = sent + 1 WHERE sent < 8",
-            params![delivery.identity.capture_id, attempt.unwrap_or("legacy"), operation],
+            "INSERT INTO sync_transfer_replays (capture_id, attempt, operation, sent, last_sent_at_ms)
+             VALUES (?1, ?2, ?3, 1, ?4)
+             ON CONFLICT (capture_id, attempt, operation) DO UPDATE
+             SET sent = sent + 1, last_sent_at_ms = excluded.last_sent_at_ms
+             WHERE sent < 8 AND (
+                 operation != 'finalize' OR last_sent_at_ms + (2000 << (sent - 1)) <= ?4
+             )",
+            params![delivery.identity.capture_id, attempt.unwrap_or("legacy"), operation, super::now_ms()],
         ).map_err(|_| TransportError::Offline)?;
         if changed == 0 {
             return Err(TransportError::Backpressure);
@@ -392,3 +447,7 @@ fn permission(
     };
     retry_permission(policy, &workspace, evidence, &delivery.approval_ids, true)
 }
+
+#[cfg(all(test, unix))]
+#[path = "../tests/dispatch_integration_tests.rs"]
+mod tests;

@@ -42,6 +42,11 @@ pub struct State {
     pub cancellations: Vec<String>,
     pub stalled_finalizations: BTreeMap<String, Arc<Semaphore>>,
     pub finalizations: Vec<String>,
+    pub pending_first_finalization: bool,
+    pub refuse_first_part_grant: bool,
+    pub renewals: usize,
+    pub manifests: usize,
+    pub lose_first_manifest: bool,
     pub limit: Option<u64>,
     requests: BTreeMap<String, Capture>,
 }
@@ -323,6 +328,10 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
             };
             capture.manifest = Some(manifest);
             capture.plan = Some(plan.clone());
+            state.manifests += 1;
+            if std::mem::take(&mut state.lose_first_manifest) {
+                return None;
+            }
             return Some(("200 OK", json!(plan)));
         }
         _ => capture.plan.as_ref().unwrap(),
@@ -362,8 +371,10 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
     assert_eq!(body["manifest_sha256"], plan.manifest_sha256);
     match operation {
         "part-urls" => {
-            if state.part_grant_requires_renewal && state.renewals == 0 {
-                return Some(("409 Conflict", json!(null)));
+            if std::mem::take(&mut state.refuse_first_part_grant)
+                || (state.part_grant_requires_renewal && state.renewals == 0)
+            {
+                return Some(("409 Conflict", Value::Null));
             }
             let key: ChunkKey = serde_json::from_value(body["key"].clone()).unwrap();
             let chunk = capture.manifest.as_ref().unwrap().chunk(&key).unwrap();
@@ -383,7 +394,8 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
         "finalize" => {
             assert_eq!(capture.parts.len(), plan.chunks.len());
             state.finalizations.push(id.into());
-            capture.finalized = !state.defer_first_finalization || state.finalizations.len() > 1;
+            capture.finalized = !std::mem::take(&mut state.pending_first_finalization)
+                && (!state.defer_first_finalization || state.finalizations.len() > 1);
             Some((
                 "202 Accepted",
                 json!({
@@ -394,7 +406,7 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
         }
         "renew-lease" => {
             state.renewals += 1;
-            Some(("204 No Content", json!(null)))
+            Some(("204 No Content", Value::Null))
         }
         _ => panic!("unexpected capture route: {operation}"),
     }

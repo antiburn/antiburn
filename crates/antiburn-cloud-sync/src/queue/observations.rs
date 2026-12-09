@@ -153,6 +153,14 @@ impl Queue {
     /// Reevaluation uses only saved evidence. Run one bounded page and report
     /// whether work advanced. The runtime calls this while it dispatches.
     pub async fn reevaluate_saved_page(&self) -> Result<bool> {
+        self.reevaluate_page(None).await
+    }
+
+    pub(crate) async fn reevaluate_owned_page(&self, owner: super::WorkerOwner) -> Result<bool> {
+        self.reevaluate_page(Some(owner)).await
+    }
+
+    async fn reevaluate_page(&self, owner: Option<super::WorkerOwner>) -> Result<bool> {
         let pending = self
             .read::<_, PolicyError>(|tx| {
                 Ok(tx.query_row(
@@ -165,7 +173,13 @@ impl Queue {
         if !pending {
             return Ok(false);
         }
-        self.write(reevaluate_page).await
+        self.write(move |tx| {
+            if let Some(owner) = owner {
+                owner.check()?;
+            }
+            reevaluate_page(tx)
+        })
+        .await
     }
 
     pub(crate) async fn recover_observations(&self) -> Result<()> {
@@ -178,6 +192,7 @@ impl Queue {
     pub(crate) fn verify_activity(
         &self,
         delivery: &Delivery,
+        owner: &super::WorkerOwner,
         read: impl FnOnce() -> antiburn_cloud_capture::Result<
             antiburn_cloud_capture::activity::ActivityEvidence,
         >,
@@ -193,6 +208,7 @@ impl Queue {
         let tx = db
             .transaction_with_behavior(super::TransactionBehavior::Immediate)
             .map_err(|_| Error::Busy)?;
+        owner.check().map_err(|_| Error::Busy)?;
         let fence = PolicyStore::begin_observation(&tx, &key)
             .map_err(|_| Error::Busy)?
             .ok_or(Error::Busy)?;
@@ -202,6 +218,7 @@ impl Queue {
         let tx = db
             .transaction_with_behavior(super::TransactionBehavior::Immediate)
             .map_err(|_| Error::Busy)?;
+        owner.check().map_err(|_| Error::Busy)?;
         let activity = match &observed {
             Ok(ActivityEvidence::Verified {
                 latest_unix_millis,
@@ -436,6 +453,26 @@ fn select_delivery(
         .activity
         .as_ref()
         .ok_or(PolicyError::InvalidActivity)?;
+    let accepted = tx.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM sync_deliveries
+             WHERE state = 'accepted' AND issuer = ?1 AND resource = ?2 AND account_id = ?3
+               AND destination_id = ?4 AND source_id = ?5
+               AND json_extract(CAST(selection AS TEXT), '$.activity_key') = ?6
+         )",
+        params![
+            workspace.owner.issuer,
+            workspace.owner.resource,
+            workspace.owner.account_id,
+            workspace.id,
+            read.source_id,
+            activity.id,
+        ],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if accepted {
+        return Ok(0);
+    }
     let saved: Option<(String, String, bool)> = tx
         .query_row(
             "SELECT capture_id, state, export_started FROM sync_deliveries

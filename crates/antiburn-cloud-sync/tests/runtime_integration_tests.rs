@@ -264,6 +264,34 @@ async fn released(queue: &Queue, id: &str) -> bool {
 }
 
 #[tokio::test]
+async fn part_grant_conflict_and_pending_finalization_recover_under_the_same_id() {
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    {
+        let mut state = server.state.lock().unwrap();
+        state.refuse_first_part_grant = true;
+        state.pending_first_finalization = true;
+    }
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    queue
+        .enqueue(vec![tree.pi(&server.service, "retry-transfer", 1)])
+        .await
+        .unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until(async || released(&queue, "retry-transfer").await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.reserves.len(), 1);
+    assert_eq!(state.renewals, 1);
+    assert_eq!(state.finalizations, ["retry-transfer", "retry-transfer"]);
+    assert_eq!(state.put_order, ["retry-transfer", "retry-transfer"]);
+}
+
+#[tokio::test]
 async fn counters_count_distinct_sessions_and_deduplicate_activity() {
     let tree = Tree::new();
     let server = Loopback::start().await;
