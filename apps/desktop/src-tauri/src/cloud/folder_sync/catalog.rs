@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use tauri::{AppHandle, Manager};
 
@@ -186,7 +187,7 @@ pub(super) struct Catalog {
     saved: BTreeSet<String>,
     directory_ids: BTreeMap<String, FolderId>,
     count_paths: Vec<PathBuf>,
-    counts: Option<FolderSessionCounts>,
+    counts: Option<Arc<FolderSessionCounts>>,
     worktrees: BTreeMap<String, u32>,
 }
 
@@ -474,7 +475,7 @@ impl Catalog {
         })
         .await
         {
-            Ok(Ok(Some(counts))) => self.counts = Some(counts),
+            Ok(Ok(Some(counts))) => self.counts = Some(Arc::new(counts)),
             Ok(Ok(None)) => {}
             _ => self.counts = None,
         }

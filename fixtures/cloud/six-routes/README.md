@@ -54,14 +54,13 @@ Run these commands from the repository root on macOS or Linux:
 
 ```sh
 cargo nextest run --manifest-path crates/antiburn-cloud-capture/Cargo.toml --locked --features cloud --test six_capture_routes_integration_tests
-cargo nextest run --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --features cloud -E 'test(six_route_fixtures_reach)'
+cargo nextest run --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --features cloud --lib --no-tests=fail -E 'test(=cloud::folder_sync::receipts::reviewed_desktop_folder_reaches_eight_provider_receipts)'
 ```
 
-The capture tests check the native streams. The Desktop test uses a saved
-folder policy and gets local acceptance receipts from a synthetic HTTP service.
-An unsupported catalog layout first blocks OpenCode. After the test restores
-the supported layout and restarts the scheduler, OpenCode syncs under the same
-folder approval. The test requires eight receipts. Claude's main session and
-child each have a receipt. Cursor IDE and Cursor Desktop each use the composer
-route and have separate receipts. Codex, Pi, OpenCode, and Cursor CLI each have
-one receipt.
+The capture tests check the native streams. On macOS and Linux, the Desktop
+backend test saves a reviewed folder with Desktop's approval code. It requires
+eight integrity receipts in one workspace and checks that a restart owes no
+duplicate uploads. Claude's root and child each have a receipt. Cursor IDE and
+Cursor Desktop each have a separate composer receipt. Codex, Pi, OpenCode, and
+Cursor CLI each have one receipt. The test uses a local HTTP service and does
+not exercise the native folder picker or contact hosted Cloud.

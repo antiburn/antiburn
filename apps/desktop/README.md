@@ -148,10 +148,11 @@ The worker keeps saved bytes until it can verify integrity acceptance or
 confirm cancellation. Local scanning and model-based Checks have separate
 controls.
 
-The macOS and Linux worker loopback suite verifies eight separate synthetic
-receipts. The Windows capture-library cross-check does not enable Desktop
-sync. Native Windows receipt and filesystem access tests are still required.
-Hosted and packaged Desktop receipts remain unverified. See the
+The Desktop backend loopback test on macOS and Linux verifies eight synthetic
+receipts after saving a reviewed folder. CI also checks the standalone worker
+on Windows. Desktop capture stays disabled on Windows until the native host
+passes its receipt and filesystem access checks. Hosted and packaged Desktop
+receipts remain unverified. See the
 [worker receipt cases](../../docs/cloud/capture.md#standalone-sync-worker).
 
 ## Layout
