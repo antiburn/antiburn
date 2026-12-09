@@ -1,4 +1,11 @@
 import type { SessionListEntry } from "../../components/session/SessionList"
+import {
+  desktopCloudPort,
+  readSessionCloudSync,
+  watchSessionCloudSync,
+  type CloudSnapshot,
+  type SessionCloudSyncStatus,
+} from "../../lib/cloud"
 import { activityDayAge, isWithinActivityDays } from "../../components/activity/activityWindow"
 import { groupActivityByDay } from "../../components/activity/activityFeedGrouping"
 import { toActivityEntries, toActivityEntry } from "../../lib/activityEntries"
@@ -43,6 +50,7 @@ import {
   type SessionFilters,
   type SessionResultFilter,
   type SessionSpendFilter,
+  type SessionCloudSyncFilter,
 } from "../../lib/sessionFilters"
 import { sessionKey, loadSessionAnalysis, type SessionSubject } from "../../lib/sessionSubject"
 import {
@@ -83,6 +91,10 @@ export interface MainActivitySnapshot {
   /** The memories the open subject read or wrote, loaded beside its quota. */
   sessionMemories: SessionMemoriesPayload | null
   filters: SessionFilters
+  cloudSyncAvailable: boolean
+  cloudSyncStatuses: ReadonlyMap<string, SessionCloudSyncStatus>
+  cloudSyncReading: boolean
+  cloudSyncError: boolean
   /** A newer shell target must reveal the compact detail pane, even for the same session. */
   detailRevealRevision: number
 }
@@ -173,7 +185,12 @@ export class MainActivitySession {
       let action: SessionFilterAction | undefined
       let agent: string | undefined
       if (reportFilterSelection) {
-        if (next.agents.length === 0 && next.result === "all" && next.spend === "all") {
+        if (
+          next.agents.length === 0 &&
+          next.result === "all" &&
+          next.spend === "all" &&
+          !next.cloudSync
+        ) {
           action = "cleared_all"
         } else if (added.length > 0) {
           action = "agent_added"
@@ -185,6 +202,8 @@ export class MainActivitySession {
           action = `result_${next.result}`
         } else if (next.spend !== previous.spend) {
           action = `spend_${next.spend}`
+        } else if (next.cloudSync !== previous.cloudSync) {
+          action = `cloud_sync_${next.cloudSync ?? "all"}`
         }
       }
       this.changeFilters(next, action, agent)
@@ -227,6 +246,10 @@ export class MainActivitySession {
     sessionQuota: null,
     sessionMemories: null,
     filters: parseSessionFilters(DEFAULT_SETTINGS.sessionFilter),
+    cloudSyncAvailable: false,
+    cloudSyncStatuses: new Map(),
+    cloudSyncReading: false,
+    cloudSyncError: false,
     detailRevealRevision: 0,
   }
   private listeners = new Set<() => void>()
@@ -245,6 +268,10 @@ export class MainActivitySession {
   private visible = false
   private initialized = false
   private listRunning = false
+  private cloudGrant: string | null = null
+  private cloudRevision = 0
+  private cloudReadTask: Promise<void> | null = null
+  private cloudReadQueued: "missing" | "all" | null = null
   private localEntriesRunning = false
   private defaultSelectionPending = true
   private timer: ReturnType<typeof setInterval> | null = null
@@ -386,9 +413,167 @@ export class MainActivitySession {
   subscribeInactive = (listener: () => void): (() => void) => this.attach(listener)
 
   private update(patch: Partial<MainActivitySnapshot>): void {
+    const previousEntries = this.snapshot.entries
     this.snapshot = { ...this.snapshot, ...patch }
     this.syncExposure()
     for (const listener of this.listeners) listener()
+    if (patch.entries && this.snapshot.cloudSyncAvailable) {
+      // A partial failure must not stop new pages. Do not retry the same
+      // missing rows on routine updates when a read has already failed.
+      const previouslyLoaded = this.snapshot.cloudSyncError
+        ? new Set(previousEntries?.map(activityEntryKey))
+        : null
+      if (
+        patch.entries.some((entry) => {
+          if (!entry.sessionId) return false
+          const key = activityEntryKey(entry)
+          return !this.snapshot.cloudSyncStatuses.has(key) && !previouslyLoaded?.has(key)
+        })
+      )
+        this.queueCloudSyncRead("missing")
+    }
+  }
+
+  /** Refresh Cloud evidence independently of the activity cursor. */
+  refreshCloudSync = (): void => {
+    this.queueCloudSyncRead("all")
+  }
+
+  private queueCloudSyncRead(mode: "missing" | "all"): void {
+    if (!this.snapshot.active || !this.snapshot.cloudSyncAvailable) return
+    if (this.cloudReadQueued !== "all") this.cloudReadQueued = mode
+    if (this.cloudReadTask) return
+    this.cloudReadTask = this.loadCloudSync().finally(() => {
+      this.cloudReadTask = null
+      if (this.cloudReadQueued) this.queueCloudSyncRead(this.cloudReadQueued)
+    })
+  }
+
+  /** Wait for evidence on newly appended rows before filtered detail navigation. */
+  waitForCloudSync(): Promise<void> | null {
+    return this.cloudReadTask
+  }
+
+  private async loadCloudSync(): Promise<void> {
+    while (this.cloudReadQueued && this.snapshot.active && this.snapshot.cloudSyncAvailable) {
+      const mode = this.cloudReadQueued
+      this.cloudReadQueued = null
+      const revision = this.cloudRevision
+      const previous = this.snapshot.cloudSyncStatuses
+      const loaded = (this.snapshot.entries ?? []).filter((entry) => entry.sessionId)
+      const entries =
+        mode === "all"
+          ? loaded
+          : loaded.filter((entry) => !previous.has(activityEntryKey(entry)))
+      if (!entries.length) {
+        this.update({ cloudSyncReading: false })
+        continue
+      }
+      const isCurrent = () => this.snapshot.active && this.cloudRevision === revision
+      const statuses = new Map<string, SessionCloudSyncStatus>()
+      for (const entry of loaded) {
+        const key = activityEntryKey(entry)
+        const status = previous.get(key)
+        if (status) statuses.set(key, status)
+      }
+      if (entries.some((entry) => !statuses.has(activityEntryKey(entry)))) {
+        this.update({ cloudSyncReading: true })
+      }
+      let offset = 0
+      let failed = false
+      try {
+        for (; offset < entries.length && isCurrent(); offset += 50) {
+          const page = entries.slice(offset, offset + 50)
+          const result = await readSessionCloudSync(
+            page.map((entry) => ({
+              agent: entry.agent,
+              sessionId: entry.sessionId ?? "",
+              wslDistro: entry.wslDistro ?? null,
+              remoteHostId: entry.remoteHostId ?? null,
+            })),
+          )
+          if (!isCurrent()) break
+          if (result === null) {
+            this.applyCloudAccount(null)
+            break
+          }
+          if (result.length !== page.length) throw new Error("Incomplete Cloud sync status.")
+          page.forEach((entry, index) => statuses.set(activityEntryKey(entry), result[index]!))
+        }
+      } catch {
+        failed = true
+        // Keep pages this read verified. Old evidence for the failed and
+        // unread pages cannot establish current acceptance or activity.
+        for (const entry of entries.slice(offset)) statuses.delete(activityEntryKey(entry))
+      }
+      if (isCurrent()) {
+        const currentStatuses = new Map<string, SessionCloudSyncStatus>()
+        for (const entry of this.snapshot.entries ?? []) {
+          const key = activityEntryKey(entry)
+          const status = statuses.get(key)
+          if (status) currentStatuses.set(key, status)
+        }
+        this.update({
+          cloudSyncStatuses: currentStatuses,
+          cloudSyncReading: false,
+          cloudSyncError:
+            failed ||
+            [...currentStatuses.values()].some((status) => status.workspaceCheckPending),
+        })
+      }
+    }
+    this.cloudReadQueued = null
+  }
+
+  private applyCloudAccount(account: CloudSnapshot | null): void {
+    const grant =
+      account?.status === "signed_in" && account.identity
+        ? JSON.stringify([
+            account.identity.id,
+            account.destination?.id,
+            account.grantId,
+            account.grantExpiresAt,
+          ])
+        : null
+    if (grant === this.cloudGrant) return
+    this.cloudGrant = grant
+    this.resetCloudSync(grant !== null)
+    this.refreshCloudSync()
+  }
+
+  /** Fence replies after the account or the local identity inventory changes. */
+  private resetCloudSync(available = this.snapshot.cloudSyncAvailable): void {
+    this.cloudRevision += 1
+    this.cloudReadQueued = null
+    this.update({
+      cloudSyncAvailable: available,
+      cloudSyncStatuses: new Map(),
+      cloudSyncReading: false,
+      cloudSyncError: false,
+    })
+  }
+
+  private async watchCloudSync(generation: number): Promise<void> {
+    let receivedAccount = false
+    await Promise.all([
+      this.listen(
+        generation,
+        desktopCloudPort.watch((account) => {
+          if (generation !== this.generation) return
+          receivedAccount = true
+          this.applyCloudAccount(account)
+        }),
+      ),
+      this.listen(
+        generation,
+        watchSessionCloudSync(() => {
+          if (generation === this.generation) this.refreshCloudSync()
+        }),
+      ),
+    ])
+    if (receivedAccount || generation !== this.generation) return
+    const account = await desktopCloudPort.read().catch(() => null)
+    if (!receivedAccount && generation === this.generation) this.applyCloudAccount(account)
   }
 
   private syncExposure(committed = false): void {
@@ -427,7 +612,10 @@ export class MainActivitySession {
     }
   }
 
-  private async listen(generation: number, pending: Promise<() => void>): Promise<void> {
+  private async listen(
+    generation: number,
+    pending: Promise<(() => void) | undefined>,
+  ): Promise<void> {
     const stop = await pending.catch(() => null)
     if (!stop) return
     if (generation !== this.generation) stop()
@@ -436,6 +624,7 @@ export class MainActivitySession {
 
   private async start(): Promise<void> {
     const generation = ++this.generation
+    void this.watchCloudSync(generation)
     let visibilityRevision = 0
     const applyVisibility = (visible: boolean, revision: number) => {
       const commit = () => {
@@ -469,6 +658,7 @@ export class MainActivitySession {
           if (generation !== this.generation) return
           if (change.cause !== "scan_pass") {
             this.invalidated = true
+            if (this.snapshot.cloudSyncAvailable) this.resetCloudSync()
             this.onSessionInventoryInvalidated?.()
           }
           if (this.listRunning) this.refreshList()
@@ -703,6 +893,10 @@ export class MainActivitySession {
     if (detailChanged) this.update({ active: detailActive, now: Date.now(), refreshing: false })
     if (this.timer) clearInterval(this.timer)
     this.timer = null
+    if (!detailActive) {
+      this.cloudRevision += 1
+      this.cloudReadQueued = null
+    }
     if (!listActive) {
       if (listChanged) this.reconcileOnResume = true
       liveSessions.clearInterest(this)
@@ -727,6 +921,7 @@ export class MainActivitySession {
       if (listChanged) this.refreshList()
     }
     if (detailActive) {
+      if (detailChanged) this.refreshCloudSync()
       this.timer = setInterval(() => {
         const now = Date.now()
         this.update({ now })
@@ -736,6 +931,14 @@ export class MainActivitySession {
           !this.listTask
         )
           this.refreshList()
+        if (
+          !this.cloudReadTask &&
+          (this.snapshot.cloudSyncError ||
+            [...this.snapshot.cloudSyncStatuses.values()].some(
+              (status) => status.workspaceCheckRequired,
+            ))
+        )
+          this.refreshCloudSync()
       }, 30_000)
       if (detailChanged) {
         const hadSubject = this.snapshot.subject !== null
@@ -752,6 +955,7 @@ export class MainActivitySession {
 
   dispose = (): void => {
     this.generation += 1
+    this.applyCloudAccount(null)
     this.workVersion += 1
     this.listWorkVersion += 1
     this.analysisVersion += 1
@@ -1003,8 +1207,12 @@ export class MainActivitySession {
     if (!entry.sessionId) return
     const subject = subjectForEntry(entry)
     const key = sessionKey(subject)
-    const { agents, result, spend } = this.snapshot.filters
-    const filtered = agents.length > 0 || result !== "all" || spend !== "all"
+    const { agents, result, spend, cloudSync } = this.snapshot.filters
+    const filtered =
+      agents.length > 0 ||
+      result !== "all" ||
+      spend !== "all" ||
+      (this.snapshot.cloudSyncAvailable && cloudSync !== undefined)
     const hint: SessionNavigationHint = {
       route: adjacent ? "adjacent" : filtered ? "filtered_list" : "session_list",
     }
@@ -1333,6 +1541,15 @@ export class MainActivitySession {
     this.changeFilters({ ...this.snapshot.filters, spend }, `spend_${spend}`)
   }
 
+  /** Change the Cloud facet without changing the other session preferences. */
+  setCloudSyncFilter = (value: SessionCloudSyncFilter): void => {
+    const { agents, result, spend } = this.snapshot.filters
+    this.changeFilters(
+      { agents, result, spend, ...(value === "all" ? {} : { cloudSync: value }) },
+      `cloud_sync_${value}`,
+    )
+  }
+
   clearFilters = (): void => {
     this.changeFilters(parseSessionFilters("all"), "cleared_all")
   }
@@ -1351,7 +1568,8 @@ export class MainActivitySession {
       action !== "cleared_all" &&
       (normalized.agents.length > 0 ||
         normalized.result !== "all" ||
-        normalized.spend !== "all")
+        normalized.spend !== "all" ||
+        normalized.cloudSync !== undefined)
         ? { key: id, seen: new Set() }
         : null
     this.settingsVersion += 1

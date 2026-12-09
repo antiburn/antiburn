@@ -33,6 +33,7 @@ impl Runner {
         store: &Store,
         spool: &mut Spool,
         entry: &QueueEntry,
+        status_app: Option<&tauri::AppHandle>,
     ) {
         let id = &entry.identity.capture_id;
         let now = Instant::now();
@@ -52,6 +53,9 @@ impl Runner {
             store
                 .accept_cloud_sync(entry)
                 .map_err(|_| "save_acceptance")?;
+            if let Some(app) = status_app {
+                super::session_sync::notify(app);
+            }
             self.observe_backfill_acceptance(&job)
                 .map_err(|_| "refresh_progress")?;
             spool

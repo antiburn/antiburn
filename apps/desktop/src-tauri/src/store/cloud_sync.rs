@@ -717,7 +717,7 @@ fn source_in(
 
 /// Keep a failed query separate from an unreadable source row. A discovery
 /// page can skip the row, but a failed query must abort the page.
-fn source_record_in(
+pub(crate) fn source_record_in(
     connection: &Connection,
     account: &str,
     destination: &str,

@@ -1,10 +1,18 @@
-import { GitBranchPlus, GitFork, LoaderCircle, SquareTerminal } from "lucide-react"
+import {
+  CloudCheck,
+  CloudUpload,
+  GitBranchPlus,
+  GitFork,
+  LoaderCircle,
+  SquareTerminal,
+} from "lucide-react"
 import {
   defaultRangeExtractor,
   useVirtualizer,
   type VirtualItem,
 } from "@tanstack/react-virtual"
-import { useCallback, useRef, useState, type ReactNode } from "react"
+import { useCallback, useId, useRef, useState, type ReactNode } from "react"
+import type { SessionCloudSyncStatus } from "../../lib/cloud"
 
 import { pluralize } from "../../lib/presentation/text"
 import { cn } from "../../lib/cn"
@@ -42,6 +50,7 @@ import { WslOriginBadge } from "../presentation/WslOriginBadge"
 import { SessionStatusBar } from "./SessionStatusBar"
 import { SessionTooltipOwner } from "./SessionTooltipOwner"
 import type { SessionCostBadgeProps } from "./metrics/SessionCostBadge"
+import { SESSION_PILL_SHAPE } from "./metrics/sessionPill"
 import { roundedLimitPercent, type SessionLimitBadgeInfo } from "./metrics/SessionLimitBadge"
 import { CountPill } from "../ui/CountPill"
 import { ScrollPane } from "../ui/ScrollPane"
@@ -89,6 +98,8 @@ export interface SessionListEntry {
   hasForkParent?: boolean | undefined
   /** How many sessions were forked from this one. */
   forkChildCount?: number | undefined
+  /** Antiburn Cloud evidence scoped to the current account. */
+  cloudSync?: SessionCloudSyncStatus | undefined
   /** Display values for the cost pill; omit when nothing priced the session. */
   cost?: SessionCostBadgeProps | null | undefined
   /** Every billable token the session used, by the same measure as the
@@ -221,6 +232,11 @@ function SessionRowTitle({
       )}
     </div>
   )
+}
+
+function cloudSyncLabel(status: SessionCloudSyncStatus | undefined): string | undefined {
+  if (status?.uploading) return "Uploading to Antiburn Cloud"
+  if (status?.copy === "synced") return "A copy was synced to Antiburn Cloud"
 }
 
 type BadgeMetric = "cost" | "weeklyPercent" | "fiveHourPercent"
@@ -602,6 +618,9 @@ export function SessionRow({
     </div>
   )
   const titleContent = <SessionRowTitle entry={entry} active={active} />
+  const syncDescriptionId = useId()
+  const syncLabel = cloudSyncLabel(entry.cloudSync)
+  const SyncIcon = entry.cloudSync?.uploading ? CloudUpload : CloudCheck
 
   const interactiveProps = sessionRowInteractiveProps({
     clickable,
@@ -635,6 +654,7 @@ export function SessionRow({
         cardStateClassName,
       )}
       {...interactiveProps}
+      aria-describedby={syncLabel ? syncDescriptionId : undefined}
     >
       {entry.isActive && <span className="sr-only">Active session</span>}
 
@@ -658,7 +678,27 @@ export function SessionRow({
         />
       </div>
 
-      <div className="col-2 min-w-0">{titleContent}</div>
+      <div className="col-2 flex min-w-0 items-center gap-2">
+        {titleContent}
+        {syncLabel && (
+          <>
+            <Tooltip label={syncLabel}>
+              <span
+                className={cn(
+                  SESSION_PILL_SHAPE,
+                  "inline-flex shrink-0 items-center bg-session-sync-pill text-label-secondary",
+                )}
+                data-session-sync-badge=""
+              >
+                <SyncIcon size={13} aria-hidden="true" />
+              </span>
+            </Tooltip>
+            <span id={syncDescriptionId} className="sr-only" aria-hidden="true">
+              {syncLabel}
+            </span>
+          </>
+        )}
+      </div>
 
       {(hasContextIdentity || entry.timestamp) && (
         <div

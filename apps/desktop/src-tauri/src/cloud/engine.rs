@@ -153,6 +153,11 @@ impl AccessRequest {
 pub(super) trait RequestAuthority {
     fn expected_generation(&self) -> u64;
 
+    /// Supply status observation only for the scheduled desktop upload worker.
+    fn session_sync_app(&self) -> Option<&tauri::AppHandle> {
+        None
+    }
+
     fn with_engine<T>(&self, operation: impl FnOnce(&Engine) -> T) -> Result<T, Failure>;
     fn with_engine_mut<T>(
         &mut self,
@@ -238,17 +243,32 @@ pub(super) trait RequestAuthority {
 pub(super) struct SharedEngine<'a> {
     engine: &'a Mutex<Engine>,
     generation: u64,
+    session_sync_app: Option<&'a tauri::AppHandle>,
 }
 
 impl<'a> SharedEngine<'a> {
     pub(super) fn new(engine: &'a Mutex<Engine>, generation: u64) -> Self {
-        Self { engine, generation }
+        Self {
+            engine,
+            generation,
+            session_sync_app: None,
+        }
+    }
+
+    /// Connect passive display status to this worker's transfer operations.
+    pub(super) fn with_session_sync_app(mut self, app: &'a tauri::AppHandle) -> Self {
+        self.session_sync_app = Some(app);
+        self
     }
 }
 
 impl RequestAuthority for SharedEngine<'_> {
     fn expected_generation(&self) -> u64 {
         self.generation
+    }
+
+    fn session_sync_app(&self) -> Option<&tauri::AppHandle> {
+        self.session_sync_app
     }
 
     fn with_engine<T>(&self, operation: impl FnOnce(&Engine) -> T) -> Result<T, Failure> {

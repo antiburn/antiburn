@@ -8,9 +8,9 @@ import {
 } from "../../../lib/presentation/sessionAnalysis"
 import { Tooltip } from "../../presentation/Tooltip"
 import { TextRoll } from "../../ui/TextRoll"
+import { SESSION_PILL_SHAPE } from "./sessionPill"
 
 const COST_BADGE_BASE = "flex items-center gap-0.5 shrink-0 tabular-nums leading-[13px]"
-const COST_PILL_SHAPE = "px-1.5 py-px rounded-full"
 
 export interface SessionCostBadgeProps {
   /** The headline figure, in USD. */
@@ -122,7 +122,7 @@ export function SessionCostBadge({
           // face; the monospace face is already wide enough.
           "font-mono type-footnote tracking-tight!",
           isHighCost && "font-medium!",
-          appearance === "pill" && COST_PILL_SHAPE,
+          appearance === "pill" && SESSION_PILL_SHAPE,
           appearance === "pill" &&
             (isHighCost
               ? "bg-brand-tint text-white"

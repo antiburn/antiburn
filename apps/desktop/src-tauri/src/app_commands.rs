@@ -26,6 +26,8 @@ macro_rules! with_app_commands {
             #[cfg(feature = "cloud")]
             cloud::sync::cloud_sync_status => "cloud_sync_status",
             #[cfg(feature = "cloud")]
+            cloud::sync::session_sync::cloud_session_sync => "cloud_session_sync",
+            #[cfg(feature = "cloud")]
             cloud::sync::cloud_enable_sync => "cloud_enable_sync",
             #[cfg(feature = "cloud")]
             cloud::sync::cloud_reapprove_team_sync => "cloud_reapprove_team_sync",

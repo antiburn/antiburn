@@ -578,6 +578,9 @@ export type SessionFilterAction =
   | "spend_notable"
   | "spend_material"
   | "spend_all"
+  | "cloud_sync_all"
+  | "cloud_sync_local"
+  | "cloud_sync_synced"
   | "cleared_all"
 
 function isNativePeekInteraction(interaction: Interaction): boolean {

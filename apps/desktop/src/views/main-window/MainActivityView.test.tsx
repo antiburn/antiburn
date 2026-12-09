@@ -7,6 +7,7 @@ import type * as SubjectModule from "../../lib/sessionSubject"
 import * as SnoozedBurnChecks from "../../lib/snoozedBurnChecks"
 import * as InsightsIpc from "../../lib/insightsIpc"
 import type { SessionHygienePayload } from "../../lib/insightsIpc"
+import * as Cloud from "../../lib/cloud"
 import { type ActivityEntryPayload, DEFAULT_SETTINGS } from "../../lib/ipc"
 import { localSessionKey } from "../../lib/presentation/localIdentity"
 import { serializeSessionFilters, type SessionFilters } from "../../lib/sessionFilters"
@@ -589,6 +590,47 @@ describe("MainActivityView", () => {
         identities.map((row: { sessionId: string }) => row.sessionId),
       ),
     ).toEqual([["nearer"], ["middle"], ["nearer"]])
+  })
+
+  it("checks an unresolved nearer Cloud match before navigating to a later synced session", async () => {
+    const current = entry("current", { timestamp: daysAgo(1) })
+    const nearer = entry("nearer", { timestamp: daysAgo(2) })
+    const farther = entry("farther", { timestamp: daysAgo(3) })
+    mocks.getSettings.mockResolvedValue({
+      ...DEFAULT_SETTINGS,
+      sessionFilter: serializeSessionFilters({
+        agents: [],
+        result: "all",
+        spend: "all",
+        cloudSync: "synced",
+      }),
+    })
+    mocks.listRecentSessions.mockResolvedValue([current, nearer, farther])
+    vi.spyOn(Cloud.desktopCloudPort, "read").mockResolvedValue({
+      authEnabled: true,
+      syncEnabled: true,
+      status: "signed_in",
+      identity: { id: "test-account", login: "fixture" },
+      grantId: "grant",
+      draft: { screen: "folders", folders: [] },
+    })
+    const synced = { copy: "synced", uploading: false } as const
+    const read = vi
+      .spyOn(Cloud, "readSessionCloudSync")
+      .mockResolvedValueOnce([
+        synced,
+        { copy: "unknown", uploading: false, workspaceCheckPending: true },
+        synced,
+      ])
+      .mockResolvedValueOnce([synced, synced, synced])
+    const { session } = renderActivity()
+    await ready(session)
+    await screen.findByText("Could not load Cloud sync status.")
+    act(() => session.selectEntry(session.getSnapshot().entries![0]!))
+
+    fireEvent.keyDown(await screen.findByText("Detail: current"), { key: "ArrowRight" })
+    expect(await screen.findByText("Detail: nearer")).toBeVisible()
+    expect(read).toHaveBeenCalledTimes(2)
   })
 
   it.each([

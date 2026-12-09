@@ -6,7 +6,27 @@ use super::{
     retry_policy_for_revision, saved_policy_status, saved_team_runner_status, saved_team_statuses,
 };
 use std::sync::{Arc, atomic::Ordering};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
+
+/// Notify only account surfaces. Other windows do not receive local project paths.
+pub(super) fn emit_status(app: &AppHandle, generation: u64, status: Status) -> Status {
+    let controller = app.state::<Controller>();
+    if controller.account_generation.load(Ordering::Acquire) != generation {
+        return Status {
+            status: State::ReauthRequired,
+            device_upload_enabled: status.device_upload_enabled,
+            ..Status::default()
+        };
+    }
+    let session_evidence_changed = record_status(&controller, generation, &status);
+    for window in ["onboarding", "main", "settings"] {
+        let _ = app.emit_to(window, "cloud:sync-changed", status.clone());
+    }
+    if session_evidence_changed {
+        super::session_sync::notify(app);
+    }
+    status
+}
 
 type TeamEligibility = (
     auth::Session,
@@ -30,7 +50,9 @@ pub(super) async fn read(app: AppHandle) -> Result<Status, String> {
     if let Some(status) = work
         .try_run(move || {
             let status = read_exact(&local_app, generation, local_eligibility.as_deref())?;
-            record_status(&local_app.state::<Controller>(), generation, &status);
+            if record_status(&local_app.state::<Controller>(), generation, &status) {
+                super::session_sync::notify(&local_app);
+            }
             Ok(status)
         })
         .await?

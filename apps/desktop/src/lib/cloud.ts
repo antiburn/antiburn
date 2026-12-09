@@ -13,6 +13,29 @@ import {
 import { listen } from "./tauriEvents"
 import type { LocalToolsStatus } from "./ipcPayloads"
 import { desktopLocalTools } from "./localToolsIpc"
+import type { LocalSessionIdentity } from "./types/session"
+
+/** Upload activity and acceptance are independent for a session with multiple versions. */
+export interface SessionCloudSyncStatus {
+  /** Workspace access could not be verified for this read. */
+  workspaceCheckPending?: boolean
+  /** A Team copy can affect membership and needs periodic access checks. */
+  workspaceCheckRequired?: boolean
+  copy: "local" | "synced" | "unknown"
+  uploading: boolean
+}
+
+/** Read Antiburn Cloud evidence in request order, or null when there is no account. */
+export function readSessionCloudSync(sessions: LocalSessionIdentity[]) {
+  return cloudOngoingCommand<SessionCloudSyncStatus[] | null>("cloud_session_sync", {
+    sessions,
+  })
+}
+
+/** Observe status invalidations without receiving Cloud source identities. */
+export async function watchSessionCloudSync(invalidate: () => void) {
+  if (await cloudBuildEnabled()) return listen("cloud:session-sync-changed", invalidate)
+}
 
 /** Closed desktop auth states. A signed-in account still needs content consent. */
 export type CloudStatus =

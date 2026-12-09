@@ -2,7 +2,7 @@
 //! Signed upload locations exist only for one request and never enter storage,
 //! renderer state, tracing, or errors.
 
-use super::{auth, engine::RequestAuthority};
+use super::{auth, engine::RequestAuthority, sync::session_sync};
 use crate::store::cloud_capture::SourceKind;
 use antiburn_cloud_capture::{
     CaptureIdentity, CaptureManifest, Chunk, ChunkKey, Error as CaptureError, Limits,
@@ -529,6 +529,13 @@ impl<'a, A: RequestAuthority> HttpTransport<'a, A> {
         };
         let codex_failure = &mut self.codex_failure;
         let remaining_replays = self.remaining_finalization_replays;
+        let status_app = if matches!(route, Route::Finalize) {
+            self.engine.session_sync_app().cloned()
+        } else {
+            None
+        };
+        let account_generation = self.engine.expected_generation();
+        let mut _transfer = None;
         let mut spool_failure = None;
         let response = self.engine.capture_request(
             identity,
@@ -551,6 +558,14 @@ impl<'a, A: RequestAuthority> HttpTransport<'a, A> {
                             .checked_sub(1)
                             .ok_or(TransportError::Backpressure)?;
                         remaining.set(next);
+                    }
+                    if let Some(app) = &status_app {
+                        _transfer = session_sync::begin_transfer(
+                            app,
+                            identity,
+                            &self.resource_origin,
+                            account_generation,
+                        );
                     }
                     Ok(())
                 },
@@ -929,6 +944,14 @@ impl<'a, A: RequestAuthority> HttpTransport<'a, A> {
         check_codex_state(self.codex_state, &mut self.codex_failure)?;
         self.check_current_authority()?;
         check_spool()?;
+        let _transfer = self.engine.session_sync_app().and_then(|app| {
+            session_sync::begin_transfer(
+                app,
+                &manifest.identity,
+                &self.resource_origin,
+                self.engine.expected_generation(),
+            )
+        });
         let response = request.send().map_err(|_| TransportError::Offline)?;
         self.check_current_authority()?;
         if response.status().is_success() {

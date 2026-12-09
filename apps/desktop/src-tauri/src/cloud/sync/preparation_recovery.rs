@@ -249,6 +249,9 @@ impl Runner {
                 store
                     .suppress_cloud_sync(job)
                     .map_err(|_| "Could not save the Cloud deletion outcome.")?;
+                if let Some(app) = engine.session_sync_app() {
+                    super::session_sync::notify(app);
+                }
                 let mut entries = spool
                     .entries()
                     .map_err(|_| "Could not read saved captures.")?;

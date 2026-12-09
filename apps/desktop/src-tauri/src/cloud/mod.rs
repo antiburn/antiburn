@@ -407,6 +407,7 @@ pub fn initialize(
     directory: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
     app.add_capability(include_str!("../../cloud-capabilities/account.json"))?;
+    app.add_capability(include_str!("../../cloud-capabilities/session-sync.json"))?;
     app.add_capability(include_str!(
         "../../cloud-capabilities/onboarding-folder-access.json"
     ))?;

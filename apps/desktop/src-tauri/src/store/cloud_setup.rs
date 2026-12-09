@@ -77,6 +77,16 @@ impl Store {
                 record_json TEXT NOT NULL CHECK(length(record_json) <= 16384),
                 PRIMARY KEY(account_id, destination_id, source_id)
              );
+             CREATE TABLE IF NOT EXISTS cloud_session_binding (
+                source_scope_id TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                agent TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                incarnation INTEGER NOT NULL,
+                source_label TEXT NOT NULL,
+                locator_version TEXT NOT NULL,
+                PRIMARY KEY(source_scope_id, source_id)
+             );
              CREATE INDEX IF NOT EXISTS cloud_session_cwd
                  ON session(environment_key, cwd, agent)
                  WHERE cwd IS NOT NULL AND cwd <> '' AND length(CAST(cwd AS BLOB)) <= 4096;

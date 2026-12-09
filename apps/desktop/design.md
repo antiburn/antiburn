@@ -103,6 +103,9 @@ colors:
   session-card: # quiet session-list rest fill; dark mode needs less lift than generic cards
     light: "hsl(0 0% 0% / 0.02)"
     dark: "hsl(0 0% 100% / 0.03)"
+  session-sync-pill: # a translucent lift over the current session row fill
+    light: "hsl(0 0% 100% / 0.45)"
+    dark: "hsl(0 0% 100% / 0.072)"
   surface-key: # a translucent white pill over a chart; the same in both themes
     light: "hsl(0 0% 100% / 0.2)"
     dark: "hsl(0 0% 100% / 0.2)"
@@ -1387,6 +1390,16 @@ token-burn verdict, while the unique title uses `type-body font-medium! text-lab
 Titles stay on one line, truncate at rest, and reveal their overflow at about 45px per second with an
 interruptible horizontal transition after a deliberate card hover. Reduced motion keeps the truncated resting
 title and disables the reveal.
+In main-window Sessions, Cloud sync uses a passive, borderless `session-sync-pill` at the right edge
+of the title line, after fork marks. Its translucent fill sits slightly lighter than the row in both themes.
+It shares the cost and limit pills' capsule radius,
+horizontal padding, and 1px vertical padding. Its 13px Lucide glyph matches their 13px content
+line height and uses steady secondary ink in both themes. CloudUpload identifies an active
+transfer or finalization and CloudCheck identifies a copy accepted by Antiburn Cloud. Both glyphs
+use the same dimensions. The title gives up space first. Local-only rows without an active upload
+have no pill. The pill uses the shared session tooltip with “Uploading to Antiburn Cloud” or
+“A copy was synced to Antiburn Cloud.” Row focus exposes the status in the tooltip and accessible
+description. The pill adds no keyboard stop.
 Routine verdict text uses secondary ink; failure wording retains its status colour. One context row
 shows the complete first model in semibold secondary ink, keeps its same-size thinking suffix tertiary, adds a separator-free
 `+N` count as a 16px-high, borderless muted pill with `surface-tertiary/40`, tertiary ink, and
@@ -1424,7 +1437,12 @@ control. Its tooltip explains that active sessions are always included. Counts, 
 calendar-day collection, including active sessions and rows without a transcript id. High-cost classification uses this same collection across
 all agents before facets apply. Its automatic threshold is the greater of $2 or three times the median known cost, with at least eight known
 costs required. Known zero costs count; unknown costs do not. High-cost badges, counts, and filtering use the same strict above-threshold comparison.
-Agent checkboxes support multiple selection; result and spend remain single-choice groups. The menu stays
+Agent checkboxes support multiple selection. Check result, Cloud sync, and Spend use single-choice rows. Cloud sync sits
+above Spend and offers All sessions, Local only, and Synced while signed in on a Cloud-enabled build. The Local only and
+Synced menu rows place 14px Lucide Laptop and CloudCheck icons before their labels, using secondary ink and a separate
+selection checkmark. Both choices have removable chips and contextual counts based on the other facets.
+All sessions includes unresolved Cloud statuses.
+Saved choices default to All sessions when unset or while Cloud is unavailable. The menu stays
 open across choices. Unselected zero-count options stay visible at 50% opacity but are disabled for pointer and keyboard input. Selected options
 and each All option stay enabled even with zero matches, so users can remove or reset filters. Agent menu rows pair vendor marks with visible names, accessible menu labels, and
 typeahead text. Vendor marks use 14px in menu rows. Active chips use 12px vendor marks centered in a 14px box to balance their visual weight against the 14px check-result marks. Agent chips show only the mark and remove icon; the whole chip provides its vendor-name tooltip. Failed and Passed menu

@@ -68,12 +68,14 @@ function activityEntriesWithSpend(state: MainActivitySnapshot) {
     calendarEntries.flatMap((entry) => (entry.cost ? [entry.cost.totalUsd] : [])),
   )
   const entries = calendarEntries.map((entry) => {
-    if (!entry.cost) return entry
+    const sync = state.cloudSyncStatuses.get(hygieneKey(entry))
+    const enriched = sync ? { ...entry, cloudSync: sync } : entry
+    if (!entry.cost) return enriched
     const isHighCost =
       highCostThresholdUsd != null && entry.cost.totalUsd > highCostThresholdUsd
     return entry.cost.isHighCost === isHighCost
-      ? entry
-      : { ...entry, cost: { ...entry.cost, isHighCost } }
+      ? enriched
+      : { ...enriched, cost: { ...entry.cost, isHighCost } }
   })
   return { entries, highCostThresholdUsd }
 }
@@ -93,10 +95,16 @@ function hasUnresolvedCheckEvidence(state: SessionHygienePayload["evidenceState"
 
 function adjacentScopeKey(state: MainActivitySnapshot) {
   return JSON.stringify([
-    serializeSessionFilters(state.filters),
+    serializeSessionFilters(effectiveSessionFilters(state)),
     state.settings.activityWindowDays,
     state.settings.disabledAgents,
   ])
+}
+
+function effectiveSessionFilters(state: MainActivitySnapshot) {
+  if (state.cloudSyncAvailable || !state.filters.cloudSync) return state.filters
+  const { agents, result, spend } = state.filters
+  return { agents, result, spend }
 }
 
 export function MainActivityView({
@@ -136,25 +144,33 @@ export function MainActivityView({
   const snoozedDetectors = snoozedDetectorIds(snoozes.records)
   const hygieneBySession = sessionHygiene.snapshot
   const { entries: eligibleEntries, highCostThresholdUsd } = activityEntriesWithSpend(state)
+  const filters = effectiveSessionFilters(state)
+  const cloudCountsPending =
+    state.cloudSyncAvailable &&
+    !state.cloudSyncError &&
+    (state.cloudSyncReading ||
+      eligibleEntries.some((entry) => entry.sessionId && !entry.cloudSync))
+  const awaitingCloudFilter = !!filters.cloudSync && cloudCountsPending
+  const cloudFilterError = !!filters.cloudSync && state.cloudSyncError
   const filteredEntries =
     snoozes.status === "ready"
-      ? filterSessionEntries(eligibleEntries, hygieneBySession, state.filters, snoozedDetectors)
+      ? filterSessionEntries(eligibleEntries, hygieneBySession, filters, snoozedDetectors)
       : []
   const counts = sessionFilterCounts(
     eligibleEntries,
     hygieneBySession,
-    state.filters,
+    filters,
     snoozedDetectors,
   )
   const agents = [...new Set([...state.availableAgents, ...Object.keys(counts.agents)])].sort(
     (left, right) => agentDisplayName(left).localeCompare(agentDisplayName(right)),
   )
   const resultEvidenceStates =
-    state.filters.result === "all"
+    filters.result === "all"
       ? []
       : sessionHygieneIdentities(
           filterSessionEntries(eligibleEntries, hygieneBySession, {
-            ...state.filters,
+            ...filters,
             result: "all",
           }),
         ).map((identity) => hygieneBySession.get(hygieneKey(identity))?.evidenceState)
@@ -170,7 +186,7 @@ export function MainActivityView({
   const index = selected ? items.findIndex((item) => item.id === selected.id) : -1
   const previous = index > 0 ? ordered[index - 1] : undefined
   const next = index >= 0 ? ordered[index + 1] : undefined
-  const checkResults = state.filters.result !== "all"
+  const requiresFilterEvidence = filters.result !== "all" || filters.cloudSync !== undefined
   const canLocateSelection =
     selected !== null &&
     !state.subject?.subagent &&
@@ -323,6 +339,7 @@ export function MainActivityView({
       let append = retryFailedAppend ? undefined : resumedAppend
       // Use at most one history batch for this key press.
       let canAppend = loadMore || resumedAppend !== undefined || forwardRetry?.loadMore === true
+      let checkedCloud = false
       const checked = new Map<
         string,
         { badge: SessionHygienePayload | undefined; count: number }
@@ -331,25 +348,50 @@ export function MainActivityView({
       while (true) {
         const latest = current()
         if (!latest) return
+        const latestFilters = effectiveSessionFilters(latest)
+        const { cloudSync, ...otherFilters } = latestFilters
         const hygiene = sessionHygiene.getSnapshot()
         const currentSnoozes = readSnoozes()
         if (!currentSnoozes) return
-        const candidates = filterSessionEntries(
+        const potential = filterSessionEntries(
           adjacentEntries(latest),
           hygiene,
-          { ...latest.filters, result: "all" },
+          { ...otherFilters, result: "all" },
           currentSnoozes,
         )
+        const candidates = cloudSync
+          ? potential.filter((entry) => entry.cloudSync?.copy === cloudSync)
+          : potential
         const match =
-          latest.filters.result === "all"
+          latestFilters.result === "all"
             ? candidates[0]
-            : filterSessionEntries(candidates, hygiene, latest.filters, currentSnoozes).find(
+            : filterSessionEntries(candidates, hygiene, latestFilters, currentSnoozes).find(
                 (entry) =>
                   !hasUnresolvedCheckEvidence(hygiene.get(hygieneKey(entry))?.evidenceState),
               )
+        if (
+          cloudSync &&
+          (match ? potential.slice(0, potential.indexOf(match)) : potential).some(
+            ({ cloudSync }) =>
+              !cloudSync || (cloudSync.copy === "unknown" && cloudSync.workspaceCheckPending),
+          )
+        ) {
+          if (checkedCloud) {
+            setAdjacentStatus({
+              ...scope,
+              message: `Could not verify Cloud sync. Press ${retryArrow} to retry.`,
+            })
+            return
+          }
+          checkedCloud = true
+          setAdjacentStatus({ ...scope, message: "Checking Cloud sync status…" })
+          if (!session.waitForCloudSync()) session.refreshCloudSync()
+          await session.waitForCloudSync()
+          continue
+        }
         const beforeMatch = match ? candidates.slice(0, candidates.indexOf(match)) : candidates
         const missing =
-          latest.filters.result === "all"
+          latestFilters.result === "all"
             ? []
             : sessionHygieneIdentities(beforeMatch).filter((identity) => {
                 const key = hygieneKey(identity)
@@ -366,8 +408,9 @@ export function MainActivityView({
             setAdjacentStatus({ ...scope, message: "Loading more sessions…" })
             append ??= session.loadMoreSessions()
             // Keep the append available if the reader closes compact detail.
-            if (latest.filters.result !== "all") setCheckRetry({ ...scope, append })
+            if (latestFilters.result !== "all") setCheckRetry({ ...scope, append })
             await append
+            checkedCloud = false
             continue
           }
           setCheckRetry((retry) => (backward && retry?.append ? retry : null))
@@ -522,27 +565,34 @@ export function MainActivityView({
               state.entries === null ||
               state.listError ||
               state.loadMoreSessionsError ||
+              cloudFilterError ||
               filteredEntries.length > 0
             )
               return
             session.presentFilterResult(
-              serializeSessionFilters(state.filters),
-              state.hasMoreSessions || awaitingResultFilter ? "results_pending" : "no_matches",
+              serializeSessionFilters(filters),
+              state.hasMoreSessions || awaitingResultFilter || awaitingCloudFilter
+                ? "results_pending"
+                : "no_matches",
             )
           }}
         >
           {state.entries !== null && snoozes.status === "ready" && (
             <SessionFiltersHeader
-              filters={state.filters}
+              filters={filters}
               counts={counts}
               sessionTotal={state.sessionTotal}
               hasMoreSessions={state.hasMoreSessions}
-              awaitingResultFilter={awaitingResultFilter}
+              awaitingResultFilter={awaitingResultFilter || awaitingCloudFilter}
               agents={agents}
               onToggleAgent={session.toggleAgent}
               onResetAgents={session.resetAgents}
               onResultChange={session.setResultFilter}
               onSpendChange={session.setSpendFilter}
+              {...(state.cloudSyncAvailable
+                ? { onCloudSyncChange: session.setCloudSyncFilter }
+                : {})}
+              cloudCountsPending={cloudCountsPending || state.cloudSyncError}
               onClear={session.clearFilters}
               highCostThresholdUsd={highCostThresholdUsd ?? undefined}
               days={days}
@@ -569,6 +619,14 @@ export function MainActivityView({
               Could not save the session preferences. Try again.
             </p>
           )}
+          {cloudFilterError && (
+            <div role="status" className="px-4 py-2 type-callout text-label-secondary">
+              Could not load Cloud sync status.{" "}
+              <button className="text-label underline" onClick={session.refreshCloudSync}>
+                Retry
+              </button>
+            </div>
+          )}
           {snoozes.status === "error" ? (
             <p role="status" className="px-4 py-2 type-body text-label-secondary">
               Sessions are unavailable.
@@ -584,8 +642,9 @@ export function MainActivityView({
                 ? {
                     continuation: {
                       loading: state.loadingMoreSessions,
-                      autoLoad: !awaitingResultRead,
-                      filterKey: serializeSessionFilters(state.filters),
+                      autoLoad:
+                        !awaitingResultRead && !awaitingCloudFilter && !cloudFilterError,
+                      filterKey: serializeSessionFilters(filters),
                       failed: state.loadMoreSessionsError,
                       onLoadMore: session.loadMoreSessions,
                       onManualLoad: (failed) =>
@@ -597,12 +656,15 @@ export function MainActivityView({
               hideEmptyToolbar
               {...(filterEmpty
                 ? {
-                    emptyTitle: awaitingResultFilter
-                      ? "No matches yet"
-                      : "No matching sessions",
-                    emptyDescription: awaitingResultFilter
-                      ? "Some sessions still need check results."
-                      : "",
+                    emptyTitle:
+                      awaitingResultFilter || awaitingCloudFilter || cloudFilterError
+                        ? "No matches yet"
+                        : "No matching sessions",
+                    emptyDescription: awaitingCloudFilter
+                      ? "Checking Cloud sync status."
+                      : awaitingResultFilter
+                        ? "Some sessions still need check results."
+                        : "",
                     emptyIcon: null,
                     emptyActions: <PushButton onClick={clearFilters}>Clear filters</PushButton>,
                   }
@@ -670,20 +732,20 @@ export function MainActivityView({
               error={state.analysis?.error ?? false}
               {...(retryPreviousChecks ||
               (!previous && canLocateSelection) ||
-              (checkResults && loadedIndex > 0)
+              (requiresFilterEvidence && loadedIndex > 0)
                 ? { onPrev: () => void navigateAdjacent("previous") }
                 : previous
                   ? { onPrev: () => session.selectEntry(previous, true) }
                   : {})}
               {...(retryChecks && !retryPreviousChecks
                 ? { onNext: () => void navigateAdjacent("next") }
-                : next && !checkResults
+                : next && !requiresFilterEvidence
                   ? { onNext: () => session.selectEntry(next, true) }
                   : canLocateSelection
                     ? { onNext: () => void navigateAdjacent("next") }
                     : next || (loadedIndex >= 0 && state.hasMoreSessions)
                       ? { onNext: () => void navigateAdjacent("next", !next) }
-                      : checkResults &&
+                      : requiresFilterEvidence &&
                           loadedIndex >= 0 &&
                           loadedIndex < eligibleEntries.length - 1
                         ? { onNext: () => void navigateAdjacent("next") }

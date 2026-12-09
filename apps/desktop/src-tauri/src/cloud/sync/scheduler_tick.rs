@@ -104,7 +104,8 @@ async fn wait_for_sync_tick(wake: &Notify, next_tick: Instant, continue_work: bo
 fn run_tick(app: &AppHandle, regular_tick: bool, content_generation: u64) -> Result<bool, String> {
     let controller = app.state::<Controller>();
     let account_generation = controller.account_generation.load(Ordering::Acquire);
-    let mut engine = SharedEngine::new(&controller.engine, account_generation);
+    let mut engine =
+        SharedEngine::new(&controller.engine, account_generation).with_session_sync_app(app);
     let mut runner = controller
         .sync
         .runner

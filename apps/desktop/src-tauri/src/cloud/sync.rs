@@ -39,7 +39,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tauri::{Emitter, Manager};
+use tauri::Manager;
 use tokio::sync::Notify;
 
 #[path = "backfill_progress.rs"]
@@ -57,12 +57,15 @@ mod runtime_progress;
 mod saved_captures;
 mod saved_work;
 mod scheduler_tick;
+pub(crate) mod session_sync;
 mod size_recovery;
 mod status_query;
 mod transfer_progress;
 use repository_policy::{
     has_folders, revoke_repository, saved_folders, saved_team_folder_id, team_policy_status,
 };
+use session_sync::record_status;
+use status_query::emit_status;
 
 use backfill_progress::{BackfillProgress, SourceProblem, UploadProgress};
 #[cfg(all(test, unix, debug_assertions))]
@@ -362,6 +365,8 @@ pub(super) struct Scheduler {
     team_runners: Mutex<BTreeMap<(String, String), Runner>>,
     team_cursors: Mutex<scheduler_tick::TeamTurnCursors>,
     published_status: Mutex<PublishedStatus>,
+    session_transfer: Mutex<Option<session_sync::ActiveTransfer>>,
+    session_workspaces: Mutex<Option<session_sync::WorkspaceEvidence>>,
 }
 
 /// Keep the latest complete worker result for each destination in one account
@@ -772,32 +777,6 @@ fn saved_team_runner_status(
                 })
         })
         .and_then(|runner| runner.last_status.clone())
-}
-
-/// Notify only account surfaces. Other windows do not receive local project paths.
-fn emit_status(app: &tauri::AppHandle, generation: u64, status: Status) -> Status {
-    let controller = app.state::<Controller>();
-    if controller.account_generation.load(Ordering::Acquire) != generation {
-        return Status {
-            status: State::ReauthRequired,
-            device_upload_enabled: status.device_upload_enabled,
-            ..Status::default()
-        };
-    }
-    record_status(&controller, generation, &status);
-    for window in ["onboarding", "main", "settings"] {
-        let _ = app.emit_to(window, "cloud:sync-changed", status.clone());
-    }
-    status
-}
-
-fn record_status(controller: &Controller, generation: u64, status: &Status) {
-    if let Ok(mut published) = controller.sync.published_status.lock() {
-        published.record(generation, status);
-        for team in &status.team_statuses {
-            published.record(generation, team);
-        }
-    }
 }
 
 impl Runner {
@@ -1228,7 +1207,7 @@ impl Runner {
             .iter()
             .filter(|entry| entry.state == CaptureState::Accepted)
         {
-            self.reconcile_receipt(store, host.spool()?, entry);
+            self.reconcile_receipt(store, host.spool()?, entry, engine.session_sync_app());
         }
         let spool = host.spool()?;
         preparation_recovery::discard_suppressed_preparations(store, spool, &mut entries);
@@ -1930,7 +1909,12 @@ impl Runner {
             if let Ok(step) = result
                 && step.entry.state == CaptureState::Accepted
             {
-                self.reconcile_receipt(store, host.spool()?, &step.entry);
+                self.reconcile_receipt(
+                    store,
+                    host.spool()?,
+                    &step.entry,
+                    engine.session_sync_app(),
+                );
             }
             return Ok(());
         }
@@ -1939,18 +1923,29 @@ impl Runner {
         } else {
             self.read_discovery_page(store, &policy, current, cache, &entries, |page| {
                 let spool = host.spool()?;
+                let verified = || {
+                    page.iter()
+                        .filter(|source| !unverified_sources.contains(source.candidate.source_id()))
+                };
                 let mut selected = store
                     .save_cloud_sync_selections(
                         &policy,
-                        page.iter()
-                            .filter(|source| {
-                                !unverified_sources.contains(source.candidate.source_id())
-                            })
-                            .map(Selection::source),
+                        verified().map(Selection::source),
                         current,
                         &|identity| spool.is_absent(identity).unwrap_or(false),
                     )
                     .map_err(|_| "Could not save the selected sessions.")?;
+                session_sync::record_bindings(
+                    engine.session_sync_app(),
+                    store,
+                    &policy,
+                    verified().filter(|source| {
+                        !selected
+                            .invalid_receipts
+                            .contains(source.candidate.source_id())
+                    }),
+                    current,
+                );
                 let delayed = restore_jobs(store, spool, &mut selected.jobs, &entries)?;
                 let selected_ids: HashSet<_> = selected
                     .jobs
@@ -2679,6 +2674,9 @@ impl Runner {
                 store.suppress_cloud_sync(&job).map_err(
                     |_| "Could not save the Cloud deletion outcome. Saved captures are kept.",
                 )?;
+                if let Some(app) = engine.session_sync_app() {
+                    session_sync::notify(app);
+                }
                 host.spool()?.cancel(&job.identity).map_err(
                     |_| "Cloud deletion is saved, but its empty local entry needs cleanup.",
                 )?;

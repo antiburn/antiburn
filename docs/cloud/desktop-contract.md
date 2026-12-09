@@ -735,6 +735,37 @@ terminal job in one SQLite transaction. It flushes that commit to disk before
 releasing retry bytes. If the commit fails, the worker keeps the capture and
 retries it. Desktop checks a retained receipt against its own capture even if a
 newer version of the same source has since uploaded.
+
+### Cloud evidence in Sessions
+
+The main-window Sessions list reads Cloud evidence for loaded local session
+identities in bounded batches while signed in. Desktop binds each eligible
+local session and its provider source locator during authorized discovery,
+including when a matching receipt already exists. Receipts without a verified
+binding remain unknown until discovery proves that binding. A provider's own
+cloud session origin has no bearing on Antiburn Cloud status.
+
+Synced requires durable acceptance in at least one workspace the current account
+can access on the current service. A suppressed or deleted copy supplies no
+acceptance evidence. Multiple workspaces contribute at most one result per
+local session. An active transfer or finalization can show the upload glyph
+before a first acceptance or while sending a later version. The first upload
+remains Local only until acceptance. Later uploads preserve Synced membership
+when an earlier accepted copy remains accessible. Queued, paused, deferred,
+and failed jobs supply no active upload evidence. Unknown status appears under
+All sessions and has no membership in the two narrower choices.
+
+Cloud changes refresh the loaded rows and contextual counts in place. The
+account, service, and current local identity inventory qualify each reply.
+Desktop clears stale evidence from failed batches and keeps results from pages
+the read verified. Pending reads and failures carry separate list feedback from
+a settled result with no matches. While Sessions is visible, Desktop checks
+Team access for loaded rows about every 30 seconds even if uploads are paused.
+Adjacent batches can reuse successful Team access checks for up to five seconds
+under the same account and grant.
+
+### Transfer measurements
+
 Matching acceptance receipts from before the scan add no new transfer bytes.
 `totalBytes` stays null until discovery finishes without gaps and every source
 without a matching receipt has a known upload plan. Zero is valid for an empty
