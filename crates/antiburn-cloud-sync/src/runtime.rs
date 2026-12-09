@@ -70,6 +70,21 @@ pub trait TransportFactory: Send + Sync + 'static {
     fn preparing(&self, _delivery: &Delivery) -> Option<Box<dyn Send>> {
         None
     }
+
+    /// Report a service-directed wait for the most recent failed request.
+    /// The worker saves this wait without changing the capture identity.
+    fn retry_wait(&self, _transport: &Self::Adapter) -> Option<RetryWait> {
+        None
+    }
+}
+
+/// Retry scope for a failed capture API request.
+#[derive(Clone, Copy)]
+pub enum RetryWait {
+    /// Defer only the current delivery.
+    Delivery(Duration),
+    /// Defer requests to the same service, account, and destination.
+    Destination(Duration),
 }
 
 /// Worker startup or durable state failure. Per-delivery failures keep the
@@ -125,12 +140,13 @@ enum Outcome {
     Released,
     Stale(Box<Delivery>),
     Blocked,
+    QueueFailed(QueueError),
     ConfirmCancelled,
     RecoveryRequired,
     Retry(DeliveryState),
 }
 
-type LaneResult = (String, Outcome, u32);
+type LaneResult = (String, Outcome, u32, Option<RetryWait>);
 type LaneJobs = JoinSet<Result<LaneResult, RuntimeError>>;
 
 impl<T: TransportFactory> Runtime<T> {
@@ -367,9 +383,19 @@ impl<T: TransportFactory> Runtime<T> {
 
     async fn checkpoint(
         &self,
-        (id, outcome, failures): (String, Outcome, u32),
+        (id, outcome, failures, wait): LaneResult,
     ) -> Result<(), RuntimeError> {
         let owner = self.worker.owner.clone();
+        let service_wait = match wait {
+            Some(RetryWait::Destination(delay)) => {
+                self.queue
+                    .defer_destination(&id, delay, owner.clone())
+                    .await?;
+                None
+            }
+            Some(RetryWait::Delivery(delay)) => Some(delay),
+            None => None,
+        };
         match outcome {
             Outcome::Saved { entry, backoff } => {
                 let delay = if backoff {
@@ -377,17 +403,20 @@ impl<T: TransportFactory> Runtime<T> {
                 } else {
                     Duration::ZERO
                 };
-                self.queue.save_entry(*entry, delay, backoff, owner).await?;
+                self.queue
+                    .save_entry(*entry, delay, service_wait, backoff, owner)
+                    .await?;
             }
             Outcome::Stale(delivery) => self.queue.mark_stale(*delivery, owner).await?,
             Outcome::Blocked => self.queue.mark_blocked(&id, owner).await?,
+            Outcome::QueueFailed(error) => return Err(error.into()),
             Outcome::Released => self.queue.release(&id, owner).await?,
             Outcome::ConfirmCancelled => self.queue.confirm_cancelled(&id, owner).await?,
             Outcome::RecoveryRequired => self.queue.require_recovery(&id, owner).await?,
             Outcome::Retry(state) => {
                 self.queue
-                    .defer(&id, state, retry_delay(failures), owner)
-                    .await?
+                    .defer(&id, state, retry_delay(failures), service_wait, owner)
+                    .await?;
             }
         }
         Ok(())
@@ -397,12 +426,18 @@ impl<T: TransportFactory> Runtime<T> {
 impl<T: TransportFactory> Worker<T> {
     fn step(&self, work: Work) -> Result<LaneResult, RuntimeError> {
         self.owner.check()?;
+        let mut wait = None;
         let result = match work.state {
-            DeliveryState::Selected => {
-                self.capture(&work.delivery, work.export_started, work.evidence.is_some())
+            DeliveryState::Selected => self.capture(
+                &work.delivery,
+                work.export_started,
+                work.evidence.is_some(),
+                &mut wait,
+            ),
+            DeliveryState::Frozen => self.transfer(&work.delivery, &mut wait),
+            DeliveryState::Revoked | DeliveryState::RecoveryRequired => {
+                self.reconcile(&work, &mut wait)
             }
-            DeliveryState::Frozen => self.transfer(&work.delivery),
-            DeliveryState::Revoked | DeliveryState::RecoveryRequired => self.reconcile(&work),
             DeliveryState::Accepted | DeliveryState::Cancelled => self.release(&work),
             DeliveryState::Stale | DeliveryState::Blocked => {
                 unreachable!("queue returned an inactive delivery")
@@ -421,7 +456,12 @@ impl<T: TransportFactory> Worker<T> {
             }
             Err(_) => Outcome::Retry(work.state),
         };
-        Ok((work.delivery.identity.capture_id, outcome, work.failures))
+        Ok((
+            work.delivery.identity.capture_id,
+            outcome,
+            work.failures,
+            wait,
+        ))
     }
 
     /// Reuse a complete spool record after a crash between spool and SQLite
@@ -431,6 +471,7 @@ impl<T: TransportFactory> Worker<T> {
         delivery: &Delivery,
         export_started: bool,
         check_activity: bool,
+        wait: &mut Option<RetryWait>,
     ) -> Result<Outcome, CaptureError> {
         let mut claim = self.owner.spool.claim_export(delivery.identity.clone())?;
         let mut saved = claim.entry()?;
@@ -456,49 +497,63 @@ impl<T: TransportFactory> Worker<T> {
         }
         let mut transport = self.transport.connect(delivery, guard.clone())?;
         let _preparing = self.transport.preparing(delivery);
-        let candidate =
-            match self.prepare(delivery, &mut claim, &mut transport, check_activity, &guard) {
-                Ok(candidate) => candidate,
-                Err(error) => {
-                    if saved.is_some_and(|entry| entry.can_replay_reservation()) {
-                        self.mark_reservation_intent(delivery, false)?;
-                        claim.replay_reservation(&mut transport)?;
+        let result = (|| {
+            let candidate =
+                match self.prepare(delivery, &mut claim, &mut transport, check_activity, &guard) {
+                    Ok(candidate) => candidate,
+                    Err(error) => {
+                        if self.transport.retry_wait(&transport).is_none()
+                            && saved.is_some_and(|entry| entry.can_replay_reservation())
+                        {
+                            match self
+                                .queue
+                                .mark_reservation_intent(delivery, false, &self.owner)
+                            {
+                                Ok(()) => {}
+                                Err(QueueError::InvalidState) => return Err(CaptureError::Busy),
+                                Err(error) => return Ok(Outcome::QueueFailed(error)),
+                            }
+                            claim.replay_reservation(&mut transport)?;
+                        }
+                        return changed_source_outcome(error, delivery, &claim, export_started);
                     }
-                    return changed_source_outcome(error, delivery, &claim, export_started);
-                }
-            };
-        let expected_generation = delivery
-            .source_version
-            .starts_with(antiburn_cloud_capture::FILE_GENERATION_PREFIX)
-            .then_some(delivery.source_version.as_str());
-        let reservation_started = Cell::new(export_started);
-        let entry = match claim.capture(
-            &candidate,
-            expected_generation,
-            Default::default(),
-            &mut transport,
-            || {
-                self.mark_reservation_intent(delivery, false)?;
-                reservation_started.set(true);
-                Ok(())
-            },
-        ) {
-            Ok(entry) => entry,
-            Err(error) => {
-                return changed_source_outcome(error, delivery, &claim, reservation_started.get());
+                };
+            let expected_generation = delivery
+                .source_version
+                .starts_with(antiburn_cloud_capture::FILE_GENERATION_PREFIX)
+                .then_some(delivery.source_version.as_str());
+            let reservation_started = Cell::new(export_started);
+            let mut checkpoint_error = None;
+            let entry = claim.capture(
+                &candidate,
+                expected_generation,
+                Default::default(),
+                &mut transport,
+                || {
+                    self.queue
+                        .mark_reservation_intent(delivery, false, &self.owner)
+                        .map_err(|error| {
+                            checkpoint_error = Some(error);
+                            CaptureError::Busy
+                        })?;
+                    reservation_started.set(true);
+                    Ok(())
+                },
+            );
+            match checkpoint_error {
+                Some(QueueError::InvalidState) => return Err(CaptureError::Busy),
+                Some(error) => return Ok(Outcome::QueueFailed(error)),
+                None => {}
             }
-        };
-        Ok(saved_outcome(entry, false))
-    }
-
-    fn mark_reservation_intent(
-        &self,
-        delivery: &Delivery,
-        reconcile: bool,
-    ) -> antiburn_cloud_capture::Result<()> {
-        self.queue
-            .mark_reservation_intent(delivery, reconcile, &self.owner)
-            .map_err(|_| CaptureError::Transport(TransportError::Rejected))
+            match entry {
+                Ok(entry) => Ok(saved_outcome(entry, false)),
+                Err(error) => {
+                    changed_source_outcome(error, delivery, &claim, reservation_started.get())
+                }
+            }
+        })();
+        *wait = self.transport.retry_wait(&transport);
+        result
     }
 
     fn prepare(
@@ -561,7 +616,11 @@ impl<T: TransportFactory> Worker<T> {
         Ok(candidate)
     }
 
-    fn transfer(&self, delivery: &Delivery) -> Result<Outcome, CaptureError> {
+    fn transfer(
+        &self,
+        delivery: &Delivery,
+        wait: &mut Option<RetryWait>,
+    ) -> Result<Outcome, CaptureError> {
         let mut claim = self.owner.spool.claim_saved(delivery.identity.clone())?;
         let saved = claim.entry()?.ok_or(CaptureError::InterruptedCapture)?;
         if saved.state == CaptureState::Accepted {
@@ -599,6 +658,7 @@ impl<T: TransportFactory> Worker<T> {
         if let Some(reason) = replay {
             result = claim.replay_finalization(reason, &mut transport);
         }
+        *wait = self.transport.retry_wait(&transport);
         let step = match result {
             Ok(step) => step,
             Err(_) => {
@@ -615,7 +675,11 @@ impl<T: TransportFactory> Worker<T> {
 
     /// Probe only the original request. Keep uncertain bytes until a verified
     /// receipt or explicit cancellation commits in SQLite.
-    fn reconcile(&self, work: &Work) -> Result<Outcome, CaptureError> {
+    fn reconcile(
+        &self,
+        work: &Work,
+        wait: &mut Option<RetryWait>,
+    ) -> Result<Outcome, CaptureError> {
         let delivery = &work.delivery;
         let mut claim = self.owner.spool.claim_saved(delivery.identity.clone())?;
         let Some(mut entry) = claim.entry()? else {
@@ -634,27 +698,38 @@ impl<T: TransportFactory> Worker<T> {
         let guard = self.queue.dispatch_guard(self.owner.database.clone(), true);
         guard.check(delivery)?;
         let mut transport = self.transport.connect(delivery, guard)?;
-        if entry.can_replay_reservation() {
-            self.mark_reservation_intent(delivery, true)?;
-            entry = claim.replay_reservation(&mut transport)?;
-        }
-        if entry.upload_plan.is_some() {
-            entry = claim.reconcile_only(&mut transport)?;
-            if entry.state == CaptureState::Accepted {
-                return Ok(saved_outcome(entry, false));
+        let result = (|| {
+            if entry.can_replay_reservation() {
+                match self
+                    .queue
+                    .mark_reservation_intent(delivery, true, &self.owner)
+                {
+                    Ok(()) => {}
+                    Err(QueueError::InvalidState) => return Err(CaptureError::Busy),
+                    Err(error) => return Ok(Outcome::QueueFailed(error)),
+                }
+                entry = claim.replay_reservation(&mut transport)?;
             }
-        } else if entry.manifest.is_some()
-            && !self
-                .queue
-                .manifest_never_dispatched(delivery, &self.owner)
-                .map_err(|_| CaptureError::Transport(TransportError::Offline))?
-        {
-            // The public status route needs the exact plan ID. Registration
-            // can create a plan, so a revoked job cannot use it as readback.
-            return Err(CaptureError::InterruptedCapture);
-        }
-        transport.cancel_saved_with_spool_check(&entry, &|| claim.check_owner())?;
-        Ok(Outcome::ConfirmCancelled)
+            if entry.upload_plan.is_some() {
+                entry = claim.reconcile_only(&mut transport)?;
+                if entry.state == CaptureState::Accepted {
+                    return Ok(saved_outcome(entry, false));
+                }
+            } else if entry.manifest.is_some()
+                && !self
+                    .queue
+                    .manifest_never_dispatched(delivery, &self.owner)
+                    .map_err(|_| CaptureError::Transport(TransportError::Offline))?
+            {
+                // The public status route needs the exact plan ID. Registration
+                // can create a plan, so a revoked job cannot use it as readback.
+                return Err(CaptureError::InterruptedCapture);
+            }
+            transport.cancel_saved_with_spool_check(&entry, &|| claim.check_owner())?;
+            Ok(Outcome::ConfirmCancelled)
+        })();
+        *wait = self.transport.retry_wait(&transport);
+        result
     }
 
     /// Run only after a verified receipt or cancellation commits in SQLite.

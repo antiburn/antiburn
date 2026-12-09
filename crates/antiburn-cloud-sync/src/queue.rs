@@ -333,6 +333,12 @@ impl Lane {
                 WHERE (paused.issuer, paused.resource, paused.account_id) =
                       (jobs.issuer, jobs.resource, jobs.account_id)
             ))";
+        const DESTINATION_READY_AT: &str =
+            "CASE WHEN state IN ('accepted', 'cancelled') THEN 0 ELSE coalesce((
+                SELECT retry.ready_at_ms FROM sync_destination_retries AS retry
+                WHERE (retry.issuer, retry.resource, retry.account_id, retry.destination_id) =
+                      (jobs.issuer, jobs.resource, jobs.account_id, jobs.destination_id)
+            ), 0) END";
         let (states, ready, priority) = match self {
             Self::Export => (
                 "state = 'selected'",
@@ -359,7 +365,7 @@ impl Lane {
         // priority index can find the newest without reading all ready rows.
         let mut sample = tx.prepare(&format!(
             "SELECT capture_id FROM {candidates} WHERE {filter} {spool_filter}
-                 AND ready_at_ms <= ?1 AND {ELIGIBLE} LIMIT 2"
+                 AND ready_at_ms <= ?1 AND {ELIGIBLE} AND ({DESTINATION_READY_AT}) <= ?1 LIMIT 2"
         ))?;
         let mut rows = sample.query(args)?;
         let Some(first) = rows
@@ -369,8 +375,9 @@ impl Lane {
         else {
             let deadline = tx.query_row(
                 &format!(
-                    "SELECT min(ready_at_ms) FROM {candidates} WHERE {filter} {spool_filter}
-                     AND ready_at_ms > ?1 AND {ELIGIBLE}"
+                    "SELECT min(max(jobs.ready_at_ms, ({DESTINATION_READY_AT})))
+                     FROM {candidates} WHERE {filter} {spool_filter}
+                     AND {ELIGIBLE} AND (jobs.ready_at_ms > ?1 OR ({DESTINATION_READY_AT}) > ?1)"
                 ),
                 args,
                 |row| row.get(0),
@@ -389,6 +396,7 @@ impl Lane {
                             FROM sync_deliveries INDEXED BY {priority}
                             WHERE {filter} ORDER BY {ORDER} LIMIT 16
                          ) AS jobs WHERE ready_at_ms <= ?1 AND {ELIGIBLE}
+                         AND ({DESTINATION_READY_AT}) <= ?1
                          ORDER BY {ORDER} LIMIT 1"
                     ),
                     params![now, active[0], active[1], active[2]],
@@ -403,7 +411,8 @@ impl Lane {
                 None => tx.query_row(
                     &format!(
                         "SELECT capture_id FROM {candidates} WHERE {filter} {spool_filter}
-                         AND ready_at_ms <= ?1 AND {ELIGIBLE} ORDER BY {ORDER} LIMIT 1"
+                         AND ready_at_ms <= ?1 AND {ELIGIBLE}
+                         AND ({DESTINATION_READY_AT}) <= ?1 ORDER BY {ORDER} LIMIT 1"
                     ),
                     args,
                     |row| row.get(0),
@@ -476,6 +485,14 @@ impl Queue {
                      CREATE TABLE IF NOT EXISTS sync_spool_identity (
                          id INTEGER PRIMARY KEY CHECK (id = 1),
                          physical_id TEXT NOT NULL
+                     ) STRICT;
+                     CREATE TABLE IF NOT EXISTS sync_destination_retries (
+                         issuer TEXT NOT NULL,
+                         resource TEXT NOT NULL,
+                         account_id TEXT NOT NULL,
+                         destination_id TEXT NOT NULL,
+                         ready_at_ms INTEGER NOT NULL,
+                         PRIMARY KEY (issuer, resource, account_id, destination_id)
                      ) STRICT;
                      CREATE TABLE IF NOT EXISTS sync_deliveries (
                          capture_id TEXT PRIMARY KEY NOT NULL,
@@ -945,6 +962,7 @@ impl Queue {
         &self,
         entry: QueueEntry,
         delay: Duration,
+        service_wait: Option<Duration>,
         backoff: bool,
         owner: WorkerOwner,
     ) -> Result<()> {
@@ -1016,7 +1034,8 @@ impl Queue {
                         .then_some(progress.required_transfer_bytes),
                     progress.confirmed_upload_bytes,
                     progress.reused_bytes,
-                    clamp_to_expiry(due_at(delay), attempt_deadline),
+                    clamp_to_expiry(due_at(delay), attempt_deadline)
+                        .max(service_wait.map_or(0, due_at)),
                     attempt_deadline,
                     backoff,
                 ],
@@ -1099,6 +1118,7 @@ impl Queue {
         capture_id: &str,
         claimed_state: DeliveryState,
         delay: Duration,
+        service_wait: Option<Duration>,
         owner: WorkerOwner,
     ) -> Result<()> {
         let capture_id = capture_id.to_owned();
@@ -1108,17 +1128,51 @@ impl Queue {
             owner.check()?;
             let updated = tx.execute(
                 "UPDATE sync_deliveries
-                 SET ready_at_ms = CASE WHEN attempt_expires_at_ms > ?3
-                                        THEN min(?2, attempt_expires_at_ms) ELSE ?2 END,
+                 SET ready_at_ms = max(?5, CASE WHEN attempt_expires_at_ms > ?3
+                                        THEN min(?2, attempt_expires_at_ms) ELSE ?2 END),
                      failures = min(failures + 1, 20)
                  WHERE capture_id = ?1 AND state = ?4 AND spool_released = 0",
-                params![capture_id, due_at(delay), now_ms(), claimed_state.as_str()],
+                params![
+                    capture_id,
+                    due_at(delay),
+                    now_ms(),
+                    claimed_state.as_str(),
+                    service_wait.map_or(0, due_at),
+                ],
             )?;
             tx.commit()?;
             if updated != 0 {
                 queue.publish_change();
             }
             Ok(())
+        })
+        .await
+    }
+
+    /// Hold future requests for the saved destination, including new selections.
+    /// The worker can still release bytes after acceptance or cancellation.
+    pub(crate) async fn defer_destination(
+        &self,
+        capture_id: &str,
+        delay: Duration,
+        owner: WorkerOwner,
+    ) -> Result<()> {
+        let capture_id = capture_id.to_owned();
+        self.write(move |transaction| {
+            owner.check()?;
+            transaction.execute(
+                "DELETE FROM sync_destination_retries WHERE ready_at_ms <= ?1",
+                [now_ms()],
+            )?;
+            expect_one(transaction.execute(
+                "INSERT INTO sync_destination_retries
+                     (issuer, resource, account_id, destination_id, ready_at_ms)
+                 SELECT issuer, resource, account_id, destination_id, ?2
+                 FROM sync_deliveries WHERE capture_id = ?1
+                 ON CONFLICT (issuer, resource, account_id, destination_id)
+                 DO UPDATE SET ready_at_ms = max(ready_at_ms, excluded.ready_at_ms)",
+                params![capture_id, due_at(delay)],
+            )?)
         })
         .await
     }
