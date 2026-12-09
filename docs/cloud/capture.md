@@ -59,11 +59,13 @@ stops before saving the result, unseen activity for that source uses the
 earlier time. The queue cannot prove which fingerprint the interrupted read
 saw, so previously unseen activity dated after that time stays unverified.
 
-The worker reopens a source by format and checks the activity, version, and
-owned working directory against the selection. The current export path requires
-an approved working directory. A write-only or repository-only match cannot
-start export until capture can recheck that evidence on its pinned input.
-Source access alone grants no upload consent.
+The worker reopens a source by format and checks its activity and version
+against the selection. A folder route requires an approved working directory.
+Pi can also qualify without an approved working directory when a selected write
+or repository route still matches the saved proof and a surviving approval.
+The worker checks that proof against the reopened transcript and requires the
+same file generation before reservation. Source access alone grants no upload
+consent.
 
 The delivery queue admits up to 64 selections and 1 MiB of encoded data per
 transaction. Each free lane takes its newest ready delivery across workspaces.
