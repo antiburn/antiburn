@@ -184,7 +184,7 @@ async fn pi_history_preserves_verified_grouping_after_worktree_removal_and_expir
             .prefix("pi-history-")
             .tempdir()
             .unwrap();
-        let home = temp.path().canonicalize().unwrap();
+        let home = crate::commands::presentable(temp.path().canonicalize().unwrap());
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -290,7 +290,10 @@ async fn pi_history_preserves_verified_grouping_after_worktree_removal_and_expir
     let row = store.session(&key(observed)).unwrap().unwrap();
     assert_eq!(row.cwd.as_deref(), cwd.to_str());
     assert_eq!(row.recorded_cwd.as_deref(), cwd.to_str());
-    assert_eq!(row.project_root.as_deref(), main.to_str());
+    assert_eq!(
+        row.project_root.as_deref().map(Path::new),
+        Some(main.as_path())
+    );
     assert_eq!(row.updated_at_epoch, Some(boundary));
     assert_eq!(row.activity_source, "event");
     assert_eq!(store.apply_session_retention(now).unwrap().0, 0);
@@ -306,9 +309,9 @@ async fn pi_history_preserves_verified_grouping_after_worktree_removal_and_expir
         ).optional().unwrap()
     };
     let saved_checkout = observe(&store, observed).unwrap();
-    assert_eq!(saved_checkout.0, worktree.to_str().unwrap());
+    assert_eq!(Path::new(&saved_checkout.0), worktree);
     assert!(!saved_checkout.1.is_empty());
-    assert_eq!(saved_checkout.2, main.to_str().unwrap());
+    assert_eq!(Path::new(&saved_checkout.2), main);
     assert_eq!(saved_checkout.3, origin);
     assert!(saved_checkout.4 >= now);
 
@@ -324,7 +327,10 @@ async fn pi_history_preserves_verified_grouping_after_worktree_removal_and_expir
     let appended = store.session(&key(excluded)).unwrap().unwrap();
     assert_eq!(appended.updated_at_epoch, Some(now));
     assert_eq!(appended.recorded_cwd.as_deref(), cwd.to_str());
-    assert_eq!(appended.project_root.as_deref(), main.to_str());
+    assert_eq!(
+        appended.project_root.as_deref().map(Path::new),
+        Some(main.as_path())
+    );
 
     let moved = worktree.with_file_name("moved-worktree");
     git(
@@ -398,10 +404,14 @@ async fn pi_history_preserves_verified_grouping_after_worktree_removal_and_expir
     let rows = repositories::list_session_folders(&store).await.unwrap();
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().any(|row| {
-        row.is_repository && row.repo_root.as_deref() == main.to_str() && row.session_count == 2
+        row.is_repository
+            && row.repo_root.as_deref().map(Path::new) == Some(main.as_path())
+            && row.session_count == 2
     }));
     assert!(rows.iter().any(|row| {
-        !row.is_repository && row.repo_root.as_deref() == cwd.to_str() && row.session_count == 1
+        !row.is_repository
+            && row.repo_root.as_deref().map(Path::new) == Some(cwd.as_path())
+            && row.session_count == 1
     }));
 
     std::fs::create_dir_all(&cwd).unwrap();
