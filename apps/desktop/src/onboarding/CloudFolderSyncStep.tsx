@@ -1667,29 +1667,36 @@ export function CloudFolderSyncStep({
           )}
           {pending.kind === "workspace" && (
             <>
-              <p>
-                {pending.folder.name} will use{" "}
-                <strong>{pendingWorkspaceLabel ?? "an unavailable workspace"}</strong>
-                {pending.parent &&
-                  ` and stop inheriting its workspace from ${pending.parent.name}`}
-                .
-              </p>
-              {pending.follows && (
-                <p>
-                  Subfolders that follow {pending.folder.name} will also use{" "}
-                  {pendingWorkspaceLabel ?? "an unavailable workspace"}.
-                </p>
+              {pendingWorkspaceLabel && !pendingWorkspace?.unavailableReason ? (
+                <>
+                  <p>
+                    {pending.folder.name} will use <strong>{pendingWorkspaceLabel}</strong>
+                    {pending.parent &&
+                      ` and stop inheriting its workspace from ${pending.parent.name}`}
+                    .
+                  </p>
+                  {pending.follows && (
+                    <p>
+                      Subfolders that follow {pending.folder.name} will also use{" "}
+                      {pendingWorkspaceLabel}.
+                    </p>
+                  )}
+                </>
+              ) : (
+                <p>This workspace is no longer available. Choose a different workspace.</p>
               )}
               <div className="folder-sync-dialog-actions">
                 {cancelDialog}
-                <button
-                  type="button"
-                  className="onboarding-primary"
-                  disabled={!canConfirmWorkspace}
-                  onClick={() => commitWorkspace(pending.folder, pending.workspaceId)}
-                >
-                  Use {pendingWorkspaceLabel ?? "workspace"}
-                </button>
+                {pendingWorkspaceLabel && !pendingWorkspace?.unavailableReason && (
+                  <button
+                    type="button"
+                    className="onboarding-primary"
+                    disabled={!canConfirmWorkspace}
+                    onClick={() => commitWorkspace(pending.folder, pending.workspaceId)}
+                  >
+                    Use {pendingWorkspaceLabel}
+                  </button>
+                )}
               </div>
             </>
           )}

@@ -729,7 +729,7 @@ it("shows action failures next to their retry controls and clears them on retry"
 
   const resolve = await screen.findByRole("button", { name: "Resolve access for Documents" })
   await waitFor(() =>
-    expect(resolve).toHaveAccessibleDescription(/could not resolve folder access/i),
+    expect(resolve).toHaveAccessibleDescription(/could not check folder access/i),
   )
   expect(screen.getByRole("alert")).toBeVisible()
   expect(resolve).toHaveFocus()
