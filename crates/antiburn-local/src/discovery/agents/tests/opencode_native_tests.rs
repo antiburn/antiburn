@@ -692,7 +692,7 @@ fn migration_copies_across_roots() -> (tempfile::TempDir, tempfile::TempDir, Con
 }
 
 #[tokio::test]
-async fn native_v2_precedence_does_not_depend_on_the_activity_cutoff_or_prior_scans() {
+async fn native_store_does_not_promote_a_recent_v1_row_to_another_stores_v2_row() {
     let (legacy, current, _connection) = migration_copies_across_roots();
     let roots = vec![legacy.path().to_path_buf(), current.path().to_path_buf()];
     for _ in 0..2 {
@@ -700,10 +700,10 @@ async fn native_v2_precedence_does_not_depend_on_the_activity_cutoff_or_prior_sc
         assert_eq!(logs.len(), 1);
         assert!(matches!(
             &logs[0].source,
-            SessionSource::ProviderDb { db_path, session_id, source_format: Some(SourceFormat::OpenCodeSqliteV2), .. }
-                if db_path == &current.path().join("opencode.db") && session_id == "ses_selected"
+            SessionSource::ProviderDb { db_path, session_id, source_format: Some(SourceFormat::OpenCodeSqliteV1), .. }
+                if db_path == &legacy.path().join("opencode.db") && session_id == "ses_selected"
         ));
-        assert_eq!(logs[0].updated_at, Some(1_700_000_000));
+        assert_eq!(logs[0].updated_at, Some(1_800_000_000));
     }
     let (sender, mut receiver) = tokio::sync::mpsc::channel(4);
     discover_recent_batches_in(&roots, AgentKind::OpenCode, 1_800_000_010, 60, 64, sender).await;
@@ -715,14 +715,14 @@ async fn native_v2_precedence_does_not_depend_on_the_activity_cutoff_or_prior_sc
     assert!(matches!(
         &logs[0].source,
         SessionSource::ProviderDb {
-            source_format: Some(SourceFormat::OpenCodeSqliteV2),
+            source_format: Some(SourceFormat::OpenCodeSqliteV1),
             ..
         }
     ));
 }
 
 #[tokio::test]
-async fn native_v2_precedence_survives_the_recent_session_limit() {
+async fn native_v2_pages_keep_recent_sessions_beyond_the_legacy_vector_limit() {
     let (legacy, current, connection) = migration_copies_across_roots();
     connection.execute_batch(
         "UPDATE session_v2 SET time_created = 1800000000000, time_updated = 1800000000000;
@@ -731,21 +731,26 @@ async fn native_v2_precedence_survives_the_recent_session_limit() {
          ) INSERT INTO session_v2 (id,project_id,slug,directory,version,time_created,time_updated)
             SELECT 'ses_newer_' || n,'global','newer','/exact','2.0.32',1800000001000,1800000001000 FROM numbers;",
     ).unwrap();
-    let logs = discover_recent_in(
-        &[legacy.path().to_path_buf(), current.path().to_path_buf()],
-        1_800_000_010,
-        60,
-    )
-    .await;
-    let selected: Vec<_> = logs.iter().filter(|log| matches!(&log.source, SessionSource::ProviderDb { session_id, .. } if session_id == "ses_selected")).collect();
-    assert_eq!(selected.len(), 1);
-    assert!(
-        matches!(&selected[0].source, SessionSource::ProviderDb { db_path, source_format: Some(SourceFormat::OpenCodeSqliteV2), .. } if db_path == &current.path().join("opencode.db"))
+    let roots = [legacy.path().to_path_buf(), current.path().to_path_buf()];
+    let (sender, mut receiver) = tokio::sync::mpsc::channel::<crate::discovery::DiscoveryBatch>(2);
+    let logs = async {
+        let mut logs = Vec::new();
+        while let Some(batch) = receiver.recv().await {
+            logs.extend(batch.candidates);
+        }
+        logs
+    };
+    let (_, logs) = tokio::join!(
+        discover_recent_batches_in(&roots, AgentKind::OpenCode, 1_800_000_010, 60, 64, sender),
+        logs,
     );
+    assert_eq!(logs.len(), 1002);
+    let selected: Vec<_> = logs.iter().filter(|log| matches!(&log.source, SessionSource::ProviderDb { session_id, .. } if session_id == "ses_selected")).collect();
+    assert_eq!(selected.len(), 2);
 }
 
 #[tokio::test]
-async fn native_promoted_v2_root_keeps_activity_from_its_exact_child_cluster() {
+async fn native_v2_root_keeps_activity_from_its_exact_child_cluster() {
     let (legacy, current, connection) = migration_copies_across_roots();
     connection.execute_batch(
         "INSERT INTO session_v2 (id,project_id,parent_id,slug,directory,version,time_created,time_updated)
@@ -753,16 +758,16 @@ async fn native_promoted_v2_root_keeps_activity_from_its_exact_child_cluster() {
     ).unwrap();
     let roots = vec![legacy.path().to_path_buf(), current.path().to_path_buf()];
     let logs = discover_recent_in(&roots, 1_800_000_010, 60).await;
-    assert_eq!(logs.len(), 1);
-    assert_eq!(logs[0].updated_at, Some(1_800_000_005));
+    assert_eq!(logs.len(), 2);
+    assert!(logs.iter().any(|log| log.updated_at == Some(1_800_000_005)));
     let (sender, mut receiver) = tokio::sync::mpsc::channel(4);
     discover_recent_batches_in(&roots, AgentKind::OpenCode, 1_800_000_010, 60, 64, sender).await;
     let mut logs = Vec::new();
     while let Some(batch) = receiver.recv().await {
         logs.extend(batch.candidates);
     }
-    assert_eq!(logs.len(), 1);
-    assert_eq!(logs[0].updated_at, Some(1_800_000_005));
+    assert_eq!(logs.len(), 2);
+    assert!(logs.iter().any(|log| log.updated_at == Some(1_800_000_005)));
 }
 
 #[tokio::test]
@@ -1067,7 +1072,7 @@ fn native_fingerprints_use_one_wal_snapshot_for_v1_and_v2() {
 
 #[tokio::test]
 #[serial]
-async fn native_child_title_uses_its_row_source_after_a_cross_database_root_redirect() {
+async fn native_child_lookup_and_title_keep_the_selected_database() {
     let directory = tempfile::tempdir().unwrap();
     let primary_path = directory.path().join("opencode.db");
     let primary = pinned_mixed_db(&primary_path);
@@ -1075,7 +1080,8 @@ async fn native_child_title_uses_its_row_source_after_a_cross_database_root_redi
         "INSERT INTO session_v2 (id, project_id, slug, directory, title, version, time_created, time_updated)
          VALUES ('ses_parent', 'global', 'parent', '/repo', 'Preferred parent', '2', 1700000000000, 1700000000000);"
     ).unwrap();
-    let channel = pinned_mixed_db(&directory.path().join("opencode-beta.db"));
+    let channel_path = directory.path().join("opencode-beta.db");
+    let channel = pinned_mixed_db(&channel_path);
     channel.execute_batch(
         "INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version, time_created, time_updated)
          VALUES ('ses_parent', 'global', NULL, 'parent', '/repo', 'Other parent', '2', 1800000000000, 1800000000000),
@@ -1088,11 +1094,16 @@ async fn native_child_title_uses_its_row_source_after_a_cross_database_root_redi
                  VALUES ('ses_title_child', 'global', 'child', '/repo', 'Retained V1 child', '1', 1700000000000, 1700000000000);"
             ).unwrap();
         }
+        let (path, root_id, title) = if retained_v1 {
+            (&primary_path, "ses_title_child", "Retained V1 child")
+        } else {
+            (&channel_path, "ses_parent", "Child")
+        };
         run_with_data_dir(directory.path(), || async {
             assert!(
                 matches!(locate_db_session_source("ses_title_child".into()).await,
                 DirectSessionSource::Found(SessionSource::ProviderDb { db_path, session_id, .. })
-                if db_path == primary_path && session_id == "ses_parent")
+                if db_path == *path && session_id == root_id)
             );
             assert_eq!(
                 OpenCodeExplorer
@@ -1100,12 +1111,12 @@ async fn native_child_title_uses_its_row_source_after_a_cross_database_root_redi
                     .await
                     .unwrap()
                     .text,
-                "Child"
+                title
             );
             let titles = OpenCodeExplorer
                 .indexed_session_titles(&["ses_title_child".into(), "ses_parent".into()])
                 .await;
-            assert_eq!(titles["ses_title_child"].text, "Child");
+            assert_eq!(titles["ses_title_child"].text, title);
             assert_eq!(titles["ses_parent"].text, "Preferred parent");
         })
         .await;
@@ -1114,7 +1125,7 @@ async fn native_child_title_uses_its_row_source_after_a_cross_database_root_redi
 
 #[tokio::test]
 #[serial]
-async fn native_v1_precedence_uses_canonical_activity_across_cutoffs_and_both_discovery_paths() {
+async fn native_v1_pages_keep_each_stores_own_activity() {
     let directory = tempfile::tempdir().unwrap();
     let primary_path = directory.path().join("opencode.db");
     let primary = pinned_mixed_db(&primary_path);
@@ -1122,14 +1133,15 @@ async fn native_v1_precedence_uses_canonical_activity_across_cutoffs_and_both_di
         "INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated)
          VALUES ('ses_v1_selected', 'global', 'selected', '/repo', 'Old canonical copy', '1', 1700000000000, 1700000000000);"
     ).unwrap();
-    let channel = pinned_mixed_db(&directory.path().join("opencode-beta.db"));
+    let channel_path = directory.path().join("opencode-beta.db");
+    let channel = pinned_mixed_db(&channel_path);
     channel.execute_batch(
         "INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated)
          VALUES ('ses_v1_selected', 'global', 'selected', '/repo', 'Recent second copy', '1', 1800000000000, 1800000000000);"
     ).unwrap();
     run_with_data_dir(directory.path(), || async {
-        for expected_activity in [1_700_000_000, 1_700_000_000, 1_800_000_005] {
-            if expected_activity == 1_800_000_005 {
+        for recent_primary in [false, true] {
+            if recent_primary {
                 primary.execute_batch("INSERT INTO message VALUES ('msg_v1_activity', 'ses_v1_selected', 1800000005000, 1800000005000, '{}');").unwrap();
                 channel.execute_batch("UPDATE session SET time_updated = 1800000009000 WHERE id = 'ses_v1_selected';").unwrap();
             }
@@ -1139,18 +1151,23 @@ async fn native_v1_precedence_uses_canonical_activity_across_cutoffs_and_both_di
             assert_eq!(OpenCodeExplorer.indexed_session_title("ses_v1_selected").await.unwrap().text, "Old canonical copy");
             let roots = [directory.path().to_path_buf()];
             let logs = discover_recent_in(&roots, 1_800_000_010, 60).await;
-            let selected: Vec<_> = logs.iter().filter(|log| log.source_label() == "opencode:ses_v1_selected").collect();
-            assert_eq!(selected.len(), 1);
-            assert!(matches!(&selected[0].source, SessionSource::ProviderDb { db_path, .. } if db_path == &primary_path));
-            assert_eq!(selected[0].updated_at, Some(expected_activity));
             let (sender, mut receiver) = tokio::sync::mpsc::channel(4);
             discover_recent_batches_in(&roots, AgentKind::OpenCode, 1_800_000_010, 60, 64, sender).await;
             let mut batched = Vec::new();
             while let Some(batch) = receiver.recv().await { batched.extend(batch.candidates); }
-            let selected: Vec<_> = batched.iter().filter(|log| log.source_label() == "opencode:ses_v1_selected").collect();
-            assert_eq!(selected.len(), 1);
-            assert!(matches!(&selected[0].source, SessionSource::ProviderDb { db_path, .. } if db_path == &primary_path));
-            assert_eq!(selected[0].updated_at, Some(expected_activity));
+            for entries in [&logs, &batched] {
+                let selected: BTreeMap<_, _> = entries.iter().filter_map(|log| {
+                    let SessionSource::ProviderDb { db_path, session_id, .. } = &log.source else {
+                        return None;
+                    };
+                    (session_id == "ses_v1_selected").then_some((db_path, log.updated_at.unwrap()))
+                }).collect();
+                assert_eq!(selected.len(), if recent_primary { 2 } else { 1 });
+                assert_eq!(selected[&channel_path], if recent_primary { 1_800_000_009 } else { 1_800_000_000 });
+                if recent_primary {
+                    assert_eq!(selected[&primary_path], 1_800_000_005);
+                }
+            }
         }
     }).await;
 }
