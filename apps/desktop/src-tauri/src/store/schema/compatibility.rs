@@ -75,6 +75,9 @@ pub(in crate::store) fn repair_branch_version(
     connection: &mut Connection,
     current: i64,
 ) -> Result<i64> {
+    if (99..=100).contains(&current) {
+        return repair_local_history_branch(connection, current);
+    }
     if !(81..=91).contains(&current) {
         return Ok(current);
     }
@@ -126,6 +129,45 @@ pub(in crate::store) fn repair_branch_version(
     transaction.commit()?;
     Ok(target)
 }
+
+/// The earlier local-history branch assigned V99 and V100 to its own tables.
+/// Keep those tables and apply only the missing scoped OpenCode migration.
+fn repair_local_history_branch(connection: &mut Connection, current: i64) -> Result<i64> {
+    let transaction = connection.transaction()?;
+    let has_project_root = columns(
+        &transaction,
+        "session project root",
+        &[("session", "project_root")],
+    )?;
+    let has_opencode_keys = objects(
+        &transaction,
+        "scoped OpenCode keys",
+        "table",
+        &["opencode_legacy_database_key"],
+    )?;
+    if !has_project_root || has_opencode_keys {
+        return Ok(current);
+    }
+    let has_excluded_groups = objects(
+        &transaction,
+        "excluded session groups",
+        "table",
+        &["excluded_session_group"],
+    )?;
+    ensure!(
+        has_excluded_groups == (current == 100),
+        "unexpected local history schema at version {current}"
+    );
+    transaction.execute_batch(super::V99)?;
+    let target = current + 1;
+    transaction.pragma_update(None, "user_version", target)?;
+    transaction.commit()?;
+    Ok(target)
+}
+
+#[cfg(test)]
+#[path = "compatibility/local_history_integration_tests.rs"]
+mod local_history_integration_tests;
 
 fn read_profile(connection: &Connection) -> Result<Profile> {
     let quota = objects(
