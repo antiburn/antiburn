@@ -1,7 +1,8 @@
 //! Read a bounded part of an agent store before returning to the caller.
 
 use std::{
-    fs::ReadDir,
+    fs::{Metadata, ReadDir},
+    io::ErrorKind,
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
@@ -23,24 +24,19 @@ pub(super) struct FilePages {
     next_file: Option<SessionLog>,
     min_depth: usize,
     max_depth: usize,
-    cutoff: i64,
+    has_gap: bool,
 }
 
 impl FilePages {
     /// Depth zero includes files directly under each store root.
-    pub(super) fn new(
-        roots: Vec<PathBuf>,
-        min_depth: usize,
-        max_depth: usize,
-        cutoff: i64,
-    ) -> Self {
+    pub(super) fn new(roots: Vec<PathBuf>, min_depth: usize, max_depth: usize) -> Self {
         Self {
             roots: roots.into_iter(),
             directories: Vec::new(),
             next_file: None,
             min_depth,
             max_depth,
-            cutoff,
+            has_gap: false,
         }
     }
 
@@ -49,7 +45,7 @@ impl FilePages {
         agent: AgentKind,
         limit: usize,
         matches: &impl Fn(&Path) -> bool,
-    ) -> DiscoveryBatch {
+    ) -> (DiscoveryBatch, bool) {
         let mut candidates = Vec::new();
         let mut bytes = 0;
         if let Some(candidate) = self.next_file.take() {
@@ -62,14 +58,19 @@ impl FilePages {
             }
             let Some(directory) = self.directories.last_mut() else {
                 let Some(root) = self.roots.next() else {
-                    return DiscoveryBatch {
-                        agent,
-                        candidates,
-                        complete: true,
-                    };
+                    return (
+                        DiscoveryBatch {
+                            agent,
+                            candidates,
+                            complete: !self.has_gap,
+                        },
+                        true,
+                    );
                 };
-                if let Ok(entries) = source_fs::read_dir(root) {
-                    self.directories.push(entries);
+                match source_fs::read_dir(root) {
+                    Ok(entries) => self.directories.push(entries),
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(_) => self.has_gap = true,
                 }
                 continue;
             };
@@ -78,9 +79,11 @@ impl FilePages {
                 continue;
             };
             let Ok(entry) = entry else {
+                self.has_gap = true;
                 continue;
             };
             let Ok(file_type) = entry.file_type() else {
+                self.has_gap = true;
                 continue;
             };
             let path = entry.path();
@@ -88,35 +91,43 @@ impl FilePages {
             if file_type.is_dir() && depth < self.max_depth {
                 if let Ok(entries) = source_fs::read_dir(path) {
                     self.directories.push(entries);
+                } else {
+                    self.has_gap = true;
                 }
                 continue;
             }
             if depth < self.min_depth || !matches(&path) {
                 continue;
             }
-            let Some(epoch) = modified_epoch(&path) else {
+            if !file_type.is_file() {
+                self.has_gap |= file_type.is_symlink();
+                continue;
+            }
+            let Ok(metadata) = source_fs::metadata(&path) else {
+                self.has_gap = true;
                 continue;
             };
-            if epoch >= self.cutoff {
-                let candidate = SessionLog {
-                    agent_type: agent,
-                    source: SessionSource::File(path),
-                    updated_at: Some(epoch),
-                    environment: Default::default(),
-                };
-                bytes += file_path_bytes(&candidate);
-                if bytes > MAX_PAGE_PATH_BYTES && !candidates.is_empty() {
-                    self.next_file = Some(candidate);
-                    break;
-                }
-                candidates.push(candidate);
+            let candidate = SessionLog {
+                agent_type: agent,
+                source: SessionSource::File(path),
+                updated_at: modified_epoch(&metadata),
+                environment: Default::default(),
+            };
+            bytes += file_path_bytes(&candidate);
+            if bytes > MAX_PAGE_PATH_BYTES && !candidates.is_empty() {
+                self.next_file = Some(candidate);
+                break;
             }
+            candidates.push(candidate);
         }
-        DiscoveryBatch {
-            agent,
-            candidates,
-            complete: false,
-        }
+        (
+            DiscoveryBatch {
+                agent,
+                candidates,
+                complete: false,
+            },
+            false,
+        )
     }
 
     /// Read and send one page at a time. Stop if the consumer drops its receiver.
@@ -139,7 +150,7 @@ impl FilePages {
                 let page = self.read(agent, limit, &*matches);
                 (self, page)
             });
-            let (next, page) = match read.await {
+            let (next, (page, done)) = match read.await {
                 Ok(result) => result,
                 Err(error) => {
                     tracing::warn!(%error, "agent file discovery stopped");
@@ -147,11 +158,10 @@ impl FilePages {
                 }
             };
             self = next;
-            let complete = page.complete;
-            if complete || !page.candidates.is_empty() {
+            if done || !page.candidates.is_empty() {
                 output.send(page);
             }
-            if complete {
+            if done {
                 break;
             }
         }
@@ -185,11 +195,7 @@ pub(super) fn is_jsonl(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("jsonl"))
 }
 
-fn modified_epoch(path: &Path) -> Option<i64> {
-    let metadata = source_fs::metadata(path).ok()?;
-    if !metadata.is_file() {
-        return None;
-    }
+fn modified_epoch(metadata: &Metadata) -> Option<i64> {
     let duration = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
     i64::try_from(duration.as_secs()).ok()
 }

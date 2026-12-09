@@ -27,6 +27,27 @@ async fn streams_multiple_stores_and_finds_a_late_insert_on_the_next_walk() {
     assert_eq!(after_insert, expected.into_iter().chain([late]).collect());
 }
 
+#[tokio::test]
+async fn a_failed_root_does_not_hide_readable_files_or_prove_completion() {
+    let temp = tempfile::tempdir().unwrap();
+    let invalid = temp.path().join("invalid-store");
+    fs::write(&invalid, "").unwrap();
+    let missing = temp.path().join("missing-store");
+    let store = temp.path().join("store");
+    fs::create_dir_all(store.join("project")).unwrap();
+    let path = store.join("project/old.jsonl");
+    fs::write(&path, "").unwrap();
+    crate::discovery::set_file_mtime(&path, 1);
+
+    let mut rx = open_walk(&[invalid, missing, store]);
+    let mut found = Vec::new();
+    while let Some(batch) = rx.recv().await {
+        assert!(!batch.complete);
+        found.extend(paths(batch));
+    }
+    assert_eq!(found, vec![path]);
+}
+
 fn paths(batch: DiscoveryBatch) -> impl Iterator<Item = PathBuf> {
     batch.candidates.into_iter().map(|log| match log.source {
         SessionSource::File(path) => path,
@@ -36,7 +57,7 @@ fn paths(batch: DiscoveryBatch) -> impl Iterator<Item = PathBuf> {
 
 fn open_walk(stores: &[PathBuf]) -> mpsc::Receiver<DiscoveryBatch> {
     let (tx, rx) = mpsc::channel(1);
-    tokio::spawn(FilePages::new(stores.to_vec(), 1, 1, 0).send(AgentKind::Pi, 1, is_jsonl, tx));
+    tokio::spawn(FilePages::new(stores.to_vec(), 1, 1).send(AgentKind::Pi, 1, is_jsonl, tx));
     rx
 }
 

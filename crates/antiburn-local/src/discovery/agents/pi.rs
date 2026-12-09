@@ -26,28 +26,26 @@ pub struct PiExplorer;
 
 #[async_trait]
 impl AgentExplorer for PiExplorer {
-    async fn discover_recent(&self, now: i64, since_secs: i64) -> Vec<SessionLog> {
-        session_pages(now, since_secs)
-            .collect(AgentKind::Pi, is_jsonl)
-            .await
+    async fn discover_recent(&self, _now: i64, _since_secs: i64) -> Vec<SessionLog> {
+        session_pages().collect(AgentKind::Pi, is_jsonl).await
     }
 
     async fn discover_recent_batches(
         &self,
         agent: AgentKind,
-        now: i64,
-        since_secs: i64,
+        _now: i64,
+        _since_secs: i64,
         batch_size: usize,
         sender: mpsc::Sender<DiscoveryBatch>,
     ) {
-        session_pages(now, since_secs)
+        session_pages()
             .send(agent, batch_size, is_jsonl, sender)
             .await;
     }
 
     /// Find the newest file with the exact native ID across the Pi stores.
     async fn direct_session_source(&self, session_id: &str) -> DirectSessionSource {
-        find_session_source(session_pages(0, 0), session_id).await
+        find_session_source(session_pages(), session_id).await
     }
 
     /// Owns the Pi agent sessions tree at `~/.pi/agent/sessions/**`. Single
@@ -135,9 +133,9 @@ pub(crate) fn sample_log_path(home: &Path) -> PathBuf {
         .join("2026-05-26T01-02-03-000Z_019e61cd-aaaa-bbbb-cccc-dddddddddddd.jsonl")
 }
 
-fn session_pages(now: i64, since_secs: i64) -> FilePages {
+fn session_pages() -> FilePages {
     let roots = home_dir().map_or_else(Vec::new, |home| session_roots(&home));
-    FilePages::new(roots, 1, 1, now.saturating_sub(since_secs))
+    FilePages::new(roots, 1, 1)
 }
 
 fn session_roots(home: &Path) -> Vec<PathBuf> {

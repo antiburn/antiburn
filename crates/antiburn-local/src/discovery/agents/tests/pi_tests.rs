@@ -9,7 +9,7 @@ fn pi_sessions_dir(home: &Path) -> PathBuf {
 }
 
 async fn find_session_file_by_id(roots: &[PathBuf], id: &str) -> Option<PathBuf> {
-    match find_session_source(FilePages::new(roots.to_vec(), 1, 1, 0), id).await {
+    match find_session_source(FilePages::new(roots.to_vec(), 1, 1), id).await {
         DirectSessionSource::Found(SessionSource::File(path)) => Some(path),
         DirectSessionSource::Missing => None,
         _ => panic!("expected a Pi file or a missing source"),
