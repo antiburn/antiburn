@@ -341,6 +341,32 @@ fn source_authority_refusal_keeps_the_reservation_without_spooling_content() {
 }
 
 #[test]
+fn export_claim_rejects_staged_preparation_before_source_access() {
+    let mut fixture = Fixture::new(None);
+    let record = fixture.record();
+    fixture.transport.exact_request_record = Some(record.clone());
+    fixture.transport.deny_authority_at = Some(record.clone());
+    assert!(matches!(
+        fixture.capture(),
+        Err(Error::Transport(TransportError::Unauthorized))
+    ));
+    let chunk = record.with_file_name("chunk-transcript-00000.gz");
+    fs::write(&chunk, b"staged").unwrap();
+    fs::set_permissions(&chunk, fs::Permissions::from_mode(0o600)).unwrap();
+    drop(fixture.spool);
+
+    let spool = ConcurrentSpool::new(Spool::open(&fixture.path, Limits::default()).unwrap());
+    let mut export = spool.claim_export(fixture.identity.clone()).unwrap();
+    assert!(matches!(export.entry(), Err(Error::InterruptedCapture)));
+    drop(export);
+    let mut recovery = spool.claim_saved(fixture.identity).unwrap();
+    let entry = recovery.entry().unwrap().unwrap();
+    assert_eq!(entry.state, CaptureState::Preparing);
+    assert_eq!(entry.reservation_id.as_deref(), Some("reservation"));
+    assert_eq!(fs::read(chunk).unwrap(), b"staged");
+}
+
+#[test]
 fn expiry_preserves_a_staged_preparation_record_during_a_sweep_and_at_restart() {
     for startup in [false, true] {
         let mut fixture = Fixture::new(None);
