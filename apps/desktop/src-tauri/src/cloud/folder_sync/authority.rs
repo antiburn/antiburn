@@ -1,6 +1,6 @@
 //! Provide current device authority to the standalone capture worker.
 
-use super::super::{Controller, engine::SharedEngine};
+use super::super::{Controller, engine::SharedEngine, folder_catalog::verify_delivery_folders};
 use antiburn_cloud_capture::{CaptureSourceKind, TransportError};
 use antiburn_cloud_sync::{
     policy::{PolicyOwner, PolicyStore},
@@ -70,6 +70,11 @@ impl Authority for DesktopAuthority {
                     controller.account_generation.load(Ordering::Acquire) == generation
                         && (reconcile || upload_allowed(&app, &delivery).unwrap_or(false))
                 };
+                let mut engine = SharedEngine::new(&controller.engine, generation);
+                let bearer = match engine.capture_token(&delivery, &current) {
+                    Ok(bearer) => bearer,
+                    Err(error) => return Ok(Err(error)),
+                };
                 if !reconcile {
                     match source_allowed(&app, &delivery) {
                         Ok(true) => {}
@@ -77,8 +82,7 @@ impl Authority for DesktopAuthority {
                         Err(error) => return Ok(Err(error)),
                     }
                 }
-                let mut engine = SharedEngine::new(&controller.engine, generation);
-                Ok(engine.capture_token(&delivery, &current))
+                Ok(Ok(bearer))
             })
             .await
             .map_err(|_| TransportError::Offline)??;
@@ -144,10 +148,15 @@ fn source_allowed(app: &AppHandle, delivery: &Delivery) -> Result<bool, Transpor
             let ignored = Path::new(ignored);
             path.starts_with(ignored)
                 || delivery
-                    .approved_folders
+                    .folder_proofs
                     .iter()
-                    .any(|folder| folder.starts_with(ignored))
+                    .any(|folder| folder.path.starts_with(ignored))
+                || delivery
+                    .pi_origin_cwd
+                    .as_ref()
+                    .is_some_and(|cwd| cwd.starts_with(ignored))
         })
+        || !verify_delivery_folders(delivery, &local.granted_dirs)
     {
         return Ok(false);
     }
