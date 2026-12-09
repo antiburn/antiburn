@@ -46,24 +46,28 @@ upload transport; the desktop host owns that integration.
 
 [`antiburn-cloud-sync`](../../crates/antiburn-cloud-sync) runs approved deliveries
 with SQLite, the capture spool, and Tokio HTTP. It also requires the explicit
-`cloud` feature. It can run without Tauri or a local session index. Desktop still
-uses its existing worker.
+`cloud` feature. Cloud-enabled Desktop uses this worker on macOS and Linux.
+The worker can run without Tauri or a local session index. The Desktop folder
+editor supplies the current [folder policy](desktop-contract.md#destination-and-content-consent)
+and binds each approval to exact provider source scopes in the verified inventory.
 
 The host submits exact source locators, owned activity in Unix milliseconds,
 and verified route evidence. The queue commits each source page with its cursor
 and first-read activity times. It resolves the page against the current dated
-approvals. A new approval can select saved observations without a new store walk.
-The queue keeps one delivery per owned activity and destination.
+approvals. Each new approval can select verified activity at or after 30 days
+before its approval time, including activity on that boundary. It can select
+saved observations without another store walk. The queue keeps one delivery
+per owned activity and destination.
 Before a source read, the queue saves when the read can start. If the process
 stops before saving the result, unseen activity for that source uses the
 earlier time. The queue cannot prove which fingerprint the interrupted read
 saw, so previously unseen activity dated after that time stays unverified.
 
-The worker reopens a source by format and checks the activity, version, and
-owned working directory against the selection. The current export path requires
-an approved working directory. A write-only or repository-only match cannot
-start export until capture can recheck that evidence on its pinned input.
-Source access alone grants no upload consent.
+The worker reopens the source in its original format and checks the exact
+identity, version, and activity. It checks the route that can admit that
+version. Claude Code, Codex, OpenCode V2, and Cursor need proved source-owned
+working-directory (CWD) evidence. Pi can use an owned CWD or the pinned routing
+evidence below. Source access alone grants no upload consent.
 
 The delivery queue admits up to 64 selections and 1 MiB of encoded data per
 transaction. Each free lane takes its newest ready delivery across workspaces.
@@ -95,15 +99,49 @@ ID to reconcile that capture. If revocation happens before the plan reply is
 saved, it retains the bytes. The public routes do not provide a read-only plan
 lookup without the plan ID.
 
-The Unix loopback tests cover eight receipts: Claude Code root and child, Codex,
-Pi, OpenCode V2, Cursor CLI, Cursor IDE inline composer, and Cursor Desktop
-chunked composer. The two Cursor composer cases use separate workspace and global
-stores with the same `CursorIdeComposer` format. Synthetic cases establish the
-supported layouts; they do not verify installed application stores or service access.
+The macOS and Linux loopback suite checks a separate integrity receipt for each
+of eight cases: Claude Code root, Claude Code child, Codex, Pi, OpenCode V2,
+Cursor CLI, Cursor IDE inline composer, and Cursor Desktop chunked composer.
+The two Cursor composer cases use separate workspace and global stores with
+the same `CursorIdeComposer` format. These synthetic cases do not verify
+installed application stores, hosted receipts, or receipts from packaged
+Desktop builds. Windows has a capture-library cross-check only. Desktop
+sync on Windows needs native receipt and filesystem access tests before
+enablement.
 
 ```sh
 cargo nextest run --manifest-path crates/antiburn-cloud-sync/Cargo.toml --locked --features cloud
 ```
+
+### Pinned Pi routing
+
+The worker can match a supported Pi V3 journal to an approved repository even
+when the old checkout is gone. It requires a linear chain of unique entries
+and the exact result for an earlier call in the same call batch. See the
+[Pi source contract](pi.md#recorded-routing-evidence) for the pinned tool
+shapes. The worker accepts these repository routes:
+
+- Observed origin requires a successful `bash` call for exactly
+  `git remote -v` and complete output with one fetch URL for `origin`.
+- A repository fetch requires a successful `git fetch <url>` with an explicit
+  supported endpoint. The URL identifies the requested repository.
+- A GitHub pull request requires the exact command
+  `gh pr view https://github.com/OWNER/REPO/pull/NUMBER --json url` and a
+  successful result with a single `url` field that exactly matches the URL in
+  the command. The repository in that URL must match an approved repository.
+  Text links and a pull request number alone do not qualify.
+
+The worker binds the evidence to the exact call entry ID, tool call ID, result
+entry ID, and pinned file generation. It compares the saved URL with the
+result of a fresh read before export. A fetch target or a pull request URL
+does not establish the checkout's origin.
+
+The library can extract a built-in `write` or `edit` target when the bound
+result gives its exact success message. A relative target uses the header's
+recorded CWD. This gives a lexical path but cannot prove which directory the
+write reached at the time. A present-day access check cannot supply that
+proof. The worker withholds write-only uploads until the provider can prove
+historical directory identity.
 
 ## Source ownership and capture
 
@@ -156,9 +194,10 @@ content, reads companions or external files, or grants ongoing upload consent.
 Full capture still requires reservation first. The host must separately obtain
 and enforce current account-bound full-content upload consent.
 
-Deleted recorded CWDs do not match a selected tree. Another existing owned CWD
-can still admit the session. Missing approved roots, aliases, and permission
-failures remain errors rather than implicit permission.
+Deleted recorded CWDs do not match `ProjectSelection`. Another existing owned
+CWD can still admit the session. Missing approved roots, aliases, and permission
+failures do not grant permission. The worker's separately proved
+[Pi routes](#pinned-pi-routing) do not change this CWD matching rule.
 
 Claude reads through the admitted directory handle and keeps at most one
 `PROJECT_RECORD_BYTES` (8 MiB) record and 256 distinct CWD paths of at most
@@ -210,14 +249,15 @@ for discovery and grouping.
 The host binds folder choices to the current account, destination, and explicit
 full-content consent. Empty selections permit nothing.
 
-Capture rechecks the frozen approved root policy after reservation. OpenCode
-checks the same snapshot used for payload export. Claude checks the full stream
+For CWD-based admission, capture rechecks the approved root policy after
+reservation. OpenCode checks the same snapshot used for payload export.
+Claude checks the full stream
 as it captures. Codex and Pi recheck the first header in the pinned file before
 spooling its bytes. CWD changes remain valid when any proved owned CWD still matches
 the approved trees. If none matches, or the full check is incomplete, capture
 cannot publish uploadable bytes. Preserve the source and inspect it locally;
 do not weaken folder permission or clip the transcript to retry.
-Sources without proved owned CWDs remain unavailable for folder-selected capture.
+`ProjectSelection` cannot admit a source without a proved owned CWD.
 
 A matched session uploads in full under the existing source contract. Folder
 selection does not remove messages, tool results, or file text that names paths
@@ -275,8 +315,8 @@ final record. Capture does not repair or clip them.
 [`reopen_codex`](codex.md) admits an explicitly authorized rollout path with an
 expected native session ID. The bounded first `session_meta` header must prove
 that ID. Later copied headers retain their bytes but do not supply authority.
-The library exports the exact rollout with separate capture metadata. It does
-not discover rollouts for the desktop host or enable Codex uploads in the app.
+The library exports the exact rollout with separate capture metadata. The
+Desktop host finds candidate rollouts and checks current source access.
 
 ### Pi session files
 
@@ -316,20 +356,15 @@ real-value bits, text bytes, and blob bytes with bounded fragments. Base64 and
 envelope overhead count toward the expanded source bound. The connection closes
 before capture returns.
 
-For OpenCode and Cursor IDE, Desktop calls `Candidate::measure_sqlite_export`
-under current full-content and folder consent. It counts the framed bytes while
-hashing the selected rows. If the database or its WAL changes before admission,
-or Desktop reopens a saved selection, Desktop measures again. The spool uses
-the selected export size plus `METADATA_BYTES` for the reservation, capped at the
-capture limit. Desktop saves the current observation before it saves the first
-reservation request. A retry must match the saved observation. After
-reservation, the snapshot must pass the folder checks and match the measured
-digest. The snapshot and metadata must fit the reservation.
-A failed check leaves no uploadable manifest. A retry sends the original saved
-request. If the size check fails and only a confirmed reservation remains,
-Desktop requests cancellation before it releases the local queue entry.
-Other sessions can keep using the available space. Desktop delays another
-attempt at the same source version and size limit.
+For OpenCode and Cursor composer, `Candidate::capture_version` measures
+the admitted export with `Candidate::measure_sqlite_export`. It counts
+framed bytes while hashing the selected rows. The worker measures again
+when it reopens a saved selection and checks the saved version. The spool
+uses the measured size plus `METADATA_BYTES` for the reservation, capped at
+the capture limit. After reservation, the export snapshot must pass the
+folder checks and match the measured digest. The export and metadata must
+fit the reservation. Failure leaves no uploadable manifest. Recovery uses
+the original saved request.
 
 Library callers that do not measure an export use the configured source
 limit plus `METADATA_BYTES`, also capped at the capture limit. This needs no payload read before
@@ -598,8 +633,9 @@ Unix spool directories use mode `0700`; files use `0600`, belong to the effectiv
 user, and have one hard link. The queue rejects shared modes and symlinks.
 Operations stay relative to admitted directory handles, including iteration,
 creation, record replacement, and deletion. An exclusive lock admits one
-executor across processes. Other platforms return `UnsupportedPlatform`;
-Windows compilation does not establish Windows capture support.
+executor across processes. The Windows library code requires a fixed local
+drive and protected current-user access. The Windows cross-check does not
+establish runtime capture or Desktop sync support.
 
 Chunks and queue records are synced before publication. Record updates use
 write, file sync, atomic rename, and directory sync. Before reserve, the spool
@@ -613,8 +649,8 @@ other file keeps the marker and its bytes in place. Fully saved captures become
 Standalone library defaults are 512 MiB per transcript or expanded native-row stream,
 64 KiB per companion and generated metadata stream, 1 GiB expanded capture
 size, 512 queue entries, and 2 GiB of spool bytes. A record cannot exceed 512 KiB.
-Desktop uses the [service's advertised whole-capture limit](desktop-contract.md#capture-limits)
-instead of the 512 MiB source default. Claude, Codex, and Pi capture read
+Desktop also applies the [service's advertised whole-capture limit](desktop-contract.md#capture-limits).
+Claude, Codex, and Pi capture read
 pinned transcripts in 64 KiB blocks. Cursor CLI checks one JSONL record of at
 most 8 MiB at a time. Desktop preserves those bytes without building a canonical
 CSV or JSONL copy.
@@ -708,13 +744,11 @@ can use status without these headers until it saves an attempt ID. After that,
 Desktop retries a status reply that lacks matching headers. It keeps its saved
 receipts and bytes. Additional response JSON fields do not change these rules.
 
-Cloud sets a 24-hour deadline for each attempt. Desktop uses the service time
-and does not extend it on activity. `Spool::open` checks expired attempts.
-The host also calls `retire_expired_attempts` on wake and during regular work
-while Settings is closed, including while offline or paused. Expiry clears
-provisional receipts and sets `attempt_retired`. The host excludes that attempt
-from its active transfer limit. Its record and chunks still count toward local
-spool capacity. The reservation, manifest, plan, and finalization intent remain.
+Cloud sets a 24-hour deadline for each attempt. The worker uses the service
+deadline and does not extend it on activity. `Spool::open` checks expired
+attempts. Expiry clears provisional receipts and sets `attempt_retired`.
+The record and chunks still count toward local spool capacity. The
+reservation, manifest, plan, and finalization intent remain.
 If a status reply arrives after expiry, only matching integrity acceptance can
 restore credit for that attempt. On reconnect, Desktop checks status. If
 finalization may have reached Cloud and status conflicts, Desktop replays the
@@ -732,10 +766,12 @@ requires `status_url` to match
 for the saved capture and plan. Desktop builds the polling request from its
 saved values on the configured origin. It does not follow a URL from the response.
 
-To recover an empty reserved preparation, Desktop sends its saved `reservation_id`
-with `manifest_sha256` and `plan_id` set to `null`. Only HTTP 204 confirms
-cancellation. The same request can repeat after a lost reply. A mismatch or an
-already accepted capture does not authorize Desktop to release the local entry.
+Cancellation sends the saved `reservation_id`, `manifest_sha256`, and
+`plan_id`. When there is no registered plan and the worker can prove the
+manifest request did not start, the last two fields are `null`.
+Only HTTP 204 confirms cancellation. The same request can repeat after a
+lost reply. A mismatch or an already accepted capture does not authorize
+release of the local entry.
 
 ### Caller and transport ownership
 
@@ -776,11 +812,11 @@ may leave no entry. A published `preparing` entry normally requires explicit
 cancellation, then a new ID to capture a later source generation. Do not replace a
 queued capture when the source or metadata changes.
 
-For Desktop retry, `Spool::is_empty_preparation` requires only `record.json` and
+For library retry, `Spool::is_empty_preparation` requires only `record.json` and
 no saved manifest, plan, status, or completion. Staged chunks prevent this
 recovery. A published preparation with `record.next` stays isolated, even at
 expiry. The spool keeps both records. It also rejects duplicate fields in a
-saved reservation. Desktop saves its recovery decision before it acts.
+saved reservation. The caller saves its recovery decision before it acts.
 For a reserved entry it must save service confirmation before
 `Spool::cancel_empty_preparation` can release the local entry.
 
@@ -829,8 +865,8 @@ terminal state and acknowledgment.
 
 ## Synthetic fixtures and checks
 
-The [six-provider fixtures](../../fixtures/cloud/six-routes/README.md) exercise
-folder-selected capture through the spool and the Desktop scheduler. Rebuild
+The [six-format fixtures](../../fixtures/cloud/six-routes/README.md) exercise
+folder-selected capture through the spool and the standalone worker. Rebuild
 the native sources in a temporary directory. The Cursor CLI fixture covers a
 prompt, a reply, and an idle record. It does not establish a producer version
 or how that CLI records tools.
@@ -861,8 +897,8 @@ cargo nextest run --manifest-path crates/antiburn-cloud-capture/Cargo.toml --fea
 CI selects this workspace for capture source and synthetic package changes. It
 checks the default library separately and enables `cloud` for Clippy and Nextest.
 The non-UTF-8 filesystem cases run on Linux, which permits those filenames.
-Windows builds do not establish desktop capture support. None of these checks
-enables Cloud in desktop builds or releases.
+The Windows capture-library cross-check does not establish Desktop capture
+support. None of these checks enables Cloud in standard Desktop builds.
 
 The explicit reference writer reads only these two synthetic packages:
 
