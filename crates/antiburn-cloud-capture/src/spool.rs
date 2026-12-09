@@ -28,7 +28,7 @@ const MAX_DIRECTORY_FILES: usize = 132;
 const LEGACY_CODEX_EXCLUSIONS: &str = ".codex-excluded";
 
 fn lock_state<T>(state: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
-    state.lock().map_err(|_| Error::Busy)
+    state.lock().map_err(|_| Error::CorruptSpool)
 }
 
 /// Match the job's observation to the same descriptors used for capture.
@@ -129,8 +129,8 @@ impl Spool {
     /// A retired attempt keeps its capture ID, reservation, manifest, plan,
     /// finalization intent, and every chunk. Only matching integrity acceptance
     /// or receipts for a replacement attempt can restore transfer credit.
-    pub fn retire_expired_attempts(&mut self, now: SystemTime) -> Result<()> {
-        if lock_state(&self.next_attempt_deadline)?.is_none_or(|at| at > now) {
+    pub fn retire_expired_attempts(&self, now: SystemTime) -> Result<()> {
+        if !self.attempt_retirement_due(now)? {
             return Ok(());
         }
         let entries = self.entries_at(now)?;
@@ -152,6 +152,10 @@ impl Spool {
             }
         }
         Ok(())
+    }
+
+    fn attempt_retirement_due(&self, now: SystemTime) -> Result<bool> {
+        Ok(lock_state(&self.next_attempt_deadline)?.is_some_and(|at| at <= now))
     }
 
     /// The host must obtain consent and bind this source to the destination
