@@ -233,8 +233,14 @@ export class CloudSession {
     const binding = cloudFolderSyncBinding(this.snapshot.cloud)
     const sameGrant = binding !== null && matchesGrant(value, binding)
     if (!sameGrant) this.workspaceRead?.abort()
-    if (sameGrant && this.snapshot.screen === "complete")
-      value = { ...value, draft: { screen: "complete" } }
+    const previousScreen = this.snapshot.screen
+    // A failed setup read returns the default draft even when the grant stays verified.
+    if (
+      sameGrant &&
+      (previousScreen === "complete" ||
+        (previousScreen === "folders" && value.setupError && value.draft.screen === "handoff"))
+    )
+      value = { ...value, draft: { screen: previousScreen } }
     const screen =
       value.status !== "signed_in" || !value.identity
         ? "handoff"

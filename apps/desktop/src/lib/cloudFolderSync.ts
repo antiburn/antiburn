@@ -25,8 +25,24 @@ export function cloudFolderSyncBinding(cloud: CloudSnapshot): CloudFolderSyncBin
 export const folderSyncUploadScope =
   "Syncs full sessions from your chosen folders and matching Git checkouts, starting with the last 30 days."
 
+/** Reasons the queue cannot give an exact upload total. */
+export type CloudSyncCoverageGap =
+  | "SourceAccess"
+  | "WorkspaceAccess"
+  | "UnknownActivity"
+  | "IncompleteEvidence"
+  | "UnsupportedSource"
+  | "StorageUnavailable"
+
+/** Counts and coverage captured when the requested check ends. */
+type CloudSyncCheckResult = {
+  coveragePending: boolean
+  coverageGaps: readonly CloudSyncCoverageGap[]
+  uploadsLeft: number
+}
+
 /** Queue work and worker activity for the current grant and saved revision. */
-export type CloudFolderSyncStatus = {
+export type CloudFolderSyncStatus = CloudSyncCheckResult & {
   sequence: number
   savedRevision: number
   hasApprovals: boolean
@@ -44,9 +60,9 @@ export type CloudFolderSyncStatus = {
     acceptedAt: number
     startedAt: number | null
     finishedAt: number | null
+    result: CloudSyncCheckResult | null
   } | null
   sessionsLeft: number
-  uploadsLeft: number
   awaitingConfirmation: number
   retrying: number
   bytesLeft: number | null

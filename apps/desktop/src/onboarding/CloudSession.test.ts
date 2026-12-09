@@ -240,6 +240,30 @@ it("keeps a newer sign-out when an older folder navigation finishes", async () =
   stop()
 })
 
+it.each([
+  { status: "signed_out", identity: null },
+  { status: "reauth_required", identity: null },
+  { status: "signed_in", grantId: "replacement" },
+] satisfies Partial<CloudSnapshot>[])(
+  "does not keep the folder route for an account change: %j",
+  async (change) => {
+    const { port, emit } = fixture(signedIn)
+    const session = new CloudSession(port)
+    const stop = session.subscribe(vi.fn())
+    await settle()
+    emit({
+      ...signedIn,
+      ...change,
+      setupError: "Could not read Cloud setup.",
+      draft: { screen: "handoff" },
+    })
+    expect(session.getSnapshot().screen).toBe(
+      change.status === "signed_in" ? "identity" : "handoff",
+    )
+    stop()
+  },
+)
+
 it("keeps side-effect cancellation out of action analytics and upload consent", async () => {
   const { port } = fixture({ ...emptyCloudSnapshot, status: "waiting" })
   const session = new CloudSession(port)

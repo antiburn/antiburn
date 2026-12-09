@@ -63,6 +63,8 @@ function fixture() {
     workerReady: true,
     deviceAccess: true,
     coverageComplete: false,
+    coveragePending: false,
+    coverageGaps: [],
     discovering: false,
     uploading: false,
     preparing: false,
@@ -365,14 +367,15 @@ it("saves a Settings change only on confirmation and publishes one durable statu
     uploadsLeft: 0,
     awaitingConfirmation: 0,
     coverageComplete: false,
+    coverageGaps: ["SourceAccess"],
     lastCheckedAt: 1,
   })
   expect(
-    await screen.findByText("Could not check all sessions for upload.", {
+    await screen.findByText("No uploads ready. Retrying soon.", {
       selector: "span:not(.sr-only)",
     }),
   ).toBeVisible()
-  publishStatus({ coverageComplete: true })
+  publishStatus({ coverageComplete: true, coverageGaps: [] })
   expect(
     await screen.findByText("Up to date", { selector: "span:not(.sr-only)" }),
   ).toBeVisible()
@@ -384,6 +387,38 @@ it("saves a Settings change only on confirmation and publishes one durable statu
     within(await screen.findByRole("dialog")).getByRole("button", { name: "Cancel" }),
   )
   expect(folderSync.save).toHaveBeenCalledTimes(2)
+})
+
+it("shows the result of Sync now while the queue continues in the background", async () => {
+  const { port, folderSync, publishStatus } = fixture()
+  publishStatus({ hasApprovals: true, coverageGaps: ["SourceAccess"] })
+  render(<SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />)
+  const sync = await screen.findByRole("button", { name: "Sync now" })
+  fireEvent.click(sync)
+  expect(folderSync.syncNow).toHaveBeenCalledExactlyOnceWith(binding, 0)
+  expect(
+    await screen.findByText("Sync requested", { selector: "span:not(.sr-only)" }),
+  ).toBeVisible()
+  publishStatus({
+    uploadsLeft: 1,
+    sessionsLeft: 1,
+    retrying: 1,
+    check: {
+      id: 1,
+      phase: "finished",
+      acceptedAt: 1,
+      startedAt: 2,
+      finishedAt: 3,
+      result: { coverageGaps: ["SourceAccess"], coveragePending: false, uploadsLeft: 1 },
+    },
+  })
+  expect(await screen.findByText("1 upload waiting to retry")).toBeVisible()
+  expect(
+    screen.getByText("At least 1 upload left after the check. Retrying soon.", {
+      selector: "span:not(.sr-only)",
+    }),
+  ).toBeVisible()
+  expect(sync).not.toHaveAttribute("aria-disabled", "true")
 })
 
 it("pauses during a requested check and keeps upload progress when workspace refresh fails", async () => {

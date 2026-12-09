@@ -175,7 +175,16 @@ async fn scan(app: &AppHandle, queue: &Queue, account: &Access) -> Result<(), St
     let host = &app.state::<Controller>().folder_sync;
     let request = super::status::start(host, app, account, saved.revision);
     let result = scan_approved(app, queue, account, &policy, &saved).await;
-    super::status::finish(host, app, account, saved.revision, request, result.is_ok());
+    super::status::finish(
+        host,
+        app,
+        queue,
+        account,
+        saved.revision,
+        request,
+        result.is_ok(),
+    )
+    .await;
     result
 }
 
@@ -207,7 +216,7 @@ async fn scan_approved(
         Ok(inventory) => {
             coverage =
                 source_scan::scan_roots(app, queue, account, saved, policy, &inventory, scopes)
-                    .await;
+                    .await?;
         }
         Err(_) => {
             coverage.discovering = false;

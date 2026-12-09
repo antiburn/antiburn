@@ -16,7 +16,11 @@ import {
 import { openFolderAccessSettings } from "../lib/ipc"
 import { isMacOS } from "../lib/platform"
 import { CloudFolderSyncStep } from "./CloudFolderSyncStep"
-import { CloudUploadStatusReader, cloudUploadMessage } from "./CloudUploadStatus"
+import {
+  CloudUploadStatusReader,
+  cloudSyncCheckMessage,
+  cloudUploadMessage,
+} from "./CloudUploadStatus"
 import {
   createFolderSyncDraft,
   getFolderSyncReady,
@@ -153,13 +157,15 @@ class FolderSyncReader {
       reading = false
       if (
         generation === this.generation &&
-        this.value.snapshot?.catalogPending &&
-        catalogRetries < 20
+        (this.value.failed || (this.value.snapshot?.catalogPending && catalogRetries < 20))
       ) {
-        catalogRetry = setTimeout(() => {
-          ++catalogRetries
-          void recheck()
-        }, 1000)
+        catalogRetry = setTimeout(
+          () => {
+            ++catalogRetries
+            void recheck()
+          },
+          this.value.failed ? 5000 : 1000,
+        )
       } else if (!this.value.snapshot?.catalogPending) catalogRetries = 0
     }
     void this.port
@@ -290,6 +296,7 @@ export function CloudFolderSyncHost({
     if (!uploadStatus || uploadStatus.paused || syncPending || sendingRequest.current) return
     sendingRequest.current = true
     setSyncing(true)
+    setRequest(null)
     setSyncErrorRevision(undefined)
     const revision = uploadStatus.savedRevision
     try {
@@ -349,10 +356,13 @@ export function CloudFolderSyncHost({
 
   const uploadActionEnabled =
     uploadStatus?.hasApprovals && uploadStatus.workerReady && uploadStatus.deviceAccess
-  const message = upload.failed
-    ? { phase: "Could not check upload status." }
-    : !uploadStatus
-      ? { phase: "Checking upload status…" }
+  const message =
+    !uploadStatus || upload.failed
+      ? {
+          phase: upload.failed
+            ? "Waiting for upload status. Will retry."
+            : "Checking upload status…",
+        }
       : needsDeviceAccess && !uploadStatus.paused
         ? { phase: "Update device access to upload sessions." }
         : setupUnavailable
@@ -361,11 +371,20 @@ export function CloudFolderSyncHost({
               !uploadStatus.workerReady &&
               !uploadStatus.paused &&
               uploadStatus.deviceAccess
-            ? { phase: "Could not start Cloud sync." }
+            ? { phase: "Waiting for Cloud sync to start." }
             : cloudUploadMessage(uploadStatus, requestAwaitingRead)
-  const syncFailed =
+  const checkResult =
     uploadStatus &&
-    (syncErrorRevision === uploadStatus.savedRevision || uploadStatus.check?.phase === "failed")
+    uploadActionEnabled &&
+    !uploadStatus.paused &&
+    !syncPending &&
+    !upload.failed
+      ? syncErrorRevision === uploadStatus.savedRevision
+        ? "Could not start this check. Automatic checks will continue."
+        : request?.revision === uploadStatus.savedRevision
+          ? cloudSyncCheckMessage(uploadStatus, request.id)
+          : undefined
+      : undefined
   const statusLine = (
     <div className="mt-2 flex flex-wrap items-center gap-2 type-footnote text-label-secondary">
       <span className="min-w-0 flex-1">
@@ -375,14 +394,6 @@ export function CloudFolderSyncHost({
       <span className="sr-only" role="status">
         {message.announcement ?? message.phase}
       </span>
-      {(upload.failed || (uploadStatus?.hasApprovals && !uploadStatus.workerReady)) && (
-        <PushButton onClick={statusReader.refresh}>Try again</PushButton>
-      )}
-      {uploadActionEnabled && syncFailed && !syncPending && !upload.failed && (
-        <PushButton disabled={uploadStatus.paused} onClick={() => void syncNow()}>
-          Try again
-        </PushButton>
-      )}
       {uploadActionEnabled && (
         <button
           type="button"
@@ -395,6 +406,11 @@ export function CloudFolderSyncHost({
         >
           Sync now
         </button>
+      )}
+      {checkResult && checkResult !== message.phase && (
+        <span className="basis-full" role="status">
+          {checkResult}
+        </span>
       )}
       {uploadStatus && pauseErrorRevision === uploadStatus.savedRevision && (
         <span className="basis-full" role="alert">
@@ -418,8 +434,7 @@ export function CloudFolderSyncHost({
     <SettingsControls
       status={uploadActionEnabled ? uploadStatus : undefined}
       targetPending={
-        !upload.failed &&
-        (!uploadStatus || (!uploadStatus.hasApprovals && !needsDeviceAccess && !snapshot))
+        !uploadStatus || (!uploadStatus.hasApprovals && !needsDeviceAccess && !snapshot)
       }
       saving={pausing}
       pause={(paused) => void setPaused(paused)}

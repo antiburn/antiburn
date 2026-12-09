@@ -2,12 +2,12 @@
 
 use super::{Access, Availability, Binding, Host, account_access, lock_reviewed_account};
 use antiburn_cloud_sync::{
-    policy::{BytesLeft, CoverageGap, PolicyOwner, PolicyStore},
+    policy::{BytesLeft, CoverageGap, PolicyOwner, PolicySnapshot, PolicyStore, SyncProgress},
     queue::{Queue, Service},
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::Serialize;
-use std::sync::atomic::Ordering;
+use std::{collections::BTreeSet, sync::atomic::Ordering};
 use tauri::{AppHandle, Emitter, Manager};
 
 pub(super) const EVENT: &str = "cloud:folder-sync-status-changed";
@@ -40,7 +40,9 @@ pub(super) enum CheckPhase {
     Failed,
 }
 
-#[derive(Clone, Copy, Serialize)]
+/// One request for the current approval revision. A finished request keeps the
+/// counts and coverage from its own pass even after a background pass starts.
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Check {
     id: u64,
@@ -48,6 +50,25 @@ pub(crate) struct Check {
     accepted_at: i64,
     started_at: Option<i64>,
     finished_at: Option<i64>,
+    result: Option<CheckResult>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckResult {
+    coverage_pending: bool,
+    coverage_gaps: BTreeSet<CoverageGap>,
+    uploads_left: usize,
+}
+
+impl From<SyncProgress> for CheckResult {
+    fn from(progress: SyncProgress) -> Self {
+        Self {
+            coverage_pending: progress.coverage.discovering,
+            coverage_gaps: progress.coverage.gaps,
+            uploads_left: progress.uploads_left,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -82,6 +103,7 @@ impl Checks {
                 accepted_at: super::super::now(),
                 started_at: None,
                 finished_at: None,
+                result: None,
             },
         ));
         self.last_id
@@ -98,19 +120,26 @@ impl Checks {
         Some(check.id)
     }
 
-    fn finish(&mut self, scope: Scope, id: Option<u64>, success: bool) {
+    fn finish(
+        &mut self,
+        scope: Scope,
+        id: Option<u64>,
+        success: bool,
+        result: Option<CheckResult>,
+    ) {
         self.scanning = None;
         let finished_at = super::super::now();
         if let Some((current, check)) = &mut self.check
             && *current == scope
             && Some(check.id) == id
         {
-            check.phase = if success {
+            check.phase = if result.is_some() {
                 CheckPhase::Finished
             } else {
                 CheckPhase::Failed
             };
             check.finished_at = Some(finished_at);
+            check.result = result;
         }
         self.last_scan = Some((
             scope,
@@ -162,16 +191,38 @@ pub(super) fn start(host: &Host, app: &AppHandle, account: &Access, revision: i6
     id
 }
 
-/// Finish only the request ID accepted by this pass.
-pub(super) fn finish(
+/// Finish only the request ID accepted by this pass. Read its result before
+/// the worker can start another pass.
+pub(super) async fn finish(
     host: &Host,
     app: &AppHandle,
+    queue: &Queue,
     account: &Access,
     revision: i64,
     id: Option<u64>,
     success: bool,
 ) {
-    checks(host).finish(Scope::new(account, revision), id, success);
+    let result = if success && id.is_some() {
+        let cached = host.editor_access().cached(account);
+        let owner = account.owner.clone();
+        queue
+            .read(move |tx| {
+                anyhow::ensure!(saved_revision(tx, &owner)? == revision);
+                anyhow::ensure!(!Queue::paused_in(tx, &owner)?);
+                let policy = PolicyStore::load(tx, &owner)?;
+                Ok::<_, anyhow::Error>(CheckResult::from(progress_with_access(
+                    tx,
+                    &owner,
+                    &policy,
+                    cached.as_ref(),
+                )?))
+            })
+            .await
+            .ok()
+    } else {
+        None
+    };
+    checks(host).finish(Scope::new(account, revision), id, success, result);
     notify(app);
 }
 
@@ -196,6 +247,24 @@ pub(super) fn saved_revision(tx: &Transaction<'_>, owner: &PolicyOwner) -> anyho
         .unwrap_or_default())
 }
 
+/// Add a known workspace access gap without treating an unchecked list as a
+/// denial. Use the same queue snapshot for approvals, counts, and coverage.
+fn progress_with_access(
+    tx: &Transaction<'_>,
+    owner: &PolicyOwner,
+    policy: &PolicySnapshot,
+    cached_access: Option<&Access>,
+) -> anyhow::Result<SyncProgress> {
+    let mut progress = Queue::policy_progress_in(tx, owner)?;
+    if cached_access.is_some_and(|access| {
+        access.has_destination_gap(policy.approvals.iter().map(|approval| &approval.workspace))
+    }) {
+        progress.coverage.gaps.insert(CoverageGap::WorkspaceAccess);
+    }
+    Ok(progress)
+}
+
+/// Current upload state and coverage for the account and saved folder choices.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UploadStatus {
@@ -206,6 +275,8 @@ pub(crate) struct UploadStatus {
     worker_ready: bool,
     device_access: bool,
     coverage_complete: bool,
+    coverage_pending: bool,
+    coverage_gaps: BTreeSet<CoverageGap>,
     discovering: bool,
     uploading: bool,
     preparing: bool,
@@ -252,7 +323,7 @@ pub(crate) async fn cloud_folder_sync_status(
                     .check
                     .as_ref()
                     .filter(|(current, _)| *current == scope)
-                    .map(|(_, check)| *check);
+                    .map(|(_, check)| check.clone());
                 (revision, scanning, worker.last_scan_for(&scope), check)
             };
             let service = Service {
@@ -272,10 +343,7 @@ pub(crate) async fn cloud_folder_sync_status(
                 .map(|upload| (upload.capture_id.clone(), upload.stage))
                 .collect();
             let policy = PolicyStore::load(tx, owner)?;
-            let destination_gap = editor_access.as_ref().is_some_and(|access| {
-                access.has_destination_gap(policy.approvals.iter().map(|entry| &entry.workspace))
-            });
-            let progress = Queue::policy_progress_in(tx, owner)?;
+            let progress = progress_with_access(tx, owner, &policy, editor_access.as_ref())?;
             let transfers = Queue::upload_progress_in(tx, &service, &owner.account_id)?;
             let mut uploading = false;
             let mut preparing = false;
@@ -298,7 +366,10 @@ pub(crate) async fn cloud_folder_sync_status(
             let paused = Queue::paused_in(tx, owner)?;
             let routing = progress.routing_pending
                 && last_scan.is_none_or(|scan| scan.succeeded)
-                && !destination_gap
+                && !progress
+                    .coverage
+                    .gaps
+                    .contains(&CoverageGap::WorkspaceAccess)
                 && !progress
                     .coverage
                     .gaps
@@ -307,8 +378,7 @@ pub(crate) async fn cloud_folder_sync_status(
             let coverage_complete = worker_ready
                 && !scanning
                 && last_scan.is_some_and(|scan| scan.succeeded)
-                && progress.coverage.is_complete()
-                && !destination_gap;
+                && progress.coverage.is_complete();
             Ok::<_, anyhow::Error>(UploadStatus {
                 sequence,
                 saved_revision: revision,
@@ -317,6 +387,8 @@ pub(crate) async fn cloud_folder_sync_status(
                 worker_ready,
                 device_access: account.availability != Availability::DeviceAccess,
                 coverage_complete,
+                coverage_pending: progress.coverage.discovering,
+                coverage_gaps: progress.coverage.gaps,
                 discovering,
                 uploading,
                 preparing,
@@ -488,7 +560,7 @@ mod tests {
         let old_pass = checks.start(scope.clone());
         let id = checks.request(scope.clone());
         assert_eq!(checks.request(scope.clone()), id);
-        checks.finish(scope.clone(), old_pass, true);
+        checks.finish(scope.clone(), old_pass, true, None);
         assert!(checks.check.as_ref().unwrap().1.phase == CheckPhase::Requested);
         let next = checks.start(scope.clone());
         assert_eq!(next, Some(id));
@@ -500,11 +572,27 @@ mod tests {
         };
         let replacement_id = checks.request(replacement.clone());
         assert_ne!(replacement_id, id);
-        checks.finish(scope, next, true);
+        checks.finish(scope, next, true, None);
         assert!(checks.check.as_ref().unwrap().1.phase == CheckPhase::Requested);
         let next = checks.start(replacement.clone());
-        checks.finish(replacement, next, true);
-        assert!(checks.check.unwrap().1.phase == CheckPhase::Finished);
+        checks.finish(
+            replacement.clone(),
+            next,
+            true,
+            Some(CheckResult {
+                coverage_pending: true,
+                coverage_gaps: [CoverageGap::UnknownActivity].into(),
+                uploads_left: 1,
+            }),
+        );
+        checks.start(replacement.clone());
+        checks.finish(replacement, None, true, None);
+        let check = checks.check.unwrap().1;
+        assert!(check.phase == CheckPhase::Finished);
+        let result = check.result.unwrap();
+        assert!(result.coverage_pending);
+        assert!(result.coverage_gaps.contains(&CoverageGap::UnknownActivity));
+        assert_eq!(result.uploads_left, 1);
     }
 
     #[test]
@@ -514,7 +602,7 @@ mod tests {
         assert!(checks.last_scan_for(&scope).is_none());
 
         checks.start(scope.clone());
-        checks.finish(scope.clone(), None, true);
+        checks.finish(scope.clone(), None, true, None);
         assert!(checks.last_scan_for(&scope).unwrap().succeeded);
 
         let next_revision = Scope {
@@ -524,11 +612,11 @@ mod tests {
         assert!(checks.last_scan_for(&next_revision).is_none());
 
         checks.start(scope.clone());
-        checks.finish(scope.clone(), None, false);
+        checks.finish(scope.clone(), None, false, None);
         assert!(!checks.last_scan_for(&scope).unwrap().succeeded);
 
         checks.start(scope.clone());
-        checks.finish(scope.clone(), None, true);
+        checks.finish(scope.clone(), None, true, None);
         assert!(checks.last_scan_for(&scope).unwrap().succeeded);
 
         checks.start(scope.clone());

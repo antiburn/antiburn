@@ -411,12 +411,12 @@ On macOS, automatic suggestions omit protected folders even after the app
 gets access. Use the picker to start access review for a protected folder.
 Filesystem access does not grant Cloud consent.
 
-The editor lists the primary checkout and shows a plain linked worktree count.
-It hides redundant rows that share the same verified Git common directory
-and fetch origin. It prefers a folder whose name exactly matches the fetch
-repository name, then the oldest checkout when that age is known.
-Independent clones do not count as linked worktrees. A standalone choice
-or a worktree with a separate saved workspace keeps its own row.
+The editor lists one primary checkout per verified fetch origin, even when
+checkouts use different Git common directories. It prefers a folder whose name
+exactly matches the fetch repository name, then the oldest checkout when that
+age is known. The linked worktree count adds verified registrations once per
+Git common directory. A clone itself does not add to the count. A standalone
+choice or a checkout with a separate saved workspace keeps its own row.
 
 Approving the primary checkout adds its verified fetch `origin` to the
 approved repositories for that workspace. A hidden worktree needs no separate
@@ -559,9 +559,12 @@ During discovery, a known upload count is a lower bound. Access, source, or
 activity gaps cannot produce an exact total or **Up to date**. Settings shows
 **Up to date** only after discovery and routing finish without gaps under the
 current grant and saved folder choices, and the queue owes no deliveries.
-If Desktop could not check all sessions and knows of no uploads left, Settings
-reports the incomplete check. It omits a byte total if only some deliveries have
-plans. A delivery can have zero bytes left while Cloud still verifies it.
+Desktop defers sessions it cannot check and continues automatic checks. A
+failed delivery backs off while other ready deliveries can proceed. Settings
+shows a deferred state when no uploads are ready and discovery has gaps.
+**Sync now** reports the result of that check, separate from later queue
+progress. Settings omits a byte total if only some deliveries have plans. A
+delivery can have zero bytes left while Cloud still verifies it.
 Accepted, canceled, excluded, and revoked deliveries are out of the owed
 counts, even if the worker keeps an old request to reconcile it. **Uploading**
 requires a part request that has started sending its body. **Waiting for Cloud

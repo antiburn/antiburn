@@ -488,6 +488,8 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
         workerReady: true,
         deviceAccess: true,
         coverageComplete: true,
+        coveragePending: false,
+        coverageGaps: [],
         discovering: false,
         uploading: true,
         preparing: false,

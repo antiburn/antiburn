@@ -27,7 +27,7 @@ use std::{
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 const INVENTORY_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_ROOTS: usize = 512;
@@ -154,7 +154,7 @@ pub(super) async fn scan_roots(
     policy: &PolicySnapshot,
     inventory: &Inventory,
     scopes: BTreeSet<&str>,
-) -> Coverage {
+) -> Result<Coverage, String> {
     let mut coverage = inventory.coverage.clone();
     let mut pending_trees = VecDeque::new();
     let mut ready = VecDeque::new();
@@ -173,17 +173,25 @@ pub(super) async fn scan_roots(
             .map(|root| (root, None)),
     );
     while let Some((root, state)) = ready.pop_front() {
-        let current = current_account(app, account.generation)
-            && queue
-                .source_scan_is_current(&account.owner, policy.revision)
-                .await
-                .unwrap_or(false);
-        if !current {
-            break;
+        if !current_account(app, account.generation) {
+            return Err("The Cloud account changed.".into());
+        }
+        match queue
+            .source_scan_is_current(&account.owner, policy.revision)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return Err("Cloud discovery was interrupted.".into()),
+            Err(_) => {
+                coverage.gaps.insert(CoverageGap::StorageUnavailable);
+                break;
+            }
         }
         let scan = match state {
             Some(state) => Ok(state),
-            None => RootScan::load(queue, &account.owner, root).await,
+            None => RootScan::load(queue, &account.owner, root)
+                .await
+                .map_err(|_| CoverageGap::StorageUnavailable),
         };
         let turn = match scan {
             Ok(scan) => {
@@ -195,8 +203,8 @@ pub(super) async fn scan_roots(
         match turn {
             Ok(Some(scan)) => ready.push_back((root, Some(scan))),
             _ => {
-                if turn.is_err() {
-                    coverage.gaps.insert(CoverageGap::SourceAccess);
+                if let Err(gap) = turn {
+                    coverage.gaps.insert(gap);
                 }
                 if root.source_kind.is_codex_or_pi()
                     && let Some(root) = pending_trees.pop_front()
@@ -205,9 +213,8 @@ pub(super) async fn scan_roots(
                 }
             }
         }
-        let _ = app.emit(super::EVENT_CHANGED, ());
     }
-    coverage
+    Ok(coverage)
 }
 
 struct RootScan<'a> {
@@ -240,7 +247,7 @@ impl<'a> RootScan<'a> {
         saved: &SavedEditor,
         policy: &PolicySnapshot,
         inventory: &Inventory,
-    ) -> Result<Option<Self>, String> {
+    ) -> Result<Option<Self>, CoverageGap> {
         let reads = &app.state::<Controller>().sync_work;
         let Self {
             root,
@@ -263,7 +270,7 @@ impl<'a> RootScan<'a> {
         let cursor = checkpoint.cursor.clone();
         let ignored = Arc::clone(&inventory.ignored);
         let page_limits = limits.clone();
-        let (next_scan, page) = reads
+        let result = reads
             .run(move || {
                 let current = || current_account(&worker_app, generation);
                 let check_store = || {
@@ -273,17 +280,31 @@ impl<'a> RootScan<'a> {
                 if !current() || !check_store() {
                     return Err("The session store changed.".into());
                 }
-                let page = scan
-                    .read_page(cursor.as_deref(), &page_limits, &current, &|locator, _| {
+                let page =
+                    scan.read_page(cursor.as_deref(), &page_limits, &current, &|locator, _| {
                         is_ignored(&locator.location, &ignored)
-                    })
-                    .map_err(|_| "Could not check the next session page.")?;
+                    });
                 if !current() || !check_store() {
                     return Err("The session store changed.".into());
                 }
-                Ok((scan, page))
+                Ok(page.map(|page| (scan, page)))
             })
-            .await?;
+            .await
+            .map_err(|_| CoverageGap::SourceAccess)?;
+        let (next_scan, page) = result.map_err(|error| {
+            tracing::debug!(
+                event = "cloud_source_scan_deferred",
+                format = root.source_kind.upload_names().1,
+                ?error,
+                "Cloud session store check deferred"
+            );
+            match error {
+                Error::UnsupportedSource | Error::UnsupportedFormat => {
+                    CoverageGap::UnsupportedSource
+                }
+                _ => CoverageGap::SourceAccess,
+            }
+        })?;
         scan = next_scan;
         if page.partial {
             gaps.insert(CoverageGap::SourceAccess);
@@ -319,7 +340,7 @@ impl<'a> RootScan<'a> {
         let result = queue
             .submit_source_page(page)
             .await
-            .map_err(|_| "Could not save Cloud discovery progress.")?;
+            .map_err(|_| CoverageGap::StorageUnavailable)?;
         Ok((!complete && !defer).then_some(Self {
             root,
             scan,

@@ -3,6 +3,7 @@ import { beforeEach, expect, it, vi } from "vitest"
 import { emptyCloudSnapshot, type CloudSnapshot, type CloudWorkspace } from "../lib/cloud"
 import { CloudOnboarding } from "./CloudOnboarding"
 import { cloudAccountFixture } from "./__tests__/cloudAccountFixture"
+import { createCloudDevPort } from "./cloudDevPort"
 
 const analytics = vi.hoisted(() => ({ action: vi.fn(), view: vi.fn() }))
 vi.mock("../lib/onboardingAnalytics", () => ({
@@ -100,6 +101,33 @@ it("lets Back leave folders when saving the draft fails", async () => {
   await waitFor(() => expect(onBack).toHaveBeenCalledOnce())
   expect(port.save).toHaveBeenCalledOnce()
   expect(analytics.action).toHaveBeenCalledExactlyOnceWith("folders", "back")
+})
+
+it("keeps the folder draft, focus, and scroll when a background account event cannot read setup", async () => {
+  const { port, emit } = fixture()
+  port.folderSync = createCloudDevPort("empty", async () => "/Example/Project").folderSync!
+  render(
+    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+  )
+
+  fireEvent.click(await screen.findByRole("button", { name: "Add folder" }))
+  const workspace = await screen.findByRole("button", {
+    name: "Workspace for Project, Personal",
+  })
+  const viewport = screen.getByRole("region", { name: "Folders to sync and suggestions" })
+  viewport.scrollTop = 80
+  workspace.focus()
+
+  act(() => emit({ setupError: "Could not read Cloud setup.", draft: { screen: "handoff" } }))
+  expect(workspace).toBeVisible()
+  expect(workspace).toHaveFocus()
+  expect(viewport.scrollTop).toBe(80)
+
+  act(() => emit({ setupError: null, draft: { screen: "folders" } }))
+  expect(screen.getByRole("button", { name: "Workspace for Project, Personal" })).toBe(
+    workspace,
+  )
+  expect(screen.getByRole("button", { name: "Start syncing" })).toBeEnabled()
 })
 
 it("returns from folders to sign-in when the account needs reauthentication", async () => {

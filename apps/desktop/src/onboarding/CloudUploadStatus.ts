@@ -2,6 +2,7 @@ import type {
   CloudFolderSyncBinding,
   CloudFolderSyncPort,
   CloudFolderSyncStatus,
+  CloudSyncCoverageGap,
 } from "../lib/cloudFolderSync"
 
 /** Read only upload status while Settings is active. Poll slowly to recover missed events. */
@@ -110,7 +111,44 @@ function uploads(count: number) {
   return `${numbers.format(count)} ${count === 1 ? "upload" : "uploads"}`
 }
 
-type UploadMessage = { phase: string; detail?: string; announcement?: string }
+type UploadMessage = { phase: string; detail?: string | undefined; announcement?: string }
+
+function coverageBlocker(gaps: readonly CloudSyncCoverageGap[]) {
+  if (gaps.includes("WorkspaceAccess"))
+    return "Some workspaces need access before uploads can sync."
+}
+
+function deferredCoverage(gaps: readonly CloudSyncCoverageGap[], pending: boolean) {
+  if (gaps.includes("StorageUnavailable")) return "Some uploads need another check."
+  if (gaps.includes("UnsupportedSource"))
+    return "Some session formats aren't supported for sync."
+  if (gaps.includes("SourceAccess")) return "Retrying soon."
+  if (gaps.includes("IncompleteEvidence"))
+    return "Some sessions are missing details needed to sync."
+  if (gaps.includes("UnknownActivity"))
+    return "Some sessions don't have a verified activity date."
+  if (pending) return "More sessions will be checked automatically."
+}
+
+/** Report the matching request's result without reusing a later upload count. */
+export function cloudSyncCheckMessage(status: CloudFolderSyncStatus, requestId: number) {
+  const { check } = status
+  if (check?.id !== requestId) return
+  if (check.phase === "failed")
+    return "This check was interrupted. Automatic checks will continue."
+  if (check.phase !== "finished" || !check.result) return
+  const { coverageGaps, coveragePending, uploadsLeft } = check.result
+  const notice =
+    coverageBlocker(coverageGaps) ?? deferredCoverage(coverageGaps, coveragePending)
+  if (notice) {
+    const outcome =
+      uploadsLeft > 0 ? `At least ${uploads(uploadsLeft)} left` : "No uploads ready"
+    return `${outcome} after the check. ${notice}`
+  }
+  return uploadsLeft > 0
+    ? `${uploads(uploadsLeft)} left after the check.`
+    : "No uploads left after the check."
+}
 
 /** Report current activity and show exact totals only after a complete check. */
 export function cloudUploadMessage(
@@ -150,20 +188,28 @@ export function cloudUploadMessage(
       announcement: "Waiting for Cloud to confirm uploads",
       ...(status.awaitingConfirmation === uploadsLeft ? {} : { detail: remaining }),
     }
+  const blocker = coverageBlocker(status.coverageGaps)
   if (status.retrying > 0 && status.retrying === uploadsLeft)
     return {
       phase: `${uploads(status.retrying)} waiting to retry`,
-      announcement: "Waiting to retry",
+      announcement: blocker ?? "Waiting to retry",
+      detail: blocker,
     }
   if (uploadsLeft > 0)
     return {
       phase: complete
         ? `${uploads(uploadsLeft)} left`
         : `At least ${uploads(uploadsLeft)} left`,
-      announcement: "Uploads left",
+      announcement: blocker ?? "Uploads left",
+      detail: blocker,
     }
   if (complete) return { phase: "Up to date" }
-  if (lastCheckedAt !== null || check?.phase === "failed")
-    return { phase: "Could not check all sessions for upload." }
-  return { phase: "Waiting to check for sessions" }
+  if (blocker) return { phase: blocker }
+  if (status.coverageGaps.length > 0) return { phase: "No uploads ready. Retrying soon." }
+  return {
+    phase:
+      status.coveragePending && lastCheckedAt !== null
+        ? "More sessions will be checked automatically."
+        : "Waiting to check for sessions",
+  }
 }

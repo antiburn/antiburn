@@ -94,6 +94,8 @@ export function createCloudDevPort(
     workerReady: scenario !== "unavailable",
     deviceAccess: true,
     coverageComplete: false,
+    coveragePending: false,
+    coverageGaps: [],
     discovering: false,
     uploading: false,
     preparing: false,
@@ -182,7 +184,14 @@ export function createCloudDevPort(
         const id = (status.check?.id ?? 0) + 1
         const now = Math.floor(Date.now() / 1000)
         updateStatus({
-          check: { id, phase: "finished", acceptedAt: now, startedAt: now, finishedAt: now },
+          check: {
+            id,
+            phase: "finished",
+            acceptedAt: now,
+            startedAt: now,
+            finishedAt: now,
+            result: { coveragePending: false, coverageGaps: [], uploadsLeft: 0 },
+          },
           lastCheckedAt: now,
           coverageComplete: true,
         })
