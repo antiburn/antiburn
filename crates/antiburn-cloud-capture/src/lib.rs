@@ -41,6 +41,8 @@ mod project;
 #[cfg(feature = "cloud")]
 mod protocol;
 #[cfg(feature = "cloud")]
+mod provider;
+#[cfg(feature = "cloud")]
 mod spool;
 #[cfg(all(feature = "cloud", unix))]
 mod sqlite_native;
@@ -75,4 +77,6 @@ pub use pi::reopen_pi;
 #[cfg(feature = "cloud")]
 pub use project::{PROJECT_RECORD_BYTES, ProjectEvidence, ProjectSelection};
 #[cfg(feature = "cloud")]
-pub use spool::Spool;
+pub use provider::{BuiltinProvider, CaptureProvider, SourceLocator};
+#[cfg(feature = "cloud")]
+pub use spool::{ConcurrentSpool, Spool, SpoolClaim};

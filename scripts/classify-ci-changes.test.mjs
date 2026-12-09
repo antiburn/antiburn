@@ -138,7 +138,7 @@ test("routes frontend changes without Rust matrices", () => {
   assert.equal(outputs.run_desktop, "false");
 });
 
-test("routes capture inputs to capture and shell checks", () => {
+test("routes capture inputs to capture, sync, and shell checks", () => {
   for (const file of [
     "crates/antiburn-cloud-capture/src/spool.rs",
     "crates/antiburn-cloud-capture/tests/capture.rs",
@@ -164,12 +164,22 @@ test("routes capture inputs to capture and shell checks", () => {
   ]) {
     for (const stage of ["draft", "ready", "main"]) {
       const outputs = plan(stage, [file]);
-      assert.equal(outputs.engine_workspaces, "cloud-capture", `${stage} ${file}`);
+      assert.equal(
+        outputs.engine_workspaces,
+        "cloud-capture,cloud-sync",
+        `${stage} ${file}`,
+      );
       assert.equal(outputs.run_desktop, "true", file);
       assert.equal(desktopWorkspaces(outputs), "shell", file);
       assert.equal(outputs.run_frontend, "false", file);
     }
   }
+});
+
+test("routes standalone sync changes without checking the desktop shell", () => {
+  const outputs = plan("ready", ["crates/antiburn-cloud-sync/src/runtime.rs"]);
+  assert.equal(outputs.engine_workspaces, "cloud-sync");
+  assert.equal(outputs.run_desktop, "false");
 });
 
 test("fails closed for workflow and unknown paths", () => {
@@ -367,6 +377,7 @@ test("selects transitive dependents of a changed workspace", () => {
     "checks-store",
     "cli",
     "cloud-capture",
+    "cloud-sync",
   ]);
   assert.deepEqual(withDependents(["hud"]), ["shell", "hud"]);
   assert.deepEqual(withDependents(["tray-icon"]), ["shell", "tray-icon"]);
@@ -377,7 +388,7 @@ test("routes Rust paths to their workspaces", () => {
   const cases = [
     [
       "crates/antiburn-local/src/lib.rs",
-      "engine,checks-store,cli,cloud-capture",
+      "engine,checks-store,cli,cloud-capture,cloud-sync",
       "shell",
     ],
     ["apps/desktop/src-tauri/src/lib.rs", "", "shell"],
@@ -418,12 +429,12 @@ test("routes a lockfile change to its workspace and the license checks", () => {
   for (const [file, engine, desktop] of [
     [
       "crates/antiburn-local/Cargo.lock",
-      "engine,checks-store,cli,cloud-capture",
+      "engine,checks-store,cli,cloud-capture,cloud-sync",
       "shell",
     ],
     [
       "crates/antiburn-local/deny.toml",
-      "engine,checks-store,cli,cloud-capture",
+      "engine,checks-store,cli,cloud-capture,cloud-sync",
       "shell",
     ],
     ["apps/desktop/src-tauri/Cargo.lock", "", "shell"],
@@ -792,7 +803,10 @@ test("routes engine fixtures that other workspaces embed to those workspaces", (
   const outputs = plan("ready", [
     "crates/antiburn-local/tests/fixtures/codex_characterization/task_complete_errors.jsonl",
   ]);
-  assert.equal(outputs.engine_workspaces, "engine,checks-store,cli,cloud-capture");
+  assert.equal(
+    outputs.engine_workspaces,
+    "engine,checks-store,cli,cloud-capture,cloud-sync",
+  );
   assert.equal(desktopWorkspaces(outputs), "shell");
 });
 
@@ -914,13 +928,25 @@ test("lists every file that a workspace reads outside the Cargo workspaces", () 
 
 test("runs the readers of files read outside the workspaces", () => {
   for (const [file, engine, desktop] of [
-    ["docs/support.md", "engine,checks-store,cli,cloud-capture", "shell"],
-    ["docs/session-coverage.md", "engine,checks-store,cli,cloud-capture", "shell"],
-    ["docs/check-coverage.md", "engine,checks-store,cli,cloud-capture", "shell"],
+    [
+      "docs/support.md",
+      "engine,checks-store,cli,cloud-capture,cloud-sync",
+      "shell",
+    ],
+    [
+      "docs/session-coverage.md",
+      "engine,checks-store,cli,cloud-capture,cloud-sync",
+      "shell",
+    ],
+    [
+      "docs/check-coverage.md",
+      "engine,checks-store,cli,cloud-capture,cloud-sync",
+      "shell",
+    ],
     ["docs/privacy-policy.md", "", "shell"],
     [
       "plugins/antiburn-live/hooks/catalog.ts",
-      "engine,checks-store,cli,cloud-capture",
+      "engine,checks-store,cli,cloud-capture,cloud-sync",
       "shell",
     ],
     ["apps/desktop/src/views/settings/PrivacyPane.tsx", "", "shell"],

@@ -812,6 +812,16 @@ pub trait Transport {
         Err(TransportError::Rejected)
     }
 
+    /// Recheck spool ownership at dispatch if obtaining authority can wait.
+    fn reserve_saved_with_spool_check(
+        &mut self,
+        request: &ReservationRequest,
+        check_spool: &dyn Fn() -> Result<()>,
+    ) -> Result<String> {
+        check_spool()?;
+        Ok(self.reserve_saved(request)?)
+    }
+
     /// Return the last new attempt metadata received during the call, including
     /// a successful renewal followed by a lost reply. Never return a signed URL.
     fn take_upload_attempt(&mut self) -> Option<UploadAttempt> {
@@ -838,6 +848,18 @@ pub trait Transport {
         _plan: Option<&UploadPlan>,
     ) -> std::result::Result<(), TransportError> {
         Err(TransportError::Conflict)
+    }
+
+    /// Renew with a spool-owner check before dispatch.
+    fn renew_transfer_with_spool_check(
+        &mut self,
+        reservation: &str,
+        manifest: &CaptureManifest,
+        plan: Option<&UploadPlan>,
+        check_spool: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        check_spool()?;
+        Ok(self.renew_transfer(reservation, manifest, plan)?)
     }
 
     /// Reserve the fixed identity before full desktop capture reads source content.
@@ -970,6 +992,28 @@ pub trait Transport {
         Ok(self.upload_part(reservation_id, manifest, plan, key, chunk, body)?)
     }
 
+    /// Send the checked spool file. The descriptor is at byte zero and has
+    /// exactly the expected length. An adapter can take ownership to stream it
+    /// over async HTTP. The default keeps the bounded synchronous reader.
+    fn upload_saved_part(
+        &mut self,
+        reservation_id: &str,
+        manifest: &CaptureManifest,
+        plan: &UploadPlan,
+        part: (&ChunkKey, &Chunk),
+        file: std::fs::File,
+        check_spool: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        self.upload_part_with_spool_check(
+            reservation_id,
+            manifest,
+            plan,
+            part,
+            &mut file.take(part.1.compressed_bytes),
+            check_spool,
+        )
+    }
+
     /// Submit completion only after all required uploads have confirmed receipts.
     ///
     /// The spool saves intent first. A failed or lost response may repeat this
@@ -993,6 +1037,23 @@ pub trait Transport {
         plan: &UploadPlan,
     ) -> std::result::Result<(), TransportError> {
         self.complete(reservation_id, manifest, plan)
+    }
+
+    /// Send finalization while the spool owner still holds its lock.
+    fn complete_with_spool_check(
+        &mut self,
+        reservation: &str,
+        manifest: &CaptureManifest,
+        plan: &UploadPlan,
+        after_conflict: bool,
+        check_spool: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        check_spool()?;
+        if after_conflict {
+            Ok(self.replay_finalization(reservation, manifest, plan)?)
+        } else {
+            Ok(self.complete(reservation, manifest, plan)?)
+        }
     }
 }
 

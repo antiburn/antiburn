@@ -1,0 +1,48 @@
+[workspace]
+
+[package]
+name = "antiburn-cloud-sync"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/antiburn/antiburn"
+description = "Feature-gated Cloud capture scheduler and delivery queue."
+publish = false
+
+[features]
+default = []
+cloud = [
+  "dep:antiburn-cloud-capture",
+  "dep:async-trait",
+  "dep:base64",
+  "dep:reqwest",
+  "dep:rusqlite",
+  "dep:serde",
+  "dep:serde_json",
+  "dep:time",
+  "dep:tokio",
+  "dep:tokio-util",
+  "dep:url",
+]
+
+[dependencies]
+antiburn-cloud-capture = { path = "../antiburn-cloud-capture", features = ["cloud"], optional = true }
+async-trait = { version = "0.1", optional = true }
+base64 = { version = "0.22", optional = true }
+reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "stream"], optional = true }
+rusqlite = { version = "0.32.1", features = ["bundled"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+time = { version = "0.3", features = ["parsing"], optional = true }
+tokio = { version = "1.53.3", features = ["fs", "io-util", "macros", "rt", "sync", "time"], optional = true }
+tokio-util = { version = "0.7", features = ["io"], optional = true }
+url = { version = "2", optional = true }
+
+[dev-dependencies]
+md-5 = "0.11"
+sha2 = "0.11"
+tempfile = "3"
+tokio = { version = "1.53.3", features = ["net", "rt-multi-thread"] }
+
+[patch.crates-io]
+libsqlite3-sys = { path = "../antiburn-local/vendor/libsqlite3-sys" }
