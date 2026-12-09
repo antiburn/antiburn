@@ -532,6 +532,46 @@ async fn renews_a_part_grant_and_replays_pending_finalization_after_restart() {
 }
 
 #[tokio::test]
+async fn an_expired_part_lease_loses_byte_credit_but_keeps_finalization_evidence() {
+    let tree = Tree::new();
+    let service = Service {
+        issuer: "http://127.0.0.1:38123".into(),
+        resource: "http://127.0.0.1:38123".into(),
+    };
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let delivery = tree.pi(&service, "awaiting-confirmation", 1);
+    let capture_id = delivery.identity.capture_id.clone();
+    let account = delivery.identity.account_id.clone();
+    queue.enqueue(vec![delivery]).await.unwrap();
+    queue
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE sync_deliveries SET state = 'frozen', required_bytes = 100,
+                   confirmed_bytes = 40, attempt_expires_at_ms = ?2 WHERE capture_id = ?1",
+                rusqlite::params![capture_id, i64::MAX],
+            )?;
+            tx.execute(
+                "INSERT INTO sync_pending_integrity (capture_id) VALUES (?1)",
+                [&capture_id],
+            )?;
+            let sending = Queue::outstanding_in(tx, &service, &account)?;
+            assert_eq!(sending.measured_bytes, 60);
+
+            tx.execute(
+                "UPDATE sync_deliveries SET attempt_expires_at_ms = 0 WHERE capture_id = ?1",
+                [&capture_id],
+            )?;
+            let expired = Queue::outstanding_in(tx, &service, &account)?;
+            assert_eq!(expired.measured_bytes, 100);
+            let progress = Queue::upload_progress_in(tx, &service, &account)?;
+            assert_eq!(progress.awaiting_confirmation, 1);
+            Ok::<_, antiburn_cloud_sync::queue::QueueError>(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn newest_ready_across_workspaces_and_two_distinct_puts() {
     let tree = Tree::new();
     let server = Loopback::start().await;

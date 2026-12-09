@@ -758,14 +758,14 @@ impl Queue {
 
     /// Read owed deliveries with verified finalization or a retry deadline.
     /// Use the same snapshot as the outstanding counters.
+    /// A part lease expiry removes byte credit but does not undo finalization.
     pub fn upload_progress_in(
         transaction: &Transaction<'_>,
         service: &Service,
         account_id: &str,
     ) -> Result<UploadProgress> {
         Ok(transaction.query_row(
-            "SELECT count(CASE WHEN attempt_expires_at_ms IS NULL OR attempt_expires_at_ms > ?4
-                               THEN sync_pending_integrity.capture_id END),
+            "SELECT count(sync_pending_integrity.capture_id),
                     count(CASE WHEN failures > 0 AND ready_at_ms > ?4 THEN 1 END)
              FROM sync_deliveries LEFT JOIN sync_pending_integrity USING (capture_id)
              WHERE issuer = ?1 AND resource = ?2 AND account_id = ?3
