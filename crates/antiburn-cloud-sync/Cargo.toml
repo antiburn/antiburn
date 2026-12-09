@@ -17,6 +17,7 @@ cloud = [
   "dep:base64",
   "dep:reqwest",
   "dep:rusqlite",
+  "dep:rustls",
   "dep:serde",
   "dep:serde_json",
   "dep:time",
@@ -29,8 +30,9 @@ cloud = [
 antiburn-cloud-capture = { path = "../antiburn-cloud-capture", features = ["cloud"], optional = true }
 async-trait = { version = "0.1", optional = true }
 base64 = { version = "0.22", optional = true }
-reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "stream"], optional = true }
+reqwest = { version = "0.13.4", default-features = false, features = ["rustls-no-provider", "stream"], optional = true }
 rusqlite = { version = "0.32.1", features = ["bundled"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 time = { version = "0.3", features = ["parsing"], optional = true }

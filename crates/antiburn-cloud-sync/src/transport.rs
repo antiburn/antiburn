@@ -67,6 +67,9 @@ impl HttpTransportFactory {
     pub fn new(service: Service, authority: Arc<dyn Authority>) -> Result<Self, TransportError> {
         canonical_origin(&service.issuer)?;
         let resource = canonical_origin(&service.resource)?;
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        }
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
