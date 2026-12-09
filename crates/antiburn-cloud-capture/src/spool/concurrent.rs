@@ -17,12 +17,19 @@ struct ActiveClaims {
 }
 
 impl ConcurrentSpool {
-    /// Take ownership of an opened spool after its startup recovery completes.
-    pub fn new(spool: Spool) -> Self {
-        Self {
-            spool,
+    /// Open the spool under its owner lock. Acknowledge each saved deletion
+    /// only after finding the matching terminal proof in the host database.
+    pub fn open(path: &Path, limits: Limits) -> Result<Self> {
+        Ok(Self {
+            spool: Spool::open_owned(path, limits, true)?,
             active: Arc::default(),
-        }
+        })
+    }
+
+    /// Physical directory identity for the database's spool binding.
+    pub fn physical_identity(&self) -> Result<(u64, u64)> {
+        self.spool.check_lock()?;
+        self.spool.root.physical_identity()
     }
 
     /// Check the earliest known attempt deadline without reading the spool.
@@ -63,6 +70,8 @@ impl ConcurrentSpool {
             active: self.active.clone(),
             spool: Spool {
                 root: self.spool.root.clone(),
+                root_path: self.spool.root_path.clone(),
+                require_named_root: true,
                 limits: self.spool.limits.clone(),
                 _lock: self.spool._lock.clone(),
                 next_attempt_deadline: self.spool.next_attempt_deadline.clone(),
@@ -111,6 +120,7 @@ impl SpoolClaim {
                 Ok(Some(entry))
             }
             Err(Error::Io(std::io::ErrorKind::NotFound)) => Ok(None),
+            Err(Error::CorruptSpool) => self.accepted_deletion(),
             Err(error) => Err(error),
         }
     }
@@ -170,6 +180,57 @@ impl SpoolClaim {
         self.spool.replay_reservation(&self.identity, transport)
     }
 
+    /// Whether a preparation has no staged bytes or uncertain writes.
+    pub fn is_empty_preparation(&self, entry: &QueueEntry) -> Result<bool> {
+        if entry.identity != self.identity {
+            return Err(Error::IdentityMismatch);
+        }
+        self.spool.is_empty_preparation(entry)
+    }
+
+    /// Discard an unpublished source version only after durable host state
+    /// proves that no reservation for this capture could have reached Cloud.
+    pub fn discard_unsent_preparation(&mut self, entry: &QueueEntry) -> Result<()> {
+        if !self.export || entry.reservation_id.is_some() || !self.is_empty_preparation(entry)? {
+            return Err(Error::InterruptedCapture);
+        }
+        self.spool.release_entry(&self.identity.capture_id)
+    }
+
+    /// Check integrity status without negotiating a new plan, sending content,
+    /// or submitting finalization. Keep unproved receipts and bytes in place.
+    pub fn reconcile_only(&mut self, transport: &mut impl Transport) -> Result<QueueEntry> {
+        let (directory, mut entry) = self.spool.open_entry(&self.identity.capture_id)?;
+        if entry.identity != self.identity {
+            return Err(Error::IdentityMismatch);
+        }
+        if entry.state == CaptureState::Accepted {
+            return Ok(entry);
+        }
+        if let Some(((reservation, manifest), plan)) = entry
+            .reservation_id
+            .clone()
+            .zip(entry.manifest.clone())
+            .zip(entry.upload_plan.clone())
+        {
+            self.spool.reconcile_status(
+                &directory,
+                &mut entry,
+                transport,
+                &reservation,
+                &manifest,
+                &plan,
+            )?;
+        }
+        Ok(entry)
+    }
+
+    /// Check both the named spool root and the owner lock while dispatching a
+    /// request that is outside the normal transfer protocol, such as cancel.
+    pub fn check_owner(&self) -> Result<()> {
+        self.spool.check_lock()
+    }
+
     /// Advance one saved capture under the same immutable reservation and plan.
     pub fn resume_step(&mut self, transport: &mut impl Transport) -> Result<ResumeStep> {
         self.spool.resume_step(&self.identity, transport)
@@ -201,6 +262,53 @@ impl SpoolClaim {
             return Ok(());
         }
         self.spool.acknowledge_accepted(&self.identity)
+    }
+
+    /// Release bytes after the host saves a confirmed terminal cancellation.
+    pub fn acknowledge_cancelled(&mut self) -> Result<()> {
+        if self.spool.is_absent(&self.identity)? || self.finish_deletion(CaptureState::Cancelled)? {
+            return Ok(());
+        }
+        self.spool.cancel(&self.identity)
+    }
+
+    fn finish_deletion(&self, state: CaptureState) -> Result<bool> {
+        let id = &self.identity.capture_id;
+        let marker = format!(".delete-{id}");
+        let directory = match self.spool.root.open_dir(&marker) {
+            Ok(directory) => directory,
+            Err(Error::Io(std::io::ErrorKind::NotFound)) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if !directory.names(MAX_DIRECTORY_FILES)?.is_empty() {
+            let entry = self.spool.read_directory_entry(&directory, id)?;
+            if entry.identity != self.identity || entry.state != state {
+                return Err(Error::IdentityMismatch);
+            }
+        }
+        self.spool.recover_marker(&marker, id, false, None)?;
+        self.spool.is_absent(&self.identity)
+    }
+
+    /// A validated receipt can survive an interrupted deletion. Recover it
+    /// under its original ID before the host authorizes local cleanup.
+    fn accepted_deletion(&self) -> Result<Option<QueueEntry>> {
+        let id = &self.identity.capture_id;
+        if ![id.clone(), format!(".new-{id}")].iter().all(|name| {
+            matches!(
+                self.spool.root.kind(name),
+                Err(Error::Io(std::io::ErrorKind::NotFound))
+            )
+        }) {
+            return Err(Error::CorruptSpool);
+        }
+        let directory = self.spool.root.open_dir(&format!(".delete-{id}"))?;
+        let entry = self.spool.read_directory_entry(&directory, id)?;
+        if entry.identity != self.identity || entry.state != CaptureState::Accepted {
+            return Err(Error::CorruptSpool);
+        }
+        self.spool.check_entry_layout(&directory, &entry)?;
+        Ok(Some(entry))
     }
 }
 

@@ -39,6 +39,8 @@ pub struct State {
     pub defer_first_finalization: bool,
     pub renewals: usize,
     pub finalizations: usize,
+    pub refuse_cancel: bool,
+    pub cancellations: Vec<String>,
     pub limit: Option<u64>,
     requests: BTreeMap<String, Capture>,
 }
@@ -261,6 +263,25 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
     let method = if operation.is_empty() { "GET" } else { "POST" };
     assert_eq!(request.method, method, "wrong method for {path}");
     let capture = state.requests.get_mut(id).unwrap();
+    if operation == "cancel" {
+        let body = body();
+        assert_eq!(body["reservation_id"], "synthetic-reservation");
+        match capture.plan.as_ref() {
+            Some(plan) => {
+                assert_eq!(body["plan_id"], plan.plan_id);
+                assert_eq!(body["manifest_sha256"], plan.manifest_sha256);
+            }
+            None => {
+                assert!(body["plan_id"].is_null());
+                assert!(body["manifest_sha256"].is_null());
+            }
+        }
+        state.cancellations.push(id.into());
+        if state.refuse_cancel || capture.finalized {
+            return Some(("409 Conflict", Value::Null));
+        }
+        return Some(("204 No Content", Value::Null));
+    }
     let plan = match operation {
         "manifest" => {
             let body = body();

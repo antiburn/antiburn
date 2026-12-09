@@ -2,12 +2,12 @@
 //! state for one spool claim and never stores credentials or signed URLs.
 
 use crate::{
-    queue::{Delivery, Service},
+    queue::{Delivery, DispatchGuard, Service, encode_bounded},
     runtime::TransportFactory,
 };
 use antiburn_cloud_capture::{
-    CaptureIdentity, CaptureManifest, Chunk, ChunkKey, Error as CaptureError, ReservationRequest,
-    ServerStatus, Transport, TransportError, UploadAttempt, UploadPlan,
+    CaptureIdentity, CaptureManifest, Chunk, ChunkKey, Error as CaptureError, QueueEntry,
+    ReservationRequest, ServerStatus, Transport, TransportError, UploadAttempt, UploadPlan,
 };
 use async_trait::async_trait;
 use reqwest::{Client, Method, RequestBuilder, Response, Url, header::HeaderMap};
@@ -34,6 +34,9 @@ pub enum Operation {
     Put,
     Finalize,
     Renew,
+    ReconcileReserve,
+    ReconcileStatus,
+    Cancel,
 }
 
 /// Own account access, consent and source permissions outside the runtime.
@@ -52,6 +55,15 @@ pub trait Authority: Send + Sync {
         delivery: &Delivery,
         operation: Operation,
     ) -> Result<String, TransportError>;
+
+    /// Allow only the configured object storage origin and path for this
+    /// service. The adapter does not pass the signed query or bearer proof.
+    fn authorize_upload_target(
+        &self,
+        delivery: &Delivery,
+        origin: &str,
+        path: &str,
+    ) -> Result<(), TransportError>;
 }
 
 /// Connect the scheduler's saved requests to one explicit service binding.
@@ -98,7 +110,11 @@ impl TransportFactory for HttpTransportFactory {
         self.authority.check_source(delivery)
     }
 
-    fn connect(&self, delivery: &Delivery) -> Result<HttpTransport, TransportError> {
+    fn connect(
+        &self,
+        delivery: &Delivery,
+        dispatch: DispatchGuard,
+    ) -> Result<HttpTransport, TransportError> {
         if self.service != delivery.service {
             return Err(TransportError::Unauthorized);
         }
@@ -106,6 +122,7 @@ impl TransportFactory for HttpTransportFactory {
             delivery: delivery.clone(),
             resource: self.resource.clone(),
             authority: self.authority.clone(),
+            dispatch,
             client: self.client.clone(),
             runtime: Handle::try_current().map_err(|_| TransportError::Offline)?,
             known_attempt: None,
@@ -152,6 +169,7 @@ pub struct HttpTransport {
     delivery: Delivery,
     resource: Url,
     authority: Arc<dyn Authority>,
+    dispatch: DispatchGuard,
     client: Client,
     runtime: Handle,
     known_attempt: Option<UploadAttempt>,
@@ -168,11 +186,20 @@ enum Route<'a> {
     PartGrant,
     Finalize,
     Renew,
+    Cancel,
 }
 
 impl Route<'_> {
-    fn operation(self) -> Operation {
-        match self {
+    fn operation(self, reconcile: bool) -> Result<Operation, TransportError> {
+        if reconcile {
+            return match self {
+                Self::Reserve => Ok(Operation::ReconcileReserve),
+                Self::Status(_) => Ok(Operation::ReconcileStatus),
+                Self::Cancel => Ok(Operation::Cancel),
+                _ => Err(TransportError::Unauthorized),
+            };
+        }
+        Ok(match self {
             Self::Capabilities => Operation::Capabilities,
             Self::Reserve => Operation::Reserve,
             Self::Manifest => Operation::Manifest,
@@ -180,7 +207,8 @@ impl Route<'_> {
             Self::PartGrant => Operation::PartGrant,
             Self::Finalize => Operation::Finalize,
             Self::Renew => Operation::Renew,
-        }
+            Self::Cancel => return Err(TransportError::Unauthorized),
+        })
     }
 
     fn target(self, capture: &str) -> String {
@@ -198,6 +226,7 @@ impl Route<'_> {
             Self::PartGrant => format!("/v1/captures/{capture}/part-urls"),
             Self::Finalize => format!("/v1/captures/{capture}/finalize"),
             Self::Renew => format!("/v1/captures/{capture}/renew-lease"),
+            Self::Cancel => format!("/v1/captures/{capture}/cancel"),
         }
     }
 }
@@ -257,6 +286,7 @@ impl HttpTransport {
             return Err(TransportError::Rejected.into());
         }
         let target = route.target(id);
+        let operation = route.operation(self.dispatch.is_reconciliation())?;
         let url = self
             .resource
             .join(&target)
@@ -264,17 +294,31 @@ impl HttpTransport {
         let mut request = if matches!(route, Route::Status(_) | Route::Capabilities) {
             self.client.get(url)
         } else {
-            let bytes = serde_json::to_vec(body).map_err(|_| TransportError::Rejected)?;
-            if bytes.len() > MAX_API_BYTES {
-                return Err(TransportError::Rejected.into());
-            }
+            let bytes =
+                encode_bounded(body, MAX_API_BYTES).map_err(|_| TransportError::Rejected)?;
             self.client
                 .post(url)
                 .header("content-type", "application/json")
                 .body(bytes)
         };
         check_spool()?;
-        request = request.bearer_auth(self.bearer(route.operation())?);
+        self.dispatch.check(&self.delivery)?;
+        request = request.bearer_auth(self.bearer(operation)?);
+        let recovery = match route {
+            Route::Renew => Some("renew"),
+            Route::Finalize => Some("finalize"),
+            _ => None,
+        };
+        if let Some(recovery) = recovery {
+            self.dispatch.permit_recovery(
+                &self.delivery,
+                self.known_attempt
+                    .as_ref()
+                    .map(|attempt| attempt.id.as_str()),
+                recovery,
+            )?;
+        }
+        self.dispatch.check(&self.delivery)?;
         check_spool()?;
         Ok(self.runtime.block_on(send_api(request, route))?)
     }
@@ -364,7 +408,11 @@ impl HttpTransport {
         self.check_identity(&manifest.identity)?;
         let route = Route::Status(plan);
         let mut response = match self.request(route, &(), check_spool) {
-            Err(error) if error.is_conflict() && !self.finalization_intent => {
+            Err(error)
+                if error.is_conflict()
+                    && !self.finalization_intent
+                    && !self.dispatch.is_reconciliation() =>
+            {
                 self.renew(&Binding::new(reservation, Some(plan)), check_spool)?;
                 if let Some(attempt) = &self.latest_attempt {
                     save_attempt(attempt.clone())?;
@@ -373,8 +421,9 @@ impl HttpTransport {
             }
             result => result?,
         };
-        if let Some((previous, reported)) =
-            self.known_attempt.as_ref().zip(response.attempt.as_ref())
+        if !self.dispatch.is_reconciliation()
+            && let Some((previous, reported)) =
+                self.known_attempt.as_ref().zip(response.attempt.as_ref())
             && reported.is_newer_than(previous)
         {
             let reported = reported.clone();
@@ -435,6 +484,12 @@ impl HttpTransport {
         let part = serde_json::from_slice(&response.body).map_err(|_| TransportError::Rejected)?;
         let (url, headers) = signed::request(part, chunk, self.resource.scheme() == "http")?;
         drop(self.bearer(Operation::Put)?);
+        self.authority.authorize_upload_target(
+            &self.delivery,
+            &url.origin().ascii_serialization(),
+            url.path(),
+        )?;
+        self.dispatch.check(&self.delivery)?;
         check_spool()?;
         let request = self
             .client
@@ -484,6 +539,27 @@ impl HttpTransport {
 }
 
 impl Transport for HttpTransport {
+    fn cancel_saved_with_spool_check(
+        &mut self,
+        entry: &QueueEntry,
+        check_spool: &dyn Fn() -> Result<(), CaptureError>,
+    ) -> Result<(), CaptureError> {
+        self.check_identity(&entry.identity)?;
+        let reservation = entry
+            .reservation_id
+            .as_deref()
+            .ok_or(TransportError::Rejected)?;
+        let response = self.request(
+            Route::Cancel,
+            &Binding::new(reservation, entry.upload_plan.as_ref()),
+            check_spool,
+        )?;
+        if response.status != 204 || !response.body.is_empty() {
+            return Err(TransportError::Rejected.into());
+        }
+        Ok(())
+    }
+
     fn check_source_authority(&self) -> Result<(), TransportError> {
         self.authority.check_source(&self.delivery)
     }
@@ -762,7 +838,7 @@ async fn send_api(
     if !response.status().is_success() {
         return Err(TransportError::Rejected);
     }
-    let attempt = if route == Route::Capabilities {
+    let attempt = if matches!(route, Route::Capabilities | Route::Cancel) {
         None
     } else {
         upload_attempt(response.headers()).map_err(|error| {

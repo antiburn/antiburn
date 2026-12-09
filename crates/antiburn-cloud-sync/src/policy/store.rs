@@ -20,6 +20,22 @@ pub struct PolicySnapshot {
     pub approvals: Vec<Approval>,
 }
 
+impl PolicySnapshot {
+    /// Return saved choices in host catalog order, then append saved choices
+    /// that are absent from the catalog in stable ID order.
+    pub fn ordered_choices(&self, catalog_order: &[String]) -> Vec<FolderChoice> {
+        let mut remaining = self.choices.clone();
+        let mut ordered = Vec::with_capacity(remaining.len());
+        for id in catalog_order {
+            if let Some(choice) = remaining.remove(id) {
+                ordered.push(choice);
+            }
+        }
+        ordered.extend(remaining.into_values());
+        ordered
+    }
+}
+
 /// Current authority for newly approved choices. Unchanged choices keep consent
 /// through temporary loss of access.
 #[derive(Debug, Default)]
@@ -51,6 +67,7 @@ pub enum PolicyError {
     UnavailableChoice,
     InvalidActivity,
     StaleObservation,
+    StaleCursor,
 }
 
 impl std::fmt::Display for PolicyError {
@@ -65,6 +82,9 @@ impl std::fmt::Display for PolicyError {
             Self::UnavailableChoice => f.write_str("Could not verify access for the folder choice"),
             Self::InvalidActivity => f.write_str("Invalid Cloud activity evidence"),
             Self::StaleObservation => f.write_str("Cloud source observation expired"),
+            Self::StaleCursor => {
+                f.write_str("Cloud source cursor changed. Reload it before saving")
+            }
         }
     }
 }

@@ -28,6 +28,8 @@ use tokio::{
 mod fixtures;
 #[path = "support/loopback.rs"]
 mod loopback;
+#[path = "support/policy_runtime.rs"]
+mod policy_runtime;
 
 use loopback::Loopback;
 
@@ -213,6 +215,19 @@ impl Authority for TestAuthority {
         }
         Ok("synthetic-access".into())
     }
+
+    fn authorize_upload_target(
+        &self,
+        delivery: &Delivery,
+        origin: &str,
+        path: &str,
+    ) -> Result<(), TransportError> {
+        if origin == delivery.service.resource && path.starts_with("/parts/") {
+            Ok(())
+        } else {
+            Err(TransportError::Unauthorized)
+        }
+    }
 }
 
 fn start(
@@ -222,18 +237,22 @@ fn start(
     (stop, tokio::spawn(runtime.run(receiver)))
 }
 
-async fn until(server: &Loopback, mut ready: impl AsyncFnMut() -> bool) {
+async fn until(mut ready: impl AsyncFnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            server.check();
-            if ready().await {
-                break;
-            }
+        while !ready().await {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .expect("worker did not reach the expected state");
+}
+
+async fn until_checked(server: &Loopback, mut ready: impl AsyncFnMut() -> bool) {
+    until(async || {
+        server.check();
+        ready().await
+    })
+    .await;
 }
 
 async fn released(queue: &Queue, id: &str) -> bool {
@@ -300,14 +319,14 @@ async fn timestamp_correction_can_replace_a_selection_before_reservation() {
         tree.open(queue.clone(), &server.service, providers(), true)
             .await,
     );
-    until(&server, async || {
+    until_checked(&server, async || {
         queue.status("original").await.unwrap().unwrap().state == DeliveryState::Stale
     })
     .await;
     assert!(server.state.lock().unwrap().reserves.is_empty());
     assert_eq!(queue.enqueue(vec![original]).await.unwrap(), 0);
     assert_eq!(queue.enqueue(vec![refreshed]).await.unwrap(), 1);
-    until(&server, async || released(&queue, "refreshed").await).await;
+    until_checked(&server, async || released(&queue, "refreshed").await).await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
     assert_eq!(server.state.lock().unwrap().reserves.len(), 1);
@@ -335,7 +354,7 @@ async fn renews_a_part_grant_and_replays_pending_finalization_after_restart() {
         tree.open(queue.clone(), &server.service, providers(), true)
             .await,
     );
-    until(&server, async || {
+    until_checked(&server, async || {
         server.state.lock().unwrap().finalizations == 1
     })
     .await;
@@ -345,7 +364,7 @@ async fn renews_a_part_grant_and_replays_pending_finalization_after_restart() {
         tree.open(queue.clone(), &server.service, Providers::new(), true)
             .await,
     );
-    until(&server, async || released(&queue, "recovery").await).await;
+    until_checked(&server, async || released(&queue, "recovery").await).await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
     let state = server.state.lock().unwrap();
@@ -374,11 +393,11 @@ async fn newest_ready_across_workspaces_and_two_distinct_puts() {
         .open(queue.clone(), &server.service, providers(), true)
         .await;
     let (stop, worker) = start(runtime);
-    until(&server, async || {
+    until_checked(&server, async || {
         server.state.lock().unwrap().in_flight == 2
     })
     .await;
-    until(&server, async || {
+    until_checked(&server, async || {
         queue.status("oldest").await.unwrap().unwrap().state == DeliveryState::Frozen
     })
     .await;
@@ -397,12 +416,12 @@ async fn newest_ready_across_workspaces_and_two_distinct_puts() {
         .enqueue(vec![tree.pi(&server.service, "later", 4)])
         .await
         .unwrap();
-    until(&server, async || {
+    until_checked(&server, async || {
         queue.status("later").await.unwrap().unwrap().state == DeliveryState::Frozen
     })
     .await;
     newest.add_permits(1);
-    until(&server, async || {
+    until_checked(&server, async || {
         server.state.lock().unwrap().put_order.len() >= 3
     })
     .await;
@@ -410,7 +429,7 @@ async fn newest_ready_across_workspaces_and_two_distinct_puts() {
     assert_eq!(server.state.lock().unwrap().in_flight, 2);
     hold_later.add_permits(1);
     second.add_permits(1);
-    until(&server, async || released(&queue, "oldest").await).await;
+    until_checked(&server, async || released(&queue, "oldest").await).await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
     assert_eq!(server.state.lock().unwrap().peak_puts, 2);
@@ -464,19 +483,19 @@ async fn blocked_export_leaves_saved_uploads_and_status_available() {
         tree.open(queue.clone(), &server.service, providers, true)
             .await,
     );
-    until(&server, async || waiting.load(Ordering::Acquire)).await;
-    until(&server, async || {
+    until_checked(&server, async || waiting.load(Ordering::Acquire)).await;
+    until_checked(&server, async || {
         server.state.lock().unwrap().in_flight == 1
     })
     .await;
     release_upload.add_permits(1);
-    until(&server, async || released(&queue, "upload-first").await).await;
+    until_checked(&server, async || released(&queue, "upload-first").await).await;
     assert_eq!(
         queue.status("export-waits").await.unwrap().unwrap().state,
         DeliveryState::Selected
     );
     release_export.add_permits(1);
-    until(&server, async || released(&queue, "export-waits").await).await;
+    until_checked(&server, async || released(&queue, "export-waits").await).await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
 }
@@ -493,7 +512,7 @@ async fn lost_reservation_replays_exact_request_after_restart() {
         tree.open(queue.clone(), &server.service, providers(), true)
             .await,
     );
-    until(&server, async || {
+    until_checked(&server, async || {
         !server.state.lock().unwrap().reserves.is_empty()
     })
     .await;
@@ -509,7 +528,7 @@ async fn lost_reservation_replays_exact_request_after_restart() {
         tree.open(queue.clone(), &server.service, providers(), true)
             .await,
     );
-    until(&server, async || released(&queue, "lost-reserve").await).await;
+    until_checked(&server, async || released(&queue, "lost-reserve").await).await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
     let state = server.state.lock().unwrap();
@@ -565,6 +584,10 @@ async fn verified_receipt_survives_failed_sqlite_commit_and_source_removal() {
     tokio::fs::remove_file(delivery.locator.location)
         .await
         .unwrap();
+    let deletion = tree.spool().join(".delete-receipt");
+    tokio::fs::rename(&entry_directory, &deletion)
+        .await
+        .unwrap();
     queue
         .write(|transaction| {
             transaction
@@ -573,11 +596,16 @@ async fn verified_receipt_survives_failed_sqlite_commit_and_source_removal() {
         })
         .await
         .unwrap();
-    let (stop, worker) = start(
-        tree.open(queue.clone(), &server.service, Providers::new(), false)
-            .await,
+    let runtime = tree
+        .open(queue.clone(), &server.service, Providers::new(), false)
+        .await;
+    assert!(
+        tokio::fs::try_exists(deletion.join("record.json"))
+            .await
+            .unwrap()
     );
-    until(&server, async || released(&queue, "receipt").await).await;
+    let (stop, worker) = start(runtime);
+    until_checked(&server, async || released(&queue, "receipt").await).await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
     let final_status = queue.status("receipt").await.unwrap().unwrap();
@@ -587,6 +615,7 @@ async fn verified_receipt_survives_failed_sqlite_commit_and_source_removal() {
     assert!(receipt.required_bytes > 0);
     assert_eq!(receipt.confirmed_bytes, receipt.required_bytes);
     assert!(!tokio::fs::try_exists(entry_directory).await.unwrap());
+    assert!(!tokio::fs::try_exists(deletion).await.unwrap());
     let reopened = Queue::open(tree.db_path()).await.unwrap();
     assert_eq!(
         reopened.status("receipt").await.unwrap(),
@@ -628,13 +657,13 @@ async fn a_failed_receipt_checkpoint_drains_the_other_transfer() {
         tree.open(queue.clone(), &server.service, providers(), true)
             .await,
     );
-    until(&server, async || {
+    until_checked(&server, async || {
         server.state.lock().unwrap().in_flight == 2
     })
     .await;
     fails.add_permits(1);
     let fails_record = tree.spool().join("fails/record.json");
-    until(&server, async || {
+    until_checked(&server, async || {
         let bytes = tokio::fs::read(&fails_record).await.unwrap();
         serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["state"] == "accepted"
     })
@@ -695,7 +724,7 @@ async fn all_source_setups_reach_exact_workspace_receipts() {
     );
     for delivery in &deliveries {
         let id = &delivery.identity.capture_id;
-        until(&server, async || released(&queue, id).await).await;
+        until_checked(&server, async || released(&queue, id).await).await;
         let receipt = queue.status(id).await.unwrap().unwrap().receipt.unwrap();
         assert_eq!(receipt.status.identity, delivery.identity);
         assert!(receipt.status.integrity_accepted);

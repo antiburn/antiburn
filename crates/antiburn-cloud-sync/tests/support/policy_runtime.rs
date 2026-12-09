@@ -1,0 +1,514 @@
+//! Policy and delivery queue checks through the headless worker.
+
+use super::*;
+use antiburn_cloud_capture::activity::ActivityEvidence;
+use antiburn_cloud_sync::{
+    policy::{
+        Activity, Coverage, CoverageGap, FolderChoice, FolderDecision, FolderEvidence,
+        FolderRoutes, PolicyError, PolicyOwner, RepositoryId, RouteEvidence, SaveAuthority,
+        SourceEvidence, Workspace,
+    },
+    queue::{QueueError, SourceObservation, SourcePage},
+};
+use std::collections::BTreeMap;
+
+const SCOPE: &str = "policy-source";
+const READ_AT: i64 = 1_767_225_610_000;
+
+fn policy_owner(server: &Loopback) -> PolicyOwner {
+    PolicyOwner {
+        issuer: server.service.issuer.clone(),
+        resource: server.service.resource.clone(),
+        account_id: "synthetic-account".into(),
+    }
+}
+
+fn folder(owner: &PolicyOwner, id: &str, destination: &str) -> (String, FolderChoice) {
+    (
+        id.into(),
+        FolderChoice {
+            id: id.into(),
+            parent: None,
+            decision: FolderDecision::Approved {
+                workspace: Workspace {
+                    owner: owner.clone(),
+                    id: destination.into(),
+                    membership_generation: (destination == "synthetic-team")
+                        .then(|| "synthetic-membership".into()),
+                },
+                source_scopes: [SCOPE.into()].into(),
+                inherited: false,
+                routes: FolderRoutes::Full { origin: None },
+            },
+        },
+    )
+}
+
+fn authority(choices: &BTreeMap<String, FolderChoice>) -> SaveAuthority {
+    let mut proof = SaveAuthority::default();
+    for choice in choices.values() {
+        if let FolderDecision::Approved {
+            workspace, routes, ..
+        } = &choice.decision
+        {
+            proof.workspaces.insert(workspace.clone());
+            proof
+                .folder_scopes
+                .insert((choice.id.clone(), SCOPE.into()));
+            if let FolderRoutes::Full {
+                origin: Some(origin),
+            } = routes
+            {
+                proof.origins.insert(choice.id.clone(), origin.clone());
+            }
+        }
+    }
+    proof
+}
+
+fn complete() -> Coverage {
+    Coverage {
+        discovering: false,
+        gaps: Default::default(),
+    }
+}
+
+fn cwd(id: &str) -> RouteEvidence {
+    RouteEvidence::OwnedCwd(FolderEvidence {
+        folders: vec![id.into()],
+        checkout_origin: None,
+    })
+}
+
+async fn observe(
+    queue: &Queue,
+    owner: &PolicyOwner,
+    delivery: &Delivery,
+    read_at_ms: i64,
+    routes: Vec<RouteEvidence>,
+) -> SourceObservation {
+    let fence = queue
+        .begin_observation(owner, &delivery.identity.source_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let limits = Limits::default();
+    let candidate = provider(delivery.locator.format)
+        .reopen(&delivery.locator, &limits)
+        .unwrap();
+    let mut candidate = ProjectSelection::new(delivery.approved_folders.clone())
+        .unwrap()
+        .admit(&candidate)
+        .unwrap()
+        .unwrap();
+    let ActivityEvidence::Verified {
+        latest_unix_millis,
+        fingerprint,
+    } = candidate.activity_evidence(&limits).unwrap()
+    else {
+        panic!("expected owned Pi activity")
+    };
+    SourceObservation {
+        fence,
+        source_id: delivery.identity.source_id.clone(),
+        locator: delivery.locator.clone(),
+        source_version: candidate.capture_version(&limits).unwrap(),
+        evidence: SourceEvidence {
+            source_scope: SCOPE.into(),
+            read_at_ms,
+            activity: Some(Activity {
+                id: fingerprint,
+                unix_millis: latest_unix_millis,
+                first_read_at_ms: 0,
+            }),
+            routes,
+            routes_complete: true,
+        },
+        capture_folders: delivery.approved_folders.clone(),
+    }
+}
+
+fn page(
+    owner: &PolicyOwner,
+    revision: i64,
+    sequence: i64,
+    observation: SourceObservation,
+) -> SourcePage {
+    SourcePage {
+        owner: owner.clone(),
+        revision,
+        root: SCOPE.into(),
+        expected_sequence: sequence,
+        next_cursor: None,
+        coverage: complete(),
+        observations: vec![observation],
+    }
+}
+
+async fn save(
+    queue: &Queue,
+    owner: &PolicyOwner,
+    revision: i64,
+    choices: BTreeMap<String, FolderChoice>,
+) -> i64 {
+    queue
+        .save_policy(
+            owner,
+            revision,
+            choices.clone(),
+            authority(&choices),
+            READ_AT,
+        )
+        .await
+        .unwrap()
+        .revision
+}
+
+fn selected(tree: &Tree) -> (String, Delivery) {
+    let connection = rusqlite::Connection::open(tree.db_path()).unwrap();
+    connection
+        .query_row(
+            "SELECT capture_id, selection FROM sync_deliveries ORDER BY capture_id LIMIT 1",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    serde_json::from_slice::<Delivery>(&row.get::<_, Vec<u8>>(1)?).unwrap(),
+                ))
+            },
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+async fn new_workspace_reevaluates_saved_pages_without_advancing_the_source() {
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    let owner = policy_owner(&server);
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let source = tree.pi(&server.service, SCOPE, 1);
+    let personal = folder(&owner, "a", "synthetic-personal");
+    let team = folder(&owner, "b", "synthetic-team");
+    let revision = save(&queue, &owner, 0, [personal.clone()].into()).await;
+    let observation = observe(&queue, &owner, &source, READ_AT, vec![cwd("a"), cwd("b")]).await;
+    let first = queue
+        .submit_source_page(page(&owner, revision, 0, observation))
+        .await
+        .unwrap();
+    assert_eq!(first.new_deliveries, 1);
+    queue
+        .set_inventory_coverage(&owner, revision, complete())
+        .await
+        .unwrap();
+    while queue.reevaluate_saved_page().await.unwrap() {}
+    assert!(
+        queue
+            .policy_progress(&owner)
+            .await
+            .unwrap()
+            .coverage
+            .is_complete()
+    );
+
+    let next = save(&queue, &owner, revision, [personal, team].into()).await;
+    assert!(next > revision);
+    assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 1);
+    assert!(
+        queue
+            .policy_progress(&owner)
+            .await
+            .unwrap()
+            .coverage
+            .discovering
+    );
+    while queue.reevaluate_saved_page().await.unwrap() {}
+    let progress = queue.policy_progress(&owner).await.unwrap();
+    assert_eq!((progress.sessions_left, progress.uploads_left), (1, 2));
+    assert!(progress.coverage.is_complete());
+    assert_eq!(
+        queue.load_source_cursor(&owner, SCOPE).await.unwrap(),
+        first.cursor
+    );
+    assert!(server.state.lock().unwrap().reserves.is_empty());
+}
+
+#[tokio::test]
+async fn collection_preserves_the_first_read_of_future_activity() {
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    let owner = policy_owner(&server);
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let source = tree.pi(&server.service, SCOPE, 1);
+    let revision = save(
+        &queue,
+        &owner,
+        0,
+        [folder(&owner, "a", "synthetic-personal")].into(),
+    )
+    .await;
+    let first_read = READ_AT - 9_000;
+    let first = observe(&queue, &owner, &source, first_read, vec![cwd("a")]).await;
+    assert!(first.evidence.activity.as_ref().unwrap().unix_millis > first_read);
+    queue
+        .submit_source_page(page(&owner, revision, 0, first))
+        .await
+        .unwrap();
+    let reread = observe(&queue, &owner, &source, READ_AT, vec![cwd("a")]).await;
+    let old_cursor = page(&owner, revision, 0, reread.clone());
+    assert!(matches!(
+        queue.submit_source_page(old_cursor).await,
+        Err(PolicyError::StaleCursor)
+    ));
+    let result = queue
+        .submit_source_page(page(&owner, revision, 1, reread))
+        .await
+        .unwrap();
+    assert_eq!(result.new_deliveries, 0);
+    assert!(
+        queue
+            .policy_progress(&owner)
+            .await
+            .unwrap()
+            .coverage
+            .gaps
+            .contains(&CoverageGap::UnknownActivity)
+    );
+}
+
+#[tokio::test]
+async fn current_cwd_grants_refresh_unsent_versions_but_origin_only_does_not_dispatch() {
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    let owner = policy_owner(&server);
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let source = tree.pi(&server.service, SCOPE, 1);
+    let mut personal = folder(&owner, "a", "synthetic-personal");
+    let repository = RepositoryId("https://example.test/group/project".into());
+    if let FolderDecision::Approved { routes, .. } = &mut personal.1.decision {
+        *routes = FolderRoutes::Full {
+            origin: Some(repository.clone()),
+        };
+    }
+    let revision = save(&queue, &owner, 0, [personal].into()).await;
+    let unsupported = observe(
+        &queue,
+        &owner,
+        &source,
+        READ_AT,
+        vec![RouteEvidence::PullRequest(repository)],
+    )
+    .await;
+    assert_eq!(
+        queue
+            .submit_source_page(page(&owner, revision, 0, unsupported))
+            .await
+            .unwrap()
+            .new_deliveries,
+        0
+    );
+
+    let first = observe(&queue, &owner, &source, READ_AT + 1, vec![cwd("a")]).await;
+    queue
+        .submit_source_page(page(&owner, revision, 1, first))
+        .await
+        .unwrap();
+    let (capture_id, original) = selected(&tree);
+    let text = fs::read_to_string(&source.locator.location)
+        .unwrap()
+        .replace("Synthetic native title", "Changed title");
+    fs::write(&source.locator.location, text).unwrap();
+    let updated = observe(&queue, &owner, &source, READ_AT + 2, vec![cwd("a")]).await;
+    assert_eq!(
+        queue
+            .submit_source_page(page(&owner, revision, 2, updated))
+            .await
+            .unwrap()
+            .new_deliveries,
+        0
+    );
+    let (same_id, current) = selected(&tree);
+    assert_eq!(same_id, capture_id);
+    assert_ne!(current.source_version, original.source_version);
+    assert_eq!(current.activity_key, original.activity_key);
+}
+
+struct PolicyAuthority;
+
+#[async_trait]
+impl Authority for PolicyAuthority {
+    fn check_source(&self, _: &Delivery) -> Result<(), TransportError> {
+        Ok(())
+    }
+
+    async fn authorize(&self, _: &Delivery, _: Operation) -> Result<String, TransportError> {
+        Ok("synthetic-access".into())
+    }
+
+    fn authorize_upload_target(
+        &self,
+        delivery: &Delivery,
+        origin: &str,
+        path: &str,
+    ) -> Result<(), TransportError> {
+        TestAuthority { online: true }.authorize_upload_target(delivery, origin, path)
+    }
+}
+
+fn factory(server: &Loopback) -> HttpTransportFactory {
+    HttpTransportFactory::new(server.service.clone(), Arc::new(PolicyAuthority)).unwrap()
+}
+
+#[tokio::test]
+async fn revocation_reconciles_the_original_id_and_releases_only_after_cancellation() {
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    let owner = policy_owner(&server);
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let source = tree.pi(&server.service, SCOPE, 1);
+    let revision = save(
+        &queue,
+        &owner,
+        0,
+        [folder(&owner, "a", "synthetic-personal")].into(),
+    )
+    .await;
+    let observation = observe(&queue, &owner, &source, READ_AT, vec![cwd("a")]).await;
+    queue
+        .submit_source_page(page(&owner, revision, 0, observation))
+        .await
+        .unwrap();
+    let (capture_id, _) = selected(&tree);
+    let gate = server.stall_first_put(&capture_id);
+    server.state.lock().unwrap().refuse_cancel = true;
+    let runtime = Runtime::open(
+        queue.clone(),
+        tree.spool(),
+        Limits::default(),
+        providers(),
+        factory(&server),
+    )
+    .await
+    .unwrap();
+    let (stop, worker) = start(runtime);
+    until(async || server.state.lock().unwrap().in_flight == 1).await;
+    save(&queue, &owner, revision, BTreeMap::new()).await;
+    assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 0);
+    gate.add_permits(1);
+    until(async || !server.state.lock().unwrap().cancellations.is_empty()).await;
+    assert_eq!(
+        queue.status(&capture_id).await.unwrap().unwrap().state,
+        DeliveryState::Revoked
+    );
+    assert!(
+        tree.spool()
+            .join(&capture_id)
+            .join("chunk-transcript-00000.gz")
+            .exists()
+    );
+    server.state.lock().unwrap().refuse_cancel = false;
+    until(async || released(&queue, &capture_id).await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let status = queue.status(&capture_id).await.unwrap().unwrap();
+    assert_eq!(status.state, DeliveryState::Cancelled);
+    assert!(status.receipt.is_none());
+    assert!(!tree.spool().join(&capture_id).exists());
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.put_order, std::slice::from_ref(&capture_id));
+    assert!(state.cancellations.iter().all(|id| id == &capture_id));
+}
+
+#[tokio::test]
+async fn a_replaced_spool_cannot_acquire_the_database_owner_or_restart() {
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let runtime = Runtime::open(
+        queue.clone(),
+        tree.spool(),
+        Limits::default(),
+        providers(),
+        factory(&server),
+    )
+    .await
+    .unwrap();
+    fs::rename(tree.spool(), tree.root.join("original-spool")).unwrap();
+    fs::create_dir(tree.spool()).unwrap();
+    let duplicate = Runtime::open(
+        queue.clone(),
+        tree.spool(),
+        Limits::default(),
+        providers(),
+        factory(&server),
+    )
+    .await;
+    assert!(matches!(
+        duplicate,
+        Err(RuntimeError::Queue(QueueError::OwnerBusy))
+    ));
+    drop(runtime);
+    let replaced = Runtime::open(
+        queue,
+        tree.spool(),
+        Limits::default(),
+        providers(),
+        factory(&server),
+    )
+    .await;
+    assert!(matches!(
+        replaced,
+        Err(RuntimeError::Queue(QueueError::InvalidState))
+    ));
+}
+
+#[tokio::test]
+async fn interrupted_export_with_staged_bytes_cancels_before_release() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    server.state.lock().unwrap().lose_first_reservation = true;
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let delivery = tree.pi(&server.service, "interrupted", 1);
+    queue.enqueue(vec![delivery]).await.unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until(async || !server.state.lock().unwrap().reserves.is_empty()).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let record = tree.spool().join("interrupted/record.json");
+    let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    saved["reservation_id"] = serde_json::json!("synthetic-reservation");
+    fs::write(&record, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let staged = tree.spool().join("interrupted/chunk-transcript-00000.gz");
+    use std::io::Write as _;
+    fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&staged)
+        .unwrap()
+        .write_all(b"synthetic staged bytes")
+        .unwrap();
+    server.state.lock().unwrap().refuse_cancel = true;
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until(async || !server.state.lock().unwrap().cancellations.is_empty()).await;
+    assert_eq!(
+        queue.status("interrupted").await.unwrap().unwrap().state,
+        DeliveryState::RecoveryRequired
+    );
+    assert!(staged.exists());
+    server.state.lock().unwrap().refuse_cancel = false;
+    until(async || released(&queue, "interrupted").await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    assert!(!staged.exists());
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.reserves.len(), 1);
+    assert!(state.put_order.is_empty());
+    assert!(state.cancellations.iter().all(|id| id == "interrupted"));
+}

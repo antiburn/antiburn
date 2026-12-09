@@ -13,10 +13,16 @@ pub struct CoverageScan {
 }
 
 /// Exclusive permission to read and publish one Cloud source observation.
-#[derive(Debug)]
+#[derive(Clone)]
 pub struct ObservationFence {
     source_key: String,
     generation: i64,
+}
+
+impl ObservationFence {
+    pub(crate) fn matches(&self, source_key: &str) -> bool {
+        self.source_key == source_key
+    }
 }
 
 impl PolicyStore {

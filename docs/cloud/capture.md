@@ -49,24 +49,36 @@ with SQLite, the capture spool, and Tokio HTTP. It also requires the explicit
 `cloud` feature. It can run without Tauri or a local session index. Desktop still
 uses its existing worker.
 
-The host supplies exact source locators, verified activity in Unix milliseconds,
-the matching approval IDs, and current account and source access. The worker
-keeps one delivery per owned activity and destination. It reopens a source by
-format, checks its selected version and folder permission, and verifies both again
-against the capture input. The current export path requires owned CWD evidence
-and an approved folder. Source access alone grants no upload consent.
+The host submits exact source locators, owned activity in Unix milliseconds,
+and verified route evidence. The queue commits each source page with its cursor
+and first-read activity times. It resolves the page against the current dated
+approvals. A new approval can select saved observations without a new store walk.
+The queue keeps one delivery per owned activity and destination.
+
+The worker reopens a source by format and checks the activity, version, and
+owned working directory against the selection. The current export path requires
+an approved working directory. A write-only or repository-only match cannot
+start export until capture can recheck that evidence on its pinned input.
+Source access alone grants no upload consent.
 
 The delivery queue admits up to 64 selections and 1 MiB of encoded data per
 transaction. Each free lane takes its newest ready delivery across workspaces.
 One export lane creates spool bytes. Two other lanes can send parts for distinct
 saved captures. They stream the checked gzip files over HTTP. A slow PUT does
 not hold the SQLite write lock or block source export. All lanes share the
-existing spool quota and owner lock.
+existing spool quota. A database owner lock prevents a second worker even if the
+spool name is replaced. The worker also checks that the spool path still names
+the admitted directory. The host must allow the signed storage origin and path.
 
 The worker saves the exact reservation request before dispatch. After a lost
 reply it uses the same ID and body. It saves verified integrity acceptance and
 byte counts in SQLite before it releases the spool record and chunks. A restart
 can finish that commit from the spool receipt without access to the source.
+When no saved approval survives, the worker stops content dispatch and removes
+the delivery from the owed counts. It keeps the original reservation and spool
+bytes until it can save a verified receipt or confirmed cancellation. An
+interrupted export with staged bytes uses the same recovery. It cannot create a
+replacement reservation from the new source.
 
 The Unix loopback tests cover eight receipts: Claude Code root and child, Codex,
 Pi, OpenCode V2, Cursor CLI, Cursor IDE inline composer, and Cursor Desktop

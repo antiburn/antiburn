@@ -77,6 +77,8 @@ struct CaptureCheckpoint<'a, F> {
 /// UI or async runtime threads. Other platforms return [`Error::UnsupportedPlatform`].
 pub struct Spool {
     root: Arc<Directory>,
+    root_path: Arc<std::path::PathBuf>,
+    require_named_root: bool,
     limits: Limits,
     _lock: Arc<File>,
     next_attempt_deadline: Arc<Mutex<Option<SystemTime>>>,
@@ -103,7 +105,12 @@ impl Spool {
     /// A damaged or unsupported capture stays in place for recovery and cannot
     /// authorize another capture under its ID. Other valid entries can resume.
     pub fn open(root: &Path, limits: Limits) -> Result<Self> {
+        Self::open_owned(root, limits, false)
+    }
+
+    fn open_owned(root: &Path, limits: Limits, require_named_root: bool) -> Result<Self> {
         limits.validate()?;
+        let root_path = Arc::new(root.to_owned());
         let root = Directory::open(root)?;
         let lock = match root.file("queue.lock", true) {
             Ok(file) => file,
@@ -113,6 +120,8 @@ impl Spool {
         lock.try_lock().map_err(|_| Error::Busy)?;
         let mut spool = Self {
             root: Arc::new(root),
+            root_path,
+            require_named_root,
             limits,
             _lock: Arc::new(lock),
             next_attempt_deadline: Arc::default(),

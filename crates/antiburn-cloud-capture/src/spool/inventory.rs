@@ -18,8 +18,10 @@ impl Spool {
         for name in self.directories()? {
             let Some(name) = name.to_str() else { continue };
             if let Some(id) = name.strip_prefix(".delete-").filter(|id| safe_id(id)) {
-                // If deletion is still blocked, leave the marker for the next inventory.
-                let _ = self.recover_marker(name, id, false, None);
+                if !self.require_named_root {
+                    // If deletion is still blocked, leave the marker for the next inventory.
+                    let _ = self.recover_marker(name, id, false, None);
+                }
                 continue;
             }
             if !safe_id(name) {
@@ -149,6 +151,9 @@ impl Spool {
     }
 
     pub(super) fn check_lock(&self) -> Result<()> {
+        if self.require_named_root {
+            self.root.verify_path(&self.root_path)?;
+        }
         // The path must still name the private file whose lock we hold.
         let lock = self.root.file("queue.lock", false)?;
         #[cfg(unix)]
@@ -221,6 +226,9 @@ impl Spool {
             {
                 (id, self.recover_marker(name, id, true, None))
             } else if let Some(id) = name.strip_prefix(".delete-").filter(|id| safe_id(id)) {
+                if self.require_named_root {
+                    continue;
+                }
                 (id, self.recover_marker(name, id, false, None))
             } else if safe_id(name) {
                 (
@@ -265,6 +273,9 @@ impl Spool {
     ) -> Result<()> {
         self.check_entry_layout(directory, entry)?;
         if entry.state == CaptureState::Cancelled {
+            if self.require_named_root {
+                return Ok(());
+            }
             return self.release_entry(&entry.identity.capture_id);
         }
         if pending_acceptance(entry) {
@@ -285,7 +296,7 @@ impl Spool {
         }
     }
 
-    fn recover_marker(
+    pub(super) fn recover_marker(
         &self,
         name: &str,
         id: &str,

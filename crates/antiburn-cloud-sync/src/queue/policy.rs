@@ -1,0 +1,358 @@
+//! Apply folder policy and dispatch fences to the durable delivery queue.
+
+use super::{Delivery, DeliveryState, Queue, QueueError, open};
+use crate::policy::{
+    BytesLeft, FolderChoice, LegacyChoice, PolicyError, PolicyOwner, PolicySnapshot, PolicyStore,
+    RetryPermission, SaveAuthority, SourceEvidence, SyncProgress, Workspace, retry_permission,
+};
+use antiburn_cloud_capture::TransportError;
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+type Result<T> = std::result::Result<T, PolicyError>;
+
+impl From<QueueError> for PolicyError {
+    fn from(error: QueueError) -> Self {
+        match error {
+            QueueError::Unavailable => Self::StorageUnavailable,
+            _ => Self::InvalidRecord,
+        }
+    }
+}
+
+pub(super) fn migrate(connection: &mut Connection) -> Result<()> {
+    PolicyStore::migrate(connection)?;
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sync_delivery_policy (
+            capture_id TEXT PRIMARY KEY NOT NULL,
+            evidence BLOB NOT NULL
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS sync_transfer_replays (
+            capture_id TEXT NOT NULL,
+            attempt TEXT NOT NULL,
+            operation TEXT NOT NULL,
+            sent INTEGER NOT NULL,
+            PRIMARY KEY (capture_id, attempt, operation)
+         ) STRICT;",
+    )?;
+    Ok(())
+}
+
+/// Fence each transport operation against the current policy and the exact
+/// saved selection. The HTTP adapter calls this after refreshing host authority
+/// and just before dispatch. Use only on a blocking worker.
+#[derive(Clone)]
+pub struct DispatchGuard {
+    queue: Queue,
+    owner_lock: Arc<super::QueueOwner>,
+    reconcile: bool,
+}
+
+impl DispatchGuard {
+    /// True only for a revoked delivery. The adapter may only reconcile the
+    /// saved reservation, read its status, or request its cancellation.
+    pub fn is_reconciliation(&self) -> bool {
+        self.reconcile
+    }
+
+    /// Validate the saved destination, selection, and current approval.
+    /// If a revision removed authority, stop before sending the request.
+    pub fn check(&self, delivery: &Delivery) -> std::result::Result<(), TransportError> {
+        let check = || -> Result<bool> {
+            self.owner_lock.check()?;
+            let mut connection = open(&self.queue.path)?;
+            let tx = connection.transaction()?;
+            let id = &delivery.identity.capture_id;
+            let row: Option<(String, Vec<u8>, Option<Vec<u8>>)> = tx
+                .query_row(
+                    "SELECT state, selection, evidence FROM sync_deliveries
+                     LEFT JOIN sync_delivery_policy USING (capture_id) WHERE capture_id = ?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            let Some((state, selection, evidence)) = row else {
+                return Ok(false);
+            };
+            if selection != delivery.encode()? {
+                return Ok(false);
+            }
+            if self.reconcile {
+                return Ok(matches!(state.as_str(), "revoked" | "recovery_required"));
+            }
+            if state != "selected" && state != "frozen" {
+                return Ok(false);
+            }
+            let owner = owner(delivery);
+            let policy = PolicyStore::load(&tx, &owner)?;
+            match evidence {
+                Some(evidence) => {
+                    let evidence = serde_json::from_slice(&evidence)?;
+                    Ok(permission(&policy, delivery, &evidence) == RetryPermission::Send)
+                }
+                None => Ok(!has_policy(&tx, &owner)?),
+            }
+        };
+        match check() {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(TransportError::Unauthorized),
+            Err(_) => Err(TransportError::Offline),
+        }
+    }
+
+    /// Limit renewal and finalization replay for one fixed service attempt.
+    /// Count before sending so a lost reply or restart cannot reset the budget.
+    pub(crate) fn permit_recovery(
+        &self,
+        delivery: &Delivery,
+        attempt: Option<&str>,
+        operation: &str,
+    ) -> std::result::Result<(), TransportError> {
+        let connection = open(&self.queue.path).map_err(|_| TransportError::Offline)?;
+        let changed = connection.execute(
+            "INSERT INTO sync_transfer_replays (capture_id, attempt, operation, sent)
+             VALUES (?1, ?2, ?3, 1)
+             ON CONFLICT (capture_id, attempt, operation) DO UPDATE SET sent = sent + 1 WHERE sent < 8",
+            params![delivery.identity.capture_id, attempt.unwrap_or("legacy"), operation],
+        ).map_err(|_| TransportError::Offline)?;
+        if changed == 0 {
+            return Err(TransportError::Backpressure);
+        }
+        Ok(())
+    }
+}
+
+impl Queue {
+    pub(crate) fn dispatch_guard(
+        &self,
+        owner_lock: Arc<super::QueueOwner>,
+        reconcile: bool,
+    ) -> DispatchGuard {
+        DispatchGuard {
+            queue: self.clone(),
+            owner_lock,
+            reconcile,
+        }
+    }
+
+    /// Read the current saved choices and revision for one exact owner.
+    pub async fn load_policy(&self, owner: &PolicyOwner) -> Result<PolicySnapshot> {
+        let owner = owner.clone();
+        self.read(move |tx| PolicyStore::load(tx, &owner)).await
+    }
+
+    /// Commit the complete reviewed choice set, stop revoked delivery dispatch,
+    /// and schedule a bounded pass over observations already behind the cursor.
+    pub async fn save_policy(
+        &self,
+        owner: &PolicyOwner,
+        expected_revision: i64,
+        choices: BTreeMap<String, FolderChoice>,
+        authority: SaveAuthority,
+        approved_at_ms: i64,
+    ) -> Result<PolicySnapshot> {
+        let owner = owner.clone();
+        self.write(move |tx| {
+            let previous = PolicyStore::load(tx, &owner)?;
+            let policy = PolicyStore::save(tx, &owner, expected_revision, choices, &authority, approved_at_ms)?;
+            if policy.revision != expected_revision {
+                fence_revoked(tx, &owner, &policy)?;
+                super::observations::schedule_reevaluation(tx, &owner, policy.revision)?;
+                if approval_scopes(&previous) == approval_scopes(&policy) {
+                    tx.execute(
+                        "UPDATE sync_source_inventory SET revision = ?2 WHERE owner = ?1 AND revision = ?3",
+                        params![serde_json::to_string(&owner)?, policy.revision, previous.revision],
+                    )?;
+                }
+            }
+            Ok(policy)
+        }).await
+    }
+
+    /// Migrate one account's reviewed choices without inferring new approvals.
+    /// A legacy queue migration can bind proved evidence inside the same write
+    /// transaction before this runs. Otherwise original work only reconciles.
+    pub async fn import_legacy_policy(
+        &self,
+        owner: &PolicyOwner,
+        legacy: Vec<LegacyChoice>,
+    ) -> Result<PolicySnapshot> {
+        let owner = owner.clone();
+        self.write(move |tx| Self::import_legacy_in(tx, &owner, legacy, |_, _| Ok(())))
+            .await
+    }
+
+    /// Import choices and bind independently proved legacy deliveries in the
+    /// caller's write transaction. The callback uses the resulting grant IDs.
+    /// All other pending requests stay under their original ID for reconciliation.
+    pub fn import_legacy_in(
+        tx: &Transaction<'_>,
+        owner: &PolicyOwner,
+        legacy: Vec<LegacyChoice>,
+        bind: impl FnOnce(&Transaction<'_>, &PolicySnapshot) -> Result<()>,
+    ) -> Result<PolicySnapshot> {
+        let previous = PolicyStore::load(tx, owner)?;
+        let policy = PolicyStore::import_legacy(tx, owner, legacy)?;
+        if previous.revision != policy.revision {
+            bind(tx, &policy)?;
+            fence_revoked(tx, owner, &policy)?;
+            super::observations::schedule_reevaluation(tx, owner, policy.revision)?;
+        }
+        Ok(policy)
+    }
+
+    /// Read current discovery coverage and owed work in one SQLite snapshot.
+    /// Revoked jobs kept for reconciliation do not contribute to any count.
+    pub async fn policy_progress(&self, owner: &PolicyOwner) -> Result<SyncProgress> {
+        let owner = owner.clone();
+        self.read(move |tx| {
+            let coverage = super::observations::coverage(tx, &owner)?;
+            let counts = Self::outstanding_in(
+                tx,
+                &super::Service {
+                    issuer: owner.issuer,
+                    resource: owner.resource,
+                },
+                &owner.account_id,
+            )?;
+            let bytes_left = if coverage.is_complete() && counts.measured_uploads == counts.uploads
+            {
+                BytesLeft::Exact(counts.measured_bytes)
+            } else if counts.measured_uploads > 0 {
+                BytesLeft::Measured(counts.measured_bytes)
+            } else {
+                BytesLeft::Unknown
+            };
+            Ok(SyncProgress {
+                coverage,
+                sessions_left: usize::try_from(counts.sessions)
+                    .map_err(|_| PolicyError::InvalidRecord)?,
+                uploads_left: usize::try_from(counts.uploads)
+                    .map_err(|_| PolicyError::InvalidRecord)?,
+                bytes_left,
+            })
+        })
+        .await
+    }
+}
+
+fn approval_scopes(policy: &PolicySnapshot) -> std::collections::BTreeSet<&str> {
+    policy
+        .approvals
+        .iter()
+        .map(|approval| approval.source_scope.as_str())
+        .collect()
+}
+
+/// Bind independently proved evidence to one existing exact legacy selection.
+/// Use the returned grant IDs from policy import, and commit both changes with
+/// the legacy row. The spool and remote reservation are not changed here.
+pub fn bind_legacy_evidence(
+    tx: &Transaction<'_>,
+    policy: &PolicySnapshot,
+    capture_id: &str,
+    evidence: &SourceEvidence,
+) -> Result<()> {
+    let selection: Vec<u8> = tx.query_row(
+        "SELECT selection FROM sync_deliveries WHERE capture_id = ?1 AND state IN ('selected', 'frozen')",
+        [capture_id],
+        |row| row.get(0),
+    )?;
+    let delivery: Delivery = serde_json::from_slice(&selection)?;
+    let activity = evidence
+        .activity
+        .as_ref()
+        .ok_or(PolicyError::InvalidActivity)?;
+    if evidence.source_scope != delivery.locator.source_scope_id
+        || activity.id != delivery.activity_key
+        || activity.unix_millis != delivery.activity_at_ms
+        || permission(policy, &delivery, evidence) != RetryPermission::Send
+    {
+        return Err(PolicyError::InvalidActivity);
+    }
+    tx.execute(
+        "INSERT INTO sync_delivery_policy (capture_id, evidence) VALUES (?1, ?2)",
+        params![
+            capture_id,
+            super::encode_bounded(evidence, super::MAX_DELIVERY_BYTES)?
+        ],
+    )?;
+    Ok(())
+}
+
+/// Fence rows before the policy revision commits. Page by immutable capture ID
+/// to keep memory bounded while snapshots already held by the worker finish.
+fn fence_revoked(tx: &Transaction<'_>, owner: &PolicyOwner, policy: &PolicySnapshot) -> Result<()> {
+    let mut last_id = String::new();
+    loop {
+        let mut select = tx.prepare(
+            "SELECT capture_id, selection, evidence
+             FROM sync_deliveries LEFT JOIN sync_delivery_policy USING (capture_id)
+             WHERE issuer = ?1 AND resource = ?2 AND account_id = ?3 AND capture_id > ?4
+               AND state IN ('selected', 'frozen')
+             ORDER BY capture_id LIMIT 64",
+        )?;
+        type Record = (String, Vec<u8>, Option<Vec<u8>>);
+        let page: Vec<Record> = select
+            .query_map(
+                params![owner.issuer, owner.resource, owner.account_id, last_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?
+            .collect::<std::result::Result<_, _>>()?;
+        if page.is_empty() {
+            return Ok(());
+        }
+        for (id, selection, evidence) in page {
+            let delivery: Delivery = serde_json::from_slice(&selection)?;
+            let allowed = match evidence {
+                Some(evidence) => {
+                    let evidence = serde_json::from_slice(&evidence)?;
+                    permission(policy, &delivery, &evidence) == RetryPermission::Send
+                }
+                None => false,
+            };
+            if !allowed {
+                tx.execute(
+                    "UPDATE sync_deliveries SET state = ?2, ready_at_ms = 0,
+                        activity_key = char(0) || capture_id WHERE capture_id = ?1",
+                    params![id, DeliveryState::Revoked.as_str()],
+                )?;
+            }
+            last_id = id;
+        }
+    }
+}
+
+pub(super) fn has_policy(
+    tx: &Transaction<'_>,
+    owner: &PolicyOwner,
+) -> std::result::Result<bool, QueueError> {
+    let owner = serde_json::to_string(owner).map_err(|_| QueueError::InvalidState)?;
+    Ok(tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM cloud_policy_account WHERE owner = ?1)",
+        [owner],
+        |row| row.get(0),
+    )?)
+}
+
+pub(super) fn owner(delivery: &Delivery) -> PolicyOwner {
+    PolicyOwner {
+        issuer: delivery.service.issuer.clone(),
+        resource: delivery.service.resource.clone(),
+        account_id: delivery.identity.account_id.clone(),
+    }
+}
+
+fn permission(
+    policy: &PolicySnapshot,
+    delivery: &Delivery,
+    evidence: &SourceEvidence,
+) -> RetryPermission {
+    let workspace = Workspace {
+        owner: owner(delivery),
+        id: delivery.identity.destination_id.clone(),
+        membership_generation: delivery.membership_generation.clone(),
+    };
+    retry_permission(policy, &workspace, evidence, &delivery.approval_ids, true)
+}
