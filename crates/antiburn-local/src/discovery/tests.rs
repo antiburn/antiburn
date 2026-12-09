@@ -1391,7 +1391,11 @@ fn codex_session_roots_helper_adds_the_codex_home_override() {
 
 #[test]
 fn pi_watch_roots_cover_the_sessions_root() {
-    let home = PathBuf::from("/home/tester");
+    let home = if cfg!(windows) {
+        PathBuf::from(r"C:\Users\tester")
+    } else {
+        PathBuf::from("/home/tester")
+    };
     let roots = Explorers::DISK.watch_roots_for(&AgentKind::Pi, &home);
     assert_eq!(roots.len(), 1);
     assert!(roots[0].recursive);
