@@ -181,6 +181,92 @@ fn selected(tree: &Tree) -> (String, Delivery) {
 }
 
 #[tokio::test]
+async fn recorded_pi_origin_qualifies_after_the_checkout_is_deleted() {
+    use serde_json::json;
+
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    let owner = policy_owner(&server);
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let path = tree.root.join("2026-01-01T00-00-00-000Z_session.jsonl");
+    let url = "https://github.com/example/project.git";
+    let journal = [
+        json!({"type": "session", "id": "session", "version": 3, "cwd": tree.project,
+            "timestamp": "2026-01-01T00:00:00Z"}),
+        json!({"type": "message", "id": "call", "parentId": null, "timestamp": "2026-01-01T00:00:01Z",
+            "message": {"role": "assistant", "content": [
+                {"type": "toolCall", "name": "bash", "id": "remote", "arguments": {"command": "git remote -v"}}
+            ]}}),
+        json!({"type": "message", "id": "result", "parentId": "call", "timestamp": "2026-01-01T00:00:02Z",
+            "message": {"role": "toolResult", "toolName": "bash", "toolCallId": "remote", "isError": false,
+                "content": [{"type": "text", "text": format!("origin\t{url} (fetch)\n")}]}}),
+    ].iter().map(|entry| format!("{entry}\n")).collect::<String>();
+    fs::write(&path, &journal).unwrap();
+    let locator = locator(CaptureSourceKind::PiJsonl, path.clone(), "session", SCOPE);
+    let source = tree.delivery(&server.service, "origin", 1, locator);
+    let candidate = provider(source.locator.format)
+        .reopen(&source.locator, &Limits::default())
+        .unwrap();
+    let proof = candidate
+        .routing_evidence(&Limits::default())
+        .unwrap()
+        .unwrap()
+        .git_origin
+        .unwrap();
+    let repository = RepositoryId("github.com/example/project".into());
+    let (id, mut choice) = folder(&owner, "approved-checkout", "synthetic-personal");
+    let FolderDecision::Approved { routes, .. } = &mut choice.decision else {
+        unreachable!();
+    };
+    *routes = FolderRoutes::Full {
+        origin: Some(repository.clone()),
+    };
+    let revision = save(&queue, &owner, 0, [(id, choice)].into()).await;
+    let mut observation = observe(
+        &queue,
+        &owner,
+        &source,
+        READ_AT,
+        vec![RouteEvidence::PiOrigin(
+            FolderEvidence {
+                folders: Vec::new(),
+                checkout_origin: Some(repository),
+            },
+            proof,
+        )],
+    )
+    .await;
+    observation.capture_folders.clear();
+    fs::remove_dir(&tree.project).unwrap();
+    assert_eq!(
+        queue
+            .submit_source_page(page(&owner, revision, 0, observation))
+            .await
+            .unwrap()
+            .new_deliveries,
+        1
+    );
+    let (capture_id, delivery) = selected(&tree);
+    assert!(delivery.approved_folders.is_empty());
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until(async || released(&queue, &capture_id).await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let receipt = queue
+        .status(&capture_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .receipt
+        .unwrap();
+    assert_eq!(receipt.status.identity, delivery.identity);
+    assert_eq!(fs::read_to_string(path).unwrap(), journal);
+}
+
+#[tokio::test]
 async fn new_workspace_reevaluates_saved_pages_without_advancing_the_source() {
     let tree = Tree::new();
     let server = Loopback::start().await;

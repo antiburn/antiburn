@@ -7,7 +7,7 @@ use crate::policy::{
     ApprovalRule, Coverage, CoverageGap, ObservationFence, PolicyError, PolicyOwner,
     PolicySnapshot, PolicyStore, Routing, SourceEvidence, Workspace, resolve,
 };
-use antiburn_cloud_capture::{CaptureIdentity, SourceLocator};
+use antiburn_cloud_capture::{CaptureIdentity, CaptureSourceKind, SourceLocator};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -415,13 +415,31 @@ fn route_observation(
         Routing::Matched(destinations) => {
             let mut added = 0;
             let mut gap = None;
+            let pi_routes = if read.locator.format == CaptureSourceKind::PiJsonl {
+                let mut evidence = read.evidence.clone();
+                evidence
+                    .routes
+                    .retain(crate::policy::RouteEvidence::is_pinned_pi);
+                match resolve(policy, &evidence) {
+                    Routing::Matched(routes) => routes,
+                    _ => Default::default(),
+                }
+            } else {
+                Default::default()
+            };
             for (workspace, approvals) in destinations {
                 let has_cwd = policy.approvals.iter().any(|approval| {
                     approvals.contains(&approval.id)
                         && matches!(approval.rule, ApprovalRule::OwnedCwd(_))
                 });
                 if has_cwd && !read.capture_folders.is_empty() {
-                    added += select_delivery(tx, read, workspace, approvals)?;
+                    added +=
+                        select_delivery(tx, read, workspace, approvals, &read.capture_folders)?;
+                } else if pi_routes
+                    .get(&workspace)
+                    .is_some_and(|ids| !ids.is_disjoint(&approvals))
+                {
+                    added += select_delivery(tx, read, workspace, approvals, &[])?;
                 } else {
                     gap = Some(CoverageGap::IncompleteEvidence);
                 }
@@ -447,6 +465,7 @@ fn select_delivery(
     read: &SavedObservation,
     workspace: Workspace,
     approval_ids: std::collections::BTreeSet<i64>,
+    approved_folders: &[PathBuf],
 ) -> Result<usize> {
     let activity = read
         .evidence
@@ -511,7 +530,7 @@ fn select_delivery(
         activity_key: activity.id.clone(),
         activity_at_ms: activity.unix_millis,
         approval_ids,
-        approved_folders: read.capture_folders.clone(),
+        approved_folders: approved_folders.to_vec(),
     };
     // New activity replaces older selections that did not dispatch. A
     // dispatched reservation still uses its old ID for recovery.

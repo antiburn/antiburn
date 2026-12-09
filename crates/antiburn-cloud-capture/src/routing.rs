@@ -9,10 +9,11 @@ mod git;
 mod pi;
 
 use crate::{Candidate, Limits, Result};
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// The exact native entries that bind a completed call to its result.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct ToolRecordBinding {
     /// Native ID of the entry containing the call.
     pub call_entry_id: String,
@@ -26,7 +27,7 @@ pub struct ToolRecordBinding {
 ///
 /// This is the endpoint Git reported at that time. Git can apply URL rewrites.
 /// It does not prove the current checkout configuration or remote ownership.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct RecordedGitOrigin {
     /// Exact credential-free fetch URL reported by Git.
     pub fetch_url: String,
@@ -35,7 +36,7 @@ pub struct RecordedGitOrigin {
 }
 
 /// One file target of a successful built-in write.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct SuccessfulWrite {
     /// Absolute lexical path using the session's recorded CWD for relative paths.
     /// This does not resolve symlinks, prove a live file, or grant folder access.
@@ -45,7 +46,7 @@ pub struct SuccessfulWrite {
 }
 
 /// An explicit repository target named in a successful tool invocation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum RepositoryActionTarget {
     /// A direct `git fetch` with an explicit URL. The URL is the requested
     /// target. Git can apply rewrites. This is never proof of checkout origin.

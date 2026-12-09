@@ -208,7 +208,9 @@ impl Authority for TestAuthority {
     async fn authorize(&self, delivery: &Delivery, _: Operation) -> Result<String, TransportError> {
         self.check_source(delivery)?;
         assert_eq!(delivery.identity.account_id, "synthetic-account");
-        if delivery.identity.destination_id == "synthetic-team" {
+        if delivery.activity_key.starts_with("activity-v1:") {
+            assert!(!delivery.approval_ids.is_empty());
+        } else if delivery.identity.destination_id == "synthetic-team" {
             assert_eq!(delivery.approval_ids, [2, 3].into());
         } else {
             assert_eq!(delivery.approval_ids, [1].into());

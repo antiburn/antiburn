@@ -459,11 +459,19 @@ impl<T: TransportFactory> Worker<T> {
         {
             return Err(CaptureError::IdentityMismatch);
         }
-        let folders = ProjectSelection::new(delivery.approved_folders.clone())?;
-        let mut candidate = folders
-            .admit_for_routing(&candidate, &limits)?
-            .map(|(candidate, _)| candidate)
-            .ok_or(CaptureError::SourceChanged)?;
+        let mut candidate = if delivery.approved_folders.is_empty() {
+            let read = candidate
+                .routing_evidence(&limits)?
+                .ok_or(CaptureError::SourceChanged)?;
+            guard.verify_pi_route(delivery, &read)?;
+            candidate
+        } else {
+            let folders = ProjectSelection::new(delivery.approved_folders.clone())?;
+            folders
+                .admit_for_routing(&candidate, &limits)?
+                .map(|(candidate, _)| candidate)
+                .ok_or(CaptureError::SourceChanged)?
+        };
         if check_activity {
             guard.check(delivery)?;
             self.queue.verify_activity(delivery, &self.owner, || {

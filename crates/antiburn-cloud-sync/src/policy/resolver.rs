@@ -1,6 +1,9 @@
 //! Pure eligibility and retry decisions for a source version.
 
 use super::{FolderDecision, PolicySnapshot, RepositoryId, Workspace};
+use antiburn_cloud_capture::routing::{
+    RecordedGitOrigin, RepositoryActionTarget, RoutingEvidence, SuccessfulWrite,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -80,6 +83,30 @@ pub enum RouteEvidence {
     PullRequest(RepositoryId),
     /// Owned recorded activity names this exact repository.
     RepositoryActivity(RepositoryId),
+    /// A bounded Pi call and result verified the same checkout and fetch URL.
+    PiOrigin(FolderEvidence, RecordedGitOrigin),
+    /// A bounded Pi call and result proved the requested fetch target.
+    PiFetch(RepositoryId, RepositoryActionTarget),
+    /// A bounded Pi call and result proved the exact file target named by the tool.
+    PiWrite(FolderEvidence, SuccessfulWrite),
+}
+
+impl RouteEvidence {
+    pub(crate) fn is_pinned_pi(&self) -> bool {
+        matches!(
+            self,
+            Self::PiOrigin(..) | Self::PiFetch(..) | Self::PiWrite(..)
+        )
+    }
+
+    pub(crate) fn matches_pi(&self, read: &RoutingEvidence) -> bool {
+        match self {
+            Self::PiOrigin(_, origin) => read.git_origin.as_ref() == Some(origin),
+            Self::PiFetch(_, fetch) => read.repository_actions.contains(fetch),
+            Self::PiWrite(_, write) => read.successful_writes.contains(write),
+            _ => false,
+        }
+    }
 }
 
 /// A bounded reading of the exact source version under one provider-store scope.
@@ -126,7 +153,9 @@ pub fn resolve(policy: &PolicySnapshot, source: &SourceEvidence) -> Routing {
         match evidence {
             RouteEvidence::OwnedCwd(path)
             | RouteEvidence::SuccessfulWrite(path)
-            | RouteEvidence::VerifiedCheckoutOrigin(path) => {
+            | RouteEvidence::VerifiedCheckoutOrigin(path)
+            | RouteEvidence::PiOrigin(path, _)
+            | RouteEvidence::PiWrite(path, _) => {
                 let reviewed = path.folders.iter().find_map(|id| policy.choices.get(id));
                 let workspace = match reviewed {
                     Some(folder) => match &folder.decision {
@@ -138,7 +167,7 @@ pub fn resolve(policy: &PolicySnapshot, source: &SourceEvidence) -> Routing {
                                         Some(workspace),
                                     ));
                                 }
-                                RouteEvidence::SuccessfulWrite(_) => {
+                                RouteEvidence::SuccessfulWrite(_) | RouteEvidence::PiWrite(..) => {
                                     rules.insert((
                                         ApprovalRule::SuccessfulWrite(folder.id.clone()),
                                         Some(workspace),
@@ -156,7 +185,9 @@ pub fn resolve(policy: &PolicySnapshot, source: &SourceEvidence) -> Routing {
                     rules.insert((ApprovalRule::Origin(origin.clone()), workspace));
                 }
             }
-            RouteEvidence::PullRequest(repo) | RouteEvidence::RepositoryActivity(repo) => {
+            RouteEvidence::PullRequest(repo)
+            | RouteEvidence::RepositoryActivity(repo)
+            | RouteEvidence::PiFetch(repo, _) => {
                 rules.insert((ApprovalRule::Origin(repo.clone()), None));
             }
         }

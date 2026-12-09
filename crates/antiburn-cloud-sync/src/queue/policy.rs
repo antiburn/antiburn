@@ -108,6 +108,41 @@ impl DispatchGuard {
         self.owner_lock.check().map_err(|_| TransportError::Offline)
     }
 
+    /// Recheck the exact recorded Pi proof and a surviving original approval.
+    /// The caller passes the same file generation to the spool before reserve.
+    pub(crate) fn verify_pi_route(
+        &self,
+        delivery: &Delivery,
+        read: &antiburn_cloud_capture::routing::RoutingEvidence,
+    ) -> std::result::Result<(), TransportError> {
+        if read.file_generation != delivery.source_version {
+            return Err(TransportError::Unauthorized);
+        }
+        self.check_owner()?;
+        let mut connection = open(&self.queue.path).map_err(|_| TransportError::Offline)?;
+        let tx = connection
+            .transaction()
+            .map_err(|_| TransportError::Offline)?;
+        self.check_in(&tx, delivery)?;
+        let evidence: Vec<u8> = tx
+            .query_row(
+                "SELECT evidence FROM sync_delivery_policy WHERE capture_id = ?1",
+                [&delivery.identity.capture_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| TransportError::Offline)?;
+        let mut evidence: SourceEvidence =
+            serde_json::from_slice(&evidence).map_err(|_| TransportError::Rejected)?;
+        evidence.routes.retain(|route| route.matches_pi(read));
+        let policy =
+            PolicyStore::load(&tx, &owner(delivery)).map_err(|_| TransportError::Offline)?;
+        if permission(&policy, delivery, &evidence) == RetryPermission::Send {
+            Ok(())
+        } else {
+            Err(TransportError::Unauthorized)
+        }
+    }
+
     fn check_in(
         &self,
         tx: &Transaction<'_>,
