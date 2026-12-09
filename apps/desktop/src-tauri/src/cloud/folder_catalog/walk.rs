@@ -1,13 +1,12 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    fs::ReadDir,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use super::{
     CatalogStatus, Folder, FolderAccess, FolderId, FolderPage, FolderRoots,
-    access::{AccessPolicy, bounded_path},
+    access::{AccessPolicy, DirectoryEntries, EntryKind, bounded_path},
 };
 
 const MAX_SEEDS: usize = 512;
@@ -30,7 +29,7 @@ struct Seed {
 }
 
 struct Directory {
-    entries: ReadDir,
+    entries: DirectoryEntries,
     remaining_depth: usize,
     suggest_children: bool,
 }
@@ -77,6 +76,7 @@ impl Walk {
             )
             .chain(recorded.into_iter().map(|path| (path, SeedKind::Recorded)));
         let mut walk = Self::empty();
+        walk.gaps = roots.ghq_incomplete;
         for (path, kind) in seeds.by_ref().take(MAX_SEEDS) {
             if bounded_path(&path) {
                 walk.seeds.push_back(Seed { path, kind });
@@ -92,6 +92,10 @@ impl Walk {
         let mut walk = Self::empty();
         walk.gaps = true;
         walk
+    }
+
+    pub(super) fn visits(&self) -> usize {
+        self.visits
     }
 
     fn empty() -> Self {
@@ -160,10 +164,8 @@ impl Walk {
                 self.directories.pop();
                 return;
             };
-            let entry = entry.and_then(|entry| Ok((entry.file_type()?, entry)));
             match entry {
-                Ok((kind, entry)) if kind.is_dir() => {
-                    let candidate = entry.path();
+                Ok((candidate, EntryKind::Directory)) => {
                     if skip_child(&candidate, policy.home.as_deref()) {
                         return;
                     }
@@ -223,7 +225,7 @@ impl Walk {
     fn descend(
         &mut self,
         path: PathBuf,
-        entries: ReadDir,
+        entries: DirectoryEntries,
         remaining_depth: usize,
         suggest_children: bool,
     ) {

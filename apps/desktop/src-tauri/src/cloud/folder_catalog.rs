@@ -2,6 +2,8 @@
 
 mod access;
 mod roots;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix_paths;
 mod walk;
 mod worktrees;
 
@@ -27,6 +29,7 @@ use walk::Walk;
 const PAGE_VISITS: usize = 128;
 const PAGE_TIME: Duration = Duration::from_millis(100);
 const INSPECT_TIME: Duration = Duration::from_secs(2);
+const STALL_TIME: Duration = Duration::from_secs(2);
 static FILESYSTEM_SLOTS: Semaphore = Semaphore::const_new(2);
 
 /// A device-local folder ID. A ready ID binds the canonical path and opened
@@ -97,31 +100,37 @@ impl Folder {
     }
 }
 
-/// Verify one absolute local path. Approval callers must compare a current
-/// `Ready` ID with the exact ID the user reviewed. A timeout or a directory
-/// whose identity cannot be proved returns an unavailable display row.
-pub async fn inspect_folder(
-    path: &Path,
-    home: Option<&Path>,
-    granted_dirs: &HashSet<String>,
-) -> Folder {
+/// Verify one absolute local path without prompting for protected access.
+/// Approval callers must match a current `Ready` ID to the reviewed ID.
+pub async fn inspect_folder(path: &Path, granted_dirs: &HashSet<String>) -> Folder {
+    inspect(path, background_grants(granted_dirs.clone())).await
+}
+
+/// Verify a path during a current user action. The OS can ask for access
+/// again even if the app previously saved a grant. Do not call on startup
+/// or from a background refresh.
+pub async fn inspect_selected_folder(path: &Path, granted_dirs: &HashSet<String>) -> Folder {
+    inspect(path, granted_dirs.clone()).await
+}
+
+async fn inspect(path: &Path, granted_dirs: HashSet<String>) -> Folder {
     let deadline = Instant::now() + INSPECT_TIME;
     let Ok(permit) = timeout_at(deadline, FILESYSTEM_SLOTS.acquire()).await else {
         return Folder::blocked(path.to_owned(), FolderAccess::Unavailable);
     };
     let permit = permit.expect("catalog slots stay open");
-    let policy = access::AccessPolicy {
-        home: home.map(Path::to_owned),
-        granted_dirs: granted_dirs.clone(),
-    };
     let owned_path = path.to_owned();
     let task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         if Instant::now() >= deadline {
             return Folder::blocked(owned_path, FolderAccess::Unavailable);
         }
-        match policy.inspect_directory(&owned_path) {
-            Ok((folder, _)) => folder,
+        let policy = access::AccessPolicy {
+            home: antiburn_local::paths::home_dir(),
+            granted_dirs,
+        };
+        match policy.inspect_folder(&owned_path) {
+            Ok(folder) => folder,
             Err(access) => Folder::blocked(owned_path, access),
         }
     });
@@ -129,6 +138,14 @@ pub async fn inspect_folder(
         Ok(Ok(folder)) if Instant::now() < deadline => folder,
         _ => Folder::blocked(path.to_owned(), FolderAccess::Unavailable),
     }
+}
+
+fn background_grants(mut granted_dirs: HashSet<String>) -> HashSet<String> {
+    // macOS can reset Files and Folders access without notifying the app.
+    if cfg!(target_os = "macos") {
+        granted_dirs.clear();
+    }
+    granted_dirs
 }
 
 /// Whether another page can advance the crawl under the same access policy.
@@ -156,7 +173,8 @@ pub struct FolderPage {
 pub struct FolderCatalog {
     access: Arc<access::AccessPolicy>,
     walk: Option<Walk>,
-    pending: Option<JoinHandle<(Walk, FolderPage)>>,
+    pending: Option<JoinHandle<(Walk, FolderPage, bool)>>,
+    progress_deadline: Option<Instant>,
 }
 
 impl FolderCatalog {
@@ -171,23 +189,34 @@ impl FolderCatalog {
     ) -> Self {
         let access = Arc::new(access::AccessPolicy {
             home: roots.home.clone(),
-            granted_dirs,
+            granted_dirs: background_grants(granted_dirs),
         });
         Self {
             access,
             walk: Some(Walk::new(roots, selected, recorded)),
             pending: None,
+            progress_deadline: None,
         }
     }
 
     /// Check a bounded page on a blocking worker. Return `More` with no rows
     /// if the worker has not returned by the deadline. A later call receives
-    /// the same page. An OS call in progress keeps its slot until it returns.
+    /// the same page. A stalled scan ends as `Incomplete`. An OS call in
+    /// progress keeps its slot until it returns.
     pub async fn next_page(&mut self) -> Result<FolderPage, tokio::task::JoinError> {
-        let deadline = Instant::now() + PAGE_TIME;
+        let now = Instant::now();
+        let progress_deadline = *self.progress_deadline.get_or_insert(now + STALL_TIME);
+        if now >= progress_deadline {
+            if let Some(task) = self.pending.take() {
+                task.abort();
+            }
+            self.walk = Some(Walk::failed());
+            return Ok(empty_page(CatalogStatus::Incomplete));
+        }
+        let deadline = (now + PAGE_TIME).min(progress_deadline);
         if self.pending.is_none() {
             let Ok(permit) = timeout_at(deadline, FILESYSTEM_SLOTS.acquire()).await else {
-                return Ok(waiting_page());
+                return Ok(empty_page(CatalogStatus::More));
             };
             let permit = permit.expect("catalog slots stay open");
             let access = Arc::clone(&self.access);
@@ -195,16 +224,18 @@ impl FolderCatalog {
             self.pending = Some(tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let budget = deadline.saturating_duration_since(Instant::now());
+                let visits = walk.visits();
                 let page = walk.advance(&access, PAGE_VISITS, budget);
-                (walk, page)
+                let progressed = walk.visits() > visits;
+                (walk, page, progressed)
             }));
         }
         let task = self.pending.as_mut().expect("catalog page started");
         let Ok(finished) = timeout_at(deadline, task).await else {
-            return Ok(waiting_page());
+            return Ok(empty_page(CatalogStatus::More));
         };
         self.pending = None;
-        let (walk, page) = match finished {
+        let (walk, page, progressed) = match finished {
             Ok(result) => result,
             Err(error) => {
                 self.walk = Some(Walk::failed());
@@ -212,6 +243,9 @@ impl FolderCatalog {
             }
         };
         self.walk = Some(walk);
+        if progressed || page.status != CatalogStatus::More {
+            self.progress_deadline = None;
+        }
         Ok(page)
     }
 
@@ -245,10 +279,10 @@ impl Drop for FolderCatalog {
     }
 }
 
-fn waiting_page() -> FolderPage {
+fn empty_page(status: CatalogStatus) -> FolderPage {
     FolderPage {
         folders: Vec::new(),
         removed_ids: Vec::new(),
-        status: CatalogStatus::More,
+        status,
     }
 }

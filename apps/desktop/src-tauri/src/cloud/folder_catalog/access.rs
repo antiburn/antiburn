@@ -1,14 +1,17 @@
 use std::{
     collections::HashSet,
-    fs::{self, File, ReadDir},
+    fs::File,
     io::{self, Read},
     path::{Path, PathBuf},
     time::{Duration, UNIX_EPOCH},
 };
 
-use antiburn_local::paths::protected::{
-    ProjectAccessDecision, project_access_decision_in, project_path_access_in,
-};
+use antiburn_local::paths::protected::{ProjectAccessDecision, project_access_decision_in};
+#[cfg(windows)]
+use {antiburn_local::paths::protected::project_path_access_in, std::fs};
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::unix_paths;
 
 use super::{Folder, FolderAccess, FolderId};
 
@@ -27,6 +30,66 @@ pub(super) struct DirectoryIdentity {
     pub(super) created: Duration,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EntryKind {
+    Directory,
+    File,
+    Link,
+    Other,
+}
+
+pub(super) struct DirectoryEntries {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    path: PathBuf,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    entries: unix_paths::DirectoryStream,
+    #[cfg(windows)]
+    entries: fs::ReadDir,
+}
+
+impl Iterator for DirectoryEntries {
+    type Item = io::Result<(PathBuf, EntryKind)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.entries
+                .next()
+                .map(|entry| entry.map(|(name, mode)| (self.path.join(name), kind_from_mode(mode))))
+                .transpose()
+        }
+        #[cfg(windows)]
+        {
+            self.entries.next().map(|entry| {
+                entry.and_then(|entry| Ok((entry.path(), kind_from_type(entry.file_type()?))))
+            })
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn kind_from_mode(mode: libc::mode_t) -> EntryKind {
+    match mode {
+        libc::S_IFDIR => EntryKind::Directory,
+        libc::S_IFREG => EntryKind::File,
+        libc::S_IFLNK => EntryKind::Link,
+        _ => EntryKind::Other,
+    }
+}
+
+#[cfg(windows)]
+fn kind_from_type(kind: fs::FileType) -> EntryKind {
+    if kind.is_dir() {
+        EntryKind::Directory
+    } else if kind.is_file() {
+        EntryKind::File
+    } else if kind.is_symlink() {
+        EntryKind::Link
+    } else {
+        EntryKind::Other
+    }
+}
+
 pub(super) fn bounded_path(path: &Path) -> bool {
     path.is_absolute()
         && path
@@ -38,7 +101,7 @@ pub(super) fn bounded_path(path: &Path) -> bool {
 impl AccessPolicy {
     /// Check policy before inspecting path components. In particular, do not
     /// open protected paths to find out whether the OS would display a prompt.
-    pub(super) fn check(&self, path: &Path) -> Result<(), FolderAccess> {
+    fn check(&self, path: &Path) -> Result<(), FolderAccess> {
         if !bounded_path(path) {
             return Err(FolderAccess::Unsupported);
         }
@@ -50,43 +113,74 @@ impl AccessPolicy {
             }
             ProjectAccessDecision::DeferredUncertain => return Err(FolderAccess::Unsupported),
         }
-        match project_path_access_in(home, path, &self.granted_dirs) {
-            ProjectAccessDecision::Allowed => Ok(()),
-            ProjectAccessDecision::DeferredProtected(name) => {
-                Err(FolderAccess::RequiresGrant(name))
-            }
-            ProjectAccessDecision::DeferredUncertain => Err(FolderAccess::Unavailable),
+        #[cfg(windows)]
+        if !project_path_access_in(home, path, &self.granted_dirs).is_allowed() {
+            return Err(FolderAccess::Unavailable);
         }
+        Ok(())
     }
 
-    /// `read_dir` tests access that filesystem metadata alone does not prove.
-    pub(super) fn open_directory(&self, path: &Path) -> Result<(PathBuf, ReadDir), FolderAccess> {
-        let canonical = self.canonical_directory_path(path)?;
-        let entries = fs::read_dir(&canonical).map_err(access_error)?;
-        Ok((canonical, entries))
-    }
-
-    fn canonical_directory_path(&self, path: &Path) -> Result<PathBuf, FolderAccess> {
+    fn open_handle(&self, path: &Path) -> Result<(PathBuf, File), FolderAccess> {
         self.check(path)?;
-        let canonical = fs::canonicalize(path).map_err(access_error)?;
-        if canonical.as_os_str() != path.as_os_str() {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let (canonical, opened) = {
+            let opened = unix_paths::open_directory(path).map_err(access_error)?;
+            let canonical = unix_paths::opened_path(&opened).map_err(access_error)?;
+            (canonical, opened)
+        };
+        #[cfg(windows)]
+        let (canonical, opened) = {
+            let canonical = fs::canonicalize(path).map_err(access_error)?;
             self.check(&canonical)?;
-        }
-        Ok(canonical)
+            let opened = open_windows_directory_handle(&canonical)?;
+            (canonical, opened)
+        };
+        self.check(&canonical)?;
+        Ok((canonical, opened))
     }
 
-    /// Pin the opened directory while checking list access and rechecking
-    /// its name. A replacement during the check cannot supply a ready ID.
-    pub(super) fn inspect_directory(&self, path: &Path) -> Result<(Folder, ReadDir), FolderAccess> {
-        let path = self.canonical_directory_path(path)?;
-        let opened = open_directory_handle(&path)?;
+    pub(super) fn open_directory(
+        &self,
+        path: &Path,
+    ) -> Result<(PathBuf, DirectoryEntries), FolderAccess> {
+        let (path, opened) = self.open_handle(path)?;
+        let entries = self.directory_entries(&path, opened)?;
+        Ok((path, entries))
+    }
+
+    fn directory_entries(
+        &self,
+        path: &Path,
+        opened: File,
+    ) -> Result<DirectoryEntries, FolderAccess> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return Ok(DirectoryEntries {
+            path: path.to_owned(),
+            entries: unix_paths::DirectoryStream::open(opened).map_err(access_error)?,
+        });
+        #[cfg(windows)]
+        {
+            let _opened = opened;
+            self.check(path)?;
+            Ok(DirectoryEntries {
+                entries: fs::read_dir(path).map_err(access_error)?,
+            })
+        }
+    }
+
+    /// Pin the opened directory while checking list access and recheck its
+    /// name before reporting its identity.
+    pub(super) fn inspect_directory(
+        &self,
+        path: &Path,
+    ) -> Result<(Folder, DirectoryEntries), FolderAccess> {
+        let (path, opened) = self.open_handle(path)?;
         let identity = directory_identity(&opened)?;
-        let entries = fs::read_dir(&path).map_err(access_error)?;
-        let has_git_marker = fs::symlink_metadata(path.join(".git"))
-            .is_ok_and(|metadata| metadata.is_file() || metadata.is_dir());
-        self.check(&path)?;
-        let current = open_directory_handle(&path)?;
-        if identity != directory_identity(&current)? {
+        let has_git_marker = self
+            .kind(&path.join(".git"))
+            .is_ok_and(|kind| matches!(kind, Some(EntryKind::Directory | EntryKind::File)));
+        let entries = self.directory_entries(&path, opened)?;
+        if self.directory_identity(&path)? != identity {
             return Err(FolderAccess::Unavailable);
         }
         Ok((
@@ -101,6 +195,40 @@ impl AccessPolicy {
         ))
     }
 
+    pub(super) fn inspect_folder(&self, path: &Path) -> Result<Folder, FolderAccess> {
+        self.inspect_directory(path).map(|(folder, _)| folder)
+    }
+
+    pub(super) fn directory_identity(
+        &self,
+        path: &Path,
+    ) -> Result<DirectoryIdentity, FolderAccess> {
+        let (_, directory) = self.open_handle(path)?;
+        directory_identity(&directory)
+    }
+
+    pub(super) fn kind(&self, path: &Path) -> Result<Option<EntryKind>, FolderAccess> {
+        self.check(path)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let kind = {
+            let parent = path.parent().ok_or(FolderAccess::Unsupported)?;
+            let dir = match unix_paths::open_directory(parent) {
+                Ok(dir) => dir,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(access_error(error)),
+            };
+            let name = path.file_name().ok_or(FolderAccess::Unsupported)?;
+            unix_paths::entry_mode(&dir, name).map(kind_from_mode)
+        };
+        #[cfg(windows)]
+        let kind = fs::symlink_metadata(path).map(|metadata| kind_from_type(metadata.file_type()));
+        match kind {
+            Ok(kind) => Ok(Some(kind)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(access_error(error)),
+        }
+    }
+
     /// Read a small local metadata file. Do not read from a symlink, junction,
     /// socket, or pipe. `None` means the file is absent.
     pub(super) fn read_regular(
@@ -108,30 +236,25 @@ impl AccessPolicy {
         path: &Path,
         limit: usize,
     ) -> Result<Option<Vec<u8>>, FolderAccess> {
-        self.check(path)?;
-        let metadata = match fs::symlink_metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(access_error(error)),
-        };
-        if !metadata.is_file() || metadata.len() > limit as u64 {
-            return Err(FolderAccess::Unavailable);
+        match self.kind(path)? {
+            Some(EntryKind::File) => {}
+            None => return Ok(None),
+            Some(_) => return Err(FolderAccess::Unavailable),
         }
-        let mut options = fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let file = unix_paths::open_file(path).map_err(access_error)?;
         #[cfg(windows)]
-        {
+        let file = {
             use std::os::windows::fs::OpenOptionsExt;
             use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        }
-        let file = options.open(path).map_err(access_error)?;
-        if !file.metadata().map_err(access_error)?.is_file() {
+            fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+                .map_err(access_error)?
+        };
+        let metadata = file.metadata().map_err(access_error)?;
+        if !metadata.is_file() || metadata.len() > limit as u64 {
             return Err(FolderAccess::Unavailable);
         }
         let mut bytes = Vec::new();
@@ -145,23 +268,22 @@ impl AccessPolicy {
     }
 }
 
-fn open_directory_handle(path: &Path) -> Result<File, FolderAccess> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+#[cfg(windows)]
+fn open_windows_directory_handle(path: &Path) -> Result<File, FolderAccess> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    let directory = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(access_error)?;
+    let metadata = directory.metadata().map_err(access_error)?;
+    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(FolderAccess::Unavailable);
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        };
-        options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    options.open(path).map_err(access_error)
+    Ok(directory)
 }
 
 fn directory_identity(directory: &File) -> Result<DirectoryIdentity, FolderAccess> {

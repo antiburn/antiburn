@@ -1,4 +1,5 @@
 use super::*;
+use std::fs;
 
 fn count(policy: &AccessPolicy, folder: &Folder) -> WorktreeCount {
     super::count(policy, folder, Instant::now() + CHECK_TIME)
@@ -167,6 +168,24 @@ fn worktree_registration_limit_never_returns_zero_for_a_partial_check() {
     assert_eq!(
         count(&fixture.policy, &fixture.main),
         WorktreeCount::Exact(0)
+    );
+}
+
+#[test]
+fn separate_git_directory_without_a_proved_link_is_unavailable() {
+    let fixture = Fixture::new();
+    let marker = fixture.main.path.join(".git");
+    let separate = fixture.home.join("metadata");
+    let id = fixture.policy.directory_identity(&marker).unwrap();
+    fs::rename(&marker, &separate).unwrap();
+    assert_eq!(
+        recheck_common(&fixture.policy, &marker, &id),
+        Err(WorktreeCount::Unavailable)
+    );
+    fs::write(&marker, format!("gitdir: {}\n", separate.display())).unwrap();
+    assert_eq!(
+        count(&fixture.policy, &fixture.main),
+        WorktreeCount::Unavailable
     );
 }
 
