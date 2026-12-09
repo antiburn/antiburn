@@ -416,7 +416,9 @@ function AccountSessionFolders({ id, local, cloud, value }: SessionFoldersProps)
       <p className="px-1 type-footnote text-label-secondary">
         {personal
           ? "Choose where to sync sessions for each folder."
-          : "Connect to Antiburn Cloud to sync sessions."}
+          : value?.cloud.status === "signed_in"
+            ? "Folder sync choices require a Personal workspace."
+            : "Connect to Antiburn Cloud to sync sessions."}
       </p>
       <Card divided={false}>
         <ul ref={folderList} aria-label="Session folders" className="divide-y divide-separator">
