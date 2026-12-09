@@ -15,7 +15,7 @@ import {
   type CloudViewSnapshot,
 } from "../../onboarding/CloudSession"
 import { DeviceAccessUpdate } from "../../onboarding/DeviceAccessUpdate"
-import { SettingsRow, SettingsToggleRow } from "./SettingsSearchRows"
+import { SettingsRow, SettingsSectionGroup, SettingsToggleRow } from "./SettingsSearchRows"
 
 function CloudDashboardShortcut({ open }: { open: () => Promise<void> }) {
   const [opening, setOpening] = useState(false)
@@ -295,7 +295,13 @@ export function CloudAccount({
         />
       ) : (
         <>
-          {renderAccount()}
+          {signedIn ? (
+            renderAccount()
+          ) : (
+            <SettingsSectionGroup searchId="cloudUpload" hideTitle>
+              {renderAccount()}
+            </SettingsSectionGroup>
+          )}
           <SettingsRow
             searchId="cloudFolders"
             className="border-t border-separator"

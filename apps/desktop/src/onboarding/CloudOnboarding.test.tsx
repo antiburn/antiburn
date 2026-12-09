@@ -315,6 +315,18 @@ it("cancels only the pending browser attempt before local completion", async () 
   expect(port.cancel).toHaveBeenCalledOnce()
 })
 
+it("finishes locally when cancelling a pending browser approval fails", async () => {
+  const { port } = fixture({ status: "waiting", identity: null, destination: null })
+  vi.mocked(port.cancel).mockRejectedValueOnce(new Error("browser cancellation unavailable"))
+  const done = vi.fn()
+  render(<CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={done} />)
+  await screen.findByRole("button", { name: "Cancel sign-in" })
+  fireEvent.click(screen.getByRole("button", { name: "Continue locally" }))
+  await waitFor(() => expect(done).toHaveBeenCalledOnce())
+  expect(port.cancel).toHaveBeenCalledOnce()
+  expect(port.save).not.toHaveBeenCalled()
+})
+
 it("waits for sign-in verification after the browser returns", async () => {
   const { port } = fixture({ status: "returned", identity: null, destination: null })
   render(

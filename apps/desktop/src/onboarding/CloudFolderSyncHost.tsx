@@ -329,7 +329,7 @@ export function CloudFolderSyncHost({
       {(upload.failed || (uploadStatus?.hasApprovals && !uploadStatus.workerReady)) && (
         <PushButton onClick={statusReader.refresh}>Try again</PushButton>
       )}
-      {uploadActionEnabled && syncFailed && !syncPending && (
+      {uploadActionEnabled && syncFailed && !syncPending && !upload.failed && (
         <PushButton disabled={uploadStatus.paused} onClick={() => void syncNow()}>
           Try again
         </PushButton>
@@ -339,7 +339,7 @@ export function CloudFolderSyncHost({
       )}
     </div>
   )
-  const setupAction = needsDeviceAccess ? (
+  const setupAction = upload.failed ? null : needsDeviceAccess ? (
     deviceRecovery
   ) : setupUnavailable ? (
     <PushButton onClick={() => void checkAgain()}>Try again</PushButton>
@@ -438,7 +438,7 @@ export function CloudFolderSyncHost({
             const durable = await port.readStatus(binding).catch(() => null)
             if (
               !durable?.onboardingComplete ||
-              durable.savedRevision <= savedFolderRevision(expectedRevision)
+              durable.savedRevision < savedFolderRevision(expectedRevision)
             )
               return false
             onStarted?.()

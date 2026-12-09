@@ -160,7 +160,7 @@ export function CloudOnboarding({
     if (busy || (!complete && value.accountBusy)) return
     if (analytics)
       noteCloudAction(screen, complete || !cloud.authEnabled ? "done" : "use_locally")
-    if (waiting && !(await session.cancelSilently())) return
+    if (waiting) await session.cancelSilently()
     onComplete()
   }
 

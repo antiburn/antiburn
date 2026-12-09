@@ -272,7 +272,13 @@ it("saves a Settings change only on confirmation and publishes one durable statu
   const catalogReads = folderSync.read.mock.calls.length
   publishStatus({ uploading: true, sessionsLeft: 1, uploadsLeft: 3 })
   expect(await screen.findByText("Uploading · at least 3 uploads left")).toBeVisible()
-  publishStatus({ uploading: false, coverageComplete: true, sessionsLeft: 0, uploadsLeft: 0 })
+  publishStatus({ uploading: false, coverageComplete: true, bytesLeft: 0 })
+  expect(await screen.findByText("3 uploads queued")).toBeVisible()
+  publishStatus({ awaitingConfirmation: 1 })
+  expect(
+    await screen.findByText("Waiting for Cloud to confirm 1 upload · 3 uploads for 1 session"),
+  ).toBeVisible()
+  publishStatus({ sessionsLeft: 0, uploadsLeft: 0, awaitingConfirmation: 0 })
   expect(
     await screen.findByText("Up to date", { selector: "span:not(.sr-only)" }),
   ).toBeVisible()

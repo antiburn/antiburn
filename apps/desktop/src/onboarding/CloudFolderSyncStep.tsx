@@ -1059,12 +1059,19 @@ export function CloudFolderSyncStep({
           }
           onCancel={restoreOpener}
         >
+          {settings &&
+            pending.kind !== "remove" &&
+            pending.workspaceId !== null &&
+            confirmation && (
+              <p>
+                This sends full matching sessions to{" "}
+                {workspaces.get(pending.workspaceId)?.label ?? "the selected workspace"}.
+                Matching Git checkouts can also sync. New approvals include the last 30 days of
+                activity.
+              </p>
+            )}
           {pending.kind === "approve" && (
             <>
-              <p>
-                Sync full sessions for this folder in{" "}
-                {workspaces.get(pending.workspaceId)?.label ?? "the selected workspace"}.
-              </p>
               <div className="folder-sync-dialog-actions">
                 {cancelDialog}
                 <button

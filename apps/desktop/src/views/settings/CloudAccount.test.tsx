@@ -4,6 +4,7 @@ import { expect, it, vi } from "vitest"
 import { emptyCloudSnapshot, type CloudSnapshot } from "../../lib/cloud"
 import { CloudSession } from "../../onboarding/CloudSession"
 import { CloudAccount } from "./CloudAccount"
+import { SettingsTargetFocus } from "./SettingsTargetFocus"
 import { cloudAccountFixture } from "../../onboarding/__tests__/cloudAccountFixture"
 
 function fixture(initial?: CloudSnapshot) {
@@ -57,6 +58,21 @@ function Account({ session }: { session: CloudSession }) {
   )
   return <CloudAccount session={session} value={value} />
 }
+
+it("focuses the sign-in action when upload settings need account setup", async () => {
+  const { session } = fixture()
+  const container = document.createElement("div")
+  document.body.append(container)
+  render(<Account session={session} />, { container })
+  const signIn = await screen.findByRole("button", { name: "Sign in with GitHub" })
+  container.querySelector<HTMLElement>(
+    '[data-settings-control="cloudUpload"]',
+  )!.scrollIntoView = vi.fn()
+  new SettingsTargetFocus().attach(container, "sessions", "cloudUpload", 1)()
+  expect(signIn).toHaveFocus()
+  expect(signIn).toHaveTextContent("Sign in with GitHub")
+  expect(screen.queryByRole("switch")).toBeNull()
+})
 
 it("shows the signed-in avatar in Settings without moving focus from Sign out", async () => {
   const avatarUrl = "https://avatars.githubusercontent.com/u/42?v=4"

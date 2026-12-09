@@ -929,9 +929,6 @@ async fn save_confirmed(
     };
     let approve = selection::verify(catalog.folders(), &confirmation)?;
     let onboarding = matches!(confirmation.mode, selection::Mode::Onboarding);
-    if onboarding && approve.is_empty() {
-        return Err("Choose a folder to start syncing.".into());
-    }
     if !approve.is_empty() && !host.ready.load(Ordering::Acquire) {
         return Ok(SaveResult::Blocked {
             reason: "capture-unavailable",
