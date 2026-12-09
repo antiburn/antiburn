@@ -103,7 +103,7 @@ impl Authority for TestAuthority {
     }
 }
 
-fn materialize_sources(root: &Path, project: &Path) -> Vec<RootScope> {
+fn materialize_sources(root: &Path, project: &Path, owner: &PolicyOwner) -> Vec<RootScope> {
     use CaptureSourceKind::*;
     let package = Path::new(PACKAGE);
     let mut sources: Vec<_> = [
@@ -132,6 +132,10 @@ fn materialize_sources(root: &Path, project: &Path) -> Vec<RootScope> {
         source_scope_id: "cursor-desktop".into(),
         source_kind: CursorIdeComposer.into(),
     });
+    for source in &mut sources {
+        source.source_scope_id =
+            source_scan::scope_at(owner, source.source_kind, Path::new(&source.path)).unwrap();
+    }
     sources
 }
 
@@ -163,6 +167,7 @@ async fn scan_sources(
                     .unwrap()
                     .unwrap();
                 let read = sources::read_source(source, &limits, &|| true).unwrap();
+                assert!(source_scan::matching_store(owner, &read.locator).is_some());
                 let observation = observe::make_observation(
                     (read, READ_AT),
                     &saved,
@@ -244,7 +249,7 @@ async fn reviewed_desktop_folder_reaches_eight_provider_receipts() {
     assert_eq!(progress.uploads_left, 0);
     drop(queue);
     let queue = open_queue(database.clone()).await.unwrap();
-    let sources = materialize_sources(&root, &project);
+    let sources = materialize_sources(&root, &project, &owner);
     let source_scopes: BTreeSet<_> = sources
         .iter()
         .map(|source| source.source_scope_id.clone())

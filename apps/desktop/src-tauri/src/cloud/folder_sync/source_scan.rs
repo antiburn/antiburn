@@ -339,7 +339,11 @@ pub(super) fn matching_store(owner: &PolicyOwner, locator: &SourceLocator) -> Op
 }
 
 #[cfg(unix)]
-fn scope_at(owner: &PolicyOwner, kind: SourceKind, path: &Path) -> Result<String, Error> {
+pub(super) fn scope_at(
+    owner: &PolicyOwner,
+    kind: SourceKind,
+    path: &Path,
+) -> Result<String, Error> {
     use std::os::unix::fs::MetadataExt;
 
     fn identity(path: &Path, directory: bool) -> Result<(u64, u64, std::time::SystemTime), Error> {
@@ -387,7 +391,11 @@ fn scope_at(owner: &PolicyOwner, kind: SourceKind, path: &Path) -> Result<String
 }
 
 #[cfg(not(unix))]
-fn scope_at(_owner: &PolicyOwner, _kind: SourceKind, _path: &Path) -> Result<String, Error> {
+pub(super) fn scope_at(
+    _owner: &PolicyOwner,
+    _kind: SourceKind,
+    _path: &Path,
+) -> Result<String, Error> {
     Err(Error::UnsupportedPlatform)
 }
 
