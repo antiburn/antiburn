@@ -50,7 +50,7 @@ fn display_paths_are_home_relative_only_on_macos_and_linux() {
 }
 
 #[tokio::test]
-async fn preloaded_and_picked_catalogs_keep_secondary_rows_and_native_paths() {
+async fn preloaded_and_picked_catalogs_group_a_clone_and_its_worktree_under_the_named_checkout() {
     use crate::cloud::folder_catalog::{FolderCatalog, inspect_folder_pick};
     use std::fs;
 
@@ -58,21 +58,23 @@ async fn preloaded_and_picked_catalogs_keep_secondary_rows_and_native_paths() {
     let home = temp.path().canonicalize().unwrap();
     let parent = home.join("dev");
     let primary = parent.join("docs");
-    let secondary = parent.join("docs-feature");
-    let common = primary.join(".git");
-    let registration = common.join("worktrees/docs-feature");
-    fs::create_dir_all(common.join("refs")).unwrap();
-    fs::create_dir(common.join("objects")).unwrap();
-    fs::write(
-        common.join("config"),
-        "[remote \"origin\"]\n\turl = https://github.com/example/docs.git\n",
-    )
-    .unwrap();
-    fs::create_dir_all(&registration).unwrap();
-    fs::create_dir(&secondary).unwrap();
-    for git_dir in [&common, &registration] {
+    let clone = parent.join("docs-stack-rebase");
+    let secondary = parent.join("docs-stack-routing");
+    let common = clone.join(".git");
+    let registration = common.join("worktrees/docs-stack-routing");
+    for git_dir in [primary.join(".git"), common.clone()] {
+        fs::create_dir_all(git_dir.join("refs")).unwrap();
+        fs::create_dir(git_dir.join("objects")).unwrap();
+        fs::write(
+            git_dir.join("config"),
+            "[remote \"origin\"]\n\turl = https://github.com/example/docs.git\n",
+        )
+        .unwrap();
         fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
     }
+    fs::create_dir_all(&registration).unwrap();
+    fs::create_dir(&secondary).unwrap();
+    fs::write(registration.join("HEAD"), "ref: refs/heads/main\n").unwrap();
     fs::write(registration.join("commondir"), "../..\n").unwrap();
     fs::write(
         registration.join("gitdir"),
@@ -112,7 +114,6 @@ async fn preloaded_and_picked_catalogs_keep_secondary_rows_and_native_paths() {
             .unwrap();
         let rows = catalog.display_rows(Some(&home), &checkouts);
         let primary_row = rows.iter().find(|row| row.name == "docs").unwrap();
-        let secondary_row = rows.iter().find(|row| row.name == "docs-feature").unwrap();
         assert_eq!(primary_row.counts.worktrees, Some(1));
         assert!(
             serde_json::to_value(primary_row)
@@ -120,16 +121,22 @@ async fn preloaded_and_picked_catalogs_keep_secondary_rows_and_native_paths() {
                 .get("sameOriginAsPrimary")
                 .is_none()
         );
-        let serialized = serde_json::to_value(secondary_row).unwrap();
-        assert_eq!(serialized["primaryCheckoutId"], primary_row.id);
-        assert_eq!(serialized["sameOriginAsPrimary"], true);
-        assert_eq!(secondary_row.parent_id, primary_row.parent_id);
-        assert_eq!(secondary_row.counts.worktrees, Some(1));
-        assert_eq!(catalog.saved_folder(&secondary_row.id).path, secondary);
-        if cfg!(any(target_os = "macos", target_os = "linux")) {
-            assert_eq!(secondary_row.display_path, "~/dev/docs-feature");
+        for (name, path) in [
+            ("docs-stack-rebase", &clone),
+            ("docs-stack-routing", &secondary),
+        ] {
+            let row = rows.iter().find(|row| row.name == name).unwrap();
+            let serialized = serde_json::to_value(row).unwrap();
+            assert_eq!(serialized["primaryCheckoutId"], primary_row.id);
+            assert_eq!(serialized["sameOriginAsPrimary"], true);
+            assert_eq!(row.parent_id, primary_row.parent_id);
+            assert_eq!(row.counts.worktrees, Some(1));
+            assert_eq!(&catalog.saved_folder(&row.id).path, path);
+            if cfg!(any(target_os = "macos", target_os = "linux")) {
+                assert_eq!(row.display_path, format!("~/dev/{name}"));
+            }
         }
-        assert_eq!(catalog.folders().len(), 3);
+        assert_eq!(catalog.folders().len(), 4);
     }
 }
 

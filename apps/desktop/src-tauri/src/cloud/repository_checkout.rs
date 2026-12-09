@@ -529,7 +529,7 @@ mod unix {
     async fn core_allows_checkout(bytes: &[u8], deadline: Instant) -> bool {
         let output = read_config(
             bytes,
-            &["--get-regexp", "^core\\.(bare|worktree)$"],
+            &["--type=bool", "--get-regexp", "^core\\.(bare|worktree)$"],
             1024,
             deadline,
         )
@@ -633,6 +633,12 @@ mod tests {
         assert_eq!(lookup_checkout_origin(&root).await, CheckoutOrigin::Plain);
         let project = root.join("project");
         repo(&project).await;
+        git(&project, &["config", "--local", "core.bare", "no"]).await;
+        assert_origin(
+            lookup_checkout_origin(&project).await,
+            &project,
+            ORIGIN_LABEL,
+        );
         git(
             &project,
             &["config", "--local", "--unset", "remote.origin.url"],

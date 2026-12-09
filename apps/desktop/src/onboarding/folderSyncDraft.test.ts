@@ -10,7 +10,9 @@ import {
   getFolderSyncRows,
   getFolderSyncSuggestions,
   getFolderSyncWorkspace,
+  getFolderSyncWorktreeDuplicates,
   getReviewedFolderAssignments,
+  getSuggestedCheckouts,
   isFolderAncestor,
   omitRedundantWorktreeReviews,
   removeFolderFromDraft,
@@ -142,6 +144,63 @@ it("does not create a separate folder approval for a worktree represented by its
   expect(
     ids(getFolderSyncReady(catalog, addFolderToDraft(catalog, empty, "worktree"))),
   ).toEqual(["worktree"])
+})
+
+it("groups automatic clones and worktrees without hiding separate folder choices", () => {
+  const { inputs } = createFolderSyncFixture("empty")
+  const clone = {
+    id: "stack-rebase",
+    parentId: "projects",
+    primaryCheckoutId: "antiburn",
+    sameOriginAsPrimary: true,
+    name: "antiburn-stack-rebase",
+    displayPath: "~/Work/Projects/antiburn-stack-rebase",
+    kind: "repository",
+    access: "ready",
+  } as const
+  const worktree = {
+    ...clone,
+    id: "stack-routing",
+    name: "antiburn-stack-routing",
+    displayPath: "~/Work/Projects/antiburn-stack-routing",
+  }
+  const catalog = { ...inputs, folders: [...inputs.folders, clone, worktree] }
+  const suggestions = getSuggestedCheckouts(catalog, "projects", new Set(["antiburn"]))
+  expect(suggestions.map(({ id }) => id)).toEqual(["antiburn", "website"])
+
+  const draft = addFolderToDraft(catalog, createFolderSyncDraft(catalog), "projects")
+  const rows = getFolderSyncRows(catalog, draft)
+  expect(getFolderSyncWorktreeDuplicates(rows)).toEqual(
+    new Map([
+      [clone.id, "antiburn"],
+      [worktree.id, "antiburn"],
+    ]),
+  )
+  expect(getFolderSyncWorktreeDuplicates(rows, [clone.id])).toEqual(
+    new Map([[worktree.id, "antiburn"]]),
+  )
+  const selected = omitRedundantWorktreeReviews(catalog, draft, [clone.id])
+  expect(ids(getFolderSyncReady(catalog, selected))).toContain(clone.id)
+  expect(ids(getFolderSyncReady(catalog, selected))).not.toContain(worktree.id)
+
+  const manual = addFolderToDraft(catalog, createFolderSyncDraft(catalog), worktree.id)
+  const combined = confirmFolderOverlap(catalog, manual, "projects", personalWorkspaceId)
+  const teamChoice = setFolderWorkspace(catalog, combined, worktree.id, teamWorkspaceId)
+  for (const choice of [combined, teamChoice]) {
+    expect(
+      getFolderSyncWorktreeDuplicates(getFolderSyncRows(catalog, choice)).has(worktree.id),
+    ).toBe(false)
+  }
+
+  const laterCatalog = {
+    ...catalog,
+    folders: [
+      ...catalog.folders,
+      { ...clone, id: "nested", parentId: worktree.id, name: "Nested repository" },
+    ],
+  }
+  const added = addFolderToDraft(inputs, createFolderSyncDraft(inputs), "projects")
+  expect(getFolderSyncRows(laterCatalog, added)[0]?.reviewableChildren).toEqual([worktree])
 })
 
 it("keeps a reviewed child visible when the catalog finds an intermediate folder", () => {

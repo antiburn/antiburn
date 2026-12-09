@@ -248,7 +248,8 @@ function reviewedPrimary(
   folder: Folder,
   workspaceId: WorkspaceId,
 ) {
-  if (!folder.primaryCheckoutId || !folder.sameOriginAsPrimary) return false
+  if (!folder.primaryCheckoutId || !folder.sameOriginAsPrimary || index.children.has(folder.id))
+    return false
   const primaryId = folder.primaryCheckoutId
   const primary = membership(index, draft, primaryId)
   return (
@@ -329,14 +330,16 @@ export function getSuggestedCheckouts(
       folder.parentId === parentId &&
       folder.kind === "repository" &&
       folderAccessState(folder) === "ready" &&
-      (!folder.primaryCheckoutId || !representedCheckoutIds.has(folder.primaryCheckoutId)),
+      (!folder.sameOriginAsPrimary ||
+        !folder.primaryCheckoutId ||
+        !representedCheckoutIds.has(folder.primaryCheckoutId)),
   )
 }
 
-/** Hide redundant inherited rows for display without changing their approvals. */
+/** Hide redundant inherited rows. Keep separately saved choices and review actions visible. */
 export function getFolderSyncWorktreeDuplicates(
   roots: readonly FolderSyncRow[],
-  needsApprovalIds: readonly FolderId[] = [],
+  keepVisibleIds: readonly FolderId[] = [],
 ) {
   const byId = new Map<FolderId, FolderSyncRow>()
   function visit(rows: readonly FolderSyncRow[]) {
@@ -347,7 +350,7 @@ export function getFolderSyncWorktreeDuplicates(
   }
   visit(roots)
   const primaryByWorktree = new Map<FolderId, FolderId>()
-  const needsApproval = new Set(needsApprovalIds)
+  const keepVisible = new Set(keepVisibleIds)
   for (const [id, row] of byId) {
     const primaryId = row.folder.primaryCheckoutId
     const primary = primaryId === undefined ? undefined : byId.get(primaryId)
@@ -361,7 +364,7 @@ export function getFolderSyncWorktreeDuplicates(
       row.blockedBy ||
       row.children.length ||
       row.reviewableChildren.length ||
-      needsApproval.has(id)
+      keepVisible.has(id)
     )
       continue
     primaryByWorktree.set(id, primary.folder.id)

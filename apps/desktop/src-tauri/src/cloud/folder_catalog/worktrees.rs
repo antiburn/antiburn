@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     path::{Component, Path, PathBuf},
     time::{Duration, Instant},
@@ -55,6 +55,12 @@ struct Checkout {
     identity: DirectoryIdentity,
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum CheckoutGroup<'a> {
+    Origin(&'a str),
+    CommonDirectory(&'a CommonDirectory),
+}
+
 /// A current editor row and its expected native directory identity.
 #[derive(PartialEq, Eq)]
 pub(in crate::cloud) struct CheckoutCandidate {
@@ -99,14 +105,14 @@ pub(super) fn count(policy: &AccessPolicy, folder: &Folder, deadline: Instant) -
     }
 }
 
-/// Group only rows with the same verified common directory. Fetch origin names
-/// can rank rows in that group but do not group independent clones.
+/// Group verified fetch origins across clones for display. A checkout with no
+/// verified origin can only group with other such checkouts in its common directory.
 pub(super) fn display(
     policy: &AccessPolicy,
     candidates: Vec<CheckoutCandidate>,
     deadline: Instant,
 ) -> BTreeMap<FolderId, CheckoutDisplay> {
-    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    let mut checkouts = Vec::new();
     for candidate in candidates {
         if Instant::now() >= deadline {
             break;
@@ -115,54 +121,59 @@ pub(super) fn display(
             verify_checkout(policy, &candidate.path, &candidate.directory_id)
             && Instant::now() < deadline
         {
-            let (origin, name_matches) =
-                checkout.repository.map_or((None, false), |(origin, name)| {
-                    (
-                        Some(origin),
-                        Some(name.as_os_str()) == candidate.path.file_name(),
-                    )
-                });
-            // An epoch timestamp does not establish a usable checkout age.
-            let birthdate =
-                (!checkout.identity.created.is_zero()).then_some(checkout.identity.created);
-            groups.entry(checkout.common).or_default().push((
-                (
-                    !name_matches,
-                    birthdate.is_none(),
-                    birthdate,
-                    candidate.path,
-                    candidate.editor_id,
-                ),
-                origin,
-            ));
+            checkouts.push((candidate, checkout));
         }
     }
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for (candidate, checkout) in &checkouts {
+        let (group, name_matches) = checkout.repository.as_ref().map_or(
+            (CheckoutGroup::CommonDirectory(&checkout.common), false),
+            |(origin, name)| {
+                (
+                    CheckoutGroup::Origin(origin.as_label()),
+                    Some(name.as_os_str()) == candidate.path.file_name(),
+                )
+            },
+        );
+        // An epoch timestamp does not establish a usable checkout age.
+        let birthdate = (!checkout.identity.created.is_zero()).then_some(checkout.identity.created);
+        groups.entry(group).or_default().push((
+            (
+                !name_matches,
+                birthdate.is_none(),
+                birthdate,
+                &candidate.path,
+                &candidate.editor_id,
+            ),
+            &checkout.common,
+        ));
+    }
+
     let mut display = BTreeMap::new();
-    for (common, mut members) in groups {
+    let mut counts = BTreeMap::new();
+    for (group, mut members) in groups {
         members.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
-        let mut members = members
+        let ((_, _, _, _, primary), _) = members[0];
+        let common_directories: BTreeSet<_> = members.iter().map(|(_, common)| *common).collect();
+        let count = common_directories
             .into_iter()
-            .map(|((_, _, _, _, id), origin)| (id, origin));
-        let (primary, primary_origin) = members.next().expect("each group has a checkout");
-        let count = count_registrations(policy, &common, deadline, MAX_REGISTRATIONS).ok();
-        for (secondary, origin) in members {
+            .try_fold(0_u32, |sum, common| {
+                let count = *counts.entry(common).or_insert_with(|| {
+                    count_registrations(policy, common, deadline, MAX_REGISTRATIONS).ok()
+                });
+                sum.checked_add(count?)
+            });
+        for ((_, _, _, _, id), _) in members {
             display.insert(
-                secondary,
+                id.clone(),
                 CheckoutDisplay {
-                    primary_id: Some(primary.clone()),
-                    same_origin_as_primary: origin.is_some() && origin == primary_origin,
+                    primary_id: (id != primary).then(|| primary.clone()),
+                    same_origin_as_primary: id != primary
+                        && matches!(group, CheckoutGroup::Origin(_)),
                     count,
                 },
             );
         }
-        display.insert(
-            primary,
-            CheckoutDisplay {
-                primary_id: None,
-                same_origin_as_primary: false,
-                count,
-            },
-        );
     }
     display
 }

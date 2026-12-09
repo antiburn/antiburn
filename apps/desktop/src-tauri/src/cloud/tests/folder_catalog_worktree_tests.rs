@@ -144,7 +144,7 @@ fn counts_live_linked_worktrees_and_excludes_stale_registrations_and_other_clone
 }
 
 #[test]
-fn a_named_linked_checkout_represents_its_group_but_not_a_separate_clone() {
+fn a_named_checkout_represents_verified_clones_and_counts_their_worktrees_once() {
     let fixture = Fixture::new();
     let origin = "https://github.com/example/repo.git";
     git(&fixture.main.path, &["remote", "add", "origin", origin]);
@@ -161,35 +161,85 @@ fn a_named_linked_checkout_represents_its_group_but_not_a_separate_clone() {
             clone.to_str().unwrap(),
         ],
     );
-    git(&clone, &["remote", "set-url", "origin", origin]);
+    git(
+        &clone,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "git@github.com:example/repo.git",
+        ],
+    );
+    let clone_worktree = fixture.home.join("clone-worktree");
+    git(
+        &clone,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            clone_worktree.to_str().unwrap(),
+        ],
+    );
 
-    let display = fixture.display(&[&other, &clone, &fixture.main.path, &named]);
+    let display = fixture.display(&[&other, &clone, &fixture.main.path, &named, &clone_worktree]);
     let named_id = folder(&fixture.policy, &named).id;
-    let other_id = folder(&fixture.policy, &other).id;
-    let clone_id = folder(&fixture.policy, &clone).id;
-    assert_eq!(display[&named_id].count, Some(2));
+    assert_eq!(display[&named_id].count, Some(3));
     assert_eq!(display[&named_id].primary_id, None);
     assert!(!display[&named_id].same_origin_as_primary);
-    assert_eq!(display[&fixture.main.id].primary_id, Some(named_id.clone()));
-    assert!(display[&fixture.main.id].same_origin_as_primary);
-    assert_eq!(display[&fixture.main.id].count, Some(2));
-    assert_eq!(display[&other_id].primary_id, Some(named_id.clone()));
-    assert!(display[&other_id].same_origin_as_primary);
-    assert_eq!(display[&other_id].count, Some(2));
-    assert_eq!(display[&clone_id].count, Some(0));
-    assert_eq!(display[&clone_id].primary_id, None);
+    for path in [&fixture.main.path, &other, &clone, &clone_worktree] {
+        let id = folder(&fixture.policy, path).id;
+        assert_eq!(display[&id].count, Some(3));
+        assert_eq!(display[&id].primary_id, Some(named_id.clone()));
+        assert!(display[&id].same_origin_as_primary);
+    }
 
-    fs::write(
-        fixture
-            .main
-            .path
-            .join(".git/worktrees/other/config.worktree"),
-        "[remote \"origin\"]\nurl = https://github.com/different/repo.git\n",
-    )
-    .unwrap();
-    let display = fixture.display(&[&other, &named]);
-    assert_eq!(display[&other_id].primary_id, Some(named_id));
-    assert!(!display[&other_id].same_origin_as_primary);
+    fs::create_dir(clone.join(".git/worktrees/incomplete")).unwrap();
+    let display = fixture.display(&[&named, &clone]);
+    assert_eq!(display[&named_id].count, None);
+    assert_eq!(display[&folder(&fixture.policy, &clone).id].count, None);
+}
+
+#[test]
+fn a_checkout_without_a_verified_origin_stays_out_of_the_origin_group() {
+    let fixture = Fixture::new();
+    git(
+        &fixture.main.path,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/repo.git",
+        ],
+    );
+    let named = fixture.add_worktree("repo");
+    let other = fixture.add_worktree("other");
+    let alternative = fixture.add_worktree("alternative");
+
+    for name in ["other", "alternative"] {
+        fs::write(
+            fixture
+                .main
+                .path
+                .join(format!(".git/worktrees/{name}/config.worktree")),
+            "[remote \"origin\"]\nurl = https://github.com/different/repo.git\n",
+        )
+        .unwrap();
+    }
+    let display = fixture.display(&[&other, &named, &alternative]);
+    let named_id = folder(&fixture.policy, &named).id;
+    let other_id = folder(&fixture.policy, &other).id;
+    let alternative_id = folder(&fixture.policy, &alternative).id;
+    assert_eq!(display[&named_id].primary_id, None);
+    let primary = display[&other_id]
+        .primary_id
+        .as_ref()
+        .or(display[&alternative_id].primary_id.as_ref())
+        .unwrap();
+    assert!(primary == &other_id || primary == &alternative_id);
+    assert!(display[primary].primary_id.is_none());
+    for id in [other_id, alternative_id] {
+        assert!(!display[&id].same_origin_as_primary);
+    }
 }
 
 #[test]
