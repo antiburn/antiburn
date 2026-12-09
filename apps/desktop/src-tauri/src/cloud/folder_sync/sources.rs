@@ -287,6 +287,7 @@ pub(super) struct ProviderPage {
     pub(super) next_cursor: Option<String>,
     pub(super) complete: bool,
     pub(super) partial: bool,
+    #[cfg(test)]
     pub(super) visited: usize,
 }
 
@@ -344,6 +345,7 @@ impl ProviderScan {
                     next_cursor: after.map(str::to_owned),
                     complete: false,
                     partial: turn.partial,
+                    #[cfg(test)]
                     visited: turn.visited,
                 });
             }
@@ -375,6 +377,7 @@ impl ProviderScan {
             complete: page.next_cursor.is_none(),
             next_cursor: page.next_cursor,
             partial,
+            #[cfg(test)]
             visited: page.visited,
         })
     }

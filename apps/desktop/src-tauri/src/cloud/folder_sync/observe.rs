@@ -5,7 +5,7 @@ use super::{
     sources::{ListedSource, SourceRead, read_source},
 };
 use crate::cloud::{
-    folder_catalog::{FolderAccess, inspect_folder},
+    folder_catalog::{FolderAccess, inspect_folder, inspect_write_parent},
     repository_checkout::{CheckoutOrigin, lookup_checkout_origin},
     repository_origin::RepositoryOrigin,
     work::BlockingWork,
@@ -123,25 +123,37 @@ async fn make_observation(
                 .folders
                 .values()
                 .any(|folder| folder.path == pi.recorded_cwd)
-            && let Some(origin) = pi
-                .git_origin
-                .and_then(|origin| repository(&origin.fetch_url))
+            && let Some(proof) = pi.git_origin
+            && let Some(origin) = repository(&proof.fetch_url)
         {
-            routes.push(RouteEvidence::VerifiedCheckoutOrigin(FolderEvidence {
-                folders: Vec::new(),
-                checkout_origin: Some(origin),
-            }));
+            routes.push(RouteEvidence::PiOrigin(
+                FolderEvidence {
+                    folders: Vec::new(),
+                    checkout_origin: Some(origin),
+                },
+                proof,
+            ));
         }
-        for RepositoryActionTarget::GitFetch { url, .. } in pi.repository_actions {
-            if let Some(target) = repository(&url) {
-                routes.push(RouteEvidence::RepositoryActivity(target));
+        for action in pi.repository_actions {
+            let RepositoryActionTarget::GitFetch { url, .. } = &action;
+            if let Some(target) = repository(url) {
+                routes.push(RouteEvidence::PiFetch(target, action));
             }
         }
-        // Pi's tool result proves the path the tool named. It does not prove
-        // the identity of a past file target reached through a link.
-        if !pi.successful_writes.is_empty() && routes.is_empty() {
-            routes_complete = false;
+        for write in pi.successful_writes {
+            let Some(parent) = inspect_write_parent(&write.path).await else {
+                continue;
+            };
+            match cwd_route(&parent.path, &known).await {
+                Ok(Some((evidence, _))) => routes.push(RouteEvidence::PiWrite(evidence, write)),
+                Ok(None) => {}
+                Err(()) => routes_complete = false,
+            }
         }
+    }
+    if !serde_json::to_vec(&routes).is_ok_and(|encoded| encoded.len() <= 8 * 1024) {
+        routes.clear();
+        routes_complete = false;
     }
     let activity = match activity {
         ActivityEvidence::Verified {

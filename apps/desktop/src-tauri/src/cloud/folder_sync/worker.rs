@@ -152,13 +152,17 @@ async fn connected_account(app: &AppHandle) -> Result<Option<Access>, String> {
 
 async fn scan(app: &AppHandle, queue: &Queue, account: &Access) -> Result<(), String> {
     let owner = account.owner.clone();
-    let (policy, saved) = queue
+    let (policy, saved, paused) = queue
         .read(move |tx| {
-            Ok::<_, anyhow::Error>((PolicyStore::load(tx, &owner)?, read_saved(tx, &owner)?))
+            Ok::<_, anyhow::Error>((
+                PolicyStore::load(tx, &owner)?,
+                read_saved(tx, &owner)?,
+                Queue::paused_in(tx, &owner)?,
+            ))
         })
         .await
         .map_err(|_| "Could not read saved folder choices.")?;
-    if saved.paused || policy.approvals.is_empty() {
+    if paused || policy.approvals.is_empty() {
         return Ok(());
     }
     let reads = &app.state::<Controller>().sync_work;

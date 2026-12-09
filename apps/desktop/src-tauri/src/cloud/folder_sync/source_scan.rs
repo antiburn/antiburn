@@ -131,7 +131,11 @@ pub(super) async fn scan_root(
         .load_source_cursor(&account.owner, scope)
         .await
         .map_err(|_| "Could not read Cloud discovery progress.")?;
-    let mut gaps = BTreeSet::new();
+    let mut gaps = if checkpoint.cursor.is_some() {
+        checkpoint.coverage.gaps.clone()
+    } else {
+        BTreeSet::new()
+    };
     let limits = Limits {
         discovery_sessions: PAGE_SOURCES,
         ..Limits::default()
@@ -182,23 +186,24 @@ pub(super) async fn scan_root(
             }
         }
         let complete = page.complete && !defer;
+        let page = SourcePage {
+            owner: account.owner.clone(),
+            revision: policy.revision,
+            root: scope.to_owned(),
+            expected_sequence: checkpoint.sequence,
+            next_cursor: if defer {
+                checkpoint.cursor.clone()
+            } else {
+                page.next_cursor
+            },
+            coverage: Coverage {
+                discovering: !complete,
+                gaps: gaps.clone(),
+            },
+            observations,
+        };
         let result = queue
-            .submit_source_page(SourcePage {
-                owner: account.owner.clone(),
-                revision: policy.revision,
-                root: scope.to_owned(),
-                expected_sequence: checkpoint.sequence,
-                next_cursor: if defer {
-                    checkpoint.cursor.clone()
-                } else {
-                    page.next_cursor
-                },
-                coverage: Coverage {
-                    discovering: !complete,
-                    gaps: gaps.clone(),
-                },
-                observations,
-            })
+            .submit_source_page(page)
             .await
             .map_err(|_| "Could not save Cloud discovery progress.")?;
         checkpoint = result.cursor;

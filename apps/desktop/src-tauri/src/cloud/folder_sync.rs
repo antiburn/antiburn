@@ -88,6 +88,9 @@ impl Host {
                         "CREATE TABLE IF NOT EXISTS cloud_folder_editor (
                             owner TEXT PRIMARY KEY NOT NULL,
                             json TEXT NOT NULL
+                        ) STRICT;
+                        CREATE TABLE IF NOT EXISTS cloud_codex_state_seen (
+                            scope TEXT PRIMARY KEY NOT NULL
                         ) STRICT;",
                     )?;
                     Ok::<_, anyhow::Error>(())
@@ -261,20 +264,20 @@ struct SavedEditor {
     revision: i64,
     selection: Selection,
     folders: BTreeMap<String, SavedFolder>,
-    paused: bool,
 }
 
 async fn load(
     queue: &Queue,
     owner: &PolicyOwner,
-) -> Result<(PolicySnapshot, SavedEditor, SyncProgress), String> {
+) -> Result<(PolicySnapshot, SavedEditor, SyncProgress, bool), String> {
     let owner = owner.clone();
     queue
         .read(move |transaction| {
             let policy = PolicyStore::load(transaction, &owner)?;
             let saved = read_saved(transaction, &owner)?;
             let progress = Queue::policy_progress_in(transaction, &owner)?;
-            Ok::<_, anyhow::Error>((policy, saved, progress))
+            let paused = Queue::paused_in(transaction, &owner)?;
+            Ok::<_, anyhow::Error>((policy, saved, progress, paused))
         })
         .await
         .map_err(|_| "Could not read folder sync status.".into())
@@ -396,7 +399,7 @@ async fn snapshot(
     ensure_current(&controller, account)?;
     state.bind_owner(&account.owner);
     let queue = host.queue().await?;
-    let (policy, saved, progress) = load(queue, &account.owner).await?;
+    let (policy, saved, progress, paused) = load(queue, &account.owner).await?;
     state.catalog.restore(&saved.folders);
     let status = state
         .catalog
@@ -415,7 +418,7 @@ async fn snapshot(
     let has_approvals = !policy.approvals.is_empty();
     let status = if !has_approvals {
         Status::Idle
-    } else if saved.paused {
+    } else if paused {
         Status::Paused
     } else if account.availability != Availability::Ready {
         Status::Incomplete {
@@ -473,7 +476,7 @@ async fn snapshot(
         saved: saved.selection,
         needs_approval_ids,
         availability: account.availability,
-        device_upload_enabled: !saved.paused,
+        device_upload_enabled: !paused,
         has_approvals,
         status,
     })
@@ -609,7 +612,7 @@ async fn save_confirmed(
     if state.owner.as_ref() != Some(&account.owner) {
         return Ok(SaveResult::Conflict);
     }
-    let (policy, saved, _) = load(queue, &account.owner).await?;
+    let (policy, saved, _, _) = load(queue, &account.owner).await?;
     if saved.revision != expected {
         return Ok(SaveResult::Conflict);
     }
@@ -768,9 +771,8 @@ pub(crate) async fn cloud_folder_sync_set_paused(
                     == generation,
                 "Cloud account changed."
             );
-            let mut saved = read_saved(transaction, &owner)?;
-            saved.paused = paused;
-            write_saved(transaction, &owner, &saved)
+            Queue::set_paused_in(transaction, &owner, paused)?;
+            Ok::<_, anyhow::Error>(())
         })
         .await
         .map_err(|_| "Could not save the device upload setting.")?;
