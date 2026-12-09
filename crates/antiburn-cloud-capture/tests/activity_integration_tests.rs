@@ -328,33 +328,37 @@ fn cursor_ide_fingerprints_referenced_bubbles_and_checks_their_identity() {
 
 #[test]
 fn cursor_desktop_uses_exact_chunked_headers() {
-    let (_directory, root) = materialize(CaptureSourceKind::CursorIdeComposer);
-    let global = root
-        .ancestors()
-        .nth(2)
-        .unwrap()
-        .join("globalStorage/state.vscdb");
-    let db = Connection::open(global).unwrap();
-    db.execute_batch(include_str!(
-        "../../../fixtures/cloud/cursor/ide-chunked.sql"
-    ))
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let project = root.join("project");
+    fs::create_dir(&project).unwrap();
+    let workspace = fixtures::materialize_cursor_desktop(Path::new(PACKAGE), &root, &project);
+    let composer = reopen_cursor_ide(
+        &workspace,
+        fixtures::CURSOR_DESKTOP_SESSION_ID,
+        &Limits::default(),
+    )
     .unwrap();
-    let composer = reopen_cursor_ide(&root, "synthetic-chunked", &Limits::default()).unwrap();
+    let db = Connection::open(composer.source_path()).unwrap();
     db.execute_batch(
         "UPDATE cursorDiskKV SET value = json_set(value, '$.createdAt', '2026-01-01t00:00:13.12345678901z')
-           WHERE key LIKE 'bubbleId:synthetic-chunked:%';",
+           WHERE key IN (
+             'bubbleId:synthetic-desktop-composer:desktop-user',
+             'bubbleId:synthetic-desktop-composer:desktop-reply'
+           );",
     )
     .unwrap();
     let first = verified(&composer);
     assert_eq!(first.0, JANUARY_FIRST + 13_123);
     db.execute_batch(
         "UPDATE cursorDiskKV SET value = json_set(value, '$.headerLog.generation', 'later-generation')
-           WHERE key = 'composerData:synthetic-chunked';",
+           WHERE key = 'composerData:synthetic-desktop-composer';",
     )
     .unwrap();
     assert_eq!(verified(&composer), first);
     db.execute_batch(
-        "DELETE FROM cursorDiskKV WHERE key = 'composerConvHeaders:synthetic-chunked:000001';",
+        "DELETE FROM cursorDiskKV
+           WHERE key = 'composerConvHeaders:synthetic-desktop-composer:000000';",
     )
     .unwrap();
     assert!(composer.activity_evidence(&Limits::default()).is_err());
