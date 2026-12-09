@@ -25,12 +25,38 @@ struct OriginConfig {
 /// Keep a plain directory separate from a directory whose Git proof failed.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum CheckoutOrigin {
+    #[cfg(unix)]
     Plain,
+    #[cfg(unix)]
     Verified {
         checkout: PathBuf,
         origin: Option<RepositoryOrigin>,
     },
     UnverifiedGit,
+}
+
+impl CheckoutOrigin {
+    /// Return the checkout and its optional fetch origin, or `None` when the
+    /// path has no verified Git checkout.
+    pub(super) fn verified_checkout(self) -> Option<(PathBuf, Option<RepositoryOrigin>)> {
+        match self {
+            #[cfg(unix)]
+            Self::Verified { checkout, origin } => Some((checkout, origin)),
+            _ => None,
+        }
+    }
+
+    /// Route a plain directory or a verified checkout. An unknown Git layout
+    /// cannot establish the folder boundary.
+    pub(super) fn route(self) -> Result<(Option<PathBuf>, Option<RepositoryOrigin>), ()> {
+        match self {
+            #[cfg(unix)]
+            Self::Plain => Ok((None, None)),
+            #[cfg(unix)]
+            Self::Verified { checkout, origin } => Ok((Some(checkout), origin)),
+            Self::UnverifiedGit => Err(()),
+        }
+    }
 }
 
 /// Reuse only parsed origins within one request. Each lookup verifies the

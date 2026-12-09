@@ -1019,7 +1019,7 @@ async fn save_confirmed(
     account: &Access,
     confirmation: selection::Confirmation,
 ) -> Result<SaveResult, String> {
-    use super::repository_checkout::{CheckoutOrigin, lookup_checkout_origin};
+    use super::repository_checkout::lookup_checkout_origin;
 
     let (expected, _) = confirmation
         .expected_revision
@@ -1084,10 +1084,9 @@ async fn save_confirmed(
             }
             let folder = &catalog.folders()[id];
             if folder.has_git_marker
-                && let CheckoutOrigin::Verified {
-                    checkout,
-                    origin: Some(origin),
-                } = lookup_checkout_origin(&folder.path).await
+                && let Some((checkout, Some(origin))) = lookup_checkout_origin(&folder.path)
+                    .await
+                    .verified_checkout()
                 && checkout == folder.path
             {
                 if !catalog

@@ -272,7 +272,7 @@ impl Catalog {
             return false;
         }
         let previous = self.rows[id].access.clone();
-        if self.directory_ids.get(id).is_none() && checked.access == FolderAccess::Ready {
+        if !self.directory_ids.contains_key(id) && checked.access == FolderAccess::Ready {
             // Legacy choices need explicit review before adopting an identity.
             self.rows.get_mut(id).expect("saved row exists").access = FolderAccess::Missing;
         } else if self.recover_access(id, checked).is_err() {
@@ -282,6 +282,7 @@ impl Catalog {
     }
 
     pub(super) fn copy_display_counts(&mut self, checked: Catalog) {
+        self.count_paths = checked.count_paths;
         self.counts = checked.counts;
         self.worktrees = checked.worktrees;
     }

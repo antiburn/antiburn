@@ -5,7 +5,7 @@ use super::{
     access::{AccessPolicy, EntryKind},
     background_grants, inspect_folder,
 };
-use crate::cloud::repository_checkout::{CheckoutOrigin, lookup_checkout_origin};
+use crate::cloud::repository_checkout::lookup_checkout_origin;
 use crate::store::cloud_capture::valid_project_path;
 use antiburn_cloud_sync::queue::{Delivery, FolderProof};
 use std::{
@@ -103,8 +103,8 @@ pub(in crate::cloud) async fn verify_delivery_live_origins(delivery: &Delivery) 
         };
         if !matches(inspect_folder(&proof.checkout.path, &grants).await)
             || !matches!(
-                lookup_checkout_origin(&proof.cwd).await,
-                CheckoutOrigin::Verified { checkout, origin: Some(origin) }
+                lookup_checkout_origin(&proof.cwd).await.verified_checkout(),
+                Some((checkout, Some(origin)))
                     if checkout == proof.checkout.path && origin.as_label() == proof.repository.0
             )
             || !matches(inspect_folder(&proof.checkout.path, &grants).await)

@@ -8,7 +8,7 @@ use super::{
 use crate::cloud::{
     Controller,
     folder_catalog::{FolderAccess, inspect_folder, inspect_route_folders, missing_route_folder},
-    repository_checkout::{CheckoutOrigin, lookup_checkout_origin},
+    repository_checkout::lookup_checkout_origin,
     repository_origin::RepositoryOrigin,
     work::BlockingWork,
 };
@@ -291,11 +291,7 @@ async fn cwd_route(
         FolderAccess::Ready if folder.path == path => {}
         _ => return Err(()),
     }
-    let (checkout, origin) = match lookup_checkout_origin(path).await {
-        CheckoutOrigin::Plain => (None, None),
-        CheckoutOrigin::UnverifiedGit => return Err(()),
-        CheckoutOrigin::Verified { checkout, origin } => (Some(checkout), origin),
-    };
+    let (checkout, origin) = lookup_checkout_origin(path).await.route()?;
     let proofs = inspect_route_folders(path.to_owned(), checkout)
         .await
         .ok_or(())?;

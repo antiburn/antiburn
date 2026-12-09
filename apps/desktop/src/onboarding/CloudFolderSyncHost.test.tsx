@@ -448,7 +448,7 @@ it("waits for the upload setup action if the first folder read fails", async () 
   publish({})
   const action = await screen.findByRole("button", { name: "Choose a folder" })
   await waitFor(() => expect(action).toHaveFocus())
-  expect(folderSync.inspect).not.toHaveBeenCalled()
+  expect(folderSync.pick).not.toHaveBeenCalled()
   stop()
 })
 
