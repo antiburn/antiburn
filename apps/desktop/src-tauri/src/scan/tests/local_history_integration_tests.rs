@@ -125,7 +125,11 @@ async fn pi_history_preserves_verified_grouping_after_worktree_removal_and_expir
         return;
     };
     let main = home.join("main");
-    let worktree = home.join("worktree");
+    let worktree = if cfg!(target_os = "macos") {
+        home.join("Documents/worktree")
+    } else {
+        home.join("worktree")
+    };
     let cwd = worktree.join("src");
     std::fs::create_dir(&main).unwrap();
     git(&main, &["init", "-q"]);
@@ -143,6 +147,7 @@ async fn pi_history_preserves_verified_grouping_after_worktree_removal_and_expir
             "Initial commit",
         ],
     );
+    std::fs::create_dir_all(worktree.parent().unwrap()).unwrap();
     git(
         &main,
         &["worktree", "add", "--detach", worktree.to_str().unwrap()],
@@ -177,6 +182,30 @@ async fn pi_history_preserves_verified_grouping_after_worktree_removal_and_expir
     assert!(discovered.iter().all(|log| log.updated_at == Some(now)));
     index(&store, &home, discovered, now).await;
     assert_eq!(indexed_pi_ids(&store), [excluded, observed]);
+
+    #[cfg(target_os = "macos")]
+    let store = {
+        let denied = store.session(&key(observed)).unwrap().unwrap();
+        assert_eq!(denied.recorded_cwd.as_deref(), cwd.to_str());
+        assert!(denied.project_root.is_none());
+        assert!(store.pi_checkout_pending(&key(observed)).unwrap());
+        assert!(
+            store
+                .deferred_permission_dirs()
+                .unwrap()
+                .iter()
+                .any(|dir| dir.dir == "Documents")
+        );
+
+        store.grant_dir("Documents").unwrap();
+        assert!(store.deferred_permission_dirs().unwrap().is_empty());
+        drop(store);
+        let store = Store::open(&data_dir).unwrap();
+        assert!(store.pi_checkout_pending(&key(observed)).unwrap());
+        index(&store, &home, discover_pi(now).await, now).await;
+        assert!(!store.pi_checkout_pending(&key(observed)).unwrap());
+        store
+    };
 
     let row = store.session(&key(observed)).unwrap().unwrap();
     assert_eq!(row.cwd.as_deref(), cwd.to_str());

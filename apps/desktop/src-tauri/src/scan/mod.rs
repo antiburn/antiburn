@@ -1830,7 +1830,7 @@ impl IncrementalAdmission<'_> {
         record: &SessionRecord,
         changed: bool,
         source: Option<&SessionSource>,
-        checkout: Option<crate::store::model::CheckoutObservation>,
+        checkout: Option<crate::store::model::PiCheckoutCheck>,
     ) -> Option<crate::store::Incarnation> {
         self.outcomes
             .insert(record.key.clone(), AttemptOutcome::Failed);

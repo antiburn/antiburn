@@ -120,7 +120,54 @@ pub const MIGRATIONS: &[&str] = &[
     V102,
     V103,
     V104,
+    V105,
 ];
+
+/// Keep a deferred Pi checkout check pending across a permission grant or restart.
+const V105: &str = r#"
+CREATE TABLE pending_pi_checkout (
+    environment_key TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    PRIMARY KEY (environment_key, agent, session_id),
+    FOREIGN KEY (environment_key, agent, session_id)
+        REFERENCES session(environment_key, agent, session_id) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+
+WITH deferrals AS (
+    SELECT CASE WHEN d.type = 'object' THEN d.value ELSE '{}' END AS entry
+      FROM setting
+      CROSS JOIN json_each(
+          CASE WHEN json_valid(setting.value) THEN setting.value ELSE '{}' END, '$.sessions'
+      ) AS d
+     WHERE setting.key = 'internal:projectDeferralsV1'
+)
+INSERT OR IGNORE INTO pending_pi_checkout
+SELECT s.environment_key, s.agent, s.session_id
+  FROM deferrals
+  JOIN session AS s
+    ON s.environment_key = json_extract(deferrals.entry, '$.key.environment_key')
+   AND s.agent = json_extract(deferrals.entry, '$.key.agent')
+   AND s.session_id = json_extract(deferrals.entry, '$.key.session_id')
+   AND s.incarnation = json_extract(deferrals.entry, '$.incarnation')
+ WHERE s.environment_key = 'native' AND s.agent = 'pi' AND s.source_kind = 'file'
+   AND s.project_root IS NULL AND s.recorded_cwd <> ''
+   AND NOT EXISTS (
+       SELECT 1 FROM session_checkout_observation AS o
+        WHERE o.environment_key = s.environment_key AND o.agent = s.agent
+          AND o.session_id = s.session_id
+   );
+
+CREATE TRIGGER pending_pi_checkout_source_changed
+AFTER UPDATE OF source_kind, source_label, recorded_cwd ON session
+WHEN OLD.source_kind IS NOT NEW.source_kind OR OLD.source_label IS NOT NEW.source_label
+  OR OLD.recorded_cwd IS NOT NEW.recorded_cwd
+BEGIN
+    DELETE FROM pending_pi_checkout
+        WHERE environment_key = OLD.environment_key AND agent = OLD.agent
+          AND session_id = OLD.session_id;
+END;
+"#;
 
 /// Keep the first observed local checkout with the exact indexed session.
 const V104: &str = r#"

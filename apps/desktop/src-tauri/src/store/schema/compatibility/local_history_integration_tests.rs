@@ -66,3 +66,46 @@ fn early_local_history_schemas_keep_saved_session_groups() {
         assert_eq!(checkout_observations, 0);
     }
 }
+
+#[test]
+fn checkout_pending_migration_keeps_only_a_matching_saved_deferral() {
+    use crate::store::SessionKey;
+    use serde_json::json;
+
+    let directory = tempfile::tempdir().unwrap();
+    let connection = Connection::open_in_memory().unwrap();
+    for migration in &MIGRATIONS[..104] {
+        connection.execute_batch(migration).unwrap();
+    }
+    connection.execute_batch(
+        "INSERT INTO session(environment_key, agent, session_id, source_kind, source_label,
+             cwd, recorded_cwd, first_seen_at, last_seen_at, incarnation)
+         VALUES ('native','pi','pending','file','/pending','/Documents/a','/Documents/a','now','now',3),
+                ('native','pi','replaced','file','/replaced','/Documents/b','/Documents/b','now','now',5),
+                ('native','pi','unknown','file','/unknown','/Documents/c','/Documents/c','now','now',7);",
+    ).unwrap();
+    let deferral = |id, incarnation| {
+        json!({
+            "key": {"environment_key":"native","agent":"pi","session_id":id},
+            "incarnation": incarnation,
+            "path": {"protected_dir":"Documents","cwd":"/Documents/a"},
+        })
+    };
+    let saved = json!({
+        "sessions": [deferral("pending", 3), deferral("replaced", 4), "invalid entry"],
+        "repositories": [],
+    });
+    connection
+        .execute(
+            "INSERT INTO setting VALUES ('internal:projectDeferralsV1', ?1)",
+            [saved.to_string()],
+        )
+        .unwrap();
+    connection.pragma_update(None, "user_version", 104).unwrap();
+
+    let store = Store::from_connection(connection, directory.path().into()).unwrap();
+    let key = |id| SessionKey::new("native", "pi", id);
+    assert!(store.pi_checkout_pending(&key("pending")).unwrap());
+    assert!(!store.pi_checkout_pending(&key("replaced")).unwrap());
+    assert!(!store.pi_checkout_pending(&key("unknown")).unwrap());
+}

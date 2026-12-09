@@ -231,7 +231,7 @@ impl Store {
         evidence_agents: &[&str],
         source_confirmed: bool,
         folder_evidence: Option<&folder_session_evidence::FolderSessionEvidence>,
-        checkout: Option<&model::CheckoutObservation>,
+        checkout: Option<&model::PiCheckoutCheck>,
     ) -> Result<SessionCommitOutcome> {
         let mut connection = self.lock();
         if guard.key != record.key || guard.source_label != record.source_label {
