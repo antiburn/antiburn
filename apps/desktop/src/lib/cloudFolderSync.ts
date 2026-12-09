@@ -59,6 +59,8 @@ export function savedFolderRevision(revision: string) {
 export type CloudFolderSyncSnapshot = {
   sequence: number
   revision: string
+  /** The device is still checking suggestions. Reads do not advance the check. */
+  catalogPending?: boolean
   inputs: FolderSyncInputs
   saved: FolderSyncSeed & { reviewedIds: readonly string[] }
   /** Saved choices without current consent. */

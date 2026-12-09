@@ -45,6 +45,22 @@ test.beforeEach(async ({ page }) => {
   )
 })
 
+test("previews verified repositories in a suggestion without adding it", async ({ page }) => {
+  await openFolders(page, "empty")
+  const suggestion = page.getByRole("region", { name: "Suggested" })
+  const disclosure = suggestion.getByRole("button", { name: "Repositories in Studio" })
+  await disclosure.focus()
+  await page.keyboard.press("Enter")
+  await expect(disclosure).toBeFocused()
+  await expect(disclosure).toHaveAttribute("aria-expanded", "true")
+  await expect(suggestion.getByText("Brand", { exact: true })).toBeInViewport()
+  await expect(suggestion.getByText("Campaigns", { exact: true })).toHaveCount(0)
+  await expect(startSync(page)).toBeDisabled()
+  await page.keyboard.press("Space")
+  await expect(disclosure).toBeFocused()
+  await expect(disclosure).toHaveAttribute("aria-expanded", "false")
+})
+
 test("runs a zero-session draft without discovery, host actions, or external requests", async ({
   page,
 }) => {

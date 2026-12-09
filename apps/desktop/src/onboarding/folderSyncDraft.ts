@@ -1,6 +1,9 @@
 /** Stable catalog identities and destination identities. */
 export type FolderId = string
 export type WorkspaceId = string
+/** The desktop distinguishes permission, path, and temporary failures. */
+export type FolderAccessState =
+  "ready" | "requires-access" | "denied" | "missing" | "unsupported" | "unavailable"
 /** A host folder. The path is a display label, never a filesystem input. */
 export type Folder = {
   id: FolderId
@@ -9,6 +12,7 @@ export type Folder = {
   displayPath: string
   kind: "folder" | "repository"
   access: "ready" | "requires-access"
+  accessState?: FolderAccessState
   organizationLabel?: string
   counts?: { sessions?: number; clones?: number; worktrees?: number }
   sessionCount?: {
@@ -42,7 +46,11 @@ export type FolderSyncSeed = {
 /** A picker selects a folder and can update the catalog with its path and hierarchy. */
 export type PickerOutcome =
   { kind: "picked"; folderId: FolderId; folders?: readonly Folder[] } | { kind: "cancelled" }
-export type AccessOutcome = "granted" | "denied"
+export type AccessOutcome =
+  | FolderAccessState
+  | "granted"
+  | "cancelled"
+  | { state: FolderAccessState; folders: readonly Folder[] }
 /** One ready assignment for the Start callback. */
 export type ReadyFolder = {
   folderId: FolderId
@@ -53,6 +61,7 @@ export type ReadyFolder = {
 export type FolderSyncActions = {
   pickFolder(folders: readonly Folder[]): PickerOutcome | Promise<PickerOutcome>
   requestAccess(folderId: FolderId): AccessOutcome | Promise<AccessOutcome>
+  openAccessSettings?(): void | Promise<void>
   startSync?(ready: readonly ReadyFolder[]): void | Promise<void>
   onBack(): void
   onContinueLocally(): void
@@ -74,6 +83,7 @@ export type FolderSyncRow = {
   blockedBy: FolderId | null
   expanded: boolean
   children: readonly FolderSyncRow[]
+  reviewableChildren: readonly Folder[]
 }
 /** Structural membership remains detectable under a protected ancestor. */
 export type FolderSyncMembership = {
@@ -98,10 +108,31 @@ type Index = { byId: Map<FolderId, Folder>; children: Map<FolderId, Folder[]> }
 function indexFolders(inputs: FolderSyncInputs): Index {
   const byId = new Map(inputs.folders.map((folder) => [folder.id, folder]))
   const children = new Map<FolderId, Folder[]>()
-  for (const folder of inputs.folders)
-    if (folder.parentId !== null)
-      children.set(folder.parentId, [...(children.get(folder.parentId) ?? []), folder])
+  for (const folder of inputs.folders) {
+    if (folder.parentId === null) continue
+    const siblings = children.get(folder.parentId)
+    if (siblings) siblings.push(folder)
+    else children.set(folder.parentId, [folder])
+  }
   return { byId, children }
+}
+
+/** Read the typed result when the desktop supplies it. Older fixtures use the legacy gate. */
+export function folderAccessState(folder: Folder): FolderAccessState {
+  return folder.accessState ?? folder.access
+}
+
+function blockingFolder(index: Index, draft: FolderSyncDraft, chain: readonly FolderId[]) {
+  return (
+    chain.find((id) => {
+      const folder = index.byId.get(id)
+      if (!folder) return false
+      return (
+        folderAccessState(folder) !== "ready" &&
+        (folder.accessState !== undefined || !draft.grantedAccessIds.includes(id))
+      )
+    }) ?? null
+  )
 }
 function ancestry(index: Index, folderId: FolderId): FolderId[] {
   const ids: FolderId[] = []
@@ -124,17 +155,20 @@ export function isFolderAncestor(
 }
 /** Start an independent draft from a host seed. */
 export function createFolderSyncDraft(
-  _inputs: FolderSyncInputs,
+  inputs: FolderSyncInputs,
   seed?: FolderSyncSeed,
 ): FolderSyncDraft {
-  return {
+  const draft: FolderSyncDraft = {
     roots: seed?.roots.map((root) => ({ ...root })) ?? [],
     assignments: seed?.assignments ?? {},
     excludedIds: seed?.excludedIds ?? [],
-    reviewedIds: seed?.reviewedIds,
+    reviewedIds: seed?.reviewedIds ?? [],
     grantedAccessIds: [],
     expansion: {},
   }
+  if (seed?.reviewedIds !== undefined || !draft.roots.length) return draft
+  const index = indexFolders(inputs)
+  return draft.roots.reduce((next, { folderId }) => reviewBranch(index, next, folderId), draft)
 }
 function membership(
   index: Index,
@@ -149,12 +183,7 @@ function membership(
   const relevant = chain.slice(chain.indexOf(rootId))
   const excludedBy = relevant.find((id) => draft.excludedIds.includes(id)) ?? null
   if (excludedBy) return { covered: false, rootId, excludedBy, blockedBy: null }
-  const blockedBy =
-    chain.find(
-      (id) =>
-        index.byId.get(id)?.access === "requires-access" &&
-        !draft.grantedAccessIds.includes(id),
-    ) ?? null
+  const blockedBy = blockingFolder(index, draft, chain)
   const covered = draft.reviewedIds === undefined || draft.reviewedIds.includes(folderId)
   return { covered, rootId, excludedBy: null, blockedBy: covered ? blockedBy : null }
 }
@@ -220,12 +249,7 @@ export function getFolderSyncRows(
     workspaceId: WorkspaceId,
     assignment: ReadyFolder["assignment"],
   ): FolderSyncRow {
-    const blockedBy =
-      ancestry(index, folder.id).find(
-        (id) =>
-          index.byId.get(id)?.access === "requires-access" &&
-          !draft.grantedAccessIds.includes(id),
-      ) ?? null
+    const blockedBy = blockingFolder(index, draft, ancestry(index, folder.id))
     const children = blockedBy
       ? []
       : includedChildren(index, draft, folder.id).map((child) => {
@@ -243,6 +267,17 @@ export function getFolderSyncRows(
       blockedBy,
       expanded: isFolderExpanded(draft, folder.id),
       children,
+      reviewableChildren: blockedBy
+        ? []
+        : (index.children.get(folder.id) ?? []).filter((child) => {
+            const state = membership(index, draft, child.id)
+            return (
+              child.kind === "repository" &&
+              folderAccessState(child) === "ready" &&
+              !state.covered &&
+              !state.excludedBy
+            )
+          }),
     }
   }
   return draft.roots.flatMap((root) => {
@@ -260,6 +295,16 @@ export function getFolderSyncSuggestions(
     const folder = index.byId.get(id)
     return folder && !membership(index, draft, id).covered ? [folder] : []
   })
+}
+
+/** Preview only the readable, direct repositories supplied for this suggestion. */
+export function getSuggestedCheckouts(inputs: FolderSyncInputs, parentId: FolderId) {
+  return inputs.folders.filter(
+    (folder) =>
+      folder.parentId === parentId &&
+      folder.kind === "repository" &&
+      folderAccessState(folder) === "ready",
+  )
 }
 /** Find the roots that can move under a new or restored parent without clearing other exclusions. */
 export function getFolderSyncOverlap(
@@ -532,11 +577,7 @@ export function getFolderSyncReady(
       !folder ||
       draft.excludedIds.includes(folderId) ||
       (draft.reviewedIds !== undefined && !draft.reviewedIds.includes(folderId)) ||
-      ancestry(index, folderId).some(
-        (id) =>
-          index.byId.get(id)?.access === "requires-access" &&
-          !draft.grantedAccessIds.includes(id),
-      )
+      blockingFolder(index, draft, ancestry(index, folderId))
     )
       return
     if (

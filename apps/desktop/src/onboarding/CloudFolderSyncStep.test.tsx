@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { beforeAll, expect, it, vi } from "vitest"
-import { CloudFolderSyncStep } from "./CloudFolderSyncStep"
+import { CloudFolderSyncStep, type FolderSyncEditorConfirmation } from "./CloudFolderSyncStep"
 import type {
   FolderSyncActions,
   FolderSyncInputs,
@@ -420,7 +420,7 @@ it("shows action failures next to their retry controls and clears them on retry"
       .mockRejectedValueOnce(failed)
       .mockResolvedValueOnce("granted"),
     startSync: vi
-      .fn<FolderSyncActions["startSync"]>()
+      .fn<NonNullable<FolderSyncActions["startSync"]>>()
       .mockRejectedValueOnce(failed)
       .mockResolvedValueOnce(undefined),
   })
@@ -453,4 +453,93 @@ it("shows action failures next to their retry controls and clears them on retry"
   fireEvent.click(start)
   await waitFor(() => expect(start).toBeEnabled())
   expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+})
+
+it("keeps a late checkout out of the confirmation and offers it for review after saving", async () => {
+  const save = vi.fn<FolderSyncEditorConfirmation["save"]>(async (draft) => ({
+    revision: "0:initial",
+    saved: { ...draft, reviewedIds: draft.reviewedIds ?? [] },
+  }))
+  const confirmation: FolderSyncEditorConfirmation = {
+    revision: "0:initial",
+    available: true,
+    needsApprovalIds: [],
+    save,
+  }
+  const actions = callbacks()
+  const view = render(
+    <CloudFolderSyncStep
+      inputs={inputs}
+      actions={actions}
+      settings
+      confirmation={confirmation}
+    />,
+  )
+  fireEvent.click(screen.getByRole("button", { name: "Add Studio" }))
+  await chooseWorkspace("Studio", "Personal")
+  const dialog = screen.getByRole("dialog", { name: "Add Studio?" })
+  const confirm = within(dialog).getByRole("button", { name: "Add Studio" })
+  confirm.focus()
+  const latest: FolderSyncInputs = {
+    ...inputs,
+    folders: [
+      ...inputs.folders,
+      {
+        id: "late",
+        parentId: "studio",
+        name: "Late repo",
+        displayPath: "~/Studio/late",
+        kind: "repository",
+        access: "ready",
+      },
+    ],
+  }
+  view.rerender(
+    <CloudFolderSyncStep
+      inputs={latest}
+      actions={actions}
+      settings
+      confirmation={confirmation}
+    />,
+  )
+  expect(confirm).toHaveFocus()
+  expect(within(dialog).getByText("Brand")).toBeVisible()
+  expect(within(dialog).queryByText("Late repo")).not.toBeInTheDocument()
+  fireEvent.click(confirm)
+  await screen.findByRole("button", { name: "Review Late repo" })
+  expect(save.mock.calls[0]![0].reviewedIds).toEqual(["studio", "brand", "campaigns"])
+  expect(
+    screen.queryByRole("button", { name: /^Workspace for Late repo/ }),
+  ).not.toBeInTheDocument()
+})
+
+it("uses the typed folder state to offer recovery without enabling sync", async () => {
+  const requestAccess = vi.fn(() => "denied" as const)
+  const openAccessSettings = vi.fn()
+  const actions = callbacks({ requestAccess, openAccessSettings })
+  const states = ["requires-access", "denied", "missing", "unsupported", "unavailable"] as const
+  const folders: FolderSyncInputs["folders"] = states.map((state) => ({
+    id: state,
+    parentId: null,
+    name: state,
+    displayPath: `/Example/${state}`,
+    kind: "folder",
+    access: "requires-access",
+    accessState: state,
+  }))
+  const seed = { roots: states.map((state) => ({ folderId: state, workspaceId: "personal" })) }
+  render(<CloudFolderSyncStep inputs={{ ...inputs, folders }} seed={seed} actions={actions} />)
+  expect(screen.getByRole("button", { name: "Start syncing" })).toBeDisabled()
+  expect(screen.getByRole("button", { name: "Allow access for requires-access" })).toBeVisible()
+  expect(screen.getByRole("button", { name: "Check again for unavailable" })).toBeVisible()
+  const settings = screen.getByRole("button", { name: "Open System Settings for denied" })
+  fireEvent.click(settings)
+  await waitFor(() => expect(openAccessSettings).toHaveBeenCalledOnce())
+  fireEvent.click(screen.getByRole("button", { name: "Check again for denied" }))
+  await waitFor(() => expect(requestAccess).toHaveBeenCalledWith("denied"))
+  const chooseAgain = screen.getByRole("button", { name: "Choose folder again for missing" })
+  await waitFor(() => expect(chooseAgain).toBeEnabled())
+  fireEvent.click(chooseAgain)
+  await waitFor(() => expect(actions.pickFolder).toHaveBeenCalledOnce())
+  expect(requestAccess).toHaveBeenCalledOnce()
 })

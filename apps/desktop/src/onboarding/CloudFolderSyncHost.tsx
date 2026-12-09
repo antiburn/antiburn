@@ -14,6 +14,8 @@ import {
   type CloudFolderSyncSnapshot,
   type CloudFolderSyncStatus,
 } from "../lib/cloudFolderSync"
+import { openFolderAccessSettings } from "../lib/ipc"
+import { isMacOS } from "../lib/platform"
 import { CloudFolderSyncStep } from "./CloudFolderSyncStep"
 import { CloudUploadStatusReader, cloudUploadMessage } from "./CloudUploadStatus"
 import {
@@ -42,6 +44,13 @@ class FolderSyncReader {
 
   private listeners = new Set<() => void>()
   getSnapshot = () => this.value
+
+  /** Ignore picker and access replies after the editor or its revision changes. */
+  folderActionIsCurrent() {
+    const generation = this.generation
+    const revision = this.value.snapshot?.revision
+    return () => generation === this.generation && revision === this.value.snapshot?.revision
+  }
 
   private publish(value: typeof this.value) {
     this.value = value
@@ -129,7 +138,11 @@ class FolderSyncReader {
     let stop: (() => void) | undefined
     let reading = false
     let changed = false
+    let catalogRetry: ReturnType<typeof setTimeout> | undefined
+    let catalogRetries = 0
     const recheck = async () => {
+      clearTimeout(catalogRetry)
+      catalogRetry = undefined
       changed = true
       if (reading) return
       reading = true
@@ -138,6 +151,16 @@ class FolderSyncReader {
         await this.refresh()
       }
       reading = false
+      if (
+        generation === this.generation &&
+        this.value.snapshot?.catalogPending &&
+        catalogRetries < 20
+      ) {
+        catalogRetry = setTimeout(() => {
+          ++catalogRetries
+          void recheck()
+        }, 1000)
+      } else if (!this.value.snapshot?.catalogPending) catalogRetries = 0
     }
     void this.port
       .watch(() => void recheck())
@@ -154,6 +177,7 @@ class FolderSyncReader {
     return () => {
       ++this.generation
       clearTimeout(this.countExpiryTimer)
+      clearTimeout(catalogRetry)
       stop?.()
       this.listeners.delete(listener)
     }
@@ -506,20 +530,33 @@ export function CloudFolderSyncHost({
       }}
       actions={{
         pickFolder: async () => {
+          const current = reader.folderActionIsCurrent()
           const path = await chooseCloudFolder()
-          if (typeof path !== "string") return { kind: "cancelled" }
+          if (!current() || typeof path !== "string") return { kind: "cancelled" }
           const result = await port.inspect(binding, path)
+          if (
+            !current() ||
+            result.snapshot.revision !== reader.getSnapshot().snapshot?.revision
+          )
+            return { kind: "cancelled" }
           reader.accept(result.snapshot)
           const folders = (reader.getSnapshot().snapshot ?? result.snapshot).inputs.folders
           return { kind: "picked", folderId: result.folderId, folders }
         },
         requestAccess: async (folderId) => {
+          const isCurrent = reader.folderActionIsCurrent()
           const result = await port.requestAccess(binding, folderId)
+          if (!isCurrent() || result.revision !== reader.getSnapshot().snapshot?.revision)
+            return "cancelled"
           reader.accept(result)
           const current = reader.getSnapshot().snapshot ?? result
           const folder = current.inputs.folders.find((folder) => folder.id === folderId)
-          return folder?.access === "ready" ? "granted" : "denied"
+          return {
+            state: folder?.accessState ?? (folder?.access === "ready" ? "ready" : "denied"),
+            folders: current.inputs.folders,
+          }
         },
+        ...(isMacOS() ? { openAccessSettings: openFolderAccessSettings } : {}),
         onBack: onBack ?? (() => {}),
         onContinueLocally: onContinueLocally ?? (() => {}),
       }}
