@@ -12,6 +12,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 use serde_json::{Value, json};
 
+pub(super) mod page;
 #[cfg(test)]
 mod projection_tests;
 mod recent;
@@ -162,89 +163,6 @@ pub(super) async fn read_recent_db_session_sources(
         query_recent_db_session_sources_cancellable(&root, cutoff, cancelled)
     })
     .await
-}
-
-pub(super) async fn prefer_v2_session_sources(roots: &[PathBuf], logs: &mut [SessionLog]) {
-    let mut activity =
-        HashMap::<PathBuf, HashMap<String, (crate::analysis::SourceFormat, i64)>>::new();
-    for log in logs.iter() {
-        if let SessionSource::ProviderDb {
-            db_path,
-            session_id,
-            source_format:
-                Some(
-                    format @ (crate::analysis::SourceFormat::OpenCodeSqliteV1
-                    | crate::analysis::SourceFormat::OpenCodeSqliteV2),
-                ),
-            ..
-        } = &log.source
-            && let Some(updated) = log.updated_at
-        {
-            activity
-                .entry(db_path.clone())
-                .or_default()
-                .entry(session_id.clone())
-                .and_modify(|(seen_format, latest)| {
-                    if seen_format == format {
-                        *latest = (*latest).max(updated);
-                    }
-                })
-                .or_insert((*format, updated));
-        }
-    }
-    let guard = CancelOnDrop(Arc::new(AtomicBool::new(false)));
-    let ids: HashSet<_> = logs
-        .iter()
-        .filter_map(source_selection::candidate_id)
-        .map(str::to_owned)
-        .collect();
-    if ids.is_empty() {
-        return;
-    }
-    let roots = roots.to_vec();
-    let cancelled = guard.0.clone();
-    let result =
-        tokio::task::spawn_blocking(move || source_selection::select(&roots, ids, cancelled)).await;
-    match result {
-        Ok(Ok(selected)) => {
-            for log in logs.iter_mut() {
-                if let Some(id) = source_selection::candidate_id(log)
-                    && let Some(selection) = selected.get(id)
-                {
-                    let Some(source) = selection else { continue };
-                    let same_source = matches!(
-                        (&log.source, &source.source),
-                        (SessionSource::ProviderDb { db_path, session_id, source_format, .. },
-                         SessionSource::ProviderDb { db_path: selected_path, session_id: selected_id, source_format: selected_format, .. })
-                        if db_path == selected_path && session_id == selected_id && source_format == selected_format
-                    );
-                    if !same_source {
-                        *log = source.clone();
-                    }
-                    if let SessionSource::ProviderDb {
-                        db_path,
-                        session_id,
-                        source_format: Some(source_format),
-                        ..
-                    } = &source.source
-                        && let Some((activity_format, updated)) = activity
-                            .get(db_path)
-                            .and_then(|sessions| sessions.get(session_id))
-                        && activity_format == source_format
-                    {
-                        log.updated_at = Some(*updated);
-                    }
-                }
-            }
-        }
-        result => {
-            let stage = match result {
-                Ok(Err(stage)) => stage,
-                _ => "source_selection_worker",
-            };
-            tracing::warn!(event = "opencode_sqlite_source_selection_failed", stage);
-        }
-    }
 }
 
 fn query_recent_db_session_sources_cancellable(

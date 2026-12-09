@@ -26,16 +26,15 @@ fn fixture(root: &Path, sessions: &[(&str, Option<&str>, i64)]) -> PathBuf {
     path
 }
 
-fn fixture_paths(root: &Path) -> Result<Vec<PathBuf>, &'static str> {
-    super::super::super::database_paths_for_root_config(root, None)
-}
-
 fn select_fixture(roots: &[PathBuf], ids: &[&str]) -> HashMap<String, Option<SessionLog>> {
-    select_with_path_resolver(
-        roots,
+    let paths = roots
+        .iter()
+        .flat_map(|root| super::super::super::database_paths_for_root_config(root, None).unwrap())
+        .collect::<Vec<_>>();
+    select_at_paths(
+        &paths,
         ids.iter().map(|id| (*id).to_owned()).collect(),
         Arc::new(AtomicBool::new(false)),
-        fixture_paths,
     )
     .unwrap()
 }
@@ -78,48 +77,13 @@ fn old_first_copy_stops_before_recent_duplicate_and_corrupt_later_database() {
 }
 
 #[test]
-fn source_selection_enumerates_each_root_once_for_all_candidates() {
-    use std::cell::Cell;
-
-    let directory = tempfile::tempdir().unwrap();
-    let preferred = fixture(directory.path(), &[("ses_root", None, OLD)]);
-    std::fs::write(directory.path().join("opencode-z.db"), b"not a database").unwrap();
-    let roots = [
-        directory.path().to_path_buf(),
-        directory.path().join("skip"),
-    ];
-    let calls = Cell::new(0);
-    let selected = select_with_path_resolver(
-        &roots,
-        HashSet::from(["ses_root".to_owned(), "ses_missing".to_owned()]),
-        Arc::new(AtomicBool::new(false)),
-        |root| {
-            calls.set(calls.get() + 1);
-            fixture_paths(root)
-        },
-    )
-    .unwrap();
-    assert_eq!(calls.get(), roots.len());
-    assert_selected(&selected, "ses_root", &preferred, "ses_root");
-}
-
-#[test]
-fn child_root_uses_the_same_precedence_as_direct_parent_lookup() {
+fn child_root_stays_in_the_child_database_even_when_the_parent_id_exists_earlier() {
     let directory = tempfile::tempdir().unwrap();
     let roots: Vec<_> = ["a", "b", "c"]
         .map(|name| directory.path().join(name))
         .into();
     let preferred = fixture(&roots[0], &[("ses_parent", None, OLD)]);
-    Connection::open(&preferred)
-        .unwrap()
-        .execute(
-            "INSERT INTO session (
-                 id, project_id, slug, directory, title, version, time_created, time_updated
-             ) VALUES ('ses_child', 'global', 'test', '/synthetic', 'V1 child', '1', ?1, ?1)",
-            [RECENT],
-        )
-        .unwrap();
-    fixture(
+    let child_database = fixture(
         &roots[1],
         &[
             ("ses_parent", None, RECENT),
@@ -131,21 +95,21 @@ fn child_root_uses_the_same_precedence_as_direct_parent_lookup() {
 
     let child = select_fixture(&roots, &["ses_child"]);
     let parent = select_fixture(&roots, &["ses_parent"]);
-    assert_selected(&child, "ses_child", &preferred, "ses_parent");
+    assert_selected(&child, "ses_child", &child_database, "ses_parent");
     assert_selected(&parent, "ses_parent", &preferred, "ses_parent");
     assert_eq!(
         child["ses_child"].as_ref().unwrap().updated_at,
-        parent["ses_parent"].as_ref().unwrap().updated_at
+        Some(RECENT / 1000)
     );
 }
 
 #[test]
-fn root_selection_restarts_from_the_first_database_after_each_redirect() {
+fn root_selection_does_not_join_parent_links_across_databases() {
     let directory = tempfile::tempdir().unwrap();
     let roots: Vec<_> = ["a", "b", "c"]
         .map(|name| directory.path().join(name))
         .into();
-    let preferred = fixture(&roots[0], &[("ses_grandparent", None, OLD)]);
+    fixture(&roots[0], &[("ses_grandparent", None, OLD)]);
     fixture(
         &roots[1],
         &[
@@ -153,7 +117,7 @@ fn root_selection_restarts_from_the_first_database_after_each_redirect() {
             ("ses_parent", Some("ses_grandparent"), RECENT),
         ],
     );
-    fixture(
+    let child_database = fixture(
         &roots[2],
         &[
             ("ses_parent", None, RECENT),
@@ -162,7 +126,7 @@ fn root_selection_restarts_from_the_first_database_after_each_redirect() {
     );
 
     let selected = select_fixture(&roots, &["ses_child"]);
-    assert_selected(&selected, "ses_child", &preferred, "ses_grandparent");
+    assert_selected(&selected, "ses_child", &child_database, "ses_parent");
 }
 
 #[test]
@@ -199,8 +163,8 @@ fn parent_selection_survives_errors_for_other_requested_ids() {
     let roots: Vec<_> = ["a", "b", "c"]
         .map(|name| directory.path().join(name))
         .into();
-    let preferred = fixture(&roots[0], &[("ses_parent", None, OLD)]);
-    fixture(
+    fixture(&roots[0], &[("ses_parent", None, OLD)]);
+    let child_database = fixture(
         &roots[1],
         &[
             ("ses_parent", None, RECENT),
@@ -211,7 +175,7 @@ fn parent_selection_survives_errors_for_other_requested_ids() {
     std::fs::write(roots[2].join("opencode.db"), b"not a database").unwrap();
 
     let selected = select_fixture(&roots, &["ses_child", "ses_unresolved"]);
-    assert_selected(&selected, "ses_child", &preferred, "ses_parent");
+    assert_selected(&selected, "ses_child", &child_database, "ses_parent");
     assert!(!selected.contains_key("ses_unresolved"));
 }
 
@@ -293,24 +257,13 @@ fn local_parent_resolution_has_a_depth_limit() {
 }
 
 #[test]
-fn cross_database_root_redirects_have_a_depth_limit() {
+fn missing_v2_parent_never_resolves_in_a_different_database() {
     let directory = tempfile::tempdir().unwrap();
-    let mut roots = Vec::new();
-    for index in 0..=MAX_V2_PARENT_DEPTH + 1 {
-        let root = directory.path().join(format!("root_{index}"));
-        let id = format!("ses_{index}");
-        if index == 0 {
-            fixture(&root, &[(&id, None, OLD)]);
-        } else {
-            let parent = format!("ses_{}", index - 1);
-            fixture(&root, &[(&id, Some(&parent), OLD), (&parent, None, OLD)]);
-        }
-        roots.push(root);
-    }
-
-    let id = format!("ses_{}", MAX_V2_PARENT_DEPTH + 1);
-    let selected = select_fixture(&roots, &[&id]);
-    assert!(selected[&id].is_none());
+    let roots = [directory.path().join("a"), directory.path().join("b")];
+    fixture(&roots[0], &[("ses_parent", None, OLD)]);
+    fixture(&roots[1], &[("ses_child", Some("ses_parent"), RECENT)]);
+    let selected = select_fixture(&roots, &["ses_child"]);
+    assert!(selected["ses_child"].is_none());
 }
 
 #[test]
@@ -332,11 +285,10 @@ fn malformed_later_schema_preserves_proven_sources() {
 #[test]
 fn cancellation_stops_source_selection() {
     let directory = tempfile::tempdir().unwrap();
-    let result = select_with_path_resolver(
-        &[directory.path().to_path_buf()],
+    let result = select_at_paths(
+        &[directory.path().join("opencode.db")],
         HashSet::from(["ses_root".to_owned()]),
         Arc::new(AtomicBool::new(true)),
-        |_| panic!("cancelled selection must not enumerate database paths"),
     );
     assert_eq!(result.unwrap_err(), "cancelled");
 }

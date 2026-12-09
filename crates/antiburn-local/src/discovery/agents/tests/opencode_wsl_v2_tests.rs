@@ -657,7 +657,7 @@ async fn shared_byte_limit_preserves_completed_exports() {
 }
 
 #[test]
-fn database_dedupe_keeps_one_canonical_session_id_across_database_paths() {
+fn database_dedupe_prefers_v2_only_within_the_same_store() {
     fn log(path: &str, format: crate::analysis::SourceFormat) -> SessionLog {
         SessionLog {
             agent_type: AgentKind::OpenCode,
@@ -676,18 +676,18 @@ fn database_dedupe_keeps_one_canonical_session_id_across_database_paths() {
     let v2 = log("/synthetic/opencode.db", OpenCodeSqliteV2);
     let other_database = log("/synthetic/opencode-beta.db", OpenCodeSqliteV1);
     assert_eq!(v1.dedupe_key(), v2.dedupe_key());
-    assert_eq!(v1.dedupe_key(), "native|opencode:ses_shared");
-    assert_eq!(v1.dedupe_key(), other_database.dedupe_key());
+    assert_ne!(v1.dedupe_key(), other_database.dedupe_key());
     let mut logs = vec![v1, v2, other_database];
     crate::discovery::dedupe_environment_sessions(&mut logs);
-    assert_eq!(logs.len(), 1);
-    assert!(matches!(
-        &logs[0].source,
+    assert_eq!(logs.len(), 2);
+    assert!(logs.iter().any(|log| matches!(
+        &log.source,
         SessionSource::ProviderDb {
+            db_path,
             source_format: Some(OpenCodeSqliteV2),
             ..
-        }
-    ));
+        } if db_path == std::path::Path::new("/synthetic/opencode.db")
+    )));
 }
 
 #[test]
