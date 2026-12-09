@@ -462,32 +462,6 @@ async fn a_replaced_spool_cannot_acquire_the_database_owner_or_restart() {
 }
 
 #[tokio::test]
-async fn empty_legacy_import_fences_pending_work_without_proved_approvals() {
-    let tree = Tree::new();
-    let server = Loopback::start().await;
-    let owner = policy_owner(&server);
-    let queue = Queue::open(tree.db_path()).await.unwrap();
-    let original = tree.pi(&server.service, "legacy", 1);
-    queue.enqueue(vec![original]).await.unwrap();
-    let snapshot = queue
-        .import_legacy_policy(&owner, Vec::new())
-        .await
-        .unwrap();
-    assert!(snapshot.approvals.is_empty());
-    assert_eq!(
-        queue.status("legacy").await.unwrap().unwrap().state,
-        DeliveryState::Revoked
-    );
-    assert!(matches!(
-        queue
-            .enqueue(vec![tree.pi(&server.service, "later", 2)])
-            .await,
-        Err(QueueError::InvalidDelivery)
-    ));
-    assert!(server.state.lock().unwrap().reserves.is_empty());
-}
-
-#[tokio::test]
 async fn interrupted_export_with_staged_bytes_cancels_before_release() {
     use std::os::unix::fs::OpenOptionsExt as _;
     let tree = Tree::new();

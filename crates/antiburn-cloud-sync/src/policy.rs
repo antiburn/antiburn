@@ -16,8 +16,7 @@ pub use resolver::{
     Routing, SourceEvidence, resolve, retry_permission,
 };
 pub use store::{
-    CoverageScan, LegacyChoice, ObservationFence, PolicyError, PolicySnapshot, PolicyStore,
-    SaveAuthority,
+    CoverageScan, ObservationFence, PolicyError, PolicySnapshot, PolicyStore, SaveAuthority,
 };
 
 use serde::{Deserialize, Serialize};
@@ -70,29 +69,11 @@ pub enum FolderDecision {
     Excluded,
     /// The user could not confirm this assignment. It grants no routes.
     Blocked { workspace: Workspace },
-    /// An older choice whose date or exact scope could not be verified.
-    NeedsReview { workspace: Workspace },
-    /// The old policy saved more than one choice for this folder.
-    ///
-    /// Only independently proved CWD grants can remain active for saved retries.
-    LegacyConflict {
-        assignments: Vec<LegacyAssignment>,
-        was_excluded: bool,
-    },
-}
-
-/// One of the original choices shown when a legacy folder needs review.
-#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-pub struct LegacyAssignment {
-    pub workspace: Workspace,
-    pub source_scopes: BTreeSet<String>,
 }
 
 /// The evidence a folder assignment can authorize.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum FolderRoutes {
-    /// Migration can preserve a legacy grant with owned CWD evidence only.
-    CwdOnly,
-    /// New consent includes owned CWDs, successful writes, and the verified fetch origin.
+    /// Consent includes owned CWDs, successful writes, and the verified fetch origin.
     Full { origin: Option<RepositoryId> },
 }

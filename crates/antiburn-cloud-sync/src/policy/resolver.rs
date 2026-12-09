@@ -109,14 +109,6 @@ pub enum Routing {
 /// sources return an empty map. The caller rechecks pinned evidence before
 /// export and saves the qualifying grant IDs before dispatch.
 pub fn resolve(policy: &PolicySnapshot, source: &SourceEvidence) -> Routing {
-    resolve_routes(policy, source, None)
-}
-
-fn resolve_routes(
-    policy: &PolicySnapshot,
-    source: &SourceEvidence,
-    retry_workspace: Option<&Workspace>,
-) -> Routing {
     let mut destinations: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
     let mut approvals = policy
         .approvals
@@ -155,18 +147,6 @@ fn resolve_routes(
                                 _ => {}
                             }
                             Some(workspace)
-                        }
-                        FolderDecision::LegacyConflict {
-                            was_excluded: false,
-                            ..
-                        } if matches!(evidence, RouteEvidence::OwnedCwd(_))
-                            && retry_workspace.is_some() =>
-                        {
-                            rules.insert((
-                                ApprovalRule::OwnedCwd(folder.id.clone()),
-                                retry_workspace,
-                            ));
-                            continue;
                         }
                         _ => continue,
                     },
@@ -229,7 +209,7 @@ pub fn retry_permission(
     saved: &BTreeSet<ApprovalId>,
     access_available: bool,
 ) -> RetryPermission {
-    let Routing::Matched(current) = resolve_routes(policy, evidence, Some(workspace)) else {
+    let Routing::Matched(current) = resolve(policy, evidence) else {
         return RetryPermission::Revoked;
     };
     if !current

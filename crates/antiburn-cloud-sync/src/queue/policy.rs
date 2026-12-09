@@ -2,7 +2,7 @@
 
 use super::{Delivery, DeliveryState, Queue, QueueError, open};
 use crate::policy::{
-    BytesLeft, FolderChoice, LegacyChoice, PolicyError, PolicyOwner, PolicySnapshot, PolicyStore,
+    BytesLeft, FolderChoice, PolicyError, PolicyOwner, PolicySnapshot, PolicyStore,
     RetryPermission, SaveAuthority, SourceEvidence, SyncProgress, Workspace, retry_permission,
 };
 use antiburn_cloud_capture::TransportError;
@@ -258,39 +258,6 @@ impl Queue {
         Ok(policy)
     }
 
-    /// Migrate one account's reviewed choices without inferring new approvals.
-    /// A legacy queue migration can bind proved evidence inside the same write
-    /// transaction before this runs. Otherwise original work only reconciles.
-    pub async fn import_legacy_policy(
-        &self,
-        owner: &PolicyOwner,
-        legacy: Vec<LegacyChoice>,
-    ) -> Result<PolicySnapshot> {
-        let owner = owner.clone();
-        self.write(move |tx| Self::import_legacy_in(tx, &owner, legacy, |_, _| Ok(())))
-            .await
-    }
-
-    /// Import choices and bind independently proved legacy deliveries in the
-    /// caller's write transaction. The callback uses the resulting grant IDs.
-    /// All other pending requests stay under their original ID for reconciliation.
-    pub fn import_legacy_in(
-        tx: &Transaction<'_>,
-        owner: &PolicyOwner,
-        legacy: Vec<LegacyChoice>,
-        bind: impl FnOnce(&Transaction<'_>, &PolicySnapshot) -> Result<()>,
-    ) -> Result<PolicySnapshot> {
-        let previous = PolicyStore::load(tx, owner)?;
-        let had_policy = has_policy(tx, owner)?;
-        let policy = PolicyStore::import_legacy(tx, owner, legacy)?;
-        if !had_policy || previous.revision != policy.revision {
-            bind(tx, &policy)?;
-            fence_revoked(tx, owner, &policy)?;
-            super::observations::schedule_reevaluation(tx, owner, policy.revision)?;
-        }
-        Ok(policy)
-    }
-
     /// Read current discovery coverage and owed work in one SQLite snapshot.
     /// Revoked jobs kept for reconciliation do not contribute to any count.
     pub async fn policy_progress(&self, owner: &PolicyOwner) -> Result<SyncProgress> {
@@ -335,42 +302,6 @@ fn approval_scopes(policy: &PolicySnapshot) -> std::collections::BTreeSet<&str> 
         .iter()
         .map(|approval| approval.source_scope.as_str())
         .collect()
-}
-
-/// Bind independently proved evidence to one existing exact legacy selection.
-/// Use the returned grant IDs from policy import, and commit both changes with
-/// the legacy row. The spool and remote reservation are not changed here.
-pub fn bind_legacy_evidence(
-    tx: &Transaction<'_>,
-    policy: &PolicySnapshot,
-    capture_id: &str,
-    evidence: &SourceEvidence,
-) -> Result<()> {
-    let selection: Vec<u8> = tx.query_row(
-        "SELECT selection FROM sync_deliveries WHERE capture_id = ?1 AND state IN ('selected', 'frozen')",
-        [capture_id],
-        |row| row.get(0),
-    )?;
-    let delivery: Delivery = serde_json::from_slice(&selection)?;
-    let activity = evidence
-        .activity
-        .as_ref()
-        .ok_or(PolicyError::InvalidActivity)?;
-    if evidence.source_scope != delivery.locator.source_scope_id
-        || activity.id != delivery.activity_key
-        || activity.unix_millis != delivery.activity_at_ms
-        || permission(policy, &delivery, evidence) != RetryPermission::Send
-    {
-        return Err(PolicyError::InvalidActivity);
-    }
-    tx.execute(
-        "INSERT INTO sync_delivery_policy (capture_id, evidence) VALUES (?1, ?2)",
-        params![
-            capture_id,
-            super::encode_bounded(evidence, super::MAX_DELIVERY_BYTES)?
-        ],
-    )?;
-    Ok(())
 }
 
 /// Fence rows before the policy revision commits. Page by immutable capture ID
@@ -424,7 +355,6 @@ pub(super) fn has_policy(
     Ok(tx.query_row(
         "SELECT EXISTS (
             SELECT 1 FROM cloud_policy_account WHERE owner = ?1
-            UNION ALL SELECT 1 FROM cloud_policy_import WHERE owner = ?1
         )",
         [owner],
         |row| row.get(0),

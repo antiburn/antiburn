@@ -6,7 +6,7 @@ mod policy;
 
 pub use observations::{SourceCursor, SourceObservation, SourcePage, SourcePageResult};
 pub(crate) use owner::{QueueOwner, WorkerOwner};
-pub use policy::{DispatchGuard, bind_legacy_evidence};
+pub use policy::DispatchGuard;
 
 use antiburn_cloud_capture::{
     AcceptedSourceFingerprint, CaptureIdentity, CaptureState, QueueEntry, ServerStatus,

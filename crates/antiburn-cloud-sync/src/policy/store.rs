@@ -1,8 +1,7 @@
 //! SQLite storage for reviewed choices and dated approvals.
 
 use super::{
-    Approval, ApprovalRule, FolderChoice, FolderDecision, FolderRoutes, LegacyAssignment,
-    PolicyOwner, Workspace,
+    Approval, ApprovalRule, FolderChoice, FolderDecision, FolderRoutes, PolicyOwner, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
@@ -46,15 +45,6 @@ pub struct SaveAuthority {
     pub folder_scopes: BTreeSet<(String, String)>,
     /// The verified fetch origin for each currently accessible checkout.
     pub origins: BTreeMap<String, super::RepositoryId>,
-}
-
-/// A legacy choice and its proved approval times, keyed by exact CWD scope.
-/// The times use Unix milliseconds. Migration never enables write or
-/// repository-target matches.
-#[derive(Clone, Debug)]
-pub struct LegacyChoice {
-    pub choice: FolderChoice,
-    pub proved_cwd_approvals: BTreeMap<String, i64>,
 }
 
 /// A failed policy read or write. Safe for status because it carries no record contents.
@@ -135,9 +125,6 @@ impl PolicyStore {
                  approved_at_ms INTEGER NOT NULL,
                  folders TEXT NOT NULL,
                  UNIQUE (owner, workspace, scope, rule)
-             );
-             CREATE TABLE IF NOT EXISTS cloud_policy_import (
-                 owner TEXT PRIMARY KEY NOT NULL
              );
              CREATE TABLE IF NOT EXISTS cloud_policy_coverage (
                  approval_id INTEGER PRIMARY KEY NOT NULL,
@@ -251,173 +238,9 @@ impl PolicyStore {
         if current.choices == choices {
             return Ok(current);
         }
-        let mut grants = grants_for(&choices);
-        for approval in &current.approvals {
-            if let ApprovalRule::OwnedCwd(folder) = &approval.rule
-                && choices.get(folder).is_some_and(|choice| {
-                    matches!(choice.decision, FolderDecision::LegacyConflict { .. })
-                })
-            {
-                grants.insert(approval_key(approval), approval.folders.clone());
-            }
-        }
-        write_policy(tx, owner, &current, &choices, grants, |_| {
-            Ok(approved_at_ms)
-        })?;
+        write_policy(tx, owner, &current, &choices, approved_at_ms)?;
         Self::load(tx, owner)
     }
-
-    /// Import verified legacy choices once for this account.
-    ///
-    /// Legacy approvals must name exact CWD scopes. With no proved time, only
-    /// the choice survives. Run before accepting edits, in the same immediate
-    /// transaction as legacy queue migration. Use the returned grant IDs to
-    /// bind only legacy jobs with independently proved source, time, and route.
-    /// If a folder has multiple legacy choices, preserve the choices for review.
-    /// A proved grant for a conflicting folder can serve a saved retry only.
-    /// Roll back the caller's transaction on error.
-    pub fn import_legacy(
-        tx: &Transaction<'_>,
-        owner: &PolicyOwner,
-        legacy: impl IntoIterator<Item = LegacyChoice>,
-    ) -> Result<PolicySnapshot> {
-        let current = Self::load(tx, owner)?;
-        let owner_key = encode(owner)?;
-        if tx
-            .query_row(
-                "SELECT 1 FROM cloud_policy_import WHERE owner = ?1",
-                [&owner_key],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some()
-        {
-            return Ok(current);
-        }
-        if current.revision != 0 {
-            return Err(PolicyError::StaleRevision {
-                current: current.revision,
-            });
-        }
-        let mut groups = BTreeMap::<String, Vec<LegacyChoice>>::new();
-        for legacy in legacy {
-            groups
-                .entry(legacy.choice.id.clone())
-                .or_default()
-                .push(legacy);
-        }
-        let mut choices = BTreeMap::new();
-        let mut dates = BTreeMap::new();
-        for (folder, group) in groups {
-            let choice = import_folder(group, &mut dates)?;
-            choices.insert(folder, choice);
-        }
-        let dates: BTreeMap<_, _> = dates
-            .into_iter()
-            .filter_map(|(key, date)| date.map(|date| (key, date)))
-            .collect();
-        validate_choices(owner, &choices)?;
-        let grants = dates
-            .keys()
-            .filter_map(|key| match &key.2 {
-                ApprovalRule::OwnedCwd(folder) => Some((key.clone(), [folder.clone()].into())),
-                _ => None,
-            })
-            .collect();
-        write_policy(tx, owner, &current, &choices, grants, |key| {
-            dates.get(key).copied().ok_or(PolicyError::InvalidChoice)
-        })?;
-        tx.execute(
-            "INSERT INTO cloud_policy_import (owner) VALUES (?1)",
-            [&owner_key],
-        )?;
-        Self::load(tx, owner)
-    }
-}
-
-/// Combine the old rows for display without combining their authorization.
-fn import_folder(
-    mut group: Vec<LegacyChoice>,
-    dates: &mut BTreeMap<GrantKey, Option<i64>>,
-) -> Result<FolderChoice> {
-    let mut choice = group
-        .first()
-        .ok_or(PolicyError::InvalidChoice)?
-        .choice
-        .clone();
-    let was_excluded = group
-        .iter()
-        .any(|legacy| legacy.choice.decision == FolderDecision::Excluded);
-    let mut assignments = BTreeSet::new();
-    for legacy in &mut group {
-        let assignment = match &mut legacy.choice.decision {
-            FolderDecision::Approved {
-                workspace,
-                source_scopes,
-                inherited,
-                routes,
-            } => {
-                let proofs = &legacy.proved_cwd_approvals;
-                if !proofs.keys().all(|scope| source_scopes.contains(scope)) {
-                    return Err(PolicyError::InvalidChoice);
-                }
-                let assignment = LegacyAssignment {
-                    workspace: workspace.clone(),
-                    source_scopes: source_scopes.clone(),
-                };
-                if !was_excluded {
-                    for (scope, time) in proofs {
-                        let key = (
-                            workspace.clone(),
-                            scope.clone(),
-                            ApprovalRule::OwnedCwd(choice.id.clone()),
-                        );
-                        let date = dates.entry(key).or_insert(Some(*time));
-                        if *date != Some(*time) {
-                            *date = None;
-                        }
-                    }
-                }
-                if proofs.is_empty() {
-                    legacy.choice.decision = FolderDecision::NeedsReview {
-                        workspace: workspace.clone(),
-                    };
-                } else {
-                    source_scopes.retain(|scope| proofs.contains_key(scope));
-                    *inherited = false;
-                    *routes = FolderRoutes::CwdOnly;
-                }
-                assignment
-            }
-            FolderDecision::Blocked { workspace } | FolderDecision::NeedsReview { workspace } => {
-                LegacyAssignment {
-                    workspace: workspace.clone(),
-                    source_scopes: BTreeSet::new(),
-                }
-            }
-            FolderDecision::Excluded => continue,
-            FolderDecision::LegacyConflict { .. } => return Err(PolicyError::InvalidChoice),
-        };
-        assignments.insert(assignment);
-    }
-    if group.len() == 1 {
-        return Ok(group.remove(0).choice);
-    }
-    if group
-        .iter()
-        .any(|legacy| legacy.choice.parent != choice.parent)
-    {
-        choice.parent = None;
-    }
-    choice.decision = if assignments.is_empty() {
-        FolderDecision::Excluded
-    } else {
-        FolderDecision::LegacyConflict {
-            assignments: assignments.into_iter().collect(),
-            was_excluded,
-        }
-    };
-    Ok(choice)
 }
 
 fn validate_choices(owner: &PolicyOwner, choices: &BTreeMap<String, FolderChoice>) -> Result<()> {
@@ -451,17 +274,7 @@ fn validate_choices(owner: &PolicyOwner, choices: &BTreeMap<String, FolderChoice
                 }
                 workspace
             }
-            FolderDecision::Blocked { workspace } | FolderDecision::NeedsReview { workspace } => {
-                workspace
-            }
-            FolderDecision::LegacyConflict { assignments, .. } => {
-                if !assignments.iter().all(|entry| {
-                    valid_workspace(owner, &entry.workspace) && !entry.source_scopes.contains("")
-                }) {
-                    return Err(PolicyError::InvalidChoice);
-                }
-                continue;
-            }
+            FolderDecision::Blocked { workspace } => workspace,
             FolderDecision::Excluded => continue,
         };
         if !valid_workspace(owner, workspace) {
@@ -516,9 +329,7 @@ fn validate_change(
             {
                 return Ok(());
             }
-            let FolderRoutes::Full { origin } = routes else {
-                return Err(PolicyError::InvalidChoice);
-            };
+            let FolderRoutes::Full { origin } = routes;
             if !authority.workspaces.contains(workspace)
                 || !source_scopes.iter().all(|scope| {
                     authority
@@ -535,9 +346,6 @@ fn validate_change(
                 .is_some_and(|old| matches!(old.decision, FolderDecision::Approved { .. })) =>
         {
             return Err(PolicyError::UnavailableChoice);
-        }
-        FolderDecision::NeedsReview { .. } | FolderDecision::LegacyConflict { .. } => {
-            return Err(PolicyError::InvalidChoice);
         }
         FolderDecision::Blocked { .. } | FolderDecision::Excluded => {}
     }
@@ -556,12 +364,13 @@ fn grants_for(choices: &BTreeMap<String, FolderChoice>) -> Grants {
         else {
             continue;
         };
-        let mut rules = vec![ApprovalRule::OwnedCwd(choice.id.clone())];
-        if let FolderRoutes::Full { origin } = routes {
-            rules.push(ApprovalRule::SuccessfulWrite(choice.id.clone()));
-            if let Some(repo) = origin {
-                rules.push(ApprovalRule::Origin(repo.clone()));
-            }
+        let mut rules = vec![
+            ApprovalRule::OwnedCwd(choice.id.clone()),
+            ApprovalRule::SuccessfulWrite(choice.id.clone()),
+        ];
+        let FolderRoutes::Full { origin } = routes;
+        if let Some(repo) = origin {
+            rules.push(ApprovalRule::Origin(repo.clone()));
         }
         for scope in source_scopes {
             for rule in &rules {
@@ -580,10 +389,10 @@ fn write_policy(
     owner: &PolicyOwner,
     current: &PolicySnapshot,
     choices: &BTreeMap<String, FolderChoice>,
-    mut grants: Grants,
-    approval_time: impl Fn(&GrantKey) -> Result<i64>,
+    approved_at_ms: i64,
 ) -> Result<()> {
     let owner = encode(owner)?;
+    let mut grants = grants_for(choices);
     for approval in &current.approvals {
         let key = approval_key(approval);
         match grants.remove(&key) {
@@ -606,17 +415,16 @@ fn write_policy(
             Some(_) => {}
         }
     }
-    for (key, folders) in grants {
-        let (workspace, scope, rule) = &key;
+    for ((workspace, scope, rule), folders) in grants {
         tx.execute(
             "INSERT INTO cloud_policy_approval (owner, workspace, scope, rule, approved_at_ms, folders)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 owner,
-                encode(&workspace)?,
+                 encode(&workspace)?,
                 scope,
                 encode(&rule)?,
-                approval_time(&key)?,
+                 approved_at_ms,
                 encode(&folders)?
             ],
         )?;
