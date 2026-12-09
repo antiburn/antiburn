@@ -40,28 +40,30 @@ export async function inspectPreviewFolder(
   }, undefined)
   const keysById = new Map(paths.map((entry) => [entry.folder.id, entry.key]))
   const folderId = `picked:${key}`
-  const children = paths.map((entry) => {
+  const parentChanges = paths.flatMap((entry) => {
     const current = entry.folder
     const currentParent = current.parentId && keysById.get(current.parentId)
     return contains(key, entry.key) && (!currentParent || !contains(key, currentParent))
-      ? { ...current, parentId: folderId }
-      : current
+      ? [{ folderId: current.id, before: current.parentId, after: folderId }]
+      : []
   })
   const parts = /^[a-z]:[\\/]|^\\\\/i.test(path) ? path.split(/[\\/]/) : path.split("/")
   return {
     kind: "picked",
     folderId,
-    folders: [
-      ...children,
-      {
-        id: folderId,
-        parentId: parent?.folder.id ?? null,
-        name: parts.filter(Boolean).at(-1) ?? path,
-        displayPath: path,
-        kind: "folder",
-        access: "ready",
-        counts: { sessions: 0 },
-      },
-    ],
+    changes: {
+      additions: [
+        {
+          id: folderId,
+          parentId: parent?.folder.id ?? null,
+          name: parts.filter(Boolean).at(-1) ?? path,
+          displayPath: path,
+          kind: "folder",
+          access: "ready",
+          counts: { sessions: 0 },
+        },
+      ],
+      parentChanges,
+    },
   }
 }

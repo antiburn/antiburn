@@ -6,6 +6,7 @@ import { cloudAccountFixture } from "./__tests__/cloudAccountFixture"
 import { createCloudDevPort } from "./cloudDevPort"
 
 const analytics = vi.hoisted(() => ({ action: vi.fn(), view: vi.fn() }))
+vi.mock("@tauri-apps/api/path", () => ({ homeDir: async () => "/Users/fixture" }))
 vi.mock("../lib/onboardingAnalytics", () => ({
   noteCloudAction: analytics.action,
   noteCloudScreenViewed: analytics.view,

@@ -8,6 +8,7 @@ import {
   type CloudStatus,
 } from "../lib/cloud"
 import type { CloudFolderSyncSnapshot, CloudFolderSyncStatus } from "../lib/cloudFolderSync"
+import { mergePickedFolders } from "./folderSyncCatalog"
 import { createFolderSyncFixture, personalWorkspaceId } from "./folderSyncFixtures"
 import { inspectPreviewFolder } from "./folderSyncPicker"
 
@@ -145,8 +146,13 @@ export function createCloudDevPort(
         const path = await pickFolder()
         if (typeof path !== "string") return null
         const picked = await inspectPreviewFolder(folders.inputs.folders, path)
-        if (picked.folders)
-          updateFolders({ inputs: { ...folders.inputs, folders: picked.folders } })
+        if (picked.changes)
+          updateFolders({
+            inputs: {
+              ...folders.inputs,
+              folders: mergePickedFolders(folders.inputs.folders, picked.changes),
+            },
+          })
         return { folderId: picked.folderId, snapshot: folders }
       },
       requestAccess: async (_binding, folderId) =>
