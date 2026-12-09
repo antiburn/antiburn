@@ -120,7 +120,11 @@ async function cloudCommand(command: string, args?: Record<string, unknown>) {
 }
 
 async function watchFolderSync(onChange: () => void) {
-  if (!(await cloudBuildEnabled())) return () => {}
+  if (!(await cloudBuildEnabled())) {
+    return () => {
+      // Cloud-off builds have no listeners to remove.
+    }
+  }
   let timer: ReturnType<typeof setTimeout> | undefined
   const localChange = () => {
     if (timer !== undefined) return
