@@ -171,7 +171,7 @@ exit 1`,
   fi
   if [ "$#" -eq 4 ] && [ "$4" = "$TEST_DATA_DIRECTORY" ] &&
      [ -f "$TMPDIR/preferences-cleared" ]; then
-    : > "$TMPDIR/final-data-walk"
+    printf 'walk\\n' >> "$TMPDIR/final-data-walk"
   fi
   PATH=/usr/bin:/bin exec /usr/bin/xcrun swift "$@"
 fi
@@ -986,16 +986,24 @@ test("debug reset leaves a bare cargo run database under the release identity", 
 });
 
 test("macOS debug reset verifies the onboarding database and sidecars are gone", (t) => {
-  const { files, preserved, run } = setup(t, "Darwin");
+  const { files, home, preserved, run } = setup(t, "Darwin");
   const database = files.dev[0];
   const sidecars = ["-wal", "-shm", "-journal"].map((suffix) =>
     seed(database + suffix),
   );
-  const result = run(["dev"]);
+  const result = run(["dev"], "reset dev", {
+    TEST_DATA_DIRECTORY: dirname(database),
+  });
   assert.equal(result.status, 0, result.output);
   assert.ok(result.output.includes(`Verified that ${database}`), result.output);
   assert.match(result.output, /Start the dev app to run onboarding again/);
   assert.equal([database, ...sidecars].some(existsSync), false);
+  if (process.platform === "darwin") {
+    assert.equal(
+      readFileSync(join(dirname(home), "final-data-walk"), "utf8"),
+      "walk\n",
+    );
+  }
   preserved(files.release);
 });
 

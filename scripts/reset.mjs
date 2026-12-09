@@ -628,6 +628,12 @@ async function reset(profile, signal) {
     return existing;
   }
 
+  function storageStillExists(target) {
+    stop(
+      `Desktop storage still exists after removal: ${target.label}. Keep Desktop closed and stop any process that can recreate this storage.`,
+    );
+  }
+
   async function verifyRemoval() {
     const otherTargets = targets.slice(1);
     const states = await walkTargets(otherTargets, false, signal);
@@ -644,10 +650,7 @@ async function reset(profile, signal) {
         fs.lstatSync(dataDirectory.path, { throwIfNoEntry: false }))
     )
       remaining = dataDirectory;
-    if (remaining)
-      stop(
-        `Desktop storage still exists after removal: ${remaining.label}. Keep Desktop closed and stop any process that can recreate this storage.`,
-      );
+    if (remaining) storageStillExists(remaining);
     return states.includes("protected");
   }
 
@@ -726,7 +729,12 @@ async function reset(profile, signal) {
         );
     }
     if (macos) {
-      await verifyRemoval();
+      // Check that the profile stays closed and its storage remains absent.
+      checkAppClosed();
+      const states = await walkTargets(targets, false, signal, { shallow: true });
+      const remaining = targets[states.indexOf("present")];
+      if (remaining) storageStillExists(remaining);
+      checkAppClosed();
       const failure = await resetMacosFolderAccess(id, signal);
       if (failure) {
         if (!failure.unknownBundle) stop(failure.message);
