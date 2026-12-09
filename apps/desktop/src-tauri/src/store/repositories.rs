@@ -444,7 +444,6 @@ fn validate_standalone_exclusion(
     Ok(())
 }
 
-#[cfg(test)]
 fn canonical_project_path_identity(_path: &std::path::Path) -> Option<String> {
     #[cfg(windows)]
     return std::fs::canonicalize(_path)
