@@ -447,8 +447,9 @@ pub(crate) async fn cloud_folder_sync_refresh_workspaces(
     Ok(())
 }
 
-/// Never use a renderer workspace ID as proof of Team authority.
-async fn access(app: &AppHandle, binding: Binding, refresh_editor: bool) -> Result<Access, String> {
+/// Publish the latest verified workspace list, including when a save will need
+/// a new review. A save cannot fall back to a cached list.
+async fn access(app: &AppHandle, binding: Binding, allow_cached: bool) -> Result<Access, String> {
     let app = app.clone();
     let reads = app.state::<Controller>().reads.clone();
     reads
@@ -470,19 +471,13 @@ async fn access(app: &AppHandle, binding: Binding, refresh_editor: bool) -> Resu
                         })
                         .map(|session| {
                             // Start under the same engine lock that applies workspace 401s.
-                            (
-                                session.clone(),
-                                refresh_editor.then(|| host.editor_access().start()),
-                            )
+                            (session.clone(), host.editor_access().start())
                         })
                 })
                 .ok()
                 .flatten()
                 .ok_or("Sign in to Cloud again.")?;
-            let current = || {
-                account_current()
-                    && check.is_none_or(|check| host.editor_access().latest_check == check)
-            };
+            let current = || account_current() && host.editor_access().latest_check == check;
             let owner = PolicyOwner {
                 resource: session.resource.clone(),
                 issuer: session.iss.clone(),
@@ -544,19 +539,18 @@ async fn access(app: &AppHandle, binding: Binding, refresh_editor: bool) -> Resu
                 availability,
                 workspaces,
             };
-            if let Some(check) = check {
-                let mut editor = host.editor_access();
-                if check != editor.latest_check {
-                    return editor
-                        .cached(&access)
-                        .ok_or_else(|| "A newer workspace check is in progress.".into());
-                }
-                let changed = account_current() && editor.finish(check, &access);
-                drop(editor);
-                if changed {
-                    let _ = app.emit(EVENT_CHANGED, ());
-                    status::notify(&app);
-                }
+            let mut editor = host.editor_access();
+            if check != editor.latest_check {
+                return allow_cached
+                    .then(|| editor.cached(&access))
+                    .flatten()
+                    .ok_or_else(|| "A newer workspace check is in progress.".into());
+            }
+            let changed = account_current() && editor.finish(check, &access);
+            drop(editor);
+            if changed {
+                let _ = app.emit(EVENT_CHANGED, ());
+                status::notify(&app);
             }
             Ok(access)
         })
