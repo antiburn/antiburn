@@ -62,7 +62,8 @@ async fn editor_revision_and_folder_approval_commit_together() {
         }
     };
     let approved_at = 1_800_000_000_000;
-    let invalid = review(PathBuf::from("x".repeat(512 * 1024)));
+    let mut invalid = review(folder.clone());
+    invalid.folders.get_mut("folder").unwrap().directory_id = Some("x".repeat(512 * 1024));
     let account = owner.clone();
     assert!(
         queue

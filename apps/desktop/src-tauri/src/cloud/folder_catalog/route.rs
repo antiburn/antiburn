@@ -91,8 +91,8 @@ pub(in crate::cloud) fn verify_delivery_folders(
         .all(|proof| inspect_proof(&access, &proof.path).as_ref() == Some(proof))
 }
 
-/// Recheck the live Git origin for each checkout-based delivery. Call before
-/// bearer authorization. A missing or changed checkout cannot send content.
+/// Recheck the live Git origin before dispatch. A missing or changed checkout
+/// cannot send content.
 pub(in crate::cloud) async fn verify_delivery_live_origins(delivery: &Delivery) -> bool {
     let grants = HashSet::new();
     for proof in &delivery.live_origins {

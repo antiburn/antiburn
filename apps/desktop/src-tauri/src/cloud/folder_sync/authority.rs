@@ -1,6 +1,10 @@
 //! Provide current device authority to the standalone capture worker.
 
-use super::super::{Controller, engine::SharedEngine, folder_catalog::verify_delivery_folders};
+use super::super::{
+    Controller,
+    engine::SharedEngine,
+    folder_catalog::{verify_delivery_folders, verify_delivery_live_origins},
+};
 use antiburn_cloud_capture::{CaptureSourceKind, TransportError};
 use antiburn_cloud_sync::{
     policy::{PolicyOwner, PolicyStore},
@@ -48,8 +52,12 @@ impl Authority for DesktopAuthority {
         delivery: &Delivery,
         operation: Operation,
     ) -> Result<RequestAuthorization, TransportError> {
+        let reconcile = matches!(
+            operation,
+            Operation::ReconcileReserve | Operation::ReconcileStatus | Operation::Cancel
+        );
         let app = self.0.clone();
-        let delivery = delivery.clone();
+        let selected = delivery.clone();
         let generation = app
             .state::<Controller>()
             .account_generation
@@ -61,11 +69,8 @@ impl Authority for DesktopAuthority {
         };
         let bearer = read
             .run(move || {
+                let delivery = selected;
                 let controller = app.state::<Controller>();
-                let reconcile = matches!(
-                    operation,
-                    Operation::ReconcileReserve | Operation::ReconcileStatus | Operation::Cancel
-                );
                 let current = || {
                     controller.account_generation.load(Ordering::Acquire) == generation
                         && (reconcile || upload_allowed(&app, &delivery).unwrap_or(false))
@@ -86,6 +91,9 @@ impl Authority for DesktopAuthority {
             })
             .await
             .map_err(|_| TransportError::Offline)??;
+        if !reconcile && !verify_delivery_live_origins(delivery).await {
+            return Err(TransportError::Unauthorized);
+        }
         Ok(RequestAuthorization::new(bearer, fence))
     }
 

@@ -184,11 +184,9 @@ async fn scan(app: &AppHandle, queue: &Queue, account: &Access) -> Result<(), St
         Ok(inventory) => {
             coverage = inventory.coverage.clone();
             for scope in scopes {
-                if source_scan::scan_root(
-                    app, queue, account, &saved, &policy, &inventory, scope, reads,
-                )
-                .await
-                .is_err()
+                if source_scan::scan_root(app, queue, account, &saved, &policy, &inventory, scope)
+                    .await
+                    .is_err()
                 {
                     coverage.gaps.insert(CoverageGap::SourceAccess);
                 }

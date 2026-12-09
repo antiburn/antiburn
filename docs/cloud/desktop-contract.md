@@ -410,7 +410,10 @@ protected folder. Access checks do not approve the folder.
 The editor can show a count of linked worktrees. The count does not grant
 consent. A verified checkout can add a repository rule to its folder
 approval. That rule applies only to a supported route for the same
-repository. The identity includes the authority and complete repository path.
+repository. Another checkout can match if Desktop verifies the same fetch
+origin and the recorded working directory belongs to that checkout.
+Desktop checks the checkout identity and fetch origin again before dispatch.
+The identity includes the authority and complete repository path.
 The verifier keeps the transport when it cannot prove two URL forms are
 equivalent. A repository name, a push URL, or a fork's `upstream` does not
 prove the same origin. A checkout without a verified origin has only its

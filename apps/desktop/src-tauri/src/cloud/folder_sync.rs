@@ -289,6 +289,12 @@ impl FolderReview {
         if saved.revision != self.expected_revision {
             return Ok(None);
         }
+        let paths = self
+            .folders
+            .iter()
+            .map(|(id, folder)| (id.clone(), folder.path.clone()))
+            .collect();
+        Queue::set_folder_paths_in(transaction, owner, &paths)?;
         Queue::save_policy_in(
             transaction,
             owner,
