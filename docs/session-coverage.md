@@ -99,10 +99,10 @@ lower bound. Counts are unavailable if an index snapshot exceeds 8,192
 sessions or 16 MiB of directory data. This evidence does not change Burn Check
 coverage or Cloud upload eligibility.
 
-A transcript's project path is metadata, not authorization to read the project.
-Usable sessions can enter the index while repository enrichment is deferred,
-including with the repository-only preference enabled. Existing explicit
-exclusions still apply. Accessible projects retain normal repository admission.
+A transcript's project path is metadata. It does not grant read access to the
+project. Usable sessions can enter the index while repository verification is
+deferred. Saved scan locations guide repository discovery. Explicit source
+exclusions still apply to local history.
 
 Automatic project operations classify paths before probing them. Known protected
 folders require recorded grants; unsupported protection domains and uncertain

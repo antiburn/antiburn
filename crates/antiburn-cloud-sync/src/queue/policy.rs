@@ -223,12 +223,13 @@ impl DispatchGuard {
         }
     }
 
-    /// Limit renewal for the saved attempt. After eight sends, allow at most
-    /// one renewal per five minutes. Restart preserves the wait.
-    pub(crate) fn permit_renewal(
+    /// Space renewal and finalization sends for the saved attempt. After eight
+    /// sends, allow at most one send per five minutes. Restart preserves the wait.
+    pub(crate) fn permit_recovery(
         &self,
         delivery: &Delivery,
         attempt: Option<&str>,
+        operation: &str,
     ) -> std::result::Result<(), TransportError> {
         let mut connection = open(&self.queue.path).map_err(|_| TransportError::Offline)?;
         let tx = connection
@@ -237,13 +238,13 @@ impl DispatchGuard {
         self.check_owner()?;
         let changed = tx.execute(
             "INSERT INTO sync_transfer_replays (capture_id, attempt, operation, sent, last_sent_at_ms)
-             VALUES (?1, ?2, 'renew', 1, ?3)
+             VALUES (?1, ?2, ?3, 1, ?4)
              ON CONFLICT (capture_id, attempt, operation) DO UPDATE
              SET sent = min(sent + 1, 8), last_sent_at_ms = excluded.last_sent_at_ms
              WHERE last_sent_at_ms + CASE
                        WHEN sent >= 8 THEN 300000 ELSE 2000 << (sent - 1)
-                   END <= ?3",
-            params![delivery.identity.capture_id, attempt.unwrap_or("legacy"), super::now_ms()],
+                    END <= ?4",
+            params![delivery.identity.capture_id, attempt.unwrap_or("legacy"), operation, super::now_ms()],
         ).map_err(|_| TransportError::Offline)?;
         if changed == 0 {
             return Err(TransportError::Backpressure);

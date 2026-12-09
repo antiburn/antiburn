@@ -101,7 +101,7 @@ impl Walk {
             paths
                 .into_iter()
                 .take(MAX_AUTOMATIC_ROWS)
-                .map(|path| Seed::Container(path, 1)),
+                .map(Seed::Container),
         );
     }
 

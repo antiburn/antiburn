@@ -397,12 +397,18 @@ impl HttpTransport {
         self.dispatch.check(&self.delivery)?;
         let RequestAuthorization { bearer, fence } = self.authorize(operation)?;
         request = request.bearer_auth(bearer);
-        if matches!(route, Route::Renew) {
-            self.dispatch.permit_renewal(
+        let recovery = match route {
+            Route::Renew => Some("renew"),
+            Route::Finalize => Some("finalize"),
+            _ => None,
+        };
+        if let Some(operation) = recovery {
+            self.dispatch.permit_recovery(
                 &self.delivery,
                 self.known_attempt
                     .as_ref()
                     .map(|attempt| attempt.id.as_str()),
+                operation,
             )?;
         }
         let response = self.send(request, fence.as_ref(), check_spool, None)?;
