@@ -129,7 +129,7 @@ impl FilePages {
     ) {
         let matches = std::sync::Arc::new(matches);
         let limit = limit.clamp(1, MAX_PAGE_LOCATORS);
-        while !sender.is_closed() {
+        while let Ok(output) = sender.reserve().await {
             let Ok(permit) = FILE_READERS.acquire().await else {
                 break;
             };
@@ -148,8 +148,8 @@ impl FilePages {
             };
             self = next;
             let complete = page.complete;
-            if (complete || !page.candidates.is_empty()) && sender.send(page).await.is_err() {
-                break;
+            if complete || !page.candidates.is_empty() {
+                output.send(page);
             }
             if complete {
                 break;
