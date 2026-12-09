@@ -214,11 +214,8 @@ async fn native_session_pages(
 ) -> (FilePages, impl Fn(&Path) -> bool + Send + Sync + 'static) {
     let mut exclusions = Vec::new();
     for root in &roots {
-        let store = root.clone();
-        let result =
-            tokio::task::spawn_blocking(move || codex_state_exclusions_for_root(&store, None))
-                .await;
-        if let Ok(Ok(CodexState::Present(Ok(ids)))) = result {
+        if let Some(state) = codex_state_path(root) {
+            let ids = super::codex_subagents::top_level_excluded_thread_ids_in(&[state]).await;
             exclusions.push((root.clone(), ids));
         }
     }
