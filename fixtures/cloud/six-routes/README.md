@@ -17,7 +17,7 @@ historical producer release; see `docs/cloud/capture.md`, `docs/cloud/cursor.md`
 | OpenCode | `OpenCodeSqliteV2` | `OpenCodeSqliteV2` | `opencode/opencode.sql`. OpenCode 2.4.5 capture shapes with an approved child and a parent outside its folder. The source includes `session_inbox.wake_on_restart`, `blob_ref`, `blob`, and a populated `blob_v2` catalog. Apply to a SQLite database in a private temporary directory. |
 | Cursor IDE | `CursorIdeComposer` | `CursorIdeComposer` | `cursor-ide/workspace.sql`, `cursor-ide/global.sql`, `cursor-ide/workspace.json`. Seed `User/workspaceStorage/synthetic-workspace/state.vscdb`, `User/globalStorage/state.vscdb`, write `workspace.json`. `name` carries a synthetic title. |
 | Cursor Desktop | `CursorIdeComposer` | `CursorIdeComposer` | `cursor-desktop/workspace.sql` and `cursor-desktop/global.sql`. A second paired store uses the chunked `_v: 18` header layout and records its own workspace and composer IDs. |
-| Cursor CLI | `CursorCliAgentJsonl` | `CursorCliAgentJsonl` | `cursor-cli/synthetic-cli-session.jsonl`, `cursor-cli/meta.json`. Assemble `.cursor/projects/<project-key>/agent-transcripts/synthetic-cli-session/synthetic-cli-session.jsonl` and `.cursor/chats/<md5(cwd)>/synthetic-cli-session/meta.json`. `cwd` must match the approved folder. `<project-key>` is the canonical project path without its leading slash, slashes replaced by hyphens; `<md5(cwd)>` is the lowercase MD5 of the exact canonical `cwd`. |
+| Cursor CLI | `CursorCliAgentJsonl` | `CursorCliAgentJsonl` | `cursor-cli/synthetic-cli-session.jsonl`, `cursor-cli/meta.json`. Assemble `.cursor/projects/<project-key>/agent-transcripts/synthetic-cli-session/synthetic-cli-session.jsonl` and `.cursor/chats/<md5(cwd)>/synthetic-cli-session/meta.json`. The sidecar `cwd` must match the approved folder. The chat key is the lowercase MD5 of the exact `cwd`. |
 
 ## `__SYNTHETIC_PROJECT__`
 
@@ -26,6 +26,11 @@ temporary directory and replaces `__SYNTHETIC_PROJECT__` with the canonical
 absolute path of an existing approved project folder. It also seeds the SQLite
 databases and computes the Cursor CLI project and workspace keys. Both test
 suites use the same helper.
+
+On Unix, the Cursor CLI project key drops the leading slash and replaces
+remaining slashes with hyphens. On Windows, the drive and root use `C--` and
+backslashes between names become hyphens. The Windows IDE and Desktop fixtures
+use a local `file:///C%3A/...` folder URI.
 
 Folder selection uses
 `ProjectSelection::new(vec![project])` with canonical paths without symlinks,
