@@ -446,13 +446,19 @@ export function CloudFolderSyncStep({
       if (active) {
         inFlight.current = false
         setBusy(false)
-        if (!settings && entered.current)
-          queueMicrotask(() => {
-            if (mounted.current) addButton.current?.focus({ preventScroll: true })
-          })
-        else if (!settings) {
-          node.querySelector<HTMLElement>("h1")?.focus({ preventScroll: true })
-          entered.current = true
+        if (!settings) {
+          const token = generation.current
+          if (entered.current)
+            queueMicrotask(() => {
+              if (mounted.current && token === generation.current)
+                addButton.current?.focus({ preventScroll: true })
+            })
+          else {
+            node.querySelector<HTMLElement>("h1")?.focus({ preventScroll: true })
+            queueMicrotask(() => {
+              if (mounted.current && token === generation.current) entered.current = true
+            })
+          }
         }
       }
       return () => {

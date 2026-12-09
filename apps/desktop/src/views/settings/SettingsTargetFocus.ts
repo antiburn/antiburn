@@ -31,11 +31,7 @@ export class SettingsTargetFocus {
         return true
       }
       const rows = [...node.querySelectorAll<HTMLElement>("[data-settings-control]")]
-      const row =
-        rows.find((element) => element.dataset.settingsControl === control) ??
-        (control === "cloudFolders"
-          ? rows.find((element) => element.dataset.settingsControl === "sessionFolders")
-          : undefined)
+      const row = rows.find((element) => element.dataset.settingsControl === control)
       if (!row) return false
       targetRow = row
       const modal = document.querySelector("dialog[open]")

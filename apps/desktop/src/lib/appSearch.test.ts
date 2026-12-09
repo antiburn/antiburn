@@ -219,7 +219,6 @@ describe("static app search", () => {
   )
   it("retains settings controls and agent filter targets", () => {
     for (const [control, entry] of Object.entries(SETTINGS_SEARCH_TARGETS)) {
-      if ("legacy" in entry) continue
       expect(searchApp(entry.label, "macos", true, [], true)).toContainEqual(
         expect.objectContaining({
           target: { kind: "setting", control },
@@ -309,6 +308,6 @@ it("excludes Cloud search controls unless the native feature is enabled", () => 
   )
   expect(searchApp("Cloud sources")).toEqual([])
   expect(searchApp("Cloud sources", "macos", true, [], true)).toContainEqual(
-    expect.objectContaining({ id: "settings:sessions:sessionFolders" }),
+    expect.objectContaining({ id: "settings:sessions:cloudFolders" }),
   )
 })

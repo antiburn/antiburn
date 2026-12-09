@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
+import { cloudFolderSyncBinding } from "../lib/cloudFolderSync"
 import { cloudDevScenarios, createCloudDevPort } from "./cloudDevPort"
 describe("Cloud Dev simulation", () => {
   afterEach(() => vi.useRealTimers())
@@ -6,18 +7,8 @@ describe("Cloud Dev simulation", () => {
     for (const scenario of cloudDevScenarios) {
       const port = createCloudDevPort(scenario)
       const value = await port.read()
-      expect(value.draft.folders.every((folder) => folder.path.startsWith("/Example/"))).toBe(
-        true,
-      )
-      const projects = await port.ongoing!.groups(
-        { accountId: "cloud-dev-account", destinationId: "cloud-dev-personal" },
-        null,
-      )
-      expect(
-        projects.groups.every((group) =>
-          group.folderPaths.every((path) => path.startsWith("/Example/")),
-        ),
-      ).toBe(true)
+      const binding = cloudFolderSyncBinding(value)
+      if (binding) expect((await port.folderSync!.read(binding)).saved.roots).toEqual([])
       if (scenario.startsWith("complete-"))
         expect((await port.localTools.read()).phase).toBe(scenario.slice(9))
     }
@@ -52,29 +43,23 @@ describe("Cloud Dev simulation", () => {
     await port.begin()
     await vi.advanceTimersByTimeAsync(1800)
     expect((await port.read()).identity?.login).toBe("example")
-    const groups = await port.ongoing!.groups(
-      { accountId: "cloud-dev-account", destinationId: "cloud-dev-personal" },
-      null,
-    )
-    await port.ongoing!.enable({
-      version: "desktop-project-sync-v1",
-      accountId: "cloud-dev-account",
-      destinationId: "cloud-dev-personal",
-      fullContent: true,
-      attachments: false,
-      ongoing: true,
-      selectedSources: groups.sourceRoots,
-      projects: groups.groups.flatMap((group) => group.projects),
-      projectChoices: Object.fromEntries(groups.groups.map((group) => [group.id, true])),
+    const binding = cloudFolderSyncBinding(await port.read())!
+    const editor = port.folderSync!
+    const checked = await editor.inspect(binding, "/Example/Studio")
+    const assignment = { folderId: checked.folderId, workspaceId: binding.destinationId }
+    const saved = await editor.save(binding, {
+      mode: "onboarding",
+      expectedRevision: checked.snapshot.revision,
+      selection: { roots: [assignment], reviewedIds: [checked.folderId] },
+      assignments: [{ ...assignment, assignment: "explicit", blockedBy: null }],
+      approveFolderIds: [checked.folderId],
     })
-    await vi.advanceTimersByTimeAsync(1500)
-    expect((await port.ongoing!.status())?.status).toBe("syncing")
-    await port.ongoing!.setEnabled(false)
-    await vi.runAllTimersAsync()
-    expect((await port.ongoing!.status())?.status).toBe("paused")
-    await port.ongoing!.setEnabled(true)
-    await vi.runAllTimersAsync()
-    expect((await port.ongoing!.status())?.status).toBe("syncing")
+    expect(saved.outcome).toBe("saved")
+    expect((await port.read()).draft.screen).toBe("complete")
+    expect((await editor.read(binding)).status.state).toBe("discovering")
+    expect((await editor.setPaused(binding, true)).status.state).toBe("paused")
+    expect((await editor.setPaused(binding, false)).deviceUploadEnabled).toBe(true)
+    expect((await editor.syncNow(binding)).status.state).toBe("discovering")
     stop()
     expect((await createCloudDevPort("walkthrough").read()).identity).toBeNull()
   })

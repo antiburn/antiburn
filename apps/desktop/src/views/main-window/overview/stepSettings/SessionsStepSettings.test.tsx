@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { emptyCloudSnapshot } from "../../../../lib/cloud"
 import { DEFAULT_SETTINGS } from "../../../../lib/ipc"
 import { SessionsStepSettings } from "./SessionsStepSettings"
-import { localToolsStatus } from "../../../../onboarding/__tests__/cloudProjectFixtures"
+import { localToolsStatus } from "../../../../onboarding/__tests__/cloudAccountFixture"
 
 /**
  * The Sessions step owns the activity window, monitoring, scanning, and retention.
@@ -342,7 +342,9 @@ describe("SessionsStepSettings Cloud preference", () => {
     expect(screen.queryByText(/Saved preference only/)).not.toBeInTheDocument()
     fireEvent.click(learnMore)
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("cloud_begin"))
-    expect(invoke.mock.calls.some(([command]) => command === "cloud_enable_sync")).toBe(false)
+    expect(invoke.mock.calls.some(([command]) => command === "cloud_folder_sync_save")).toBe(
+      false,
+    )
     expect(invoke.mock.calls.some(([command]) => command === "set_settings")).toBe(false)
   })
 
@@ -360,5 +362,82 @@ describe("SessionsStepSettings Cloud preference", () => {
     fireEvent.click(signIn)
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("cloud_begin"))
     expect(await screen.findByRole("button", { name: "Cancel sign-in" })).toBeVisible()
+  })
+
+  it("keeps the Cloud folder editor separate from local exclusion recovery", async () => {
+    const destination = { id: "synthetic-personal", name: "Personal", kind: "personal" }
+    const folder = "/Example/Studio"
+    mockCommands({
+      app_info: { ...INFO, cloudEnabled: true },
+      cloud_status: {
+        ...emptyCloudSnapshot,
+        authEnabled: true,
+        status: "signed_in",
+        identity: { id: "synthetic-account", login: "Example" },
+        grantId: "synthetic-grant",
+        grantExpiresAt: 10_000,
+        destination,
+      },
+      cloud_workspaces: [destination],
+      cloud_folder_sync_read: {
+        sequence: 1,
+        revision: "initial",
+        inputs: {
+          folders: [],
+          suggestionIds: [],
+          workspaces: [{ ...destination, label: destination.name }],
+        },
+        saved: { roots: [], reviewedIds: [] },
+        needsApprovalIds: [],
+        availability: "ready",
+        deviceUploadEnabled: true,
+        hasApprovals: false,
+        status: { state: "idle" },
+      },
+      list_session_folders: [
+        { key: "studio", fullName: "Studio", repoRoot: folder, enabled: false },
+      ],
+    })
+    render(<SessionsStepSettings />)
+
+    const add = await screen.findByRole("button", { name: "Add folder" })
+    expect(screen.queryByRole("group", { name: "Session folders" })).not.toBeInTheDocument()
+    fireEvent.click(await screen.findByRole("button", { name: `Scan ${folder} again` }))
+    await waitFor(() =>
+      expect(screen.queryByText("Saved scan settings")).not.toBeInTheDocument(),
+    )
+    expect(screen.getByRole("button", { name: "Add folder" })).toBe(add)
+    expect(invoke).toHaveBeenCalledWith("set_repository_enabled", {
+      key: "studio",
+      enabled: true,
+    })
+    expect(invoke.mock.calls.some(([command]) => command === "cloud_folder_sync_save")).toBe(
+      false,
+    )
+  })
+
+  it("keeps a signed-in Team user signed in while workspace verification is unavailable", async () => {
+    const destination = { id: "synthetic-team", name: "Team", kind: "team" }
+    mockCommands({
+      app_info: { ...INFO, cloudEnabled: true },
+      cloud_status: {
+        ...emptyCloudSnapshot,
+        authEnabled: true,
+        status: "signed_in",
+        identity: { id: "synthetic-account", login: "Example" },
+        grantId: "synthetic-grant",
+        grantExpiresAt: 10_000,
+        destination,
+      },
+      cloud_workspaces: [destination],
+    })
+    render(<SessionsStepSettings />)
+
+    expect(await screen.findByText("Could not verify your Cloud workspaces.")).toBeVisible()
+    expect(screen.getByRole("button", { name: "Sign out" })).toBeVisible()
+    expect(
+      screen.queryByRole("button", { name: "Sign in with GitHub" }),
+    ).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Add folder" })).not.toBeInTheDocument()
   })
 })

@@ -32,10 +32,15 @@ export const SETTINGS_SEARCH_TARGETS = {
     feature: "cloud",
   },
   cloudFolders: {
-    legacy: true,
     pane: "sessions",
     label: "Cloud folders",
-    aliases: ["Cloud sources", "capture consent", "full-content capture"],
+    aliases: [
+      "Cloud sources",
+      "session folders",
+      "sync folders",
+      "capture consent",
+      "full-content capture",
+    ],
     feature: "cloud",
   },
   monitoring: {
@@ -60,12 +65,6 @@ export const SETTINGS_SEARCH_TARGETS = {
       "plugins",
       "extensions",
     ],
-  },
-  sessionFolders: {
-    pane: "sessions",
-    label: "Cloud folders",
-    aliases: ["Cloud sources", "session folders", "sync folders"],
-    feature: "cloud",
   },
   recentDays: {
     pane: "sessions",
@@ -349,7 +348,6 @@ export const SETTINGS_SEARCH_TARGETS = {
     aliases: readonly string[]
     platform?: "macos"
     feature?: "cloud"
-    legacy?: true
     platformLabels?: Partial<Record<Platform, string>>
   }
 >

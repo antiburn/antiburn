@@ -1,16 +1,10 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { useSyncExternalStore } from "react"
 import { expect, it, vi } from "vitest"
 import { emptyCloudSnapshot, type CloudSnapshot } from "../../lib/cloud"
 import { CloudSession } from "../../onboarding/CloudSession"
-import { cloudCaptureUnsupported } from "../../onboarding/cloudProjectScope"
 import { CloudAccount } from "./CloudAccount"
-import {
-  cloudProjectFixture,
-  localToolsFixture,
-  ongoingStatus,
-  projectGroup,
-} from "../../onboarding/__tests__/cloudProjectFixtures"
+import { cloudAccountFixture } from "../../onboarding/__tests__/cloudAccountFixture"
 
 function fixture(initial?: CloudSnapshot) {
   let value: CloudSnapshot = initial ?? {
@@ -31,7 +25,7 @@ function fixture(initial?: CloudSnapshot) {
     value = { ...value, draft }
     return value
   })
-  const { port, ongoing } = cloudProjectFixture()
+  const { port } = cloudAccountFixture()
   const session = new CloudSession(
     {
       ...port,
@@ -40,7 +34,6 @@ function fixture(initial?: CloudSnapshot) {
         publish = listener
         return () => {}
       },
-      localTools: localToolsFixture().port,
       signOut,
       cancel,
       save,
@@ -52,7 +45,6 @@ function fixture(initial?: CloudSnapshot) {
     signOut,
     cancel,
     save,
-    ongoing,
     emit: (next: CloudSnapshot) => publish(next),
   }
 }
@@ -132,85 +124,8 @@ it("can start sign-in again after the password store becomes available", async (
   expect(signOut).not.toHaveBeenCalled()
 })
 
-it("refreshes eligible workspaces without signing in again or changing a saved Team policy", async () => {
-  const { port, ongoing } = cloudProjectFixture()
-  const personal = { id: "synthetic-personal", name: "Personal", kind: "personal" } as const
-  const saved = { id: "saved-team", name: "Saved Team", kind: "team" } as const
-  const joined = { id: "joined-team", name: "Joined Team", kind: "team" } as const
-  const policy = ongoingStatus({
-    destinationId: saved.id,
-    workspaceName: saved.name,
-    status: "ready",
-    policyRevision: "saved-team-policy",
-    consentVersion: "desktop-project-sync-v1",
-    projectChoices: { studio: true },
-  })
-  ongoing.status.mockResolvedValue(ongoingStatus({ teamStatuses: [policy] }))
-  const workspaces = vi
-    .fn<NonNullable<typeof port.workspaces>>()
-    .mockResolvedValue([personal, saved])
-  port.workspaces = workspaces
-  const signIn = vi.spyOn(port, "begin")
-  const session = new CloudSession(port, { analytics: false })
-  render(<Account session={session} />)
-  await screen.findByText("2 workspaces")
-  expect(screen.queryByRole("button", { name: "Open Cloud dashboard" })).toBeNull()
-
-  workspaces.mockResolvedValue([personal, saved, joined])
-  const refresh = screen.getByRole("button", { name: "Refresh workspaces" })
-  refresh.focus()
-  fireEvent.click(refresh)
-
-  expect(await screen.findByText("3 workspaces")).toBeVisible()
-  expect(refresh).toHaveFocus()
-  expect(workspaces).toHaveBeenLastCalledWith({
-    accountId: "synthetic-account",
-    destinationId: personal.id,
-  })
-  expect(session.getSnapshot().teamStatuses?.[saved.id]).toEqual(policy)
-  expect(session.getSnapshot().teamStatuses?.[joined.id]).toBeUndefined()
-  expect(signIn).not.toHaveBeenCalled()
-  expect(port.save).not.toHaveBeenCalled()
-  expect(ongoing.enable).not.toHaveBeenCalled()
-  expect(ongoing.setProject).not.toHaveBeenCalled()
-  expect(ongoing.setEnabled).not.toHaveBeenCalled()
-})
-
-it("recovers workspace access without reading folders when capture is unsupported", async () => {
-  const { port, ongoing, emit } = cloudProjectFixture()
-  emit({ captureEnabled: false, setupError: cloudCaptureUnsupported })
-  const personal = { id: "synthetic-personal", name: "Personal", kind: "personal" } as const
-  const team = { id: "joined-team", name: "Joined Team", kind: "team" } as const
-  const workspaces = vi.fn<NonNullable<typeof port.workspaces>>().mockResolvedValue([personal])
-  port.workspaces = workspaces
-  const session = new CloudSession(port, { analytics: false })
-  render(<Account session={session} />)
-  await screen.findByText("1 workspace")
-
-  const refresh = screen.getByRole("button", { name: "Refresh workspaces" })
-  const accessDenied = "You do not have access to the selected Cloud workspace."
-  workspaces.mockRejectedValueOnce(new Error("Cloud workspace access denied."))
-  fireEvent.click(refresh)
-  expect(await screen.findByText(accessDenied)).toBeVisible()
-
-  workspaces.mockResolvedValue([personal, team])
-  fireEvent.click(refresh)
-
-  expect(await screen.findByText("2 workspaces")).toBeVisible()
-  expect(screen.queryByText(accessDenied)).toBeNull()
-  expect(workspaces).toHaveBeenCalledTimes(3)
-  expect(workspaces).toHaveBeenLastCalledWith({
-    accountId: "synthetic-account",
-    destinationId: personal.id,
-  })
-  expect(ongoing.groups).not.toHaveBeenCalled()
-  expect(session.getSnapshot().projects?.loaded).toBe(false)
-  expect(port.save).not.toHaveBeenCalled()
-  expect(ongoing.enable).not.toHaveBeenCalled()
-})
-
 it("opens the configured dashboard without changing the desktop account", async () => {
-  const { port, emit } = cloudProjectFixture()
+  const { port, emit } = cloudAccountFixture()
   emit({ dashboardAvailable: true })
   const openDashboard = vi.fn<NonNullable<typeof port.openDashboard>>()
   openDashboard.mockRejectedValueOnce(new Error("Synthetic browser failure"))
@@ -235,16 +150,16 @@ it("opens the configured dashboard without changing the desktop account", async 
 })
 
 it("keeps account controls available without a configured dashboard", async () => {
-  const { port } = cloudProjectFixture()
+  const { port } = cloudAccountFixture()
   render(<Account session={new CloudSession(port, { analytics: false })} />)
-  expect(await screen.findByRole("button", { name: "Refresh workspaces" })).toBeVisible()
+  expect(await screen.findByRole("button", { name: "Sign out" })).toBeVisible()
   expect(screen.getByRole("button", { name: "Sign out" })).toBeVisible()
   expect(screen.queryByRole("button", { name: "Open Cloud dashboard" })).toBeNull()
   expect(screen.queryByRole("button", { name: /setup in browser/i })).toBeNull()
 })
 
 it("clears the dashboard error when the shortcut disappears", async () => {
-  const { port, emit } = cloudProjectFixture()
+  const { port, emit } = cloudAccountFixture()
   emit({ dashboardAvailable: true })
   port.openDashboard = vi.fn().mockRejectedValue(new Error("Synthetic browser failure"))
   render(<Account session={new CloudSession(port, { analytics: false })} />)
@@ -261,7 +176,7 @@ it("clears the dashboard error when the shortcut disappears", async () => {
 })
 
 it("keeps access updates cancellable in Settings after sign-in is lost", async () => {
-  const { port, emit, ongoing } = cloudProjectFixture()
+  const { port, emit } = cloudAccountFixture()
   emit({ accessUpdateAvailable: true })
   const signOut = vi.spyOn(port, "signOut")
   const current = await port.read()
@@ -302,7 +217,6 @@ it("keeps access updates cancellable in Settings after sign-in is lost", async (
   expect(cancel).toHaveBeenCalledOnce()
   expect(signOut).not.toHaveBeenCalled()
   expect(port.save).not.toHaveBeenCalled()
-  expect(ongoing.enable).not.toHaveBeenCalled()
 })
 
 it("keeps revocation available when folder setup cannot load", async () => {
@@ -321,60 +235,4 @@ it("keeps revocation available when folder setup cannot load", async () => {
   expect(screen.queryByRole("checkbox")).not.toBeInTheDocument()
   fireEvent.click(logout)
   await waitFor(() => expect(signOut).toHaveBeenCalledOnce())
-})
-
-it.each([
-  { destination: null },
-  { destination: { id: "team", name: "Team", kind: "team" as const } },
-  { status: "reauth_required" as const },
-  { setupError: "Could not read Cloud setup." },
-])("does not grant folder sync without current Personal authority: %j", async (patch) => {
-  const { port, ongoing, emit } = cloudProjectFixture()
-  emit(patch)
-  const session = new CloudSession(port, { analytics: false })
-  render(<Account session={session} />)
-  await waitFor(() => expect(session.getSnapshot().loaded).toBe(true))
-  if ("setupError" in patch) {
-    const start = screen.getByRole("button", { name: "Start syncing" })
-    expect(start).toHaveAttribute("aria-disabled", "true")
-    await act(async () => fireEvent.click(start))
-  } else {
-    expect(screen.queryByRole("button", { name: "Start syncing" })).not.toBeInTheDocument()
-  }
-  await act(async () => session.startPendingProjects(session.getSnapshot(), false))
-  expect(ongoing.enable).not.toHaveBeenCalled()
-  expect(ongoing.setProject).not.toHaveBeenCalled()
-})
-
-it("shows an exact grant on its saved folder when discovery regroups the path", async () => {
-  const studio = projectGroup()
-  const { port, ongoing } = cloudProjectFixture()
-  ongoing.status.mockResolvedValue(
-    ongoingStatus({
-      status: "ready",
-      consentVersion: "desktop-project-sync-v1",
-      projects: studio.projects,
-      exactProjects: studio.projects,
-      projectChoices: { [studio.id]: true },
-    }),
-  )
-  const session = new CloudSession(port, { analytics: false, projectMode: "onboarding" })
-  render(<Account session={session} />)
-  await screen.findByText("Studio", { exact: true })
-
-  const listing = await ongoing.groups.getMockImplementation()!(
-    ...ongoing.groups.mock.lastCall!,
-  )
-  const replacement = projectGroup({
-    id: "studio-repository",
-    label: "Studio repository",
-    repositoryWide: true,
-  })
-  ongoing.groups.mockResolvedValue({ ...listing, groups: [replacement] })
-  await act(async () => session.loadProjects())
-
-  const row = screen.getByText("Studio", { exact: true }).closest("[data-cloud-folder]")!
-  expect(within(row as HTMLElement).getByRole("switch")).toBeChecked()
-  expect(session.projectHasSavedPermission(replacement.id, undefined, true)).toBe(false)
-  expect(ongoing.setProject).not.toHaveBeenCalled()
 })

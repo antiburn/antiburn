@@ -23,9 +23,14 @@ import {
 
 /** Observe the account's catalog and durable status without replacing a newer reply. */
 class FolderSyncReader {
-  private value: { snapshot?: CloudFolderSyncSnapshot; failed: boolean } = { failed: false }
+  private value: {
+    snapshot?: CloudFolderSyncSnapshot
+    failed: boolean
+    waitingForStatus?: boolean
+  } = { failed: false }
   private generation = 0
   private readId = 0
+  private saveRevision = 0
   private readonly port: CloudFolderSyncPort
   private readonly binding: CloudFolderSyncBinding
 
@@ -47,15 +52,33 @@ class FolderSyncReader {
       this.publish({ snapshot, failed: false })
   }
 
+  /** Keep the committed choices even if a new status read fails. */
+  commit(revision: string, saved: CloudFolderSyncSnapshot["saved"]) {
+    const { snapshot } = this.value
+    if (!snapshot) return
+    ++this.saveRevision
+    this.publish({
+      snapshot: { ...snapshot, revision, saved },
+      failed: false,
+      waitingForStatus: true,
+    })
+    void this.refresh()
+  }
+
   refresh = async (checkAccess = false) => {
     const generation = this.generation
+    const saveRevision = this.saveRevision
     const readId = ++this.readId
+    const current = () => generation === this.generation && saveRevision === this.saveRevision
     try {
       const snapshot = await this.port.read(this.binding, checkAccess)
-      if (generation === this.generation) this.accept(snapshot)
+      if (
+        current() &&
+        (readId === this.readId || snapshot.sequence > (this.value.snapshot?.sequence ?? -1))
+      )
+        this.accept(snapshot)
     } catch {
-      if (generation === this.generation && readId === this.readId)
-        this.publish({ ...this.value, failed: true })
+      if (current() && readId === this.readId) this.publish({ ...this.value, failed: true })
     }
   }
 
@@ -156,8 +179,8 @@ export function CloudFolderSyncHost({
   active = true,
   onBack,
   onContinueLocally,
+  onStart,
   onStarted,
-  deviceAccess,
   settingsControls: SettingsControls,
   wrapEditor,
 }: {
@@ -166,32 +189,50 @@ export function CloudFolderSyncHost({
   active?: boolean
   onBack?: () => void
   onContinueLocally?: () => void
+  onStart?: () => void
   onStarted?: () => void
-  deviceAccess?: ReactNode
   settingsControls?: ComponentType<FolderSyncSettingsControls>
   wrapEditor?: (editor: ReactNode, loading?: boolean) => ReactNode
 }) {
   const [reader] = useState(() => new FolderSyncReader(port, binding))
-  const { snapshot, failed } = useSyncExternalStore(
+  const { snapshot, failed, waitingForStatus } = useSyncExternalStore(
     active ? reader.subscribe : subscribeWhileHidden,
     reader.getSnapshot,
   )
   const [syncAction, setSyncAction] = useState<"sync" | "pause" | null>(null)
-  const [actionError, setActionError] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
+  const [actionError, setActionError] = useState<string | null>(null)
   const writing = useRef(false)
+  const checking = useRef(false)
   const settings = !!SettingsControls
+
+  async function checkAgain() {
+    if (checking.current) return
+    checking.current = true
+    setRefreshing(true)
+    try {
+      await reader.refresh(true)
+    } finally {
+      checking.current = false
+      setRefreshing(false)
+    }
+  }
 
   async function runSyncAction(action: "sync" | "pause", paused?: boolean) {
     if (writing.current) return
     writing.current = true
     setSyncAction(action)
-    setActionError(false)
+    setActionError(null)
     try {
       reader.accept(
         await (action === "sync" ? port.syncNow(binding) : port.setPaused(binding, !!paused)),
       )
     } catch {
-      setActionError(true)
+      setActionError(
+        action === "sync"
+          ? "Could not start sync. Try Sync now again."
+          : "Could not change the upload setting. Try again.",
+      )
     } finally {
       writing.current = false
       setSyncAction(null)
@@ -206,7 +247,15 @@ export function CloudFolderSyncHost({
         </p>
         <div className="flex flex-wrap items-center gap-2">
           {failed && (
-            <PushButton onClick={() => void reader.refresh(true)}>Try again</PushButton>
+            <button
+              type="button"
+              className="ui-push-button aria-disabled:opacity-50"
+              aria-busy={refreshing || undefined}
+              aria-disabled={refreshing || undefined}
+              onClick={() => void checkAgain()}
+            >
+              Try again
+            </button>
           )}
           {onBack && <PushButton onClick={onBack}>Back</PushButton>}
           {onContinueLocally && (
@@ -220,36 +269,69 @@ export function CloudFolderSyncHost({
   const reason =
     snapshot.availability === "ready" ? null : unavailableMessage[snapshot.availability]
   const status = snapshot.status
+  const workspaceCount = snapshot.inputs.workspaces.filter(
+    (workspace) => !workspace.unavailableReason,
+  ).length
   const notice = (reason || failed || settings) && (
     <div className="flex flex-wrap items-center gap-2 type-footnote text-label-secondary">
-      {settings && (
-        <span role="status">
-          {failed ? "Could not check sync status." : folderSyncStatusMessage(status)}
+      {settings && workspaceCount > 0 && snapshot.availability !== "workspace-access" && (
+        <span aria-live="polite">
+          {workspaceCount} {workspaceCount === 1 ? "workspace" : "workspaces"}
         </span>
       )}
-      {reason && <span role="status">{reason}</span>}
-      {snapshot.availability === "device-access" && deviceAccess
-        ? deviceAccess
-        : (settings || reason || failed) && (
-            <PushButton onClick={() => void reader.refresh(true)}>
-              {failed || snapshot.availability === "capture-unavailable"
-                ? "Try again"
-                : "Refresh workspaces"}
-            </PushButton>
-          )}
+      {settings && (
+        <span role="status">
+          {failed
+            ? "Could not check sync status."
+            : waitingForStatus
+              ? "Checking sync status…"
+              : folderSyncStatusMessage(status)}
+        </span>
+      )}
+      {!settings && failed && <span role="status">Could not check Cloud folders.</span>}
+      {reason && (
+        <span role="status">
+          {!settings && snapshot.availability === "device-access"
+            ? "Continue locally, then update device access in Settings > Sessions."
+            : reason}
+        </span>
+      )}
+      {(settings || failed || (reason && snapshot.availability !== "device-access")) && (
+        <button
+          type="button"
+          className="ui-push-button aria-disabled:opacity-50"
+          aria-busy={refreshing || undefined}
+          aria-disabled={refreshing || undefined}
+          onClick={() => void checkAgain()}
+        >
+          {failed || snapshot.availability === "capture-unavailable"
+            ? "Try again"
+            : "Refresh workspaces"}
+        </button>
+      )}
       {settings && snapshot.hasApprovals && snapshot.deviceUploadEnabled && !reason && (
-        <PushButton disabled={!!syncAction} onClick={() => void runSyncAction("sync")}>
+        <button
+          type="button"
+          className="ui-push-button aria-disabled:opacity-50"
+          aria-busy={syncAction === "sync" || undefined}
+          aria-disabled={!!syncAction || undefined}
+          onClick={() => void runSyncAction("sync")}
+        >
           Sync now
-        </PushButton>
+        </button>
       )}
       {status.state === "incomplete" && status.reason === "folder-access" && (
         <PushButton
-          onClick={() => void openFolderAccessSettings().catch(() => setActionError(true))}
+          onClick={() =>
+            void openFolderAccessSettings().catch(() =>
+              setActionError("Could not open folder access settings. Try again."),
+            )
+          }
         >
           Open folder access settings
         </PushButton>
       )}
-      {actionError && <span role="alert">Could not complete the action. Try again.</span>}
+      {actionError && <span role="alert">{actionError}</span>}
     </div>
   )
   const editor = (
@@ -279,6 +361,7 @@ export function CloudFolderSyncHost({
                 savedAssignments.get(folderId) !== workspaceId,
             )
             .map(({ folderId }) => folderId)
+          onStart?.()
           const result = await port.save(binding, {
             expectedRevision,
             mode: settings ? "settings" : "onboarding",
@@ -297,9 +380,9 @@ export function CloudFolderSyncHost({
             await reader.refresh()
             return { message: unavailableMessage[result.reason] }
           }
-          reader.accept(result.snapshot)
+          reader.commit(result.revision, result.saved)
           onStarted?.()
-          return { revision: result.snapshot.revision, saved: result.snapshot.saved }
+          return { revision: result.revision, saved: result.saved }
         },
       }}
       actions={{

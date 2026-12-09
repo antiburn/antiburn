@@ -12,10 +12,10 @@ export type CloudFolderSyncBinding = CloudDestinationBinding & CloudDraftGrantBi
 /** Bind the editor to a verified Personal workspace and current device grant. */
 export function cloudFolderSyncBinding(cloud: CloudSnapshot): CloudFolderSyncBinding | null {
   const { identity, destination, grantId, grantExpiresAt } = cloud
-  return cloud.folderSyncVersion === 1 &&
-    cloud.status === "signed_in" &&
+  return cloud.status === "signed_in" &&
     identity &&
     destination?.kind === "personal" &&
+    destination.id &&
     grantId &&
     grantExpiresAt != null
     ? { accountId: identity.id, destinationId: destination.id, grantId, grantExpiresAt }
@@ -38,7 +38,7 @@ export type CloudFolderSyncSnapshot = {
   revision: string
   inputs: FolderSyncInputs
   saved: FolderSyncSeed & { reviewedIds: readonly string[] }
-  /** Saved choices without proved current consent, including legacy choices that need review. */
+  /** Saved choices without current consent. */
   needsApprovalIds: readonly string[]
   availability: "ready" | "device-access" | "workspace-access" | "capture-unavailable"
   deviceUploadEnabled: boolean
@@ -58,7 +58,7 @@ export type CloudFolderSyncConfirmation = {
 
 /** Success means the desktop committed this exact request before replying. */
 export type CloudFolderSyncSaveResult =
-  | { outcome: "saved"; snapshot: CloudFolderSyncSnapshot }
+  | { outcome: "saved"; revision: string; saved: CloudFolderSyncSnapshot["saved"] }
   | { outcome: "conflict" }
   | {
       outcome: "blocked"
@@ -66,9 +66,9 @@ export type CloudFolderSyncSaveResult =
     }
 
 /**
- * Both hosts use this port after the desktop advertises exact routing.
+ * Both hosts use this port for the signed-in account.
  * Reads and picker/access checks never grant consent. Save validates the full selection
- * and revision in one transaction. No operation can fall back to a legacy project write.
+ * and revision in one transaction.
  */
 export interface CloudFolderSyncPort {
   read(binding: CloudFolderSyncBinding, refresh?: boolean): Promise<CloudFolderSyncSnapshot>
