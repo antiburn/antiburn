@@ -193,8 +193,9 @@ impl Queue {
         bind: impl FnOnce(&Transaction<'_>, &PolicySnapshot) -> Result<()>,
     ) -> Result<PolicySnapshot> {
         let previous = PolicyStore::load(tx, owner)?;
+        let had_policy = has_policy(tx, owner)?;
         let policy = PolicyStore::import_legacy(tx, owner, legacy)?;
-        if previous.revision != policy.revision {
+        if !had_policy || previous.revision != policy.revision {
             bind(tx, &policy)?;
             fence_revoked(tx, owner, &policy)?;
             super::observations::schedule_reevaluation(tx, owner, policy.revision)?;
@@ -330,7 +331,10 @@ pub(super) fn has_policy(
 ) -> std::result::Result<bool, QueueError> {
     let owner = serde_json::to_string(owner).map_err(|_| QueueError::InvalidState)?;
     Ok(tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM cloud_policy_account WHERE owner = ?1)",
+        "SELECT EXISTS (
+            SELECT 1 FROM cloud_policy_account WHERE owner = ?1
+            UNION ALL SELECT 1 FROM cloud_policy_import WHERE owner = ?1
+        )",
         [owner],
         |row| row.get(0),
     )?)
