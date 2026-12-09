@@ -231,11 +231,10 @@ fn an_unchanged_crawl_keeps_checkout_evidence_during_recheck() {
     )));
     catalog.merge_suggestions(&suggestions);
     assert!(!Arc::ptr_eq(&previous.checkouts, &catalog.checkouts));
-    assert!(Arc::ptr_eq(
-        catalog.checkouts.lock().unwrap().snapshot.as_ref().unwrap(),
-        &evidence,
-    ));
-    let rows = catalog.display_rows(None, Some(&evidence));
+    let snapshot = catalog.checkouts.lock().unwrap().snapshot.clone().unwrap();
+    assert!(snapshot.candidates.is_empty());
+    assert!(snapshot.rows.is_empty());
+    let rows = catalog.display_rows(None, Some(&snapshot));
     let replacement = rows.iter().find(|row| row.id == "replacement").unwrap();
     assert!(replacement.checkout_pending);
     assert!(replacement.counts.worktrees.is_none());

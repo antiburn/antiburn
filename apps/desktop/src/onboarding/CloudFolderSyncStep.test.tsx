@@ -308,6 +308,44 @@ it("keeps sync and access recovery available while inherited rows are grouped", 
   expect(screen.getByRole("button", { name: "Resolve access for Campaigns" })).toBeVisible()
 })
 
+it("returns focus to the parent when a checkout no longer needs review", () => {
+  const actions = callbacks()
+  const seed = {
+    roots: [{ folderId: "studio", workspaceId: "personal" }],
+    reviewedIds: ["studio", "brand", "campaigns"],
+  }
+  const renderStep = (grouped: boolean) => (
+    <div style={{ overflowY: "auto" }}>
+      <CloudFolderSyncStep
+        settings
+        actions={actions}
+        seed={seed}
+        inputs={{
+          ...inputs,
+          folders: [
+            ...inputs.folders,
+            {
+              id: "clone",
+              parentId: "studio",
+              name: "Brand clone",
+              displayPath: "~/Studio/clone",
+              kind: "repository",
+              access: "ready",
+              ...(grouped && { primaryCheckoutId: "brand", sameOriginAsPrimary: true }),
+            },
+          ],
+        }}
+      />
+    </div>
+  )
+  const view = render(renderStep(false))
+  screen.getByRole("button", { name: "Review Brand clone" }).focus()
+  const disclosure = screen.getByRole("button", { name: "Subfolders of Studio" })
+  view.rerender(renderStep(true))
+  expect(screen.queryByRole("button", { name: "Review Brand clone" })).toBeNull()
+  expect(disclosure).toHaveFocus()
+})
+
 it("submits an immutable zero-session choice once and keeps local navigation separate", async () => {
   const startSync = vi.fn<(ready: readonly ReadyFolder[]) => void>()
   const actions = callbacks({

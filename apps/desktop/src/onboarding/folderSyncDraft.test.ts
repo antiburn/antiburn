@@ -263,7 +263,7 @@ it("keeps a selected checkout group together when the catalog finds a primary el
         ...original,
         id: "other-projects",
         name: "Other",
-        kind: "folder",
+        kind: "folder" as const,
         parentId: null,
         displayPath: "~/Other",
       },

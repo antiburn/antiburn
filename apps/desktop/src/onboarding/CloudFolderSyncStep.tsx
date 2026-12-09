@@ -283,7 +283,7 @@ const countScope = "Local sessions from the last 30 days. Collapsed folders incl
 type FolderListProps = {
   catalog: FolderSyncInputs
   primaryByWorktree: ReadonlyMap<string, string>
-  addFolderControl: () => HTMLButtonElement | null
+  addFolderControl: RefObject<HTMLButtonElement | null>
   children: ReactNode
 }
 type ScrollAnchor = {
@@ -421,7 +421,7 @@ class FolderList extends Component<FolderListProps, object, ScrollAnchor | null>
         closedFolderControl(parent) ??
         parent?.querySelector<HTMLButtonElement>(".folder-sync-disclosure") ??
         parent ??
-        this.props.addFolderControl()
+        this.props.addFolderControl.current
       target?.focus({ preventScroll: true })
     }
   }
@@ -1152,7 +1152,7 @@ export function CloudFolderSyncStep({
     <FolderList
       catalog={inputs}
       primaryByWorktree={primaryByWorktree}
-      addFolderControl={() => addButton.current}
+      addFolderControl={addButton}
     >
       <section aria-label="Added folders">
         {rows.length ? (
