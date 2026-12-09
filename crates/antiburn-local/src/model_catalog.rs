@@ -207,6 +207,8 @@ const CURRENT_MODELS: &[(&str, ModelFamily)] = &[
     ("claude-sonnet-5", ModelFamily::Claude),
     ("claude-haiku-4-5", ModelFamily::Claude),
     ("claude-fable-5", ModelFamily::Claude),
+    ("claude-fable-5-1", ModelFamily::Claude),
+    ("claude-fable-5-2", ModelFamily::Claude),
     ("gpt-5.6", ModelFamily::OpenAi),
     ("gpt-5.6-sol", ModelFamily::OpenAi),
     ("gpt-5.6-luna", ModelFamily::OpenAi),
@@ -494,6 +496,24 @@ mod tests {
             panic!("expected an obsolete model");
         };
         assert_eq!(replacement.replacement, "claude-sonnet-5");
+    }
+
+    #[test]
+    fn reviewed_fable_point_releases_are_current() {
+        let catalogs = default_catalogs();
+        let catalog = ReviewedModelCatalog::new(&catalogs);
+        for model in ["claude-fable-5", "claude-fable-5-1", "claude-fable-5-2"] {
+            let target = ModelTarget::new("claude", "anthropic", "messages", model);
+            let resolved = match catalog.resolve(&target) {
+                Support::Supported(definition) => definition,
+                other => panic!("{model}: expected a model definition, got {other:?}"),
+            };
+            assert_eq!(
+                resolved.state,
+                ModelState::Current,
+                "{model}: expected Current"
+            );
+        }
     }
 
     #[test]
