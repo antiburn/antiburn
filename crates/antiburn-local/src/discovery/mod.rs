@@ -27,6 +27,7 @@
 //! the unconfigured, disk-only default.
 
 pub mod agents;
+mod file_pages;
 pub mod fork;
 pub mod scanner;
 mod source_fs;
@@ -296,12 +297,13 @@ pub trait AgentExplorer: Send + Sync {
         self.discover_recent(now, since_secs).await
     }
 
-    /// Discover recent sessions and send them in bounded, activity-ordered batches.
+    /// Discover recent sessions and send them in bounded batches.
     ///
     /// `since_secs` is a lookback duration, not an absolute cutoff. The default
     /// adapter collects and retains the whole result before its first delivery.
     /// It bounds batch size, not source reads, retained bytes, or time to first
-    /// delivery. Explorers can override it to deliver earlier.
+    /// delivery. Explorers that page at the source can send sessions before the
+    /// walk ends. Consumers must not assume activity order across pages.
     async fn discover_recent_batches(
         &self,
         agent: AgentKind,
@@ -996,15 +998,23 @@ impl SessionLog {
         self.environment.clone()
     }
 
-    /// Environment-aware logical identity used to deduplicate discovered sessions.
+    /// The environment and store both scope the provider's session ID.
+    /// A format upgrade inside the same database keeps the same identity.
     pub fn dedupe_key(&self) -> String {
         if let SessionSource::ProviderDb {
-            agent: AgentKind::OpenCode,
+            agent,
+            db_path,
             session_id,
             ..
         } = &self.source
         {
-            return format!("{}|opencode:{session_id}", self.environment().key());
+            let environment = self.environment.key();
+            let identity = serde_json::json!([
+                agent.slug(),
+                db_path.as_os_str().as_encoded_bytes(),
+                session_id
+            ]);
+            return format!("{environment}|database:{identity}");
         }
         format!("{}|{}", self.environment().key(), self.source_label())
     }
