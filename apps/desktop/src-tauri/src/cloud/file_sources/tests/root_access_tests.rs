@@ -1,5 +1,21 @@
-use super::{CursorRoots, SourceKind};
+use super::{CursorRoots, SourceKind, standard_roots};
 use std::{fs, os::unix::fs::symlink};
+
+#[test]
+fn standard_roots_reports_a_rejected_alias_as_incomplete() {
+    let temporary = tempfile::tempdir().unwrap();
+    let home = temporary.path().canonicalize().unwrap();
+    fs::create_dir(home.join(".codex")).unwrap();
+    let alias = home.join(".codex/sessions");
+    symlink(home.join("missing"), &alias).unwrap();
+    let (roots, partial) = standard_roots(&home);
+    assert!(partial);
+    assert!(
+        roots
+            .iter()
+            .all(|root| root.path != alias.to_str().unwrap())
+    );
+}
 
 #[test]
 fn cursor_root_listing_marks_rejected_aliases_as_partial_and_keeps_healthy_roots() {

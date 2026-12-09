@@ -34,9 +34,9 @@ use std::{
     time::Instant,
 };
 
-/// Reuse local provider root selection, including supported environment overrides.
-/// An OMP root cannot be selected as Pi even if both adapters name it.
-pub(super) fn standard_roots(home: &Path) -> Vec<SourceSelection> {
+/// List the local Codex and Pi roots. Report blocked roots separately from roots
+/// that do not exist. An OMP root cannot also be selected as Pi.
+pub(super) fn standard_roots(home: &Path) -> (Vec<SourceSelection>, bool) {
     let omp = OmpExplorer
         .watch_roots(home)
         .into_iter()
@@ -48,33 +48,44 @@ pub(super) fn standard_roots(home: &Path) -> Vec<SourceSelection> {
             }
         })
         .collect::<Vec<_>>();
-    [
+    let mut partial = false;
+    let roots = [
         (SourceKind::CodexJsonl, CodexExplorer.watch_roots(home)),
         (SourceKind::PiJsonl, PiExplorer.watch_roots(home)),
     ]
     .into_iter()
-    .flat_map(|(source_kind, roots)| {
-        roots.into_iter().filter_map({
-            let omp = &omp;
-            move |root| {
-                let path = root.path;
-                if !source_metadata(&path).is_ok_and(|metadata| metadata.is_dir())
-                    || path.canonicalize().ok().as_deref() != Some(&path)
-                    || (source_kind == SourceKind::PiJsonl
-                        && omp
-                            .iter()
-                            .any(|omp| path.starts_with(omp) || omp.starts_with(&path)))
-                {
-                    return None;
-                }
-                Some(SourceSelection {
-                    source_kind,
-                    path: path.to_str()?.into(),
-                })
+    .flat_map(|(source_kind, roots)| roots.into_iter().map(move |root| (source_kind, root.path)))
+    .filter_map(|(source_kind, path)| {
+        match source_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => return None,
+            _ => {
+                partial = true;
+                return None;
             }
+        }
+        if path.canonicalize().ok().as_deref() != Some(&path) {
+            partial = true;
+            return None;
+        }
+        if source_kind == SourceKind::PiJsonl
+            && omp
+                .iter()
+                .any(|omp| path.starts_with(omp) || omp.starts_with(&path))
+        {
+            return None;
+        }
+        let Some(path) = path.to_str() else {
+            partial = true;
+            return None;
+        };
+        Some(SourceSelection {
+            source_kind,
+            path: path.into(),
         })
     })
-    .collect()
+    .collect();
+    (roots, partial)
 }
 
 fn cursor_parents(home: &Path) -> Vec<(SourceKind, PathBuf)> {

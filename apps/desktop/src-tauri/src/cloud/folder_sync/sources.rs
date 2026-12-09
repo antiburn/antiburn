@@ -14,7 +14,7 @@ use antiburn_cloud_capture::{
 };
 use antiburn_local::discovery::{
     AgentExplorer,
-    agents::{claude::ClaudeExplorer, opencode::native_database_paths},
+    agents::{claude::ClaudeExplorer, opencode::native_database_paths_with_failures},
 };
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -94,13 +94,19 @@ impl RootDiscovery {
             return Err(Error::UnsupportedPlatform);
         }
         if let Some(home) = self.home.take() {
-            self.ready.extend(file_sources::standard_roots(&home));
+            let (roots, partial) = file_sources::standard_roots(&home);
+            self.ready.extend(roots);
+            self.partial |= partial;
             require_current(current)?;
-            self.ready.extend(
-                native_database_paths()
-                    .into_iter()
-                    .filter_map(|path| database_root(&path)),
-            );
+            let (paths, partial) = native_database_paths_with_failures();
+            self.partial |= partial;
+            for path in paths {
+                if !antiburn_local::discovery::source_path_access(&path).is_allowed() {
+                    self.partial = true;
+                } else if let Some(root) = database_root(&path) {
+                    self.ready.push_back(root);
+                }
+            }
         }
         if self.ready.is_empty() {
             if !self.cursor.complete() {

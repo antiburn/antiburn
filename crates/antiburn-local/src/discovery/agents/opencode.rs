@@ -423,7 +423,9 @@ pub fn native_database_paths() -> Vec<PathBuf> {
     native_database_paths_with_failures().0
 }
 
-fn native_database_paths_with_failures() -> (Vec<PathBuf>, bool) {
+/// List native store paths and report gaps caused by access errors or limits.
+/// A default path can name a missing store. Run this on a blocking worker.
+pub fn native_database_paths_with_failures() -> (Vec<PathBuf>, bool) {
     let mut paths = Vec::new();
     let mut failed = false;
     for root in data_roots() {
