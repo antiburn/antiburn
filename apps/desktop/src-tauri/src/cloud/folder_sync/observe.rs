@@ -10,9 +10,7 @@ use crate::cloud::{
     repository_origin::RepositoryOrigin,
     work::BlockingWork,
 };
-use antiburn_cloud_capture::{
-    Limits, ProjectSelection, activity::ActivityEvidence, routing::RepositoryActionTarget,
-};
+use antiburn_cloud_capture::{Limits, ProjectSelection, activity::ActivityEvidence};
 use antiburn_cloud_sync::{
     policy::{
         Activity, CoverageGap, FolderEvidence, ObservationFence, PolicySnapshot, RepositoryId,
@@ -135,9 +133,8 @@ async fn make_observation(
             ));
         }
         for action in pi.repository_actions {
-            let RepositoryActionTarget::GitFetch { url, .. } = &action;
-            if let Some(target) = repository(url) {
-                routes.push(RouteEvidence::PiFetch(target, action));
+            if let Some(target) = repository(action.repository_url()) {
+                routes.push(RouteEvidence::PiRepositoryAction(target, action));
             }
         }
         for write in pi.successful_writes {
