@@ -739,11 +739,14 @@ newer version of the same source has since uploaded.
 ### Cloud evidence in Sessions
 
 The main-window Sessions list reads Cloud evidence for loaded local session
-identities in bounded batches while signed in. Desktop binds each eligible
+identities in bounded batches with a current sign-in. Desktop binds each eligible
 local session and its provider source locator during authorized discovery,
 including when a matching receipt already exists. Receipts without a verified
-binding remain unknown until discovery proves that binding. A provider's own
-cloud session origin has no bearing on Antiburn Cloud status.
+binding remain unknown until discovery proves that binding. Desktop records the
+current local binding when it dispatches a new capture. If a provider reuses a
+local session identity, acceptance of a capture bound to the new local source
+can establish Synced status for that source. A provider's own cloud session
+origin has no bearing on Antiburn Cloud status.
 
 Synced requires durable acceptance in at least one workspace the current account
 can access on the current service. A suppressed or deleted copy supplies no
@@ -756,13 +759,25 @@ and failed jobs supply no active upload evidence. Unknown status appears under
 All sessions and has no membership in the two narrower choices.
 
 Cloud changes refresh the loaded rows and contextual counts in place. The
-account, service, and current local identity inventory qualify each reply.
-Desktop clears stale evidence from failed batches and keeps results from pages
-the read verified. Pending reads and failures carry separate list feedback from
-a settled result with no matches. While Sessions is visible, Desktop checks
+account, service, and local source revisions qualify each reply. Desktop shows
+verified batches as they finish and clears stale evidence from failed batches.
+Pending reads and failures carry separate list feedback from
+a settled result with no matches. Users can look for older matches when a Cloud
+status check fails for loaded rows. While Sessions is visible, Desktop checks
 Team access for loaded rows about every 30 seconds even if uploads are paused.
-Adjacent batches can reuse successful Team access checks for up to five seconds
-under the same account and grant.
+Adjacent batches can reuse the result of a successful Team access check or a
+connectivity failure for up to five seconds under the same account and grant.
+
+During a connectivity failure, Sessions keeps Synced status from a matching
+receipt with a valid saved sign-in for the same account and service. A Personal
+copy uses the Personal workspace bound to that sign-in. A Team copy also needs
+saved access proof from a validated workspace list. Desktop saves that proof
+across restarts. A new list that omits a Team, or a confirmed access denial,
+removes that proof. A timeout leaves the last verified proof in place. A Team
+receipt without saved access proof remains Unknown offline, and known deletion
+or suppression removes the copy from Synced. A sign-out, account or service
+change, expired grant, or required sign-in ends receipt display for that scope.
+Receipt display authority never enables upload or other Cloud requests.
 
 ### Transfer measurements
 

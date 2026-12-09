@@ -80,3 +80,54 @@ for (const theme of ["light", "dark"]) {
     await expect(row("Verify keyboard focus")).toBeVisible()
   })
 }
+
+test("Team access loss removes a retained offline badge and Synced membership", async ({
+  page,
+}) => {
+  await page.clock.setFixedTime(new Date("2026-09-15T00:01:00Z"))
+  await page.goto("/tests/visual/?surface=main&onboarding=complete&cloudRows")
+  await page.getByRole("tab", { name: "Sessions", exact: true }).click()
+  const collection = page.locator(".main-window-collection").filter({
+    has: page.getByRole("heading", { name: "Sessions", exact: true }),
+  })
+  const fork = collection.locator(".session-card").filter({ hasText: "[#952]" })
+  const badge = fork.locator("[data-session-sync-badge]")
+  const filters = collection.getByRole("button", { name: "Filters" })
+  await expect(badge).toBeVisible()
+  await filters.click()
+  await page.getByRole("menuitemradio", { name: /^Synced, 3 matching/ }).click()
+  await page.keyboard.press("Escape")
+  await page.evaluate(() => {
+    window.__ANTIBURN_VISUAL_EMIT__?.("cloud:changed", {
+      authEnabled: true,
+      syncEnabled: false,
+      status: "offline",
+      identity: null,
+      draft: { screen: "handoff", folders: [] },
+      sessionReceiptScope: { key: "fixture-grant", expiresAt: 2_000_000_000, live: false },
+    })
+  })
+  await expect(collection.getByRole("button", { name: "Remove Synced filter" })).toBeVisible()
+  await expect(badge).toBeVisible()
+  await expect(fork).toHaveAccessibleDescription("A copy was synced to Antiburn Cloud")
+
+  await page.evaluate(() => {
+    document.body.dataset.fixtureTeamAccess = "lost"
+    window.__ANTIBURN_VISUAL_EMIT__?.("cloud:changed", {
+      authEnabled: true,
+      syncEnabled: true,
+      status: "signed_in",
+      identity: { id: "fixture-account", login: "fixture" },
+      draft: { screen: "folders", folders: [] },
+      sessionReceiptScope: { key: "fixture-grant", expiresAt: 2_000_000_000, live: true },
+    })
+    window.__ANTIBURN_VISUAL_EMIT__?.("cloud:session-sync-changed", null)
+  })
+  await expect(fork).toHaveCount(0)
+  await filters.click()
+  await expect(page.getByRole("menuitemradio", { name: /^Synced, 2 matching/ })).toBeVisible()
+  await page.getByRole("menuitemradio", { name: /^All sessions,/ }).click()
+  await page.keyboard.press("Escape")
+  await expect(fork).toBeVisible()
+  await expect(badge).toHaveCount(0)
+})

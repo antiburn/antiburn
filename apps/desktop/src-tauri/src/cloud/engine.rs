@@ -95,7 +95,7 @@ impl AccessRequest {
 
     fn capture(
         &self,
-        transport: &dyn Transport,
+        read_workspaces: impl FnOnce() -> Result<Vec<EligibleWorkspace>, Failure>,
         identity: &antiburn_cloud_capture::CaptureIdentity,
         membership_generation: Option<&str>,
         route: super::upload::Route,
@@ -112,12 +112,10 @@ impl AccessRequest {
             return Err(TransportError::Unauthorized);
         }
         if let Some(generation) = membership_generation {
-            let eligible = self
-                .workspaces(transport, current)
-                .map_err(|error| match error {
-                    Failure::Offline | Failure::OfflineBeforeSend => TransportError::Offline,
-                    _ => TransportError::Unauthorized,
-                })?;
+            let eligible = read_workspaces().map_err(|error| match error {
+                Failure::Offline | Failure::OfflineBeforeSend => TransportError::Offline,
+                _ => TransportError::Unauthorized,
+            })?;
             if !eligible.iter().any(|entry| {
                 entry.workspace.kind == WorkspaceKind::Team
                     && entry.workspace.id == identity.destination_id
@@ -153,7 +151,7 @@ impl AccessRequest {
 pub(super) trait RequestAuthority {
     fn expected_generation(&self) -> u64;
 
-    /// Supply status observation only for the scheduled desktop upload worker.
+    /// Supply the app for passive workspace and transfer observations.
     fn session_sync_app(&self) -> Option<&tauri::AppHandle> {
         None
     }
@@ -178,13 +176,37 @@ pub(super) trait RequestAuthority {
             }
             engine.workspace_request(binding, current)
         })??;
+        let observation = super::sync::session_sync::begin_workspace_check();
         let result = request.workspaces(transport.as_ref(), &|| {
             current()
                 && self
                     .with_engine(|engine| engine.request_current(&request))
                     .unwrap_or(false)
         });
-        self.with_engine_mut(|engine| engine.finish_workspaces(&request, current, result))?
+        let result =
+            self.with_engine_mut(|engine| engine.finish_workspaces(&request, current, result))?;
+        self.observe_workspaces(&request.access.session, observation, &result, current);
+        result
+    }
+
+    /// Retain validated workspace-list evidence for local display.
+    fn observe_workspaces(
+        &self,
+        principal: &Session,
+        check: u64,
+        result: &Result<Vec<EligibleWorkspace>, Failure>,
+        current: &dyn Fn() -> bool,
+    ) {
+        if let Some(app) = self.session_sync_app() {
+            super::sync::session_sync::record_workspace_access(
+                app,
+                self.expected_generation(),
+                principal,
+                check,
+                result,
+                current,
+            );
+        }
     }
 
     /// Auth rotation uses the account fence. The content fence blocks dispatch
@@ -215,23 +237,29 @@ pub(super) trait RequestAuthority {
                 engine.capture_access(identity, binding.0, account_current, current)
             })
             .map_err(|_| TransportError::Unauthorized)??;
+        let request_current = || {
+            account_current()
+                && current()
+                && self
+                    .with_engine(|engine| engine.request_current(&request))
+                    .unwrap_or(false)
+        };
         let response = request.capture(
-            transport.as_ref(),
+            || {
+                let observation = super::sync::session_sync::begin_workspace_check();
+                let result = request.workspaces(transport.as_ref(), &request_current);
+                if request_current() {
+                    self.observe_workspaces(&request.access.session, observation, &result, &|| {
+                        account_current() && current()
+                    });
+                }
+                result
+            },
             identity,
             binding.1,
             route,
             body,
-            (
-                &|| {
-                    account_current()
-                        && current()
-                        && self
-                            .with_engine(|engine| engine.request_current(&request))
-                            .unwrap_or(false)
-                },
-                check_source,
-                on_dispatch,
-            ),
+            (&request_current, check_source, on_dispatch),
         )?;
         self.with_engine_mut(|engine| engine.finish_capture_request(&request, current, response))
             .map_err(|_| TransportError::Unauthorized)?
@@ -255,7 +283,7 @@ impl<'a> SharedEngine<'a> {
         }
     }
 
-    /// Connect passive display status to this worker's transfer operations.
+    /// Connect passive workspace and transfer evidence to Sessions.
     pub(super) fn with_session_sync_app(mut self, app: &'a tauri::AppHandle) -> Self {
         self.session_sync_app = Some(app);
         self
@@ -324,6 +352,7 @@ pub struct Engine {
     pub attempt: Option<Attempt>,
     pub(super) access_update: Option<AccessUpdateStatus>,
     access: Option<Arc<Access>>,
+    offline_receipt_principal: Option<(u64, Session)>,
     clock: Box<dyn Fn() -> i64 + Send>,
     pub status: AuthStatus,
     pub generation: u64,
@@ -351,6 +380,7 @@ impl Engine {
             attempt: None,
             access_update: None,
             access: None,
+            offline_receipt_principal: None,
             clock: Box::new(super::now),
             status: AuthStatus::Idle,
             generation: 0,
@@ -380,6 +410,22 @@ impl Engine {
                 })
             })
             .map(|access| &access.session)
+    }
+
+    /// Identify a current sign-in for receipt display. A retry-safe offline
+    /// refresh can establish this binding even when no token is available.
+    pub(super) fn session_receipt_principal(&self) -> Option<&Session> {
+        if self.status == AuthStatus::SignedIn
+            && let Some(session) = self.session()
+        {
+            return Some(session);
+        }
+        let (generation, session) = self.offline_receipt_principal.as_ref()?;
+        let config = self.config.as_ref()?;
+        (*generation == self.generation
+            && matches!(self.status, AuthStatus::Offline | AuthStatus::SignedIn)
+            && session.validate_grant(config, (self.clock)()).is_ok())
+        .then_some(session)
     }
 
     /// Return the expiry of the cached access proof used for local folder reads.
@@ -1300,6 +1346,7 @@ impl Engine {
     /// Restore or rotate one fixed grant inside the worker. Persist uncertainty
     /// before exchange; never retry a predecessor after an uncertain response.
     pub fn refresh(&mut self, started_at: i64, current: impl Fn() -> bool) -> Result<(), Failure> {
+        self.offline_receipt_principal = None;
         let Some(config) = self.config.clone() else {
             return Ok(());
         };
@@ -1415,6 +1462,7 @@ impl Engine {
                     guard.write(&record)?;
                     return Err(Failure::Cancelled);
                 }
+                self.offline_receipt_principal = Some((self.generation, credential.session));
                 return Err(Failure::Offline);
             }
             Err(_) if !current() => return Err(Failure::Cancelled),

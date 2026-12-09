@@ -468,6 +468,11 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
             status: "signed_in",
             identity: { id: "fixture-account", login: "fixture" },
             destination: { id: "fixture-personal", name: "Personal", kind: "personal" },
+            sessionReceiptScope: {
+              key: "fixture-grant",
+              expiresAt: 2_000_000_000,
+              live: true,
+            },
             draft: { screen: "folders", folders: [] },
           }
         : {
@@ -478,13 +483,16 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
     case "cloud_session_sync": {
       const sessions = args?.sessions as { sessionId: string }[]
       const accepted = document.body.dataset.fixtureUpload === "accepted"
+      const teamAccessLost = document.body.dataset.fixtureTeamAccess === "lost"
       return sessions.map(({ sessionId }) => ({
         copy:
-          ["fork", "failed", "unpriced"].includes(sessionId) ||
+          (sessionId === "fork" && !teamAccessLost) ||
+          ["failed", "unpriced"].includes(sessionId) ||
           (accepted && sessionId === "uploading")
             ? "synced"
             : "local",
         uploading: sessionId === "uploading" && !accepted,
+        workspaceCheckRequired: sessionId === "fork",
       }))
     }
     case "cloud_workspaces": {

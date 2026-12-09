@@ -948,6 +948,7 @@ fn cloud_uncertain_refresh_persists_reauth_and_never_retries_predecessor() {
         fixture.engine.refresh(200, || true),
         Err(Failure::ReauthRequired)
     );
+    assert!(fixture.engine.session_receipt_principal().is_none());
     fixture
         .transport
         .fail_exchange
@@ -997,6 +998,35 @@ fn cloud_refresh_retries_an_unsent_proof_after_reconnect_or_restart() {
             "synthetic-refresh-1"
         );
     }
+}
+
+#[test]
+fn cloud_offline_receipt_principal_requires_a_current_unexpired_grant() {
+    use std::sync::atomic::AtomicI64;
+
+    let mut fixture = Fixture::new();
+    fixture.sign_in();
+    fixture.restart();
+    let clock = Arc::new(AtomicI64::new(200));
+    let engine_clock = clock.clone();
+    fixture.engine = fixture
+        .engine
+        .with_clock(move || engine_clock.load(Ordering::Acquire));
+    fixture
+        .transport
+        .fail_before_send
+        .store(true, Ordering::Release);
+    let result = fixture.engine.refresh(200, || true);
+    assert_eq!(result, Err(Failure::Offline));
+    fixture.engine.status = result.unwrap_err().into();
+    assert!(fixture.engine.session().is_none());
+    let principal = fixture.engine.session_receipt_principal().unwrap();
+    assert!(principal.same_grant(&session()));
+    clock.store(principal.expires_at, Ordering::Release);
+    assert!(fixture.engine.session_receipt_principal().is_none());
+    clock.store(200, Ordering::Release);
+    fixture.engine.generation += 1;
+    assert!(fixture.engine.session_receipt_principal().is_none());
 }
 
 #[test]
@@ -2158,6 +2188,7 @@ fn cloud_snapshot_includes_grant_identifier_without_credentials() {
         grant_expires_at: Some(10_000),
         grant_id: Some(session().grant_id),
         destination: Some(session().workspace),
+        session_receipt_scope: None,
         setup_error: None,
         draft: Draft::default(),
     };

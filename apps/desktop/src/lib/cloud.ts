@@ -26,7 +26,9 @@ export interface SessionCloudSyncStatus {
 }
 
 /** Read Antiburn Cloud evidence in request order, or null when there is no account. */
-export function readSessionCloudSync(sessions: LocalSessionIdentity[]) {
+export function readSessionCloudSync(
+  sessions: (LocalSessionIdentity & { sourceRevision?: string })[],
+) {
   return cloudOngoingCommand<SessionCloudSyncStatus[] | null>("cloud_session_sync", {
     sessions,
   })
@@ -530,6 +532,8 @@ export interface CloudSnapshot {
   expiresAt?: number | null
   grantExpiresAt?: number | null
   destination?: CloudWorkspace | null
+  /** A verified sign-in scope for local receipt display, including offline. */
+  sessionReceiptScope?: { key: string; expiresAt: number; live: boolean } | null
   setupError?: string | null
   draft: CloudDraft
 }

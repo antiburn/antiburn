@@ -612,6 +612,7 @@ describe("MainActivityView", () => {
       status: "signed_in",
       identity: { id: "test-account", login: "fixture" },
       grantId: "grant",
+      sessionReceiptScope: { key: "grant", expiresAt: 2_000_000_000, live: true },
       draft: { screen: "folders", folders: [] },
     })
     const synced = { copy: "synced", uploading: false } as const
@@ -630,6 +631,47 @@ describe("MainActivityView", () => {
 
     fireEvent.keyDown(await screen.findByText("Detail: current"), { key: "ArrowRight" })
     expect(await screen.findByText("Detail: nearer")).toBeVisible()
+    expect(read).toHaveBeenCalledTimes(2)
+  })
+
+  it("lets a Cloud filter load older sessions while a Team status is unavailable", async () => {
+    const team = entry("unverified-team", { timestamp: daysAgo(1) })
+    const personal = entry("older-personal", { timestamp: daysAgo(2) })
+    mocks.getSettings.mockResolvedValue({
+      ...DEFAULT_SETTINGS,
+      sessionFilter: serializeSessionFilters({
+        agents: [],
+        result: "all",
+        spend: "all",
+        cloudSync: "synced",
+      }),
+    })
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce({ entries: [team], exhausted: false })
+      .mockResolvedValueOnce({ entries: [personal], exhausted: true })
+    mocks.openSessionActivityStream.mockReturnValueOnce({ read, close: vi.fn() })
+    vi.spyOn(Cloud.desktopCloudPort, "read").mockResolvedValue({
+      authEnabled: true,
+      syncEnabled: true,
+      status: "signed_in",
+      identity: { id: "test-account", login: "fixture" },
+      sessionReceiptScope: { key: "grant", expiresAt: 2_000_000_000, live: true },
+      draft: { screen: "folders", folders: [] },
+    })
+    vi.spyOn(Cloud, "readSessionCloudSync").mockImplementation(async (rows) =>
+      rows.map((row) =>
+        row.sessionId === team.sessionId
+          ? { copy: "unknown", uploading: false, workspaceCheckPending: true }
+          : { copy: "synced", uploading: false },
+      ),
+    )
+    const { session } = renderActivity()
+    await ready(session)
+    await screen.findByText("Could not load Cloud sync status.")
+    fireEvent.click(screen.getByRole("button", { name: "Find older matches" }))
+    expect(await screen.findByText("older-personal")).toBeVisible()
+    expect(screen.queryByText("unverified-team")).not.toBeInTheDocument()
     expect(read).toHaveBeenCalledTimes(2)
   })
 

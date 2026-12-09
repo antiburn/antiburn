@@ -100,6 +100,8 @@ export interface SessionListEntry {
   forkChildCount?: number | undefined
   /** Antiburn Cloud evidence scoped to the current account. */
   cloudSync?: SessionCloudSyncStatus | undefined
+  /** Opaque revision of the local source checked for this row. */
+  sourceRevision?: string | undefined
   /** Display values for the cost pill; omit when nothing priced the session. */
   cost?: SessionCostBadgeProps | null | undefined
   /** Every billable token the session used, by the same measure as the
@@ -119,6 +121,8 @@ export interface SessionListProps {
     failed: boolean
     /** The host has resolved the filters for the loaded rows. */
     autoLoad: boolean
+    /** Permit explicit history reads when a filter cannot resolve all loaded rows. */
+    manualSearch?: boolean
     /** Reset the search budget when the active filters change. */
     filterKey: string
     /** Report a manual continuation button activation. */
@@ -1113,7 +1117,8 @@ export function SessionList({
     }
   }, [])
   const showEmpty = visibleCount === 0 && !continuation
-  const findOlderMatches = continuation?.autoLoad && exhaustedSearch === searchKey
+  const findOlderMatches =
+    continuation?.manualSearch || (continuation?.autoLoad && exhaustedSearch === searchKey)
   const continuationStatus = continuation && (
     <div className="flex min-h-8 items-center justify-center px-3" ref={bindEndDemand}>
       <span role="status" className="sr-only">

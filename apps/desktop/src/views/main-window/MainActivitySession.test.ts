@@ -170,6 +170,8 @@ beforeEach(() => {
 afterEach(() => sessions.forEach((session) => session.dispose()))
 
 describe("MainActivitySession", () => {
+  const receiptScope = { key: "grant-one", expiresAt: 2_000_000_000, live: true }
+
   it("reads only the new page and refreshes later rows without reopening or leaking a stale grant", async () => {
     const account: CloudSnapshot = {
       authEnabled: true,
@@ -177,6 +179,7 @@ describe("MainActivitySession", () => {
       status: "signed_in",
       identity: { id: "test-account", login: "fixture" },
       grantId: "grant-one",
+      sessionReceiptScope: receiptScope,
       draft: { screen: "folders", folders: [] },
     }
     const saved = { agents: [], result: "all", spend: "all", cloudSync: "synced" } as const
@@ -223,7 +226,12 @@ describe("MainActivitySession", () => {
     const stale = deferred<SessionCloudSyncStatus[]>()
     mocks.readSessionCloudSync.mockReturnValueOnce(stale.promise)
     mocks.events.get("cloudSync")?.()
-    mocks.events.get("cloudAccount")?.({ ...account, status: "idle", identity: null })
+    mocks.events.get("cloudAccount")?.({
+      ...account,
+      status: "idle",
+      identity: null,
+      sessionReceiptScope: null,
+    })
     stale.resolve([
       { copy: "synced", uploading: true },
       { copy: "synced", uploading: true },
@@ -239,6 +247,7 @@ describe("MainActivitySession", () => {
       status: "signed_in",
       identity: { id: "test-account", login: "fixture" },
       grantId: "grant-one",
+      sessionReceiptScope: receiptScope,
     })
     const stale = deferred<SessionCloudSyncStatus[]>()
     const replacement = deferred<SessionCloudSyncStatus[]>()
@@ -290,6 +299,7 @@ describe("MainActivitySession", () => {
         status: "signed_in",
         identity: { id: "test-account", login: "fixture" },
         grantId: "grant-one",
+        sessionReceiptScope: receiptScope,
       })
       mocks.listRecentSessions.mockResolvedValue([entry("team-session")])
       mocks.readSessionCloudSync
@@ -311,6 +321,84 @@ describe("MainActivitySession", () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it("drops cached and in-flight evidence when a row keeps its ID but changes source", async () => {
+    mocks.readCloudAccount.mockResolvedValue({
+      status: "signed_in",
+      sessionReceiptScope: receiptScope,
+    })
+    const oldRevision = "aaaaaaaaaaaaaaaa"
+    const newRevision = "bbbbbbbbbbbbbbbb"
+    mocks.listRecentSessions.mockResolvedValue([entry("same", { sourceRevision: oldRevision })])
+    const stale = deferred<SessionCloudSyncStatus[]>()
+    const replacement = deferred<SessionCloudSyncStatus[]>()
+    const accepted = { copy: "synced", uploading: false } as const
+    const local = { copy: "local", uploading: false } as const
+    mocks.readSessionCloudSync
+      .mockResolvedValueOnce([accepted])
+      .mockReturnValueOnce(stale.promise)
+      .mockReturnValueOnce(replacement.promise)
+    const { session } = start()
+    const statuses = () => [...session.getSnapshot().cloudSyncStatuses.values()]
+    await vi.waitFor(() => expect(statuses()).toEqual([accepted]))
+
+    session.refreshCloudSync()
+    mocks.events.get("update")?.(update(entry("same", { sourceRevision: newRevision })))
+    expect(statuses()).toEqual([])
+    stale.resolve([accepted])
+    await vi.waitFor(() => expect(mocks.readSessionCloudSync).toHaveBeenCalledTimes(3))
+    expect(mocks.readSessionCloudSync).toHaveBeenLastCalledWith([
+      expect.objectContaining({ sessionId: "same", sourceRevision: newRevision }),
+    ])
+    expect(statuses()).toEqual([])
+    replacement.resolve([local])
+    await session.waitForCloudSync()
+    expect(statuses()).toEqual([local])
+    expect(mocks.openSessionActivityStream).toHaveBeenCalledOnce()
+  })
+
+  it("publishes verified Cloud counts while the next status batch is pending", async () => {
+    mocks.readCloudAccount.mockResolvedValue({
+      status: "signed_in",
+      sessionReceiptScope: receiptScope,
+    })
+    mocks.listRecentSessions.mockResolvedValue(
+      Array.from({ length: 51 }, (_, i) => entry(`row-${i}`)),
+    )
+    const last = deferred<SessionCloudSyncStatus[]>()
+    const accepted = { copy: "synced", uploading: false } as const
+    mocks.readSessionCloudSync
+      .mockResolvedValueOnce(Array.from({ length: 50 }, () => accepted))
+      .mockReturnValueOnce(last.promise)
+    const { session } = start()
+    await vi.waitFor(() => expect(mocks.readSessionCloudSync).toHaveBeenCalledTimes(2))
+    expect(session.getSnapshot().cloudSyncStatuses.size).toBe(50)
+    expect(session.getSnapshot().cloudSyncReading).toBe(true)
+    last.resolve([accepted])
+    await session.waitForCloudSync()
+    expect(session.getSnapshot().cloudSyncStatuses.size).toBe(51)
+    expect(session.getSnapshot().cloudSyncReading).toBe(false)
+  })
+
+  it("keeps later verified Cloud matches when an earlier batch fails", async () => {
+    mocks.readCloudAccount.mockResolvedValue({
+      status: "signed_in",
+      sessionReceiptScope: receiptScope,
+    })
+    mocks.listRecentSessions.mockResolvedValue(
+      Array.from({ length: 51 }, (_, i) => entry(`row-${i}`)),
+    )
+    const accepted = { copy: "synced", uploading: false } as const
+    mocks.readSessionCloudSync
+      .mockRejectedValueOnce(new Error("Cloud unavailable"))
+      .mockResolvedValueOnce([accepted])
+    const { session } = start()
+    await vi.waitFor(() => expect(mocks.readSessionCloudSync).toHaveBeenCalledTimes(2))
+    await session.waitForCloudSync()
+    expect([...session.getSnapshot().cloudSyncStatuses.values()]).toEqual([accepted])
+    expect(session.getSnapshot().cloudSyncError).toBe(true)
+    expect(session.getSnapshot().cloudSyncReading).toBe(false)
   })
 
   it("publishes the first stream batch independently and retries demand without losing rows", async () => {

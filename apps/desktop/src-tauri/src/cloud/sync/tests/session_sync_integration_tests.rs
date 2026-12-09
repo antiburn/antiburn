@@ -112,14 +112,18 @@ fn session_sync_distinguishes_activity_acceptance_and_ambiguous_retained_receipt
         session_id: id.into(),
         wsl_distro: None,
         remote_host_id: None,
+        source_revision: None,
     };
-    let statuses =
-        |store: &Store, account: &auth::Session, row: &SessionIdentity, active, teams| {
-            let db = store.lock();
-            let scopes = read_scopes(&db, account).unwrap();
-            classify(&db, account, &scopes, teams, active, row).unwrap()
-        };
-    let none = Some([].as_slice());
+    let statuses = |store: &Store,
+                    account: &auth::Session,
+                    row: &SessionIdentity,
+                    active,
+                    teams: &TeamAccess| {
+        let db = store.lock();
+        let scopes = read_scopes(&db, account).unwrap();
+        classify(&db, account, &scopes, teams, active, row).unwrap()
+    };
+    let none = &TeamAccess::Current(Vec::new());
     assert_eq!(
         statuses(&store, &account, &row, None, none).copy,
         CopyStatus::Local
@@ -173,14 +177,14 @@ fn session_sync_distinguishes_activity_acceptance_and_ambiguous_retained_receipt
     let store = Store::open(directory.path()).unwrap();
     store.initialize_cloud_setup().unwrap();
     assert_eq!(
-        statuses(&store, &account, &row, None, none).copy,
+        statuses(&store, &account, &row, None, &TeamAccess::Saved(Vec::new())).copy,
         CopyStatus::Synced
     );
     store.lock().execute(
         "UPDATE cloud_sync_source SET record_json = json_set(record_json, '$.suppressed', json('true'))
          WHERE source_id = ?1", [&personal_capture.source_id],
     ).unwrap();
-    let teams = [auth::EligibleWorkspace {
+    let team_response = Ok(vec![auth::EligibleWorkspace {
         workspace: auth::Workspace {
             id: "team".into(),
             name: "Example Team".into(),
@@ -188,17 +192,73 @@ fn session_sync_distinguishes_activity_acceptance_and_ambiguous_retained_receipt
         },
         membership_generation: Some("generation".into()),
         github_organization: None,
-    }];
+    }]);
+    let team_ids = workspace_ids(&team_response).unwrap();
+    let teams = &TeamAccess::Current(team_ids.clone());
+    let timeout = |store: &Store, account: &auth::Session| {
+        classify_workspace_result(store, account, || None, Err(auth::Failure::Offline)).unwrap()
+    };
     assert_eq!(
-        statuses(&store, &account, &row, None, Some(&teams)).copy,
+        statuses(&store, &account, &row, None, teams).copy,
         CopyStatus::Unknown
     );
     bind_page(&store, &team, [&team_selection].into_iter(), &|| true).unwrap();
     assert_eq!(
-        statuses(&store, &account, &row, None, Some(&teams)).copy,
+        statuses(&store, &account, &row, None, teams).copy,
         CopyStatus::Synced
     );
-    assert!(statuses(&store, &account, &row, None, None).workspace_check_pending);
+    assert!(statuses(&store, &account, &row, None, &TeamAccess::Unchecked).workspace_check_pending);
+    let unverified = timeout(&store, &account);
+    let unknown = statuses(&store, &account, &row, None, &unverified);
+    assert_eq!(unknown.copy, CopyStatus::Unknown);
+    assert!(unknown.workspace_check_pending);
+    assert!(save_workspaces(&store, &account, &team_ids, &|| true).unwrap());
+    drop(store);
+    let store = Store::open(directory.path()).unwrap();
+    store.initialize_cloud_setup().unwrap();
+    let offline = timeout(&store, &account);
+    assert_eq!(
+        statuses(&store, &account, &row, Some(&team_capture), &offline),
+        SessionStatus {
+            copy: CopyStatus::Synced,
+            uploading: false,
+            workspace_check_pending: false,
+            workspace_check_required: true,
+        }
+    );
+    let suppress_team = |suppressed: bool| {
+        store
+            .lock()
+            .execute(
+                "UPDATE cloud_sync_source SET record_json =
+                json_set(record_json, '$.suppressed', json(?1))
+             WHERE source_id = ?2",
+                params![suppressed.to_string(), team_capture.source_id],
+            )
+            .unwrap();
+    };
+    suppress_team(true);
+    assert_eq!(
+        statuses(&store, &account, &row, None, &offline).copy,
+        CopyStatus::Local
+    );
+    suppress_team(false);
+    let set_job_state = |state: &str| {
+        store
+            .lock()
+            .execute(
+                "UPDATE cloud_sync_job SET record_json = json_set(record_json, '$.state', ?1)
+             WHERE capture_id = ?2",
+                params![state, team_capture.capture_id],
+            )
+            .unwrap();
+    };
+    set_job_state("suppressed");
+    assert_ne!(
+        statuses(&store, &account, &row, None, &offline).copy,
+        CopyStatus::Synced
+    );
+    set_job_state("accepted");
     assert_eq!(
         statuses(&store, &account, &row, None, none),
         SessionStatus {
@@ -210,22 +270,87 @@ fn session_sync_distinguishes_activity_acceptance_and_ambiguous_retained_receipt
     );
     let mut other = account.clone();
     other.resource = "https://other.example".into();
+    assert_eq!(timeout(&store, &other), TeamAccess::Saved(Vec::new()));
     assert_eq!(
-        statuses(&store, &other, &row, None, Some(&teams)).copy,
+        statuses(&store, &other, &row, None, teams).copy,
         CopyStatus::Local
     );
     other = account.clone();
     other.user.id = "other-account".into();
+    assert_eq!(timeout(&store, &other), TeamAccess::Saved(Vec::new()));
     assert_eq!(
-        statuses(&store, &other, &row, None, Some(&teams)).copy,
+        statuses(&store, &other, &row, None, teams).copy,
         CopyStatus::Local
     );
     row.remote_host_id = Some("remote".into());
     assert_eq!(
-        statuses(&store, &account, &row, None, Some(&teams)).copy,
+        statuses(&store, &account, &row, None, teams).copy,
         CopyStatus::Local
     );
     row.remote_host_id = None;
+
+    let cache = std::sync::Mutex::new(None);
+    let denied_responses = [Ok(Vec::new()), Err(auth::Failure::Rejected)];
+    for denied in denied_responses {
+        let older = begin_workspace_check();
+        let newer = begin_workspace_check();
+        assert!(update_workspace_evidence(
+            &store,
+            &cache,
+            7,
+            &account,
+            newer,
+            workspace_ids(&denied).unwrap(),
+            &|| true,
+        ));
+        assert!(!update_workspace_evidence(
+            &store,
+            &cache,
+            7,
+            &account,
+            older,
+            team_ids.clone(),
+            &|| true,
+        ));
+        let current = classify_workspace_result(
+            &store,
+            &account,
+            || {
+                cache
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|evidence| evidence.team_ids.clone())
+            },
+            denied.map(|_| ()),
+        )
+        .unwrap();
+        assert_eq!(
+            statuses(&store, &account, &row, None, &current).copy,
+            CopyStatus::Local
+        );
+        assert_eq!(
+            statuses(&store, &account, &row, None, &timeout(&store, &account)).copy,
+            CopyStatus::Unknown,
+        );
+        update_workspace_evidence(
+            &store,
+            &cache,
+            7,
+            &account,
+            begin_workspace_check(),
+            team_ids.clone(),
+            &|| true,
+        );
+    }
+
+    row.source_revision = Some(local_source_revision(
+        &local_source(&store.lock(), &row.agent, id)
+            .unwrap()
+            .unwrap(),
+        id,
+    ));
+    let mut replacement = row.clone();
     store
         .lock()
         .execute(
@@ -233,11 +358,112 @@ fn session_sync_distinguishes_activity_acceptance_and_ambiguous_retained_receipt
             [id],
         )
         .unwrap();
+    replacement.source_revision = Some(local_source_revision(
+        &local_source(&store.lock(), &row.agent, id)
+            .unwrap()
+            .unwrap(),
+        id,
+    ));
+    assert_ne!(replacement.source_revision, row.source_revision);
     bind_page(&store, &team, [&team_selection].into_iter(), &|| true).unwrap();
     assert_eq!(
-        statuses(&store, &account, &row, None, Some(&teams)).copy,
+        statuses(
+            &store,
+            &account,
+            &replacement,
+            None,
+            &timeout(&store, &account)
+        )
+        .copy,
         CopyStatus::Unknown
     );
+
+    let fresh = CaptureIdentity {
+        capture_id: "capture-reused-session".into(),
+        ..team_capture.clone()
+    };
+    let binding =
+        capture_binding(&store, &team, &team_selection, &team_selection.candidate).unwrap();
+    {
+        let db = store.lock();
+        db.execute(
+            "INSERT INTO cloud_sync_job VALUES (?1, ?2, ?3, ?4,
+                json_object('state', 'pending', 'issuer_origin', ?5, 'resource_origin', ?6))",
+            params![
+                fresh.capture_id,
+                fresh.account_id,
+                fresh.destination_id,
+                fresh.source_id,
+                account.iss,
+                account.resource
+            ],
+        )
+        .unwrap();
+        binding.record(&db, &fresh.capture_id).unwrap();
+    }
+    let active = statuses(&store, &account, &replacement, Some(&fresh), teams);
+    assert_eq!(active.copy, CopyStatus::Local);
+    assert!(active.uploading);
+    {
+        let mut db = store.lock();
+        let tx = db.transaction().unwrap();
+        tx.execute(
+            "UPDATE cloud_sync_job SET record_json = json_set(record_json, '$.state', 'accepted')
+             WHERE capture_id = ?1",
+            [&fresh.capture_id],
+        )
+        .unwrap();
+        tx.execute(
+            "UPDATE cloud_sync_source SET record_json = json_set(record_json,
+                '$.observation_key', 'version-2', '$.fingerprint.source_fingerprint', ?1)
+             WHERE source_id = ?2",
+            params!["b".repeat(64), fresh.source_id],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    drop(store);
+    let store = Store::open(directory.path()).unwrap();
+    store.initialize_cloud_setup().unwrap();
+    let offline = timeout(&store, &account);
+    assert_eq!(
+        statuses(&store, &account, &replacement, None, &offline).copy,
+        CopyStatus::Synced
+    );
+    assert_eq!(
+        statuses(&store, &account, &row, None, &offline).copy,
+        CopyStatus::Unknown
+    );
+}
+
+#[test]
+fn session_sync_shares_one_timeout_across_adjacent_batches_for_the_same_grant() {
+    use std::{cell::Cell, sync::Mutex};
+
+    let principal = session();
+    let time = Cell::new(Instant::now());
+    let started = time.get();
+    let timeout = Mutex::new(None);
+    let calls = Cell::new(0);
+    let fail = || {
+        calls.set(calls.get() + 1);
+        time.set(time.get() + Duration::from_secs(15));
+        Err(auth::Failure::Offline)
+    };
+    for _ in 0..3 {
+        assert!(matches!(
+            workspace_lookup(&timeout, 7, &principal, || time.get(), fail),
+            Err(auth::Failure::Offline)
+        ));
+    }
+    assert_eq!(calls.get(), 1);
+    assert_eq!(time.get() - started, Duration::from_secs(15));
+    let mut another = principal.clone();
+    another.resource = "https://other.example".into();
+    assert!(workspace_lookup(&timeout, 7, &another, || time.get(), || Ok(())).is_ok());
+    assert!(workspace_lookup(&timeout, 8, &principal, || time.get(), || Ok(())).is_ok());
+    time.set(time.get() + WORKSPACE_EVIDENCE_TTL);
+    assert!(workspace_lookup(&timeout, 7, &principal, || time.get(), || Ok(())).is_ok());
 }
 
 #[test]
@@ -248,16 +474,15 @@ fn session_sync_workspace_evidence_expires_and_stays_with_its_grant() {
         generation: 7,
         principal: principal.clone(),
         checked_at: now,
-        workspaces: vec![],
+        check: 1,
+        team_ids: vec![],
+        saved: true,
     };
-    assert!(evidence.for_grant(7, &principal, now).is_some());
-    assert!(evidence.for_grant(8, &principal, now).is_none());
-    assert!(
-        evidence
-            .for_grant(7, &principal, now + WORKSPACE_EVIDENCE_TTL)
-            .is_none()
-    );
+    assert!(evidence.matches(7, &principal));
+    assert!(!evidence.matches(8, &principal));
+    assert!(evidence.fresh(now));
+    assert!(!evidence.fresh(now + WORKSPACE_EVIDENCE_TTL));
     let mut another = principal;
     another.resource = "https://other.example".into();
-    assert!(evidence.for_grant(7, &another, now).is_none());
+    assert!(!evidence.matches(7, &another));
 }

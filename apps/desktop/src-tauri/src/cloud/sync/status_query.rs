@@ -145,7 +145,7 @@ fn read_published(
 fn team_eligibility(app: &AppHandle, generation: u64) -> Result<Option<TeamEligibility>, String> {
     let controller = app.state::<Controller>();
     let current = || controller.account_generation.load(Ordering::Acquire) == generation;
-    let mut engine = SharedEngine::new(&controller.engine, generation);
+    let mut engine = SharedEngine::new(&controller.engine, generation).with_session_sync_app(app);
     let principal = engine
         .with_engine(|engine| {
             if engine.generation != generation || !current() {

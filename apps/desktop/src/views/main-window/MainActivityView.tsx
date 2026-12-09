@@ -37,6 +37,7 @@ import { CollectionDetailPane, type CollectionItem } from "./CollectionDetailPan
 import {
   type MainActivitySession,
   type MainActivitySnapshot,
+  cloudStatusKey,
   orderedActivityEntries,
   subjectForEntry,
 } from "./MainActivitySession"
@@ -68,7 +69,7 @@ function activityEntriesWithSpend(state: MainActivitySnapshot) {
     calendarEntries.flatMap((entry) => (entry.cost ? [entry.cost.totalUsd] : [])),
   )
   const entries = calendarEntries.map((entry) => {
-    const sync = state.cloudSyncStatuses.get(hygieneKey(entry))
+    const sync = state.cloudSyncStatuses.get(cloudStatusKey(entry))
     const enriched = sync ? { ...entry, cloudSync: sync } : entry
     if (!entry.cost) return enriched
     const isHighCost =
@@ -644,6 +645,7 @@ export function MainActivityView({
                       loading: state.loadingMoreSessions,
                       autoLoad:
                         !awaitingResultRead && !awaitingCloudFilter && !cloudFilterError,
+                      manualSearch: cloudFilterError,
                       filterKey: serializeSessionFilters(filters),
                       failed: state.loadMoreSessionsError,
                       onLoadMore: session.loadMoreSessions,

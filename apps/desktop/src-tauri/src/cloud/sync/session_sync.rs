@@ -3,17 +3,24 @@
 use super::{Controller, Policy, Selection, Status, auth, ensure_cloud_setup};
 use crate::cloud::engine::{RequestAuthority, SharedEngine};
 use crate::store::{
-    Store,
-    cloud_capture::{SourceKind, sync::source_record_in},
+    SessionRecord, Store,
+    cloud_capture::{
+        SourceKind,
+        sync::{CaptureSessionBinding, source_record_in},
+    },
     native_tool_results::source_delivery::opencode_v2::OpenCodeV2AdmittedSource,
     selected_source::opencode_v2_source_label,
 };
-use antiburn_cloud_capture::CaptureIdentity;
+use antiburn_cloud_capture::{Candidate, CaptureIdentity};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
-use std::{path::Path, sync::atomic::Ordering};
+use std::{
+    hash::{DefaultHasher, Hash, Hasher},
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use tauri::{AppHandle, Emitter, Manager};
 
 #[cfg(test)]
@@ -54,27 +61,234 @@ pub(super) fn record_status(controller: &Controller, generation: u64, status: &S
 }
 
 const WORKSPACE_EVIDENCE_TTL: Duration = Duration::from_secs(5);
+static WORKSPACE_CHECKS: AtomicU64 = AtomicU64::new(0);
 
-/// Reuse a successful workspace read across adjacent renderer batches.
+/// Order overlapping network checks before dispatch.
+pub(in crate::cloud) fn begin_workspace_check() -> u64 {
+    WORKSPACE_CHECKS.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Reuse an authoritative workspace check across adjacent renderer batches.
 pub(super) struct WorkspaceEvidence {
     generation: u64,
     principal: auth::Session,
     checked_at: Instant,
-    workspaces: Vec<auth::EligibleWorkspace>,
+    check: u64,
+    team_ids: Vec<String>,
+    saved: bool,
 }
 
 impl WorkspaceEvidence {
-    fn for_grant(
-        &self,
-        generation: u64,
-        principal: &auth::Session,
-        now: Instant,
-    ) -> Option<&[auth::EligibleWorkspace]> {
-        (self.generation == generation
-            && self.principal.same_grant(principal)
-            && now.duration_since(self.checked_at) < WORKSPACE_EVIDENCE_TTL)
-            .then_some(self.workspaces.as_slice())
+    fn matches(&self, generation: u64, principal: &auth::Session) -> bool {
+        self.generation == generation && self.principal.same_grant(principal)
     }
+
+    fn fresh(&self, now: Instant) -> bool {
+        now.duration_since(self.checked_at) < WORKSPACE_EVIDENCE_TTL
+    }
+}
+
+/// Share a recent connectivity failure across renderer batches for one grant.
+pub(super) struct WorkspaceTimeout {
+    generation: u64,
+    principal: auth::Session,
+    completed: Instant,
+}
+
+fn workspace_lookup(
+    timeout: &std::sync::Mutex<Option<WorkspaceTimeout>>,
+    generation: u64,
+    principal: &auth::Session,
+    now: impl Fn() -> Instant,
+    fetch: impl FnOnce() -> Result<(), auth::Failure>,
+) -> Result<(), auth::Failure> {
+    if timeout.lock().ok().is_some_and(|recent| {
+        recent.as_ref().is_some_and(|recent| {
+            recent.generation == generation
+                && recent.principal.same_grant(principal)
+                && now().duration_since(recent.completed) < WORKSPACE_EVIDENCE_TTL
+        })
+    }) {
+        return Err(auth::Failure::Offline);
+    }
+    let result = fetch();
+    if matches!(
+        result,
+        Err(auth::Failure::Offline | auth::Failure::OfflineBeforeSend)
+    ) && let Ok(mut timeout) = timeout.lock()
+    {
+        *timeout = Some(WorkspaceTimeout {
+            generation,
+            principal: principal.clone(),
+            completed: now(),
+        });
+    }
+    result
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TeamAccess {
+    Unchecked,
+    Current(Vec<String>),
+    Saved(Vec<String>),
+}
+
+impl TeamAccess {
+    fn allows(&self, destination: &str) -> Option<bool> {
+        let includes = |ids: &[String]| ids.iter().any(|id| id == destination);
+        match self {
+            Self::Unchecked => None,
+            Self::Current(ids) => Some(includes(ids)),
+            Self::Saved(ids) => includes(ids).then_some(true),
+        }
+    }
+}
+
+fn workspace_ids(
+    result: &Result<Vec<auth::EligibleWorkspace>, auth::Failure>,
+) -> Option<Vec<String>> {
+    match result {
+        Ok(workspaces) => {
+            let mut ids: Vec<_> = workspaces
+                .iter()
+                .filter(|entry| {
+                    entry.workspace.kind == auth::WorkspaceKind::Team
+                        && entry.membership_generation.is_some()
+                })
+                .map(|entry| entry.workspace.id.clone())
+                .collect();
+            ids.sort_unstable();
+            Some(ids)
+        }
+        // For this route, Rejected is a confirmed workspace denial.
+        Err(auth::Failure::Rejected) => Some(Vec::new()),
+        Err(_) => None,
+    }
+}
+
+fn saved_workspaces(store: &Store, principal: &auth::Session) -> anyhow::Result<Vec<String>> {
+    let json: Option<String> = store
+        .lock()
+        .query_row(
+            "SELECT team_ids_json FROM cloud_session_workspace_access
+             WHERE account_id = ?1 AND issuer_origin = ?2 AND resource_origin = ?3
+               AND personal_destination_id = ?4",
+            params![
+                principal.user.id,
+                principal.iss,
+                principal.resource,
+                principal.workspace.id
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(json
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()?
+        .unwrap_or_default())
+}
+
+fn save_workspaces(
+    store: &Store,
+    principal: &auth::Session,
+    ids: &[String],
+    current: &dyn Fn() -> bool,
+) -> anyhow::Result<bool> {
+    let json = serde_json::to_string(ids)?;
+    store.durable_cloud_transaction(|transaction| {
+        if !current() {
+            return Ok(false);
+        }
+        let changed = transaction.execute(
+            "INSERT INTO cloud_session_workspace_access VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT DO UPDATE SET team_ids_json = excluded.team_ids_json
+             WHERE team_ids_json <> excluded.team_ids_json",
+            params![
+                principal.user.id,
+                principal.iss,
+                principal.resource,
+                principal.workspace.id,
+                json
+            ],
+        )?;
+        anyhow::ensure!(current(), "Cloud account changed");
+        Ok(changed != 0)
+    })
+}
+
+/// Save passive proof from a current, complete workspace response. This data
+/// only qualifies a local receipt. It cannot admit a capture or service request.
+pub(in crate::cloud) fn record_workspace_access(
+    app: &AppHandle,
+    generation: u64,
+    principal: &auth::Session,
+    check: u64,
+    result: &Result<Vec<auth::EligibleWorkspace>, auth::Failure>,
+    current: &dyn Fn() -> bool,
+) {
+    let Some(team_ids) = workspace_ids(result) else {
+        return;
+    };
+    let controller = app.state::<Controller>();
+    let store = app.state::<Store>();
+    if !current() || ensure_cloud_setup(&controller.setup_ready, &store).is_err() {
+        return;
+    }
+    if update_workspace_evidence(
+        &store,
+        &controller.sync.session_workspaces,
+        generation,
+        principal,
+        check,
+        team_ids,
+        current,
+    ) {
+        notify(app);
+    }
+}
+
+fn update_workspace_evidence(
+    store: &Store,
+    cache: &std::sync::Mutex<Option<WorkspaceEvidence>>,
+    generation: u64,
+    principal: &auth::Session,
+    check: u64,
+    team_ids: Vec<String>,
+    current: &dyn Fn() -> bool,
+) -> bool {
+    let Ok(mut cache) = cache.lock() else {
+        return false;
+    };
+    if !current() || cache.as_ref().is_some_and(|cached| cached.check > check) {
+        return false;
+    }
+    let previous = cache
+        .as_ref()
+        .filter(|cached| cached.matches(generation, principal));
+    let same_ids = previous.is_some_and(|cached| cached.team_ids == team_ids);
+    let already_saved = same_ids && previous.is_some_and(|cached| cached.saved);
+    let result = if already_saved {
+        Ok(false)
+    } else {
+        save_workspaces(store, principal, &team_ids, current)
+    };
+    if !current() {
+        return false;
+    }
+    let changed = previous.is_some() && !same_ids || matches!(result, Ok(true));
+    *cache = Some(WorkspaceEvidence {
+        generation,
+        principal: principal.clone(),
+        checked_at: Instant::now(),
+        check,
+        team_ids,
+        saved: result.is_ok(),
+    });
+    if result.is_err() {
+        tracing::warn!("Could not save Cloud workspace access for Sessions");
+    }
+    changed
 }
 
 /// Account and content fences qualify the one transfer owned by the scheduler.
@@ -123,13 +337,14 @@ pub(in crate::cloud) fn begin_transfer(
     Some(TransferGuard { app: app.clone() })
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SessionIdentity {
     agent: String,
     session_id: String,
     wsl_distro: Option<String>,
     remote_host_id: Option<String>,
+    source_revision: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -246,6 +461,94 @@ fn locator_version(local: &LocalSource, id: &str) -> String {
         .unwrap_or_default()
 }
 
+fn local_source_revision(local: &LocalSource, id: &str) -> String {
+    let mut hash = DefaultHasher::new();
+    (
+        &local.kind,
+        &local.label,
+        local.incarnation,
+        locator_version(local, id),
+    )
+        .hash(&mut hash);
+    format!("{:016x}", hash.finish())
+}
+
+/// Return an opaque revision for the displayed row. Transcript appends leave its source identity intact.
+pub(crate) fn activity_source_revision(
+    store: &Store,
+    row: &SessionRecord,
+) -> rusqlite::Result<Option<String>> {
+    if row.key.environment_key != "native" || row.wsl_distro.is_some() {
+        return Ok(None);
+    }
+    let id = &row.key.session_id;
+    Ok(local_source(&store.lock(), &row.key.agent, id)?
+        .filter(|local| local.kind == row.source_kind && local.label == row.source_label)
+        .map(|local| local_source_revision(&local, id)))
+}
+
+fn selection_scope(policy: &Policy, selection: &Selection) -> Option<Scope> {
+    let root = policy
+        .roots
+        .iter()
+        .find(|root| root.source_scope_id == selection.scope)?;
+    Some(Scope {
+        id: selection.scope.clone(),
+        destination: policy.destination_id.clone(),
+        kind: root.source_kind,
+        root: root.path.clone(),
+        service_bound: true,
+    })
+}
+
+fn indexed_binding(
+    db: &Connection,
+    scope: &Scope,
+    candidate: &Candidate,
+) -> rusqlite::Result<Option<CaptureSessionBinding>> {
+    let agent = scope.kind.upload_names().0;
+    let child = candidate.native_agent_id().map(|id| format!("agent-{id}"));
+    let id = child
+        .as_deref()
+        .unwrap_or_else(|| candidate.native_session_id());
+    let Some(local) = local_source(db, agent, id)? else {
+        return Ok(None);
+    };
+    if source_key(scope, agent, id, &local).as_deref() != Some(candidate.source_id())
+        || (local.kind == "file" && Path::new(&local.label) != candidate.source_path())
+        || (scope.kind == SourceKind::CursorCliAgentJsonl && local.kind != "file")
+        || (scope.kind == SourceKind::OpenCodeSqliteV2
+            && Path::new(&scope.root) != candidate.source_path())
+    {
+        return Ok(None);
+    }
+    Ok(Some(CaptureSessionBinding {
+        agent: agent.into(),
+        session_id: id.into(),
+        incarnation: local.incarnation,
+        locator_version: locator_version(&local, id),
+        source_label: local.label,
+    }))
+}
+
+/// Freeze local display evidence before the worker prepares a new capture.
+/// Missing index evidence never prevents an otherwise authorized capture.
+pub(super) fn capture_binding(
+    store: &Store,
+    policy: &Policy,
+    selection: &Selection,
+    candidate: &Candidate,
+) -> Option<CaptureSessionBinding> {
+    let scope = selection_scope(policy, selection)?;
+    match indexed_binding(&store.lock(), &scope, candidate) {
+        Ok(binding) => binding,
+        Err(error) => {
+            tracing::warn!(event = "cloud_session_capture_index_failed", kind = ?error.sqlite_error_code());
+            None
+        }
+    }
+}
+
 /// Publish new bindings without making a reporting failure block capture.
 pub(super) fn record_bindings<'a>(
     app: Option<&AppHandle>,
@@ -283,36 +586,12 @@ fn bind_page<'a>(
     let mut changed = false;
     for selection in page {
         let candidate = &selection.candidate;
-        let Some(root) = policy
-            .roots
-            .iter()
-            .find(|root| root.source_scope_id == selection.scope)
-        else {
+        let Some(scope) = selection_scope(policy, selection) else {
             continue;
         };
-        let scope = Scope {
-            id: selection.scope.clone(),
-            destination: policy.destination_id.clone(),
-            kind: root.source_kind,
-            root: root.path.clone(),
-            service_bound: true,
-        };
-        let agent = scope.kind.upload_names().0;
-        let child = candidate.native_agent_id().map(|id| format!("agent-{id}"));
-        let id = child
-            .as_deref()
-            .unwrap_or_else(|| candidate.native_session_id());
-        let Some(local) = local_source(&tx, agent, id)? else {
+        let Some(binding) = indexed_binding(&tx, &scope, candidate)? else {
             continue;
         };
-        if source_key(&scope, agent, id, &local).as_deref() != Some(candidate.source_id())
-            || (local.kind == "file" && Path::new(&local.label) != candidate.source_path())
-            || (scope.kind == SourceKind::CursorCliAgentJsonl && local.kind != "file")
-            || (scope.kind == SourceKind::OpenCodeSqliteV2
-                && Path::new(&scope.root) != candidate.source_path())
-        {
-            continue;
-        }
         if let Some(receipt) = source_record_in(
             &tx,
             &policy.account_id,
@@ -328,8 +607,8 @@ fn bind_page<'a>(
             "INSERT INTO cloud_session_binding
                 (source_scope_id, source_id, agent, session_id, incarnation, source_label, locator_version)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT DO NOTHING",
-            params![scope.id, candidate.source_id(), agent, id, local.incarnation, local.label,
-                locator_version(&local, id)],
+            params![scope.id, candidate.source_id(), binding.agent, binding.session_id,
+                binding.incarnation, binding.source_label, binding.locator_version],
         )? > 0;
     }
     if !current() {
@@ -376,7 +655,7 @@ fn classify(
     db: &Connection,
     account: &auth::Session,
     scopes: &[Scope],
-    teams: Option<&[auth::EligibleWorkspace]>,
+    teams: &TeamAccess,
     transfer: Option<&CaptureIdentity>,
     session: &SessionIdentity,
 ) -> rusqlite::Result<SessionStatus> {
@@ -393,16 +672,25 @@ fn classify(
         status.copy = CopyStatus::Unknown;
         return Ok(status);
     };
+    if session
+        .source_revision
+        .as_ref()
+        .is_some_and(|expected| expected != &local_source_revision(&local, &session.session_id))
+    {
+        status.copy = CopyStatus::Unknown;
+        return Ok(status);
+    }
+    let version = locator_version(&local, &session.session_id);
     for scope in scopes {
         let Some(id) = source_key(scope, &session.agent, &session.session_id, &local) else {
             continue;
         };
         let personal = scope.destination == account.workspace.id;
         let receipt = source_record_in(db, &account.user.id, &scope.destination, &id)?;
-        let is_transferring = transfer.is_some_and(|capture| {
+        let active = transfer.filter(|capture| {
             capture.destination_id == scope.destination && capture.source_id == id
         });
-        if receipt.is_none() && !is_transferring {
+        if receipt.is_none() && active.is_none() {
             continue;
         }
         let receipt = receipt.transpose();
@@ -417,8 +705,7 @@ fn classify(
             "SELECT EXISTS(SELECT 1 FROM cloud_session_binding
              WHERE source_scope_id = ?1 AND source_id = ?2 AND agent = ?3
                AND session_id = ?4 AND incarnation = ?5 AND source_label = ?6 AND locator_version = ?7)",
-            params![scope.id, id, session.agent, session.session_id, local.incarnation, local.label,
-                locator_version(&local, &session.session_id)],
+            params![scope.id, id, session.agent, session.session_id, local.incarnation, local.label, version],
             |row| row.get(0),
         )?;
         let receipt_unverified = !receipt.as_ref().is_ok_and(|source| {
@@ -426,53 +713,87 @@ fn classify(
                 .as_ref()
                 .is_none_or(|state| state.resource_origin.as_deref() == Some(&account.resource))
         });
-        let verified_binding = scope.service_bound && bound && !receipt_unverified;
-        status.workspace_check_required |= verified_binding && !personal;
-        if !personal
-            && teams.is_some_and(|workspaces| {
-                !workspaces.iter().any(|workspace| {
-                    workspace.workspace.id == scope.destination
-                        && workspace.workspace.kind == auth::WorkspaceKind::Team
-                        && workspace.membership_generation.is_some()
-                })
-            })
-        {
-            continue;
-        }
-        if !verified_binding || (!personal && teams.is_none()) {
-            status.workspace_check_pending |= verified_binding && !personal && teams.is_none();
-            if status.copy == CopyStatus::Local {
-                status.copy = CopyStatus::Unknown;
-            }
-            continue;
-        }
-        status.uploading |= is_transferring;
-        if receipt
+        let has_fingerprint = receipt
             .ok()
             .flatten()
-            .is_some_and(|state| state.fingerprint.is_some())
-        {
-            let accepted: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM cloud_sync_job
-                 WHERE account_id = ?1 AND destination_id = ?2 AND source_id = ?3
-                   AND json_valid(record_json)
-                   AND json_extract(record_json, '$.state') = 'accepted'
-                   AND json_extract(record_json, '$.issuer_origin') = ?4
-                   AND json_extract(record_json, '$.resource_origin') = ?5)",
+            .is_some_and(|state| state.fingerprint.is_some());
+        let accepted = if scope.service_bound && !receipt_unverified && has_fingerprint {
+            db.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM cloud_sync_job AS job
+                    LEFT JOIN cloud_session_capture_binding AS capture USING (capture_id)
+                    WHERE job.account_id = ?1 AND job.destination_id = ?2 AND job.source_id = ?3
+                      AND CASE WHEN json_valid(job.record_json) THEN
+                          json_extract(job.record_json, '$.state') = 'accepted'
+                          AND json_extract(job.record_json, '$.issuer_origin') = ?4
+                          AND json_extract(job.record_json, '$.resource_origin') = ?5
+                      ELSE 0 END
+                      AND CASE WHEN capture.capture_id IS NULL THEN ?6
+                          ELSE capture.agent = ?7 AND capture.session_id = ?8
+                            AND capture.incarnation = ?9 AND capture.source_label = ?10
+                            AND capture.locator_version = ?11 END
+                )",
                 params![
                     account.user.id,
                     scope.destination,
                     id,
                     account.iss,
-                    account.resource
+                    account.resource,
+                    bound,
+                    session.agent,
+                    session.session_id,
+                    local.incarnation,
+                    local.label,
+                    version
                 ],
                 |row| row.get(0),
-            )?;
-            if accepted {
-                status.copy = CopyStatus::Synced;
-            } else if status.copy == CopyStatus::Local {
+            )?
+        } else {
+            false
+        };
+        let active_matches = if let Some(capture) = active {
+            db.query_row(
+                "SELECT agent = ?2 AND session_id = ?3 AND incarnation = ?4
+                    AND source_label = ?5 AND locator_version = ?6
+                 FROM cloud_session_capture_binding WHERE capture_id = ?1",
+                params![
+                    capture.capture_id,
+                    session.agent,
+                    session.session_id,
+                    local.incarnation,
+                    local.label,
+                    version
+                ],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(bound)
+        } else {
+            false
+        };
+        let verified_binding =
+            scope.service_bound && !receipt_unverified && (bound || accepted || active_matches);
+        status.workspace_check_required |= verified_binding && !personal;
+        let access = if personal {
+            Some(true)
+        } else {
+            teams.allows(&scope.destination)
+        };
+        if access == Some(false) {
+            continue;
+        }
+        if !verified_binding || access.is_none() {
+            status.workspace_check_pending |= verified_binding && access.is_none();
+            if status.copy == CopyStatus::Local {
                 status.copy = CopyStatus::Unknown;
             }
+            continue;
+        }
+        status.uploading |= active_matches && (personal || matches!(teams, TeamAccess::Current(_)));
+        if accepted {
+            status.copy = CopyStatus::Synced;
+        } else if has_fingerprint && !active_matches && status.copy == CopyStatus::Local {
+            status.copy = CopyStatus::Unknown;
         }
     }
     Ok(status)
@@ -486,9 +807,14 @@ pub(crate) async fn cloud_session_sync(
     sessions: Vec<SessionIdentity>,
 ) -> Result<Option<Vec<SessionStatus>>, String> {
     if sessions.len() > 50
-        || sessions
-            .iter()
-            .any(|session| session.agent.len() > 128 || session.session_id.len() > 512)
+        || sessions.iter().any(|session| {
+            session.agent.len() > 128
+                || session.session_id.len() > 512
+                || session
+                    .source_revision
+                    .as_ref()
+                    .is_some_and(|revision| revision.len() != 16)
+        })
     {
         return Err("Invalid Cloud session status request.".into());
     }
@@ -504,15 +830,23 @@ fn read(
     let controller = app.state::<Controller>();
     let generation = controller.account_generation.load(Ordering::Acquire);
     let current = || controller.account_generation.load(Ordering::Acquire) == generation;
-    let mut authority = SharedEngine::new(&controller.engine, generation);
-    let account = authority
+    let mut authority =
+        SharedEngine::new(&controller.engine, generation).with_session_sync_app(app);
+    let principal = authority
         .with_engine(|engine| {
-            (current() && engine.generation == generation && engine.status == AuthStatus::SignedIn)
-                .then(|| engine.session().cloned())
+            (current() && engine.generation == generation)
+                .then(|| {
+                    engine.session_receipt_principal().map(|account| {
+                        (
+                            account.clone(),
+                            engine.status == AuthStatus::SignedIn && engine.session().is_some(),
+                        )
+                    })
+                })
                 .flatten()
         })
         .map_err(|_| "Cloud is unavailable.")?;
-    let Some(account) = account else {
+    let Some((account, live)) = principal else {
         return Ok(None);
     };
     let store = app.state::<Store>();
@@ -536,7 +870,7 @@ fn read(
                 })
                 .map(|active| active.identity.clone())
         });
-    let classify_page = |teams: Option<&[auth::EligibleWorkspace]>| {
+    let classify_page = |teams: &TeamAccess| {
         let db = store.lock();
         sessions
             .iter()
@@ -544,61 +878,105 @@ fn read(
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|_| "Could not read Cloud session status.")
     };
-    let mut statuses = classify_page(None)?;
-    if statuses.iter().any(|status| status.workspace_check_pending)
-        && let Some(teams) = read_workspaces(&controller, &mut authority, &account, &current)
-    {
-        statuses = classify_page(Some(&teams))?;
+    let mut statuses = classify_page(&TeamAccess::Unchecked)?;
+    if statuses.iter().any(|status| status.workspace_check_pending) {
+        let teams = read_workspaces(
+            &controller,
+            &store,
+            &mut authority,
+            &account,
+            live,
+            &current,
+        )?;
+        statuses = classify_page(&teams)?;
     }
     authority
         .with_engine(|engine| {
-            (current()
-                && engine.generation == generation
-                && engine.status == AuthStatus::SignedIn
-                && engine
-                    .session()
-                    .is_some_and(|session| session.same_grant(&account)))
-            .then_some(statuses)
+            if !current()
+                || engine.generation != generation
+                || !engine
+                    .session_receipt_principal()
+                    .is_some_and(|session| session.same_grant(&account))
+            {
+                return None;
+            }
+            if engine.status != AuthStatus::SignedIn || engine.session().is_none() {
+                for status in &mut statuses {
+                    status.uploading = false;
+                }
+            }
+            Some(statuses)
         })
         .map_err(|_| "Cloud is unavailable.".into())
 }
 
-/// Keep Team evidence within the account fence. A failed read leaves no
-/// reusable workspace proof, so the next request can retry.
+/// Reuse fresh proof across nearby batches. Only a connectivity failure permits
+/// use of older positive proof.
 fn read_workspaces(
     controller: &Controller,
+    store: &Store,
     authority: &mut SharedEngine<'_>,
     principal: &auth::Session,
+    live: bool,
     current: &dyn Fn() -> bool,
-) -> Option<Vec<auth::EligibleWorkspace>> {
+) -> Result<TeamAccess, String> {
     let generation = authority.expected_generation();
-    if let Some(workspaces) = controller
-        .sync
-        .session_workspaces
-        .lock()
-        .ok()?
-        .as_ref()
-        .and_then(|cached| cached.for_grant(generation, principal, Instant::now()))
-    {
-        return Some(workspaces.to_vec());
+    let cache = &controller.sync.session_workspaces;
+    let cached = |fresh: bool| {
+        cache.lock().ok().and_then(|cache| {
+            cache
+                .as_ref()
+                .filter(|evidence| {
+                    evidence.matches(generation, principal)
+                        && (!fresh || evidence.fresh(Instant::now()))
+                })
+                .map(|evidence| evidence.team_ids.clone())
+        })
+    };
+    if live && let Some(ids) = cached(true) {
+        return Ok(TeamAccess::Current(ids));
     }
-    let workspaces = authority
-        .eligible_workspaces(
-            &crate::cloud::DestinationBinding {
-                account_id: principal.user.id.clone(),
-                destination_id: principal.workspace.id.clone(),
+    let result = if live {
+        workspace_lookup(
+            &controller.sync.session_workspace_timeout,
+            generation,
+            principal,
+            Instant::now,
+            || {
+                authority
+                    .eligible_workspaces(
+                        &crate::cloud::DestinationBinding {
+                            account_id: principal.user.id.clone(),
+                            destination_id: principal.workspace.id.clone(),
+                        },
+                        current,
+                    )
+                    .map(|_| ())
             },
-            current,
         )
-        .ok()?;
-    if !current() {
-        return None;
+    } else {
+        Err(auth::Failure::Offline)
+    };
+    classify_workspace_result(store, principal, || cached(false), result)
+}
+
+fn classify_workspace_result(
+    store: &Store,
+    principal: &auth::Session,
+    cached: impl FnOnce() -> Option<Vec<String>>,
+    result: Result<(), auth::Failure>,
+) -> Result<TeamAccess, String> {
+    match result {
+        Ok(()) | Err(auth::Failure::Rejected) => cached()
+            .map(TeamAccess::Current)
+            .ok_or_else(|| "Could not verify Cloud workspace access.".to_owned()),
+        Err(auth::Failure::Offline | auth::Failure::OfflineBeforeSend) => {
+            let ids = cached()
+                .map(Ok)
+                .unwrap_or_else(|| saved_workspaces(store, principal))
+                .map_err(|_| "Could not read saved Cloud workspace access.")?;
+            Ok(TeamAccess::Saved(ids))
+        }
+        Err(_) => Ok(TeamAccess::Unchecked),
     }
-    *controller.sync.session_workspaces.lock().ok()? = Some(WorkspaceEvidence {
-        generation,
-        principal: principal.clone(),
-        checked_at: Instant::now(),
-        workspaces: workspaces.clone(),
-    });
-    Some(workspaces)
 }

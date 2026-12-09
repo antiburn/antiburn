@@ -367,6 +367,7 @@ pub(super) struct Scheduler {
     published_status: Mutex<PublishedStatus>,
     session_transfer: Mutex<Option<session_sync::ActiveTransfer>>,
     session_workspaces: Mutex<Option<session_sync::WorkspaceEvidence>>,
+    session_workspace_timeout: Mutex<Option<session_sync::WorkspaceTimeout>>,
 }
 
 /// Keep the latest complete worker result for each destination in one account
@@ -2579,12 +2580,16 @@ impl Runner {
                 // Keep the saved job's place when another source can proceed.
                 self.reservation_cursor = Some(job.identity.source_id.clone());
             }
+            let session_binding = (!retry_reservation)
+                .then(|| session_sync::capture_binding(store, &policy, &selection, &candidate))
+                .flatten();
             let dispatched = std::cell::Cell::new(None);
             let reservation_ready = || {
                 if !current() {
                     return Err(antiburn_cloud_capture::TransportError::Rejected);
                 }
-                let result = store.begin_cloud_sync_reservation(job, observation);
+                let result =
+                    store.begin_cloud_sync_reservation(job, observation, session_binding.as_ref());
                 dispatched.set(Some(result.is_ok()));
                 result.map_err(|_| antiburn_cloud_capture::TransportError::Rejected)
             };

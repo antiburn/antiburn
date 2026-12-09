@@ -120,6 +120,12 @@ function activityEntryKey(entry: SessionListEntry | ActivityEntryPayload): strin
   )
 }
 
+/** Keep Cloud evidence tied to the current local source for a stable list identity. */
+export function cloudStatusKey(entry: SessionListEntry): string {
+  const key = activityEntryKey(entry)
+  return entry.sourceRevision ? JSON.stringify([key, entry.sourceRevision]) : key
+}
+
 export function orderedActivityEntries(snapshot: MainActivitySnapshot): SessionListEntry[] {
   return groupActivityByDay(
     (snapshot.entries ?? []).map((entry) => ({
@@ -268,7 +274,8 @@ export class MainActivitySession {
   private visible = false
   private initialized = false
   private listRunning = false
-  private cloudGrant: string | null = null
+  private cloudReceiptScope: NonNullable<CloudSnapshot["sessionReceiptScope"]> | null = null
+  private cloudReceiptExpiry: ReturnType<typeof setTimeout> | null = null
   private cloudRevision = 0
   private cloudReadTask: Promise<void> | null = null
   private cloudReadQueued: "missing" | "all" | null = null
@@ -415,18 +422,24 @@ export class MainActivitySession {
   private update(patch: Partial<MainActivitySnapshot>): void {
     const previousEntries = this.snapshot.entries
     this.snapshot = { ...this.snapshot, ...patch }
+    if (patch.entries && this.snapshot.cloudSyncStatuses.size) {
+      const loaded = new Set(patch.entries.map(cloudStatusKey))
+      this.snapshot.cloudSyncStatuses = new Map(
+        [...this.snapshot.cloudSyncStatuses].filter(([key]) => loaded.has(key)),
+      )
+    }
     this.syncExposure()
     for (const listener of this.listeners) listener()
     if (patch.entries && this.snapshot.cloudSyncAvailable) {
       // A partial failure must not stop new pages. Do not retry the same
       // missing rows on routine updates when a read has already failed.
       const previouslyLoaded = this.snapshot.cloudSyncError
-        ? new Set(previousEntries?.map(activityEntryKey))
+        ? new Set(previousEntries?.map(cloudStatusKey))
         : null
       if (
         patch.entries.some((entry) => {
           if (!entry.sessionId) return false
-          const key = activityEntryKey(entry)
+          const key = cloudStatusKey(entry)
           return !this.snapshot.cloudSyncStatuses.has(key) && !previouslyLoaded?.has(key)
         })
       )
@@ -462,9 +475,7 @@ export class MainActivitySession {
       const previous = this.snapshot.cloudSyncStatuses
       const loaded = (this.snapshot.entries ?? []).filter((entry) => entry.sessionId)
       const entries =
-        mode === "all"
-          ? loaded
-          : loaded.filter((entry) => !previous.has(activityEntryKey(entry)))
+        mode === "all" ? loaded : loaded.filter((entry) => !previous.has(cloudStatusKey(entry)))
       if (!entries.length) {
         this.update({ cloudSyncReading: false })
         continue
@@ -472,24 +483,45 @@ export class MainActivitySession {
       const isCurrent = () => this.snapshot.active && this.cloudRevision === revision
       const statuses = new Map<string, SessionCloudSyncStatus>()
       for (const entry of loaded) {
-        const key = activityEntryKey(entry)
+        const key = cloudStatusKey(entry)
         const status = previous.get(key)
         if (status) statuses.set(key, status)
       }
-      if (entries.some((entry) => !statuses.has(activityEntryKey(entry)))) {
+      const publish = (reading: boolean, failed = false) => {
+        const current = new Map<string, SessionCloudSyncStatus>()
+        let missing = false
+        let checkPending = false
+        for (const entry of this.snapshot.entries ?? []) {
+          if (!entry.sessionId) continue
+          const key = cloudStatusKey(entry)
+          const status = statuses.get(key)
+          if (status) {
+            current.set(key, status)
+            checkPending ||= !!status.workspaceCheckPending
+          } else {
+            missing = true
+          }
+        }
+        this.update({
+          cloudSyncStatuses: current,
+          cloudSyncReading: reading && missing,
+          cloudSyncError: failed || checkPending,
+        })
+      }
+      if (entries.some((entry) => !statuses.has(cloudStatusKey(entry)))) {
         this.update({ cloudSyncReading: true })
       }
-      let offset = 0
       let failed = false
-      try {
-        for (; offset < entries.length && isCurrent(); offset += 50) {
-          const page = entries.slice(offset, offset + 50)
+      for (let offset = 0; offset < entries.length && isCurrent(); offset += 50) {
+        const page = entries.slice(offset, offset + 50)
+        try {
           const result = await readSessionCloudSync(
             page.map((entry) => ({
               agent: entry.agent,
               sessionId: entry.sessionId ?? "",
               wslDistro: entry.wslDistro ?? null,
               remoteHostId: entry.remoteHostId ?? null,
+              ...(entry.sourceRevision ? { sourceRevision: entry.sourceRevision } : {}),
             })),
           )
           if (!isCurrent()) break
@@ -498,47 +530,48 @@ export class MainActivitySession {
             break
           }
           if (result.length !== page.length) throw new Error("Incomplete Cloud sync status.")
-          page.forEach((entry, index) => statuses.set(activityEntryKey(entry), result[index]!))
+          page.forEach((entry, index) => statuses.set(cloudStatusKey(entry), result[index]!))
+        } catch {
+          failed = true
+          // Keep other batches eligible for verification even when this one fails.
+          for (const entry of page) statuses.delete(cloudStatusKey(entry))
         }
-      } catch {
-        failed = true
-        // Keep pages this read verified. Old evidence for the failed and
-        // unread pages cannot establish current acceptance or activity.
-        for (const entry of entries.slice(offset)) statuses.delete(activityEntryKey(entry))
+        if (isCurrent() && offset + page.length < entries.length) publish(true, failed)
       }
-      if (isCurrent()) {
-        const currentStatuses = new Map<string, SessionCloudSyncStatus>()
-        for (const entry of this.snapshot.entries ?? []) {
-          const key = activityEntryKey(entry)
-          const status = statuses.get(key)
-          if (status) currentStatuses.set(key, status)
-        }
-        this.update({
-          cloudSyncStatuses: currentStatuses,
-          cloudSyncReading: false,
-          cloudSyncError:
-            failed ||
-            [...currentStatuses.values()].some((status) => status.workspaceCheckPending),
-        })
-      }
+      if (isCurrent()) publish(false, failed)
     }
     this.cloudReadQueued = null
   }
 
   private applyCloudAccount(account: CloudSnapshot | null): void {
-    const grant =
-      account?.status === "signed_in" && account.identity
-        ? JSON.stringify([
-            account.identity.id,
-            account.destination?.id,
-            account.grantId,
-            account.grantExpiresAt,
-          ])
-        : null
-    if (grant === this.cloudGrant) return
-    this.cloudGrant = grant
-    this.resetCloudSync(grant !== null)
+    const scope = account?.sessionReceiptScope
+    const next = scope && scope.expiresAt * 1000 > Date.now() ? scope : null
+    const previous = this.cloudReceiptScope
+    this.cloudReceiptScope = next
+    if (next?.key === previous?.key && next?.expiresAt === previous?.expiresAt) {
+      if (next?.live !== previous?.live) {
+        this.cloudRevision += 1
+        this.refreshCloudSync()
+      }
+      return
+    }
+    if (this.cloudReceiptExpiry !== null) clearTimeout(this.cloudReceiptExpiry)
+    this.cloudReceiptExpiry = null
+    if (next) this.scheduleCloudReceiptExpiry(next.expiresAt)
+    this.resetCloudSync(next !== null)
     this.refreshCloudSync()
+  }
+
+  private scheduleCloudReceiptExpiry(expiresAt: number): void {
+    const remaining = expiresAt * 1000 - Date.now()
+    if (remaining <= 0) {
+      this.applyCloudAccount(null)
+      return
+    }
+    this.cloudReceiptExpiry = setTimeout(
+      () => this.scheduleCloudReceiptExpiry(expiresAt),
+      Math.min(remaining, 2_147_483_647),
+    )
   }
 
   /** Fence replies after the account or the local identity inventory changes. */

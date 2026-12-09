@@ -849,6 +849,10 @@ pub(crate) fn activity_entry(
         surface: session.surface.clone(),
         wsl_distro: session.wsl_distro.clone(),
         remote_host_id: session.key.remote_host_id().map(str::to_owned),
+        #[cfg(feature = "cloud")]
+        source_revision: crate::cloud::sync::session_sync::activity_source_revision(
+            store, &session,
+        )?,
         title: session.title.clone(),
         has_fork_parent: session.fork_parent_session_id.is_some(),
         fork_child_count: store.fork_children(&session.key)?.len() as u32,

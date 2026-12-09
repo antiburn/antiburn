@@ -87,6 +87,23 @@ impl Store {
                 locator_version TEXT NOT NULL,
                 PRIMARY KEY(source_scope_id, source_id)
              );
+             CREATE TABLE IF NOT EXISTS cloud_session_capture_binding (
+                capture_id TEXT PRIMARY KEY NOT NULL
+                    REFERENCES cloud_sync_job(capture_id) ON DELETE CASCADE,
+                agent TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                incarnation INTEGER NOT NULL,
+                source_label TEXT NOT NULL,
+                locator_version TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS cloud_session_workspace_access (
+                account_id TEXT NOT NULL,
+                issuer_origin TEXT NOT NULL,
+                resource_origin TEXT NOT NULL,
+                personal_destination_id TEXT NOT NULL,
+                team_ids_json TEXT NOT NULL CHECK(length(team_ids_json) <= 65536),
+                PRIMARY KEY(account_id, issuer_origin, resource_origin, personal_destination_id)
+             );
              CREATE INDEX IF NOT EXISTS cloud_session_cwd
                  ON session(environment_key, cwd, agent)
                  WHERE cwd IS NOT NULL AND cwd <> '' AND length(CAST(cwd AS BLOB)) <= 4096;

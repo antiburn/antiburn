@@ -192,8 +192,19 @@ pub struct Snapshot {
     grant_expires_at: Option<i64>,
     grant_id: Option<String>,
     destination: Option<Workspace>,
+    session_receipt_scope: Option<SessionReceiptScope>,
     setup_error: Option<String>,
     draft: Draft,
+}
+
+/// Receipt display authority for Sessions. The key fences renderer reads
+/// across account, service, and grant changes.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionReceiptScope {
+    key: String,
+    expires_at: i64,
+    live: bool,
 }
 
 /// Separate workers own account changes, sync mutations, and local listing.
@@ -353,6 +364,22 @@ fn snapshot(app: &tauri::AppHandle, engine: &Engine) -> Snapshot {
         grant_expires_at: session.map(|session| session.expires_at),
         grant_id: session.map(|session| session.grant_id.clone()),
         destination: session.map(|session| session.workspace.clone()),
+        session_receipt_scope: engine.session_receipt_principal().filter(|_| current).map(
+            |principal| SessionReceiptScope {
+                key: serde_json::json!([
+                    engine.generation,
+                    principal.user.id,
+                    principal.workspace.id,
+                    principal.iss,
+                    principal.resource,
+                    principal.grant_id,
+                    principal.expires_at
+                ])
+                .to_string(),
+                expires_at: principal.expires_at,
+                live: engine.status == AuthStatus::SignedIn && session.is_some(),
+            },
+        ),
         setup_error,
         draft,
     }
@@ -482,7 +509,8 @@ pub async fn cloud_workspaces(
     let read = work.run(move || {
         let controller = app.state::<Controller>();
         let current = || controller.account_generation.load(Ordering::Acquire) == generation;
-        let mut engine = SharedEngine::new(&controller.engine, generation);
+        let mut engine =
+            SharedEngine::new(&controller.engine, generation).with_session_sync_app(&app);
         let result = engine.eligible_workspaces(&binding, &current);
         let result = engine
             .with_engine(|engine| {

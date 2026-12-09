@@ -488,6 +488,34 @@ pub(crate) struct SourceState {
     pub suppressed: bool,
 }
 
+/// Local identity observed for a new capture before its reservation dispatch.
+pub(crate) struct CaptureSessionBinding {
+    pub agent: String,
+    pub session_id: String,
+    pub incarnation: i64,
+    pub source_label: String,
+    pub locator_version: String,
+}
+
+impl CaptureSessionBinding {
+    /// Connect a capture to the indexed source once. A replay retains the original identity.
+    pub(crate) fn record(&self, db: &Connection, capture_id: &str) -> rusqlite::Result<()> {
+        db.execute(
+            "INSERT INTO cloud_session_capture_binding VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(capture_id) DO NOTHING",
+            params![
+                capture_id,
+                self.agent,
+                self.session_id,
+                self.incarnation,
+                self.source_label,
+                self.locator_version
+            ],
+        )?;
+        Ok(())
+    }
+}
+
 /// Accept only canonical service origins, never paths, proof, or signed URLs.
 fn valid_resource_origin(value: &str) -> bool {
     value.len() <= 4096
@@ -2243,7 +2271,7 @@ impl Store {
 
     /// Update host progress only under the job's fixed selection.
     pub(crate) fn set_cloud_sync_job_state(&self, job: &Job, state: JobState) -> Result<()> {
-        self.save_cloud_sync_job_state(job, state, None, None)
+        self.save_cloud_sync_job_state(job, state, None, None, None)
     }
 
     /// Save the measured version before the spool can publish a replayable request.
@@ -2256,7 +2284,7 @@ impl Store {
             job.state == JobState::Selected,
             "Cloud selection already dispatched"
         );
-        self.save_cloud_sync_job_state(job, JobState::Selected, None, Some(observation))?;
+        self.save_cloud_sync_job_state(job, JobState::Selected, None, Some(observation), None)?;
         let mut refreshed = job.clone();
         refreshed.observation_key = observation.into();
         Ok(refreshed)
@@ -2264,18 +2292,35 @@ impl Store {
 
     /// Record dispatch only after the spool publishes the exact request and
     /// before the first network call. An earlier crash leaves the selection reusable.
-    pub(crate) fn begin_cloud_sync_reservation(&self, job: &Job, observation: &str) -> Result<()> {
+    pub(crate) fn begin_cloud_sync_reservation(
+        &self,
+        job: &Job,
+        observation: &str,
+        session_binding: Option<&CaptureSessionBinding>,
+    ) -> Result<()> {
         ensure!(
             job.state == JobState::Selected || job.state.waiting_for_capture(),
             "Cloud capture is not ready for reservation"
         );
-        self.save_cloud_sync_job_state(job, JobState::Pending, None, Some(observation))
+        self.save_cloud_sync_job_state(
+            job,
+            JobState::Pending,
+            None,
+            Some(observation),
+            session_binding,
+        )
     }
 
     /// Save only a proved capacity refusal. The host owns the refusal evidence;
     /// old empty or interrupted entries do not establish it.
     pub(crate) fn defer_cloud_sync_reservation(&self, job: &Job, retry_at: i64) -> Result<()> {
-        self.save_cloud_sync_job_state(job, JobState::WaitingForCapacity, Some(retry_at), None)
+        self.save_cloud_sync_job_state(
+            job,
+            JobState::WaitingForCapacity,
+            Some(retry_at),
+            None,
+            None,
+        )
     }
 
     /// Retain an exact reservation request after uncertain delivery. Replaying
@@ -2285,12 +2330,24 @@ impl Store {
         job: &Job,
         retry_at: i64,
     ) -> Result<()> {
-        self.save_cloud_sync_job_state(job, JobState::WaitingForReservation, Some(retry_at), None)
+        self.save_cloud_sync_job_state(
+            job,
+            JobState::WaitingForReservation,
+            Some(retry_at),
+            None,
+            None,
+        )
     }
 
     /// Save a proved local-capacity refusal before any capture entry or request.
     pub(crate) fn defer_cloud_sync_local_capture(&self, job: &Job, retry_at: i64) -> Result<()> {
-        self.save_cloud_sync_job_state(job, JobState::WaitingForLocalCapacity, Some(retry_at), None)
+        self.save_cloud_sync_job_state(
+            job,
+            JobState::WaitingForLocalCapacity,
+            Some(retry_at),
+            None,
+            None,
+        )
     }
 
     /// Compare the complete prior job before changing progress or retry permission.
@@ -2300,6 +2357,7 @@ impl Store {
         state: JobState,
         reservation_retry_at: Option<i64>,
         observation: Option<&str>,
+        session_binding: Option<&CaptureSessionBinding>,
     ) -> Result<()> {
         ensure!(!state.terminal(), "Use the terminal outcome transaction");
         let update = |transaction: &Transaction<'_>| -> Result<()> {
@@ -2319,6 +2377,11 @@ impl Store {
                 "UPDATE cloud_sync_job SET record_json=?2 WHERE capture_id=?1",
                 params![saved.identity.capture_id, encode(&saved, 16_384)?],
             )?;
+            if let Some(binding) = session_binding
+                && let Err(error) = binding.record(transaction, &saved.identity.capture_id)
+            {
+                tracing::warn!(event = "cloud_session_capture_binding_failed", kind = ?error.sqlite_error_code());
+            }
             Ok(())
         };
         if state == JobState::Pending || observation.is_some() || state.recovering_preparation() {
