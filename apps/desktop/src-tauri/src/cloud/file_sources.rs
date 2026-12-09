@@ -1,16 +1,18 @@
-//! Find project-only session sources in the provider roots used by local discovery.
+//! List provider roots and page native session sources.
 //! The capture library validates native ownership before reading payload.
 
 pub(super) mod tree_scan;
+
+#[cfg(all(test, unix))]
+#[path = "file_sources/tests/root_access_tests.rs"]
+mod root_access_tests;
 
 pub(super) use tree_scan::TreeScan;
 
 use crate::store::cloud_capture::{SourceKind, SourceSelection};
 use antiburn_cloud_capture::{Candidate, Error, Limits, reopen_codex_with_policy, reopen_pi};
 #[cfg(unix)]
-use antiburn_cloud_capture::{
-    discover_cursor_cli_page, discover_cursor_ide_page, reopen_cursor_cli, reopen_cursor_ide,
-};
+use antiburn_cloud_capture::{discover_cursor_cli_page, discover_cursor_ide_page};
 #[cfg(unix)]
 use antiburn_local::discovery::agents::cursor::DISK_CURSOR;
 use antiburn_local::discovery::{
@@ -23,9 +25,11 @@ use antiburn_local::discovery::{
         omp::OmpExplorer,
         pi::PiExplorer,
     },
+    source_path_access,
 };
 use std::{
     collections::{BTreeMap, HashSet},
+    io::{self, ErrorKind},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -36,7 +40,13 @@ pub(super) fn standard_roots(home: &Path) -> Vec<SourceSelection> {
     let omp = OmpExplorer
         .watch_roots(home)
         .into_iter()
-        .filter_map(|root| root.path.canonicalize().ok())
+        .filter_map(|root| {
+            if source_path_access(&root.path).is_allowed() {
+                root.path.canonicalize().ok()
+            } else {
+                Some(root.path)
+            }
+        })
         .collect::<Vec<_>>();
     [
         (SourceKind::CodexJsonl, CodexExplorer.watch_roots(home)),
@@ -48,7 +58,7 @@ pub(super) fn standard_roots(home: &Path) -> Vec<SourceSelection> {
             let omp = &omp;
             move |root| {
                 let path = root.path;
-                if !path.is_dir()
+                if !source_metadata(&path).is_ok_and(|metadata| metadata.is_dir())
                     || path.canonicalize().ok().as_deref() != Some(&path)
                     || (source_kind == SourceKind::PiJsonl
                         && omp
@@ -91,41 +101,31 @@ fn cursor_parents(home: &Path) -> Vec<(SourceKind, PathBuf)> {
     }
 }
 
-fn cursor_root(kind: SourceKind, directory: &Path) -> Option<SourceSelection> {
+fn source_metadata(path: &Path) -> io::Result<std::fs::Metadata> {
+    if !source_path_access(path).is_allowed() {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    path.symlink_metadata()
+}
+
+fn cursor_root(kind: SourceKind, directory: &Path) -> io::Result<Option<SourceSelection>> {
     let path = if kind == SourceKind::CursorCliAgentJsonl {
         directory.join("agent-transcripts")
     } else {
-        if !directory.join("workspace.json").is_file() || !directory.join("state.vscdb").is_file() {
-            return None;
+        for name in ["workspace.json", "state.vscdb"] {
+            if !source_metadata(&directory.join(name))?.is_file() {
+                return Ok(None);
+            }
         }
         directory.to_owned()
     };
-    (path.is_dir() && path.canonicalize().ok().as_deref() == Some(&path)).then_some(
-        SourceSelection {
-            source_kind: kind,
-            path: path.to_str()?.into(),
-        },
-    )
-}
-
-/// Check one requested root without listing unrelated Cursor workspaces.
-pub(super) fn is_default_root(home: &Path, root: &SourceSelection) -> bool {
-    if root.source_kind.is_codex_or_pi() {
-        return standard_roots(home).contains(root);
+    if !source_metadata(&path)?.is_dir() || path.canonicalize()? != path {
+        return Ok(None);
     }
-    let path = Path::new(&root.path);
-    let directory = if root.source_kind == SourceKind::CursorCliAgentJsonl {
-        path.parent()
-    } else {
-        Some(path)
-    };
-    directory.is_some_and(|dir| {
-        cursor_parents(home).into_iter().any(|(kind, parent)| {
-            kind == root.source_kind
-                && dir.parent() == Some(&parent)
-                && cursor_root(kind, dir).as_ref() == Some(root)
-        })
-    })
+    Ok(path.to_str().map(|path| SourceSelection {
+        source_kind: kind,
+        path: path.into(),
+    }))
 }
 
 #[derive(Default)]
@@ -158,18 +158,28 @@ impl CursorRoots {
             advanced = true;
             if let Some((kind, entries)) = &mut self.entries {
                 match entries.next() {
-                    Some(Ok(entry)) => match entry.file_type() {
-                        Ok(t) if t.is_dir() => self.roots.extend(cursor_root(*kind, &entry.path())),
-                        Ok(_) => (),
-                        Err(_) => self.partial = true,
-                    },
+                    Some(Ok(entry)) => {
+                        let path = entry.path();
+                        match source_metadata(&path) {
+                            Ok(metadata) if metadata.is_dir() => match cursor_root(*kind, &path) {
+                                Ok(root) => self.roots.extend(root),
+                                Err(error) => self.partial |= error.kind() != ErrorKind::NotFound,
+                            },
+                            Ok(_) => (),
+                            Err(_) => self.partial = true,
+                        }
+                    }
                     Some(Err(_)) => self.partial = true,
                     None => self.entries = None,
                 }
             } else if let Some((kind, path)) = self.parents.pop_front() {
+                if !source_path_access(&path).is_allowed() {
+                    self.partial = true;
+                    continue;
+                }
                 match std::fs::read_dir(path) {
                     Ok(entries) => self.entries = Some((kind, entries)),
-                    Err(e) => self.partial |= e.kind() != std::io::ErrorKind::NotFound,
+                    Err(e) => self.partial |= e.kind() != ErrorKind::NotFound,
                 }
             }
         }
@@ -191,18 +201,6 @@ fn paths(
     root: &Path,
     limits: &Limits,
 ) -> Result<BTreeMap<String, Option<PathBuf>>, Error> {
-    paths_while(kind, root, limits, &|| true)
-}
-
-fn paths_while(
-    kind: SourceKind,
-    root: &Path,
-    limits: &Limits,
-    current: &dyn Fn() -> bool,
-) -> Result<BTreeMap<String, Option<PathBuf>>, Error> {
-    if !current() {
-        return Err(Error::Busy);
-    }
     if !root.is_absolute() || root.canonicalize().ok().as_deref() != Some(root) {
         return Err(Error::InvalidSource);
     }
@@ -216,9 +214,6 @@ fn paths_while(
     let mut files = BTreeMap::new();
     while let Some((directory, depth)) = directories.pop() {
         for entry in std::fs::read_dir(directory).map_err(|_| Error::InvalidSource)? {
-            if !current() {
-                return Err(Error::Busy);
-            }
             if entries >= limits.discovery_entries {
                 return Err(Error::Limit);
             }
@@ -250,10 +245,8 @@ pub(super) fn check_codex_header(payload: &serde_json::Value) -> Result<(), Erro
     }
 }
 
-pub(super) fn codex_exclusions(root: &Path) -> Result<HashSet<String>, Error> {
-    read_codex_exclusions(root, None)
-}
-
+/// Read exclusions from the state database that owns this Codex root.
+/// An unreadable or unsupported database does not grant permission.
 pub(super) fn read_codex_exclusions(
     root: &Path,
     deadline: Option<Instant>,
@@ -264,7 +257,7 @@ pub(super) fn read_codex_exclusions(
     }
 }
 
-pub(super) fn codex_state_error(error: std::io::Error) -> Error {
+fn codex_state_error(error: std::io::Error) -> Error {
     match error.kind() {
         std::io::ErrorKind::WouldBlock
         | std::io::ErrorKind::Interrupted
@@ -275,7 +268,7 @@ pub(super) fn codex_state_error(error: std::io::Error) -> Error {
 
 fn exclusions(kind: SourceKind, root: &Path) -> Result<HashSet<String>, Error> {
     if kind == SourceKind::CodexJsonl {
-        codex_exclusions(root)
+        read_codex_exclusions(root, None)
     } else {
         Ok(HashSet::new())
     }
@@ -295,17 +288,6 @@ fn open_listed(
     open(kind, path, id, limits)
 }
 
-pub(super) fn open_in_root(
-    kind: SourceKind,
-    root: &Path,
-    path: &Path,
-    id: &str,
-    limits: &Limits,
-) -> Result<Candidate, Error> {
-    let excluded = exclusions(kind, root)?;
-    open_listed(kind, Some(path), id, limits, &excluded)
-}
-
 fn open(kind: SourceKind, path: &Path, id: &str, limits: &Limits) -> Result<Candidate, Error> {
     match kind {
         SourceKind::CodexJsonl => reopen_codex_with_policy(path, id, limits, check_codex_header),
@@ -321,29 +303,6 @@ pub(super) struct Page {
     pub(super) partial: bool,
     /// Budget used, including entries that did not produce candidates.
     pub(super) visited: usize,
-}
-
-/// Find eligible preview candidates within one bounded walk.
-pub(super) fn preview_codex(
-    root: &Path,
-    limits: &Limits,
-    deadline: Instant,
-    current: &dyn Fn() -> bool,
-) -> Result<Vec<Candidate>, Error> {
-    let kind = SourceKind::CodexJsonl;
-    let scanning = || current() && Instant::now() < deadline;
-    let files = paths_while(kind, root, limits, &scanning)?;
-    if !scanning() {
-        return Ok(Vec::new());
-    }
-    let excluded = read_codex_exclusions(root, Some(deadline))?;
-    Ok(files
-        .into_iter()
-        .rev()
-        .take_while(|_| scanning())
-        .filter_map(|(id, path)| open_listed(kind, path.as_deref(), &id, limits, &excluded).ok())
-        .take(limits.discovery_sessions)
-        .collect())
 }
 
 /// Keep healthy candidates when another file cannot be opened or has a bad header.
@@ -409,115 +368,4 @@ pub(super) fn discover_page(
         next_cursor: None,
         partial,
     })
-}
-
-/// Follow Cursor continuations within setup limits. Keep candidates when the
-/// listing is incomplete, but never use a partial listing as absence evidence.
-#[cfg(all(test, unix))]
-pub(super) fn discover_cursor_sources(
-    kind: SourceKind,
-    root: &Path,
-    limits: &Limits,
-    current: &dyn Fn() -> bool,
-) -> Result<Page, Error> {
-    let mut scan = CursorScan::new();
-    let mut page = scan.read(kind, root, limits, current)?;
-    page.partial |= page.next_cursor.is_some();
-    Ok(page)
-}
-
-/// Keep the Cursor page and time limits when a folder scan splits its budget.
-pub(super) struct CursorScan {
-    deadline: std::time::Instant,
-    pages_left: usize,
-    after: Option<String>,
-}
-
-impl CursorScan {
-    pub(super) fn new() -> Self {
-        Self {
-            deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
-            pages_left: 64,
-            after: None,
-        }
-    }
-
-    /// Return the continuation when only this read's entry budget runs out.
-    pub(super) fn read(
-        &mut self,
-        kind: SourceKind,
-        root: &Path,
-        limits: &Limits,
-        current: &dyn Fn() -> bool,
-    ) -> Result<Page, Error> {
-        let mut result = Page {
-            candidates: Vec::new(),
-            next_cursor: self.after.take(),
-            partial: false,
-            visited: 0,
-        };
-        while result.visited < limits.discovery_sessions {
-            if !current() {
-                return Err(Error::SourceChanged);
-            }
-            if self.pages_left == 0 || std::time::Instant::now() >= self.deadline {
-                result.next_cursor = None;
-                result.partial = true;
-                break;
-            }
-            self.pages_left -= 1;
-            let page = discover_page(
-                kind,
-                root,
-                result.next_cursor.as_deref(),
-                &Limits {
-                    discovery_sessions: limits.discovery_sessions - result.visited,
-                    ..limits.clone()
-                },
-            )?;
-            result.partial |= page.partial;
-            result.visited += page.visited;
-            result.candidates.extend(page.candidates);
-            result.next_cursor = page.next_cursor;
-            if result.next_cursor.is_none() {
-                return Ok(result);
-            }
-        }
-        self.after.clone_from(&result.next_cursor);
-        Ok(result)
-    }
-}
-
-/// Reopen the exact native ID after a proved pre-capture capacity refusal.
-/// The scheduler must still compare its frozen generation and project binding.
-pub(super) fn reopen(
-    kind: SourceKind,
-    root: &Path,
-    key: &str,
-    limits: &Limits,
-) -> Result<Candidate, Error> {
-    #[cfg(unix)]
-    match kind {
-        SourceKind::CursorIdeComposer => {
-            let id = key
-                .strip_prefix("cursor/ide/")
-                .ok_or(Error::InvalidIdentity)?;
-            return reopen_cursor_ide(root, id, limits);
-        }
-        SourceKind::CursorCliAgentJsonl => {
-            let id = key
-                .strip_prefix("cursor/cli/")
-                .ok_or(Error::InvalidIdentity)?;
-            return reopen_cursor_cli(root, id, limits);
-        }
-        _ => {}
-    }
-    let id = key
-        .strip_prefix(kind.upload_names().0)
-        .and_then(|key| key.strip_prefix('/'))
-        .ok_or(Error::InvalidIdentity)?;
-    let mut files = paths(kind, root, limits)?;
-    let excluded = exclusions(kind, root)?;
-    let path = files.remove(id).flatten();
-    open_listed(kind, path.as_deref(), id, limits, &excluded)
 }

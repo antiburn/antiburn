@@ -20,7 +20,7 @@ impl RepositoryOrigin {
         if value.len() > MAX_FETCH_URL_BYTES || !value.iter().all(|byte| byte.is_ascii_graphic()) {
             return None;
         }
-        parse_fetch_url(std::str::from_utf8(value).ok()?, LabelFormat::Current)
+        parse_fetch_url(std::str::from_utf8(value).ok()?)
     }
 
     /// Use this exact label for storage and matching. Only recognized hosted
@@ -31,60 +31,13 @@ impl RepositoryOrigin {
     }
 }
 
-/// Accept current and legacy labels so saved rules remain readable and revocable.
-/// A legacy generic label never matches fresh proof. Never use labels as URLs.
-pub(crate) fn valid_repository_origin_label(label: &str) -> bool {
-    if label.is_empty() || label.len() > MAX_FETCH_URL_BYTES {
-        return false;
-    }
-    let (endpoint, suffix, format) = match label.strip_prefix(EXACT_ENDPOINT_PREFIX) {
-        Some(endpoint) => (endpoint, "", LabelFormat::Current),
-        None => (label, ".git", LabelFormat::Legacy),
-    };
-    fetch_url_for_label(endpoint, suffix)
-        .and_then(|url| parse_fetch_url(&url, format))
-        .is_some_and(|origin| origin.as_label() == label)
-}
-
-/// Map a current exact endpoint to the former label for an OFF choice only.
-/// The result does not identify an approved repository. Never use it for
-/// approval, grant lookup, or capture admission.
-pub(crate) fn legacy_repository_origin_for_off_choice(label: &str) -> Option<String> {
-    let endpoint = label.strip_prefix(EXACT_ENDPOINT_PREFIX)?;
-    if label.len() > MAX_FETCH_URL_BYTES {
-        return None;
-    }
-    let url = fetch_url_for_label(endpoint, "")?;
-    if parse_fetch_url(&url, LabelFormat::Current)?.as_label() != label {
-        return None;
-    }
-    parse_fetch_url(&url, LabelFormat::Legacy).map(|origin| origin.0)
-}
-
-/// Rebuild parser input from a stored label. Do not use this value for I/O.
-fn fetch_url_for_label(endpoint: &str, suffix: &str) -> Option<String> {
-    Some(if let Some(relative) = endpoint.strip_prefix("scp://") {
-        let (authority, path) = relative.split_once('/')?;
-        format!("{authority}:{path}{suffix}")
-    } else if endpoint.starts_with("ssh://") || endpoint.starts_with("https://") {
-        format!("{endpoint}{suffix}")
-    } else {
-        format!("https://{endpoint}{suffix}")
-    })
-}
-
-enum LabelFormat {
-    Current,
-    Legacy,
-}
-
 #[derive(Clone, Copy)]
 enum Endpoint<'a> {
     Https,
     Ssh { user: &'a str, relative: bool },
 }
 
-fn parse_fetch_url(value: &str, format: LabelFormat) -> Option<RepositoryOrigin> {
+fn parse_fetch_url(value: &str) -> Option<RepositoryOrigin> {
     let (host, endpoint, port, path) = if let Some((scheme, rest)) = value.split_once("://") {
         let (authority, path) = rest.split_once('/')?;
         let (user, authority) = match authority.split_once('@') {
@@ -141,7 +94,7 @@ fn parse_fetch_url(value: &str, format: LabelFormat) -> Option<RepositoryOrigin>
             Endpoint::Https | Endpoint::Ssh { user: "git", .. }
         )
         && standard_hosted_path(&host, path);
-    let exact_endpoint = !standard_endpoint && matches!(format, LabelFormat::Current);
+    let exact_endpoint = !standard_endpoint;
     // An SSH client can choose a different port when the origin omits one.
     let port = port.filter(|&port| {
         port != default_port || (exact_endpoint && matches!(endpoint, Endpoint::Ssh { .. }))
@@ -164,7 +117,6 @@ fn parse_fetch_url(value: &str, format: LabelFormat) -> Option<RepositoryOrigin>
         (Endpoint::Ssh { user, .. }, Some(port)) => format!("ssh://{user}@{host}:{port}/{path}"),
     };
     let label = if exact_endpoint {
-        // The old label cannot prove which spelling the user approved.
         format!("{EXACT_ENDPOINT_PREFIX}{label}")
     } else {
         label
@@ -382,22 +334,11 @@ mod tests {
             let suffixed = origin(&format!("{url}.git")).unwrap();
             assert_eq!(bare.as_label(), format!("endpoint-v2:{legacy}"));
             assert_eq!(suffixed.as_label(), format!("endpoint-v2:{legacy}.git"));
-            assert!(valid_repository_origin_label(bare.as_label()));
-            assert!(valid_repository_origin_label(suffixed.as_label()));
-            assert!(valid_repository_origin_label(legacy));
-            assert_eq!(
-                legacy_repository_origin_for_off_choice(bare.as_label()).as_deref(),
-                Some(legacy)
-            );
-            assert_eq!(
-                legacy_repository_origin_for_off_choice(suffixed.as_label()).as_deref(),
-                Some(legacy)
-            );
         }
     }
 
     #[test]
-    fn explicit_generic_ssh_default_port_keeps_its_identity_but_shares_legacy_off_choice() {
+    fn explicit_generic_ssh_default_port_keeps_its_identity() {
         let url = "ssh://git@git.example.org:22/Team/App.git";
         let label = origin(url).unwrap();
         assert_eq!(
@@ -408,19 +349,6 @@ mod tests {
             label,
             origin("ssh://git@git.example.org/Team/App.git").unwrap()
         );
-        assert!(valid_repository_origin_label(label.as_label()));
-        assert_eq!(
-            legacy_repository_origin_for_off_choice(label.as_label()).as_deref(),
-            Some("ssh://git@git.example.org/Team/App")
-        );
-        for label in [
-            "ssh://git@git.example.org/Team/App",
-            "github.com/Team/App",
-            "endpoint-v2:github.com/Team/App",
-            "endpoint-v2:ssh://git@git.example.org:022/Team/App",
-        ] {
-            assert_eq!(legacy_repository_origin_for_off_choice(label), None);
-        }
     }
 
     #[test]
@@ -436,7 +364,6 @@ mod tests {
             ] {
                 assert_eq!(origin(&url).unwrap().as_label(), label);
             }
-            assert!(valid_repository_origin_label(&label));
         }
     }
 
