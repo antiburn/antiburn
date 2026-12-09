@@ -142,7 +142,7 @@ fn all_watch_roots(home: &Path) -> Vec<WatchRoot> {
 }
 
 /// Start the testable watcher core without Tauri managed state.
-async fn spawn_watcher_over(
+pub(super) async fn spawn_watcher_over(
     home: PathBuf,
     on_relevant_change: impl Fn(WatchBurst) + Send + Sync + 'static,
 ) -> health_watch::Receiver<WatcherStatus> {
