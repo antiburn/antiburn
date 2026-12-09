@@ -82,7 +82,7 @@ impl Store {
     }
 }
 
-#[cfg(feature = "cloud")]
+#[cfg(all(test, feature = "cloud"))]
 mod counts {
     use super::*;
     use std::{
@@ -199,9 +199,6 @@ mod counts {
         antiburn_local::discovery::session_history::local_absolute_path(path.to_str()?)
     }
 }
-
-#[cfg(feature = "cloud")]
-pub(crate) use counts::FolderSessionCounts;
 
 #[cfg(all(test, feature = "cloud"))]
 #[path = "tests/folder_session_evidence_integration_tests.rs"]

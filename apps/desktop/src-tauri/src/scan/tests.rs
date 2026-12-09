@@ -1328,6 +1328,7 @@ async fn describe_trusts_precomputed_activity_instead_of_recomputing_it() {
             updated_at_epoch: Some(424_242),
             activity_source: "event".into(),
             activity_cursor: "sentinel-cursor".into(),
+            window_uncertain: false,
         },
     );
 
