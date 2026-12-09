@@ -118,7 +118,7 @@ async fn renewal_recovers_after_eight_sends_and_restart() {
     let queue = Queue::open(path.clone()).await.unwrap();
     tokio::task::spawn_blocking(move || {
         let guard = queue.dispatch_guard(Arc::new(queue.acquire_owner().unwrap()), false);
-        let permit = || guard.permit_recovery(&delivery, None, "renew");
+        let permit = || guard.permit_renewal(&delivery, None);
         assert!(matches!(permit(), Err(TransportError::Backpressure)));
 
         let connection = Connection::open(path).unwrap();

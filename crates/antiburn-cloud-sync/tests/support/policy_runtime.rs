@@ -1102,6 +1102,41 @@ async fn current_cwd_grants_refresh_unsent_versions_but_origin_only_does_not_dis
     assert_eq!(same_id, capture_id);
     assert_ne!(current.source_version, original.source_version);
     assert_eq!(current.activity_key, original.activity_key);
+
+    rusqlite::Connection::open(tree.db_path())
+        .unwrap()
+        .execute(
+            "UPDATE sync_deliveries SET state = 'stale' WHERE capture_id = ?1",
+            [&same_id],
+        )
+        .unwrap();
+    let unchanged = observe(&queue, &owner, &source, READ_AT + 3, vec![cwd("a")]).await;
+    assert_eq!(
+        queue
+            .submit_source_page(page(&owner, revision, 3, unchanged))
+            .await
+            .unwrap()
+            .new_deliveries,
+        0
+    );
+
+    let text = fs::read_to_string(&source.locator.location)
+        .unwrap()
+        .replace("Changed title", "Another title");
+    fs::write(&source.locator.location, text).unwrap();
+    let updated = observe(&queue, &owner, &source, READ_AT + 4, vec![cwd("a")]).await;
+    assert_eq!(
+        queue
+            .submit_source_page(page(&owner, revision, 4, updated))
+            .await
+            .unwrap()
+            .new_deliveries,
+        1
+    );
+    let (replacement_id, replacement) = selected(&tree);
+    assert_ne!(replacement_id, same_id);
+    assert_ne!(replacement.source_version, current.source_version);
+    assert_eq!(replacement.activity_key, current.activity_key);
 }
 
 struct PolicyAuthority;

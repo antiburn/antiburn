@@ -56,7 +56,6 @@ pub struct State {
     pub pending_first_finalization: bool,
     pub refuse_first_part_grant: bool,
     pub part_origin: Option<String>,
-    pub renewals: usize,
     pub manifests: usize,
     pub lose_first_manifest: bool,
     pub limit: Option<u64>,
