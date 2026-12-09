@@ -13,10 +13,7 @@ use antiburn_cloud_sync::{
     queue::{Delivery, LiveOriginProof, Queue, Service},
     transport::{Authority, Operation, RequestAuthorization, RequestFence},
 };
-use std::{
-    path::Path,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::{path::Path, sync::atomic::Ordering};
 use tauri::{AppHandle, Manager};
 
 /// Only the Desktop shell can open the device credentials. The worker asks
@@ -27,7 +24,6 @@ struct AccountRequestFence {
     app: AppHandle,
     generation: u64,
     verified_policy: Option<VerifiedPolicy>,
-    admitted: AtomicBool,
     upload: Option<(Service, String, String)>,
 }
 
@@ -50,30 +46,29 @@ impl VerifiedPolicy {
 }
 
 impl RequestFence for AccountRequestFence {
+    fn check_dispatch(&self, tx: &rusqlite::Transaction<'_>) -> Result<(), TransportError> {
+        if let Some(policy) = &self.verified_policy
+            && !policy.is_current(tx)?
+        {
+            return Err(TransportError::Backpressure);
+        }
+        Ok(())
+    }
+
     fn admit(&self, start: &mut dyn FnMut()) -> Result<(), TransportError> {
         let controller = self.app.state::<Controller>();
         let _admission = controller
             .account_admission
             .try_lock()
             .map_err(|_| TransportError::Backpressure)?;
+        self.admit_body(start)
+    }
+
+    fn admit_body(&self, start: &mut dyn FnMut()) -> Result<(), TransportError> {
+        let controller = self.app.state::<Controller>();
         if controller.account_generation.load(Ordering::Acquire) != self.generation {
             return Err(TransportError::Unauthorized);
         }
-        // The first poll runs under the queue writer lock. A change to the
-        // policy cannot substitute a different route after the host checks it.
-        if !self.admitted.load(Ordering::Relaxed)
-            && let Some(policy) = &self.verified_policy
-        {
-            let store = self.app.state::<Store>();
-            let mut connection = store.try_lock().ok_or(TransportError::Backpressure)?;
-            let tx = connection
-                .transaction()
-                .map_err(|_| TransportError::Offline)?;
-            if !policy.is_current(&tx)? {
-                return Err(TransportError::Backpressure);
-            }
-        }
-        self.admitted.store(true, Ordering::Relaxed);
         start();
         Ok(())
     }
@@ -221,7 +216,6 @@ impl Authority for DesktopAuthority {
             app,
             generation,
             verified_policy,
-            admitted: AtomicBool::new(false),
             upload: (operation == Operation::Put).then(|| {
                 (
                     delivery.service.clone(),

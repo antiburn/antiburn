@@ -860,17 +860,6 @@ impl Store {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Read through the store connection while another database connection
-    /// holds the writer lock. Defer if a local writer already owns the mutex.
-    #[cfg(feature = "cloud")]
-    pub(crate) fn try_lock(&self) -> Option<std::sync::MutexGuard<'_, Connection>> {
-        match self.connection.try_lock() {
-            Ok(connection) => Some(connection),
-            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-            Err(TryLockError::WouldBlock) => None,
-        }
-    }
-
     /// Start one shared limit-factor learning pass, or skip work another
     /// clone already owns.
     pub(crate) fn try_begin_limit_factor_learn(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
