@@ -42,8 +42,8 @@ fn set_workspace(home: &Path, id: &str, cwd: &str, focused: &[&str]) {
 
 fn composer_index_row(db: &Connection, composer: &str, workspace: &str) {
     db.execute(
-        "INSERT INTO composerHeaders (composerId, workspaceId, createdAt, lastUpdatedAt)
-         VALUES (?1, ?2, ?3, ?3)",
+        "INSERT INTO composerHeaders (composerId, workspaceId, createdAt, lastUpdatedAt, isSubagent)
+         VALUES (?1, ?2, ?3, ?3, 0)",
         params![composer, workspace, NOW * 1000],
     )
     .unwrap();
@@ -79,7 +79,12 @@ async fn ide_inline_and_desktop_chunked_composers_use_the_shared_local_store() {
     let home = tempfile::tempdir().unwrap();
     let (_, db) = global_store(home.path());
     set_workspace(home.path(), "ide", "/synthetic/ide", &[]);
-    set_workspace(home.path(), "desktop", "/synthetic/desktop", &[]);
+    set_workspace(
+        home.path(),
+        "desktop",
+        "/synthetic/desktop",
+        &["desktop-composer"],
+    );
     set_workspace(
         home.path(),
         "focused",
@@ -88,6 +93,11 @@ async fn ide_inline_and_desktop_chunked_composers_use_the_shared_local_store() {
     );
     composer_index_row(&db, "ide-composer", "ide");
     composer_index_row(&db, "desktop-composer", "desktop");
+    db.execute(
+        "UPDATE composerHeaders SET isSubagent = 1 WHERE composerId = 'desktop-composer'",
+        [],
+    )
+    .unwrap();
     kv(
         &db,
         "composerData:ide-composer",
@@ -104,6 +114,7 @@ async fn ide_inline_and_desktop_chunked_composers_use_the_shared_local_store() {
             "_v": 18,
             "composerId": "desktop-composer",
             "workspaceIdentifier": {"id": "desktop"},
+            "lastUpdatedAt":NOW * 1000,
             "fullConversationHeadersOnly": [],
             "headerLog": {"count": 2, "chunkSize": 256, "chunkCount": 2, "generation": "synthetic"}
         }),
@@ -138,6 +149,7 @@ async fn ide_inline_and_desktop_chunked_composers_use_the_shared_local_store() {
             .collect::<Vec<_>>();
         assert_eq!(records[0]["cwd"], format!("/synthetic/{surface}"));
         assert_eq!(records[0]["cursor_scope_ordering"], "recorded_headers");
+        assert_eq!(records[0]["isSubagent"], surface == "desktop");
         assert_eq!(records[1]["bubbleId"], "z-user");
         assert_eq!(records[2]["bubbleId"], "a-assistant");
     }
@@ -151,13 +163,28 @@ async fn ide_inline_and_desktop_chunked_composers_use_the_shared_local_store() {
     let logs = discover_recent_in(home.path(), NOW, 60, None).await;
     assert_eq!(logs.len(), 1);
     assert_eq!(logs[0].source_label(), "cursor-desktop:ide:ide-composer");
+
+    kv(
+        &db,
+        "composerConvHeaders:desktop-composer:000001",
+        json!([{"bubbleId":"a-assistant","type":2}]),
+    );
+    db.execute(
+        "DELETE FROM composerHeaders WHERE composerId = 'desktop-composer'",
+        [],
+    )
+    .unwrap();
+    let logs = discover_recent_in(home.path(), NOW, 60, None).await;
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].source_label(), "cursor-desktop:ide:ide-composer");
 }
 
 #[tokio::test]
-async fn composer_index_checkpoint_resumes_and_a_new_sweep_finds_earlier_inserts() {
+async fn composer_index_checkpoint_resumes_and_a_new_sweep_skips_bad_keys() {
     let home = tempfile::tempdir().unwrap();
     let (path, db) = global_store(home.path());
     composer_index_row(&db, "c-first", "test");
+    composer_index_row(&db, &"z".repeat(512), "test");
     composer_index_row(&db, "d-last", "test");
     let first = read_composer_index_page(path.clone(), NOW * 1000, 1, None)
         .await
@@ -165,7 +192,7 @@ async fn composer_index_checkpoint_resumes_and_a_new_sweep_finds_earlier_inserts
     assert_eq!(first.locators[0].composer_id, "c-first");
     let saved = serde_json::to_string(&first.next.unwrap()).unwrap();
     composer_index_row(&db, "a-late", "test");
-    let resumed = read_composer_index_page(
+    let skipped = read_composer_index_page(
         path.clone(),
         NOW * 1000,
         1,
@@ -173,12 +200,77 @@ async fn composer_index_checkpoint_resumes_and_a_new_sweep_finds_earlier_inserts
     )
     .await
     .unwrap();
-    assert_eq!(resumed.locators[0].composer_id, "d-last");
-    assert!(resumed.next.is_none());
-    let fresh = read_composer_index_page(path, NOW * 1000, 1, None)
+    assert!(skipped.locators.is_empty());
+    let resumed = read_composer_index_page(path.clone(), NOW * 1000, 1, skipped.next)
         .await
         .unwrap();
-    assert_eq!(fresh.locators[0].composer_id, "a-late");
+    assert_eq!(resumed.locators[0].composer_id, "d-last");
+    assert!(resumed.next.is_none());
+    let fresh = read_composer_index_page(path.clone(), NOW * 1000, 64, None)
+        .await
+        .unwrap();
+    assert_eq!(fresh.locators[2].composer_id, "a-late");
+    db.execute("CREATE TABLE new_schema (id INTEGER)", [])
+        .unwrap();
+    assert_eq!(
+        read_composer_index_page(
+            path,
+            NOW * 1000,
+            1,
+            Some(serde_json::from_str(&saved).unwrap())
+        )
+        .await
+        .err(),
+        Some("database_checkpoint_changed"),
+    );
+}
+
+#[tokio::test]
+async fn composer_batches_bound_payload_and_write_the_default_model_once() {
+    let home = tempfile::tempdir().unwrap();
+    let (_, db) = global_store(home.path());
+    set_workspace(home.path(), "ide", "/synthetic/ide", &[]);
+    composer_index_row(&db, "ide-composer", "ide");
+    let ids = (0..20)
+        .map(|index| format!("bubble-{index}"))
+        .collect::<Vec<_>>();
+    kv(
+        &db,
+        "composerData:ide-composer",
+        json!({
+            "modelConfig": {"modelName":"synthetic-default-model"},
+            "fullConversationHeadersOnly": ids.iter().map(|id| json!({"bubbleId":id})).collect::<Vec<_>>(),
+        }),
+    );
+    let text = "x".repeat(1024 * 1024);
+    for id in ids {
+        kv(
+            &db,
+            &format!("bubbleId:ide-composer:{id}"),
+            json!({"bubbleId":id,"type":1,"text":text}),
+        );
+    }
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+    let discovery = discover_cursor_batches(
+        home.path(),
+        NOW,
+        60,
+        ProjectAccessSnapshot::new(HashSet::new(), || true),
+        None,
+        (AgentKind::Cursor, 64, sender),
+    );
+    let read = async {
+        let batch = receiver.recv().await.unwrap();
+        assert_eq!(batch.candidates.len(), 1);
+        let SessionSource::Inline { content, .. } = &batch.candidates[0].source else {
+            panic!("expected composer transcript");
+        };
+        assert!(content.len() <= MAX_CURSOR_STORE_BYTES);
+        assert_eq!(content.matches("synthetic-default-model").count(), 1);
+        assert!(content.contains("__composer_byte_limit__"));
+        assert!(receiver.recv().await.unwrap().complete);
+    };
+    tokio::join!(discovery, read);
 }
 
 #[tokio::test]

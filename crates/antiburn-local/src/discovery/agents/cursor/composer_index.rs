@@ -1,17 +1,22 @@
 //! Read bounded identity and activity pages from the shared GUI composer index.
 
+use std::collections::HashSet;
 use std::io::Read;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{
-    AgentKind, CursorDiscoveredSession, CursorSourcePriority, ForkObservation,
-    MAX_CURSOR_STORE_VALUE_BYTES, SessionLog, SessionSource, WorkspaceComposerHead,
-    build_desktop_cursor_session_content, is_safe_session_id, normalize_cursor_workspace_path,
-    open_sqlite_readonly, sqlite_table_exists,
+    AgentKind, CursorDiscoveredSession, CursorSourcePriority, DiscoveryBatch,
+    DuplicateForkDetector, ForkObservation, MAX_CURSOR_STORE_VALUE_BYTES, ProjectAccessSnapshot,
+    SessionLog, SessionSource, WorkspaceComposerHead, app_config_dir_in,
+    build_desktop_cursor_session_content, cursor_discovered_key, cursor_duplicate_observation,
+    cursor_role_for_value, discover_cursor_cli_and_legacy, extract_cursor_bubble_text,
+    is_safe_session_id, merge_cursor_candidate_metadata, normalize_cursor_workspace_path,
+    open_sqlite_readonly, sqlite_table_exists, visit_cursor_desktop_sessions,
 };
 use crate::discovery::agents::opencode::{database_identity_at_path, verify_database_identity};
 
@@ -23,9 +28,10 @@ const MAX_ID_BYTES: usize = 128;
 pub struct ComposerCheckpoint {
     path: PathBuf,
     identity: String,
+    schema_version: i64,
     cutoff_ms: i64,
-    after: String,
-    upper: String,
+    after: Option<i64>,
+    upper: i64,
 }
 
 /// The index names one composer and workspace. Read the workspace and composer
@@ -45,7 +51,7 @@ pub struct ComposerIndexPage {
 }
 
 /// Read one page from a Cursor `User/globalStorage/state.vscdb` database.
-/// A fresh sweep includes rows inserted before the saved key.
+/// A fresh sweep includes rows added after the previous row range was set.
 pub async fn read_composer_index_page(
     path: PathBuf,
     cutoff_ms: i64,
@@ -74,27 +80,25 @@ fn read(
     if !has_composer_id_index(&snapshot).map_err(|_| "composer_index_schema")? {
         return Err("composer_index_schema");
     }
+    let schema_version = snapshot
+        .query_row("PRAGMA schema_version", [], |row| row.get(0))
+        .map_err(|_| "composer_index_schema")?;
     let mut cursor = match checkpoint {
         Some(cursor)
             if cursor.path == path
                 && cursor.identity == identity
+                && cursor.schema_version == schema_version
                 && cursor.cutoff_ms == cutoff_ms
-                && cursor.after.len() <= MAX_ID_BYTES
-                && cursor.upper.len() <= MAX_ID_BYTES
-                && cursor.after < cursor.upper =>
+                && cursor.after.is_some_and(|after| after < cursor.upper) =>
         {
             cursor
         }
         Some(_) => return Err("database_checkpoint_changed"),
         None => {
-            let frontier: Option<String> = snapshot
-                .query_row(
-                    "SELECT (SELECT CASE WHEN length(CAST(composerId AS BLOB)) <= 128
-                                         THEN composerId END FROM composerHeaders
-                              ORDER BY composerId COLLATE BINARY DESC LIMIT 1)",
-                    [],
-                    |row| row.get(0),
-                )
+            let frontier: Option<i64> = snapshot
+                .query_row("SELECT max(rowid) FROM composerHeaders", [], |row| {
+                    row.get(0)
+                })
                 .map_err(|_| "composer_index_frontier")?;
             let Some(upper) = frontier else {
                 return Ok(ComposerIndexPage {
@@ -105,32 +109,40 @@ fn read(
             ComposerCheckpoint {
                 path: path.to_path_buf(),
                 identity: identity.clone(),
+                schema_version,
                 cutoff_ms,
-                after: String::new(),
+                after: None,
                 upper,
             }
         }
     };
-    let mut statement = snapshot.prepare(
-        "SELECT CASE WHEN length(CAST(composerId AS BLOB)) <= 128 THEN composerId END,
-                CASE WHEN length(CAST(workspaceId AS BLOB)) <= 128 THEN workspaceId END,
+    // Advance past invalid IDs without retaining them in the checkpoint.
+    let seek = if cursor.after.is_some() {
+        "AND rowid > ?2"
+    } else {
+        "AND ?2 IS NULL"
+    };
+    let mut statement = snapshot
+        .prepare(&format!(
+            "SELECT rowid, CASE WHEN octet_length(composerId) <= 128 THEN composerId END,
+                CASE WHEN octet_length(workspaceId) <= 128 THEN workspaceId END,
                 MAX(COALESCE(lastUpdatedAt, 0), COALESCE(createdAt, 0)), isSubagent
-           FROM composerHeaders WHERE composerId COLLATE BINARY > ?1 AND composerId COLLATE BINARY <= ?2
-          ORDER BY composerId COLLATE BINARY LIMIT ?3",
-    ).map_err(|_| "composer_index_query")?;
+           FROM composerHeaders WHERE rowid <= ?1 {seek} ORDER BY rowid LIMIT ?3",
+        ))
+        .map_err(|_| "composer_index_query")?;
     let limit = limit.clamp(1, MAX_COMPOSER_PAGE);
     let mut rows = statement
-        .query(params![cursor.after, cursor.upper, limit])
+        .query(params![cursor.upper, cursor.after, limit])
         .map_err(|_| "composer_index_query")?;
     let mut count = 0;
     let mut locators = Vec::new();
     while let Some(row) = rows.next().map_err(|_| "composer_index_read")? {
-        let composer_id = row.get::<_, String>(0).map_err(|_| "composer_index_key")?;
-        cursor.after = composer_id.clone();
+        cursor.after = Some(row.get::<_, i64>(0).map_err(|_| "composer_index_key")?);
         count += 1;
-        let (Some(workspace_id), Ok(last_updated_at_ms)) = (
+        let (Some(composer_id), Some(workspace_id), Ok(last_updated_at_ms)) = (
             row.get::<_, Option<String>>(1).ok().flatten(),
-            row.get::<_, i64>(2),
+            row.get::<_, Option<String>>(2).ok().flatten(),
+            row.get::<_, i64>(3),
         ) else {
             continue;
         };
@@ -139,12 +151,13 @@ fn read(
                 composer_id,
                 workspace_id,
                 last_updated_at_ms,
-                is_subagent: row.get::<_, Option<bool>>(3).ok().flatten(),
+                is_subagent: row.get::<_, Option<bool>>(4).ok().flatten(),
             });
         }
     }
     verify_database_identity(conn, &identity).ok_or("database_identity")?;
-    let next = (count == limit && cursor.after < cursor.upper).then_some(cursor);
+    let next = (count == limit && cursor.after.is_some_and(|after| after < cursor.upper))
+        .then_some(cursor);
     Ok(ComposerIndexPage { locators, next })
 }
 
@@ -194,14 +207,14 @@ pub(super) fn query_indexed_composers(
     global_path: &Path,
     workspace_root: &Path,
     cutoff_ms: i64,
-) -> Vec<CursorDiscoveredSession> {
+    visit: &mut impl FnMut(DesktopComposer<'_>) -> ControlFlow<()>,
+) -> ControlFlow<()> {
     let Some(identity) = database_identity_at_path(global_path) else {
-        return Vec::new();
+        return ControlFlow::Continue(());
     };
     if !sqlite_table_exists(global, "composerHeaders") {
-        return Vec::new();
+        return ControlFlow::Continue(());
     }
-    let mut logs = Vec::new();
     let mut next = None;
     loop {
         let page = match read(
@@ -228,39 +241,135 @@ pub(super) fn query_indexed_composers(
                 last_updated_at: locator.last_updated_at_ms,
                 is_subagent: locator.is_subagent,
             };
-            logs.extend(desktop_composer_candidate(
+            visit(DesktopComposer {
                 global,
-                &composer,
-                &locator.workspace_id,
-                cwd.as_deref(),
-                None,
-                true,
-            ));
+                composer: &composer,
+                workspace_id: &locator.workspace_id,
+                cwd: cwd.as_deref(),
+                peers: None,
+            })?;
         }
         next = page.next;
         if next.is_none() {
             break;
         }
     }
-    logs
+    ControlFlow::Continue(())
 }
 
-/// Keep missing index rows separate from rows that lack a workspace.
-pub(super) fn indexed_composer_workspace(
+/// One GUI locator and the connection used to prove its ownership when rendered.
+pub(super) struct DesktopComposer<'a> {
+    pub(super) global: &'a Connection,
+    pub(super) composer: &'a WorkspaceComposerHead,
+    pub(super) workspace_id: &'a str,
+    pub(super) cwd: Option<&'a str>,
+    pub(super) peers: Option<&'a [WorkspaceComposerHead]>,
+}
+
+impl DesktopComposer<'_> {
+    pub(super) fn render(
+        &self,
+        detector: Option<DuplicateForkDetector>,
+    ) -> Option<CursorDiscoveredSession> {
+        let fork = detector.zip(self.peers).and_then(|(detect, peers)| {
+            cursor_duplicate_observation(detect, self.global, peers, self.composer)
+        });
+        desktop_composer_candidate(
+            self.global,
+            self.composer,
+            self.workspace_id,
+            self.cwd,
+            fork.as_ref(),
+            self.peers.is_none(),
+        )
+    }
+}
+
+/// Reserve space before loading any GUI payload. A single rendered composer
+/// fills one batch so no queue item exceeds the composer byte limit.
+pub(super) async fn discover_cursor_batches(
+    home: &Path,
+    now: i64,
+    since_secs: i64,
+    access: ProjectAccessSnapshot,
+    detector: Option<DuplicateForkDetector>,
+    batch: (AgentKind, usize, tokio::sync::mpsc::Sender<DiscoveryBatch>),
+) {
+    let (agent, batch_size, sender) = batch;
+    if !access.is_current() || sender.is_closed() {
+        return;
+    }
+    let mut remaining = tokio::select! {
+        biased;
+        _ = sender.closed() => return,
+        sessions = discover_cursor_cli_and_legacy(home, now, since_secs, &access) => sessions,
+    };
+    let user = app_config_dir_in("Cursor", home).join("User");
+    let worker_sender = sender.clone();
+    let runtime = tokio::runtime::Handle::current();
+    let remaining = tokio::task::spawn_blocking(move || {
+        let mut emitted = HashSet::new();
+        visit_cursor_desktop_sessions(
+            &user.join("workspaceStorage"),
+            &user.join("globalStorage/state.vscdb"),
+            now,
+            since_secs,
+            |composer| {
+                let Ok(permit) = runtime.block_on(worker_sender.reserve()) else {
+                    return ControlFlow::Break(());
+                };
+                if !access.is_current() || worker_sender.is_closed() {
+                    return ControlFlow::Break(());
+                }
+                let Some(mut candidate) = composer.render(detector) else {
+                    return ControlFlow::Continue(());
+                };
+                let key = cursor_discovered_key(&candidate);
+                if emitted.insert(key.clone()) {
+                    if let Some(other) = remaining.remove(&key) {
+                        merge_cursor_candidate_metadata(&mut candidate, &other);
+                    }
+                    permit.send(DiscoveryBatch {
+                        agent,
+                        candidates: vec![candidate.log],
+                        complete: false,
+                    });
+                }
+                ControlFlow::Continue(())
+            },
+        )
+        .continue_value()?;
+        access.is_current().then_some(remaining)
+    })
+    .await;
+    if let Ok(Some(remaining)) = remaining {
+        let mut logs = remaining
+            .into_values()
+            .map(|candidate| candidate.log)
+            .collect::<Vec<_>>();
+        crate::discovery::send_discovery_batches(agent, &mut logs, batch_size, true, &sender).await;
+    }
+}
+
+/// Read the workspace and child flag from one unambiguous index row.
+pub(super) fn indexed_composer_owner(
     global: &Connection,
     composer_id: &str,
-) -> Option<Option<String>> {
-    global
+) -> Option<(Option<String>, Option<bool>)> {
+    let mut statement = global
         .prepare_cached(
-            "SELECT CASE WHEN length(CAST(workspaceId AS BLOB)) <= 128 THEN workspaceId END
-               FROM composerHeaders WHERE composerId = ?1",
+            "SELECT CASE WHEN octet_length(workspaceId) <= 128 THEN workspaceId END,
+                    isSubagent
+               FROM composerHeaders WHERE composerId = ?1 LIMIT 2",
         )
-        .ok()?
-        .query_row([composer_id], |row| row.get(0))
-        .ok()
+        .ok()?;
+    let mut rows = statement.query([composer_id]).ok()?;
+    let row = rows.next().ok()??;
+    let owner = (row.get(0).ok()?, row.get(1).ok().flatten());
+    rows.next().ok()?.is_none().then_some(owner)
 }
 
-pub(super) fn desktop_composer_candidate(
+fn desktop_composer_candidate(
     global: &Connection,
     composer: &WorkspaceComposerHead,
     workspace_id: &str,
@@ -274,7 +383,7 @@ pub(super) fn desktop_composer_candidate(
         composer_id,
         cwd,
         fork_observation,
-        Some((workspace_id, indexed)),
+        Some((workspace_id, indexed, composer.is_subagent)),
     )?;
     Some(CursorDiscoveredSession {
         canonical_id: Some(composer_id.clone()),
@@ -294,27 +403,105 @@ pub(super) fn desktop_composer_candidate(
     })
 }
 
+/// Encode one bubble. Keep missing or invalid rows visible to the evidence reader.
+pub(super) fn cursor_composer_bubble_line(
+    bubble_id: &str,
+    bubble_raw: Option<&str>,
+    expected_role: Option<u64>,
+) -> Option<String> {
+    let gap = |reason| Some(json!({"type":reason,"bubbleId":bubble_id}).to_string());
+    let Some(bubble) = bubble_raw.and_then(|raw| serde_json::from_str::<Value>(raw).ok()) else {
+        return gap("__missing_bubble__");
+    };
+    let identity_matches = bubble.get("bubbleId").and_then(Value::as_str) == Some(bubble_id);
+    if expected_role.is_some_and(|role| {
+        !identity_matches || bubble.get("type").and_then(Value::as_u64) != Some(role)
+    }) {
+        return gap("__missing_bubble__");
+    }
+    let Some(role) = cursor_role_for_value(&bubble) else {
+        return gap("__unknown_bubble_role__");
+    };
+    let tool = bubble.get("toolFormerData").is_some();
+    if role == "assistant" && tool && !identity_matches {
+        return gap("__invalid_tool_identity__");
+    }
+    let content = extract_cursor_bubble_text(&bubble);
+    if content.is_none() && (role == "user" || !tool) {
+        return if role == "user" {
+            gap("__unavailable_user_content__")
+        } else {
+            None
+        };
+    }
+    Some(
+        json!({
+            "role": role,
+            "content": content.unwrap_or_default(),
+            "cursor_tool_result": cursor_native_tool_fields(&bubble),
+            "timestamp": bubble.get("createdAt").and_then(Value::as_str),
+            "model": bubble.pointer("/modelInfo/modelName").and_then(Value::as_str)
+                .filter(|model| model.len() <= crate::analysis::EVIDENCE_STRING_CAP),
+            "bubbleId": bubble_id,
+        })
+        .to_string(),
+    )
+}
+
+pub(super) fn cursor_native_tool_fields(bubble: &Value) -> Value {
+    let Some(tool) = bubble.get("toolFormerData").and_then(Value::as_object) else {
+        return Value::Null;
+    };
+    let mut fields = serde_json::Map::new();
+    for key in ["name", "toolCallId", "status", "params", "result"] {
+        if let Some(value) = tool.get(key).and_then(Value::as_str)
+            && value.len() <= crate::analysis::MAX_CONTENT_PART_BYTES
+        {
+            fields.insert(key.into(), Value::String(value.into()));
+        }
+    }
+    if let Some(status) = tool
+        .get("additionalData")
+        .and_then(|value| value.get("status"))
+        .and_then(Value::as_str)
+        .filter(|status| matches!(*status, "success" | "error"))
+    {
+        fields.insert("native_status".into(), Value::String(status.into()));
+    }
+    Value::Object(fields)
+}
+
 /// Read the clock from the source row when the workspace list contains only IDs.
 pub(super) fn fetch_composer_last_updated_at_ms(
     global: &Connection,
     composer_id: &str,
 ) -> Option<i64> {
-    let raw = cursor_kv_text(
-        global,
-        "cursorDiskKV",
-        &format!("composerData:{composer_id}"),
-    )?;
-    let value = serde_json::from_str::<Value>(&raw).ok()?;
-    value
-        .get("lastUpdatedAt")
-        .and_then(Value::as_i64)
-        .or_else(|| value.get("createdAt").and_then(Value::as_i64))
+    global
+        .prepare_cached(
+            "SELECT CASE WHEN octet_length(value) <= ?2 THEN
+                CASE WHEN json_valid(CAST(value AS TEXT)) THEN
+                    CASE WHEN json_type(CAST(value AS TEXT), '$.lastUpdatedAt') = 'integer'
+                        THEN json_extract(CAST(value AS TEXT), '$.lastUpdatedAt')
+                        ELSE json_extract(CAST(value AS TEXT), '$.createdAt')
+                    END
+                END
+             END FROM cursorDiskKV WHERE key = ?1",
+        )
+        .ok()?
+        .query_row(
+            params![
+                format!("composerData:{composer_id}"),
+                MAX_CURSOR_STORE_VALUE_BYTES
+            ],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .ok()?
 }
 
 /// Read at most one bounded UTF-8 value from a known Cursor key/value table.
 pub(super) fn cursor_kv_text(conn: &Connection, table: &str, key: &str) -> Option<String> {
     let sql = format!(
-        "SELECT CASE WHEN length(CAST(value AS BLOB)) <= ?2 THEN CAST(value AS TEXT) END
+        "SELECT CASE WHEN octet_length(value) <= ?2 THEN CAST(value AS TEXT) END
            FROM {table} WHERE key = ?1 LIMIT 2"
     );
     let mut statement = conn.prepare_cached(&sql).ok()?;

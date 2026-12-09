@@ -1518,6 +1518,7 @@ async fn discover_recent_batches_with_fragments<
     let cutoff = now.saturating_sub(since_secs.max(0));
     let mut legacy_roots = Vec::new();
     let mut sent_database_page = false;
+    let mut complete = true;
     for root in roots {
         let root_for_query = root.clone();
         let paths = tokio::select! {
@@ -1529,16 +1530,23 @@ async fn discover_recent_batches_with_fragments<
             Ok(Ok(paths)) if paths.is_empty() => legacy_roots.push(root.clone()),
             Ok(Ok(paths)) => {
                 for path in paths {
-                    let Some(sent) =
+                    let Some((sent, store_complete)) =
                         send_database_pages(path, cutoff, agent, batch_size, &sender).await
                     else {
                         return;
                     };
                     sent_database_page |= sent;
+                    complete &= store_complete;
                 }
             }
-            Ok(Err(stage)) => tracing::warn!(event = "opencode_sqlite_paths_failed", stage),
-            Err(_) => tracing::warn!(event = "opencode_sqlite_discovery_worker_failed"),
+            Ok(Err(stage)) => {
+                complete = false;
+                tracing::warn!(event = "opencode_sqlite_paths_failed", stage);
+            }
+            Err(_) => {
+                complete = false;
+                tracing::warn!(event = "opencode_sqlite_discovery_worker_failed");
+            }
         }
     }
     if !sent_database_page
@@ -1559,8 +1567,14 @@ async fn discover_recent_batches_with_fragments<
         logs = read_fragments(legacy_roots) => logs,
     };
     crate::discovery::dedupe_environment_sessions(&mut fragment_logs);
-    crate::discovery::send_discovery_batches(agent, &mut fragment_logs, batch_size, true, &sender)
-        .await;
+    crate::discovery::send_discovery_batches(
+        agent,
+        &mut fragment_logs,
+        batch_size,
+        complete,
+        &sender,
+    )
+    .await;
 }
 
 fn existing_database_paths(root: &Path) -> Result<Vec<PathBuf>, &'static str> {
@@ -1581,7 +1595,7 @@ async fn send_database_pages(
     agent: AgentKind,
     batch_size: usize,
     sender: &tokio::sync::mpsc::Sender<crate::discovery::DiscoveryBatch>,
-) -> Option<bool> {
+) -> Option<(bool, bool)> {
     let mut checkpoint = None;
     let mut sent = false;
     loop {
@@ -1595,7 +1609,7 @@ async fn send_database_pages(
             Ok(page) => page,
             Err(stage) => {
                 tracing::warn!(event = "opencode_sqlite_discovery_failed", stage);
-                return Some(sent);
+                return Some((sent, false));
             }
         };
         if !page.logs.is_empty() {
@@ -1608,7 +1622,7 @@ async fn send_database_pages(
         }
         checkpoint = page.next;
         if checkpoint.is_none() {
-            return Some(sent);
+            return Some((sent, true));
         }
     }
 }
