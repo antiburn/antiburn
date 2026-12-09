@@ -2,19 +2,16 @@
 
 use super::{auth, engine::RequestAuthority};
 use crate::store::cloud_capture::SourceKind;
-use antiburn_cloud_capture::{Limits, TransportError};
+use antiburn_cloud_capture::TransportError;
 use serde::Deserialize;
-use std::{collections::BTreeSet, io::Read, time::Duration};
+use std::{collections::BTreeSet, io::Read};
 
 const MAX_API_BYTES: u64 = 2 * 1024 * 1024;
-/// The Desktop ceiling for all expanded capture streams together.
-pub(super) const MAX_DESKTOP_CAPTURE_BYTES: u64 = 1_000_000_000;
 
 /// A bounded response that lets the engine handle a current 401.
 pub(super) struct ApiResponse {
     pub status: u16,
     body: Vec<u8>,
-    retry_after: Option<Duration>,
 }
 
 /// Send the capability GET. The engine checks current authority before dispatch.
@@ -37,11 +34,6 @@ pub(super) fn api_request(
         .execute(request)
         .map_err(|_| TransportError::Offline)?;
     let status = response.status().as_u16();
-    let retry_after = response
-        .headers()
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(retry_delay);
     let mut body = Vec::new();
     if !matches!(status, 401 | 403) {
         response
@@ -52,26 +44,7 @@ pub(super) fn api_request(
             return Err(TransportError::Rejected);
         }
     }
-    Ok(ApiResponse {
-        status,
-        body,
-        retry_after,
-    })
-}
-
-/// Bound service-directed waits. Invalid hints leave the caller's normal backoff.
-fn retry_delay(value: &str) -> Option<Duration> {
-    let seconds = value.parse::<u64>().ok().or_else(|| {
-        time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc2822)
-            .ok()
-            .map(|deadline| {
-                deadline
-                    .unix_timestamp()
-                    .saturating_sub(super::now())
-                    .max(1) as u64
-            })
-    })?;
-    Some(Duration::from_secs(seconds.clamp(1, 300)))
+    Ok(ApiResponse { status, body })
 }
 
 /// Closed failure reasons for the capability check.
@@ -107,22 +80,9 @@ pub(super) struct Capabilities {
     source_formats: Vec<String>,
 }
 
-/// Validated service bounds and exact format names.
-pub(super) struct UploadCapabilities {
-    pub limits: Limits,
-    formats: BTreeSet<String>,
-}
-
-impl UploadCapabilities {
-    /// An advertised format must match a local exporter exactly.
-    pub(super) fn supports(&self, kind: SourceKind) -> bool {
-        self.formats.contains(kind.upload_names().1)
-    }
-}
-
 impl Capabilities {
-    /// Keep capture below the current service bound without clipping source.
-    pub(super) fn validate(self) -> Result<UploadCapabilities, Failure> {
+    /// Require a supported protocol and at least one format Desktop can send.
+    pub(super) fn validate(self) -> Result<(), Failure> {
         use antiburn_cloud_capture::{CHUNK_BYTES, MAX_EXPANDED_BYTES, METADATA_BYTES};
         let format_count = self.source_formats.len();
         let formats = self.source_formats.into_iter().collect::<BTreeSet<_>>();
@@ -144,33 +104,17 @@ impl Capabilities {
         {
             return Err(Failure::Unavailable);
         }
-        let capture_bytes = self.max_expanded_bytes.min(MAX_DESKTOP_CAPTURE_BYTES);
-        Ok(UploadCapabilities {
-            limits: Limits {
-                source_bytes: capture_bytes,
-                capture_bytes,
-                ..Limits::default()
-            },
-            formats,
-        })
+        Ok(())
     }
 }
 
-/// Keep the safe failure reason and any service-directed delay.
-#[derive(Debug)]
-pub(super) struct CapabilityFailure {
-    pub failure: Failure,
-    pub retry_after: Option<Duration>,
-}
-
 impl ApiResponse {
-    fn decode_capabilities(self) -> Result<Capabilities, CapabilityFailure> {
+    fn check_capabilities(self) -> Result<(), Failure> {
         let failure = match self.status {
             200 => {
-                return serde_json::from_slice(&self.body).map_err(|_| CapabilityFailure {
-                    failure: Failure::Rejected,
-                    retry_after: self.retry_after,
-                });
+                return serde_json::from_slice::<Capabilities>(&self.body)
+                    .map_err(|_| Failure::Rejected)?
+                    .validate();
             }
             401 => Failure::Unauthorized,
             403 => Failure::RouteDenied,
@@ -180,10 +124,7 @@ impl ApiResponse {
             500..=599 => Failure::Offline,
             _ => Failure::Rejected,
         };
-        Err(CapabilityFailure {
-            failure,
-            retry_after: self.retry_after,
-        })
+        Err(failure)
     }
 }
 
@@ -194,52 +135,13 @@ pub(super) fn capabilities(
     destination: (&str, Option<&str>),
     account_current: &dyn Fn() -> bool,
     current: &dyn Fn() -> bool,
-) -> Result<UploadCapabilities, CapabilityFailure> {
+) -> Result<(), Failure> {
     let origin = engine
         .with_engine(|engine| engine.resource_origin().map(str::to_owned))
         .ok()
         .flatten()
-        .ok_or(CapabilityFailure {
-            failure: Failure::Unavailable,
-            retry_after: None,
-        })?;
-    let response = engine
-        .capture_request(account, destination, &origin, (account_current, current))
-        .map_err(|error| CapabilityFailure {
-            failure: error.into(),
-            retry_after: None,
-        })?;
-    response
-        .decode_capabilities()?
-        .validate()
-        .map_err(|failure| CapabilityFailure {
-            failure,
-            retry_after: None,
-        })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::retry_delay;
-
-    #[test]
-    fn cloud_capability_retry_after_accepts_dates_and_bounds_delays() {
-        let future = (time::OffsetDateTime::now_utc() + time::Duration::seconds(120))
-            .format(&time::format_description::well_known::Rfc2822)
-            .unwrap();
-        for (value, range) in [
-            ("0", Some(1..=1)),
-            ("999999", Some(300..=300)),
-            (&future, Some(110..=120)),
-            ("Sun, 06 Nov 1994 08:49:37 GMT", Some(1..=1)),
-            ("not a delay", None),
-            ("-20", None),
-        ] {
-            let delay = retry_delay(value);
-            match range {
-                Some(range) => assert!(range.contains(&delay.unwrap().as_secs())),
-                None => assert!(delay.is_none()),
-            }
-        }
-    }
+        .ok_or(Failure::Unavailable)?;
+    engine
+        .capture_request(account, destination, &origin, (account_current, current))?
+        .check_capabilities()
 }

@@ -1,6 +1,5 @@
 use super::*;
 use crate::cloud::{http_tests, upload};
-use crate::store::cloud_capture::SourceKind;
 use antiburn_cloud_capture::{CHUNK_BYTES, MAX_EXPANDED_BYTES, METADATA_BYTES, TransportError};
 use serde_json::{Value, json};
 use std::{net::TcpListener, path::Path};
@@ -51,16 +50,7 @@ fn cloud_capabilities_get_sends_only_the_account_bearer() {
         std::thread::spawn(move || http_tests::serve_one(&listener, Some((200, body.to_string()))));
     let directory = tempfile::tempdir().unwrap();
     let mut engine = connected(directory.path(), &origin);
-    let caps =
-        upload::capabilities(&mut engine, ACCOUNT, (PERSONAL, None), &|| true, &|| true).unwrap();
-    assert_eq!(caps.limits.source_bytes, 256 * 1024 * 1024);
-    assert_eq!(caps.limits.capture_bytes, 256 * 1024 * 1024);
-    assert!(caps.supports(SourceKind::ClaudeJsonl));
-    assert!(caps.supports(SourceKind::OpenCodeSqliteV2));
-    assert!(!caps.supports(SourceKind::CodexJsonl));
-    assert!(!caps.supports(SourceKind::PiJsonl));
-    assert!(!caps.supports(SourceKind::CursorCliAgentJsonl));
-    assert!(!caps.supports(SourceKind::CursorIdeComposer));
+    upload::capabilities(&mut engine, ACCOUNT, (PERSONAL, None), &|| true, &|| true).unwrap();
     let request = worker.join().unwrap();
     assert_eq!(request.line, "GET /v1/captures/capabilities HTTP/1.1");
     assert_eq!(
@@ -75,27 +65,20 @@ fn cloud_capabilities_get_sends_only_the_account_bearer() {
 
 #[test]
 fn cloud_capabilities_validate_exact_formats_and_protocol_bounds() {
-    let extended = capability_body(
-        MAX_EXPANDED_BYTES,
-        &[
-            "CodexJsonl",
-            "future-format",
-            "PiJsonl",
-            "CursorCliAgentJsonl",
-            "CursorIdeComposer",
-        ],
-    );
-    let caps = serde_json::from_value::<upload::Capabilities>(extended)
-        .unwrap()
-        .validate()
-        .unwrap();
-    assert_eq!(caps.limits.capture_bytes, 1_000_000_000);
-    assert_eq!(caps.limits.source_bytes, caps.limits.capture_bytes);
-    assert!(caps.supports(SourceKind::CodexJsonl));
-    assert!(caps.supports(SourceKind::PiJsonl));
-    assert!(caps.supports(SourceKind::CursorCliAgentJsonl));
-    assert!(caps.supports(SourceKind::CursorIdeComposer));
-    assert!(!caps.supports(SourceKind::ClaudeJsonl));
+    for format in [
+        "ClaudeJsonl",
+        "OpenCodeSqliteV2",
+        "CodexJsonl",
+        "PiJsonl",
+        "CursorCliAgentJsonl",
+        "CursorIdeComposer",
+    ] {
+        let body = capability_body(MAX_EXPANDED_BYTES, &[format, "future-format"]);
+        serde_json::from_value::<upload::Capabilities>(body)
+            .unwrap()
+            .validate()
+            .unwrap();
+    }
 
     let valid = capability_body(MAX_EXPANDED_BYTES, &["ClaudeJsonl"]);
     for (field, invalid) in [
@@ -136,7 +119,7 @@ fn cloud_capabilities_keep_denial_separate_from_account_loss() {
         let mut engine = connected(directory.path(), &origin);
         let result =
             upload::capabilities(&mut engine, ACCOUNT, (PERSONAL, None), &|| true, &|| true);
-        assert!(matches!(result, Err(error) if error.failure == expected));
+        assert_eq!(result, Err(expected));
         assert_eq!(engine.session().is_none(), status == 401);
         assert!(engine.state.lock().unwrap().read().unwrap().phase == Phase::Active);
         worker.join().unwrap();
@@ -177,7 +160,7 @@ fn cloud_capabilities_require_current_team_membership() {
         &|| true,
         &|| true,
     );
-    assert!(matches!(stale, Err(error) if error.failure == upload::Failure::Unauthorized));
+    assert_eq!(stale, Err(upload::Failure::Unauthorized));
     assert!(
         upload::capabilities(
             &mut engine,
