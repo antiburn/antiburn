@@ -140,53 +140,60 @@ function SettingsCloud({ session }: { session: CloudSession }) {
   return <CloudAccount session={session} value={value} />
 }
 
-it("refreshes an expiring count while keeping the saved folder selectable", async () => {
-  const { port, folderSync } = fixture()
-  vi.useFakeTimers()
-  try {
-    const initial = await folderSync.read(binding)
-    const counted = {
-      ...initial,
-      sequence: 2,
-      inputs: {
-        ...initial.inputs,
-        folders: [
-          {
-            ...emptyFolder,
-            sessionCount: {
-              status: "lower-bound",
-              exact: 1,
-              subtree: 1,
-              expiresAtEpoch: Math.floor(Date.now() / 1000) + 2,
-            } as const,
-          },
-        ],
-      },
-      saved: {
-        roots: [{ folderId: emptyFolder.id, workspaceId: "synthetic-personal" }],
-        reviewedIds: [emptyFolder.id],
-      },
+it.each(["succeeds", "fails"])(
+  "keeps the saved folder selectable when an expiry refresh %s",
+  async (outcome) => {
+    const { port, folderSync } = fixture()
+    vi.useFakeTimers()
+    try {
+      const initial = await folderSync.read(binding)
+      const counted = {
+        ...initial,
+        sequence: 2,
+        inputs: {
+          ...initial.inputs,
+          folders: [
+            {
+              ...emptyFolder,
+              sessionCount: {
+                status: "lower-bound",
+                exact: 1,
+                subtree: 1,
+                expiresAtEpoch: Math.floor(Date.now() / 1000) + 2,
+              } as const,
+            },
+          ],
+        },
+        saved: {
+          roots: [{ folderId: emptyFolder.id, workspaceId: "synthetic-personal" }],
+          reviewedIds: [emptyFolder.id],
+        },
+      }
+      folderSync.read.mockResolvedValueOnce(counted)
+      if (outcome === "fails") folderSync.read.mockRejectedValue(new Error("read failed"))
+      else {
+        folderSync.read.mockResolvedValue({
+          ...counted,
+          sequence: 3,
+          inputs: { ...counted.inputs, folders: [emptyFolder] },
+        })
+      }
+      const view = render(
+        <SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />,
+      )
+      await act(async () => {})
+      expect(screen.getByText("At least 1 session")).toBeVisible()
+      await act(async () => vi.advanceTimersByTimeAsync(2000))
+      expect(screen.queryByText("At least 1 session")).toBeNull()
+      expect(
+        screen.getByRole("button", { name: "Workspace for Empty folder, Personal" }),
+      ).toBeEnabled()
+      view.unmount()
+    } finally {
+      vi.useRealTimers()
     }
-    folderSync.read.mockResolvedValueOnce(counted).mockResolvedValue({
-      ...counted,
-      sequence: 3,
-      inputs: { ...counted.inputs, folders: [emptyFolder] },
-    })
-    const view = render(
-      <SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />,
-    )
-    await act(async () => {})
-    expect(screen.getByText("At least 1 session")).toBeVisible()
-    await act(async () => vi.advanceTimersByTimeAsync(2000))
-    expect(screen.queryByText("At least 1 session")).toBeNull()
-    expect(
-      screen.getByRole("button", { name: "Workspace for Empty folder, Personal" }),
-    ).toBeEnabled()
-    view.unmount()
-  } finally {
-    vi.useRealTimers()
-  }
-})
+  },
+)
 
 it("keeps an onboarding draft through Back and save failure, then completes after one durable Start", async () => {
   const { port, folderSync } = fixture()

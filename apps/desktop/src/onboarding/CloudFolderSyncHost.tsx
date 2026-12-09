@@ -106,11 +106,12 @@ class FolderSyncReader {
           return
         }
         const now = Date.now() / 1000
-        const folders = snapshot.inputs.folders.map((folder) =>
-          (folder.sessionCount?.expiresAtEpoch ?? Infinity) <= now
-            ? { ...folder, sessionCount: undefined }
-            : folder,
-        )
+        const folders = snapshot.inputs.folders.map((folder) => {
+          if ((folder.sessionCount?.expiresAtEpoch ?? Infinity) > now) return folder
+          const expired = { ...folder }
+          delete expired.sessionCount
+          return expired
+        })
         this.publish({
           ...this.value,
           snapshot: { ...snapshot, inputs: { ...snapshot.inputs, folders } },
