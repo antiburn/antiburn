@@ -1,0 +1,90 @@
+use super::*;
+
+fn fixture() -> (tempfile::TempDir, AccessPolicy) {
+    let temp = tempfile::tempdir().unwrap();
+    let home = Some(temp.path().canonicalize().unwrap());
+    let access = AccessPolicy {
+        home,
+        granted_dirs: Default::default(),
+    };
+    (temp, access)
+}
+
+#[test]
+fn one_visit_pages_resume_a_directory_without_reopening_at_its_first_entry() {
+    let (_temp, policy) = fixture();
+    let home = policy.home.as_ref().unwrap();
+    let work = home.join("dev");
+    let paths: BTreeSet<_> = (0..20)
+        .map(|index| {
+            let dir = work.join(format!("project-{index}"));
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        })
+        .collect();
+    let mut walk = Walk::new(
+        FolderRoots {
+            home: Some(home.clone()),
+            ..FolderRoots::default()
+        },
+        [],
+        [],
+    );
+    let no_time = walk.advance(&policy, 4, Duration::ZERO);
+    assert_eq!(no_time.status, CatalogStatus::More);
+    assert!(no_time.folders.is_empty());
+    assert_eq!(walk.visits, 0);
+
+    let mut visited = BTreeSet::new();
+    let mut status = CatalogStatus::More;
+    for _ in 0..64 {
+        let page = walk.advance(&policy, 1, Duration::from_secs(1));
+        assert!(walk.directories.len() <= MAX_DEPTH);
+        for row in page.folders {
+            assert!(visited.insert(row.path));
+        }
+        status = page.status;
+        if status != CatalogStatus::More {
+            break;
+        }
+    }
+    assert_eq!(status, CatalogStatus::Complete);
+    assert!(visited.remove(&work));
+    assert_eq!(visited, paths);
+}
+
+#[test]
+fn later_pages_return_a_changed_child_with_its_new_parent() {
+    let (_temp, policy) = fixture();
+    let parent = policy.home.as_ref().unwrap().join("app");
+    let child = parent.join("src/project");
+    fs::create_dir_all(&child).unwrap();
+    let mut walk = Walk::new(FolderRoots::default(), [child.clone(), parent.clone()], []);
+    let first = walk.advance(&policy, 1, Duration::from_secs(1));
+    assert_eq!(first.folders[0].path, child);
+    assert_eq!(first.folders[0].parent_id, None);
+    let second = walk.advance(&policy, 1, Duration::from_secs(1));
+    assert_eq!(second.folders[0].path, parent);
+    assert_eq!(second.folders[1].id, first.folders[0].id);
+    assert_eq!(
+        second.folders[1].parent_id,
+        Some(second.folders[0].id.clone())
+    );
+}
+
+#[test]
+fn exhausted_visit_limit_releases_directory_handles_and_stays_limited() {
+    let (_temp, policy) = fixture();
+    let home = policy.home.as_ref().unwrap();
+    let mut walk = Walk::new(FolderRoots::default(), [home.clone()], []);
+    walk.advance(&policy, 2, Duration::from_secs(1));
+    assert_eq!(walk.directories.len(), 1);
+    walk.visits = MAX_VISITS;
+    let limited = walk.advance(&policy, 1, Duration::from_secs(1));
+    assert_eq!(limited.status, CatalogStatus::Limited);
+    assert!(walk.directories.is_empty());
+    assert_eq!(
+        walk.advance(&policy, 1, Duration::from_secs(1)).status,
+        CatalogStatus::Limited
+    );
+}

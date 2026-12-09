@@ -10,6 +10,7 @@ mod capture;
 mod device_broker;
 mod engine;
 mod file_sources;
+pub mod folder_catalog;
 #[cfg(test)]
 #[cfg(debug_assertions)]
 mod http_tests;
