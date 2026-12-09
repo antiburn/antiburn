@@ -5,13 +5,17 @@ use super::super::{
     engine::SharedEngine,
     folder_catalog::{verify_delivery_folders, verify_delivery_live_origins},
 };
+use super::source_scan::matching_store;
 use antiburn_cloud_capture::{CaptureSourceKind, TransportError};
 use antiburn_cloud_sync::{
     policy::{PolicyOwner, PolicyStore},
-    queue::Delivery,
+    queue::{Delivery, LiveOriginProof, Queue},
     transport::{Authority, Operation, RequestAuthorization, RequestFence},
 };
-use std::{path::Path, sync::atomic::Ordering};
+use std::{
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+};
 use tauri::{AppHandle, Manager};
 
 /// Only the Desktop shell can open the device credentials. The worker asks
@@ -21,6 +25,8 @@ pub(super) struct DesktopAuthority(pub(super) AppHandle);
 struct AccountRequestFence {
     app: AppHandle,
     generation: u64,
+    verified_policy: Option<(PolicyOwner, i64)>,
+    admitted: AtomicBool,
 }
 
 impl RequestFence for AccountRequestFence {
@@ -33,6 +39,22 @@ impl RequestFence for AccountRequestFence {
         if controller.account_generation.load(Ordering::Acquire) != self.generation {
             return Err(TransportError::Unauthorized);
         }
+        // The first poll runs under the queue writer lock. A change to the
+        // policy cannot substitute a different route after the host checks it.
+        if !self.admitted.load(Ordering::Relaxed)
+            && let Some((owner, revision)) = &self.verified_policy
+        {
+            let store = self.app.state::<crate::store::Store>();
+            let mut connection = store.lock();
+            let tx = connection
+                .transaction()
+                .map_err(|_| TransportError::Offline)?;
+            if PolicyStore::revision(&tx, owner).map_err(|_| TransportError::Offline)? != *revision
+            {
+                return Err(TransportError::Backpressure);
+            }
+        }
+        self.admitted.store(true, Ordering::Relaxed);
         start();
         Ok(())
     }
@@ -41,7 +63,7 @@ impl RequestFence for AccountRequestFence {
 #[async_trait::async_trait]
 impl Authority for DesktopAuthority {
     fn check_source(&self, delivery: &Delivery) -> Result<(), TransportError> {
-        if !upload_allowed(&self.0, delivery)? || !source_allowed(&self.0, delivery)? {
+        if !upload_allowed(&self.0, delivery)? || current_source(&self.0, delivery)?.is_none() {
             return Err(TransportError::Unauthorized);
         }
         Ok(())
@@ -56,6 +78,8 @@ impl Authority for DesktopAuthority {
             operation,
             Operation::ReconcileReserve | Operation::ReconcileStatus | Operation::Cancel
         );
+        // A saved plan can return its receipt even after local access is lost.
+        let needs_source = !reconcile && operation != Operation::Status;
         let app = self.0.clone();
         let selected = delivery.clone();
         let generation = app
@@ -63,37 +87,70 @@ impl Authority for DesktopAuthority {
             .account_generation
             .load(Ordering::Acquire);
         let read = app.state::<Controller>().reads.clone();
-        let fence = AccountRequestFence {
-            app: app.clone(),
-            generation,
-        };
-        let bearer = read
-            .run(move || {
-                let delivery = selected;
-                let controller = app.state::<Controller>();
-                let current = || {
-                    controller.account_generation.load(Ordering::Acquire) == generation
-                        && (reconcile || upload_allowed(&app, &delivery).unwrap_or(false))
-                };
-                let mut engine = SharedEngine::new(&controller.engine, generation);
-                let bearer = match engine.capture_token(&delivery, &current) {
-                    Ok(bearer) => bearer,
-                    Err(error) => return Ok(Err(error)),
-                };
-                if !reconcile {
-                    match source_allowed(&app, &delivery) {
-                        Ok(true) => {}
-                        Ok(false) => return Ok(Err(TransportError::Unauthorized)),
+        let (bearer, proofs) = read
+            .run({
+                let app = app.clone();
+                move || {
+                    let delivery = selected;
+                    let controller = app.state::<Controller>();
+                    let current = || {
+                        controller.account_generation.load(Ordering::Acquire) == generation
+                            && (reconcile || upload_allowed(&app, &delivery).unwrap_or(false))
+                    };
+                    let mut engine = SharedEngine::new(&controller.engine, generation);
+                    let bearer = match engine.capture_token(&delivery, &current) {
+                        Ok(bearer) => bearer,
                         Err(error) => return Ok(Err(error)),
+                    };
+                    if !needs_source {
+                        return Ok(Ok((bearer, None)));
                     }
+                    Ok(current_source(&app, &delivery)
+                        .and_then(|proofs| proofs.ok_or(TransportError::Unauthorized))
+                        .map(|proofs| (bearer, Some(proofs))))
                 }
-                Ok(Ok(bearer))
             })
             .await
             .map_err(|_| TransportError::Offline)??;
-        if !reconcile && !verify_delivery_live_origins(delivery).await {
-            return Err(TransportError::Unauthorized);
-        }
+        let verified_policy = if let Some(proofs) = proofs {
+            let mut origins = Vec::new();
+            let mut route = delivery.clone();
+            for proof in proofs.live_origins {
+                route.live_origins = vec![proof.clone()];
+                if verify_delivery_live_origins(&route).await {
+                    origins.push(proof);
+                }
+            }
+            let app = app.clone();
+            let delivery = delivery.clone();
+            Some(
+                read.run(move || {
+                    let owner = owner(&delivery);
+                    if matching_store(&owner, &delivery.locator).is_none() {
+                        return Ok(None);
+                    }
+                    let store = app.state::<crate::store::Store>();
+                    let mut connection = store.lock();
+                    let tx = connection
+                        .transaction()
+                        .map_err(|_| "Could not check Cloud policy.")?;
+                    let revision = Queue::verified_routes_in(&tx, &delivery, proofs.cwd, &origins)
+                        .map_err(|_| "Could not check Cloud policy.")?;
+                    Ok(revision.map(|revision| (owner, revision)))
+                })
+                .await
+                .map_err(|_| TransportError::Offline)?
+                .ok_or(TransportError::Unauthorized)?,
+            )
+        } else {
+            None
+        };
+        let fence = AccountRequestFence {
+            app,
+            generation,
+            verified_policy,
+            admitted: AtomicBool::new(false),
+        };
         Ok(RequestAuthorization::new(bearer, fence))
     }
 
@@ -115,12 +172,16 @@ impl Authority for DesktopAuthority {
     }
 }
 
-fn upload_allowed(app: &AppHandle, delivery: &Delivery) -> Result<bool, TransportError> {
-    let owner = PolicyOwner {
+fn owner(delivery: &Delivery) -> PolicyOwner {
+    PolicyOwner {
         resource: delivery.service.resource.clone(),
         issuer: delivery.service.issuer.clone(),
         account_id: delivery.identity.account_id.clone(),
-    };
+    }
+}
+
+fn upload_allowed(app: &AppHandle, delivery: &Delivery) -> Result<bool, TransportError> {
+    let owner = owner(delivery);
     let store = app.state::<crate::store::Store>();
     let mut connection = store.lock();
     let transaction = connection
@@ -141,7 +202,15 @@ fn upload_allowed(app: &AppHandle, delivery: &Delivery) -> Result<bool, Transpor
     }))
 }
 
-fn source_allowed(app: &AppHandle, delivery: &Delivery) -> Result<bool, TransportError> {
+struct SourceProofs {
+    cwd: bool,
+    live_origins: Vec<LiveOriginProof>,
+}
+
+fn current_source(
+    app: &AppHandle,
+    delivery: &Delivery,
+) -> Result<Option<SourceProofs>, TransportError> {
     use antiburn_local::discovery::{
         agents::codex::{CodexState, CodexThreadState, codex_thread_state_for_root},
         source_path_access,
@@ -151,38 +220,58 @@ fn source_allowed(app: &AppHandle, delivery: &Delivery) -> Result<bool, Transpor
     let local = store
         .repository_policy_snapshot()
         .map_err(|_| TransportError::Offline)?;
-    if !source_path_access(path).is_allowed()
-        || local.ignored_paths.iter().any(|ignored| {
+    let is_ignored = |path: &Path| {
+        local
+            .ignored_paths
+            .iter()
+            .any(|ignored| path.starts_with(Path::new(ignored)))
+    };
+    if !source_path_access(path).is_allowed() || is_ignored(path) {
+        return Ok(None);
+    }
+    let check_folders = |delivery: &Delivery| {
+        !local.ignored_paths.iter().any(|ignored| {
             let ignored = Path::new(ignored);
-            path.starts_with(ignored)
-                || delivery
-                    .folder_proofs
-                    .iter()
-                    .any(|folder| folder.path.starts_with(ignored))
+            delivery
+                .folder_proofs
+                .iter()
+                .any(|folder| folder.path.starts_with(ignored))
                 || delivery
                     .pi_origin_cwd
                     .as_ref()
                     .is_some_and(|cwd| cwd.starts_with(ignored))
-        })
-        || !verify_delivery_folders(delivery, &local.granted_dirs)
-    {
-        return Ok(false);
-    }
-    if delivery.locator.format != CaptureSourceKind::CodexJsonl {
-        return Ok(true);
-    }
-    let Some(root) = path
-        .ancestors()
-        .skip(1)
-        .find(|folder| folder.ends_with("sessions"))
-    else {
-        return Ok(false);
+        }) && verify_delivery_folders(delivery, &local.granted_dirs)
     };
-    let thread = codex_thread_state_for_root(root, &delivery.locator.native_session_id)
+    let cwd = check_folders(delivery);
+    let live_origins: Vec<_> = delivery
+        .live_origins
+        .iter()
+        .filter(|origin| {
+            let mut path_proof = delivery.clone();
+            path_proof.approved_folders = vec![origin.cwd.clone()];
+            path_proof.folder_proofs.retain(|folder| {
+                origin.cwd.starts_with(&folder.path)
+                    && folder.path.starts_with(&origin.checkout.path)
+            });
+            check_folders(&path_proof)
+        })
+        .cloned()
+        .collect();
+    if !cwd && live_origins.is_empty() {
+        return Ok(None);
+    }
+    let Some(root) = matching_store(&owner(delivery), &delivery.locator) else {
+        return Ok(None);
+    };
+    let proofs = SourceProofs { cwd, live_origins };
+    if delivery.locator.format != CaptureSourceKind::CodexJsonl {
+        return Ok(Some(proofs));
+    }
+    let thread = codex_thread_state_for_root(&root, &delivery.locator.native_session_id)
         .map_err(|_| TransportError::Offline)?;
     let scope = &delivery.locator.source_scope_id;
     let db = store.lock();
-    match thread {
+    let included = match thread {
         CodexState::Missing => {
             let known: bool = db
                 .query_row(
@@ -191,7 +280,7 @@ fn source_allowed(app: &AppHandle, delivery: &Delivery) -> Result<bool, Transpor
                     |row| row.get(0),
                 )
                 .map_err(|_| TransportError::Offline)?;
-            Ok(!known)
+            !known
         }
         CodexState::Present(thread) => {
             db.execute(
@@ -200,7 +289,8 @@ fn source_allowed(app: &AppHandle, delivery: &Delivery) -> Result<bool, Transpor
             )
             .map_err(|_| TransportError::Offline)?;
             let thread = thread.map_err(|_| TransportError::Offline)?;
-            Ok(thread != CodexThreadState::Excluded)
+            thread != CodexThreadState::Excluded
         }
-    }
+    };
+    Ok(included.then_some(proofs))
 }

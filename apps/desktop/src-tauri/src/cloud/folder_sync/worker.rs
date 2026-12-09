@@ -182,16 +182,9 @@ async fn scan(app: &AppHandle, queue: &Queue, account: &Access) -> Result<(), St
     let inventory = source_scan::inventory(app, account, reads).await;
     match inventory {
         Ok(inventory) => {
-            coverage = inventory.coverage.clone();
-            for scope in scopes {
-                if source_scan::scan_root(app, queue, account, &saved, &policy, &inventory, scope)
-                    .await
-                    .is_err()
-                {
-                    coverage.gaps.insert(CoverageGap::SourceAccess);
-                }
-                let _ = app.emit(super::EVENT_CHANGED, ());
-            }
+            coverage =
+                source_scan::scan_roots(app, queue, account, &saved, &policy, &inventory, scopes)
+                    .await;
         }
         Err(_) => {
             coverage.discovering = false;

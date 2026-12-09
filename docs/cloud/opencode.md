@@ -26,8 +26,10 @@ an error, not a complete-looking partial list.
 
 Native keys contain `opencode`, the database filename, and the exact session ID.
 Filename and ID components use unpadded URL-safe base64 to prevent ambiguous path
-separators. The host adds its stable account and authorized-root scope. The
-database file's inode is an admission fence, not a logical session key.
+separators. Desktop adds an account and store scope that binds the authorized
+database path to its file identity and birth time. Ordinary WAL writes keep the
+same scope. A replacement database or a saved path-only scope needs new review.
+Desktop keeps existing capture records and receipts.
 
 Discovery and capture are synchronous blocking operations. Hosts must run them
 on bounded blocking workers, not UI or async runtime threads. A saved desktop-host

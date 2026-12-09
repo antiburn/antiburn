@@ -164,15 +164,16 @@ async fn scan_sources(
                     .unwrap();
                 let read = sources::read_source(source, &limits, &|| true).unwrap();
                 let observation = observe::make_observation(
-                    read,
+                    (read, READ_AT),
                     &saved,
                     &policy,
                     limits.clone(),
                     &reads,
                     fence,
-                    READ_AT,
+                    queue,
                 )
-                .await;
+                .await
+                .unwrap();
                 if observation
                     .capture_folders
                     .iter()

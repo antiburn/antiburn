@@ -9,30 +9,31 @@ use crate::{
     cloud::{Controller, work::BlockingWork},
     store::{
         Store,
-        cloud_capture::{RootScope, SourceSelection},
+        cloud_capture::{RootScope, SourceKind, SourceSelection},
     },
 };
-use antiburn_cloud_capture::{Error, Limits};
+use antiburn_cloud_capture::{Error, Limits, SourceLocator};
 use antiburn_cloud_sync::{
     policy::{Coverage, CoverageGap, PolicyOwner, PolicySnapshot},
-    queue::{Queue, SourcePage},
+    queue::{Queue, SourceCursor, SourcePage},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
-    path::Path,
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 const INVENTORY_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_ROOTS: usize = 512;
 const PAGE_SOURCES: usize = 8;
+const ACTIVE_TREE_SCANS: usize = 8;
 
-/// Root IDs match the account and the provider's exact native store path.
-/// Folder access grants do not change them. Exclusions use the saved local paths.
+/// Root IDs bind the account to the provider's exact native store identity.
+/// Exclusions use the saved local paths.
 pub(super) struct Inventory {
     pub(super) roots: BTreeMap<String, RootScope>,
     pub(super) coverage: Coverage,
@@ -109,54 +110,143 @@ pub(super) async fn inventory(
     .map_err(|_| "Could not finish listing the session stores.".to_owned())?
 }
 
-/// Observe all pages for one scope. A committed page advances the exact cursor.
-/// A busy reader leaves that cursor unchanged for the next turn.
-pub(super) async fn scan_root(
+/// Rotate one page at a time across approved stores. Tree scans hold directory
+/// handles between pages, so admit only a fixed number of them at a time.
+pub(super) async fn scan_roots(
     app: &AppHandle,
     queue: &Queue,
     account: &Access,
     saved: &SavedEditor,
     policy: &PolicySnapshot,
     inventory: &Inventory,
-    scope: &str,
-) -> Result<(), String> {
-    let controller = app.state::<Controller>();
-    let reads = &controller.sync_work;
-    let root = inventory
-        .roots
-        .get(scope)
-        .ok_or("The session store is unavailable.")?;
-    let mut scan =
-        ProviderScan::new(root.clone()).map_err(|_| "Could not open the session store.")?;
-    let mut checkpoint = queue
-        .load_source_cursor(&account.owner, scope)
-        .await
-        .map_err(|_| "Could not read Cloud discovery progress.")?;
-    let mut gaps = if checkpoint.cursor.is_some() {
-        checkpoint.coverage.gaps.clone()
-    } else {
-        BTreeSet::new()
-    };
-    let limits = Limits {
-        discovery_sessions: PAGE_SOURCES,
-        ..Limits::default()
-    };
-    while current_account(app, account.generation) {
+    scopes: BTreeSet<&str>,
+) -> Coverage {
+    let mut coverage = inventory.coverage.clone();
+    let mut pending_trees = VecDeque::new();
+    let mut ready = VecDeque::new();
+    for scope in scopes {
+        match inventory.roots.get(scope) {
+            Some(root) if root.source_kind.is_codex_or_pi() => pending_trees.push_back(root),
+            Some(root) => ready.push_back((root, None)),
+            None => {
+                coverage.gaps.insert(CoverageGap::SourceAccess);
+            }
+        }
+    }
+    ready.extend(
+        (0..ACTIVE_TREE_SCANS)
+            .filter_map(|_| pending_trees.pop_front())
+            .map(|root| (root, None)),
+    );
+    while let Some((root, state)) = ready.pop_front() {
+        let current = current_account(app, account.generation)
+            && queue
+                .source_scan_is_current(&account.owner, policy.revision)
+                .await
+                .unwrap_or(false);
+        if !current {
+            break;
+        }
+        let scan = match state {
+            Some(state) => Ok(state),
+            None => RootScan::load(queue, &account.owner, root).await,
+        };
+        let turn = match scan {
+            Ok(scan) => {
+                scan.page(app, queue, account, saved, policy, inventory)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        match turn {
+            Ok(Some(scan)) => ready.push_back((root, Some(scan))),
+            _ => {
+                if turn.is_err() {
+                    coverage.gaps.insert(CoverageGap::SourceAccess);
+                }
+                if root.source_kind.is_codex_or_pi()
+                    && let Some(root) = pending_trees.pop_front()
+                {
+                    ready.push_back((root, None));
+                }
+            }
+        }
+        let _ = app.emit(super::EVENT_CHANGED, ());
+    }
+    coverage
+}
+
+struct RootScan<'a> {
+    root: &'a RootScope,
+    scan: ProviderScan,
+    checkpoint: SourceCursor,
+}
+
+impl<'a> RootScan<'a> {
+    async fn load(queue: &Queue, owner: &PolicyOwner, root: &'a RootScope) -> Result<Self, String> {
+        let scan =
+            ProviderScan::new(root.clone()).map_err(|_| "Could not open the session store.")?;
+        let checkpoint = queue
+            .load_source_cursor(owner, &root.source_scope_id)
+            .await
+            .map_err(|_| "Could not read Cloud discovery progress.")?;
+        Ok(Self {
+            root,
+            scan,
+            checkpoint,
+        })
+    }
+
+    /// A busy source leaves the cursor on this page until the next pass.
+    async fn page(
+        self,
+        app: &AppHandle,
+        queue: &Queue,
+        account: &Access,
+        saved: &SavedEditor,
+        policy: &PolicySnapshot,
+        inventory: &Inventory,
+    ) -> Result<Option<Self>, String> {
+        let reads = &app.state::<Controller>().sync_work;
+        let Self {
+            root,
+            mut scan,
+            checkpoint,
+        } = self;
+        let mut gaps = if checkpoint.coverage.discovering {
+            checkpoint.coverage.gaps.clone()
+        } else {
+            BTreeSet::new()
+        };
+        let limits = Limits {
+            discovery_sessions: PAGE_SOURCES,
+            ..Limits::default()
+        };
         let worker_app = app.clone();
         let generation = account.generation;
+        let owner = account.owner.clone();
+        let scan_root = root.clone();
         let cursor = checkpoint.cursor.clone();
         let ignored = Arc::clone(&inventory.ignored);
         let page_limits = limits.clone();
         let (next_scan, page) = reads
             .run(move || {
+                let current = || current_account(&worker_app, generation);
+                let check_store = || {
+                    scope_at(&owner, scan_root.source_kind, Path::new(&scan_root.path))
+                        .is_ok_and(|scope| scope == scan_root.source_scope_id)
+                };
+                if !current() || !check_store() {
+                    return Err("The session store changed.".into());
+                }
                 let page = scan
-                    .read_page(
-                        cursor.as_deref(),
-                        &page_limits,
-                        &|| current_account(&worker_app, generation),
-                        &|locator, _| is_ignored(&locator.location, &ignored),
-                    )
+                    .read_page(cursor.as_deref(), &page_limits, &current, &|locator, _| {
+                        is_ignored(&locator.location, &ignored)
+                    })
                     .map_err(|_| "Could not check the next session page.")?;
+                if !current() || !check_store() {
+                    return Err("The session store changed.".into());
+                }
                 Ok((scan, page))
             })
             .await?;
@@ -179,7 +269,7 @@ pub(super) async fn scan_root(
         let page = SourcePage {
             owner: account.owner.clone(),
             revision: policy.revision,
-            root: scope.to_owned(),
+            root: root.source_scope_id.clone(),
             expected_sequence: checkpoint.sequence,
             next_cursor: if defer {
                 checkpoint.cursor.clone()
@@ -188,7 +278,7 @@ pub(super) async fn scan_root(
             },
             coverage: Coverage {
                 discovering: !complete,
-                gaps: gaps.clone(),
+                gaps,
             },
             observations,
         };
@@ -196,12 +286,12 @@ pub(super) async fn scan_root(
             .submit_source_page(page)
             .await
             .map_err(|_| "Could not save Cloud discovery progress.")?;
-        checkpoint = result.cursor;
-        if complete || defer {
-            return Ok(());
-        }
+        Ok((!complete && !defer).then_some(Self {
+            root,
+            scan,
+            checkpoint: result.cursor,
+        }))
     }
-    Err("Cloud account changed.".into())
 }
 
 fn current_account(app: &AppHandle, generation: u64) -> bool {
@@ -218,9 +308,85 @@ fn is_ignored(path: &Path, ignored: &HashSet<String>) -> bool {
 }
 
 fn scope_id(owner: &PolicyOwner, source: &SourceSelection) -> Result<String, Error> {
-    let input = serde_json::to_vec(&(owner, source)).map_err(|_| Error::InvalidIdentity)?;
+    scope_at(owner, source.source_kind, Path::new(&source.path))
+}
+
+/// Find the original store behind a saved locator. File locators contain the
+/// transcript path, so identify their granted ancestor by its exact scope ID.
+/// A path-only scope cannot prove continuity after an upgrade.
+pub(super) fn matching_store(owner: &PolicyOwner, locator: &SourceLocator) -> Option<PathBuf> {
+    const SCOPE_PREFIX: &str = "source-v2-";
+    if !locator.source_scope_id.starts_with(SCOPE_PREFIX) {
+        return None;
+    }
+    let kind = SourceKind::from(locator.format);
+    let matches = |path| scope_at(owner, kind, path).is_ok_and(|id| id == locator.source_scope_id);
+    if kind.is_codex_or_pi() {
+        locator
+            .location
+            .ancestors()
+            .skip(1)
+            .take(64)
+            .find(|path| matches(path))
+            .map(Path::to_owned)
+    } else {
+        matches(&locator.location).then(|| locator.location.clone())
+    }
+}
+
+#[cfg(unix)]
+fn scope_at(owner: &PolicyOwner, kind: SourceKind, path: &Path) -> Result<String, Error> {
+    use std::os::unix::fs::MetadataExt;
+
+    fn identity(path: &Path, directory: bool) -> Result<(u64, u64, std::time::SystemTime), Error> {
+        if !antiburn_local::discovery::source_path_access(path).is_allowed()
+            || path.ancestors().skip(1).any(|parent| {
+                !parent
+                    .symlink_metadata()
+                    .is_ok_and(|metadata| metadata.is_dir())
+            })
+        {
+            return Err(Error::InvalidSource);
+        }
+        let metadata = path.symlink_metadata()?;
+        if (directory && !metadata.is_dir())
+            || (!directory && (!metadata.is_file() || metadata.nlink() != 1))
+        {
+            return Err(Error::InvalidSource);
+        }
+        // Birth time rejects inode reuse without changing on normal store writes.
+        Ok((metadata.dev(), metadata.ino(), metadata.created()?))
+    }
+
+    let mut identities = vec![identity(path, kind != SourceKind::OpenCodeSqliteV2)?];
+    match kind {
+        SourceKind::CursorIdeComposer => {
+            let user = path
+                .parent()
+                .and_then(Path::parent)
+                .ok_or(Error::InvalidSource)?;
+            identities.push(identity(&path.join("state.vscdb"), false)?);
+            identities.push(identity(&user.join("globalStorage/state.vscdb"), false)?);
+        }
+        SourceKind::CursorCliAgentJsonl => {
+            let cursor = path.ancestors().nth(3).ok_or(Error::InvalidSource)?;
+            identities.push(identity(&cursor.join("chats"), true)?);
+        }
+        _ => {}
+    }
+    let input =
+        serde_json::to_vec(&(owner, kind, path, identities)).map_err(|_| Error::InvalidIdentity)?;
     Ok(format!(
-        "source-v1-{}",
+        "source-v2-{}",
         URL_SAFE_NO_PAD.encode(Sha256::digest(input))
     ))
 }
+
+#[cfg(not(unix))]
+fn scope_at(_owner: &PolicyOwner, _kind: SourceKind, _path: &Path) -> Result<String, Error> {
+    Err(Error::UnsupportedPlatform)
+}
+
+#[cfg(all(test, unix))]
+#[path = "tests/source_scan_integration_tests.rs"]
+mod tests;
