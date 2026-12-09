@@ -1,5 +1,7 @@
 //! Capture independently authorized Cursor composer rows and CLI transcripts.
 
+#[path = "activity/cursor.rs"]
+mod activity;
 mod cli;
 mod headers;
 mod ide;

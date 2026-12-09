@@ -258,11 +258,15 @@ impl Schema {
         self.columns.contains_key(name)
     }
 
+    /// Test for columns that are optional in the capture contract.
+    pub(super) fn has_columns(&self, table: &str, fields: &[&str]) -> bool {
+        self.columns
+            .get(table)
+            .is_some_and(|columns| fields.iter().all(|field| columns.contains(*field)))
+    }
+
     fn require(&self, table: &str, fields: &[&str]) -> Result<()> {
-        if !fields
-            .iter()
-            .all(|field| self.columns[table].contains(*field))
-        {
+        if !self.has_columns(table, fields) {
             return Err(Error::UnsupportedSource);
         }
         Ok(())

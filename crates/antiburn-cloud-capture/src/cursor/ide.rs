@@ -1,5 +1,8 @@
 //! Cursor IDE workspace membership and exact global composer rows.
 
+#[path = "../activity/cursor_ide.rs"]
+mod activity;
+
 use super::headers::{HeaderLog, MAX_BUBBLES};
 use super::sqlite::{
     PROOF_BYTES, WorkspaceProof, composer_index, exact_row, indexed_workspace, proof_bytes, rowid,
@@ -486,7 +489,27 @@ impl IdeSource {
         if !identity.has_inline_headers_only && !identity.has_chunked_headers {
             return Err(Error::UnsupportedSource);
         }
-        let bytes = proof_bytes(&global, "cursorDiskKV", locator, row, limits.source_bytes)?;
+        let (rows, _) = self.conversation_rows(&global, locator, row, limits, deadline)?;
+        let mut writer = SqliteNativeWriter::new(&global, emit, limits.source_bytes, deadline)?;
+        writer.begin_table("cursorDiskKV", &["key"], &[])?;
+        for row in rows {
+            writer.write_row(row)?;
+        }
+        writer.finish()?;
+        self.verify_workspace(workspace, &global, &identity, &evidence, limits, deadline)
+    }
+
+    /// Resolve the exact composer, header chunks and bubbles in capture order.
+    /// The returned index separates header rows from bubble rows.
+    fn conversation_rows(
+        &self,
+        global: &Connection,
+        locator: &str,
+        row: i64,
+        limits: &Limits,
+        deadline: Instant,
+    ) -> Result<(Vec<i64>, usize)> {
+        let bytes = proof_bytes(global, "cursorDiskKV", locator, row, limits.source_bytes)?;
         let composer: Composer<'_> =
             serde_json::from_slice(&bytes).map_err(|_| Error::UnsupportedSource)?;
         if !empty_container(composer.conversation, true)
@@ -498,8 +521,8 @@ impl IdeSource {
             return Err(Error::Limit);
         }
         let mut rows = vec![row];
-        if let Some(log) = composer.header_log {
-            log.select_rows(&global, locator, &self.id, limits, deadline, &mut rows)?;
+        let bubbles_start = if let Some(log) = composer.header_log {
+            log.select_rows(global, locator, &self.id, limits, deadline, &mut rows)?
         } else {
             let mut seen = BTreeSet::new();
             for bubble in composer.full_conversation_headers_only {
@@ -508,23 +531,31 @@ impl IdeSource {
                     return Err(Error::UnsupportedSource);
                 }
                 let key = format!("bubbleId:{}:{}", self.id, bubble.bubble_id);
-                rows.push(exact_row(&global, "cursorDiskKV", locator, &key)?);
+                rows.push(exact_row(global, "cursorDiskKV", locator, &key)?);
             }
-        }
-        let mut writer = SqliteNativeWriter::new(&global, emit, limits.source_bytes, deadline)?;
-        writer.begin_table("cursorDiskKV", &["key"], &[])?;
-        for row in rows {
-            writer.write_row(row)?;
-        }
-        writer.finish()?;
+            1
+        };
+        Ok((rows, bubbles_start))
+    }
+
+    /// Recheck the paired workspace after using the selected global snapshot.
+    fn verify_workspace(
+        &self,
+        workspace: Connection,
+        global: &Connection,
+        identity: &ComposerIdentity,
+        evidence: &ProjectEvidence,
+        limits: &Limits,
+        deadline: Instant,
+    ) -> Result<()> {
         check_deadline(deadline)?;
-        self.workspace.global.verify(Some(&global))?;
+        self.workspace.global.verify(Some(global))?;
         self.workspace.database.verify(Some(&workspace))?;
         drop(workspace);
         let current = self.workspace.database.connect(deadline)?;
         let current_members = self.workspace.membership(&current, limits)?;
-        if self.workspace.folder(limits)? != evidence
-            || !self.verify_composer(&global, &identity, &current_members, &evidence)?
+        if &self.workspace.folder(limits)? != evidence
+            || !self.verify_composer(global, identity, &current_members, evidence)?
         {
             return Err(Error::SourceChanged);
         }
