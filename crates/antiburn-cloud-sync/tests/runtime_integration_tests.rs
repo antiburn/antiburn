@@ -5,7 +5,7 @@ use antiburn_cloud_capture::{
     Error as CaptureError, Limits, ProjectSelection, SourceLocator, TransportError,
 };
 use antiburn_cloud_sync::{
-    queue::{Delivery, DeliveryState, Queue, Service},
+    queue::{Delivery, DeliveryState, Queue, QueueError, Service},
     runtime::{Providers, Runtime, RuntimeError},
     transport::{Authority, HttpTransportFactory, Operation},
 };
@@ -222,9 +222,13 @@ fn start(
     (stop, tokio::spawn(runtime.run(receiver)))
 }
 
-async fn until(mut ready: impl AsyncFnMut() -> bool) {
+async fn until(server: &Loopback, mut ready: impl AsyncFnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(10), async {
-        while !ready().await {
+        loop {
+            server.check();
+            if ready().await {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -274,6 +278,83 @@ async fn counters_count_distinct_sessions_and_deduplicate_activity() {
 }
 
 #[tokio::test]
+async fn timestamp_correction_can_replace_a_selection_before_reservation() {
+    let server = Loopback::start().await;
+    let service = server.service.clone();
+    let (tree, original, refreshed) = tokio::task::spawn_blocking(move || {
+        let tree = Tree::new();
+        let original = tree.pi(&service, "original", 1);
+        let path = &original.locator.location;
+        let source = fs::read_to_string(path).unwrap();
+        fs::write(path, source.replace("00:00:04.000Z", "00:00:05.000Z")).unwrap();
+        let mut refreshed = tree.delivery(&service, "refreshed", 1, original.locator.clone());
+        refreshed.activity_key.clone_from(&original.activity_key);
+        assert_ne!(original.source_version, refreshed.source_version);
+        (tree, original, refreshed)
+    })
+    .await
+    .unwrap();
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    queue.enqueue(vec![original.clone()]).await.unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until(&server, async || {
+        queue.status("original").await.unwrap().unwrap().state == DeliveryState::Stale
+    })
+    .await;
+    assert!(server.state.lock().unwrap().reserves.is_empty());
+    assert_eq!(queue.enqueue(vec![original]).await.unwrap(), 0);
+    assert_eq!(queue.enqueue(vec![refreshed]).await.unwrap(), 1);
+    until(&server, async || released(&queue, "refreshed").await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    assert_eq!(server.state.lock().unwrap().reserves.len(), 1);
+}
+
+#[tokio::test]
+async fn renews_a_part_grant_and_replays_pending_finalization_after_restart() {
+    let server = Loopback::start().await;
+    {
+        let mut state = server.state.lock().unwrap();
+        state.part_grant_requires_renewal = true;
+        state.defer_first_finalization = true;
+    }
+    let service = server.service.clone();
+    let (tree, delivery) = tokio::task::spawn_blocking(move || {
+        let tree = Tree::new();
+        let delivery = tree.pi(&service, "recovery", 1);
+        (tree, delivery)
+    })
+    .await
+    .unwrap();
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    queue.enqueue(vec![delivery]).await.unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until(&server, async || {
+        server.state.lock().unwrap().finalizations == 1
+    })
+    .await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, Providers::new(), true)
+            .await,
+    );
+    until(&server, async || released(&queue, "recovery").await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.renewals, 1);
+    assert_eq!(state.finalizations, 2);
+    assert_eq!(state.reserves.len(), 1);
+}
+
+#[tokio::test]
 async fn newest_ready_across_workspaces_and_two_distinct_puts() {
     let tree = Tree::new();
     let server = Loopback::start().await;
@@ -293,9 +374,14 @@ async fn newest_ready_across_workspaces_and_two_distinct_puts() {
         .open(queue.clone(), &server.service, providers(), true)
         .await;
     let (stop, worker) = start(runtime);
-    until(async || server.state.lock().unwrap().in_flight == 2).await;
-    until(async || queue.status("oldest").await.unwrap().unwrap().state == DeliveryState::Frozen)
-        .await;
+    until(&server, async || {
+        server.state.lock().unwrap().in_flight == 2
+    })
+    .await;
+    until(&server, async || {
+        queue.status("oldest").await.unwrap().unwrap().state == DeliveryState::Frozen
+    })
+    .await;
     {
         let state = server.state.lock().unwrap();
         let reservations = state
@@ -311,15 +397,20 @@ async fn newest_ready_across_workspaces_and_two_distinct_puts() {
         .enqueue(vec![tree.pi(&server.service, "later", 4)])
         .await
         .unwrap();
-    until(async || queue.status("later").await.unwrap().unwrap().state == DeliveryState::Frozen)
-        .await;
+    until(&server, async || {
+        queue.status("later").await.unwrap().unwrap().state == DeliveryState::Frozen
+    })
+    .await;
     newest.add_permits(1);
-    until(async || server.state.lock().unwrap().put_order.len() >= 3).await;
+    until(&server, async || {
+        server.state.lock().unwrap().put_order.len() >= 3
+    })
+    .await;
     assert_eq!(server.state.lock().unwrap().put_order[2], "later");
     assert_eq!(server.state.lock().unwrap().in_flight, 2);
     hold_later.add_permits(1);
     second.add_permits(1);
-    until(async || released(&queue, "oldest").await).await;
+    until(&server, async || released(&queue, "oldest").await).await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
     assert_eq!(server.state.lock().unwrap().peak_puts, 2);
@@ -373,16 +464,19 @@ async fn blocked_export_leaves_saved_uploads_and_status_available() {
         tree.open(queue.clone(), &server.service, providers, true)
             .await,
     );
-    until(async || waiting.load(Ordering::Acquire)).await;
-    until(async || server.state.lock().unwrap().in_flight == 1).await;
+    until(&server, async || waiting.load(Ordering::Acquire)).await;
+    until(&server, async || {
+        server.state.lock().unwrap().in_flight == 1
+    })
+    .await;
     release_upload.add_permits(1);
-    until(async || released(&queue, "upload-first").await).await;
+    until(&server, async || released(&queue, "upload-first").await).await;
     assert_eq!(
         queue.status("export-waits").await.unwrap().unwrap().state,
         DeliveryState::Selected
     );
     release_export.add_permits(1);
-    until(async || released(&queue, "export-waits").await).await;
+    until(&server, async || released(&queue, "export-waits").await).await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
 }
@@ -399,7 +493,10 @@ async fn lost_reservation_replays_exact_request_after_restart() {
         tree.open(queue.clone(), &server.service, providers(), true)
             .await,
     );
-    until(async || !server.state.lock().unwrap().reserves.is_empty()).await;
+    until(&server, async || {
+        !server.state.lock().unwrap().reserves.is_empty()
+    })
+    .await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
     assert_eq!(
@@ -412,7 +509,7 @@ async fn lost_reservation_replays_exact_request_after_restart() {
         tree.open(queue.clone(), &server.service, providers(), true)
             .await,
     );
-    until(async || released(&queue, "lost-reserve").await).await;
+    until(&server, async || released(&queue, "lost-reserve").await).await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
     let state = server.state.lock().unwrap();
@@ -423,18 +520,28 @@ async fn lost_reservation_replays_exact_request_after_restart() {
 
 #[tokio::test]
 async fn verified_receipt_survives_failed_sqlite_commit_and_source_removal() {
-    let tree = Tree::new();
     let server = Loopback::start().await;
+    let service = server.service.clone();
+    let (tree, delivery) = tokio::task::spawn_blocking(move || {
+        let tree = Tree::new();
+        let delivery = tree.pi(&service, "receipt", 1);
+        (tree, delivery)
+    })
+    .await
+    .unwrap();
     let queue = Queue::open(tree.db_path()).await.unwrap();
-    let database = rusqlite::Connection::open(tree.db_path()).unwrap();
-    database
-        .execute_batch(
-            "CREATE TRIGGER reject_test_receipt BEFORE UPDATE OF receipt ON sync_deliveries
+    queue
+        .write(|transaction| {
+            transaction
+                .execute_batch(
+                    "CREATE TRIGGER reject_test_receipt BEFORE UPDATE OF receipt ON sync_deliveries
          WHEN NEW.receipt IS NOT NULL
          BEGIN SELECT RAISE(ABORT, 'synthetic interruption'); END;",
-        )
+                )
+                .map_err(QueueError::from)
+        })
+        .await
         .unwrap();
-    let delivery = tree.pi(&server.service, "receipt", 1);
     queue.enqueue(vec![delivery.clone()]).await.unwrap();
     let (_stop, worker) = start(
         tree.open(queue.clone(), &server.service, providers(), true)
@@ -445,17 +552,32 @@ async fn verified_receipt_survives_failed_sqlite_commit_and_source_removal() {
     assert_eq!(local.state, DeliveryState::Frozen);
     assert!(local.receipt.is_none());
     let entry_directory = tree.spool().join("receipt");
-    assert!(entry_directory.join("record.json").exists());
-    assert!(entry_directory.join("chunk-transcript-00000.gz").exists());
-    fs::remove_file(delivery.locator.location).unwrap();
-    database
-        .execute_batch("DROP TRIGGER reject_test_receipt")
+    assert!(
+        tokio::fs::try_exists(entry_directory.join("record.json"))
+            .await
+            .unwrap()
+    );
+    assert!(
+        tokio::fs::try_exists(entry_directory.join("chunk-transcript-00000.gz"))
+            .await
+            .unwrap()
+    );
+    tokio::fs::remove_file(delivery.locator.location)
+        .await
+        .unwrap();
+    queue
+        .write(|transaction| {
+            transaction
+                .execute_batch("DROP TRIGGER reject_test_receipt")
+                .map_err(QueueError::from)
+        })
+        .await
         .unwrap();
     let (stop, worker) = start(
         tree.open(queue.clone(), &server.service, Providers::new(), false)
             .await,
     );
-    until(async || released(&queue, "receipt").await).await;
+    until(&server, async || released(&queue, "receipt").await).await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
     let final_status = queue.status("receipt").await.unwrap().unwrap();
@@ -464,12 +586,79 @@ async fn verified_receipt_survives_failed_sqlite_commit_and_source_removal() {
     assert!(receipt.status.integrity_accepted);
     assert!(receipt.required_bytes > 0);
     assert_eq!(receipt.confirmed_bytes, receipt.required_bytes);
-    assert!(!entry_directory.exists());
+    assert!(!tokio::fs::try_exists(entry_directory).await.unwrap());
     let reopened = Queue::open(tree.db_path()).await.unwrap();
     assert_eq!(
         reopened.status("receipt").await.unwrap(),
         Some(final_status)
     );
+}
+
+#[tokio::test]
+async fn a_failed_receipt_checkpoint_drains_the_other_transfer() {
+    let server = Loopback::start().await;
+    let service = server.service.clone();
+    let (tree, deliveries) = tokio::task::spawn_blocking(move || {
+        let tree = Tree::new();
+        let deliveries = vec![
+            tree.pi(&service, "fails", 2),
+            tree.pi(&service, "drains", 1),
+        ];
+        (tree, deliveries)
+    })
+    .await
+    .unwrap();
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    queue
+        .write(|transaction| {
+            transaction
+                .execute_batch(
+                    "CREATE TRIGGER reject_test_receipt BEFORE UPDATE OF receipt ON sync_deliveries
+                 WHEN NEW.capture_id = 'fails' AND NEW.receipt IS NOT NULL
+                 BEGIN SELECT RAISE(ABORT, 'synthetic interruption'); END;",
+                )
+                .map_err(QueueError::from)
+        })
+        .await
+        .unwrap();
+    let fails = server.stall_first_put("fails");
+    let drains = server.stall_first_put("drains");
+    queue.enqueue(deliveries).await.unwrap();
+    let (_stop, mut worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until(&server, async || {
+        server.state.lock().unwrap().in_flight == 2
+    })
+    .await;
+    fails.add_permits(1);
+    let fails_record = tree.spool().join("fails/record.json");
+    until(&server, async || {
+        let bytes = tokio::fs::read(&fails_record).await.unwrap();
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["state"] == "accepted"
+    })
+    .await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut worker)
+            .await
+            .is_err()
+    );
+    drains.add_permits(1);
+    assert!(matches!(worker.await.unwrap(), Err(RuntimeError::Queue(_))));
+    let confirmed = queue
+        .read(|transaction| {
+            transaction
+                .query_row(
+                    "SELECT confirmed_bytes FROM sync_deliveries WHERE capture_id = 'drains'",
+                    [],
+                    |row| row.get::<_, u64>(0),
+                )
+                .map_err(QueueError::from)
+        })
+        .await
+        .unwrap();
+    assert!(confirmed > 0);
 }
 
 struct CountProvider {
@@ -485,10 +674,60 @@ impl CaptureProvider for CountProvider {
 
 #[tokio::test]
 async fn all_source_setups_reach_exact_workspace_receipts() {
+    let server = Loopback::start().await;
+    let service = server.service.clone();
+    let (tree, deliveries) = tokio::task::spawn_blocking(move || all_source_deliveries(&service))
+        .await
+        .unwrap();
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    queue.enqueue(deliveries.clone()).await.unwrap();
+    let mut providers = providers();
+    let synthetic_calls = Arc::new(AtomicUsize::new(0));
+    providers.insert(
+        CaptureSourceKind::PiJsonl,
+        Arc::new(CountProvider {
+            calls: synthetic_calls.clone(),
+        }),
+    );
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers, true)
+            .await,
+    );
+    for delivery in &deliveries {
+        let id = &delivery.identity.capture_id;
+        until(&server, async || released(&queue, id).await).await;
+        let receipt = queue.status(id).await.unwrap().unwrap().receipt.unwrap();
+        assert_eq!(receipt.status.identity, delivery.identity);
+        assert!(receipt.status.integrity_accepted);
+    }
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    assert_eq!(synthetic_calls.load(Ordering::Relaxed), 1);
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.reserves.len(), 8);
+    for (request, _) in &state.reserves {
+        let selected = deliveries
+            .iter()
+            .find(|delivery| delivery.identity == request.identity)
+            .unwrap();
+        assert_eq!(
+            request.source_format,
+            selected.locator.format.upload_names().1
+        );
+        assert_eq!(
+            request.native_session_id,
+            selected.locator.native_session_id
+        );
+        assert_eq!(
+            request.membership_generation,
+            selected.membership_generation
+        );
+    }
+}
+
+fn all_source_deliveries(service: &Service) -> (Tree, Vec<Delivery>) {
     use CaptureSourceKind::*;
     let tree = Tree::new();
-    let server = Loopback::start().await;
-    let queue = Queue::open(tree.db_path()).await.unwrap();
     let claude = tree.materialize("claude", ClaudeJsonl);
     let claude_root = locator(ClaudeJsonl, claude, "synthetic-main-session", "claude");
     let mut claude_child = claude_root.clone();
@@ -558,51 +797,12 @@ async fn all_source_setups_reach_exact_workspace_receipts() {
             ),
         ),
     ];
-    let mut deliveries = vec![tree.pi(&server.service, "pi", 1)];
-    deliveries.extend(cases.into_iter().enumerate().map(|(index, (id, locator))| {
-        tree.delivery(&server.service, id, index as i64 + 2, locator)
-    }));
-    queue.enqueue(deliveries.clone()).await.unwrap();
-    let mut providers = providers();
-    let synthetic_calls = Arc::new(AtomicUsize::new(0));
-    providers.insert(
-        PiJsonl,
-        Arc::new(CountProvider {
-            calls: synthetic_calls.clone(),
-        }),
+    let mut deliveries = vec![tree.pi(service, "pi", 1)];
+    deliveries.extend(
+        cases
+            .into_iter()
+            .enumerate()
+            .map(|(index, (id, locator))| tree.delivery(service, id, index as i64 + 2, locator)),
     );
-    let (stop, worker) = start(
-        tree.open(queue.clone(), &server.service, providers, true)
-            .await,
-    );
-    for delivery in &deliveries {
-        let id = &delivery.identity.capture_id;
-        until(async || released(&queue, id).await).await;
-        let receipt = queue.status(id).await.unwrap().unwrap().receipt.unwrap();
-        assert_eq!(receipt.status.identity, delivery.identity);
-        assert!(receipt.status.integrity_accepted);
-    }
-    stop.send(true).unwrap();
-    worker.await.unwrap().unwrap();
-    assert_eq!(synthetic_calls.load(Ordering::Relaxed), 1);
-    let state = server.state.lock().unwrap();
-    assert_eq!(state.reserves.len(), 8);
-    for (request, _) in &state.reserves {
-        let selected = deliveries
-            .iter()
-            .find(|delivery| delivery.identity == request.identity)
-            .unwrap();
-        assert_eq!(
-            request.source_format,
-            selected.locator.format.upload_names().1
-        );
-        assert_eq!(
-            request.native_session_id,
-            selected.locator.native_session_id
-        );
-        assert_eq!(
-            request.membership_generation,
-            selected.membership_generation
-        );
-    }
+    (tree, deliveries)
 }

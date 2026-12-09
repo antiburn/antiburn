@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -24,6 +24,7 @@ pub struct Loopback {
     pub service: Service,
     pub state: Arc<Mutex<State>>,
     task: JoinHandle<()>,
+    failure: Arc<OnceLock<tokio::task::JoinError>>,
 }
 
 #[derive(Default)]
@@ -34,6 +35,10 @@ pub struct State {
     pub in_flight: usize,
     pub peak_puts: usize,
     pub lose_first_reservation: bool,
+    pub part_grant_requires_renewal: bool,
+    pub defer_first_finalization: bool,
+    pub renewals: usize,
+    pub finalizations: usize,
     pub limit: Option<u64>,
     requests: BTreeMap<String, Capture>,
 }
@@ -56,6 +61,8 @@ impl Loopback {
         };
         let state = Arc::new(Mutex::new(State::default()));
         let server_state = state.clone();
+        let failure = Arc::new(OnceLock::new());
+        let server_failure = failure.clone();
         let task = tokio::spawn(async move {
             let mut connections = JoinSet::new();
             loop {
@@ -66,7 +73,12 @@ impl Loopback {
                         let origin = origin.clone();
                         connections.spawn(async move { serve(stream, &origin, state).await });
                     }
-                    Some(result) = connections.join_next() => { result.unwrap(); }
+                    Some(result) = connections.join_next() => {
+                        if let Err(error) = result {
+                            server_failure.set(error).unwrap();
+                            break;
+                        }
+                    }
                 }
             }
         });
@@ -74,6 +86,13 @@ impl Loopback {
             service,
             state,
             task,
+            failure,
+        }
+    }
+
+    pub fn check(&self) {
+        if let Some(error) = self.failure.get() {
+            panic!("loopback connection failed: {error}");
         }
     }
 
@@ -91,6 +110,9 @@ impl Loopback {
 impl Drop for Loopback {
     fn drop(&mut self) {
         self.task.abort();
+        if !std::thread::panicking() {
+            self.check();
+        }
     }
 }
 
@@ -141,7 +163,11 @@ async fn request(stream: &mut TcpStream) -> Option<Request> {
 }
 
 async fn write_response(stream: &mut TcpStream, status: &str, body: &impl Serialize) {
-    let body = serde_json::to_vec(body).unwrap();
+    let body = if status == "204 No Content" {
+        Vec::new()
+    } else {
+        serde_json::to_vec(body).unwrap()
+    };
     let headers = format!(
         "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
         body.len()
@@ -215,6 +241,7 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
     }
     let body = || serde_json::from_slice::<Value>(&request.body).unwrap();
     if path == "/v1/captures" {
+        assert_eq!(request.method, "POST");
         let reservation: ReservationRequest = serde_json::from_slice(&request.body).unwrap();
         assert!(reservation.maximum_expanded_bytes <= state.limit.unwrap_or(16 * 1024 * 1024));
         let id = reservation.identity.capture_id.clone();
@@ -231,6 +258,8 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
     let (id, operation) = capture_target
         .split_once('/')
         .unwrap_or((capture_target, ""));
+    let method = if operation.is_empty() { "GET" } else { "POST" };
+    assert_eq!(request.method, method, "wrong method for {path}");
     let capture = state.requests.get_mut(id).unwrap();
     let plan = match operation {
         "manifest" => {
@@ -300,6 +329,9 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
     assert_eq!(body["manifest_sha256"], plan.manifest_sha256);
     match operation {
         "part-urls" => {
+            if state.part_grant_requires_renewal && state.renewals == 0 {
+                return Some(("409 Conflict", json!(null)));
+            }
             let key: ChunkKey = serde_json::from_value(body["key"].clone()).unwrap();
             let chunk = capture.manifest.as_ref().unwrap().chunk(&key).unwrap();
             let url = format!(
@@ -317,7 +349,8 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
         }
         "finalize" => {
             assert_eq!(capture.parts.len(), plan.chunks.len());
-            capture.finalized = true;
+            state.finalizations += 1;
+            capture.finalized = !state.defer_first_finalization || state.finalizations > 1;
             Some((
                 "202 Accepted",
                 json!({
@@ -325,6 +358,10 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
                     "status_url": format!("/v1/captures/{id}?{expected_query}"),
                 }),
             ))
+        }
+        "renew-lease" => {
+            state.renewals += 1;
+            Some(("204 No Content", json!(null)))
         }
         _ => panic!("unexpected capture route: {operation}"),
     }
