@@ -13,17 +13,23 @@ use crate::protocol::{
 use crate::stream::{ChunkStream, NativeMetadata, chunk_name};
 use crate::*;
 use sha2::{Digest, Sha256};
-use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, Metadata};
 use std::io::{Read, Seek};
 use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
+mod concurrent;
 mod inventory;
+pub use concurrent::{ConcurrentSpool, SpoolClaim};
 
 const MAX_DIRECTORY_FILES: usize = 132;
 const LEGACY_CODEX_EXCLUSIONS: &str = ".codex-excluded";
+
+fn lock_state<T>(state: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
+    state.lock().map_err(|_| Error::Busy)
+}
 
 /// Match the job's observation to the same descriptors used for capture.
 fn verify_file_generation(expected: Option<&str>, pins: &[Metadata]) -> Result<()> {
@@ -56,6 +62,12 @@ enum PreparedSource<'a> {
     },
 }
 
+struct CaptureCheckpoint<'a, F> {
+    file_generation: Option<&'a str>,
+    require_saved_request: bool,
+    before_reserve: F,
+}
+
 /// Private saved bodies and durable queue records owned by one executor.
 ///
 /// The desktop host owns consent, credentials, request selection, and terminal
@@ -64,12 +76,12 @@ enum PreparedSource<'a> {
 /// native bytes. Run its blocking methods on a bounded blocking worker, never on
 /// UI or async runtime threads. Other platforms return [`Error::UnsupportedPlatform`].
 pub struct Spool {
-    root: Directory,
+    root: Arc<Directory>,
     limits: Limits,
-    _lock: File,
-    next_attempt_deadline: Cell<Option<SystemTime>>,
+    _lock: Arc<File>,
+    next_attempt_deadline: Arc<Mutex<Option<SystemTime>>>,
     // Keep the time of a failed check. A clock change must not undo an observed expiry.
-    damaged_entries: RefCell<BTreeMap<String, SystemTime>>,
+    damaged_entries: Arc<Mutex<BTreeMap<String, SystemTime>>>,
 }
 
 impl Spool {
@@ -100,11 +112,11 @@ impl Spool {
         };
         lock.try_lock().map_err(|_| Error::Busy)?;
         let mut spool = Self {
-            root,
+            root: Arc::new(root),
             limits,
-            _lock: lock,
-            next_attempt_deadline: Cell::new(None),
-            damaged_entries: RefCell::default(),
+            _lock: Arc::new(lock),
+            next_attempt_deadline: Arc::default(),
+            damaged_entries: Arc::default(),
         };
         spool.recover_terminal_entries()?;
         spool.retire_expired_attempts(SystemTime::now())?;
@@ -118,11 +130,11 @@ impl Spool {
     /// finalization intent, and every chunk. Only matching integrity acceptance
     /// or receipts for a replacement attempt can restore transfer credit.
     pub fn retire_expired_attempts(&mut self, now: SystemTime) -> Result<()> {
-        if self.next_attempt_deadline.get().is_none_or(|at| at > now) {
+        if lock_state(&self.next_attempt_deadline)?.is_none_or(|at| at > now) {
             return Ok(());
         }
         let entries = self.entries_at(now)?;
-        self.next_attempt_deadline.set(None);
+        *lock_state(&self.next_attempt_deadline)? = None;
         for mut entry in entries {
             if Self::retire_if_due(&mut entry, now) {
                 let result = self
@@ -133,12 +145,10 @@ impl Spool {
                         self.save(&directory, &entry)
                     });
                 if result.is_err() {
-                    self.damaged_entries
-                        .get_mut()
-                        .insert(entry.identity.capture_id, now);
+                    lock_state(&self.damaged_entries)?.insert(entry.identity.capture_id, now);
                 }
             } else {
-                self.remember_deadline(&entry);
+                self.remember_deadline(&entry)?;
             }
         }
         Ok(())
@@ -169,6 +179,27 @@ impl Spool {
         sections: MetadataSections,
         transport: &mut impl Transport,
     ) -> Result<QueueEntry> {
+        self.capture_with_checkpoint(
+            identity,
+            candidate,
+            sections,
+            transport,
+            CaptureCheckpoint {
+                file_generation: None,
+                require_saved_request: false,
+                before_reserve: || Ok(()),
+            },
+        )
+    }
+
+    fn capture_with_checkpoint(
+        &mut self,
+        identity: CaptureIdentity,
+        candidate: &Candidate,
+        sections: MetadataSections,
+        transport: &mut impl Transport,
+        checkpoint: CaptureCheckpoint<'_, impl FnOnce() -> Result<()>>,
+    ) -> Result<QueueEntry> {
         identity.validate()?;
         if identity.source_id != candidate.source_id {
             return Err(Error::IdentityMismatch);
@@ -188,7 +219,7 @@ impl Spool {
             Err(Error::Io(std::io::ErrorKind::NotFound)) => {}
             Err(error) => return Err(error),
         }
-        self.capture_source(identity, candidate, sections, transport, None)
+        self.capture_source(identity, candidate, sections, transport, None, checkpoint)
     }
 
     /// Retry an empty preparation under its fixed identity and saved request.
@@ -206,6 +237,27 @@ impl Spool {
         candidate: &Candidate,
         sections: MetadataSections,
         transport: &mut impl Transport,
+    ) -> Result<QueueEntry> {
+        self.retry_with_checkpoint(
+            identity,
+            candidate,
+            sections,
+            transport,
+            CaptureCheckpoint {
+                file_generation: None,
+                require_saved_request: false,
+                before_reserve: || Ok(()),
+            },
+        )
+    }
+
+    fn retry_with_checkpoint(
+        &mut self,
+        identity: CaptureIdentity,
+        candidate: &Candidate,
+        sections: MetadataSections,
+        transport: &mut impl Transport,
+        checkpoint: CaptureCheckpoint<'_, impl FnOnce() -> Result<()>>,
     ) -> Result<QueueEntry> {
         identity.validate()?;
         if identity.source_id != candidate.source_id {
@@ -229,6 +281,7 @@ impl Spool {
             sections,
             transport,
             Some((directory, entry)),
+            checkpoint,
         )
     }
 
@@ -268,6 +321,7 @@ impl Spool {
         sections: MetadataSections,
         transport: &mut impl Transport,
         existing: Option<(Directory, QueueEntry)>,
+        checkpoint: CaptureCheckpoint<'_, impl FnOnce() -> Result<()>>,
     ) -> Result<QueueEntry> {
         validate_sections(&sections)?;
         let limits = &self.limits;
@@ -297,6 +351,9 @@ impl Spool {
         if let Some(selection) = &candidate.project_selection {
             selection.verify_directories()?;
         }
+        let expected_generation = checkpoint
+            .file_generation
+            .or_else(|| transport.expected_file_generation());
         let (prepared, native_bytes, native_streams) = match &candidate.source {
             CandidateSource::Claude(source) => {
                 let mut files = vec![source.directory.source_file(&source.filename)?];
@@ -323,7 +380,7 @@ impl Spool {
                         .ok_or(Error::Limit)?;
                     pinned.push(metadata);
                 }
-                verify_file_generation(transport.expected_file_generation(), &pinned)?;
+                verify_file_generation(expected_generation, &pinned)?;
                 let count = files.len();
                 (
                     PreparedSource::Claude {
@@ -337,10 +394,7 @@ impl Spool {
             }
             CandidateSource::Codex(source, _) | CandidateSource::Pi(source) => {
                 let (mut file, pinned) = source.pin(limits)?;
-                verify_file_generation(
-                    transport.expected_file_generation(),
-                    std::slice::from_ref(&pinned),
-                )?;
+                verify_file_generation(expected_generation, std::slice::from_ref(&pinned))?;
                 if let CandidateSource::Codex(_, Some(policy)) = &candidate.source {
                     crate::codex::read_header(
                         &mut file,
@@ -368,7 +422,7 @@ impl Spool {
                 let pin = source.pin(limits)?;
                 if let Some(pin) = &pin {
                     verify_file_generation(
-                        transport.expected_file_generation(),
+                        expected_generation,
                         std::slice::from_ref(pin.metadata()),
                     )?;
                 }
@@ -441,6 +495,14 @@ impl Spool {
                 }
             }
         }
+        if checkpoint.require_saved_request {
+            let (agent, source_format) = candidate.source_kind().upload_names();
+            if !entry.reservation_request.as_ref().is_some_and(|request| {
+                request.agent == agent && request.source_format == source_format
+            }) {
+                return Err(Error::IdentityMismatch);
+            }
+        }
         if directory.is_none() {
             self.create_entry(&entry.identity.capture_id, &entry)?;
         }
@@ -451,6 +513,7 @@ impl Spool {
         {
             return Err(Error::SourceChanged);
         }
+        (checkpoint.before_reserve)()?;
         let directory = self.reserve_preparation(&mut entry, maximum_expanded, transport)?;
         transport.check_source_authority()?;
 
@@ -729,12 +792,12 @@ impl Spool {
             let chunk = manifest.chunk(&planned.key).ok_or(Error::CorruptSpool)?;
             let body = self.checked_part(&directory, &planned.key, chunk)?;
             self.transfer_call(&directory, &mut entry, transport, |transport| {
-                transport.upload_part_with_spool_check(
+                transport.upload_saved_part(
                     &reservation,
                     &manifest,
                     &plan,
                     (&planned.key, chunk),
-                    &mut body.take(chunk.compressed_bytes),
+                    body,
                     &|| self.check_lock(),
                 )
             })?;
@@ -827,12 +890,13 @@ impl Spool {
     ) -> Result<()> {
         let (reservation, manifest, plan) = binding;
         let result = self.transfer_call(directory, entry, transport, |transport| {
-            let response = if after_conflict {
-                transport.replay_finalization(reservation, manifest, plan)
-            } else {
-                transport.complete(reservation, manifest, plan)
-            };
-            Ok(response?)
+            transport.complete_with_spool_check(
+                reservation,
+                manifest,
+                plan,
+                after_conflict,
+                &|| self.check_lock(),
+            )
         });
         if matches!(result, Err(Error::Transport(TransportError::Conflict)))
             && (!after_conflict || entry.upload_attempt.is_some())
@@ -844,7 +908,9 @@ impl Spool {
                 return Ok(());
             }
             self.transfer_call(directory, entry, transport, |transport| {
-                Ok(transport.replay_finalization(reservation, manifest, plan)?)
+                transport.complete_with_spool_check(reservation, manifest, plan, true, &|| {
+                    self.check_lock()
+                })
             })?;
         } else {
             result?;
@@ -871,7 +937,10 @@ impl Spool {
             entry.state == CaptureState::AwaitingIntegrity,
         );
         self.check_lock()?;
-        let result = transport.renew_transfer(reservation, manifest, Some(plan));
+        let result =
+            transport.renew_transfer_with_spool_check(reservation, manifest, Some(plan), &|| {
+                self.check_lock()
+            });
         let attempt = transport.take_upload_attempt();
         self.check_lock()?;
         let first_attempt = entry.upload_attempt.is_none() && attempt.is_some();
@@ -994,7 +1063,9 @@ impl Spool {
         transport.set_recovery_context(entry.upload_attempt.as_ref(), false);
         self.check_lock()?;
         let reservation = match &entry.reservation_request {
-            Some(request) => transport.reserve_saved(request)?,
+            Some(request) => {
+                transport.reserve_saved_with_spool_check(request, &|| self.check_lock())?
+            }
             None => transport.reserve(&entry.identity, maximum_expanded)?,
         };
         let attempt = transport.take_upload_attempt();
@@ -1052,15 +1123,14 @@ impl Spool {
         Ok(Self::retire_if_due(entry, SystemTime::now()) || changed)
     }
 
-    fn remember_deadline(&self, entry: &QueueEntry) {
-        if let Some(deadline) = active_deadline(entry)
-            && self
-                .next_attempt_deadline
-                .get()
-                .is_none_or(|at| deadline < at)
-        {
-            self.next_attempt_deadline.set(Some(deadline));
+    fn remember_deadline(&self, entry: &QueueEntry) -> Result<()> {
+        if let Some(deadline) = active_deadline(entry) {
+            let mut next = lock_state(&self.next_attempt_deadline)?;
+            if next.is_none_or(|at| deadline < at) {
+                *next = Some(deadline);
+            }
         }
+        Ok(())
     }
 
     fn retire_if_due(entry: &mut QueueEntry, now: SystemTime) -> bool {
@@ -1180,8 +1250,7 @@ impl Spool {
         let record = encode_bounded(entry, RECORD_BYTES)?;
         self.check_lock()?;
         directory.save_record(&record)?;
-        self.remember_deadline(entry);
-        Ok(())
+        self.remember_deadline(entry)
     }
 
     fn read_entry(&self, name: &str) -> Result<QueueEntry> {

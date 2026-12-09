@@ -29,7 +29,7 @@ impl Spool {
                 Ok(Some(entry)) => entries.push(entry),
                 Ok(None) => {}
                 Err(_) => {
-                    let mut damaged = self.damaged_entries.borrow_mut();
+                    let mut damaged = lock_state(&self.damaged_entries)?;
                     let checked_at = damaged.entry(name.into()).or_insert(now);
                     *checked_at = (*checked_at).max(now);
                 }
@@ -60,12 +60,12 @@ impl Spool {
     /// List IDs present in the spool but omitted because validation failed.
     /// The host uses them to look up terminal proof. They cannot authorize work.
     pub fn damaged_capture_ids(&self) -> Result<Vec<String>> {
-        let damaged = self.damaged_entries.borrow();
-        if damaged.is_empty() {
+        if lock_state(&self.damaged_entries)?.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(self
-            .directories()?
+        let names = self.directories()?;
+        let damaged = lock_state(&self.damaged_entries)?;
+        Ok(names
             .into_iter()
             .filter_map(|name| name.into_string().ok())
             .filter(|id| damaged.contains_key(id))
@@ -108,7 +108,7 @@ impl Spool {
         self.check_lock()?;
         if directory.finish_record_write(&expected, prefix.len())? {
             self.release_entry(id)?;
-            self.damaged_entries.get_mut().remove(id);
+            lock_state(&self.damaged_entries)?.remove(id);
         }
         Ok(())
     }
@@ -225,7 +225,7 @@ impl Spool {
                 continue;
             };
             if result.is_err() {
-                self.damaged_entries.get_mut().insert(id.into(), now);
+                lock_state(&self.damaged_entries)?.insert(id.into(), now);
             }
         }
         Ok(())
@@ -238,18 +238,14 @@ impl Spool {
         directory: &Directory,
         entry: &mut QueueEntry,
     ) -> Result<bool> {
-        let Some(checked_at) = self
-            .damaged_entries
-            .borrow()
+        let checked_at = lock_state(&self.damaged_entries)?
             .get(&entry.identity.capture_id)
-            .copied()
-        else {
+            .copied();
+        let Some(checked_at) = checked_at else {
             return Ok(true);
         };
         self.recover_entry(directory, entry, checked_at.max(SystemTime::now()))?;
-        self.damaged_entries
-            .borrow_mut()
-            .remove(&entry.identity.capture_id);
+        lock_state(&self.damaged_entries)?.remove(&entry.identity.capture_id);
         Ok(entry.state != CaptureState::Cancelled)
     }
 
@@ -266,8 +262,7 @@ impl Spool {
         if pending_acceptance(entry) {
             entry.state = CaptureState::Accepted;
         } else if !Self::retire_if_due(entry, now) {
-            self.remember_deadline(entry);
-            return Ok(());
+            return self.remember_deadline(entry);
         }
         self.save(directory, entry)
     }

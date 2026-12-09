@@ -169,17 +169,22 @@ export const CROSS_WORKSPACE_INPUTS = {
   "docs/session-coverage.md": ["engine"],
   "docs/support.md": ["engine", "shell"],
   "fixtures/cloud/capture-v1/project/main.jsonl": ["cloud-capture"],
-  "fixtures/cloud/capture-v1/reference/main.capture-metadata.chunk-00000.gz":
-    ["cloud-capture"],
+  "fixtures/cloud/capture-v1/reference/main.capture-metadata.chunk-00000.gz": [
+    "cloud-capture",
+  ],
   "fixtures/cloud/capture-v1/sections.json": ["cloud-capture"],
   "fixtures/cloud/cursor/cli-agent.jsonl": ["cloud-capture"],
   "fixtures/cloud/cursor/cli-meta.json": ["cloud-capture"],
-  "fixtures/cloud/cursor/ide-chunked.sql": ["cloud-capture", "shell"],
+  "fixtures/cloud/cursor/ide-chunked.sql": [
+    "cloud-capture",
+    "cloud-sync",
+    "shell",
+  ],
   "fixtures/cloud/cursor/ide-global.sql": ["cloud-capture"],
   "fixtures/cloud/cursor/ide-workspace.sql": ["cloud-capture"],
   "fixtures/cloud/opencode/current.sql": ["cloud-capture", "shell"],
   "fixtures/cloud/opencode/earlier.sql": ["cloud-capture"],
-  "fixtures/cloud/six-routes/": ["cloud-capture", "shell"],
+  "fixtures/cloud/six-routes/": ["cloud-capture", "cloud-sync", "shell"],
   "fixtures/cloud/six-routes/opencode/opencode.sql": ["cloud-capture"],
   "plugins/antiburn-live/hooks/catalog.ts": ["engine"],
 };

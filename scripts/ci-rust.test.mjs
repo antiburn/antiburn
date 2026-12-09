@@ -67,37 +67,43 @@ test("runs CLI Clippy and Nextest with and without Cloud", () => {
   }
 });
 
-test("checks capture defaults separately and enables cloud for Clippy and Nextest", () => {
+test("checks Cloud workspace defaults separately and enables cloud for lint and tests", () => {
   for (const platform of ["linux", "darwin", "win32"]) {
-    const plan = planRustChecks({ workspaces: "cloud-capture", platform });
+    const plan = planRustChecks({
+      workspaces: "cloud-capture,cloud-sync",
+      platform,
+    });
     assert.deepEqual(plan.skipped, []);
-    assert.deepEqual(
-      plan.steps.map(({ args }) => args),
-      [
-        ["check", "--lib", "--locked"],
+    for (const workspace of ["cloud-capture", "cloud-sync"]) {
+      const steps = plan.steps.filter((step) => step.workspace === workspace);
+      assert.deepEqual(
+        steps.map(({ args }) => args),
         [
-          "clippy",
-          "--all-targets",
-          "--locked",
-          "--features",
-          "cloud",
-          "--",
-          "-D",
-          "warnings",
+          ["check", "--lib", "--locked"],
+          [
+            "clippy",
+            "--all-targets",
+            "--locked",
+            "--features",
+            "cloud",
+            "--",
+            "-D",
+            "warnings",
+          ],
+          [
+            "nextest",
+            "run",
+            "--locked",
+            "--no-tests=pass",
+            "--features",
+            "cloud",
+          ],
         ],
-        [
-          "nextest",
-          "run",
-          "--locked",
-          "--no-tests=pass",
-          "--features",
-          "cloud",
-        ],
-      ],
-    );
-    assert.ok(
-      plan.steps.every(({ cwd }) => cwd === "crates/antiburn-cloud-capture"),
-    );
+      );
+      assert.ok(
+        steps.every(({ cwd }) => cwd === `crates/antiburn-${workspace}`),
+      );
+    }
     const shell = planRustChecks({ workspaces: "shell", platform });
     assert.ok(shell.steps.every(({ args }) => !args.includes("cloud")));
   }
