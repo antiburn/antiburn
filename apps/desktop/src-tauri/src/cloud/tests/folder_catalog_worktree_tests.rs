@@ -32,10 +32,7 @@ impl Fixture {
                 "first commit",
             ],
         );
-        let policy = AccessPolicy {
-            home: Some(home.clone()),
-            granted_dirs: Default::default(),
-        };
+        let policy = AccessPolicy::background(Some(home.clone()), Default::default());
         let main = folder(&policy, &main);
         Self {
             _temp: temp,
@@ -89,6 +86,7 @@ fn counts_live_linked_worktrees_and_excludes_stale_registrations_and_other_clone
         WorktreeCount::Exact(0)
     );
     let live = fixture.add_worktree("live tree");
+    fs::create_dir(fixture.main.path.join(".git/worktrees/interrupted")).unwrap();
     let clone = fixture.home.join("stale-0");
     git(
         &fixture.home,
@@ -135,6 +133,14 @@ fn unfinished_and_malformed_worktree_checks_are_not_zero() {
     );
     let registrations = fixture.main.path.join(".git/worktrees");
     fs::write(&registrations, "").unwrap();
+    assert_eq!(
+        count(&fixture.policy, &fixture.main),
+        WorktreeCount::Unavailable
+    );
+    fs::remove_file(&registrations).unwrap();
+    let malformed = registrations.join("malformed");
+    fs::create_dir_all(&malformed).unwrap();
+    fs::write(malformed.join("gitdir"), "").unwrap();
     assert_eq!(
         count(&fixture.policy, &fixture.main),
         WorktreeCount::Unavailable
@@ -190,18 +196,33 @@ fn separate_git_directory_without_a_proved_link_is_unavailable() {
 }
 
 #[cfg(target_os = "macos")]
-#[test]
-fn denied_worktree_access_is_unknown_until_recovery() {
-    let mut fixture = Fixture::new();
+#[tokio::test]
+async fn background_worktree_count_stays_unavailable_after_a_grant() {
+    use super::super::{FolderCatalog, FolderRoots};
+
+    let fixture = Fixture::new();
     fs::create_dir(fixture.home.join("Documents")).unwrap();
-    fixture.add_worktree("Documents/protected");
+    let protected = fixture.add_worktree("Documents/protected");
+    let grants = std::collections::HashSet::from(["Documents".to_owned()]);
+    let selected = AccessPolicy::selected(Some(fixture.home.clone()), grants.clone());
+    let ready = folder(&selected, &protected);
+    assert_eq!(count(&selected, &ready), WorktreeCount::Exact(1));
+
+    let catalog = FolderCatalog::new(
+        FolderRoots {
+            home: Some(fixture.home.clone()),
+            ..FolderRoots::default()
+        },
+        [],
+        [],
+        grants,
+    );
     assert_eq!(
-        count(&fixture.policy, &fixture.main),
+        catalog.linked_worktree_count(&fixture.main).await,
         WorktreeCount::Unavailable
     );
-    fixture.policy.granted_dirs.insert("Documents".into());
     assert_eq!(
-        count(&fixture.policy, &fixture.main),
-        WorktreeCount::Exact(1)
+        catalog.linked_worktree_count(&ready).await,
+        WorktreeCount::Unavailable
     );
 }

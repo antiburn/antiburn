@@ -9,7 +9,7 @@ use antiburn_local::platform::process::{
 };
 use tauri::{AppHandle, Manager, Runtime};
 
-use super::{FILESYSTEM_SLOTS, STALL_TIME, access::AccessPolicy, background_grants};
+use super::{FILESYSTEM_SLOTS, STALL_TIME, access::AccessPolicy};
 
 const MAX_CONFIG_BYTES: usize = 64 * 1024;
 const MAX_GHQ_ROOTS: usize = 32;
@@ -34,7 +34,7 @@ impl FolderRoots {
         granted_dirs: &HashSet<String>,
     ) -> Result<Self, tokio::task::JoinError> {
         let app = app.clone();
-        let granted_dirs = background_grants(granted_dirs.clone());
+        let granted_dirs = granted_dirs.clone();
         let ghq_override = std::env::var_os("GHQ_ROOT").filter(|value| !value.is_empty());
         let read_config = ghq_override.is_none();
         let deadline = tokio::time::Instant::now() + STALL_TIME;
@@ -113,10 +113,7 @@ impl FolderRoots {
         let Some(home) = &self.home else {
             return (Vec::new(), true);
         };
-        let policy = AccessPolicy {
-            home: Some(home.clone()),
-            granted_dirs,
-        };
+        let policy = AccessPolicy::background(Some(home.clone()), granted_dirs);
         let xdg = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
