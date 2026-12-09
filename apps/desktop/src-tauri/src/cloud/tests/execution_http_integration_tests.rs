@@ -138,10 +138,7 @@ fn cloud_capabilities_keep_denial_separate_from_account_loss() {
             upload::capabilities(&mut engine, ACCOUNT, (PERSONAL, None), &|| true, &|| true);
         assert!(matches!(result, Err(error) if error.failure == expected));
         assert_eq!(engine.session().is_none(), status == 401);
-        assert_eq!(
-            engine.state.lock().unwrap().read().unwrap().phase,
-            Phase::Active
-        );
+        assert!(engine.state.lock().unwrap().read().unwrap().phase == Phase::Active);
         worker.join().unwrap();
     }
 }
@@ -217,8 +214,5 @@ fn cloud_capabilities_reject_changed_authority_before_dispatch() {
         ));
     }
     assert!(engine.session().is_some());
-    assert_eq!(
-        engine.state.lock().unwrap().read().unwrap().phase,
-        Phase::Active
-    );
+    assert!(engine.state.lock().unwrap().read().unwrap().phase == Phase::Active);
 }
