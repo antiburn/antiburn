@@ -610,12 +610,21 @@ async fn pi_write_without_historical_directory_identity_stays_local() {
 
 #[tokio::test]
 async fn workspace_fanout_resumes_before_advancing_the_provider_cursor() {
+    check_interrupted_workspace_fanout(false).await;
+}
+
+#[tokio::test]
+async fn a_policy_edit_discards_the_staged_workspace_continuation() {
+    check_interrupted_workspace_fanout(true).await;
+}
+
+async fn check_interrupted_workspace_fanout(change_policy: bool) {
     let tree = Tree::new();
     let server = Loopback::start().await;
     let owner = policy_owner(&server);
     let queue = Queue::open(tree.db_path()).await.unwrap();
     let source = tree.pi(&server.service, SCOPE, 1);
-    let choices: BTreeMap<_, _> = (0..10)
+    let mut choices: BTreeMap<_, _> = (0..10)
         .map(|n| folder(&owner, &format!("folder-{n}"), &format!("workspace-{n}")))
         .collect();
     let revision = save(&queue, &owner, 0, choices.clone()).await;
@@ -656,6 +665,43 @@ async fn workspace_fanout_resumes_before_advancing_the_provider_cursor() {
         .execute("DROP TRIGGER stop_source_page", [])
         .unwrap();
     let queue = Queue::open(tree.db_path()).await.unwrap();
+    if change_policy {
+        choices.remove("folder-0");
+        choices.remove("folder-8");
+        let revision = save(&queue, &owner, revision, choices.clone()).await;
+        assert!(
+            queue
+                .resume_source_page(&owner, SCOPE)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            queue
+                .load_source_cursor(&owner, SCOPE)
+                .await
+                .unwrap()
+                .sequence,
+            0
+        );
+        assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 7);
+        let read = observe(
+            &queue,
+            &owner,
+            &source,
+            READ_AT,
+            choices.keys().map(|id| cwd(id)).collect(),
+        )
+        .await;
+        let result = queue
+            .submit_source_page(page(&owner, revision, 0, read))
+            .await
+            .unwrap();
+        assert_eq!(result.new_deliveries, 1);
+        assert_eq!(result.cursor.sequence, 1);
+        assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 8);
+        return;
+    }
     let resumed = queue
         .resume_source_page(&owner, SCOPE)
         .await
