@@ -1794,7 +1794,16 @@ the scan uses Git to identify the main root. When a checkout disappears, the
 same session can keep its previously verified grouping. A session first seen
 after the checkout disappears has no verified grouping. The saved grouping
 does not give access to files or authorize edits. Explicit local path exclusions
-still apply to the working directory and to the associated repository.
+still apply to the working directory and to the associated repository. At
+startup, the desktop imports older file-based exclusions and removes matching
+index rows even if the checkout is gone. The original transcripts stay on disk.
+If the match depends on a verified repository group, the desktop keeps that
+group for the same session source within the retention window. This keeps a
+rescan from restoring an excluded session after its worktree is removed.
+
+For Pi files, discovery uses file modification time to find candidates. When
+the scan finds a timestamped user, assistant, or tool-result message, it uses
+the message time to determine the session's age.
 
 Before it runs Git, antiburn checks up to 4,096 entries in each `refs` or
 `worktrees` metadata tree. Directories count toward the limit. If entries

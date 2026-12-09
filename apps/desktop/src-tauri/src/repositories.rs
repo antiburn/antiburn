@@ -89,8 +89,16 @@ fn load_ignored_paths(state_dir: &Path) -> anyhow::Result<HashSet<String>> {
         .get(IGNORE_SCOPE)
         .into_iter()
         .flatten()
+        .filter(|entry| !entry.path.trim().is_empty())
         .map(|entry| ignored_paths::normalize(&entry.path))
+        .filter(|path| path != "/")
         .collect())
+}
+
+/// Load legacy path exclusions before the local index is available to scans.
+pub(crate) fn reconcile_startup_exclusions(store: &Store) -> anyhow::Result<usize> {
+    let paths = load_ignored_paths(store.state_dir())?;
+    store.reconcile_ignored_sessions(&paths)
 }
 
 /// Re-derive the repository list and persist it.
@@ -122,7 +130,7 @@ async fn refresh_once(store: &Store) -> anyhow::Result<RepositoryPolicyPublishOu
             let _guard = guard;
             let policy = read_store.repository_policy_snapshot()?;
             let mut ignored = policy.ignored_paths.clone();
-            // Import exclusions left by earlier versions.
+            // Include legacy exclusions when rebuilding the repository list.
             ignored.extend(load_ignored_paths(read_store.state_dir())?);
             let sessions = read_store.recent_local_sessions_excluding(
                 0,
@@ -395,9 +403,15 @@ async fn session_folder_listing(
                     .chain(&row.suspected_path)
                     .all(|path| !locations.is_managed(Path::new(path)))
         });
+        let listed_roots = rows
+            .iter()
+            .filter(|row| row.wsl_distro.is_none() && row.enabled)
+            .filter_map(|row| row.repo_root.as_deref())
+            .map(|root| repo_root_identity(Path::new(root)))
+            .collect();
         let codex = home_dir().map(|home| home.join(".codex"));
         let standalone: Vec<_> = store
-            .indexed_session_folders()?
+            .indexed_session_folders(&listed_roots)?
             .into_iter()
             .filter(|(path, _, enabled)| {
                 let folder = Path::new(path);

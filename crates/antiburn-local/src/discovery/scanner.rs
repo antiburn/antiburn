@@ -1429,6 +1429,15 @@ pub fn max_activity_event_epoch(content: &str, agent: AgentKind) -> Option<i64> 
     let is_activity = |value: &serde_json::Value| match agent {
         AgentKind::Claude => claude_activity(value),
         AgentKind::Codex => codex_activity(value),
+        AgentKind::Pi => {
+            value.get("type").and_then(serde_json::Value::as_str) == Some("message")
+                && matches!(
+                    value
+                        .pointer("/message/role")
+                        .and_then(serde_json::Value::as_str),
+                    Some("user" | "assistant" | "toolResult")
+                )
+        }
         _ => false,
     };
 

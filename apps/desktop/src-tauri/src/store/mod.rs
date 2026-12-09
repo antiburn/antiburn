@@ -253,6 +253,8 @@ pub struct RepositoryPolicySnapshot {
     pub ignored_paths: HashSet<String>,
     pub granted_dirs: HashSet<String>,
     pub deferred_dirs: Vec<DeferredPermissionDir>,
+    pub(crate) excluded_session_groups:
+        Arc<HashMap<SessionKey, repositories::ExcludedSessionGroup>>,
 }
 
 /// A repository refresh either publishes as one policy snapshot or loses to a
@@ -1310,6 +1312,9 @@ impl Store {
             ignored_paths,
             granted_dirs,
             deferred_dirs,
+            excluded_session_groups: Arc::new(repositories::read_excluded_session_groups_in(
+                &connection,
+            )?),
         })
     }
 
@@ -2531,6 +2536,7 @@ impl Store {
         tx.execute("DELETE FROM opencode_v2_capture", [])?;
         tx.execute("DELETE FROM opencode_v2_selection", [])?;
         tx.execute("DELETE FROM opencode_legacy_database_key", [])?;
+        tx.execute("DELETE FROM excluded_session_group", [])?;
         let sessions = tx.execute("DELETE FROM session", [])?;
         native_tool_results::clear_local_data_in(&tx)?;
         Store::clear_burn_check_session_data_in(&tx)?;
@@ -2566,6 +2572,11 @@ impl Store {
     pub fn delete_session(&self, key: &SessionKey) -> Result<Option<(Incarnation, Revision)>> {
         let mut connection = self.lock();
         let tx = connection.transaction()?;
+        tx.execute(
+            "DELETE FROM excluded_session_group
+              WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3",
+            params![key.environment_key, key.agent, key.session_id],
+        )?;
         let removed = delete_session_in(&tx, key)?;
         if removed.is_some() && key.environment_key == "native" {
             reconcile_project_deferrals(&tx)?;

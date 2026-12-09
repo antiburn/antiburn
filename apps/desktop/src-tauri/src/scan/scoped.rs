@@ -343,7 +343,10 @@ pub(super) fn direct_live_logs(
 /// Stat one allowed, regular source file on a blocking thread. Its current
 /// modification time bounds activity when the transcript has no usable time.
 pub(super) fn live_file_log(agent: AgentKind, path: PathBuf) -> Option<SessionLog> {
-    if !super::watch::source_path_allowed(&path) {
+    if (agent == AgentKind::Claude
+        && antiburn_local::discovery::agents::claude::is_audit_log(&path))
+        || !super::watch::source_path_allowed(&path)
+    {
         return None;
     }
     let metadata = std::fs::symlink_metadata(&path).ok()?;
@@ -694,6 +697,17 @@ mod tests {
         let logs = direct_live_logs(&[path], &home, &BTreeSet::new());
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].updated_at, Some(42));
+    }
+
+    #[test]
+    fn claude_audit_logs_cannot_enter_through_a_file_hint() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let audit = home.join(".claude/projects/project/Audit1.jsonl");
+        std::fs::create_dir_all(audit.parent().unwrap()).unwrap();
+        std::fs::write(&audit, "{}\n").unwrap();
+        assert!(direct_live_logs(std::slice::from_ref(&audit), &home, &BTreeSet::new()).is_empty());
+        assert!(live_file_log(AgentKind::Claude, audit).is_none());
     }
 
     fn lookup_for(

@@ -116,7 +116,23 @@ pub const MIGRATIONS: &[&str] = &[
     V98,
     V99,
     V100,
+    V101,
 ];
+
+/// Keep the source binding when an excluded session loses its index row.
+const V101: &str = r#"
+CREATE TABLE excluded_session_group (
+    environment_key TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    source_kind TEXT NOT NULL,
+    source_label TEXT NOT NULL,
+    cwd TEXT,
+    project_root TEXT NOT NULL,
+    last_activity_epoch INTEGER NOT NULL,
+    PRIMARY KEY (environment_key, agent, session_id)
+) STRICT, WITHOUT ROWID;
+"#;
 
 /// Keep local repository grouping separate from the working directory.
 const V100: &str = r#"
