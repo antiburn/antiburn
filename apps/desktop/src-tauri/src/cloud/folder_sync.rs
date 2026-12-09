@@ -18,8 +18,8 @@ use super::{
 };
 use antiburn_cloud_sync::{
     policy::{
-        BytesLeft, FolderDecision, PolicyOwner, PolicySnapshot, PolicyStore, RepositoryId,
-        SyncProgress, Workspace,
+        BytesLeft, FolderChoice, FolderDecision, PolicyOwner, PolicySnapshot, PolicyStore,
+        RepositoryId, SaveAuthority, SyncProgress, Workspace,
     },
     queue::Queue,
 };
@@ -79,26 +79,7 @@ impl Host {
     async fn queue(&self) -> Result<&Queue, String> {
         self.queue
             .get_or_try_init(|| async {
-                let path = crate::store::database_path(&self.directory);
-                let database_path = path.clone();
-                tokio::task::spawn_blocking(move || {
-                    let mut connection = rusqlite::Connection::open(database_path)?;
-                    PolicyStore::migrate(&mut connection)?;
-                    connection.execute_batch(
-                        "CREATE TABLE IF NOT EXISTS cloud_folder_editor (
-                            owner TEXT PRIMARY KEY NOT NULL,
-                            json TEXT NOT NULL
-                        ) STRICT;
-                        CREATE TABLE IF NOT EXISTS cloud_codex_state_seen (
-                            scope TEXT PRIMARY KEY NOT NULL
-                        ) STRICT;",
-                    )?;
-                    Ok::<_, anyhow::Error>(())
-                })
-                .await
-                .map_err(|_| "Could not open folder sync storage.")?
-                .map_err(|_| "Could not open folder sync storage.")?;
-                Queue::open(path)
+                open_queue(crate::store::database_path(&self.directory))
                     .await
                     .map_err(|_| "Could not open folder sync storage.".to_owned())
             })
@@ -109,6 +90,26 @@ impl Host {
         self.wake.notify_one();
         let _ = app.emit(EVENT_CHANGED, ());
     }
+}
+
+/// Set up only the new editor and source tables beside the standalone queue.
+async fn open_queue(path: PathBuf) -> anyhow::Result<Queue> {
+    let queue = Queue::open(path).await?;
+    queue
+        .write(|transaction| {
+            transaction.execute_batch(
+                "CREATE TABLE IF NOT EXISTS cloud_folder_editor (
+                    owner TEXT PRIMARY KEY NOT NULL,
+                    json TEXT NOT NULL
+                ) STRICT;
+                CREATE TABLE IF NOT EXISTS cloud_codex_state_seen (
+                    scope TEXT PRIMARY KEY NOT NULL
+                ) STRICT;",
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
+    Ok(queue)
 }
 
 /// Verify the Personal anchor and the exact grant from the account snapshot.
@@ -264,6 +265,47 @@ struct SavedEditor {
     revision: i64,
     selection: Selection,
     folders: BTreeMap<String, SavedFolder>,
+}
+
+struct FolderReview {
+    expected_revision: i64,
+    policy_revision: i64,
+    selection: Selection,
+    folders: BTreeMap<String, SavedFolder>,
+    choices: BTreeMap<String, FolderChoice>,
+    authority: SaveAuthority,
+}
+
+impl FolderReview {
+    /// Commit the editor choices and their dated approvals together. A stale
+    /// editor revision never changes policy or creates an upload.
+    fn commit(
+        self,
+        transaction: &rusqlite::Transaction<'_>,
+        owner: &PolicyOwner,
+        approved_at_ms: i64,
+    ) -> anyhow::Result<Option<SavedEditor>> {
+        let mut saved = read_saved(transaction, owner)?;
+        if saved.revision != self.expected_revision {
+            return Ok(None);
+        }
+        Queue::save_policy_in(
+            transaction,
+            owner,
+            self.policy_revision,
+            self.choices,
+            &self.authority,
+            approved_at_ms,
+        )?;
+        saved.revision = saved
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("Folder revision limit reached."))?;
+        saved.selection = self.selection;
+        saved.folders = self.folders;
+        write_saved(transaction, owner, &saved)?;
+        Ok(Some(saved))
+    }
 }
 
 async fn load(
@@ -710,32 +752,20 @@ async fn save_confirmed(
         .iter()
         .map(|id| (id.clone(), state.catalog.saved_folder(id)))
         .collect();
-    let proposed = confirmation.selection;
+    let review = FolderReview {
+        expected_revision: expected,
+        policy_revision: policy.revision,
+        selection: confirmation.selection,
+        folders,
+        choices,
+        authority,
+    };
     let admission = lock_reviewed_account(app, account).await?;
     let owner = account.owner.clone();
     let (saved, admission) = queue
         .write(move |transaction| {
-            let mut saved = read_saved(transaction, &owner)?;
-            if saved.revision != expected {
-                return Ok((None, admission));
-            }
-            let milliseconds = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
-            Queue::save_policy_in(
-                transaction,
-                &owner,
-                policy.revision,
-                choices,
-                &authority,
-                i64::try_from(milliseconds)?,
-            )?;
-            saved.revision = saved
-                .revision
-                .checked_add(1)
-                .ok_or_else(|| anyhow::anyhow!("Folder revision limit reached."))?;
-            saved.selection = proposed;
-            saved.folders = folders;
-            write_saved(transaction, &owner, &saved)?;
-            Ok::<_, anyhow::Error>((Some(saved), admission))
+            let saved = review.commit(transaction, &owner, observe::unix_millis())?;
+            Ok::<_, anyhow::Error>((saved, admission))
         })
         .await
         .map_err(|_| "Could not save the folder choices.".to_owned())?;
@@ -877,3 +907,7 @@ async fn lock_reviewed_account(
         })
         .await
 }
+
+#[cfg(test)]
+#[path = "folder_sync/tests/editor_integration_tests.rs"]
+mod tests;
