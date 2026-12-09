@@ -20,6 +20,7 @@ mod signed;
 
 const MAX_API_BYTES: usize = 2 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(15);
+const PART_BYTES_PER_SECOND: u64 = 64 * 1024;
 const MAX_CAPTURE_BYTES: u64 = 1_000_000_000;
 
 /// Host authorization purpose. Object storage never receives an API bearer.
@@ -74,6 +75,7 @@ impl HttpTransportFactory {
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .no_proxy()
+            .connect_timeout(TIMEOUT)
             .timeout(TIMEOUT)
             .build()
             .map_err(|_| TransportError::Offline)?;
@@ -398,7 +400,7 @@ impl HttpTransport {
         Ok(self.decode(response)?)
     }
 
-    fn put<E: From<TransportError>>(
+    fn put<E: From<TransportError> + IsConflict>(
         &mut self,
         reservation: &str,
         manifest: &CaptureManifest,
@@ -408,26 +410,39 @@ impl HttpTransport {
         check_spool: &dyn Fn() -> Result<(), E>,
     ) -> Result<(), E> {
         self.check_identity(&manifest.identity)?;
-        let response = self.request(
-            Route::PartGrant,
-            &serde_json::json!({
-                "reservation_id": reservation, "manifest_sha256": plan.manifest_sha256,
-                "plan_id": plan.plan_id, "key": key,
-            }),
-            check_spool,
-        )?;
-        let previous_attempt = self.known_attempt.clone();
-        let reported_attempt = response.attempt.clone();
-        let part = self.decode(response)?;
-        if previous_attempt != self.known_attempt || reported_attempt != self.known_attempt {
+        let grant = serde_json::json!({
+            "reservation_id": reservation, "manifest_sha256": plan.manifest_sha256,
+            "plan_id": plan.plan_id, "key": key,
+        });
+        let response = match self.request(Route::PartGrant, &grant, check_spool) {
+            Err(error) if error.is_conflict() => {
+                let previous_attempt = self.known_attempt.clone();
+                self.renew(&Binding::new(reservation, Some(plan)), check_spool)?;
+                if self.known_attempt != previous_attempt {
+                    // The spool saves the renewal and checks status before another part.
+                    return Err(TransportError::Offline.into());
+                }
+                self.request(Route::PartGrant, &grant, check_spool)?
+            }
+            result => result?,
+        };
+        if response.status != 200 {
+            return Err(TransportError::Rejected.into());
+        }
+        if response.attempt.is_some() && response.attempt != self.known_attempt {
             return Err(TransportError::Offline.into());
         }
+        let part = serde_json::from_slice(&response.body).map_err(|_| TransportError::Rejected)?;
         let (url, headers) = signed::request(part, chunk, self.resource.scheme() == "http")?;
         drop(self.bearer(Operation::Put)?);
         check_spool()?;
         let request = self
             .client
             .request(Method::PUT, url)
+            .timeout(
+                TIMEOUT
+                    + Duration::from_secs(chunk.compressed_bytes.div_ceil(PART_BYTES_PER_SECOND)),
+            )
             .headers(headers)
             .body(body);
         let response = self
@@ -581,6 +596,16 @@ impl Transport for HttpTransport {
         self.read_status(reservation, manifest, plan, check_spool, save_attempt)
     }
 
+    fn status_with_checkpoint(
+        &mut self,
+        reservation: &str,
+        manifest: &CaptureManifest,
+        plan: &UploadPlan,
+        save_attempt: &mut dyn FnMut(UploadAttempt) -> Result<(), CaptureError>,
+    ) -> Result<ServerStatus, CaptureError> {
+        self.read_status(reservation, manifest, plan, &|| Ok(()), save_attempt)
+    }
+
     fn upload_part(
         &mut self,
         reservation: &str,
@@ -590,23 +615,33 @@ impl Transport for HttpTransport {
         chunk: &Chunk,
         body: &mut dyn Read,
     ) -> Result<(), TransportError> {
-        if chunk.compressed_bytes > signed::MAX_PART_BYTES {
-            return Err(TransportError::Rejected);
-        }
-        let mut bytes = Vec::new();
-        body.take(chunk.compressed_bytes + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| TransportError::Offline)?;
-        if bytes.len() as u64 != chunk.compressed_bytes {
-            return Err(TransportError::Rejected);
-        }
         self.put(
             reservation,
             manifest,
             plan,
             (key, chunk),
-            bytes.into(),
+            read_part_body(body, chunk)?,
             &|| Ok(()),
+        )
+    }
+
+    fn upload_part_with_spool_check(
+        &mut self,
+        reservation: &str,
+        manifest: &CaptureManifest,
+        plan: &UploadPlan,
+        part: (&ChunkKey, &Chunk),
+        body: &mut dyn Read,
+        check_spool: &dyn Fn() -> Result<(), CaptureError>,
+    ) -> Result<(), CaptureError> {
+        check_spool()?;
+        self.put(
+            reservation,
+            manifest,
+            plan,
+            part,
+            read_part_body(body, part.1)?,
+            check_spool,
         )
     }
 
@@ -650,6 +685,20 @@ impl Transport for HttpTransport {
     ) -> Result<(), CaptureError> {
         self.finalize(reservation, manifest, plan, check_spool)
     }
+}
+
+fn read_part_body(body: &mut dyn Read, chunk: &Chunk) -> Result<reqwest::Body, TransportError> {
+    if chunk.compressed_bytes > signed::MAX_PART_BYTES {
+        return Err(TransportError::Rejected);
+    }
+    let mut bytes = Vec::new();
+    body.take(chunk.compressed_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| TransportError::Offline)?;
+    if bytes.len() as u64 != chunk.compressed_bytes {
+        return Err(TransportError::Rejected);
+    }
+    Ok(bytes.into())
 }
 
 /// Keep a spool error from being misinterpreted as a lease conflict.
