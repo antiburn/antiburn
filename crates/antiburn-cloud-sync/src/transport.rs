@@ -327,7 +327,9 @@ impl HttpTransport {
             )?;
         }
         let response = self.send(request, check_spool)?;
-        Ok(self.runtime.block_on(read_api(response, route))?)
+        let response = self.runtime.block_on(read_api(response, route))?;
+        self.dispatch.check_owner()?;
+        Ok(response)
     }
 
     /// The lane runs the first poll while SQLite fences policy writes. Later
@@ -537,6 +539,7 @@ impl HttpTransport {
             .headers(headers)
             .body(body);
         let response = self.send(request, check_spool)?;
+        self.dispatch.check_owner()?;
         if !response.status().is_success() {
             return Err(TransportError::Offline.into());
         }

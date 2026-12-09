@@ -198,11 +198,8 @@ impl PolicyStore {
         if id.is_empty() {
             return Err(PolicyError::InvalidActivity);
         }
-        let known = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM cloud_policy_activity WHERE source_key = ?1 AND activity_id = ?2)",
-            params![fence.source_key, id],
-            |row| row.get::<_, bool>(0),
-        )?;
+        // The interrupted reader did not save the fingerprint. A source
+        // rewrite can hide that fingerprint on one read and restore it later.
         let interrupted_before: Option<i64> = tx.query_row(
             "SELECT interrupted_before_ms FROM cloud_policy_observation_timing WHERE source_key = ?1",
             [&fence.source_key],
@@ -222,15 +219,6 @@ impl PolicyStore {
             )
             .optional()?
             .ok_or(PolicyError::InvalidActivity)?;
-        if !known && interrupted_before.is_some() {
-            // The interrupted read may have seen this fingerprint. Bind it to
-            // the earlier time before another fingerprint can qualify.
-            tx.execute(
-                "UPDATE cloud_policy_observation_timing SET interrupted_before_ms = NULL
-                 WHERE source_key = ?1",
-                [&fence.source_key],
-            )?;
-        }
         Ok(Activity {
             id: id.to_owned(),
             unix_millis,
@@ -256,7 +244,7 @@ impl PolicyStore {
     /// ownership of the database and before starting any source readers.
     pub fn recover_observations(tx: &Transaction<'_>) -> Result<()> {
         // Preexisting tokens without a stored start time cannot establish a
-        // later first read. Zero keeps the next unseen fingerprint unverified.
+        // later first read. Zero keeps unseen fingerprints unverified.
         tx.execute(
             "INSERT INTO cloud_policy_observation_timing (source_key, started_at_ms, interrupted_before_ms)
              SELECT o.source_key, coalesce(t.started_at_ms, 0),

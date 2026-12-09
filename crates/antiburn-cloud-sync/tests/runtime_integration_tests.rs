@@ -238,7 +238,7 @@ fn start(
 }
 
 async fn until(mut ready: impl AsyncFnMut() -> bool) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !ready().await {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

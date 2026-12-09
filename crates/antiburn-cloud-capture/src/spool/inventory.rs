@@ -238,10 +238,13 @@ impl Spool {
         match serde_json::from_slice::<QueueEntry>(&bytes) {
             Ok(next)
                 if next.identity == entry.identity
+                    && next.reservation_request == entry.reservation_request
                     && entry
                         .reservation_id
                         .as_ref()
                         .is_none_or(|id| next.reservation_id.as_ref() == Some(id))
+                    && (entry.reservation_id.is_some()
+                        || next.state == CaptureState::Preparing)
                     && matches!(
                         next.state,
                         CaptureState::Preparing | CaptureState::Queued | CaptureState::Cancelled

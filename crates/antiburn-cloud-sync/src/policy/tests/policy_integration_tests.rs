@@ -25,17 +25,16 @@ fn restart_keeps_an_interrupted_read_as_the_first_possible_observation() {
     let retry = PolicyStore::begin_observation_at(&tx, "source", START + 2)
         .unwrap()
         .unwrap();
-    let first = PolicyStore::record_activity(&tx, &retry, "future", START + 1, START + 2).unwrap();
-    assert!(!first.verified_at(START + 2));
+    let different =
+        PolicyStore::record_activity(&tx, &retry, "older", START - 1, START + 2).unwrap();
+    assert!(different.verified_at(START + 2));
     PolicyStore::finish_observation(&tx, &retry).unwrap();
     let next = PolicyStore::begin_observation_at(&tx, "source", START + 3)
         .unwrap()
         .unwrap();
-    let same = PolicyStore::record_activity(&tx, &next, "future", START + 1, START + 3).unwrap();
-    let different =
-        PolicyStore::record_activity(&tx, &next, "new-turn", START + 2, START + 3).unwrap();
-    assert!(!same.verified_at(START + 3));
-    assert!(different.verified_at(START + 3));
+    let restored =
+        PolicyStore::record_activity(&tx, &next, "future", START + 1, START + 3).unwrap();
+    assert!(!restored.verified_at(START + 3));
 }
 
 fn workspace(id: &str) -> Workspace {

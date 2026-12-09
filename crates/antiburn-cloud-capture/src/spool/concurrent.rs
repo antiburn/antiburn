@@ -187,6 +187,24 @@ impl SpoolClaim {
 
     /// Resolve an uncertain reserve reply without reading the provider source.
     pub fn replay_reservation(&mut self, transport: &mut impl Transport) -> Result<QueueEntry> {
+        self.spool.check_lock()?;
+        let (directory, entry) = self.spool.open_entry(&self.identity.capture_id)?;
+        if entry.identity != self.identity {
+            return Err(Error::IdentityMismatch);
+        }
+        if entry.can_replay_reservation() {
+            let names = directory.names(MAX_DIRECTORY_FILES)?;
+            if names.len() == 2
+                && names
+                    .iter()
+                    .all(|name| matches!(name.as_str(), "record.json" | "record.next"))
+            {
+                // The old record has the exact request. With no staged bytes,
+                // another exact replay can replace an interrupted reply write.
+                self.spool.check_preparation_write(&directory, &entry)?;
+                self.remove_preparation_write(&directory)?;
+            }
+        }
         self.spool.replay_reservation(&self.identity, transport)
     }
 
@@ -290,11 +308,15 @@ impl SpoolClaim {
                 .any(|name| name == "record.next")
         {
             self.spool.check_preparation_write(&directory, &entry)?;
-            self.spool.check_lock()?;
-            directory.remove("record.next", false)?;
-            directory.sync()?;
+            self.remove_preparation_write(&directory)?;
         }
         self.spool.cancel(&self.identity)
+    }
+
+    fn remove_preparation_write(&self, directory: &Directory) -> Result<()> {
+        self.spool.check_lock()?;
+        directory.remove("record.next", false)?;
+        directory.sync()
     }
 
     fn finish_deletion(&self, state: CaptureState) -> Result<bool> {

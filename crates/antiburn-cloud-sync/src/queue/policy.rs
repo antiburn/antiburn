@@ -74,9 +74,8 @@ impl DispatchGuard {
     /// Validate the saved destination, selection, and current approval.
     /// If a revision removed authority, stop before sending the request.
     pub fn check(&self, delivery: &Delivery) -> std::result::Result<(), TransportError> {
-        let offline = |_| TransportError::Offline;
-        self.owner_lock.check().map_err(offline)?;
-        let mut connection = open(&self.queue.path).map_err(offline)?;
+        self.check_owner()?;
+        let mut connection = open(&self.queue.path).map_err(|_| TransportError::Offline)?;
         let tx = connection
             .transaction()
             .map_err(|_| TransportError::Offline)?;
@@ -94,18 +93,19 @@ impl DispatchGuard {
     where
         E: From<TransportError>,
     {
-        self.owner_lock
-            .check()
-            .map_err(|_| TransportError::Offline)?;
+        self.check_owner()?;
         let mut connection = open(&self.queue.path).map_err(|_| TransportError::Offline)?;
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| TransportError::Offline)?;
-        self.owner_lock
-            .check()
-            .map_err(|_| TransportError::Offline)?;
+        self.check_owner()?;
         self.check_in(&tx, delivery)?;
         start()
+    }
+
+    /// Check database ownership without dropping replies to revoked requests.
+    pub(crate) fn check_owner(&self) -> std::result::Result<(), TransportError> {
+        self.owner_lock.check().map_err(|_| TransportError::Offline)
     }
 
     fn check_in(
@@ -160,8 +160,12 @@ impl DispatchGuard {
         attempt: Option<&str>,
         operation: &str,
     ) -> std::result::Result<(), TransportError> {
-        let connection = open(&self.queue.path).map_err(|_| TransportError::Offline)?;
-        let changed = connection.execute(
+        let mut connection = open(&self.queue.path).map_err(|_| TransportError::Offline)?;
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| TransportError::Offline)?;
+        self.check_owner()?;
+        let changed = tx.execute(
             "INSERT INTO sync_transfer_replays (capture_id, attempt, operation, sent, last_sent_at_ms)
              VALUES (?1, ?2, ?3, 1, ?4)
              ON CONFLICT (capture_id, attempt, operation) DO UPDATE
@@ -174,7 +178,7 @@ impl DispatchGuard {
         if changed == 0 {
             return Err(TransportError::Backpressure);
         }
-        Ok(())
+        tx.commit().map_err(|_| TransportError::Offline)
     }
 }
 

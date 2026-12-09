@@ -55,8 +55,9 @@ and first-read activity times. It resolves the page against the current dated
 approvals. A new approval can select saved observations without a new store walk.
 The queue keeps one delivery per owned activity and destination.
 Before a source read, the queue saves when the read can start. If the process
-stops before saving the result, the next unseen activity uses that earlier time.
-An unchanged reread cannot make future-dated activity eligible.
+stops before saving the result, unseen activity for that source uses the
+earlier time. The queue cannot prove which fingerprint the interrupted read
+saw, so previously unseen activity dated after that time stays unverified.
 
 The worker reopens a source by format and checks the activity, version, and
 owned working directory against the selection. The current export path requires

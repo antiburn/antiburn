@@ -623,6 +623,31 @@ fn lost_reservation_replays_the_durable_request_after_restart_without_the_source
 }
 
 #[test]
+fn interrupted_reservation_reply_write_replays_the_durable_request() {
+    let mut fixture = Fixture::new(Some(TransportError::Offline));
+    let record = fixture.record();
+    fixture.transport.exact_request_record = Some(record.clone());
+    assert!(fixture.capture().is_err());
+    let request = fixture.transport.requests[0].clone();
+    let mut reply: QueueEntry = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    reply.reservation_id = Some("reservation".into());
+    let mut partial = serde_json::to_vec(&reply).unwrap();
+    partial.pop();
+    let temporary = record.with_file_name("record.next");
+    fs::write(&temporary, partial).unwrap();
+    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::remove_file(fixture.candidate.source_path()).unwrap();
+    drop(fixture.spool);
+
+    let spool = ConcurrentSpool::open(&fixture.path, Limits::default()).unwrap();
+    let mut claim = spool.claim_saved(fixture.identity).unwrap();
+    let saved = claim.replay_reservation(&mut fixture.transport).unwrap();
+    assert_eq!(saved.reservation_id.as_deref(), Some("reservation"));
+    assert_eq!(fixture.transport.requests, [request.clone(), request]);
+    assert!(claim.is_empty_preparation(&saved).unwrap());
+}
+
+#[test]
 fn reservation_replay_does_not_dispatch_after_the_lock_is_replaced() {
     let mut fixture = Fixture::new(Some(TransportError::Offline));
     fixture.transport.exact_request_record = Some(fixture.record());
