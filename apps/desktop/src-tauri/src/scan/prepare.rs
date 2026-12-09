@@ -243,7 +243,7 @@ async fn admit_record(
     let previous = previous.filter(|previous| {
         previous.key == record.key
             && previous.source_kind == record.source_kind
-            && previous.source_label == record.source_label
+            && same_group_source_label(&record, &previous.source_label)
     });
     if record.recorded_cwd.is_none() && record.cwd.is_none() {
         record.cwd = previous.and_then(|record| record.cwd.clone());
@@ -257,7 +257,7 @@ async fn admit_record(
         .get(&record.key)
         .filter(|group| {
             group.source_kind == record.source_kind
-                && group.source_label == record.source_label
+                && same_group_source_label(&record, &group.source_label)
                 && group.cwd == record.cwd
         })
         .map(|group| group.project_root.as_str());
@@ -332,6 +332,21 @@ async fn admit_record(
     }
     changed |= set_project_root(&mut record, root.as_deref().or(historical_root));
     PreparationOutcome::Accepted { record, changed }
+}
+
+/// A verified native OpenCode key stays bound to one database across a format
+/// upgrade. Other sources must retain their exact labels.
+fn same_group_source_label(record: &SessionRecord, saved_label: &str) -> bool {
+    use crate::store::native_opencode_sqlite_format;
+
+    saved_label == record.source_label
+        || (native_opencode_sqlite_format(&record.key, &record.source_kind, saved_label).is_some()
+            && native_opencode_sqlite_format(
+                &record.key,
+                &record.source_kind,
+                &record.source_label,
+            )
+            .is_some())
 }
 
 /// Return whether the session's display grouping needs a database update.
@@ -438,6 +453,34 @@ mod tests {
         time::OffsetDateTime::parse(EVENT_TIME, &time::format_description::well_known::Rfc3339)
             .expect("parse fixture timestamp")
             .unix_timestamp()
+    }
+
+    #[tokio::test]
+    async fn scoped_opencode_retains_the_saved_group_across_format_upgrade() {
+        use crate::store::selected_source::OpenCodeDatabaseBinding;
+
+        let fixture = Fixture::new();
+        let DescribeOutcome::Session(mut record) =
+            describe_one(fixture.log.clone(), &fixture.home(), None).await
+        else {
+            panic!("expected a synthetic session record");
+        };
+        record.key = OpenCodeDatabaseBinding {
+            database_path: fixture.home().join("opencode.db"),
+            file_identity: "synthetic-database".into(),
+        }
+        .session_key(SESSION_ID);
+        record.source_kind = "providerDb".into();
+        record.source_label =
+            crate::store::selected_source::opencode_v2_source_label(&record.key.session_id);
+        let legacy = format!("opencode:{}", record.key.session_id);
+        assert!(same_group_source_label(&record, &legacy));
+        assert!(!same_group_source_label(
+            &record,
+            "opencode:another-session"
+        ));
+        record.key.environment_key = "wsl:test".into();
+        assert!(!same_group_source_label(&record, &legacy));
     }
 
     fn git_command(cwd: &Path, args: &[&str]) {
