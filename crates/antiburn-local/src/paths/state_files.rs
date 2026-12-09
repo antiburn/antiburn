@@ -94,8 +94,7 @@ pub async fn replace_file_durable(tmp: &Path, path: &Path) -> io::Result<()> {
         .map_err(io::Error::other)?
 }
 
-/// Replace a flushed temporary file on a blocking worker without exposing partial data.
-pub fn replace_file_durable_blocking(tmp: &Path, path: &Path) -> io::Result<()> {
+fn replace_file_durable_blocking(tmp: &Path, path: &Path) -> io::Result<()> {
     replace_file(tmp, path)?;
     let parent = path
         .parent()

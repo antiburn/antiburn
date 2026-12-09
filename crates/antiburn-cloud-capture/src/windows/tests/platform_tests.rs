@@ -3,14 +3,9 @@ use crate::{EntryKind, Error, Limits, SourceDirectoryEntries, Spool, directory::
 use std::{fs, io::Write, process::Command};
 
 #[test]
-fn accepts_drive_and_unc_paths_only_in_supported_namespaces() {
-    for path in [
-        r"C:\work\repo",
-        r"\\?\C:\work\repo",
-        r"\\server\share\work",
-        r"\\?\UNC\server\share\work",
-    ] {
-        assert!(split_path(Path::new(path), false).is_ok(), "{path}");
+fn accepts_fixed_drive_syntax_and_refuses_unc_namespaces() {
+    for path in [r"C:\work\repo", r"\\?\C:\work\repo"] {
+        assert!(split_path(Path::new(path)).is_ok(), "{path}");
     }
     for path in [
         r"C:work",
@@ -21,12 +16,47 @@ fn accepts_drive_and_unc_paths_only_in_supported_namespaces() {
         r"C:\work\Lpt².config",
         r"\\.\C:\work\repo",
         r"\\?\GLOBALROOT\Device\HarddiskVolume1\work",
+        r"\\server\share\work",
+        r"\\?\UNC\server\share\work",
     ] {
-        assert!(split_path(Path::new(path), false).is_err(), "{path}");
+        assert!(split_path(Path::new(path)).is_err(), "{path}");
     }
-    assert!(split_path(Path::new(r"\\server\share\work"), true).is_err());
 }
 
+#[test]
+fn rejects_a_real_subst_drive_before_admitting_its_files() {
+    use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
+
+    struct SubstDrive(String);
+    impl Drop for SubstDrive {
+        fn drop(&mut self) {
+            let _ = Command::new("subst.exe").args([&self.0, "/D"]).output();
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("session.jsonl"), "{}\n").unwrap();
+    let mask = unsafe { GetLogicalDrives() };
+    assert_ne!(mask, 0);
+    let letter = (b'D'..=b'Z')
+        .rev()
+        .find(|letter| mask & (1 << (*letter - b'A')) == 0)
+        .unwrap();
+    let name = format!("{}:", char::from(letter));
+    let output = Command::new("subst.exe")
+        .arg(&name)
+        .arg(temp.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let drive = SubstDrive(name);
+    let alias = PathBuf::from(format!("{}\\session.jsonl", drive.0));
+    assert!(alias.is_file());
+    assert_eq!(
+        open_source(&alias, false).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+}
 #[test]
 fn drive_aliases_open_the_same_object_and_replacement_changes_identity() {
     let temp = tempfile::tempdir().unwrap();
@@ -161,4 +191,39 @@ fn directory_publishes_and_reopens_flushed_records() {
         published.read_bounded("record.json", 128).unwrap(),
         b"replacement"
     );
+}
+
+#[test]
+fn private_rename_stays_in_the_open_directory_after_path_replacement() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("spool");
+    let original = temp.path().join("original");
+    let directory = PrivateDirectory::open(&path).unwrap();
+    let mut file = directory.file("record.next", true).unwrap();
+    file.write_all(b"first directory").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    fs::rename(&path, &original).unwrap();
+    fs::create_dir(&path).unwrap();
+    directory.replace("record.next", "record.json").unwrap();
+    assert_eq!(
+        fs::read(original.join("record.json")).unwrap(),
+        b"first directory"
+    );
+    assert!(!path.join("record.json").exists());
+}
+
+#[test]
+fn auth_owner_and_parents_cannot_be_renamed_and_linked_state_is_rejected() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = PrivateDirectory::open_auth(temp.path()).unwrap();
+    let owner = directory.owner_file("owner.lock").unwrap();
+    let auth = temp.path().join("cloud/auth");
+    assert!(fs::rename(auth.join("owner.lock"), auth.join("old.lock")).is_err());
+    assert!(fs::rename(&auth, temp.path().join("moved")).is_err());
+    assert!(fs::rename(temp.path().join("cloud"), temp.path().join("moved")).is_err());
+    directory.file("state.json", true).unwrap();
+    fs::hard_link(auth.join("state.json"), auth.join("alias")).unwrap();
+    assert!(directory.file("state.json", false).is_err());
+    drop(owner);
 }

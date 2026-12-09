@@ -650,7 +650,12 @@ pub struct KeyringVault {
 }
 impl KeyringVault {
     /// Derive the namespace in memory without opening the keyring during UI setup.
-    pub fn new(service: String, directory: &std::path::Path, config: Option<&Config>) -> Self {
+    pub fn new(
+        service: String,
+        directory: &std::path::Path,
+        config: Option<&Config>,
+        #[cfg(windows)] state: super::state::StateStore,
+    ) -> Self {
         let mut hash = Sha256::new();
         hash.update(directory.as_os_str().as_encoded_bytes());
         if let Some(config) = config {
@@ -662,7 +667,7 @@ impl KeyringVault {
         let account = format!("cloud-grant-{}", URL_SAFE_NO_PAD.encode(hash.finalize()));
         Self {
             #[cfg(windows)]
-            windows: windows_vault::WindowsVault::new(directory, &service, &account),
+            windows: windows_vault::WindowsVault::new(state, &service, &account),
             service,
             account,
         }
@@ -696,10 +701,10 @@ impl KeyringVault {
 impl Vault for KeyringVault {
     fn read(&self) -> Result<Option<Credential>, Failure> {
         #[cfg(windows)]
-        let data = match self.windows.read()? {
-            Some(data) => Some(data),
+        let (data, legacy) = match self.windows.read()? {
+            Some(data) => (Some(data), false),
             // A readable or damaged DPAPI file never falls back to an older proof.
-            None => self.read_keyring()?,
+            None => (self.read_keyring()?, true),
         };
         #[cfg(not(windows))]
         let data = self.read_keyring()?;
@@ -715,6 +720,14 @@ impl Vault for KeyringVault {
         {
             return Err(Failure::CredentialFailed);
         }
+        #[cfg(windows)]
+        if legacy {
+            // The shared profile owner lock stays held. Retire the old proof
+            // before storing or returning it so a later missing file cannot
+            // revive it after refresh. A failed save requires sign-in again.
+            self.write_keyring(None)?;
+            self.windows.write(Some(&data))?;
+        }
         Ok(Some(credential))
     }
 
@@ -725,11 +738,7 @@ impl Vault for KeyringVault {
             .map_err(|_| Failure::CredentialFailed)?;
         #[cfg(windows)]
         {
-            if value.is_none() {
-                // Delete legacy proof first. An interrupted cleanup must not
-                // make a deleted DPAPI proof fall back to the old entry.
-                self.write_keyring(None)?;
-            }
+            self.write_keyring(None)?;
             self.windows.write(value.as_deref().map(str::as_bytes))
         }
         #[cfg(not(windows))]

@@ -14,8 +14,9 @@ use windows_sys::Win32::{
             GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
         },
         CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
-        GetSecurityDescriptorControl, GetTokenInformation, OBJECT_INHERIT_ACE,
+        GetSecurityDescriptorControl, GetTokenInformation, IsWellKnownSid, OBJECT_INHERIT_ACE,
         OWNER_SECURITY_INFORMATION, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        WinBuiltinAdministratorsSid, WinLocalSystemSid,
     },
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_ALL_ACCESS, GetFileInformationByHandle,
@@ -86,7 +87,7 @@ impl PrivatePolicy {
     }
 
     /// Read policy from the opened object. Never trust a separate path lookup.
-    pub(super) fn verify(&self, file: &File) -> io::Result<()> {
+    pub(super) fn verify(&self, file: &File, profile_acl: bool) -> io::Result<()> {
         let mut owner = null_mut();
         let mut dacl = null_mut();
         let mut descriptor = null_mut();
@@ -115,29 +116,45 @@ impl PrivatePolicy {
         }
         if owner.is_null()
             || unsafe { EqualSid(owner, user) } == 0
-            || control & SE_DACL_PROTECTED == 0
             || dacl.is_null()
-            || unsafe { (*dacl).AceCount } != 1
+            || (!profile_acl
+                && (control & SE_DACL_PROTECTED == 0 || unsafe { (*dacl).AceCount } != 1))
         {
             return Err(unprivate());
         }
-        let mut ace = null_mut();
-        if unsafe { GetAce(dacl, 0, &mut ace) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let header = unsafe { &*ace.cast::<ACE_HEADER>() };
         let flags = if self.directory {
             OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
         } else {
             0
         };
-        if header.AceType != 0 || u32::from(header.AceFlags) != flags {
-            return Err(unprivate());
-        }
-        let allowed = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
-        let sid = addr_of!(allowed.SidStart).cast_mut().cast();
-        if allowed.Mask != FILE_ALL_ACCESS || unsafe { EqualSid(sid, user) } == 0 {
-            return Err(unprivate());
+        for index in 0..u32::from(unsafe { (*dacl).AceCount }) {
+            let mut ace = null_mut();
+            if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+            // A deny entry grants no access. Existing app data can inherit such entries.
+            if profile_acl && header.AceType == 1 {
+                continue;
+            }
+            if header.AceType != 0 {
+                return Err(unprivate());
+            }
+            let allowed = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
+            let sid = addr_of!(allowed.SidStart).cast_mut().cast();
+            let mine = unsafe { EqualSid(sid, user) } != 0;
+            if profile_acl {
+                let system = unsafe { IsWellKnownSid(sid, WinLocalSystemSid) } != 0;
+                let admins = unsafe { IsWellKnownSid(sid, WinBuiltinAdministratorsSid) } != 0;
+                if !mine && !system && !admins {
+                    return Err(unprivate());
+                }
+            } else if !mine
+                || allowed.Mask != FILE_ALL_ACCESS
+                || u32::from(header.AceFlags) != flags
+            {
+                return Err(unprivate());
+            }
         }
         if !self.directory {
             let mut info = BY_HANDLE_FILE_INFORMATION::default();

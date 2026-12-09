@@ -66,7 +66,7 @@ impl Directory {
     /// Create or reopen a private child without changing its ACL.
     pub(crate) fn create_dir(&self, name: &str) -> Result<Self> {
         Ok(Self::Spool(PrivateDirectory::open_relative(
-            &self.private()?.0,
+            &self.private()?.file,
             OsStr::new(name),
             true,
         )?))
@@ -75,7 +75,7 @@ impl Directory {
     /// Reopen an existing private child without changing its ACL.
     pub(crate) fn open_dir(&self, name: &str) -> Result<Self> {
         Ok(Self::Spool(PrivateDirectory::open_relative(
-            &self.private()?.0,
+            &self.private()?.file,
             OsStr::new(name),
             false,
         )?))
@@ -89,11 +89,13 @@ impl Directory {
     /// Append only when the existing record proves it is this interrupted write.
     pub(crate) fn finish_record_write(&self, expected: &[u8], prefix_bytes: usize) -> Result<bool> {
         let mut file = private_open(
-            &self.private()?.0,
+            &self.private()?.file,
             OsStr::new("record.next"),
             false,
             GENERIC_WRITE,
+            FILE_OPEN,
             false,
+            SHARE_ALL,
         )?;
         let mut written = Vec::new();
         (&mut file)
@@ -109,14 +111,18 @@ impl Directory {
         Ok(true)
     }
 
-    /// Use write-through renames for publication. Only records can replace a name.
+    /// Open the queue owner by name without allowing Windows to unlink it.
+    pub(crate) fn owner_file(&self) -> Result<File> {
+        Ok(self.private()?.owner_file("queue.lock")?)
+    }
+
+    /// Use the pinned directory for publication. Only records can replace a name.
     pub(crate) fn rename(&self, from: &str, to: &str) -> Result<()> {
         let private = self.private()?;
         if from == "record.next" && to == "record.json" {
             private.replace(from, to)?;
         } else {
-            self.open_dir(from)?;
-            private.rename(from, to, false)?;
+            private.rename(from, to, true, false)?;
         }
         Ok(())
     }
@@ -126,7 +132,7 @@ impl Directory {
         Ok(self.private()?.remove(name, directory)?)
     }
 
-    /// Windows publishes with write-through renames. Cleanup may replay after a crash.
+    /// Windows flushes file data before publication. Cleanup may replay after a crash.
     pub(crate) fn sync(&self) -> Result<()> {
         self.private()?;
         Ok(())
@@ -134,7 +140,7 @@ impl Directory {
 
     pub(in crate::windows) fn handle(&self) -> &File {
         match self {
-            Self::Source(file) | Self::Spool(PrivateDirectory(file)) => file,
+            Self::Source(file) | Self::Spool(PrivateDirectory { file, .. }) => file,
         }
     }
 

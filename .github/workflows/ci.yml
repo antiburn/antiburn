@@ -444,6 +444,7 @@ jobs:
           cargo nextest run --manifest-path apps/desktop/src-tauri/Cargo.toml
           --locked --features cloud --lib
           -E 'test(cloud::auth::windows_vault::tests::) |
+          test(=cloud::capture::disabled_host_does_not_create_a_windows_spool) |
           test(=cloud::tests::interrupted_state_write_leaves_the_committed_generation_in_control) |
           test(=cloud::tests::cloud_lock_serializes_separate_processes)'
 

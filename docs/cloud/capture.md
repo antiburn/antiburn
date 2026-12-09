@@ -655,8 +655,8 @@ points and files with more than one hard link. Windows Desktop capture remains
 unavailable pending native tests.
 
 Chunks and queue records are synced before publication. Record updates use
-write, file sync, and atomic rename. Unix also syncs the directory. Windows uses
-a write-through rename. Before reserve, the spool
+write, file sync, and atomic rename. Unix also syncs the directory. Windows
+renames entries relative to the open directory. Before reserve, the spool
 writes `.new-<id>/record.next`, renames the file to `record.json`, then renames
 the directory to `<id>`. On restart, it removes an unpublished directory if it
 is empty or contains only the complete initial record for that ID under either

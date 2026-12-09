@@ -369,7 +369,14 @@ pub fn initialize(
     #[cfg(debug_assertions)]
     app.add_capability(include_str!("../../cloud-capabilities/dev.json"))?;
     let config = Config::from_build();
-    let vault = KeyringVault::new(app.config().identifier.clone(), directory, config.as_ref());
+    let state = state::StateStore::new(directory);
+    let vault = KeyringVault::new(
+        app.config().identifier.clone(),
+        directory,
+        config.as_ref(),
+        #[cfg(windows)]
+        state.clone(),
+    );
     app.manage(Controller {
         auth_changes: BlockingWork::default(),
         sync_work: BlockingWork::default(),
@@ -380,7 +387,7 @@ pub fn initialize(
             config.clone(),
             Box::new(vault),
             Box::new(HttpTransport),
-            state::StateStore::new(directory),
+            state,
         )),
         attempt_generation: AtomicU64::new(0),
         sign_in_generation: AtomicU64::new(0),

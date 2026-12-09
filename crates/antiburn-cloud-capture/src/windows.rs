@@ -10,7 +10,7 @@ mod tests;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::mem::{MaybeUninit, size_of};
+use std::mem::{MaybeUninit, offset_of, size_of};
 use std::os::windows::{
     ffi::{OsStrExt, OsStringExt},
     fs::{MetadataExt, OpenOptionsExt},
@@ -22,7 +22,7 @@ use windows_sys::Wdk::{
     Foundation::OBJECT_ATTRIBUTES,
     Storage::FileSystem::{
         FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF,
-        FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+        FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, FILE_WRITE_THROUGH, NtCreateFile,
     },
 };
 use windows_sys::Win32::{
@@ -33,17 +33,18 @@ use windows_sys::Win32::{
     Storage::FileSystem::{
         DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
-        FileDispositionInfo, FileIdInfo, GetDriveTypeW, GetFileInformationByHandleEx, GetFileType,
-        GetFinalPathNameByHandleW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-        READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_GUID,
+        FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_TYPE_DISK, FileDispositionInfo,
+        FileIdInfo, FileRenameInfo, GetDriveTypeW, GetFileInformationByHandleEx, GetFileType,
+        QueryDosDeviceW, READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle,
     },
-    System::WindowsProgramming::{DRIVE_FIXED, DRIVE_UNKNOWN},
+    System::WindowsProgramming::DRIVE_FIXED,
 };
 
 const MAX_PATH_UNITS: usize = 32_767;
 const MAX_COMPONENTS: usize = 128;
-const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+const SHARE_READ_WRITE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
+const SHARE_ALL: u32 = SHARE_READ_WRITE | FILE_SHARE_DELETE;
 
 fn invalid_path() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "unsupported Windows path")
@@ -84,7 +85,7 @@ fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain(Some(0)).collect()
 }
 
-fn split_path(path: &Path, local_only: bool) -> io::Result<(PathBuf, Vec<Vec<u16>>)> {
+fn split_path(path: &Path) -> io::Result<(PathBuf, Vec<Vec<u16>>)> {
     if !path.is_absolute() || path.as_os_str().encode_wide().count() >= MAX_PATH_UNITS {
         return Err(invalid_path());
     }
@@ -103,16 +104,6 @@ fn split_path(path: &Path, local_only: bool) -> io::Result<(PathBuf, Vec<Vec<u16
     let root = match prefix.kind() {
         Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
             PathBuf::from(format!(r"{}:\", char::from(drive)))
-        }
-        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) if !local_only => {
-            component(server)?;
-            component(share)?;
-            let mut root = OsString::from(r"\\?\UNC\");
-            root.push(server);
-            root.push(r"\");
-            root.push(share);
-            root.push(r"\");
-            PathBuf::from(root)
         }
         _ => return Err(invalid_path()),
     };
@@ -149,15 +140,33 @@ fn check_disk(file: &File, directory: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn open_root(root: &Path, local_only: bool) -> io::Result<File> {
-    // SAFETY: the root is a terminated drive or UNC share.
-    let drive_type = unsafe { GetDriveTypeW(wide(root).as_ptr()) };
-    if (local_only && drive_type != DRIVE_FIXED) || drive_type == DRIVE_UNKNOWN {
+fn open_root(root: &Path, access: u32, sharing: u32) -> io::Result<File> {
+    let root_name = wide(root);
+    let [letter, colon, _, 0] = root_name.as_slice() else {
+        return Err(invalid_path());
+    };
+    let drive = [*letter, *colon, 0];
+    let mut mapping = [0u16; 512];
+    // SAFETY: both drive names are terminated and the mapping buffer is writable.
+    let count =
+        unsafe { QueryDosDeviceW(drive.as_ptr(), mapping.as_mut_ptr(), mapping.len() as u32) };
+    if count == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let device = String::from_utf16_lossy(mapping.split(|unit| *unit == 0).next().unwrap_or(&[]));
+    // A SUBST drive maps to another DOS name or a subdirectory, not a volume device.
+    if !device
+        .strip_prefix(r"\Device\HarddiskVolume")
+        .is_some_and(|volume| {
+            !volume.is_empty() && volume.bytes().all(|byte| byte.is_ascii_digit())
+        })
+        || unsafe { GetDriveTypeW(root_name.as_ptr()) } != DRIVE_FIXED
+    {
         return Err(invalid_path());
     }
     let file = OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .share_mode(SHARE_ALL)
+        .access_mode(access)
+        .share_mode(sharing)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(root)?;
     check_disk(&file, true)?;
@@ -171,6 +180,26 @@ fn open_relative(
     access: u32,
     disposition: u32,
     descriptor: *mut std::ffi::c_void,
+) -> io::Result<File> {
+    open_relative_with_sharing(
+        parent,
+        name,
+        directory,
+        access,
+        disposition,
+        descriptor,
+        SHARE_ALL,
+    )
+}
+
+fn open_relative_with_sharing(
+    parent: &File,
+    name: &[u16],
+    directory: Option<bool>,
+    access: u32,
+    disposition: u32,
+    descriptor: *mut std::ffi::c_void,
+    sharing: u32,
 ) -> io::Result<File> {
     let byte_len = size_of_val(name) as u16;
     let name = UNICODE_STRING {
@@ -193,6 +222,11 @@ fn open_relative(
         Some(false) => FILE_NON_DIRECTORY_FILE,
         None => 0,
     };
+    let durable_write = if access & GENERIC_WRITE != 0 {
+        FILE_WRITE_THROUGH
+    } else {
+        0
+    };
     // SAFETY: the name and optional security descriptor stay live for this
     // synchronous call. A successful call gives ownership of one handle.
     let result = unsafe {
@@ -203,9 +237,9 @@ fn open_relative(
             status.as_mut_ptr(),
             null(),
             FILE_ATTRIBUTE_NORMAL,
-            SHARE_ALL,
+            sharing,
             disposition,
-            FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT | kind,
+            FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT | kind | durable_write,
             null(),
             0,
         )
@@ -223,10 +257,10 @@ fn open_relative(
     Ok(file)
 }
 
-fn walk_path(path: &Path, directory: bool, access: u32, local_only: bool) -> io::Result<File> {
-    let (root, names) = split_path(path, local_only)?;
-    let mut file = open_root(&root, local_only)?;
+fn walk_path(path: &Path, directory: bool, access: u32) -> io::Result<File> {
+    let (root, names) = split_path(path)?;
     if let Some((last, parents)) = names.split_last() {
+        let mut file = open_root(&root, FILE_READ_ATTRIBUTES, SHARE_ALL)?;
         for name in parents {
             file = open_relative(
                 &file,
@@ -239,22 +273,16 @@ fn walk_path(path: &Path, directory: bool, access: u32, local_only: bool) -> io:
         }
         open_relative(&file, last, Some(directory), access, FILE_OPEN, null_mut())
     } else if directory {
-        let file = OpenOptions::new()
-            .access_mode(access)
-            .share_mode(SHARE_ALL)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(root)?;
-        check_disk(&file, true)?;
-        Ok(file)
+        open_root(&root, access, SHARE_ALL)
     } else {
         Err(invalid_path())
     }
 }
 
-/// Open an approved drive or UNC path for actual read access. Reject reparses
+/// Open an approved local drive path for actual read access. Reject reparses
 /// at every component. Reopening a path after this call requires fresh checks.
 pub fn open_source(path: &Path, directory: bool) -> io::Result<File> {
-    walk_path(path, directory, GENERIC_READ, false)
+    walk_path(path, directory, GENERIC_READ)
 }
 
 /// Compare volume and 128-bit file IDs from two open filesystem handles.
@@ -287,7 +315,11 @@ fn file_identity(handle: RawHandle) -> io::Result<(u64, [u8; 16])> {
 /// Only fixed local drives are supported. Existing permissions are checked and
 /// never rewritten. The caller owns the lock that serializes writers.
 #[derive(Debug)]
-pub struct PrivateDirectory(File);
+pub struct PrivateDirectory {
+    file: File,
+    profile_acl: bool,
+    _ancestors: Vec<File>,
+}
 
 impl PrivateDirectory {
     /// Create or admit a private child under an existing parent, without
@@ -295,48 +327,158 @@ impl PrivateDirectory {
     pub fn open(path: &Path) -> io::Result<Self> {
         let parent = path.parent().ok_or_else(invalid_path)?;
         let name = path.file_name().ok_or_else(invalid_path)?;
-        split_path(path, true)?;
-        let parent = walk_path(parent, true, FILE_READ_ATTRIBUTES, true)?;
+        split_path(path)?;
+        let parent = walk_path(parent, true, FILE_READ_ATTRIBUTES)?;
         Self::open_relative(&parent, name, true)
     }
 
     fn open_relative(parent: &File, name: &OsStr, create: bool) -> io::Result<Self> {
-        let file = private_open(parent, name, true, 0, create)?;
-        Ok(Self(file))
+        let disposition = if create { FILE_OPEN_IF } else { FILE_OPEN };
+        let file = private_open(parent, name, true, 0, disposition, false, SHARE_ALL)?;
+        Ok(Self {
+            file,
+            profile_acl: false,
+            _ancestors: Vec::new(),
+        })
+    }
+
+    /// Pin the existing Desktop profile and its auth namespace without delete
+    /// sharing. Accept legacy ACLs that grant access only to trusted accounts.
+    pub fn open_auth(profile: &Path) -> io::Result<Self> {
+        let (root, names) = split_path(profile)?;
+        let mut ancestors = vec![open_root(&root, FILE_READ_ATTRIBUTES, SHARE_READ_WRITE)?];
+        for name in names {
+            let parent = ancestors.last().ok_or_else(invalid_path)?;
+            ancestors.push(open_relative_with_sharing(
+                parent,
+                &name,
+                Some(true),
+                FILE_READ_ATTRIBUTES,
+                FILE_OPEN,
+                null_mut(),
+                SHARE_READ_WRITE,
+            )?);
+        }
+        for name in ["cloud", "auth"] {
+            let parent = ancestors.last().ok_or_else(invalid_path)?;
+            ancestors.push(private_open(
+                parent,
+                OsStr::new(name),
+                true,
+                0,
+                FILE_OPEN_IF,
+                true,
+                SHARE_READ_WRITE,
+            )?);
+        }
+        let file = ancestors.pop().ok_or_else(invalid_path)?;
+        Ok(Self {
+            file,
+            profile_acl: true,
+            _ancestors: ancestors,
+        })
+    }
+
+    /// Open a private child relative to this directory rather than a display path.
+    pub fn private_child(&self, name: &str) -> io::Result<Self> {
+        let file = private_open(
+            &self.file,
+            OsStr::new(name),
+            true,
+            0,
+            FILE_OPEN_IF,
+            false,
+            SHARE_READ_WRITE,
+        )?;
+        Ok(Self {
+            file,
+            profile_acl: false,
+            _ancestors: Vec::new(),
+        })
+    }
+
+    /// Open or create the stable owner file without allowing its name to be
+    /// deleted while the lock owner holds the returned handle.
+    pub fn owner_file(&self, name: &str) -> io::Result<File> {
+        private_open(
+            &self.file,
+            OsStr::new(name),
+            false,
+            GENERIC_WRITE,
+            FILE_OPEN_IF,
+            self.profile_acl,
+            SHARE_READ_WRITE,
+        )
     }
 
     /// Open a private single-link file or create one without replacing a name.
     pub fn file(&self, name: &str, create: bool) -> io::Result<File> {
         let access = if create { GENERIC_WRITE } else { 0 };
-        private_open(&self.0, OsStr::new(name), false, access, create)
+        let disposition = if create { FILE_CREATE } else { FILE_OPEN };
+        private_open(
+            &self.file,
+            OsStr::new(name),
+            false,
+            access,
+            disposition,
+            self.profile_acl,
+            SHARE_ALL,
+        )
     }
 
-    /// Atomically publish a flushed file with a write-through rename. The
+    /// Atomically publish a flushed file under this directory handle. The
     /// caller closes the writer first and holds the shared directory lock.
     pub fn replace(&self, from: &str, to: &str) -> io::Result<()> {
-        self.file(from, false)?;
         match self.file(to, false) {
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        self.rename(from, to, true)
+        self.rename(from, to, false, true)
     }
 
-    fn rename(&self, from: &str, to: &str, replace: bool) -> io::Result<()> {
-        component(OsStr::new(from))?;
-        component(OsStr::new(to))?;
-        let directory = final_path(self.0.as_raw_handle())?;
-        let from = directory.join(from);
-        let to = directory.join(to);
-        let flags = MOVEFILE_WRITE_THROUGH
-            | if replace {
-                MOVEFILE_REPLACE_EXISTING
-            } else {
-                0
-            };
-        // SAFETY: both names are terminated and remain live for the call.
-        if unsafe { MoveFileExW(wide(&from).as_ptr(), wide(&to).as_ptr(), flags) } == 0 {
+    fn rename(&self, from: &str, to: &str, directory: bool, replace: bool) -> io::Result<()> {
+        #[repr(C)]
+        struct Rename {
+            flags: FILE_RENAME_INFO_0,
+            parent: HANDLE,
+            name_bytes: u32,
+            name: [u16; 256],
+        }
+        const {
+            assert!(offset_of!(Rename, name) == offset_of!(FILE_RENAME_INFO, FileName));
+        }
+
+        let name = component(OsStr::new(to))?;
+        let mut rename = Rename {
+            flags: FILE_RENAME_INFO_0 {
+                Flags: u32::from(replace),
+            },
+            parent: self.file.as_raw_handle(),
+            name_bytes: size_of_val(name.as_slice()) as u32,
+            name: [0; 256],
+        };
+        rename.name[..name.len()].copy_from_slice(&name);
+        let source = private_open(
+            &self.file,
+            OsStr::new(from),
+            directory,
+            DELETE,
+            FILE_OPEN,
+            self.profile_acl,
+            SHARE_ALL,
+        )?;
+        // SAFETY: Rename matches FILE_RENAME_INFO with room for the terminated
+        // relative name. Both handles stay open for the call.
+        if unsafe {
+            SetFileInformationByHandle(
+                source.as_raw_handle(),
+                FileRenameInfo,
+                (&raw const rename).cast(),
+                size_of::<Rename>() as u32,
+            )
+        } == 0
+        {
             return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -348,7 +490,15 @@ impl PrivateDirectory {
     }
 
     fn remove(&self, name: &str, directory: bool) -> io::Result<()> {
-        let file = private_open(&self.0, OsStr::new(name), directory, DELETE, false)?;
+        let file = private_open(
+            &self.file,
+            OsStr::new(name),
+            directory,
+            DELETE,
+            FILE_OPEN,
+            self.profile_acl,
+            SHARE_ALL,
+        )?;
         let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
         // SAFETY: file owns the handle. The operation uses the checked object,
         // and the buffer matches FileDispositionInfo.
@@ -367,49 +517,28 @@ impl PrivateDirectory {
     }
 }
 
-fn final_path(handle: HANDLE) -> io::Result<PathBuf> {
-    let mut buffer = vec![0; MAX_PATH_UNITS];
-    // SAFETY: the buffer is valid for the given number of UTF-16 units.
-    let count = unsafe {
-        GetFinalPathNameByHandleW(
-            handle,
-            buffer.as_mut_ptr(),
-            buffer.len() as u32,
-            VOLUME_NAME_GUID,
-        )
-    } as usize;
-    if count == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if count >= buffer.len() {
-        return Err(invalid_path());
-    }
-    Ok(PathBuf::from(OsString::from_wide(&buffer[..count])))
-}
-
 fn private_open(
     parent: &File,
     name: &OsStr,
     directory: bool,
     extra_access: u32,
-    create: bool,
+    disposition: u32,
+    profile_acl: bool,
+    sharing: u32,
 ) -> io::Result<File> {
     let name = component(name)?;
     let policy = security::PrivatePolicy::new(directory)?;
-    let disposition = match (create, directory) {
-        (true, true) => FILE_OPEN_IF,
-        (true, false) => FILE_CREATE,
-        _ => FILE_OPEN,
-    };
-    let access = GENERIC_READ | READ_CONTROL | extra_access;
-    let file = open_relative(
+    let traverse = if directory { FILE_TRAVERSE } else { 0 };
+    let access = GENERIC_READ | READ_CONTROL | extra_access | traverse;
+    let file = open_relative_with_sharing(
         parent,
         &name,
         Some(directory),
         access,
         disposition,
         policy.descriptor(),
+        sharing,
     )?;
-    policy.verify(&file)?;
+    policy.verify(&file, profile_acl)?;
     Ok(file)
 }

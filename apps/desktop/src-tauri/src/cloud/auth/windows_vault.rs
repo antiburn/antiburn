@@ -1,12 +1,12 @@
 //! Store Windows refresh proofs with user-bound DPAPI.
 
+use super::super::state::StateStore;
 use super::Failure;
 use antiburn_cloud_capture::windows::PrivateDirectory;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
 use std::{
     io::{self, Read, Write},
-    path::{Path, PathBuf},
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
@@ -21,7 +21,7 @@ const MAX_ENCRYPTED_BYTES: usize = MAX_CREDENTIAL_BYTES + 4096;
 
 /// Use the profile owner lock while reading, rotating, or deleting a proof.
 pub(super) struct WindowsVault {
-    directory: PathBuf,
+    state: StateStore,
     entropy: [u8; 32],
     name: String,
     temporary: String,
@@ -29,8 +29,7 @@ pub(super) struct WindowsVault {
 
 impl WindowsVault {
     /// Bind the protected file to the same profile and origins as the prior keyring entry.
-    pub(super) fn new(profile: &Path, service: &str, account: &str) -> Self {
-        let directory = profile.join("cloud").join("auth").join("credentials");
+    pub(super) fn new(state: StateStore, service: &str, account: &str) -> Self {
         let mut entropy = Sha256::new();
         entropy.update(b"antiburn-cloud-dpapi-v1\0");
         entropy.update(service.as_bytes());
@@ -39,7 +38,7 @@ impl WindowsVault {
         let entropy: [u8; 32] = entropy.finalize().into();
         let name = URL_SAFE_NO_PAD.encode(entropy);
         Self {
-            directory,
+            state,
             entropy,
             name: format!("{name}.dpapi"),
             temporary: format!("{name}.next"),
@@ -48,7 +47,7 @@ impl WindowsVault {
 
     /// Missing proof permits legacy lookup. Failed ACL or decryption checks do not.
     pub(super) fn read(&self) -> Result<Option<Vec<u8>>, Failure> {
-        let directory = PrivateDirectory::open(&self.directory).map_err(storage_failure)?;
+        let directory = self.state.lock()?.credentials()?;
         let file = match directory.file(&self.name, false) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -73,7 +72,7 @@ impl WindowsVault {
             Some(_) => return Err(Failure::CredentialFailed),
             None => None,
         };
-        let directory = PrivateDirectory::open(&self.directory).map_err(storage_failure)?;
+        let directory = self.state.lock()?.credentials()?;
         remove_if_present(&directory, &self.temporary)?;
         let Some(encrypted) = encrypted else {
             return remove_if_present(&directory, &self.name);

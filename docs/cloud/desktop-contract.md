@@ -324,8 +324,9 @@ The state file contains `version`, `generation` and `state`. Missing state means
 signed out. Desktop rejects an unknown version and keeps its contents intact.
 Desktop binds the versioned credential to the profile, issuer and resource.
 Windows checks the old Credential Manager entry only when the protected file
-is absent. On sign-out, Windows removes the old entry before deleting the
-protected file.
+is absent. Under the profile lock, Desktop deletes the old entry before it saves
+or uses that proof. If the new save fails, sign in again. On sign-out, Windows
+removes the old entry before deleting the protected file.
 Only the credential for the committed active generation can restore access.
 If Desktop stops after saving the first credential but before committing active
 state, restart closes that pending generation and cleans up its proof.

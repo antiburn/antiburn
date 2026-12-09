@@ -113,6 +113,9 @@ impl Spool {
         limits.validate()?;
         let root_path = Arc::new(root.to_owned());
         let root = Directory::open(root)?;
+        #[cfg(windows)]
+        let lock = root.owner_file()?;
+        #[cfg(not(windows))]
         let lock = match root.file("queue.lock", true) {
             Ok(file) => file,
             Err(Error::Io(std::io::ErrorKind::AlreadyExists)) => root.file("queue.lock", false)?,
