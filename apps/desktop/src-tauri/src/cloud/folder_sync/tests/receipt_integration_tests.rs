@@ -221,6 +221,11 @@ async fn scan_sources(
 
 #[tokio::test]
 async fn reviewed_desktop_folder_reaches_eight_provider_receipts() {
+    assert_reviewed_folder_receipts(selection::Mode::Onboarding).await;
+    assert_reviewed_folder_receipts(selection::Mode::Settings).await;
+}
+
+async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let project = root.join("empty-project");
@@ -236,12 +241,26 @@ async fn reviewed_desktop_folder_reaches_eight_provider_receipts() {
         id: "synthetic-personal".into(),
         membership_generation: None,
     };
-    let database = root.join("sessions.sqlite");
+    let database = crate::store::database_path(&root);
     let old_spool = root.join("cloud-capture-v1");
     fs::create_dir(&old_spool).unwrap();
     let old_chunk = old_spool.join("old-chunk.gz");
     fs::write(&old_chunk, b"synthetic prerelease spool").unwrap();
     seed_legacy_data(&database);
+    let store = crate::store::Store::open(&root).unwrap();
+    store.initialize_cloud_setup().unwrap();
+    store
+        .update_cloud_draft(&owner.account_id, &workspace.id, |_| {
+            Ok(Some(r#"{"screen":"folders"}"#.into()))
+        })
+        .unwrap();
+    let binding = Binding {
+        account_id: owner.account_id.clone(),
+        destination_id: workspace.id.clone(),
+        grant_id: "synthetic-grant".into(),
+        grant_expires_at: APPROVED_AT / 1000 + 1000,
+    };
+    let onboarding = matches!(mode, selection::Mode::Onboarding);
     let queue = open_queue(database.clone()).await.unwrap();
     let (policy, saved) = load(&queue, &owner).await.unwrap();
     assert!(policy.approvals.is_empty());
@@ -250,6 +269,16 @@ async fn reviewed_desktop_folder_reaches_eight_provider_receipts() {
     drop(queue);
     let queue = open_queue(database.clone()).await.unwrap();
     let sources = materialize_sources(&root, &project, &owner);
+    // The selected folder is empty at approval. Add its first Pi session
+    // after reopening the queue under the same approved store identity.
+    let pi_store = sources
+        .iter()
+        .find(|source| source.source_kind == SourceKind::PiJsonl)
+        .unwrap();
+    let journal =
+        Path::new(&pi_store.path).join("2026-01-01T00-00-00-000Z_synthetic-pi-session.jsonl");
+    let pending_journal = fs::read(&journal).unwrap();
+    fs::remove_file(&journal).unwrap();
     let source_scopes: BTreeSet<_> = sources
         .iter()
         .map(|source| source.source_scope_id.clone())
@@ -298,7 +327,7 @@ async fn reviewed_desktop_folder_reaches_eight_provider_receipts() {
                 .collect(),
             ..SaveAuthority::default()
         },
-        onboarding: None,
+        onboarding: onboarding.then(|| binding.clone()),
     };
     let account = owner.clone();
     queue
@@ -307,6 +336,15 @@ async fn reviewed_desktop_folder_reaches_eight_provider_receipts() {
         .unwrap()
         .unwrap();
     let queue = open_queue(database.clone()).await.unwrap();
+    let draft =
+        SavedDraft::decode(store.cloud_draft(&owner.account_id, &workspace.id).unwrap()).unwrap();
+    let expected_screen = if onboarding {
+        Screen::Complete
+    } else {
+        Screen::Folders
+    };
+    assert!(draft.screen_for(&binding.draft_grant()) == expected_screen);
+    fs::write(journal, pending_journal).unwrap();
     assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 0);
     let mut expected = scan_sources(&queue, &owner, sources.clone()).await;
     assert_eq!(expected.len(), 8);
@@ -329,6 +367,17 @@ async fn reviewed_desktop_folder_reaches_eight_provider_receipts() {
     }
     assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 8);
 
+    let service = server.service.clone();
+    let account = owner.account_id.clone();
+    let confirmations = || {
+        let service = service.clone();
+        let account = account.clone();
+        queue.read(move |tx| {
+            Queue::upload_progress_in(tx, &service, &account)
+                .map(|progress| progress.awaiting_confirmation)
+        })
+    };
+    assert_eq!(confirmations().await.unwrap(), 0);
     let worker = Runtime::open(
         queue.clone(),
         root.join("current-spool"),
@@ -379,6 +428,14 @@ async fn reviewed_desktop_folder_reaches_eight_provider_receipts() {
     })
     .await
     .expect("all eight uploads should reach finalization");
+    let mut changes = queue.subscribe_changes();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while confirmations().await.unwrap() != 8 {
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("the queue should persist all eight finalization replies");
     assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 8);
     server.state.lock().unwrap().hold_integrity = false;
     for id in finalized {
@@ -391,6 +448,7 @@ async fn reviewed_desktop_folder_reaches_eight_provider_receipts() {
     })
     .await
     .expect("eight receipts should finish");
+    assert_eq!(confirmations().await.unwrap(), 0);
     stop.send(true).unwrap();
     task.await.unwrap().unwrap();
     let reservations = server.state.lock().unwrap().reserves.clone();
