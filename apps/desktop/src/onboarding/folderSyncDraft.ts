@@ -15,6 +15,7 @@ export type Folder = {
     status: "current" | "last-checked" | "lower-bound"
     exact: number
     subtree: number
+    expiresAtEpoch?: number
   }
 }
 /** A destination supplied by the host. */

@@ -169,9 +169,17 @@ struct Counts {
 }
 
 #[derive(Serialize)]
-#[serde(tag = "status", rename_all = "kebab-case")]
+#[serde(
+    tag = "status",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
 enum Count {
-    LowerBound { exact: u64, subtree: u64 },
+    LowerBound {
+        exact: u64,
+        subtree: u64,
+        expires_at_epoch: i64,
+    },
 }
 
 /// One device-local crawl per editor host. A snapshot merges pages by ID.
@@ -468,7 +476,7 @@ impl Catalog {
         let previous = self
             .counts
             .as_ref()
-            .map(|counts| (counts.revision, counts.expires_at));
+            .map(|counts| (counts.revision, counts.checked_at, counts.expires_at));
         let now = super::super::now();
         match tokio::task::spawn_blocking(move || {
             store.folder_session_counts(&paths, now, previous)
@@ -511,12 +519,13 @@ impl Catalog {
                     .filter(|_| access)
                     .and_then(|counts| {
                         let path = local_absolute_path(folder.path.to_str()?)?;
-                        counts.counts.get(&path)
+                        Some((counts.counts.get(&path)?, counts.expires_at))
                     })
-                    .filter(|count| count.subtree > 0)
-                    .map(|count| Count::LowerBound {
+                    .filter(|(count, _)| count.subtree > 0)
+                    .map(|(count, expires_at_epoch)| Count::LowerBound {
                         exact: count.exact,
                         subtree: count.subtree,
+                        expires_at_epoch,
                     });
                 FolderRow {
                     id: id.into(),

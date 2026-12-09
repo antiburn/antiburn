@@ -126,16 +126,13 @@ it("uses the exact folder commands and passes the grant binding to every operati
   await folderSync.save(binding, confirmation)
   await folderSync.setPaused(binding, 1, true)
   await folderSync.syncNow(binding, 1)
-  expect(mocks.listen).toHaveBeenNthCalledWith(
-    1,
+  expect(mocks.listen.mock.calls.map(([event]) => event)).toEqual([
     "cloud:folder-sync-changed",
-    expect.any(Function),
-  )
-  expect(mocks.listen).toHaveBeenNthCalledWith(
-    2,
+    "session:folder-counts-changed",
+    "session:index-changed",
+    "scan:finished",
     "cloud:folder-sync-status-changed",
-    expect.any(Function),
-  )
+  ])
   expect(mocks.invoke.mock.calls).toEqual([
     ["cloud_folder_sync_read", { binding, refresh: true }],
     ["cloud_folder_sync_refresh_workspaces", { binding }],
@@ -146,6 +143,25 @@ it("uses the exact folder commands and passes the grant binding to every operati
     ["cloud_folder_sync_set_paused", { binding, revision: 1, paused: true }],
     ["cloud_folder_sync_now", { binding, revision: 1 }],
   ])
+})
+
+it("coalesces local count updates and stops the pending read when the editor closes", async () => {
+  vi.useFakeTimers()
+  try {
+    const changed = vi.fn()
+    const stop = await desktopCloudPort.folderSync!.watch(changed)
+    const localEvents = mocks.listen.mock.calls.slice(1)
+    for (const [, receive] of localEvents) receive({ payload: null })
+    expect(changed).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(1000)
+    expect(changed).toHaveBeenCalledOnce()
+    localEvents[0]![1]({ payload: null })
+    stop()
+    vi.advanceTimersByTime(1000)
+    expect(changed).toHaveBeenCalledOnce()
+  } finally {
+    vi.useRealTimers()
+  }
 })
 
 it.each(["browser", "ordinary build"])(

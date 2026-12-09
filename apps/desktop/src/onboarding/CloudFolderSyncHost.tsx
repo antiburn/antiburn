@@ -31,6 +31,7 @@ class FolderSyncReader {
   private generation = 0
   private readId = 0
   private saveRevision = 0
+  private countExpiryTimer?: ReturnType<typeof setTimeout>
   private readonly port: CloudFolderSyncPort
   private readonly binding: CloudFolderSyncBinding
 
@@ -47,14 +48,29 @@ class FolderSyncReader {
     for (const listener of this.listeners) listener()
   }
 
+  private scheduleCountExpiry() {
+    clearTimeout(this.countExpiryTimer)
+    if (this.listeners.size === 0) return
+    const expiresAt = Math.min(
+      ...(this.value.snapshot?.inputs.folders.map(
+        ({ sessionCount }) => sessionCount?.expiresAtEpoch ?? Infinity,
+      ) ?? []),
+    )
+    if (!Number.isFinite(expiresAt)) return
+    const delay = Math.min(Math.max(1000, expiresAt * 1000 - Date.now()), 2_147_483_647)
+    this.countExpiryTimer = setTimeout(() => void this.refresh(), delay)
+  }
+
   accept(snapshot: CloudFolderSyncSnapshot) {
     const previous = this.value.snapshot
     if (
       !previous ||
       (snapshot.sequence >= previous.sequence &&
         savedFolderRevision(snapshot.revision) >= savedFolderRevision(previous.revision))
-    )
+    ) {
       this.publish({ snapshot, failed: false })
+      this.scheduleCountExpiry()
+    }
   }
 
   /** Keep the committed choices even if a new status read fails. */
@@ -83,12 +99,31 @@ class FolderSyncReader {
       )
         this.accept(snapshot)
     } catch {
-      if (current() && readId === this.readId) this.publish({ ...this.value, failed: true })
+      if (current() && readId === this.readId) {
+        const snapshot = this.value.snapshot
+        if (!snapshot) {
+          this.publish({ ...this.value, failed: true })
+          return
+        }
+        const now = Date.now() / 1000
+        const folders = snapshot.inputs.folders.map((folder) =>
+          (folder.sessionCount?.expiresAtEpoch ?? Infinity) <= now
+            ? { ...folder, sessionCount: undefined }
+            : folder,
+        )
+        this.publish({
+          ...this.value,
+          snapshot: { ...snapshot, inputs: { ...snapshot.inputs, folders } },
+          failed: true,
+        })
+        this.scheduleCountExpiry()
+      }
     }
   }
 
   subscribe = (listener: () => void) => {
     this.listeners.add(listener)
+    this.scheduleCountExpiry()
     const generation = ++this.generation
     let stop: (() => void) | undefined
     let reading = false
@@ -117,6 +152,7 @@ class FolderSyncReader {
       })
     return () => {
       ++this.generation
+      clearTimeout(this.countExpiryTimer)
       stop?.()
       this.listeners.delete(listener)
     }

@@ -119,13 +119,36 @@ async function cloudCommand(command: string, args?: Record<string, unknown>) {
   return args ? invoke<CloudSnapshot>(command, args) : invoke<CloudSnapshot>(command)
 }
 
+async function watchFolderSync(onChange: () => void) {
+  if (!(await cloudBuildEnabled())) return () => {}
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const localChange = () => {
+    if (timer !== undefined) return
+    timer = setTimeout(() => {
+      timer = undefined
+      onChange()
+    }, 1000)
+  }
+  const listeners = await Promise.allSettled([
+    listen("cloud:folder-sync-changed", onChange),
+    listen("session:folder-counts-changed", localChange),
+    listen("session:index-changed", localChange),
+    listen("scan:finished", localChange),
+  ])
+  return () => {
+    clearTimeout(timer)
+    for (const listener of listeners) {
+      if (listener.status === "fulfilled") listener.value()
+    }
+  }
+}
+
 /** Invoke Cloud commands only when Rust AppInfo confirms the non-default feature. */
 export const desktopCloudPort: CloudPort = {
   folderSync: {
     read: (binding, refresh = false) =>
       folderSyncCommand("cloud_folder_sync_read", { binding, refresh }),
-    watch: async (onChange) =>
-      (await cloudBuildEnabled()) ? listen("cloud:folder-sync-changed", onChange) : () => {},
+    watch: watchFolderSync,
     refreshWorkspaces: (binding) =>
       folderSyncCommand("cloud_folder_sync_refresh_workspaces", { binding }),
     readStatus: (binding) => folderSyncCommand("cloud_folder_sync_status", { binding }),
