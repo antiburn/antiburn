@@ -45,11 +45,11 @@ const identifiers = Object.fromEntries(
 );
 const logNames = { dev: "antiburn-debug", release: "antiburn" };
 
-function folderAccessCommands(profile) {
+function folderAccessCommands(profile, id = identifiers[profile]) {
   return ["Documents", "Desktop", "Downloads"].map((folder) => [
     "reset",
     `SystemPolicy${folder}Folder`,
-    identifiers[profile],
+    id,
   ]);
 }
 
@@ -214,11 +214,14 @@ childProcess.spawnSync = (command, args, options) => {
   fs.appendFileSync(process.env.TEST_TCC_LOG, JSON.stringify(args) + "\\n");
   if (args[1] === "SystemPolicyDownloadsFolder" && process.env.TEST_RESTORE_DURING_TCC_RESET)
     fs.renameSync(process.env.TEST_RESTORE_DURING_TCC_RESET, process.env.TEST_DATA_DIRECTORY);
-  const status = command !== "/usr/bin/tccutil" ||
-    args[1] === process.env.TEST_TCC_FAILURE || process.env.TEST_TCC_UNKNOWN_BUNDLE ? 1 : 0;
+  const failedService = args[1] === process.env.TEST_TCC_FAILURE;
+  const unknownBundle = !failedService && args[2] === process.env.TEST_TCC_UNKNOWN_BUNDLE;
+  const timedOut = args[1] === process.env.TEST_TCC_TIMEOUT;
+  const failed = command !== "/usr/bin/tccutil" || failedService || unknownBundle;
   return {
-    status, stdout: "",
-    stderr: process.env.TEST_TCC_UNKNOWN_BUNDLE ? "No such bundle identifier" : "",
+    status: timedOut ? null : failed ? 1 : 0, stdout: "",
+    stderr: unknownBundle ? "No such bundle identifier" : "",
+    error: timedOut ? { code: "ETIMEDOUT" } : undefined,
   };
 };
 const open = fs.openSync;
@@ -1131,7 +1134,7 @@ test("macOS reset can clean up a profile whose database is already absent", (t) 
   const database = files.dev[0];
   const sidecar = seed(`${database}-wal`);
   rmSync(database);
-  const result = run(["dev"]);
+  const result = run(["dev"], "reset dev", { TERM_PROGRAM: "WezTerm" });
   assert.equal(result.status, 0, result.output);
   assert.match(result.output, /database is already absent/);
   assert.match(
@@ -1178,12 +1181,83 @@ test("macOS reset reports a failed folder service and can retry without the data
 
 test("macOS reset explains how to retry for an unregistered bundle", (t) => {
   const { files, preserved, run } = setup(t, "Darwin");
-  const result = run(["dev"], "reset dev", { TEST_TCC_UNKNOWN_BUNDLE: "1" });
+  const result = run(["dev"], "reset dev", {
+    TEST_TCC_UNKNOWN_BUNDLE: identifiers.dev,
+  });
   assert.equal(result.status, 1, result.output);
   assert.match(result.output, /Open the matching bundled app once/);
   assert.doesNotMatch(result.output, /Start the dev app/);
   preserved(files.release);
 });
+
+const weztermID = "com.github.wez.wezterm";
+const weztermMissingDebug = {
+  TERM_PROGRAM: "WezTerm",
+  __CFBundleIdentifier: weztermID,
+  TEST_TCC_UNKNOWN_BUNDLE: identifiers.dev,
+};
+
+test("macOS dev reset can reset the detected terminal after a second confirmation", (t) => {
+  const { files, preserved, run, folderAccessCalls } = setup(t, "Darwin");
+  const result = run(
+    ["dev"],
+    `reset dev\nreset ${weztermID}`,
+    weztermMissingDebug,
+  );
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.output, /affects all commands that run in WezTerm/);
+  assert.match(
+    result.output,
+    /Reset macOS Files and Folders permissions for com\.github\.wez\.wezterm/,
+  );
+  assert.deepEqual(folderAccessCalls(), [
+    ...folderAccessCommands("dev"),
+    ...folderAccessCommands("dev", weztermID),
+  ]);
+  assert.equal(files.dev.some(existsSync), false);
+  preserved(files.release);
+});
+
+test("macOS dev reset leaves the terminal alone when the user declines", (t) => {
+  const { run, folderAccessCalls } = setup(t, "Darwin");
+  const result = run(["dev"], "reset dev\nno", weztermMissingDebug);
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, /Skipped the folder access reset for WezTerm/);
+  assert.match(result.output, /Open the matching bundled app once/);
+  assert.deepEqual(folderAccessCalls(), folderAccessCommands("dev"));
+});
+
+for (const [label, profile, env] of [
+  ["release", "release", { TEST_TCC_UNKNOWN_BUNDLE: identifiers.release }],
+  [
+    "conflicting terminal hints",
+    "dev",
+    { __CFBundleIdentifier: "com.apple.Terminal" },
+  ],
+  ["SSH", "dev", { SSH_CONNECTION: "remote" }],
+  ["tmux", "dev", { TMUX: "active" }],
+  [
+    "mixed missing-bundle and folder service failures",
+    "dev",
+    { TEST_TCC_FAILURE: "SystemPolicyDesktopFolder" },
+  ],
+  [
+    "a folder service timeout with a missing-bundle message",
+    "dev",
+    { TEST_TCC_TIMEOUT: "SystemPolicyDesktopFolder" },
+  ],
+]) {
+  test(`macOS reset does not offer a terminal reset for ${label}`, (t) => {
+    const { run, folderAccessCalls } = setup(t, "Darwin");
+    const result = run([profile], `reset ${profile}`, {
+      ...weztermMissingDebug,
+      ...env,
+    });
+    assert.equal(result.status, 1, result.output);
+    assert.doesNotMatch(result.output, /affects all commands/);
+    assert.deepEqual(folderAccessCalls(), folderAccessCommands(profile));
+  });
+}
 
 test("macOS protects a release data directory that links into debug storage", (t) => {
   const { credentials, files, home, preserved, run } = setup(t, "Darwin");

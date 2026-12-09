@@ -186,8 +186,14 @@ alternate data directory does not separate macOS permissions for the same bundle
 ID. Quit Desktop, then run `scripts/reset.sh dev` and confirm. It clears the
 debug profile and resets Documents, Desktop, and Downloads decisions for
 `ai.antiburn.desktop.debug`. `scripts/reset.sh release` targets
-`ai.antiburn.desktop`. Each command leaves the other app's decisions in place.
-If one service fails, resolve the reported error and rerun the same command.
+`ai.antiburn.desktop`. If macOS cannot find the debug bundle, the `dev` reset
+can offer to reset the terminal app's folder access for an unbundled run. It
+uses the local shell's hints for Terminal, iTerm2, and WezTerm. Confirm only if
+macOS attributes your Antiburn dev folder requests to the named terminal app.
+This resets those folder decisions for all commands that run in that app.
+Quit and reopen the terminal before testing the next folder request. The
+`release` reset only targets the release app. If a folder service fails, resolve
+the reported error and rerun the same command.
 
 Seed a git repository under `~/Documents` and an agent session whose working
 directory points at it, then:
