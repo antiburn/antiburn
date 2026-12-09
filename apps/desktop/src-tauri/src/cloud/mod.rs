@@ -230,6 +230,9 @@ fn now() -> i64 {
 /// Initialize feature tables only inside admitted blocking work. Failed attempts
 /// leave readiness false so a later read can retry; auth cleanup does not need them.
 fn ensure_cloud_setup(ready: &AtomicBool, store: &crate::store::Store) -> Result<(), String> {
+    if !capture::AVAILABLE {
+        return Err(capture::UNAVAILABLE.into());
+    }
     if !ready.load(Ordering::Acquire) {
         store
             .initialize_cloud_setup()

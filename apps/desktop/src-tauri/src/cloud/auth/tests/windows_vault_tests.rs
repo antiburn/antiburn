@@ -73,3 +73,48 @@ fn profile_namespace_and_tampered_ciphertext_fail_closed() {
     fs::write(&path, encrypted).unwrap();
     assert!(matches!(vault.read(), Err(Failure::CredentialFailed)));
 }
+
+#[test]
+fn migrated_legacy_proof_cannot_restore_a_deleted_dpapi_file() {
+    use super::super::{KeyringVault, Vault};
+
+    struct Cleanup<'a>(&'a KeyringVault);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.write_keyring(None);
+        }
+    }
+
+    let profile = profile();
+    let state = StateStore::new(profile.path());
+    let vault = KeyringVault::new(
+        "ai.antiburn.desktop.synthetic-migration".into(),
+        profile.path(),
+        None,
+        state,
+    );
+    let _cleanup = Cleanup(&vault);
+    let origin = "https://api.example";
+    let legacy = serde_json::json!({
+        "version": 1,
+        "generation": "synthetic-generation",
+        "issuer": origin,
+        "resource": origin,
+        "refresh_token": "synthetic-refresh-proof",
+        "session": {
+            "user": { "id": "synthetic-user", "display_name": "Synthetic account" },
+            "grant_id": "synthetic-grant",
+            "device_name": "Synthetic desktop",
+            "workspace": { "id": "synthetic-workspace", "name": "Personal", "kind": "personal" },
+            "resource": origin, "scope": "capture:write", "iss": origin,
+            "expires_at": 10000, "access_expires_at": 160,
+        },
+    });
+    vault.write_keyring(Some(&legacy.to_string())).unwrap();
+    let migrated = vault.read().unwrap().unwrap();
+    assert_eq!(migrated.refresh_token, "synthetic-refresh-proof");
+    assert!(vault.read_keyring().unwrap().is_none());
+
+    vault.windows.write(None).unwrap();
+    assert!(vault.read().unwrap().is_none());
+}
