@@ -416,6 +416,12 @@ not change consent.
 
 ### Project suggestions and worktrees
 
+The work folder catalog uses `GHQ_ROOT` when set. Otherwise, it reads local
+Git config for `ghq.root` values. It skips symlinked config files and Git
+includes because they can point outside the checked locations. The crawl
+reports an incomplete result when it skips these sources. You can set
+`GHQ_ROOT` to the ghq root paths or choose a folder directly.
+
 On macOS and Linux, approval for a Git checkout with a supported fetch
 `origin` covers other local checkouts and linked worktrees with the same
 origin. Standard HTTPS and SSH forms can match on supported hosting services.

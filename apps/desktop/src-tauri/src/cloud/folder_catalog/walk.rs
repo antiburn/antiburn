@@ -206,8 +206,8 @@ impl Walk {
     }
 
     fn visit_seed(&mut self, policy: &AccessPolicy, seed: Seed, changed: &mut BTreeSet<PathBuf>) {
-        match policy.inspect_directory(&seed.path) {
-            Ok((folder, _)) => {
+        match policy.inspect_folder(&seed.path) {
+            Ok(folder) => {
                 if seed.kind != SeedKind::Ghq || folder.has_git_marker {
                     self.add(folder.clone(), changed);
                 }
@@ -217,7 +217,9 @@ impl Walk {
             Err(FolderAccess::Missing) if seed.kind != SeedKind::Selected => {}
             Err(access) => {
                 self.gaps = true;
-                self.add(Folder::blocked(seed.path, access), changed);
+                if seed.kind != SeedKind::Ghq {
+                    self.add(Folder::blocked(seed.path, access), changed);
+                }
             }
         }
     }

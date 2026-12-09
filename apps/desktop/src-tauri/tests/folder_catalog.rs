@@ -209,6 +209,26 @@ async fn protected_root_stays_deferred_even_with_a_recorded_grant() {
     assert_eq!(folders[&blocked.id].access, blocked.access);
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn protected_ghq_root_marks_a_gap_without_suggesting_an_unverified_folder() {
+    let (_temp, home) = temporary_home();
+    let ghq = home.join("Downloads/ghq");
+    fs::create_dir_all(ghq.join("example.test/org/project/.git")).unwrap();
+    let mut catalog = FolderCatalog::new(
+        FolderRoots {
+            ghq_roots: vec![ghq],
+            ..roots(&home)
+        },
+        [],
+        [],
+        HashSet::from(["Downloads".to_owned()]),
+    );
+    let (folders, status) = finish(&mut catalog).await;
+    assert_eq!(status, CatalogStatus::Incomplete);
+    assert!(folders.is_empty());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn read_dir_distinguishes_denied_access_from_an_empty_directory() {
@@ -273,17 +293,27 @@ async fn replacement_at_the_approved_path_cannot_match_the_saved_id() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
-async fn inspect_folder_does_not_follow_user_supplied_symlinks() {
+async fn selected_and_recorded_symlinks_are_unavailable() {
     let (_temp, home) = temporary_home();
     let project = home.join("project");
     let alias = home.join("alias");
-    fs::create_dir(&project).unwrap();
+    fs::create_dir_all(project.join("nested")).unwrap();
     std::os::unix::fs::symlink(&project, &alias).unwrap();
     let grants = HashSet::new();
     let folder = inspect_folder(&alias, &grants).await;
     let verified = inspect_folder(&project, &grants).await;
-    assert_ne!(folder.access, FolderAccess::Ready);
+    assert_eq!(folder.access, FolderAccess::Unavailable);
     assert_ne!(folder.id, verified.id);
+
+    let nested = alias.join("nested");
+    let mut catalog = FolderCatalog::new(roots(&home), [alias.clone()], [nested.clone()], grants);
+    let (folders, status) = finish(&mut catalog).await;
+    assert_eq!(status, CatalogStatus::Incomplete);
+    assert_eq!(folders.len(), 2);
+    for path in [alias, nested] {
+        let folder = folders.values().find(|folder| folder.path == path).unwrap();
+        assert_eq!(folder.access, FolderAccess::Unavailable);
+    }
 }

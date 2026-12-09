@@ -45,7 +45,14 @@ fn open_path(path: &Path, flags: libc::c_int) -> io::Result<File> {
         // SAFETY: The parent stays open and name is a NUL-terminated component.
         let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags | OPEN_FLAGS) };
         if fd < 0 {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            // Linux can report a symlink as ENOTDIR when O_DIRECTORY is set.
+            if error.kind() == io::ErrorKind::NotADirectory
+                && matches!(stat_entry(directory.as_raw_fd(), &name), Ok(libc::S_IFLNK))
+            {
+                return Err(io::Error::from_raw_os_error(libc::ELOOP));
+            }
+            return Err(error);
         }
         // SAFETY: A successful open returns a new descriptor that File owns.
         directory = unsafe { File::from_raw_fd(fd) };
@@ -143,14 +150,29 @@ impl DirectoryStream {
                     Err(io::Error::from_raw_os_error(last))
                 };
             };
-            // SAFETY: readdir returns a NUL-terminated name valid until its next call.
-            let name = unsafe { CStr::from_ptr(entry.as_ref().d_name.as_ptr()) };
+            // SAFETY: readdir keeps the entry valid until its next call.
+            let entry = unsafe { entry.as_ref() };
+            // SAFETY: readdir returns a NUL-terminated name.
+            let name = unsafe { CStr::from_ptr(entry.d_name.as_ptr()) };
             if matches!(name.to_bytes(), b"." | b"..") {
                 continue;
             }
-            // SAFETY: The stream owns an open directory descriptor.
-            let fd = unsafe { libc::dirfd(self.0.as_ptr()) };
-            let kind = stat_entry(fd, name)?;
+            let kind = match entry.d_type {
+                libc::DT_DIR => libc::S_IFDIR,
+                libc::DT_REG => libc::S_IFREG,
+                libc::DT_LNK => libc::S_IFLNK,
+                libc::DT_UNKNOWN => {
+                    // SAFETY: The stream owns an open directory descriptor.
+                    let fd = unsafe { libc::dirfd(self.0.as_ptr()) };
+                    match stat_entry(fd, name) {
+                        Ok(mode) => mode,
+                        // Count this visit, but ignore an entry that disappeared.
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+                        Err(error) => return Err(error),
+                    }
+                }
+                _ => 0,
+            };
             return Ok(Some((
                 PathBuf::from(OsStr::from_bytes(name.to_bytes())),
                 kind,
