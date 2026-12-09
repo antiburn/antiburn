@@ -243,7 +243,7 @@ export function cloudSyncCheckMessage(status: CloudFolderSyncStatus, requestId: 
       : notice
   return sessionsLeft > 0
     ? `${sessions(sessionsLeft)} left after the check.`
-    : "No sessions left to sync."
+    : "No sessions left after the check."
 }
 
 /** Keep known sessions visible during activity. Only complete coverage gives a total. */

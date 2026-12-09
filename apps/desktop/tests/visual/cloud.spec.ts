@@ -64,6 +64,11 @@ test("shows only the primary checkout with a worktree count in narrow Settings",
   await expect(status).toHaveCSS("white-space", "nowrap")
   await expect(status).toHaveAttribute("title", statusText)
   expect(await status.evaluate((line) => line.scrollWidth > line.clientWidth)).toBe(true)
+  await toggle.focus()
+  await page.keyboard.press("Tab")
+  await expect(status).toBeFocused()
+  await expect(page.getByRole("tooltip")).toHaveText(statusText)
+  await page.keyboard.press("Escape")
   const [toggleBounds, syncBounds] = await Promise.all([
     toggle.boundingBox(),
     sync.boundingBox(),

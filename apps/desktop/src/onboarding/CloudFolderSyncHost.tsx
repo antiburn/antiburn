@@ -5,6 +5,7 @@ import {
   type ComponentType,
   type ReactNode,
 } from "react"
+import { Tooltip } from "../components/presentation/Tooltip"
 import { PushButton } from "../components/ui/PushButton"
 import {
   savedFolderRevision,
@@ -387,9 +388,11 @@ export function CloudFolderSyncHost({
   const statusLine = (
     <div className="mt-2 flex flex-col gap-2 type-footnote text-label-secondary">
       <div className="flex items-center gap-2">
-        <span className="min-w-0 flex-1 truncate" title={statusText}>
-          {statusText}
-        </span>
+        <Tooltip label={statusText}>
+          <span className="min-w-0 flex-1 truncate" tabIndex={0} title={statusText}>
+            {statusText}
+          </span>
+        </Tooltip>
         <span className="sr-only" role="status">
           {message.announcement ?? message.phase}
         </span>

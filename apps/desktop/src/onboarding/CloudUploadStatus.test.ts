@@ -120,7 +120,7 @@ it("distinguishes an interrupted request from a completed check with no sessions
       },
       1,
     ),
-  ).toBe("No sessions left to sync.")
+  ).toBe("No sessions left after the check.")
 })
 
 it("states when a session count is only a lower bound", () => {
