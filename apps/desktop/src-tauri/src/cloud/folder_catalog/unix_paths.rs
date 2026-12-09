@@ -91,13 +91,17 @@ pub(super) fn check_mount_boundary(path: &Path) -> io::Result<()> {
                 "Mount table exceeded the folder access limit",
             ));
         }
+        let path = local_spelling(path);
         for mount in &mounts[..count as usize] {
             // SAFETY: getfsstat initialized every record in this slice.
             let mount = unsafe { mount.assume_init_ref() };
-            let name: Vec<_> = mount.f_mntonname.iter().map(|byte| *byte as u8).collect();
-            let name = CStr::from_bytes_until_nul(&name).map_err(io::Error::other)?;
+            let name = &mount.f_mntonname;
+            // SAFETY: c_char and u8 both hold one byte. The slice covers the
+            // same initialized array and lives no longer than that array.
+            let name = unsafe { std::slice::from_raw_parts(name.as_ptr().cast(), name.len()) };
+            let name = CStr::from_bytes_until_nul(name).map_err(io::Error::other)?;
             let name = Path::new(OsStr::from_bytes(name.to_bytes()));
-            if crosses_mount(path, name) {
+            if crosses_mount(&path, name) {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
         }
@@ -106,25 +110,26 @@ pub(super) fn check_mount_boundary(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn crosses_mount(path: &Path, mount: &Path) -> bool {
-    fn local_spelling(path: &Path) -> PathBuf {
-        let mut path = PathBuf::from(path.to_string_lossy().to_lowercase());
-        if let Ok(suffix) = path.strip_prefix("/system/volumes/data") {
-            // Finder uses the root spelling for locations on the Data volume.
-            path = Path::new("/").join(suffix);
-        }
-        for alias in ["/var", "/tmp", "/etc"] {
-            if let Ok(suffix) = path.strip_prefix(alias) {
-                return Path::new("/private").join(&alias[1..]).join(suffix);
-            }
-        }
-        path
+fn local_spelling(path: &Path) -> PathBuf {
+    let mut path = PathBuf::from(path.to_string_lossy().to_lowercase());
+    if let Ok(suffix) = path.strip_prefix("/system/volumes/data") {
+        // Finder uses the root spelling for locations on the Data volume.
+        path = Path::new("/").join(suffix);
     }
+    for alias in ["/var", "/tmp", "/etc"] {
+        if let Ok(suffix) = path.strip_prefix(alias) {
+            return Path::new("/private").join(&alias[1..]).join(suffix);
+        }
+    }
+    path
+}
+
+#[cfg(target_os = "macos")]
+fn crosses_mount(path: &Path, mount: &Path) -> bool {
     let mount = local_spelling(mount);
     if mount == Path::new("/") {
         return false;
     }
-    let path = local_spelling(path);
     if path.components().count() < mount.components().count() {
         return false;
     }
@@ -258,6 +263,7 @@ mod tests {
 
     #[test]
     fn blocks_custom_mounts_before_probing_their_paths() {
+        let crosses_mount = |path: &Path, mount| super::crosses_mount(&local_spelling(path), mount);
         let mount = Path::new("/System/Volumes/Data/Users/example/dev/shared");
         for path in [
             "/Users/example/dev/shared",

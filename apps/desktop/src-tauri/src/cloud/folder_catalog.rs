@@ -258,6 +258,8 @@ pub enum CatalogStatus {
 pub struct FolderPage {
     pub folders: Vec<Folder>,
     pub suggestion_ids: Vec<FolderId>,
+    /// Immediate children were checked for these parents, regardless of gaps elsewhere.
+    pub checked_parents: Vec<PathBuf>,
     pub status: CatalogStatus,
 }
 
@@ -399,6 +401,7 @@ fn empty_page(status: CatalogStatus) -> FolderPage {
     FolderPage {
         folders: Vec::new(),
         suggestion_ids: Vec::new(),
+        checked_parents: Vec::new(),
         status,
     }
 }

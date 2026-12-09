@@ -189,7 +189,7 @@ Files and Folders permission allows a local read. A separate Cloud
 confirmation approves uploads. A saved folder can be removed without
 opening it.
 
-The folder picker returns a path. The Cloud worker does not have a verified
+Rust keeps the path returned by the folder picker. The worker does not have a verified
 way to reopen a protected selection without prompting after the editor closes
 or the app restarts. The worker holds protected-folder deliveries. A saved
 Files and Folders decision does not grant the worker access. Packaged

@@ -102,6 +102,23 @@ impl Suggestions {
                 self.pending_parents.push(id);
             }
         }
+        if !page.checked_parents.is_empty() {
+            let checked: BTreeSet<_> = page.checked_parents.into_iter().collect();
+            let count = self.parents.len() + self.rows.len();
+            self.parents.retain(|id| {
+                self.seen_parents.contains(id) || !checked.contains(&self.rows[id].path)
+            });
+            self.rows.retain(|id, row| {
+                self.seen.contains(id)
+                    || self.parents.contains(id)
+                    || row
+                        .path
+                        .parent()
+                        .is_none_or(|parent| !checked.contains(parent))
+            });
+            self.order.retain(|id| self.rows.contains_key(id));
+            changed |= count != self.parents.len() + self.rows.len();
+        }
         if self.status == CatalogStatus::Complete {
             let previous = (self.rows.len(), self.parents.len());
             self.rows.retain(|id, _| self.seen.contains(id));
@@ -301,8 +318,18 @@ impl Catalog {
             return;
         }
         self.suggestions_revision = Some(suggestions.revision);
+        let mut editor_ids = BTreeMap::new();
+        for id in &suggestions.order {
+            let editor_id = if self.picked.contains(id) {
+                id.clone()
+            } else {
+                self.insert(suggestions.rows[id].clone())
+            };
+            editor_ids.insert(id, editor_id);
+        }
+        let automatic = editor_ids.values().cloned().collect::<BTreeSet<_>>();
         for id in &self.automatic {
-            if !suggestions.rows.contains_key(id)
+            if !automatic.contains(id)
                 && !self.picked.contains(id)
                 && !self.saved.contains(id)
                 && let Some(row) = self.rows.get_mut(id)
@@ -310,14 +337,12 @@ impl Catalog {
                 row.access = FolderAccess::Unavailable;
             }
         }
-        self.automatic = suggestions.rows.keys().cloned().collect();
-        for id in &suggestions.order {
-            let folder = &suggestions.rows[id];
-            if !self.picked.contains(id) {
-                self.insert(folder.clone());
-            }
-        }
-        self.suggestions.clone_from(&suggestions.parents);
+        self.automatic = automatic;
+        self.suggestions = suggestions
+            .parents
+            .iter()
+            .filter_map(|id| editor_ids.get(id).cloned())
+            .collect();
         let mut retired = self.order.iter().rev().filter(|id| {
             !self.automatic.contains(*id) && !self.picked.contains(*id) && !self.saved.contains(*id)
         });
@@ -338,6 +363,7 @@ impl Catalog {
         }
         let id = self.insert(pick.folder);
         self.picked.insert(id.clone());
+        self.suggestions_revision = None;
         self.add_children(pick.children);
         self.refresh_parents();
         Ok(id)
@@ -382,6 +408,7 @@ impl Catalog {
         self.recover_access(id, pick.folder)?;
         if self.rows[id].access == FolderAccess::Ready {
             self.picked.insert(id.to_owned());
+            self.suggestions_revision = None;
             self.add_children(pick.children);
             self.refresh_parents();
         }

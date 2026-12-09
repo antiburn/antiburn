@@ -189,6 +189,7 @@ async fn crawl_folders(app: AppHandle) {
                 let mut page = walk.next_page().await.unwrap_or_else(|_| FolderPage {
                     folders: Vec::new(),
                     suggestion_ids: Vec::new(),
+                    checked_parents: Vec::new(),
                     status: CatalogStatus::Incomplete,
                 });
                 if previous.is_none() && page.status == CatalogStatus::Complete {

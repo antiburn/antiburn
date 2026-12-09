@@ -192,6 +192,37 @@ it.each(["succeeds", "fails"])(
   },
 )
 
+it("loads the final catalog page when its change event was missed", async () => {
+  const { port, folderSync } = fixture()
+  const initial = await folderSync.read(binding)
+  folderSync.read.mockClear()
+  folderSync.read.mockResolvedValueOnce({ ...initial, catalogPending: true })
+  folderSync.read.mockResolvedValueOnce({
+    ...initial,
+    sequence: initial.sequence + 1,
+    catalogPending: false,
+    inputs: { ...initial.inputs, folders: [emptyFolder], suggestionIds: [emptyFolder.id] },
+  })
+  vi.useFakeTimers()
+  try {
+    render(
+      <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+    )
+    await act(async () => {})
+    expect(folderSync.read).toHaveBeenCalledOnce()
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000)
+    })
+    expect(screen.getByRole("button", { name: "Add Empty folder" })).toBeVisible()
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000)
+    })
+    expect(folderSync.read).toHaveBeenCalledTimes(2)
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
 it("keeps an onboarding draft through Back and save failure, then completes after one durable Start", async () => {
   const { port, folderSync } = fixture()
   const done = vi.fn()

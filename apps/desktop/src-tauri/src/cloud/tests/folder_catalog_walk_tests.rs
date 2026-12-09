@@ -95,10 +95,11 @@ fn recheck_can_find_a_parent_after_its_recorded_hint_disappears() {
 
     fs::remove_file(git.join("HEAD")).unwrap();
     let mut walk = Walk::new(roots, []);
-    walk.recheck_parents(vec![team]);
+    walk.recheck_parents(vec![team.clone()]);
     let page = walk.advance(&policy, 100, Duration::from_secs(1));
     assert_eq!(page.status, CatalogStatus::Complete);
     assert!(page.suggestion_ids.is_empty());
+    assert!(page.checked_parents.contains(&team));
 }
 
 #[cfg(target_os = "macos")]

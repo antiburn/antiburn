@@ -153,8 +153,6 @@ impl AccessPolicy {
     /// open protected paths to find out whether the OS would display a prompt.
     pub(super) fn check(&self, path: &Path) -> Result<(), FolderAccess> {
         self.lexical_check(path)?;
-        #[cfg(target_os = "macos")]
-        unix_paths::check_mount_boundary(path).map_err(access_error)?;
         #[cfg(windows)]
         check_windows_components(path)?;
         Ok(())
@@ -249,9 +247,14 @@ impl AccessPolicy {
         let identity = directory_identity(&opened)?;
         let marker = path.join(".git");
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let has_git_marker = self.check(&marker).is_ok()
-            && unix_paths::entry_mode(&opened, OsStr::new(".git"))
-                .is_ok_and(|mode| matches!(mode, libc::S_IFDIR | libc::S_IFREG));
+        let has_git_marker = {
+            let allowed = self.check(&marker).is_ok();
+            #[cfg(target_os = "macos")]
+            let allowed = allowed && unix_paths::check_mount_boundary(&marker).is_ok();
+            allowed
+                && unix_paths::entry_mode(&opened, OsStr::new(".git"))
+                    .is_ok_and(|mode| matches!(mode, libc::S_IFDIR | libc::S_IFREG))
+        };
         #[cfg(windows)]
         let has_git_marker = self
             .kind(&marker)
@@ -297,6 +300,8 @@ impl AccessPolicy {
                 Err(error) => return Err(access_error(error)),
             };
             let name = path.file_name().ok_or(FolderAccess::Unsupported)?;
+            #[cfg(target_os = "macos")]
+            unix_paths::check_mount_boundary(path).map_err(access_error)?;
             unix_paths::entry_mode(&dir, name).map(kind_from_mode)
         };
         #[cfg(windows)]

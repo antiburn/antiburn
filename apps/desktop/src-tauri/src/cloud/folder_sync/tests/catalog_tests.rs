@@ -19,6 +19,7 @@ fn page(folders: Vec<Folder>, parents: &[&str], status: CatalogStatus) -> Folder
     FolderPage {
         folders,
         suggestion_ids: parents.iter().map(|id| FolderId::from_saved(id)).collect(),
+        checked_parents: Vec::new(),
         status,
     }
 }
@@ -75,6 +76,58 @@ fn catalog_accepts_a_manual_choice_when_automatic_rows_fill_their_budget() {
         .unwrap();
     assert_eq!(catalog.folders()[&id].access, FolderAccess::Ready);
     assert!(!catalog.suggestion_ids().contains(&id));
+}
+
+#[test]
+fn completed_parent_check_withdraws_only_that_suggestion_during_other_gaps() {
+    let mut suggestions = Suggestions::default();
+    let first = folder("a", "a");
+    let second = folder("b", "b");
+    suggestions.merge(page(
+        vec![first.clone(), second],
+        &["a", "b"],
+        CatalogStatus::Complete,
+    ));
+    suggestions.merge(FolderPage {
+        checked_parents: vec![first.path],
+        ..page(Vec::new(), &[], CatalogStatus::Incomplete)
+    });
+    let mut catalog = Catalog::default();
+    catalog.merge_suggestions(&suggestions);
+    assert_eq!(catalog.suggestion_ids(), ["b"]);
+}
+
+#[test]
+fn recovered_choice_and_suggestion_share_the_editor_id() {
+    let mut catalog = Catalog::default();
+    let mut picked = folder("picker-id", "parent");
+    picked.access = FolderAccess::Denied;
+    let id = catalog
+        .remember_pick(FolderPick {
+            folder: picked,
+            children: Vec::new(),
+        })
+        .unwrap();
+    let verified = folder("verified-id", "parent");
+    catalog
+        .recover_pick(
+            &id,
+            FolderPick {
+                folder: verified.clone(),
+                children: Vec::new(),
+            },
+        )
+        .unwrap();
+    let mut suggestions = Suggestions::default();
+    suggestions.merge(page(
+        vec![verified],
+        &["verified-id"],
+        CatalogStatus::Complete,
+    ));
+    catalog.merge_suggestions(&suggestions);
+    assert_eq!(catalog.suggestion_ids(), [id.clone()]);
+    assert!(!catalog.folders().contains_key("verified-id"));
+    assert_eq!(catalog.folders()[&id].access, FolderAccess::Ready);
 }
 
 #[test]

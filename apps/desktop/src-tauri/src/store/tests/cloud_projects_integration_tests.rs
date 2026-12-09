@@ -49,6 +49,13 @@ fn recent_worktree_hints_rank_distinct_local_directories() {
             )
             .unwrap();
     }
+    let oversized = format!("/Example/{}", "é".repeat(2_050));
+    store.lock().execute(
+        "INSERT INTO session(environment_key,agent,session_id,source_kind,source_label,recorded_cwd,
+         first_seen_at,last_seen_at,updated_at_epoch)
+         VALUES('native','pi','oversized','file','synthetic',?1,'synthetic','synthetic',900)",
+        [oversized],
+    ).unwrap();
     assert_eq!(
         store.cloud_recent_worktree_cwds().unwrap(),
         ["/Example/older", "/Example/project"]
