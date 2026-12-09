@@ -196,6 +196,16 @@ export function getFolderSyncWorkspace(
 function isFolderExpanded(draft: FolderSyncDraft, folderId: FolderId): boolean {
   return draft.expansion[folderId] ?? draft.roots.some((root) => root.folderId === folderId)
 }
+
+/** A later catalog row can sit between two reviewed folders without joining their selection. */
+function includedChildren(index: Index, draft: FolderSyncDraft, folderId: FolderId): Folder[] {
+  return (index.children.get(folderId) ?? []).flatMap((child) => {
+    const member = membership(index, draft, child.id)
+    if (member.rootId === child.id || member.excludedBy) return []
+    return member.covered ? [child] : includedChildren(index, draft, child.id)
+  })
+}
+
 /** Derive the list tree. Access hides a blocked branch's children. */
 export function getFolderSyncRows(
   inputs: FolderSyncInputs,
@@ -215,19 +225,14 @@ export function getFolderSyncRows(
       ) ?? null
     const children = blockedBy
       ? []
-      : (index.children.get(folder.id) ?? [])
-          .filter((child) => {
-            const member = membership(index, draft, child.id)
-            return member.covered && member.rootId !== child.id
-          })
-          .map((child) => {
-            const explicit = draft.assignments[child.id]
-            return build(
-              child,
-              explicit ?? workspaceId,
-              explicit === undefined ? "inherited" : "explicit",
-            )
-          })
+      : includedChildren(index, draft, folder.id).map((child) => {
+          const explicit = draft.assignments[child.id]
+          return build(
+            child,
+            explicit ?? workspaceId,
+            explicit === undefined ? "inherited" : "explicit",
+          )
+        })
     return {
       folder,
       workspaceId,
@@ -423,9 +428,9 @@ function includedBranch(index: Index, draft: FolderSyncDraft, folderId: FolderId
   if (!membership(index, draft, folderId).covered) return []
   return [
     folderId,
-    ...(index.children.get(folderId) ?? [])
-      .filter((child) => !draft.roots.some((root) => root.folderId === child.id))
-      .flatMap((child) => includedBranch(index, draft, child.id)),
+    ...includedChildren(index, draft, folderId).flatMap((child) =>
+      includedBranch(index, draft, child.id),
+    ),
   ]
 }
 /** Describe a removal, including overrides below collapsed or blocked branches. */
@@ -436,9 +441,9 @@ export function getFolderSyncRemoval(
 ): FolderSyncRemoval {
   const index = indexFolders(inputs)
   const included = includedBranch(index, draft, folderId)
-  const immediateChildren = (index.children.get(folderId) ?? []).flatMap((child) => {
+  const immediateChildren = includedChildren(index, draft, folderId).flatMap((child) => {
     const value = effective(index, draft, child.id)
-    return value && !draft.roots.some((root) => root.folderId === child.id) ? [value] : []
+    return value ? [value] : []
   })
   return {
     requiresChoice: included.slice(1).some((id) => draft.assignments[id] !== undefined),
@@ -469,10 +474,15 @@ export function removeFolderFromDraft(
   else if (inserted.length) roots.splice(at + 1, 0, ...inserted)
   const assignments = { ...draft.assignments }
   const reviewed = draft.reviewedIds && new Set(draft.reviewedIds)
-  if (isRoot) reviewed?.delete(folderId)
-  const excludedIds = isRoot
-    ? [...draft.excludedIds]
-    : [...new Set([...draft.excludedIds, folderId])]
+  const parentRoot = membership(index, { ...draft, roots }, folderId).rootId
+  const needsExclusion = !isRoot || parentRoot !== null
+  if (isRoot) {
+    delete assignments[folderId]
+    if (!needsExclusion) reviewed?.delete(folderId)
+  }
+  const excludedIds = needsExclusion
+    ? [...new Set([...draft.excludedIds, folderId])]
+    : [...draft.excludedIds]
   if (isRoot && choice === "all")
     for (const folder of inputs.folders) {
       const chain = ancestry(index, folder.id)
@@ -532,8 +542,7 @@ export function getFolderSyncReady(
       )
     )
       ready.push({ folderId, workspaceId, assignment })
-    for (const child of index.children.get(folderId) ?? []) {
-      if (draft.roots.some((root) => root.folderId === child.id)) continue
+    for (const child of includedChildren(index, draft, folderId)) {
       const explicit = draft.assignments[child.id]
       visit(
         child.id,

@@ -91,6 +91,25 @@ it("keeps new descendants outside a reviewed branch until explicitly added", () 
   expect(
     getFolderSyncReady(latest, added).filter(({ folderId }) => folderId === "new-child"),
   ).toEqual([{ folderId: "new-child", workspaceId: teamWorkspaceId, assignment: "explicit" }])
+
+  const removed = removeFolderFromDraft(latest, added, "new-child")
+  expect(removed.excludedIds).toContain("new-child")
+  expect(removed.reviewedIds).toContain("new-child")
+  expect(getFolderSyncMembership(latest, removed, "new-child").excludedBy).toBe("new-child")
+})
+
+it("keeps a reviewed child visible when the catalog finds an intermediate folder", () => {
+  const { inputs } = createFolderSyncFixture("empty")
+  const draft = createFolderSyncDraft(inputs, {
+    roots: [{ folderId: "projects", workspaceId: personalWorkspaceId }],
+    assignments: { app: teamWorkspaceId },
+    reviewedIds: ["projects", "app"],
+  })
+  expect(getFolderSyncRows(inputs, draft)[0]?.children.map(({ folder }) => folder.id)).toEqual([
+    "app",
+  ])
+  expect(ids(getFolderSyncReady(inputs, draft))).toEqual(["projects", "app"])
+  expect(getFolderSyncRemoval(inputs, draft, "projects").requiresChoice).toBe(true)
 })
 
 describe("workspace inheritance", () => {
