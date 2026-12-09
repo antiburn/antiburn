@@ -44,6 +44,7 @@ pub(in crate::cloud) struct TreeScan {
 /// after `complete` is true.
 pub(in crate::cloud) struct ScanTurn {
     /// Directory opens, entry reads, header checks, and directory validations.
+    #[cfg(test)]
     pub(in crate::cloud) visited: usize,
     pub(in crate::cloud) complete: bool,
     pub(in crate::cloud) partial: bool,
@@ -180,6 +181,7 @@ impl TreeScan {
         }
         self.inventory = Some(inventory);
         Ok(ScanTurn {
+            #[cfg(test)]
             visited,
             complete: self.complete(),
             partial: self.partial || self.missing_names,
