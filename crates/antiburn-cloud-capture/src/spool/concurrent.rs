@@ -25,6 +25,20 @@ impl ConcurrentSpool {
         }
     }
 
+    /// Check the earliest known attempt deadline without reading the spool.
+    pub fn attempt_retirement_due(&self, now: SystemTime) -> Result<bool> {
+        self.spool.attempt_retirement_due(now)
+    }
+
+    /// Retire due attempts on a blocking worker. Release all claims first.
+    pub fn retire_expired_attempts(&self, now: SystemTime) -> Result<()> {
+        let active = lock_state(&self.active)?;
+        if !active.capture_ids.is_empty() {
+            return Err(Error::Busy);
+        }
+        self.spool.retire_expired_attempts(now)
+    }
+
     /// Claim one source export. Release the claim before trying another.
     pub fn claim_export(&self, identity: CaptureIdentity) -> Result<SpoolClaim> {
         self.claim(identity, true)
@@ -68,6 +82,12 @@ pub struct SpoolClaim {
 }
 
 impl SpoolClaim {
+    /// Check that this claim has neither a saved record nor a pending marker.
+    /// The host must independently rule out any prior reservation dispatch.
+    pub fn is_absent(&self) -> Result<bool> {
+        self.spool.is_absent(&self.identity)
+    }
+
     /// Read the saved state without reading or opening any native source.
     /// Missing records with a publication or deletion marker return an error.
     pub fn entry(&mut self) -> Result<Option<QueueEntry>> {
@@ -147,6 +167,15 @@ impl SpoolClaim {
         self.spool.resume_step(&self.identity, transport)
     }
 
+    /// Poll saved finalization intent first. The caller owns the replay budget.
+    pub fn resume_step_without_finalization_replay(
+        &mut self,
+        transport: &mut impl Transport,
+    ) -> Result<ResumeStep> {
+        self.spool
+            .resume_step_without_finalization_replay(&self.identity, transport)
+    }
+
     /// Recheck a saved finalization under the same reservation and plan.
     pub fn replay_finalization(
         &mut self,
@@ -159,6 +188,7 @@ impl SpoolClaim {
 
     /// Release an accepted receipt only after the host commits terminal state.
     pub fn acknowledge_accepted(&mut self) -> Result<()> {
+        self.spool.resume_accepted_deletion(&self.identity)?;
         if self.spool.is_absent(&self.identity)? {
             return Ok(());
         }

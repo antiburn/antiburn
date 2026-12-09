@@ -19,7 +19,7 @@ impl Spool {
             let Some(name) = name.to_str() else { continue };
             if let Some(id) = name.strip_prefix(".delete-").filter(|id| safe_id(id)) {
                 // If deletion is still blocked, leave the marker for the next inventory.
-                let _ = self.recover_marker(name, id, false);
+                let _ = self.recover_marker(name, id, false, None);
                 continue;
             }
             if !safe_id(name) {
@@ -177,6 +177,15 @@ impl Spool {
     /// Charge both record slots and every other file, including unknown files.
     /// Refuse admission if private handles cannot measure the complete spool.
     pub(super) fn usage(&self) -> Result<(u64, usize)> {
+        match self.measure_usage() {
+            // A transfer can rename a directory or replace a record during this scan.
+            Err(Error::Io(ErrorKind::NotFound)) => self.measure_usage(),
+            result => result,
+        }
+        .map_err(|_| Error::SpoolCapacity)
+    }
+
+    fn measure_usage(&self) -> Result<(u64, usize)> {
         let names = self.directories()?;
         let mut used = 0u64;
         for name in &names {
@@ -184,8 +193,7 @@ impl Spool {
             let size = self
                 .root
                 .open_dir(name)
-                .and_then(|directory| entry_bytes(&directory))
-                .map_err(|_| Error::SpoolCapacity)?;
+                .and_then(|directory| entry_bytes(&directory))?;
             used = used.checked_add(size).ok_or(Error::SpoolCapacity)?;
         }
         Ok((used, names.len()))
@@ -211,9 +219,9 @@ impl Spool {
             let Some(name) = name.to_str() else { continue };
             let (id, result) = if let Some(id) = name.strip_prefix(".new-").filter(|id| safe_id(id))
             {
-                (id, self.recover_marker(name, id, true))
+                (id, self.recover_marker(name, id, true, None))
             } else if let Some(id) = name.strip_prefix(".delete-").filter(|id| safe_id(id)) {
-                (id, self.recover_marker(name, id, false))
+                (id, self.recover_marker(name, id, false, None))
             } else if safe_id(name) {
                 (
                     name,
@@ -267,7 +275,23 @@ impl Spool {
         self.save(directory, entry)
     }
 
-    fn recover_marker(&self, name: &str, id: &str, unpublished: bool) -> Result<()> {
+    pub(super) fn resume_accepted_deletion(&self, identity: &CaptureIdentity) -> Result<()> {
+        let id = &identity.capture_id;
+        let name = format!(".delete-{id}");
+        match self.root.kind(&name) {
+            Ok(_) => self.recover_marker(&name, id, false, Some(identity)),
+            Err(Error::Io(ErrorKind::NotFound)) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn recover_marker(
+        &self,
+        name: &str,
+        id: &str,
+        unpublished: bool,
+        accepted_identity: Option<&CaptureIdentity>,
+    ) -> Result<()> {
         self.check_lock()?;
         // Publication and deletion use atomic renames. Two names for one ID
         // cannot result from an interrupted rename.
@@ -299,6 +323,14 @@ impl Spool {
         }
         if !files.is_empty() {
             let entry = self.read_directory_entry(&directory, id)?;
+            if let Some(identity) = accepted_identity {
+                if entry.identity != *identity {
+                    return Err(Error::IdentityMismatch);
+                }
+                if entry.state != CaptureState::Accepted {
+                    return Err(Error::NotAccepted);
+                }
+            }
             let empty_preparation = entry.state == CaptureState::Preparing
                 && !entry.can_replay_reservation()
                 && entry.manifest.is_none()
