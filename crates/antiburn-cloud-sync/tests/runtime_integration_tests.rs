@@ -1099,11 +1099,13 @@ async fn all_source_setups_reach_exact_workspace_receipts() {
                     })],
                     routes_complete: true,
                 },
-                recorded_cwds: candidate
-                    .project_evidence()
-                    .unwrap()
-                    .project_paths()
-                    .to_vec(),
+                recorded_cwds: Some(
+                    candidate
+                        .project_evidence()
+                        .unwrap()
+                        .project_paths()
+                        .to_vec(),
+                ),
                 capture_folders: vec![tree.project.clone()],
                 folder_proofs: Default::default(),
                 pi_origin_cwd: None,
