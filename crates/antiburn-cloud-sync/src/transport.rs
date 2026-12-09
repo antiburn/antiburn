@@ -62,6 +62,12 @@ pub enum Operation {
 /// then return `Ok(())`. If access is invalid or busy, return an error without
 /// calling `start`. The callback polls once and never waits for I/O.
 pub trait RequestFence: Send + Sync {
+    /// Recheck saved host policy in the existing queue transaction before the
+    /// first poll. Read only through `tx`. Do not acquire another store lock.
+    fn check_dispatch(&self, _: &rusqlite::Transaction<'_>) -> Result<(), TransportError> {
+        Ok(())
+    }
+
     /// Admit one poll against the account access that issued this authorization.
     fn admit(&self, start: &mut dyn FnMut()) -> Result<(), TransportError>;
 
@@ -421,11 +427,12 @@ impl HttpTransport {
                 let progress = if started {
                     response.as_mut().poll(context)
                 } else {
-                    match self.dispatch.admit(&self.delivery, || {
+                    match self.dispatch.admit_with_transaction(&self.delivery, |tx| {
                         check_spool()?;
                         if absolute_deadline.is_some_and(|deadline| deadline <= Instant::now()) {
                             return Err(TransportError::Offline.into());
                         }
+                        fence.check_dispatch(tx)?;
                         Ok(poll_admitted(fence, || response.as_mut().poll(context))?)
                     }) {
                         Ok(progress) => {

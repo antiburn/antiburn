@@ -45,9 +45,19 @@ async fn pause_and_first_request_poll_share_the_writer_lock() {
         let guard = queue.dispatch_guard(owner_lock, false);
         let mut writer = Connection::open(path).unwrap();
         writer.busy_timeout(std::time::Duration::ZERO).unwrap();
+        writer
+            .execute_batch(
+                "CREATE TABLE host_policy (revision INTEGER NOT NULL);
+             INSERT INTO host_policy VALUES (1);",
+            )
+            .unwrap();
         guard.check(&delivery).unwrap();
         guard
-            .admit::<_, TransportError>(&delivery, || {
+            .admit_with_transaction::<_, TransportError>(&delivery, |dispatch| {
+                let revision: i64 = dispatch
+                    .query_row("SELECT revision FROM host_policy", [], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(revision, 1);
                 let attempt = writer.transaction_with_behavior(TransactionBehavior::Immediate);
                 assert!(matches!(
                     attempt,

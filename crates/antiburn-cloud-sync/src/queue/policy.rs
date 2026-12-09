@@ -105,6 +105,20 @@ impl DispatchGuard {
     where
         E: From<TransportError>,
     {
+        self.admit_with_transaction(delivery, |_| start())
+    }
+
+    /// Give the first-poll caller the existing dispatch transaction for
+    /// additional revision reads. The caller must not write or open another
+    /// connection while this transaction holds the SQLite writer lock.
+    pub(crate) fn admit_with_transaction<T, E>(
+        &self,
+        delivery: &Delivery,
+        start: impl FnOnce(&Transaction<'_>) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E>
+    where
+        E: From<TransportError>,
+    {
         self.check_owner()?;
         let mut connection = open(&self.queue.path).map_err(|_| TransportError::Offline)?;
         let tx = connection
@@ -112,7 +126,7 @@ impl DispatchGuard {
             .map_err(|_| TransportError::Offline)?;
         self.check_owner()?;
         self.check_in(&tx, delivery)?;
-        start()
+        start(&tx)
     }
 
     /// Check database ownership without dropping replies to revoked requests.
