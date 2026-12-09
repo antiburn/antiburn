@@ -573,28 +573,46 @@ async fn collection_preserves_the_first_read_of_future_activity() {
     let owner = policy_owner(&server);
     let queue = Queue::open(tree.db_path()).await.unwrap();
     let source = tree.pi(&server.service, SCOPE, 1);
-    let revision = save(
-        &queue,
-        &owner,
-        0,
-        [folder(&owner, "a", "synthetic-personal")].into(),
-    )
-    .await;
+    let personal = folder(&owner, "a", "synthetic-personal");
+    let revision = save(&queue, &owner, 0, [personal.clone()].into()).await;
     let first_read = READ_AT - 9_000;
     let first = observe(&queue, &owner, &source, first_read, vec![cwd("a")]).await;
     assert!(first.evidence.activity.as_ref().unwrap().unix_millis > first_read);
-    queue
-        .submit_source_page(page(&owner, revision, 0, first))
+    let current_revision = save(
+        &queue,
+        &owner,
+        revision,
+        [personal, folder(&owner, "b", "synthetic-personal")].into(),
+    )
+    .await;
+    assert!(matches!(
+        queue.submit_source_page(page(&owner, revision, 0, first)).await,
+        Err(PolicyError::StaleRevision { current }) if current == current_revision
+    ));
+    assert_eq!(
+        queue
+            .load_source_cursor(&owner, SCOPE)
+            .await
+            .unwrap()
+            .sequence,
+        0
+    );
+
+    let reread = observe(&queue, &owner, &source, READ_AT, vec![cwd("a")]).await;
+    let result = queue
+        .submit_source_page(page(&owner, current_revision, 0, reread))
         .await
         .unwrap();
+    assert_eq!(result.new_deliveries, 0);
     let reread = observe(&queue, &owner, &source, READ_AT, vec![cwd("a")]).await;
-    let old_cursor = page(&owner, revision, 0, reread.clone());
+    let old_cursor = page(&owner, current_revision, 0, reread);
     assert!(matches!(
         queue.submit_source_page(old_cursor).await,
         Err(PolicyError::StaleCursor)
     ));
+    let reread = observe(&queue, &owner, &source, READ_AT, vec![cwd("a")]).await;
     let result = queue
-        .submit_source_page(page(&owner, revision, 1, reread))
+        .submit_source_page(page(&owner, current_revision, 1, reread))
         .await
         .unwrap();
     assert_eq!(result.new_deliveries, 0);

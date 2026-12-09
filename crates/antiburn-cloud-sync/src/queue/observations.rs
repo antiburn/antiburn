@@ -138,10 +138,10 @@ impl Queue {
     }
 
     /// Commit first-read times, routing, and cursor advancement in one write.
-    /// If the revision or cursor is stale, no part of the page commits. Reload
-    /// the revision or cursor and resubmit the unchanged evidence if applicable.
+    /// A stale page records first-read times and releases its tokens. It does
+    /// not update routes or advance the cursor. Reread under the current policy.
     pub async fn submit_source_page(&self, page: SourcePage) -> Result<SourcePageResult> {
-        self.write(move |tx| submit_page(tx, page)).await
+        self.write(move |tx| submit_page(tx, page)).await?
     }
 
     /// Report whether the host has enumerated all readable roots for this
@@ -303,7 +303,7 @@ fn load_cursor(tx: &Transaction<'_>, owner: &str, root: &str) -> Result<SourceCu
         .map(Option::unwrap_or_default)
 }
 
-fn submit_page(tx: &Transaction<'_>, page: SourcePage) -> Result<SourcePageResult> {
+fn submit_page(tx: &Transaction<'_>, page: SourcePage) -> Result<Result<SourcePageResult>> {
     if page.observations.len() > MAX_BATCH_DELIVERIES
         || page.root.is_empty()
         || page.root.len() > 512
@@ -315,11 +315,15 @@ fn submit_page(tx: &Transaction<'_>, page: SourcePage) -> Result<SourcePageResul
     {
         return Err(PolicyError::InvalidRecord);
     }
-    let policy = require_revision(tx, &page.owner, page.revision)?;
+    let policy = match require_revision(tx, &page.owner, page.revision) {
+        Ok(policy) => policy,
+        Err(error @ PolicyError::StaleRevision { .. }) => return discard_page(tx, page, error),
+        Err(error) => return Err(error),
+    };
     let owner = serde_json::to_string(&page.owner)?;
     let cursor = load_cursor(tx, &owner, &page.root)?;
     if cursor.sequence != page.expected_sequence {
-        return Err(PolicyError::StaleCursor);
+        return discard_page(tx, page, PolicyError::StaleCursor);
     }
     let mut new_deliveries = 0;
     let mut bytes = 0;
@@ -352,14 +356,30 @@ fn submit_page(tx: &Transaction<'_>, page: SourcePage) -> Result<SourcePageResul
              cursor = excluded.cursor, coverage = excluded.coverage",
         params![owner, page.root, sequence, page.next_cursor, serde_json::to_string(&page.coverage)?],
     )?;
-    Ok(SourcePageResult {
+    Ok(Ok(SourcePageResult {
         cursor: SourceCursor {
             sequence,
             cursor: page.next_cursor,
             coverage: page.coverage,
         },
         new_deliveries,
-    })
+    }))
+}
+
+/// Keep the original read time without keeping a decision made under stale
+/// folder choices. Ignore tokens superseded by a newer reader.
+fn discard_page(
+    tx: &Transaction<'_>,
+    page: SourcePage,
+    reason: PolicyError,
+) -> Result<Result<SourcePageResult>> {
+    for observation in page.observations {
+        match make_observation(tx, &page.owner, &page.root, page.revision, observation) {
+            Ok(_) | Err(PolicyError::StaleObservation) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Err(reason))
 }
 
 fn make_observation(
