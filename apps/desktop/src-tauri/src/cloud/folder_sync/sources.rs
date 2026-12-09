@@ -1,0 +1,508 @@
+//! Blocking provider discovery and source reads for folder sync.
+//!
+//! The host owns source grants, exclusions and scope IDs. Root listings are
+//! provider metadata only. A listing does not approve a root or any project.
+
+use crate::{
+    cloud::{
+        file_sources::{self, CursorRoots, TreeScan},
+        sync::discover_root_page,
+    },
+    store::cloud_capture::{RootScope, SourceKind, SourceSelection, sync::valid_project_path},
+};
+use antiburn_cloud_capture::{
+    Candidate, CaptureSourceKind, EntryKind, Error, Limits, ProjectEvidence,
+    SourceDirectoryEntries, SourceDirectoryGeneration, SourceLocator, activity::ActivityEvidence,
+    file_generation_key, routing::RoutingEvidence,
+};
+use antiburn_local::discovery::{
+    AgentExplorer,
+    agents::{claude::ClaudeExplorer, opencode::native_database_paths},
+};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+const ROOT_PAGE_SIZE: usize = 64;
+const CLAUDE_ROOT_VISITS: usize = 128;
+const CLAUDE_DESKTOP_DEPTH: u8 = 4;
+const SOURCE_PAGE_SIZE: usize = 64;
+const MAX_LOCATOR_BYTES: usize = 16 * 1024;
+const TREE_VISITS: usize = 256;
+const TREE_TURN_TIME: Duration = Duration::from_millis(250);
+
+/// An in-memory cursor over the built-in provider layouts. It never queries the
+/// desktop analysis index. Use a new discovery pass to find later inserts.
+pub(super) struct RootDiscovery {
+    home: Option<PathBuf>,
+    ready: VecDeque<SourceSelection>,
+    cursor: CursorRoots,
+    claude: ClaudeRoots,
+    partial: bool,
+}
+
+/// One bounded group of exact provider roots. The host assigns their scopes
+/// from its saved root registry and grants access before it opens a source.
+pub(super) struct RootPage {
+    pub(super) roots: Vec<RootScope>,
+    /// The built-in root listing has no more entries in this pass.
+    pub(super) complete: bool,
+    /// A root or directory error left a gap in this pass.
+    pub(super) partial: bool,
+}
+
+impl RootDiscovery {
+    /// Prepare a root listing. The caller must authorize metadata inspection of
+    /// the configured provider locations, including their environment overrides.
+    pub(super) fn new(home: &Path) -> Self {
+        let claude = ClaudeExplorer.surface_paths(home);
+        Self {
+            home: Some(home.to_owned()),
+            ready: VecDeque::new(),
+            cursor: CursorRoots::new(Some(home)),
+            claude: ClaudeRoots {
+                pending: claude
+                    .cli
+                    .into_iter()
+                    .map(|path| (path, ClaudeLayout::Projects))
+                    .chain(
+                        claude
+                            .ide_desktop
+                            .into_iter()
+                            .map(|path| (path, ClaudeLayout::Desktop(0))),
+                    )
+                    .collect(),
+                ..ClaudeRoots::default()
+            },
+            partial: false,
+        }
+    }
+
+    /// List a bounded page and apply exact provider/path exclusions. `scope_for`
+    /// supplies the saved ID for an authorized root, including an empty store.
+    /// `None` excludes the root. A lookup error leaves a gap. Native save and
+    /// sync must use the same registry. Discard this cursor when authority or
+    /// its exclusion set changes.
+    pub(super) fn next_page(
+        &mut self,
+        excluded: &BTreeSet<SourceSelection>,
+        current: &dyn Fn() -> bool,
+        scope_for: &mut dyn FnMut(&SourceSelection) -> Result<Option<String>, Error>,
+    ) -> Result<RootPage, Error> {
+        require_current(current)?;
+        if !cfg!(unix) {
+            return Err(Error::UnsupportedPlatform);
+        }
+        if let Some(home) = self.home.take() {
+            self.ready.extend(file_sources::standard_roots(&home));
+            require_current(current)?;
+            self.ready.extend(
+                native_database_paths()
+                    .into_iter()
+                    .filter_map(|path| database_root(&path)),
+            );
+        }
+        if self.ready.is_empty() {
+            if !self.cursor.complete() {
+                require_current(current)?;
+                self.cursor.advance(current);
+                self.ready.extend(std::mem::take(&mut self.cursor.roots));
+                self.partial |= self.cursor.partial;
+            }
+            let (roots, partial) = self.claude.advance(current)?;
+            self.ready.extend(roots);
+            self.partial |= partial;
+        }
+        require_current(current)?;
+        let count = self.ready.len().min(ROOT_PAGE_SIZE);
+        let mut selections = BTreeSet::new();
+        for root in self.ready.drain(..count) {
+            if !valid_project_path(&root.path) {
+                self.partial = true;
+            } else if !excluded.contains(&root) {
+                selections.insert(root);
+            }
+        }
+        let mut roots = Vec::new();
+        for selection in selections {
+            require_current(current)?;
+            match scope_for(&selection) {
+                Ok(Some(source_scope_id)) if valid_scope_id(&source_scope_id) => {
+                    roots.push(RootScope {
+                        path: selection.path,
+                        source_kind: selection.source_kind,
+                        source_scope_id,
+                    });
+                }
+                Ok(None) => {}
+                _ => self.partial = true,
+            }
+        }
+        require_current(current)?;
+        Ok(RootPage {
+            roots,
+            complete: self.ready.is_empty() && self.cursor.complete() && self.claude.complete(),
+            partial: self.partial,
+        })
+    }
+}
+
+fn database_root(path: &Path) -> Option<SourceSelection> {
+    let root = path.to_str().filter(|path| valid_project_path(path))?;
+    if path.canonicalize().ok().as_deref() != Some(path) {
+        return None;
+    }
+    let metadata = path.symlink_metadata().ok()?;
+    metadata.is_file().then(|| SourceSelection {
+        source_kind: SourceKind::OpenCodeSqliteV2,
+        path: root.into(),
+    })
+}
+
+#[derive(Clone, Copy)]
+enum ClaudeLayout {
+    Projects,
+    Desktop(u8),
+}
+
+struct ClaudeDirectory {
+    path: PathBuf,
+    layout: ClaudeLayout,
+    entries: SourceDirectoryEntries,
+    generation: SourceDirectoryGeneration,
+}
+
+#[derive(Default)]
+struct ClaudeRoots {
+    pending: VecDeque<(PathBuf, ClaudeLayout)>,
+    active: Vec<ClaudeDirectory>,
+}
+
+impl ClaudeRoots {
+    fn complete(&self) -> bool {
+        self.pending.is_empty() && self.active.is_empty()
+    }
+
+    /// Visit exact project children and nested Desktop project directories.
+    /// Keep a stack bounded by the provider layout's maximum depth.
+    fn advance(
+        &mut self,
+        current: &dyn Fn() -> bool,
+    ) -> Result<(Vec<SourceSelection>, bool), Error> {
+        let mut roots = Vec::new();
+        let mut partial = false;
+        for _ in 0..CLAUDE_ROOT_VISITS {
+            require_current(current)?;
+            if let Some((path, layout)) = self.pending.pop_front() {
+                match SourceDirectoryEntries::open(&path)
+                    .and_then(|entries| Ok((entries.generation()?, entries)))
+                {
+                    Ok((generation, entries)) => self.active.push(ClaudeDirectory {
+                        path,
+                        layout,
+                        entries,
+                        generation,
+                    }),
+                    Err(Error::Io(ErrorKind::NotFound)) => {}
+                    Err(_) => partial = true,
+                }
+                continue;
+            }
+            let Some(directory) = self.active.last_mut() else {
+                break;
+            };
+            let entry = match directory.entries.next_entry() {
+                Ok(Some(entry)) => entry,
+                result => {
+                    partial |= result.is_err()
+                        || !directory
+                            .generation
+                            .matches_path(&directory.path)
+                            .unwrap_or(false);
+                    self.active.pop();
+                    continue;
+                }
+            };
+            match entry.kind {
+                Ok(EntryKind::Directory) => {}
+                Ok(_) => continue,
+                Err(_) => {
+                    partial = true;
+                    continue;
+                }
+            }
+            let path = directory.path.join(&entry.name);
+            match directory.layout {
+                ClaudeLayout::Projects => {
+                    if let Some(path) = path.to_str().filter(|path| valid_project_path(path)) {
+                        roots.push(SourceSelection {
+                            source_kind: SourceKind::ClaudeJsonl,
+                            path: path.into(),
+                        });
+                    } else {
+                        partial = true;
+                    }
+                }
+                ClaudeLayout::Desktop(_) if entry.name == ".claude" => {
+                    self.pending
+                        .push_back((path.join("projects"), ClaudeLayout::Projects));
+                }
+                ClaudeLayout::Desktop(depth) if depth < CLAUDE_DESKTOP_DEPTH => {
+                    self.pending
+                        .push_back((path, ClaudeLayout::Desktop(depth + 1)));
+                }
+                ClaudeLayout::Desktop(_) => {}
+            }
+        }
+        Ok((roots, partial))
+    }
+}
+
+/// One exact, granted root sweep. Pi and Codex retain a bounded local inventory
+/// so duplicate filenames cannot qualify before the entire tree is checked.
+pub(super) struct ProviderScan {
+    root: RootScope,
+    tree: Option<TreeScan>,
+    tree_complete: bool,
+}
+
+/// An admitted locator and its scoped candidate. The candidate's provider
+/// handles stay in memory and must not be stored with the locator.
+pub(super) struct ListedSource {
+    pub(super) locator: SourceLocator,
+    candidate: Candidate,
+}
+
+/// A page safe to retry at the same input cursor. Save page results before
+/// advancing `next_cursor`. An unfinished tree can return no new cursor.
+pub(super) struct ProviderPage {
+    pub(super) sources: Vec<ListedSource>,
+    pub(super) next_cursor: Option<String>,
+    pub(super) complete: bool,
+    pub(super) partial: bool,
+    pub(super) visited: usize,
+}
+
+impl ProviderScan {
+    /// Bind a host-supplied root and its original scope ID. This checks the
+    /// locator form without opening files or creating a source grant.
+    pub(super) fn new(root: RootScope) -> Result<Self, Error> {
+        if !cfg!(unix) {
+            return Err(Error::UnsupportedPlatform);
+        }
+        if !valid_project_path(&root.path) || !valid_scope_id(&root.source_scope_id) {
+            return Err(Error::InvalidIdentity);
+        }
+        Ok(Self {
+            root,
+            tree: None,
+            tree_complete: false,
+        })
+    }
+
+    /// Read a page under the current exact root grant. The grant must include
+    /// Cursor's paired stores when applicable. Pass the last committed cursor
+    /// for this root and sweep. Exclusions use the exact locator and scoped key.
+    pub(super) fn read_page(
+        &mut self,
+        after: Option<&str>,
+        limits: &Limits,
+        current: &dyn Fn() -> bool,
+        excluded: &dyn Fn(&SourceLocator, &str) -> bool,
+    ) -> Result<ProviderPage, Error> {
+        require_current(current)?;
+        let size = limits.discovery_sessions.min(SOURCE_PAGE_SIZE);
+        if size == 0 {
+            return Err(Error::Limit);
+        }
+        let kind = self.root.source_kind;
+        let page = if kind.is_codex_or_pi() {
+            let mut tree_limits = file_sources::root_limits(kind, limits.clone());
+            tree_limits.discovery_sessions = size;
+            let tree = match &mut self.tree {
+                Some(tree) => tree,
+                slot @ None => slot.insert(TreeScan::new(kind, Path::new(&self.root.path))?),
+            };
+            if !self.tree_complete {
+                let turn = tree.turn_until(
+                    TREE_VISITS,
+                    &tree_limits,
+                    Some(Instant::now() + TREE_TURN_TIME),
+                    current,
+                )?;
+                require_current(current)?;
+                self.tree_complete = turn.complete;
+                return Ok(ProviderPage {
+                    sources: Vec::new(),
+                    next_cursor: after.map(str::to_owned),
+                    complete: false,
+                    partial: turn.partial,
+                    visited: turn.visited,
+                });
+            }
+            tree.unique_page(after, size, &tree_limits)?
+        } else {
+            discover_root_page(kind, &self.root.path, after, size)
+                .map_err(|_| Error::UnsupportedSource)?
+        };
+        require_current(current)?;
+        let mut partial = page.partial;
+        let mut sources = Vec::new();
+        for candidate in page.candidates {
+            require_current(current)?;
+            match listed_source(&self.root, candidate) {
+                Ok(source) => {
+                    if !excluded(&source.locator, source.candidate.source_id()) {
+                        sources.push(source);
+                    }
+                }
+                Err(_) => partial = true,
+            }
+        }
+        require_current(current)?;
+        Ok(ProviderPage {
+            sources,
+            complete: page.next_cursor.is_none(),
+            next_cursor: page.next_cursor,
+            partial,
+            visited: page.visited,
+        })
+    }
+}
+
+fn valid_scope_id(scope: &str) -> bool {
+    !scope.is_empty()
+        && scope.len() <= 128
+        && scope
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+/// Build the provider-specific locator location while preserving the exact scope
+/// and native identity. Database IDs and Claude child IDs never come from paths.
+fn listed_source(root: &RootScope, candidate: Candidate) -> Result<ListedSource, Error> {
+    let format = candidate.source_kind();
+    if SourceKind::from(format) != root.source_kind {
+        return Err(Error::IdentityMismatch);
+    }
+    let root_path = Path::new(&root.path);
+    let location = if root.source_kind.is_codex_or_pi() {
+        let actual = candidate.source_path();
+        if !actual.starts_with(root_path) || actual == root_path {
+            return Err(Error::IdentityMismatch);
+        }
+        actual.to_owned()
+    } else {
+        root_path.to_owned()
+    };
+    let locator = SourceLocator {
+        format,
+        location,
+        native_session_id: candidate.native_session_id().into(),
+        native_agent_id: candidate.native_agent_id().map(str::to_owned),
+        source_scope_id: root.source_scope_id.clone(),
+    };
+    if serde_json::to_vec(&locator)
+        .map_err(|_| Error::InvalidSource)?
+        .len()
+        > MAX_LOCATOR_BYTES
+    {
+        return Err(Error::Limit);
+    }
+    Ok(ListedSource {
+        locator,
+        candidate: candidate.in_source_scope(&root.source_scope_id)?,
+    })
+}
+
+/// Provider facts for one source read. The host owns the read time and converts
+/// paths to approved folder identities. These facts do not admit capture.
+pub(super) struct SourceRead {
+    pub(super) locator: SourceLocator,
+    pub(super) candidate: Candidate,
+    pub(super) project: ProjectEvidence,
+    pub(super) activity: ActivityEvidence,
+    pub(super) pi_routing: Option<RoutingEvidence>,
+    /// Capture's file generation format. SQLite sources use their scoped
+    /// evidence and need a fresh capture snapshot.
+    pub(super) file_generation: Option<String>,
+}
+
+/// Read the bounded facts for one listed source. `current` must check the
+/// source grant and any exclusion changes before and after each blocking read.
+/// File metadata detects mutation only. It never dates activity. The provider
+/// helpers open their own read snapshots. This does not pin a SQLite capture
+/// snapshot across routing or export.
+pub(super) fn read_source(
+    source: ListedSource,
+    limits: &Limits,
+    current: &dyn Fn() -> bool,
+) -> Result<SourceRead, Error> {
+    require_current(current)?;
+    let ListedSource { candidate, locator } = source;
+    let file_generation = transcript_generation(&candidate)?;
+    let project = candidate.project_evidence_with_limits(limits)?;
+    require_current(current)?;
+    let activity = candidate.activity_evidence(limits)?;
+    require_current(current)?;
+    let pi_routing = if locator.format == CaptureSourceKind::PiJsonl {
+        candidate.routing_evidence(limits)?
+    } else {
+        None
+    };
+    require_current(current)?;
+    if file_generation != transcript_generation(&candidate)?
+        || pi_routing.as_ref().is_some_and(|evidence| {
+            file_generation.as_ref() != Some(&evidence.file_generation)
+                || project.project_path() != Some(evidence.recorded_cwd.as_path())
+        })
+        || (file_generation.is_none() && candidate.project_evidence_with_limits(limits)? != project)
+    {
+        return Err(Error::SourceChanged);
+    }
+    require_current(current)?;
+    Ok(SourceRead {
+        locator,
+        candidate,
+        project,
+        activity,
+        pi_routing,
+        file_generation,
+    })
+}
+
+fn require_current(current: &dyn Fn() -> bool) -> Result<(), Error> {
+    if current() { Ok(()) } else { Err(Error::Busy) }
+}
+
+/// Use the same file order as capture. A companion can change the capture
+/// version but supplies no activity time.
+fn transcript_generation(candidate: &Candidate) -> Result<Option<String>, Error> {
+    use CaptureSourceKind::*;
+    if matches!(
+        candidate.source_kind(),
+        OpenCodeSqliteV2 | CursorIdeComposer
+    ) {
+        return Ok(None);
+    }
+    let mut files = vec![candidate.source_path().symlink_metadata()?];
+    if candidate.source_kind() == ClaudeJsonl && candidate.native_agent_id().is_some() {
+        match candidate
+            .source_path()
+            .with_extension("meta.json")
+            .symlink_metadata()
+        {
+            Ok(metadata) => files.push(metadata),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    file_generation_key(&files).map(Some)
+}
+
+#[cfg(all(test, unix))]
+#[path = "tests/sources_integration_tests.rs"]
+mod tests;
