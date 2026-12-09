@@ -30,6 +30,8 @@ mod fixtures;
 mod loopback;
 #[path = "support/policy_runtime.rs"]
 mod policy_runtime;
+#[path = "support/upload_recovery.rs"]
+mod upload_recovery;
 
 use loopback::Loopback;
 

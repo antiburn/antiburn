@@ -23,13 +23,17 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime},
 };
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, Semaphore, watch};
 
 /// Bound each page a producer can submit to the delivery queue.
 pub const MAX_BATCH_DELIVERIES: usize = 64;
 /// Bound the serialized locators and routing evidence in one submitted page.
 pub const MAX_BATCH_BYTES: usize = 1024 * 1024;
 const MAX_DELIVERY_BYTES: usize = 64 * 1024;
+
+#[cfg(test)]
+pub(crate) static DATABASE_OPENS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// Closed errors. These values contain no source paths or database contents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,6 +268,7 @@ pub struct Queue {
     path: Arc<PathBuf>,
     blocking: Arc<Semaphore>,
     pub(crate) wake: Arc<Notify>,
+    changes: watch::Sender<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -280,6 +285,150 @@ pub(crate) struct Work {
     pub evidence: Option<crate::policy::SourceEvidence>,
 }
 
+/// Claims and the next times that can change lane readiness or receipt credit.
+#[derive(Default)]
+pub(crate) struct Schedule {
+    pub export: Option<Work>,
+    pub transfers: Vec<Work>,
+    pub ready_at_ms: Option<i64>,
+    pub expires_at_ms: Option<i64>,
+}
+
+impl Lane {
+    /// Probe a bounded priority prefix for dense queues. Sparse queues and
+    /// priority misses use the deadline index. Load only the winner's payload.
+    fn next(
+        self,
+        tx: &Transaction<'_>,
+        now: i64,
+        active: &[String; 3],
+        spool_ids: Option<&str>,
+    ) -> Result<(Option<Work>, Option<i64>)> {
+        const ORDER: &str =
+            "activity_at_ms DESC, source_id, destination_id, issuer, resource, capture_id";
+        const ELIGIBLE: &str = "capture_id NOT IN (?2, ?3, ?4)
+            AND (state NOT IN ('selected', 'frozen') OR NOT EXISTS (
+                SELECT 1 FROM sync_paused_accounts AS paused
+                WHERE (paused.issuer, paused.resource, paused.account_id) =
+                      (jobs.issuer, jobs.resource, jobs.account_id)
+            ))";
+        let (states, ready, priority) = match self {
+            Self::Export => (
+                "state = 'selected'",
+                "sync_export_ready",
+                "sync_export_priority",
+            ),
+            Self::Transfer => (
+                "state IN ('accepted', 'frozen', 'revoked', 'recovery_required', 'cancelled')",
+                "sync_transfer_ready",
+                "sync_transfer_priority",
+            ),
+        };
+        let filter = format!("{states} AND spool_released = 0");
+        let (candidates, spool_filter) = if spool_ids.is_some() {
+            ("json_each(?5) CROSS JOIN sync_deliveries AS jobs ON jobs.capture_id = json_each.value".to_owned(), "")
+        } else {
+            (
+                format!("sync_deliveries AS jobs INDEXED BY {ready}"),
+                "AND ?5 IS NULL",
+            )
+        };
+        let args = params![now, active[0], active[1], active[2], spool_ids];
+        // A lone ready job needs no sort. If several jobs are ready, the
+        // priority index can find the newest without reading all ready rows.
+        let mut sample = tx.prepare(&format!(
+            "SELECT capture_id FROM {candidates} WHERE {filter} {spool_filter}
+                 AND ready_at_ms <= ?1 AND {ELIGIBLE} LIMIT 2"
+        ))?;
+        let mut rows = sample.query(args)?;
+        let Some(first) = rows
+            .next()?
+            .map(|row| row.get::<_, String>(0))
+            .transpose()?
+        else {
+            let deadline = tx.query_row(
+                &format!(
+                    "SELECT min(ready_at_ms) FROM {candidates} WHERE {filter} {spool_filter}
+                     AND ready_at_ms > ?1 AND {ELIGIBLE}"
+                ),
+                args,
+                |row| row.get(0),
+            )?;
+            return Ok((None, deadline));
+        };
+        let id = if rows.next()?.is_none() {
+            first
+        } else {
+            let newest = if spool_ids.is_none() {
+                tx.query_row(
+                    &format!(
+                        "SELECT capture_id FROM (
+                            SELECT capture_id, state, account_id, ready_at_ms, activity_at_ms,
+                                   source_id, destination_id, issuer, resource
+                            FROM sync_deliveries INDEXED BY {priority}
+                            WHERE {filter} ORDER BY {ORDER} LIMIT 16
+                         ) AS jobs WHERE ready_at_ms <= ?1 AND {ELIGIBLE}
+                         ORDER BY {ORDER} LIMIT 1"
+                    ),
+                    params![now, active[0], active[1], active[2]],
+                    |row| row.get(0),
+                )
+                .optional()?
+            } else {
+                None
+            };
+            match newest {
+                Some(id) => id,
+                None => tx.query_row(
+                    &format!(
+                        "SELECT capture_id FROM {candidates} WHERE {filter} {spool_filter}
+                         AND ready_at_ms <= ?1 AND {ELIGIBLE} ORDER BY {ORDER} LIMIT 1"
+                    ),
+                    args,
+                    |row| row.get(0),
+                )?,
+            }
+        };
+        Ok((Some(Work::load(tx, &id)?), None))
+    }
+}
+
+impl Work {
+    /// Read the payload only after the scheduler picks its capture ID.
+    fn load(tx: &Transaction<'_>, id: &str) -> Result<Self> {
+        let (selection, state, export_started, failures, evidence): (
+            Vec<u8>,
+            String,
+            bool,
+            u32,
+            Option<Vec<u8>>,
+        ) = tx.query_row(
+            "SELECT selection, state, export_started, failures, evidence
+                 FROM sync_deliveries LEFT JOIN sync_delivery_policy USING (capture_id)
+                 WHERE capture_id = ?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )?;
+        let deserialize_evidence =
+            |bytes: Vec<u8>| serde_json::from_slice(&bytes).map_err(|_| QueueError::InvalidState);
+        Ok(Self {
+            delivery: serde_json::from_slice(&selection).map_err(|_| QueueError::InvalidState)?,
+            state: DeliveryState::parse(&state)?,
+            export_started,
+            failures,
+            evidence: evidence.map(deserialize_evidence).transpose()?,
+        })
+    }
+}
+
 impl Queue {
     /// Open a new or existing standalone Cloud database. It needs no Desktop
     /// tables. The host supplies a path in its private application data directory.
@@ -288,6 +437,7 @@ impl Queue {
             path: Arc::new(path),
             blocking: Arc::new(Semaphore::new(1)),
             wake: Arc::new(Notify::new()),
+            changes: watch::channel(0).0,
         };
         queue
             .run::<_, QueueError>(|connection| {
@@ -343,8 +493,19 @@ impl Queue {
                      ON sync_deliveries (ready_at_ms)
                      WHERE state IN ('accepted', 'frozen', 'revoked', 'recovery_required', 'cancelled')
                        AND spool_released = 0;
-                     DROP INDEX IF EXISTS sync_outstanding;
-                     CREATE INDEX IF NOT EXISTS sync_outstanding_with_blocked
+                     CREATE INDEX IF NOT EXISTS sync_export_priority
+                     ON sync_deliveries (
+                         activity_at_ms DESC, source_id, destination_id, issuer, resource, capture_id,
+                         ready_at_ms, account_id, state
+                     ) WHERE state = 'selected' AND spool_released = 0;
+                     CREATE INDEX IF NOT EXISTS sync_transfer_priority
+                     ON sync_deliveries (
+                         activity_at_ms DESC, source_id, destination_id, issuer, resource, capture_id,
+                         ready_at_ms, account_id, state
+                     ) WHERE state IN ('accepted', 'frozen', 'revoked', 'recovery_required', 'cancelled')
+                         AND spool_released = 0;
+                      DROP INDEX IF EXISTS sync_outstanding;
+                      CREATE INDEX IF NOT EXISTS sync_outstanding_with_blocked
                      ON sync_deliveries (issuer, resource, account_id, source_id)
                       WHERE state IN ('selected', 'frozen', 'blocked');
                      CREATE INDEX IF NOT EXISTS sync_accepted_activity
@@ -503,18 +664,29 @@ impl Queue {
         T: Send + 'static,
         E: From<QueueError> + Send + 'static,
     {
-        let result = self
-            .run::<_, E>(move |connection| {
-                let transaction = connection
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(QueueError::from)?;
-                let result = work(&transaction)?;
-                transaction.commit().map_err(QueueError::from)?;
-                Ok(result)
-            })
-            .await?;
-        self.wake.notify_one();
-        Ok(result)
+        let queue = self.clone();
+        self.run::<_, E>(move |connection| {
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(QueueError::from)?;
+            let result = work(&transaction)?;
+            transaction.commit().map_err(QueueError::from)?;
+            queue.publish_change();
+            queue.wake.notify_one();
+            Ok(result)
+        })
+        .await
+    }
+
+    /// Subscribe to committed queue changes and receipt expiry. Read a fresh
+    /// snapshot after a change. Several commits can produce one notification.
+    pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    pub(crate) fn publish_change(&self) {
+        self.changes
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
 
     /// Read queue and approval data in one SQLite snapshot. Do not write in
@@ -586,52 +758,53 @@ impl Queue {
         .await
     }
 
-    /// Select the newest ready delivery across all workspaces. For paused
-    /// accounts, select only reconciliation and terminal cleanup. Exclude
-    /// current claims and check spool ownership.
-    pub(crate) async fn next(
+    /// Take the newest ready jobs in one snapshot. When all spool slots are
+    /// used, only check existing spool IDs in the export lane.
+    pub(crate) async fn schedule(
         &self,
-        lane: Lane,
-        active: [String; 3],
+        can_export: bool,
+        full_spool: Option<Vec<String>>,
+        mut active: [String; 3],
         owner: WorkerOwner,
-    ) -> Result<Option<Work>> {
+    ) -> Result<Schedule> {
         self.run(move |connection| {
             owner.check()?;
             let now = now_ms();
             retire_expired_credit(connection, now)?;
-            let states = match lane {
-                Lane::Export => "state = 'selected'",
-                Lane::Transfer => "state IN ('accepted', 'frozen', 'revoked', 'recovery_required', 'cancelled')",
-            };
-            let query = format!(
-                "SELECT selection, state, export_started, failures, evidence
-                  FROM sync_deliveries LEFT JOIN sync_delivery_policy USING (capture_id)
-                  WHERE {states} AND ready_at_ms <= ?1
-                    AND capture_id NOT IN (?2, ?3, ?4) AND spool_released = 0
-                    AND (state NOT IN ('selected', 'frozen') OR NOT EXISTS (
-                        SELECT 1 FROM sync_paused_accounts AS paused
-                        WHERE (paused.issuer, paused.resource, paused.account_id) =
-                              (sync_deliveries.issuer, sync_deliveries.resource, sync_deliveries.account_id)
-                    ))
-                 ORDER BY activity_at_ms DESC, source_id, destination_id, issuer, resource, capture_id
-                 LIMIT 1"
-            );
-            type SelectedRow = (Vec<u8>, String, bool, u32, Option<Vec<u8>>);
-            let row: Option<SelectedRow> = connection
-                .query_row(&query, params![now, active[0], active[1], active[2]], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
-                })
-                .optional()?;
-            row.map(|(selection, state, export_started, failures, evidence)| {
-                Ok(Work {
-                    delivery: serde_json::from_slice(&selection).map_err(|_| QueueError::InvalidState)?,
-                    state: DeliveryState::parse(&state)?,
-                    export_started,
-                    failures,
-                    evidence: evidence.map(|bytes| serde_json::from_slice(&bytes).map_err(|_| QueueError::InvalidState)).transpose()?,
-                })
-            })
-            .transpose()
+            let tx = connection.transaction()?;
+            let mut schedule = Schedule::default();
+            if can_export {
+                let ids = full_spool
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|_| QueueError::InvalidState)?;
+                let (work, deadline) = Lane::Export.next(&tx, now, &active, ids.as_deref())?;
+                if let Some(work) = &work {
+                    active[2].clone_from(&work.delivery.identity.capture_id);
+                }
+                schedule.export = work;
+                schedule.ready_at_ms = deadline;
+            }
+            for index in 0..2 {
+                if active[index].is_empty() {
+                    let (work, deadline) = Lane::Transfer.next(&tx, now, &active, None)?;
+                    let Some(work) = work else {
+                        schedule.ready_at_ms =
+                            schedule.ready_at_ms.into_iter().chain(deadline).min();
+                        break;
+                    };
+                    active[index].clone_from(&work.delivery.identity.capture_id);
+                    schedule.transfers.push(work);
+                }
+            }
+            schedule.expires_at_ms = tx.query_row(
+                "SELECT min(attempt_expires_at_ms) FROM sync_deliveries
+                 WHERE state = 'frozen' AND confirmed_bytes > 0 AND attempt_expires_at_ms > ?1",
+                [now],
+                |row| row.get(0),
+            )?;
+            Ok(schedule)
         })
         .await
     }
@@ -681,7 +854,7 @@ impl Queue {
         &self,
         entry: QueueEntry,
         delay: Duration,
-        failed: bool,
+        backoff: bool,
         owner: WorkerOwner,
     ) -> Result<()> {
         let progress = entry.progress().map_err(|_| QueueError::InvalidState)?;
@@ -712,6 +885,7 @@ impl Queue {
                 deadline
             }
         });
+        let queue = self.clone();
         self.run(move |connection| {
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             owner.check()?;
@@ -732,7 +906,9 @@ impl Queue {
                       confirmed_bytes = CASE
                           WHEN ?2 = 'frozen' AND (?8 < 0 OR attempt_expires_at_ms = -1 - ?8)
                           THEN 0 ELSE ?5 END,
-                      reused_bytes = ?6, ready_at_ms = ?7,
+                       reused_bytes = ?6,
+                       ready_at_ms = CASE WHEN state IN ('revoked', 'recovery_required')
+                                          THEN 0 ELSE ?7 END,
                       attempt_expires_at_ms = CASE
                           WHEN ?2 = 'frozen' AND ?8 >= 0 AND attempt_expires_at_ms = -1 - ?8
                           THEN -1 - ?8 ELSE ?8 END,
@@ -747,9 +923,9 @@ impl Queue {
                         .then_some(progress.required_transfer_bytes),
                     progress.confirmed_upload_bytes,
                     progress.reused_bytes,
-                    due_at(delay),
+                    clamp_to_expiry(due_at(delay), attempt_deadline),
                     attempt_deadline,
-                    failed,
+                    backoff,
                 ],
             )?;
             expect_one(updated)?;
@@ -770,6 +946,7 @@ impl Queue {
                 )?;
             }
             tx.commit()?;
+            queue.publish_change();
             Ok(())
         })
         .await
@@ -821,15 +998,19 @@ impl Queue {
         owner: WorkerOwner,
     ) -> Result<()> {
         let capture_id = capture_id.to_owned();
+        let queue = self.clone();
         self.run(move |connection| {
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             owner.check()?;
             expect_one(tx.execute(
                 "UPDATE sync_deliveries
-                 SET ready_at_ms = ?2, failures = min(failures + 1, 20) WHERE capture_id = ?1",
-                params![capture_id, due_at(delay)],
+                 SET ready_at_ms = CASE WHEN attempt_expires_at_ms > ?3
+                                        THEN min(?2, attempt_expires_at_ms) ELSE ?2 END,
+                     failures = min(failures + 1, 20) WHERE capture_id = ?1",
+                params![capture_id, due_at(delay), now_ms()],
             )?)?;
             tx.commit()?;
+            queue.publish_change();
             Ok(())
         })
         .await
@@ -878,16 +1059,20 @@ impl Queue {
     /// A dated source page may replace this selection while export checks it.
     /// Leave a newer selection or policy decision in place.
     pub(crate) async fn mark_stale(&self, delivery: Delivery, owner: WorkerOwner) -> Result<()> {
+        let queue = self.clone();
         self.run(move |connection| {
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             owner.check()?;
-            tx.execute(
+            let changed = tx.execute(
                 "UPDATE sync_deliveries SET state = 'stale'
                  WHERE capture_id = ?1 AND selection = ?2
                    AND state = 'selected' AND export_started = 0",
                 params![delivery.identity.capture_id, delivery.encode()?],
             )?;
             tx.commit()?;
+            if changed != 0 {
+                queue.publish_change();
+            }
             Ok(())
         })
         .await
@@ -895,15 +1080,19 @@ impl Queue {
 
     pub(crate) async fn mark_blocked(&self, capture_id: &str, owner: WorkerOwner) -> Result<()> {
         let capture_id = capture_id.to_owned();
+        let queue = self.clone();
         self.run(move |connection| {
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             owner.check()?;
-            tx.execute(
+            let changed = tx.execute(
                 "UPDATE sync_deliveries SET state = 'blocked', confirmed_bytes = 0
                  WHERE capture_id = ?1 AND state IN ('selected', 'frozen')",
                 [capture_id],
             )?;
             tx.commit()?;
+            if changed != 0 {
+                queue.publish_change();
+            }
             Ok(())
         })
         .await
@@ -916,11 +1105,13 @@ impl Queue {
         statement: &'static str,
     ) -> Result<()> {
         let capture_id = capture_id.to_owned();
+        let queue = self.clone();
         self.run(move |connection| {
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             owner.check()?;
             expect_one(tx.execute(statement, [capture_id])?)?;
             tx.commit()?;
+            queue.publish_change();
             Ok(())
         })
         .await
@@ -948,6 +1139,8 @@ impl Queue {
 }
 
 fn open(path: &Path) -> Result<Connection> {
+    #[cfg(test)]
+    DATABASE_OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let connection = Connection::open(path)?;
     connection.busy_timeout(Duration::from_secs(5))?;
     connection.pragma_update(None, "synchronous", "FULL")?;
@@ -1000,6 +1193,12 @@ fn unix_ms(time: SystemTime) -> i64 {
 
 fn due_at(delay: Duration) -> i64 {
     now_ms().saturating_add(i64::try_from(delay.as_millis()).unwrap_or(i64::MAX))
+}
+
+fn clamp_to_expiry(ready_at: i64, expiry: Option<i64>) -> i64 {
+    expiry
+        .filter(|deadline| *deadline > now_ms())
+        .map_or(ready_at, |deadline| ready_at.min(deadline))
 }
 
 /// Stop before an oversized selection or API message can grow the buffer.

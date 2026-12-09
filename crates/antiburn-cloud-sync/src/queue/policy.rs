@@ -209,8 +209,9 @@ impl DispatchGuard {
         }
     }
 
-    /// Limit renewal and finalization replay for one fixed service attempt.
-    /// Count before sending so a lost reply or restart cannot reset the budget.
+    /// Limit renewal and finalization for the saved attempt. After eight
+    /// finalization sends, allow at most one replay per five minutes. The
+    /// caller must check status before replaying. Restart preserves the wait.
     pub(crate) fn permit_recovery(
         &self,
         delivery: &Delivery,
@@ -226,10 +227,11 @@ impl DispatchGuard {
             "INSERT INTO sync_transfer_replays (capture_id, attempt, operation, sent, last_sent_at_ms)
              VALUES (?1, ?2, ?3, 1, ?4)
              ON CONFLICT (capture_id, attempt, operation) DO UPDATE
-             SET sent = sent + 1, last_sent_at_ms = excluded.last_sent_at_ms
-             WHERE sent < 8 AND (
-                 operation != 'finalize' OR last_sent_at_ms + (2000 << (sent - 1)) <= ?4
-             )",
+             SET sent = min(sent + 1, 8), last_sent_at_ms = excluded.last_sent_at_ms
+             WHERE (operation = 'renew' AND sent < 8)
+                OR (operation = 'finalize' AND last_sent_at_ms + CASE
+                       WHEN sent >= 8 THEN 300000 ELSE 2000 << (sent - 1)
+                   END <= ?4)",
             params![delivery.identity.capture_id, attempt.unwrap_or("legacy"), operation, super::now_ms()],
         ).map_err(|_| TransportError::Offline)?;
         if changed == 0 {

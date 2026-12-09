@@ -77,6 +77,11 @@ not hold the SQLite write lock or block source export. All lanes share the
 existing spool quota. A database owner lock prevents a second worker even if the
 spool name is replaced. The worker also checks that the spool path still names
 the admitted directory. The host must allow the signed storage origin and path.
+When the entry quota is full, the worker does not open sources for new exports.
+Transfers and recovery can still run. Releasing an entry wakes the export lane.
+A capture that exceeds the available disk space can wait while a smaller capture
+uses the space. The worker wakes after committed queue changes or at the next
+retry or receipt expiry. It rechecks once a minute if no event arrives.
 
 The worker saves the exact reservation request before dispatch. After a lost
 reply it uses the same ID and body. It saves verified integrity acceptance and
@@ -664,6 +669,10 @@ Gzip writes directly to disk with at most 8 MiB of expanded input per chunk.
 On replay, Desktop verifies a saved part in 64 KiB blocks and sends one part
 per PUT, at most 9 MiB compressed. Plans and status contain descriptors and
 receipts. JSON API requests and responses have a 2 MiB limit.
+Control requests use a 15-second HTTP deadline. A PUT has a size-based deadline
+limited by the fixed attempt deadline and any explicit signing deadline. The
+worker stops a PUT after 15 seconds without body progress. This progress does
+not confirm uploaded bytes.
 
 Before writing native chunks, the spool checks its disk budget against the
 conservative compressed size and room for two bounded queue records.
@@ -700,6 +709,9 @@ steps poll its status rather than resubmitting it. After validated status still
 reports pending integrity, the host can call `Spool::replay_finalization` with
 bounded backoff. This uses the saved capture identity, reservation, manifest,
 and plan. A `202` confirms submission only.
+The worker checks status before replay, then backs off when status does not
+change. After eight finalization sends on one attempt, the worker allows at most
+one replay per five minutes on that attempt. Restart does not reset this limit.
 HTTP 202, logout, auth loss, executor stop, or process exit never release bytes.
 Only status with exact bindings, all required upload receipts, and
 `integrity_accepted: true` proves acceptance. The spool saves the verified status

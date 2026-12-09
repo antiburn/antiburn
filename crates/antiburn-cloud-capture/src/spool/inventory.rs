@@ -169,7 +169,7 @@ impl Spool {
         Ok(())
     }
 
-    fn directories(&self) -> Result<Vec<OsString>> {
+    pub(super) fn directories(&self) -> Result<Vec<OsString>> {
         self.check_lock()?;
         let mut names = self.root.source_names(self.limits.queue_entries + 2)?;
         names.retain(|name| name != "queue.lock" && name != LEGACY_CODEX_EXCLUSIONS);
