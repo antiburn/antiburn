@@ -6,7 +6,8 @@ use std::path::PathBuf;
 
 /// Provider locator and stable source scope. Store it only in local queue state.
 /// The location is the project store for Claude, a file for Codex or Pi, a
-/// database for OpenCode, or the provider root for either Cursor format.
+/// database for OpenCode, the workspace directory for Cursor IDE, or the
+/// provider root for Cursor CLI.
 #[derive(Clone, Deserialize, Serialize)]
 pub struct SourceLocator {
     pub format: CaptureSourceKind,
