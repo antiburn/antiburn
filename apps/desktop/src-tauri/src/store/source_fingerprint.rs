@@ -78,6 +78,21 @@ impl Store {
             .optional()?)
     }
 
+    /// Check if discovery needs to restore the source path for this exact revision.
+    pub(crate) fn source_fingerprint_path_is_missing(
+        &self,
+        key: &SessionKey,
+        revision: &str,
+    ) -> Result<bool> {
+        Ok(self.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM session
+              WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3
+                AND admission_revision = ?4 AND fingerprint_source_path IS NULL)",
+            params![key.environment_key, key.agent, key.session_id, revision],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(crate) fn complete_source_fingerprint(
         &self,
         pending: &PendingSourceFingerprint,

@@ -893,7 +893,7 @@ async fn run_with_titles(
                             }
                         };
                         if owner.origin == WorkOrigin::Pass {
-                            writer.outcomes.insert(description.key.clone(), AttemptOutcome::Failed);
+                            writer.outcomes.entry(description.key.clone()).or_insert(AttemptOutcome::Failed);
                         }
                         let home = policy.home.clone();
                         let repository_policy = repository_policy.clone();
@@ -964,7 +964,6 @@ async fn run_with_titles(
                             match outcome {
                                 PreparationOutcome::Accepted { record, changed, checkout } => {
                                     writer.evidence_agents = agents::evidence_cohort().iter().copied().filter(|agent| *agent == record.key.agent).collect();
-                                    let started = Instant::now();
                                     let committed = writer.commit_with_incarnation(
                                         &guard, &record, changed, Some(&prepared.log.source), checkout,
                                     ).await;
@@ -973,9 +972,6 @@ async fn run_with_titles(
                                     {
                                         project_deferrals.insert(record.key.clone(), (incarnation, deferral));
                                     }
-                                    ::tracing::debug!(event = "scan_metadata_commit_finished", agent = record.key.agent,
-                                        elapsed_ms = started.elapsed().as_millis() as u64, committed = committed.is_some(),
-                                        activity_age_secs = record.updated_at_epoch.map(|at| unix_now().saturating_sub(at).max(0)));
                                 }
                                 PreparationOutcome::Rejected(key) => { writer.delete_rejected(&guard, &key).await; }
                                 PreparationOutcome::ProjectDeferred { .. } => unreachable!(),

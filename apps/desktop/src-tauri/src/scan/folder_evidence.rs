@@ -203,7 +203,10 @@ fn read_opencode(
                 Ok((row.get(0)?, row.get(1)?))
             })
             .ok()?;
-        if !binding.matches_file() || cwd != record.recorded_cwd {
+        // A checked header with no folder uses an empty recorded CWD in the index.
+        if !binding.matches_file()
+            || record.recorded_cwd.as_deref() != Some(cwd.as_deref().unwrap_or_default())
+        {
             return None;
         }
         let directories = cwd
@@ -221,7 +224,14 @@ fn read_opencode(
             complete: activity_epoch.is_some(),
         })
     };
-    Ok(Some(read().unwrap_or_else(unavailable)))
+    if let Some(evidence) = read() {
+        return Ok(Some(evidence));
+    }
+    // Retry the read, but only clear old evidence once while the source is unavailable.
+    if store.folder_session_evidence_checked(&record.key, "")? {
+        return Ok(None);
+    }
+    Ok(Some(unavailable()))
 }
 
 fn unavailable() -> FolderSessionEvidence {

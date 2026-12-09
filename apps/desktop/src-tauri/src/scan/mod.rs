@@ -113,6 +113,7 @@ use crate::dto::{AgentFoundCount, ReadGateCounts, ReadProgress, ScanPhase, ScanS
 use crate::repositories;
 use crate::session_lifecycle::{self, AnonymousCover, AnonymousGen};
 use crate::storage_health::{self, checked};
+use crate::store::selected_source::OPENCODE_DATABASE_CURSOR_PREFIX;
 use crate::store::{
     SessionActivityKey, SessionCommitOutcome, SessionKey, SessionRecord, SessionWriteGuard, Store,
 };
@@ -1832,23 +1833,38 @@ impl IncrementalAdmission<'_> {
         source: Option<&SessionSource>,
         checkout: Option<crate::store::model::PiCheckoutCheck>,
     ) -> Option<crate::store::Incarnation> {
-        self.outcomes
-            .insert(record.key.clone(), AttemptOutcome::Failed);
+        let started = Instant::now();
+        let changed_earlier = matches!(
+            self.outcomes
+                .insert(record.key.clone(), AttemptOutcome::Failed),
+            Some(AttemptOutcome::Accepted(_, true))
+        );
         if self.io.cancelled() {
             return None;
         }
         let key = record.key.clone();
         let write_fence = self.write_fence;
-        let was_missing = match store_task(self.store, move |store| {
+        let database_revision = source
+            .filter(|source| matches!(source, SessionSource::ProviderDb { .. }))
+            .map(|_| record.activity_cursor.as_str())
+            .filter(|revision| revision.starts_with(OPENCODE_DATABASE_CURSOR_PREFIX));
+        let unbound_revision = database_revision
+            .filter(|_| record.source_fingerprint.is_none())
+            .map(str::to_owned);
+        let (was_missing, restore_database_path) = match store_task(self.store, move |store| {
             if store.capture_destructive_write_epoch() != write_fence {
                 return Ok(None);
             }
             let missing = store.sessions_with_missing_source_for(std::slice::from_ref(&key))?;
-            Ok(Some(missing.contains(&key)))
+            let restore_database_path = match unbound_revision {
+                Some(revision) => store.source_fingerprint_path_is_missing(&key, &revision)?,
+                None => false,
+            };
+            Ok(Some((missing.contains(&key), restore_database_path)))
         })
         .await
         {
-            Ok(Some(missing)) => missing,
+            Ok(Some(state)) => state,
             Ok(None) => return None,
             Err(error) => {
                 self.fail(error);
@@ -1876,7 +1892,12 @@ impl IncrementalAdmission<'_> {
         }
         let write_guard = Arc::clone(guard);
         let io = self.io.clone();
-        if !changed && !source_confirmed && folder_evidence.is_none() && checkout.is_none() {
+        if !changed
+            && !source_confirmed
+            && !restore_database_path
+            && folder_evidence.is_none()
+            && checkout.is_none()
+        {
             let accepted = store_task(self.store, move |store| {
                 if io.cancelled() {
                     return Ok(false);
@@ -1888,7 +1909,7 @@ impl IncrementalAdmission<'_> {
                 Ok(true) => {
                     self.outcomes.insert(
                         record.key.clone(),
-                        AttemptOutcome::Accepted(Box::new(record.clone()), false),
+                        AttemptOutcome::Accepted(Box::new(record.clone()), changed_earlier),
                     );
                     guard.stored_incarnation()
                 }
@@ -1899,7 +1920,29 @@ impl IncrementalAdmission<'_> {
                 }
             };
         }
-        let write_record = record.clone();
+        let mut write_record = record.clone();
+        if database_revision.is_some() {
+            // A strict hash can complete after preparation. Only the hash worker can write it.
+            write_record.source_fingerprint = None;
+            let activity_key = SessionActivityKey::new(
+                record.key.environment_key.clone(),
+                record.key.agent.clone(),
+                record.source_label.clone(),
+            );
+            if let Some(parent) = record.fork_parent_session_id.as_ref()
+                && self
+                    .previous_records
+                    .get(&activity_key)
+                    .is_some_and(|previous| {
+                        previous.activity_cursor == record.activity_cursor
+                            && previous.fork_parent_session_id.as_ref() == Some(parent)
+                    })
+            {
+                // Reused metadata has a stored parent key. The writer takes a provider ID.
+                let parent_key = SessionKey::new("native", AgentKind::OpenCode.slug(), parent);
+                write_record.fork_parent_session_id = Some(parent_key.provider_session_id().into());
+            }
+        }
         #[cfg(feature = "cloud")]
         let checked_folder_evidence = folder_evidence.is_some();
         let evidence_agents = self.evidence_agents.clone();
@@ -1934,6 +1977,15 @@ impl IncrementalAdmission<'_> {
             Ok(Some((presence.is_empty(), outcome)))
         })
         .await;
+        ::tracing::debug!(
+            event = "scan_metadata_commit_finished",
+            agent = record.key.agent,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            committed = matches!(&committed, Ok(Some((_, SessionCommitOutcome::Upserted(_))))),
+            activity_age_secs = record
+                .updated_at_epoch
+                .map(|at| unix_now().saturating_sub(at).max(0))
+        );
         let (membership_added, outcome) = match self.io.checked(committed) {
             Ok(Some(result)) => result,
             Ok(None) => return None,
@@ -1970,7 +2022,7 @@ impl IncrementalAdmission<'_> {
         }
         self.outcomes.insert(
             record.key.clone(),
-            AttemptOutcome::Accepted(Box::new(record.clone()), changed),
+            AttemptOutcome::Accepted(Box::new(record.clone()), changed || changed_earlier),
         );
         self.previous_records.insert(
             SessionActivityKey::new(
@@ -2941,7 +2993,7 @@ async fn describe_candidate_with_read(
     let DescriptionLog {
         log,
         key,
-        read,
+        mut read,
         admission_revision,
     } = description;
     let agent = log.agent_type.slug();
@@ -2952,6 +3004,58 @@ async fn describe_candidate_with_read(
         source_label.clone(),
     );
     let activity_at = log.updated_at;
+    let cached_opencode = previous.as_ref().filter(|previous| {
+        admission_revision.as_ref() == Some(&previous.activity_cursor)
+            && previous.key == key
+            && previous.source_kind == "providerDb"
+            && previous.source_label == source_label
+            && previous.recorded_cwd.is_some()
+            && activity_at <= previous.updated_at_epoch
+    });
+    if cached_opencode.is_some() && read.is_none() {
+        let started = Instant::now();
+        read = session_log_read(&log).await;
+        if read.is_none() {
+            ::tracing::debug!(
+                event = "scan_metadata_finished",
+                agent,
+                source_label = %source_label,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                available = false
+            );
+            return (activity_key, DescribeOutcome::Skip, false);
+        }
+    }
+    if let Some(previous) = cached_opencode
+        && let Some(read) = read.as_ref()
+        && opencode_header_matches(previous, &read.metadata)
+    {
+        // Database pages can find the same root through several rows and tables.
+        // A page's activity can be older than the activity already indexed.
+        let mut reused = previous.clone();
+        if crate::analysis::source_format(log.agent_type, &log.source)
+            == antiburn_local::analysis::SourceFormat::OpenCodeSqliteV1
+            && let Some(parent) = fork_parent_session_id_for(&log, None).await
+        {
+            // V1 can infer a parent from a different session outside this revision.
+            let already_linked = previous.fork_parent_session_id.as_ref().is_some_and(|id| {
+                SessionKey::new("native", AgentKind::OpenCode.slug(), id).provider_session_id()
+                    == parent
+            });
+            if !already_linked
+                && fingerprint::admission_revision(&log).await.as_ref()
+                    == admission_revision.as_ref()
+            {
+                reused.fork_parent_session_id = Some(parent);
+            }
+        }
+        let changed = &reused != previous;
+        return (
+            activity_key,
+            DescribeOutcome::Session(Box::new(reused)),
+            changed,
+        );
+    }
     let started_at = Instant::now();
     ::tracing::debug!(
         event = "scan_description_started",
@@ -2999,6 +3103,23 @@ async fn describe_candidate_with_read(
         },
     );
     (activity_key, result.0, result.1)
+}
+
+/// Older scans could save a new admission revision without reading its header.
+/// Check the current title and CWD before reusing the indexed metadata.
+fn opencode_header_matches(previous: &SessionRecord, header: &scanner::SessionMetadata) -> bool {
+    let (title, title_source) = select_title_pair(
+        None,
+        header.title.clone(),
+        header.title_source,
+        &AgentKind::OpenCode,
+        None,
+    );
+    header.session_id.as_deref() == Some(previous.key.provider_session_id())
+        && previous.recorded_cwd.as_deref() == Some(header.recorded_cwd.as_deref().unwrap_or_default())
+        && previous.cwd == header.cwd
+        // The index keeps the last known title when the source supplies none.
+        && (title.is_none() || (previous.title == title && previous.title_source == title_source))
 }
 
 /// Build the sizes-only activity cursor for one source: the parent path and
@@ -3229,6 +3350,10 @@ async fn describe_one_with_activity(
         elapsed_ms = metadata_started.elapsed().as_millis() as u64,
         available = read.is_some()
     );
+    if bounded_revision.is_some() && read.is_none() {
+        // The admission revision cannot prove which header values entered the index.
+        return DescribeOutcome::Skip;
+    }
     let metadata = read.as_ref().map(|read| &read.metadata);
     let Some(session_id) = metadata
         .and_then(|metadata| metadata.session_id.clone())
