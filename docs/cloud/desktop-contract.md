@@ -528,6 +528,12 @@ that originally qualified that delivery. Temporary access loss holds the
 delivery. New approval cannot revive a revoked capture. A revoked capture can
 reconcile the old request with the service; it cannot send new content.
 
+If a reinstall removes the saved upload data, sign in and approve the folders
+again. Desktop can prepare a new capture from a source that is still available.
+It retries if Cloud still has a reservation for an earlier upload of that
+session.
+An accepted Cloud session does not depend on the saved upload data.
+
 Desktop sends capture requests to the configured resource origin. The
 [capture routes](capture.md#desktop-http-routes) define request and response
 bindings. Desktop sends saved gzip bodies only to validated, short-lived
