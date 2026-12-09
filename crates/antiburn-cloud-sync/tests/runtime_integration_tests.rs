@@ -915,19 +915,8 @@ fn all_source_deliveries(service: &Service) -> (Tree, Vec<Delivery>) {
     let codex = tree
         .materialize("codex", CodexJsonl)
         .join("2026/01/01/rollout-2026-01-01T00-00-00-019b76da-a801-7000-8000-000000000002.jsonl");
-    let cursor_desktop = tree.materialize("cursor-desktop", CursorIdeComposer);
-    let desktop_global = cursor_desktop
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("globalStorage/state.vscdb");
-    rusqlite::Connection::open(desktop_global)
-        .unwrap()
-        .execute_batch(include_str!(
-            "../../../fixtures/cloud/cursor/ide-chunked.sql"
-        ))
-        .unwrap();
+    let cursor_desktop =
+        fixtures::materialize_cursor_desktop(Path::new(PACKAGE), &tree.root, &tree.project);
     let cases = [
         ("claude", claude_root),
         ("claude-child", claude_child),
@@ -963,7 +952,7 @@ fn all_source_deliveries(service: &Service) -> (Tree, Vec<Delivery>) {
             locator(
                 CursorIdeComposer,
                 cursor_desktop,
-                "synthetic-chunked",
+                fixtures::CURSOR_DESKTOP_SESSION_ID,
                 "cursor-desktop",
             ),
         ),
