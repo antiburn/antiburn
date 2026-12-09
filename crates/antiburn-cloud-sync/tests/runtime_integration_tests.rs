@@ -7,14 +7,14 @@ use antiburn_cloud_capture::{
 use antiburn_cloud_sync::{
     queue::{Delivery, DeliveryState, Queue, QueueError, Service},
     runtime::{Providers, Runtime, RuntimeError},
-    transport::{Authority, HttpTransportFactory, Operation},
+    transport::{Authority, HttpTransportFactory, Operation, RequestAuthorization, RequestFence},
 };
 use async_trait::async_trait;
 use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -195,6 +195,15 @@ struct TestAuthority {
     online: bool,
 }
 
+struct AllowRequest;
+
+impl RequestFence for AllowRequest {
+    fn admit(&self, start: &mut dyn FnMut()) -> Result<(), TransportError> {
+        start();
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl Authority for TestAuthority {
     fn check_source(&self, _: &Delivery) -> Result<(), TransportError> {
@@ -205,7 +214,11 @@ impl Authority for TestAuthority {
         }
     }
 
-    async fn authorize(&self, delivery: &Delivery, _: Operation) -> Result<String, TransportError> {
+    async fn authorize(
+        &self,
+        delivery: &Delivery,
+        _: Operation,
+    ) -> Result<RequestAuthorization, TransportError> {
         self.check_source(delivery)?;
         assert_eq!(delivery.identity.account_id, "synthetic-account");
         if delivery.activity_key.starts_with("activity-v1:") {
@@ -215,7 +228,10 @@ impl Authority for TestAuthority {
         } else {
             assert_eq!(delivery.approval_ids, [1].into());
         }
-        Ok("synthetic-access".into())
+        Ok(RequestAuthorization::new(
+            "synthetic-access".into(),
+            AllowRequest,
+        ))
     }
 
     fn authorize_upload_target(
@@ -229,6 +245,69 @@ impl Authority for TestAuthority {
         } else {
             Err(TransportError::Unauthorized)
         }
+    }
+}
+
+#[derive(Clone)]
+struct SignOutFence {
+    signed_in: Arc<Mutex<bool>>,
+    denied: Arc<AtomicBool>,
+}
+
+impl RequestFence for SignOutFence {
+    fn admit(&self, start: &mut dyn FnMut()) -> Result<(), TransportError> {
+        let signed_in = self
+            .signed_in
+            .try_lock()
+            .map_err(|_| TransportError::Offline)?;
+        if !*signed_in {
+            self.denied.store(true, Ordering::Release);
+            return Err(TransportError::Unauthorized);
+        }
+        start();
+        Ok(())
+    }
+}
+
+struct SignOutAuthority {
+    sign_out_before: Operation,
+    fence: SignOutFence,
+}
+
+#[async_trait]
+impl Authority for SignOutAuthority {
+    fn check_source(&self, _: &Delivery) -> Result<(), TransportError> {
+        Ok(())
+    }
+
+    async fn authorize(
+        &self,
+        _: &Delivery,
+        operation: Operation,
+    ) -> Result<RequestAuthorization, TransportError> {
+        let mut signed_in = self.fence.signed_in.lock().unwrap();
+        if !*signed_in {
+            return Err(TransportError::Unauthorized);
+        }
+        let authorization =
+            RequestAuthorization::new("synthetic-access".into(), self.fence.clone());
+        if operation == Operation::Reserve && self.sign_out_before == operation {
+            *signed_in = false;
+        }
+        Ok(authorization)
+    }
+
+    fn authorize_upload_target(
+        &self,
+        delivery: &Delivery,
+        origin: &str,
+        path: &str,
+    ) -> Result<(), TransportError> {
+        TestAuthority { online: true }.authorize_upload_target(delivery, origin, path)?;
+        if self.sign_out_before == Operation::Put {
+            *self.fence.signed_in.lock().unwrap() = false;
+        }
+        Ok(())
     }
 }
 
@@ -263,6 +342,48 @@ async fn released(queue: &Queue, id: &str) -> bool {
         .await
         .unwrap()
         .is_some_and(|status| status.spool_released)
+}
+
+#[tokio::test]
+async fn account_sign_out_blocks_reservation_after_bearer_authorization() {
+    assert_sign_out_blocks_request(Operation::Reserve).await;
+}
+
+#[tokio::test]
+async fn account_sign_out_blocks_put_after_storage_target_is_allowed() {
+    assert_sign_out_blocks_request(Operation::Put).await;
+}
+
+async fn assert_sign_out_blocks_request(operation: Operation) {
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let denied = Arc::new(AtomicBool::new(false));
+    let authority = Arc::new(SignOutAuthority {
+        sign_out_before: operation,
+        fence: SignOutFence {
+            signed_in: Arc::new(Mutex::new(true)),
+            denied: denied.clone(),
+        },
+    });
+    let factory = HttpTransportFactory::new(server.service.clone(), authority).unwrap();
+    queue
+        .enqueue(vec![tree.pi(&server.service, "sign-out", 1)])
+        .await
+        .unwrap();
+    let runtime = Runtime::open(queue, tree.spool(), Limits::default(), providers(), factory)
+        .await
+        .unwrap();
+    let (stop, worker) = start(runtime);
+    until(async || denied.load(Ordering::Acquire)).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let state = server.state.lock().unwrap();
+    assert_eq!(
+        state.reserves.len(),
+        usize::from(operation == Operation::Put)
+    );
+    assert!(state.put_order.is_empty());
 }
 
 #[tokio::test]

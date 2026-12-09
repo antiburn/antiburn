@@ -426,8 +426,15 @@ impl Authority for PolicyAuthority {
         Ok(())
     }
 
-    async fn authorize(&self, _: &Delivery, _: Operation) -> Result<String, TransportError> {
-        Ok("synthetic-access".into())
+    async fn authorize(
+        &self,
+        _: &Delivery,
+        _: Operation,
+    ) -> Result<RequestAuthorization, TransportError> {
+        Ok(RequestAuthorization::new(
+            "synthetic-access".into(),
+            AllowRequest,
+        ))
     }
 
     fn authorize_upload_target(

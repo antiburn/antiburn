@@ -15,13 +15,16 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     fs::File,
     future::{Future, poll_fn},
-    io::Read,
-    pin::pin,
+    io::{self, Read},
+    pin::{Pin, pin},
     sync::Arc,
-    task::Poll,
+    task::{Context, Poll},
     time::Duration,
 };
-use tokio::{io::AsyncReadExt, runtime::Handle};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, ReadBuf},
+    runtime::Handle,
+};
 use tokio_util::io::ReaderStream;
 
 mod signed;
@@ -47,6 +50,35 @@ pub enum Operation {
     Cancel,
 }
 
+/// Guard admission against changes to the host's account access.
+///
+/// The HTTP adapter calls this under the queue writer lock for the first request
+/// poll. It also calls this on network workers before reading more PUT content.
+/// Use a nonblocking account check. Do not start I/O or acquire a queue
+/// transaction. Call `start` exactly once while access is valid and fenced,
+/// then return `Ok(())`. If access is invalid or busy, return an error without
+/// calling `start`. The callback polls once and never waits for I/O.
+pub trait RequestFence: Send + Sync {
+    /// Admit one poll against the account access that issued this authorization.
+    fn admit(&self, start: &mut dyn FnMut()) -> Result<(), TransportError>;
+}
+
+/// A bearer and the host fence for the same account access and operation.
+pub struct RequestAuthorization {
+    bearer: String,
+    fence: Arc<dyn RequestFence>,
+}
+
+impl RequestAuthorization {
+    /// Bind the bearer and fence to the same authorized account state.
+    pub fn new(bearer: String, fence: impl RequestFence + 'static) -> Self {
+        Self {
+            bearer,
+            fence: Arc::new(fence),
+        }
+    }
+}
+
 /// Own account access, consent and source permissions outside the runtime.
 /// Check the exact saved service, account, membership and approval IDs on each
 /// call. Temporary access loss returns a closed transport error.
@@ -55,14 +87,14 @@ pub trait Authority: Send + Sync {
     /// Check the current source grant and content permission without network I/O.
     fn check_source(&self, delivery: &Delivery) -> Result<(), TransportError>;
 
-    /// Supply current API proof after checking this operation for the saved
-    /// delivery. For `Put`, the adapter discards the bearer. Implementations
-    /// must not hold a database transaction while refreshing credentials.
+    /// Supply the bearer and request fence after checking this operation for
+    /// the saved delivery. For `Put`, the adapter uses only the fence.
+    /// Do not hold a database transaction while refreshing credentials.
     async fn authorize(
         &self,
         delivery: &Delivery,
         operation: Operation,
-    ) -> Result<String, TransportError>;
+    ) -> Result<RequestAuthorization, TransportError>;
 
     /// Allow only the configured object storage origin and path for this
     /// service. The adapter does not pass the signed query or bearer proof.
@@ -263,7 +295,7 @@ impl<'a> Binding<'a> {
 }
 
 impl HttpTransport {
-    fn bearer(&self, operation: Operation) -> Result<String, TransportError> {
+    fn authorize(&self, operation: Operation) -> Result<RequestAuthorization, TransportError> {
         self.runtime.block_on(async {
             tokio::time::timeout(TIMEOUT, self.authority.authorize(&self.delivery, operation))
                 .await
@@ -311,7 +343,8 @@ impl HttpTransport {
         };
         check_spool()?;
         self.dispatch.check(&self.delivery)?;
-        request = request.bearer_auth(self.bearer(operation)?);
+        let RequestAuthorization { bearer, fence } = self.authorize(operation)?;
+        request = request.bearer_auth(bearer);
         let recovery = match route {
             Route::Renew => Some("renew"),
             Route::Finalize => Some("finalize"),
@@ -326,17 +359,18 @@ impl HttpTransport {
                 recovery,
             )?;
         }
-        let response = self.send(request, check_spool)?;
+        let response = self.send(request, fence.as_ref(), check_spool)?;
         let response = self.runtime.block_on(read_api(response, route))?;
         self.dispatch.check_owner()?;
         Ok(response)
     }
 
-    /// The lane runs the first poll while SQLite fences policy writes. Later
-    /// polls and response reads have no database lock.
+    /// The first poll runs under the queue and host fences. Later polls of the
+    /// response future have no lock. The PUT reader checks the host fence.
     fn send<E: From<TransportError>>(
         &self,
         request: RequestBuilder,
+        fence: &dyn RequestFence,
         check_spool: &dyn Fn() -> Result<(), E>,
     ) -> Result<Response, E> {
         self.runtime.block_on(async {
@@ -348,7 +382,7 @@ impl HttpTransport {
                 } else {
                     match self.dispatch.admit(&self.delivery, || {
                         check_spool()?;
-                        Ok(response.as_mut().poll(context))
+                        Ok(poll_admitted(fence, || response.as_mut().poll(context))?)
                     }) {
                         Ok(progress) => {
                             started = true;
@@ -495,7 +529,7 @@ impl HttpTransport {
         manifest: &CaptureManifest,
         plan: &UploadPlan,
         (key, chunk): (&ChunkKey, &Chunk),
-        body: reqwest::Body,
+        reader: impl AsyncRead + Send + Unpin + 'static,
         check_spool: &dyn Fn() -> Result<(), E>,
     ) -> Result<(), E> {
         self.check_identity(&manifest.identity)?;
@@ -523,12 +557,19 @@ impl HttpTransport {
         }
         let part = serde_json::from_slice(&response.body).map_err(|_| TransportError::Rejected)?;
         let (url, headers) = signed::request(part, chunk, self.resource.scheme() == "http")?;
-        drop(self.bearer(Operation::Put)?);
+        let RequestAuthorization { fence, .. } = self.authorize(Operation::Put)?;
         self.authority.authorize_upload_target(
             &self.delivery,
             &url.origin().ascii_serialization(),
             url.path(),
         )?;
+        let stream = ReaderStream::with_capacity(
+            FencedReader {
+                reader,
+                fence: fence.clone(),
+            },
+            64 * 1024,
+        );
         let request = self
             .client
             .request(Method::PUT, url)
@@ -537,8 +578,8 @@ impl HttpTransport {
                     + Duration::from_secs(chunk.compressed_bytes.div_ceil(PART_BYTES_PER_SECOND)),
             )
             .headers(headers)
-            .body(body);
-        let response = self.send(request, check_spool)?;
+            .body(reqwest::Body::wrap_stream(stream));
+        let response = self.send(request, fence.as_ref(), check_spool)?;
         self.dispatch.check_owner()?;
         if !response.status().is_success() {
             return Err(TransportError::Offline.into());
@@ -768,15 +809,7 @@ impl Transport for HttpTransport {
         check_spool: &dyn Fn() -> Result<(), CaptureError>,
     ) -> Result<(), CaptureError> {
         let file = tokio::fs::File::from_std(file).take(part.1.compressed_bytes);
-        let stream = ReaderStream::with_capacity(file, 64 * 1024);
-        self.put(
-            reservation,
-            manifest,
-            plan,
-            part,
-            reqwest::Body::wrap_stream(stream),
-            check_spool,
-        )
+        self.put(reservation, manifest, plan, part, file, check_spool)
     }
 
     fn complete(
@@ -800,7 +833,7 @@ impl Transport for HttpTransport {
     }
 }
 
-fn read_part_body(body: &mut dyn Read, chunk: &Chunk) -> Result<reqwest::Body, TransportError> {
+fn read_part_body(body: &mut dyn Read, chunk: &Chunk) -> Result<io::Cursor<Vec<u8>>, TransportError> {
     if chunk.compressed_bytes > signed::MAX_PART_BYTES {
         return Err(TransportError::Rejected);
     }
@@ -811,7 +844,45 @@ fn read_part_body(body: &mut dyn Read, chunk: &Chunk) -> Result<reqwest::Body, T
     if bytes.len() as u64 != chunk.compressed_bytes {
         return Err(TransportError::Rejected);
     }
-    Ok(bytes.into())
+    Ok(io::Cursor::new(bytes))
+}
+
+/// Poll once while the host holds the fence. A successful fence must call back.
+fn poll_admitted<T>(
+    fence: &dyn RequestFence,
+    poll: impl FnOnce() -> T,
+) -> Result<T, TransportError> {
+    let mut poll = Some(poll);
+    let mut progress = None;
+    fence.admit(&mut || {
+        if let Some(poll) = poll.take() {
+            progress = Some(poll());
+        }
+    })?;
+    progress.ok_or(TransportError::Unauthorized)
+}
+
+/// Stop supplying new PUT bytes when the saved host access no longer applies.
+/// Bytes already handed to HTTP can still be sent after access changes.
+struct FencedReader<R> {
+    reader: R,
+    fence: Arc<dyn RequestFence>,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for FencedReader<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let Self { reader, fence } = self.get_mut();
+        match poll_admitted(fence.as_ref(), || {
+            Pin::new(reader).poll_read(context, buffer)
+        }) {
+            Ok(progress) => progress,
+            Err(_) => Poll::Ready(Err(io::ErrorKind::PermissionDenied.into())),
+        }
+    }
 }
 
 /// Keep a spool error from being misinterpreted as a lease conflict.
@@ -942,5 +1013,51 @@ fn upload_attempt(headers: &HeaderMap) -> Result<Option<UploadAttempt>, Transpor
                 .map_err(|_| TransportError::Rejected)
         }
         _ => Err(TransportError::Rejected),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use tokio::io::AsyncWriteExt as _;
+
+    struct AccountFence(Mutex<bool>);
+
+    impl RequestFence for AccountFence {
+        fn admit(&self, start: &mut dyn FnMut()) -> Result<(), TransportError> {
+            let signed_in = self.0.try_lock().map_err(|_| TransportError::Offline)?;
+            if !*signed_in {
+                return Err(TransportError::Unauthorized);
+            }
+            start();
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn put_reader_rechecks_account_access_after_pending() {
+        let fence = Arc::new(AccountFence(Mutex::new(true)));
+        let (reader, mut writer) = tokio::io::duplex(8);
+        let mut reader = FencedReader {
+            reader,
+            fence: fence.clone(),
+        };
+        let mut byte = [0];
+        writer.write_all(&[1]).await.unwrap();
+        reader.read_exact(&mut byte).await.unwrap();
+        assert_eq!(byte, [1]);
+
+        let progress = poll_fn(|context| {
+            let mut buffer = ReadBuf::new(&mut byte);
+            Poll::Ready(Pin::new(&mut reader).poll_read(context, &mut buffer))
+        })
+        .await;
+        assert!(progress.is_pending());
+        *fence.0.try_lock().unwrap() = false;
+        writer.write_all(&[2]).await.unwrap();
+        let error = reader.read_exact(&mut byte).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(byte, [1]);
     }
 }
