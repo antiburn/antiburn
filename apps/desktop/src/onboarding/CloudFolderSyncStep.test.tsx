@@ -275,16 +275,33 @@ it("keeps picked folders and uses host catalog updates during and after a pick",
   }
   const updated: FolderSyncInputs = {
     ...inputs,
-    folders: [...inputs.folders, suggestion],
+    folders: [
+      ...inputs.folders.map((folder) =>
+        folder.id === "new" ? { ...folder, parentId: "studio" } : folder,
+      ),
+      suggestion,
+    ],
     suggestionIds: [suggestion.id],
   }
   const view = render(<CloudFolderSyncStep inputs={inputs} actions={actions} />)
   fireEvent.click(screen.getByRole("button", { name: "Add folder" }))
   view.rerender(<CloudFolderSyncStep inputs={updated} actions={actions} />)
   await act(async () =>
-    resolve({ kind: "picked", folderId: picked.id, folders: [...inputs.folders, picked] }),
+    resolve({
+      kind: "picked",
+      folderId: picked.id,
+      changes: {
+        additions: [picked],
+        parentChanges: [
+          { folderId: "brand", before: "studio", after: picked.id },
+          { folderId: "new", before: null, after: picked.id },
+        ],
+      },
+    }),
   )
   expect(screen.getByRole("button", { name: "Remove Picked" })).toBeVisible()
+  expect(screen.getByRole("button", { name: "Remove Brand" })).toBeVisible()
+  expect(screen.queryByRole("button", { name: "Remove New project" })).not.toBeInTheDocument()
   expect(screen.getByRole("button", { name: "Add Discovered" })).toBeVisible()
 
   const discovered = { ...picked, counts: { sessions: 7 }, access: "requires-access" } as const
@@ -337,6 +354,46 @@ it("prompts for a current workspace when overlapping a folder with an unknown wo
   expect(within(dialog).getByRole("button", { name: "Add Studio" })).toBeDisabled()
   await chooseWorkspace("Studio", "Studio Team")
   expect(within(dialog).getByRole("button", { name: "Add Studio" })).toBeEnabled()
+})
+
+it("shows an unavailable destination, skips it on Start, and lets the user replace it", async () => {
+  const actions = callbacks()
+  const seed = {
+    roots: [
+      { folderId: "studio", workspaceId: "team" },
+      { folderId: "new", workspaceId: "personal" },
+    ],
+  }
+  const view = render(<CloudFolderSyncStep inputs={inputs} actions={actions} seed={seed} />)
+  view.rerender(
+    <CloudFolderSyncStep
+      inputs={{ ...inputs, workspaces: inputs.workspaces.slice(0, 1) }}
+      actions={actions}
+      seed={seed}
+    />,
+  )
+
+  for (const folder of ["Studio", "Brand", "Campaigns"]) {
+    expect(
+      screen.getByRole("button", { name: `Workspace for ${folder}, Workspace unavailable` }),
+    ).toBeVisible()
+  }
+  fireEvent.click(screen.getByRole("button", { name: "Start syncing" }))
+  expect(actions.startSync).toHaveBeenCalledExactlyOnceWith([
+    { folderId: "new", workspaceId: "personal", assignment: "explicit" },
+  ])
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Start syncing" })).toBeEnabled(),
+  )
+  await chooseWorkspace("Studio", "Personal")
+  expect(screen.getByRole("button", { name: "Workspace for Brand, Personal" })).toBeVisible()
+  fireEvent.click(screen.getByRole("button", { name: "Start syncing" }))
+  expect(actions.startSync).toHaveBeenNthCalledWith(2, [
+    { folderId: "studio", workspaceId: "personal", assignment: "explicit" },
+    { folderId: "brand", workspaceId: "personal", assignment: "inherited" },
+    { folderId: "campaigns", workspaceId: "personal", assignment: "inherited" },
+    { folderId: "new", workspaceId: "personal", assignment: "explicit" },
+  ])
 })
 
 it("lets the user cancel when a workspace disappears during change confirmation", async () => {

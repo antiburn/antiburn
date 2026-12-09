@@ -70,12 +70,12 @@ it("leaves the draft empty and returns focus when the platform picker is cancell
   expect(screen.getByRole("button", { name: "Start syncing" })).toBeDisabled()
 })
 
-it("recognizes a previously picked folder and confirms when its parent is picked", async () => {
+it("recognizes a picked folder and updates its parent across successive picks", async () => {
   render(<CloudFolderSyncPreview />)
-  pickFolder("C:\\Projects\\Child")
+  pickFolder("C:\\Projects\\Division\\Child")
   expect(await screen.findByRole("button", { name: "Remove Child" })).toBeVisible()
 
-  pickFolder("c:/projects/child/")
+  pickFolder("c:/projects/division/child/")
   expect(await screen.findByText("Child is already on the sync list.")).toBeInTheDocument()
   expect(screen.getAllByRole("button", { name: "Remove Child" })).toHaveLength(1)
 
@@ -85,6 +85,13 @@ it("recognizes a previously picked folder and confirms when its parent is picked
   fireEvent.click(within(dialog).getByRole("button", { name: "Add Projects" }))
   expect(screen.getByRole("button", { name: "Subfolders of Projects" })).toBeVisible()
   expect(screen.getByRole("button", { name: "Remove Child" })).toBeVisible()
+
+  pickFolder("C:\\Projects\\Division")
+  const division = await screen.findByRole("button", { name: "Subfolders of Division" })
+  fireEvent.click(division)
+  const children = document.getElementById(division.getAttribute("aria-controls")!)!
+  expect(within(children).getByRole("button", { name: "Remove Child" })).toBeVisible()
+  expect(screen.getAllByRole("button", { name: "Remove Child" })).toHaveLength(1)
 })
 
 it("keeps a denied folder in the draft and lets the user resolve access", async () => {
