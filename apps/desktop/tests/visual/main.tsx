@@ -71,11 +71,9 @@ async function loadSurface(surface: Surface): Promise<ComponentType> {
     case "folder-sync": {
       const { CloudFolderSyncPreview } =
         await import("../../src/onboarding/CloudFolderSyncPreview")
-      const { folderSyncScenarios } = await import("../../src/onboarding/folderSyncFixtures")
       const requested = new URLSearchParams(window.location.search).get("state")
-      const scenario = folderSyncScenarios.find((state) => state === requested) ?? "empty"
       return function FolderSyncFixture() {
-        return <CloudFolderSyncPreview scenario={scenario} />
+        return <CloudFolderSyncPreview scenario={requested} />
       }
     }
     case "cloud":

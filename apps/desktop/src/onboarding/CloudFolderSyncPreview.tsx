@@ -1,18 +1,19 @@
 import { useState } from "react"
 import { CloudFolderSyncStep, FolderSyncConfirmation } from "./CloudFolderSyncStep"
-import { createFolderSyncFixture, type FolderSyncScenario } from "./folderSyncFixtures"
+import {
+  createFolderSyncFixture,
+  folderSyncScenarios,
+  type FolderSyncScenario,
+} from "./folderSyncFixtures"
 import type { AccessOutcome, Folder, ReadyFolder } from "./folderSyncDraft"
 import { pickFolderSyncDirectory } from "./folderSyncPicker"
 
 type PreviewScreen = "folders" | "identity" | "local" | { readyCount: number }
 type AccessPrompt = { folder: Folder; resolve: (outcome: AccessOutcome) => void }
 
-/** Mount the folder step with local inputs and simulated actions. */
-export function CloudFolderSyncPreview({
-  scenario = "empty",
-}: {
-  scenario?: FolderSyncScenario
-}) {
+/** Mount the named preview, or an empty draft when the name is absent or unknown. */
+export function CloudFolderSyncPreview({ scenario: requested }: { scenario?: string | null }) {
+  const scenario = folderSyncScenarios.find((name) => name === requested) ?? "empty"
   return <FolderSyncPreviewSession key={scenario} scenario={scenario} />
 }
 
