@@ -3,14 +3,34 @@
 use super::{AgentKind, DescriptionLog, SessionLog, SessionSource};
 use antiburn_local::discovery::{SourceStat, session_history};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex},
 };
 
 const MAX_FILES: usize = 2048;
-static EXPIRED: LazyLock<Mutex<HashMap<PathBuf, (SourceStat, i64)>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static EXPIRED: LazyLock<Mutex<ExpiredFiles>> = LazyLock::new(Mutex::default);
+
+#[derive(Default)]
+struct ExpiredFiles {
+    entries: HashMap<PathBuf, (SourceStat, i64)>,
+    insertion_order: VecDeque<PathBuf>,
+}
+
+impl ExpiredFiles {
+    fn insert(&mut self, path: PathBuf, entry: (SourceStat, i64)) {
+        if let Some(existing) = self.entries.get_mut(&path) {
+            *existing = entry;
+            return;
+        }
+        if self.entries.len() == MAX_FILES {
+            let oldest = self.insertion_order.pop_front().expect("full cache");
+            self.entries.remove(&oldest);
+        }
+        self.insertion_order.push_back(path.clone());
+        self.entries.insert(path, entry);
+    }
+}
 
 /// Skip an expired leaf transcript without reopening its content. Codex
 /// parents can become active through a changed child and never use this cache.
@@ -19,7 +39,7 @@ pub(super) async fn is_expired(log: &SessionLog, cutoff: i64) -> bool {
         return false;
     };
     let cached = match EXPIRED.lock() {
-        Ok(cache) => cache.get(path).cloned(),
+        Ok(cache) => cache.entries.get(path).cloned(),
         Err(_) => return false,
     };
     let Some((version, activity)) = cached else {
@@ -58,9 +78,7 @@ pub(super) async fn remember_expired(description: &DescriptionLog, cutoff: i64, 
         else {
             return;
         };
-        if let Ok(mut cache) = EXPIRED.lock()
-            && (cache.len() < MAX_FILES || cache.contains_key(&path))
-        {
+        if let Ok(mut cache) = EXPIRED.lock() {
             cache.insert(path, (stat, at));
         }
     })
@@ -76,6 +94,24 @@ fn native_pi_path(log: &SessionLog) -> Option<&Path> {
         }
         _ => None,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn expired_files_cache_evicts_the_oldest_entry_at_capacity() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let stat = SourceStat::from_open_std_file(file.as_file()).unwrap();
+    let mut cache = ExpiredFiles::default();
+    for index in 0..=MAX_FILES {
+        cache.insert(index.to_string().into(), (stat.clone(), 1));
+    }
+    assert_eq!(cache.entries.len(), MAX_FILES);
+    assert!(!cache.entries.contains_key(Path::new("0")));
+    assert!(
+        cache
+            .entries
+            .contains_key(&PathBuf::from(MAX_FILES.to_string()))
+    );
 }
 
 #[cfg(test)]
