@@ -573,9 +573,10 @@ async fn run_with_titles(
                     queue_wait_ms = work.enqueued_at.elapsed().as_millis() as u64,
                     dirty_wait_ms = work.dirtied_at.elapsed().as_millis() as u64,
                      activity = work.activity);
-            ::tracing::debug!(
+            ::tracing::trace!(
                 event = "scan_admission_dispatched",
                 agent = work.payload.agent_type.slug(),
+                origin = ?work.origin,
                 queue_wait_ms = work.enqueued_at.elapsed().as_millis() as u64,
                 activity_age_secs = work.activity.map(|at| unix_now().saturating_sub(at).max(0))
             );
