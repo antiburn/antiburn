@@ -5,7 +5,7 @@ use antiburn_cloud_capture::{CaptureSourceKind, TransportError};
 use antiburn_cloud_sync::{
     policy::{PolicyOwner, PolicyStore},
     queue::Delivery,
-    transport::{Authority, Operation},
+    transport::{Authority, Operation, RequestAuthorization, RequestFence},
 };
 use std::{path::Path, sync::atomic::Ordering};
 use tauri::{AppHandle, Manager};
@@ -13,6 +13,26 @@ use tauri::{AppHandle, Manager};
 /// Only the Desktop shell can open the device credentials. The worker asks
 /// for current authority for the exact original delivery before each request.
 pub(super) struct DesktopAuthority(pub(super) AppHandle);
+
+struct AccountRequestFence {
+    app: AppHandle,
+    generation: u64,
+}
+
+impl RequestFence for AccountRequestFence {
+    fn admit(&self, start: &mut dyn FnMut()) -> Result<(), TransportError> {
+        let controller = self.app.state::<Controller>();
+        let _admission = controller
+            .account_admission
+            .try_lock()
+            .map_err(|_| TransportError::Backpressure)?;
+        if controller.account_generation.load(Ordering::Acquire) != self.generation {
+            return Err(TransportError::Unauthorized);
+        }
+        start();
+        Ok(())
+    }
+}
 
 #[async_trait::async_trait]
 impl Authority for DesktopAuthority {
@@ -27,7 +47,7 @@ impl Authority for DesktopAuthority {
         &self,
         delivery: &Delivery,
         operation: Operation,
-    ) -> Result<String, TransportError> {
+    ) -> Result<RequestAuthorization, TransportError> {
         let app = self.0.clone();
         let delivery = delivery.clone();
         let generation = app
@@ -35,28 +55,34 @@ impl Authority for DesktopAuthority {
             .account_generation
             .load(Ordering::Acquire);
         let read = app.state::<Controller>().reads.clone();
-        read.run(move || {
-            let controller = app.state::<Controller>();
-            let reconcile = matches!(
-                operation,
-                Operation::ReconcileReserve | Operation::ReconcileStatus | Operation::Cancel
-            );
-            let current = || {
-                controller.account_generation.load(Ordering::Acquire) == generation
-                    && (reconcile || upload_allowed(&app, &delivery).unwrap_or(false))
-            };
-            if !reconcile {
-                match source_allowed(&app, &delivery) {
-                    Ok(true) => {}
-                    Ok(false) => return Ok(Err(TransportError::Unauthorized)),
-                    Err(error) => return Ok(Err(error)),
+        let fence = AccountRequestFence {
+            app: app.clone(),
+            generation,
+        };
+        let bearer = read
+            .run(move || {
+                let controller = app.state::<Controller>();
+                let reconcile = matches!(
+                    operation,
+                    Operation::ReconcileReserve | Operation::ReconcileStatus | Operation::Cancel
+                );
+                let current = || {
+                    controller.account_generation.load(Ordering::Acquire) == generation
+                        && (reconcile || upload_allowed(&app, &delivery).unwrap_or(false))
+                };
+                if !reconcile {
+                    match source_allowed(&app, &delivery) {
+                        Ok(true) => {}
+                        Ok(false) => return Ok(Err(TransportError::Unauthorized)),
+                        Err(error) => return Ok(Err(error)),
+                    }
                 }
-            }
-            let mut engine = SharedEngine::new(&controller.engine, generation);
-            Ok(engine.capture_token(&delivery, &current))
-        })
-        .await
-        .map_err(|_| TransportError::Offline)?
+                let mut engine = SharedEngine::new(&controller.engine, generation);
+                Ok(engine.capture_token(&delivery, &current))
+            })
+            .await
+            .map_err(|_| TransportError::Offline)??;
+        Ok(RequestAuthorization::new(bearer, fence))
     }
 
     fn authorize_upload_target(
