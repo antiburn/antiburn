@@ -117,7 +117,9 @@ async fn old_pi_cache_reopens_when_the_same_file_changes() {
     remember_expired(&description, cutoff, cutoff).await;
     assert!(is_expired(&log, cutoff).await);
     assert!(!is_expired(&log, 1_791_367_202).await);
-    File::open(path)
+    File::options()
+        .write(true)
+        .open(path)
         .unwrap()
         .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(20)))
         .unwrap();
