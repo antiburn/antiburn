@@ -44,8 +44,10 @@ fn upgraded_store_caps_sessions_and_preserves_provider_usage_retention() {
             .lock()
             .execute_batch(
                 "DROP TRIGGER IF EXISTS temp.activity_session_update;
+                 DROP TRIGGER pending_pi_checkout_source_changed;
                  DROP TRIGGER session_checkout_source_changed;
                  DROP TRIGGER folder_session_source_changed;
+                 DROP TABLE pending_pi_checkout;
                  DROP TABLE session_checkout_observation;
                  DROP TABLE folder_session_evidence;
                  DROP TABLE folder_session_revision;
