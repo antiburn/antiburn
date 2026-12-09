@@ -20,14 +20,24 @@ fn global_store(home: &Path) -> (PathBuf, Connection) {
     (path, db)
 }
 
-fn set_workspace(home: &Path, id: &str, cwd: &str, focused: &[&str]) {
+fn synthetic_cwd(name: &str) -> PathBuf {
+    let root = if cfg!(windows) {
+        r"C:\synthetic"
+    } else {
+        "/synthetic"
+    };
+    Path::new(root).join(name)
+}
+
+fn set_workspace(home: &Path, id: &str, cwd: &Path, focused: &[&str]) {
     let folder = app_config_dir_in("Cursor", home)
         .join("User/workspaceStorage")
         .join(id);
     std::fs::create_dir_all(&folder).unwrap();
+    let uri = url::Url::from_file_path(cwd).unwrap();
     std::fs::write(
         folder.join("workspace.json"),
-        json!({"folder": format!("file://{cwd}")}).to_string(),
+        json!({"folder": uri.as_str()}).to_string(),
     )
     .unwrap();
     let db = Connection::open(folder.join("state.vscdb")).unwrap();
@@ -78,17 +88,17 @@ fn bubbles(db: &Connection, composer: &str) {
 async fn ide_inline_and_desktop_chunked_composers_use_the_shared_local_store() {
     let home = tempfile::tempdir().unwrap();
     let (_, db) = global_store(home.path());
-    set_workspace(home.path(), "ide", "/synthetic/ide", &[]);
+    set_workspace(home.path(), "ide", &synthetic_cwd("ide"), &[]);
     set_workspace(
         home.path(),
         "desktop",
-        "/synthetic/desktop",
+        &synthetic_cwd("desktop"),
         &["desktop-composer"],
     );
     set_workspace(
         home.path(),
         "focused",
-        "/synthetic/unrelated",
+        &synthetic_cwd("unrelated"),
         &["desktop-composer"],
     );
     composer_index_row(&db, "ide-composer", "ide");
@@ -147,7 +157,9 @@ async fn ide_inline_and_desktop_chunked_composers_use_the_shared_local_store() {
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(records[0]["cwd"], format!("/synthetic/{surface}"));
+        let cwd = Path::new(records[0]["cwd"].as_str().unwrap());
+        assert!(cwd.is_absolute());
+        assert_eq!(cwd, synthetic_cwd(surface));
         assert_eq!(records[0]["cursor_scope_ordering"], "recorded_headers");
         assert_eq!(records[0]["isSubagent"], surface == "desktop");
         assert_eq!(records[1]["bubbleId"], "z-user");
@@ -229,7 +241,7 @@ async fn composer_index_checkpoint_resumes_and_a_new_sweep_skips_bad_keys() {
 async fn composer_batches_bound_payload_and_write_the_default_model_once() {
     let home = tempfile::tempdir().unwrap();
     let (_, db) = global_store(home.path());
-    set_workspace(home.path(), "ide", "/synthetic/ide", &[]);
+    set_workspace(home.path(), "ide", &synthetic_cwd("ide"), &[]);
     composer_index_row(&db, "ide-composer", "ide");
     let ids = (0..20)
         .map(|index| format!("bubble-{index}"))
