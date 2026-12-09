@@ -177,18 +177,18 @@ impl Spool {
     /// Charge both record slots and every other file, including unknown files.
     /// Refuse admission if private handles cannot measure the complete spool.
     pub(super) fn usage(&self) -> Result<(u64, usize)> {
-        match self.measure_usage() {
+        let names = self.directories()?;
+        match self.measure_usage(&names) {
             // A transfer can rename a directory or replace a record during this scan.
-            Err(Error::Io(ErrorKind::NotFound)) => self.measure_usage(),
+            Err(Error::Io(ErrorKind::NotFound)) => self.measure_usage(&self.directories()?),
             result => result,
         }
         .map_err(|_| Error::SpoolCapacity)
     }
 
-    fn measure_usage(&self) -> Result<(u64, usize)> {
-        let names = self.directories()?;
+    fn measure_usage(&self, names: &[OsString]) -> Result<(u64, usize)> {
         let mut used = 0u64;
-        for name in &names {
+        for name in names {
             let name = name.to_str().ok_or(Error::SpoolCapacity)?;
             let size = self
                 .root
