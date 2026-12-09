@@ -36,6 +36,8 @@ pub(super) struct QueueInput<T> {
     pub observed_at: Instant,
     pub origin: WorkOrigin,
     pub live: bool,
+    /// One fragment of an activity sweep can predate another for the same key.
+    pub keep_newest_activity: bool,
 }
 
 pub(super) struct QueuedWork<T> {
@@ -117,9 +119,11 @@ impl<T> ScanQueue<T> {
         let generation = self.next_generation;
         let priority = input.activity.map(|at| at.min(input.observed_at_epoch));
         if let Some(pending) = self.pending.get_mut(&input.key) {
-            pending.payload = input.payload;
-            pending.activity = input.activity;
-            pending.priority = priority;
+            if !input.keep_newest_activity || input.activity >= pending.activity {
+                pending.payload = input.payload;
+                pending.activity = input.activity;
+                pending.priority = priority;
+            }
             pending.generation = generation;
             pending.dirtied_at = input.observed_at;
             pending.live |= input.live;
@@ -273,6 +277,7 @@ mod tests {
             observed_at: at,
             origin: WorkOrigin::Pass,
             live: false,
+            keep_newest_activity: false,
         }
     }
 
@@ -337,6 +342,24 @@ mod tests {
         queue.enqueue(input("source", Some(1), at));
         assert!(queue.has_pass_work());
         assert_eq!(queue.dispatch().unwrap().work.origin, WorkOrigin::Recovery);
+    }
+
+    #[test]
+    fn older_sweep_fragment_does_not_lower_ready_activity() {
+        let at = Instant::now();
+        let mut queue = ScanQueue::new();
+        let mut latest = input("root", Some(100), at);
+        latest.payload = 1;
+        queue.enqueue(latest);
+        queue.enqueue(input("other", Some(95), at));
+        let mut older_fragment = input("root", Some(90), at);
+        older_fragment.keep_newest_activity = true;
+        queue.enqueue(older_fragment);
+
+        let first = queue.dispatch().unwrap().work;
+        assert_eq!(first.key, "root");
+        assert_eq!(first.activity, Some(100));
+        assert_eq!(first.payload, 1);
     }
 
     #[test]
