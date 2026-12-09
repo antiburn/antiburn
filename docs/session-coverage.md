@@ -53,7 +53,15 @@ by `PI_AGENT_DIR` and `PI_CODING_AGENT_DIR`. Oh My Pi keeps ownership of stores
 under its configuration root. Codex discovery checks the default store and
 `CODEX_HOME`. An older Codex date folder can contain a recently resumed thread,
 so folder dates do not end a scan. Both readers send bounded locator batches to
-the local scanner without collecting all matching files first.
+the local scanner without collecting all matching files first. Native Claude
+Code also pages parent transcripts and checks each parent's child activity.
+
+OpenCode's native SQLite batch reader pages by activity and native ID within
+each database. A database path scopes discovery identity. The same native ID
+in a second database is a separate discovery result. Cursor's local composer
+reader recognizes inline headers and the characterized v18 chunked headers
+used by Cursor IDE and Desktop. Cursor CLI uses separate transcript and store
+readers.
 
 A transcript's project path is metadata, not authorization to read the project.
 Usable sessions can enter the index while repository enrichment is deferred,
