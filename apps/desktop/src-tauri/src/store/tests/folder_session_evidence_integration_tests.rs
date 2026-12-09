@@ -1,6 +1,54 @@
 use super::*;
 
 #[test]
+fn a_snapshot_hides_counts_until_the_rows_fit_in_the_read_limit() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory(directory.path()).unwrap();
+    let now = 4_000_000;
+    let cutoff = now - crate::store::model::CURRENT_WINDOW_DAYS as i64 * 86_400;
+    let folder = directory.path().join("project");
+    {
+        let connection = store.lock();
+        connection
+            .execute_batch(
+                "WITH RECURSIVE ids(id) AS (
+                SELECT 1 UNION ALL SELECT id + 1 FROM ids WHERE id < 8193
+             )
+             INSERT INTO session(environment_key, agent, session_id, source_kind, source_label,
+                 first_seen_at, last_seen_at)
+             SELECT 'native', 'pi', CAST(id AS TEXT), 'file', CAST(id AS TEXT), 'now', 'now'
+             FROM ids",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO folder_session_evidence
+             SELECT environment_key, agent, session_id, 'synthetic',
+                    CASE WHEN session_id = '8193' THEN ?1 ELSE ?2 END, ?3, 1
+             FROM session",
+                params![cutoff, now, serde_json::to_string(&[&folder]).unwrap()],
+            )
+            .unwrap();
+    }
+    let paths = [folder.clone()];
+    let capped = store
+        .folder_session_counts(&paths, now, None)
+        .unwrap()
+        .unwrap();
+    assert!(capped.counts.is_empty());
+    assert_eq!(capped.expires_at, now + 1);
+    let complete = store
+        .folder_session_counts(
+            &paths,
+            now + 1,
+            Some((capped.revision, capped.checked_at, capped.expires_at)),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(complete.counts[&folder].subtree, 8192);
+}
+
+#[test]
 fn a_snapshot_deduplicates_scoped_sessions_and_expires_at_the_inclusive_cutoff() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open_in_memory(directory.path()).unwrap();

@@ -92,6 +92,7 @@ mod counts {
 
     const WINDOW_SECONDS: i64 = super::super::model::CURRENT_WINDOW_DAYS as i64 * 86_400;
     const MAX_DIRECTORY_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_SESSIONS: usize = 8192;
 
     /// Both counts use the same index revision and date window.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -100,7 +101,8 @@ mod counts {
         pub(crate) subtree: u64,
     }
 
-    /// A count snapshot expires when its oldest matching activity leaves the window.
+    /// A count snapshot expires when its oldest checked activity leaves the window.
+    /// If a read limit prevents a full count, `counts` is empty.
     #[derive(Debug, Default)]
     pub(crate) struct FolderSessionCounts {
         pub(crate) revision: u64,
@@ -143,21 +145,28 @@ mod counts {
             let mut query = connection.prepare(
                 "SELECT activity_epoch, directories FROM folder_session_evidence
                  WHERE environment_key = 'native' AND activity_epoch BETWEEN ?1 AND ?2
-                 ORDER BY activity_epoch DESC LIMIT 8192",
+                 ORDER BY activity_epoch DESC LIMIT ?3",
             )?;
-            let mut rows = query.query(params![now.saturating_sub(WINDOW_SECONDS), now])?;
+            let mut rows = query.query(params![
+                now.saturating_sub(WINDOW_SECONDS),
+                now,
+                MAX_SESSIONS + 1
+            ])?;
             let mut subtree = HashSet::new();
             let mut remaining_bytes = MAX_DIRECTORY_BYTES;
+            let mut remaining_sessions = MAX_SESSIONS;
             while let Some(row) = rows.next()? {
                 let activity: i64 = row.get(0)?;
                 snapshot.expires_at = snapshot
                     .expires_at
                     .min(activity.saturating_add(WINDOW_SECONDS).saturating_add(1));
                 let directories = row.get_ref(1)?.as_str()?;
-                let Some(bytes) = remaining_bytes.checked_sub(directories.len()) else {
+                if remaining_sessions == 0 || directories.len() > remaining_bytes {
+                    snapshot.counts.clear();
                     break;
-                };
-                remaining_bytes = bytes;
+                }
+                remaining_sessions -= 1;
+                remaining_bytes -= directories.len();
                 let directories: Vec<PathBuf> = serde_json::from_str(directories)?;
                 subtree.clear();
                 let directories: HashSet<_> = directories
