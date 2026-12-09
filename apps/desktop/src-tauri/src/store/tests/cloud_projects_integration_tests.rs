@@ -31,15 +31,21 @@ fn recent_worktree_hints_rank_distinct_local_directories() {
         (2, "native", "/Example/project", Some(100)),
         (3, "wsl:example", "/Example/remote", Some(600)),
         (4, "native", "/Example/older", Some(500)),
-        (5, "native", "/Example/inferred", None),
+        (5, "native", "/Example/inferred", Some(700)),
     ] {
         store
             .lock()
             .execute(
-                "INSERT INTO session(environment_key,agent,session_id,source_kind,source_label,cwd,
+                "INSERT INTO session(environment_key,agent,session_id,source_kind,source_label,cwd,recorded_cwd,
                  first_seen_at,last_seen_at,updated_at_epoch)
-                 VALUES(?1,'pi',?2,'file','synthetic',?3,'synthetic','synthetic',?4)",
-                params![environment, format!("session-{index}"), cwd, activity],
+                 VALUES(?1,'pi',?2,'file','synthetic',?3,?4,'synthetic','synthetic',?5)",
+                params![
+                    environment,
+                    format!("session-{index}"),
+                    cwd,
+                    (index != 5).then_some(cwd),
+                    activity
+                ],
             )
             .unwrap();
     }
