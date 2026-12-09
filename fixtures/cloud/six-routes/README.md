@@ -27,10 +27,9 @@ absolute path of an existing approved project folder. It also seeds the SQLite
 databases and computes the Cursor CLI project and workspace keys. Both test
 suites use the same helper.
 
-On Unix, the Cursor CLI project key drops the leading slash and replaces
-remaining slashes with hyphens. On Windows, the drive and root use `C--` and
-backslashes between names become hyphens. The Windows IDE and Desktop fixtures
-use a local `file:///C%3A/...` folder URI.
+See the [Cursor CLI contract](../../../docs/cloud/cursor.md#cli-transcript) for
+the project and chat key rules. The Windows IDE and Desktop fixtures use a
+local `file:///C%3A/...` folder URI.
 
 Folder selection uses
 `ProjectSelection::new(vec![project])` with canonical paths without symlinks,

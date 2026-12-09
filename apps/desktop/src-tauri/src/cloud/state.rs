@@ -343,23 +343,8 @@ impl Guard {
 
     #[cfg(windows)]
     fn write_bytes(&self, bytes: &[u8]) -> Result<(), Failure> {
-        let directory = &self.owner.directory;
-        match directory.remove_file("state.tmp") {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err(Failure::CredentialFailed),
-        }
-        let result = (|| -> std::io::Result<()> {
-            let mut file = directory.file("state.tmp", true)?;
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            drop(file);
-            directory.replace("state.tmp", "state.json")
-        })();
-        if result.is_err() {
-            let _ = directory.remove_file("state.tmp");
-        }
-        result.map_err(|_| Failure::CredentialFailed)
+        replace_private_file(&self.owner.directory, "state.tmp", "state.json", bytes)
+            .map_err(|_| Failure::CredentialFailed)
     }
 
     #[cfg(not(windows))]
@@ -401,5 +386,37 @@ impl Guard {
         };
         self.write(&value)?;
         Ok(value)
+    }
+}
+
+/// Flush a replacement under the auth owner lock before replacing the live file.
+/// On failure, keep the live file and discard the temporary file if possible.
+#[cfg(windows)]
+pub(super) fn replace_private_file(
+    directory: &PrivateDirectory,
+    temporary: &str,
+    name: &str,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    remove_private_file(directory, temporary)?;
+    let result = (|| {
+        let mut file = directory.file(temporary, true)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        directory.replace(temporary, name)
+    })();
+    if result.is_err() {
+        let _ = remove_private_file(directory, temporary);
+    }
+    result
+}
+
+/// Remove a private auth file if it exists. The caller holds the auth owner lock.
+#[cfg(windows)]
+pub(super) fn remove_private_file(directory: &PrivateDirectory, name: &str) -> std::io::Result<()> {
+    match directory.remove_file(name) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
     }
 }

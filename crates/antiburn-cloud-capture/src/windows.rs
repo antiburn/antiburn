@@ -47,6 +47,8 @@ const MAX_PATH_UNITS: usize = 32_767;
 const MAX_COMPONENTS: usize = 128;
 const SHARE_READ_WRITE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
 const SHARE_ALL: u32 = SHARE_READ_WRITE | FILE_SHARE_DELETE;
+/// SQLite sidecars in snapshot pin order: WAL, shared memory, rollback journal.
+pub(crate) const SQLITE_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
 
 fn invalid_path() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "unsupported Windows path")
@@ -414,7 +416,7 @@ impl QueueDatabaseAccess {
             return Err(invalid_path());
         }
         security::PrivatePolicy::new(true)?.verify(&directory, false)?;
-        for suffix in ["-wal", "-shm", "-journal"] {
+        for suffix in SQLITE_SIDECAR_SUFFIXES {
             match private_open(
                 &directory,
                 OsStr::new(&format!("{name}{suffix}")),

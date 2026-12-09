@@ -56,7 +56,7 @@ fn refuses_each_linked_sidecar_before_sqlite_opens() {
         .unwrap();
     let original = temp.path().join("unrelated");
     fs::write(&original, b"unrelated bytes").unwrap();
-    for suffix in SIDECARS {
+    for suffix in SQLITE_SIDECAR_SUFFIXES {
         let linked = temp.path().join(format!("store.db{suffix}"));
         fs::hard_link(&original, &linked).unwrap();
         assert!(matches!(
@@ -87,7 +87,7 @@ fn admits_a_checkpointed_database_without_creating_sidecars() {
         .query_row("SELECT value FROM owned", [], |row| row.get(0))
         .unwrap();
     assert_eq!(value, "checkpointed");
-    for suffix in SIDECARS {
+    for suffix in SQLITE_SIDECAR_SUFFIXES {
         assert!(!path.with_file_name(format!("store.db{suffix}")).exists());
     }
 }

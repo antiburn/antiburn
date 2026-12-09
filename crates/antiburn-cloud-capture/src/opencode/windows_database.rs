@@ -2,7 +2,8 @@
 
 use super::{MAX_ID_BYTES, begin_snapshot, check_deadline, sql_error};
 use crate::windows::{
-    database_file, file_identity, file_links, normalized_drive_path, same_file, source_directories,
+    SQLITE_SIDECAR_SUFFIXES, database_file, file_identity, file_links, normalized_drive_path,
+    same_file, source_directories,
 };
 use crate::{Error, Result};
 use rusqlite::{Connection, OpenFlags, config::DbConfig, ffi};
@@ -17,7 +18,6 @@ use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 
 // Private file-control operation in the bundled Windows SQLite VFS.
 const WIN32_GET_SHM_HANDLE: i32 = 0x414e5401;
-const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
 
 #[cfg(test)]
 #[path = "tests/windows_database_integration_tests.rs"]
@@ -155,7 +155,7 @@ impl AdmittedDatabase {
 
 fn sidecars(parent: &File, filename: &str, pin: bool) -> Result<[Option<File>; 3]> {
     let mut files = [None, None, None];
-    for (file, suffix) in files.iter_mut().zip(SIDECARS) {
+    for (file, suffix) in files.iter_mut().zip(SQLITE_SIDECAR_SUFFIXES) {
         match database_file(parent, &format!("{filename}{suffix}"), pin) {
             Ok(opened) => *file = Some(opened),
             Err(error) if error.kind() == ErrorKind::NotFound => {}

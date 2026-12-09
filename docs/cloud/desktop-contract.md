@@ -153,13 +153,14 @@ An access update cannot overlap
 another browser approval. Once the approval expires, a new attempt can start.
 You can still cancel an access update if Desktop loses the current session.
 Desktop keeps the current grant until it verifies and securely saves the
-replacement. Both refresh proofs share one keyring entry during this change.
+replacement. Desktop stores both refresh proofs in one credential record during
+this change.
 Desktop commits the replacement generation before trying to revoke the previous
 grant. After a restart it uses only the proof for the committed generation. If
 both proofs remain, Desktop attempts to revoke the other grant in the background.
 A later access update replaces that proof only after Cloud confirms revocation.
 After a rejected refresh or sign-out, Desktop keeps a staged proof in the
-keyring until the logout worker tries it. The saved proof cannot sign in.
+credential store until the logout worker tries it. The saved proof cannot sign in.
 Desktop can start a fresh sign-in while that work runs.
 Denial and failed verification keep the previous grant. Cancellation keeps it
 when rollback succeeds. If Desktop cannot confirm rollback, a restart uses
@@ -337,17 +338,17 @@ state, restart closes that pending generation and cleans up its proof.
 
 Before sending a refresh, Desktop saves a reauthentication state. A lost reply
 cannot cause a second exchange with the same proof. A connection failure before
-dispatch permits retry. A locked keyring before dispatch does not consume the
-credential. Successful rotation requires the same grant ID, account, resource,
-scope, issuer and fixed deadline.
+dispatch permits retry. If Desktop cannot read the credential before dispatch,
+the credential remains unused. Successful rotation requires the same grant ID,
+account, resource, scope, issuer and fixed deadline.
 
 Sign-out stops local access, approval callbacks, new uploads and CLI token
 requests. Desktop commits a new signed-out generation before removing local
 proof. If both the state write and credential removal fail, Desktop reports a
-storage failure. An old credential left in a locked keyring cannot restore
-access after a successful commit. On startup or repeated sign-out, Desktop uses
-the closed generation to identify and remove that exact credential after the
-keyring unlocks. A newer credential stays intact. If state is missing or damaged,
+storage failure. A credential that remains in storage cannot restore access
+after a successful commit. On startup or repeated sign-out, Desktop uses the
+closed generation to identify and remove that exact credential when the store
+is available. A newer credential stays intact. If state is missing or damaged,
 explicit sign-out uses the credential for this profile, issuer, and resource to
 identify the generation to close. An unknown state version still blocks cleanup.
 Desktop tries to revoke available proofs at their original service. Offline

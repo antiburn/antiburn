@@ -1,12 +1,12 @@
 //! Store Windows refresh proofs with user-bound DPAPI.
 
-use super::super::state::StateStore;
+use super::super::state::{StateStore, remove_private_file, replace_private_file};
 use super::Failure;
 use antiburn_cloud_capture::windows::PrivateDirectory;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
 use std::{
-    io::{self, Read, Write},
+    io::{self, Read},
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
@@ -100,21 +100,12 @@ impl WindowsVault {
             None => None,
         };
         let directory = self.state.lock()?.credentials()?;
-        remove_if_present(&directory, &self.temporary)?;
-        let Some(encrypted) = encrypted else {
-            return remove_if_present(&directory, &self.name);
-        };
-        let result = (|| -> io::Result<()> {
-            let mut file = directory.file(&self.temporary, true)?;
-            file.write_all(&encrypted)?;
-            file.sync_all()?;
-            drop(file);
-            directory.replace(&self.temporary, &self.name)
-        })();
-        if result.is_err() {
-            let _ = remove_if_present(&directory, &self.temporary);
+        match encrypted {
+            Some(bytes) => replace_private_file(&directory, &self.temporary, &self.name, &bytes),
+            None => remove_private_file(&directory, &self.temporary)
+                .and_then(|()| remove_private_file(&directory, &self.name)),
         }
-        result.map_err(storage_failure)
+        .map_err(storage_failure)
     }
 
     fn transform(&self, bytes: &[u8], encrypt: bool) -> Result<Vec<u8>, Failure> {
@@ -175,14 +166,6 @@ fn save_marker(directory: &PrivateDirectory, name: &str) -> Result<(), Failure> 
             .file(name, false)
             .map(|_| ())
             .map_err(storage_failure),
-        Err(error) => Err(storage_failure(error)),
-    }
-}
-
-fn remove_if_present(directory: &PrivateDirectory, name: &str) -> Result<(), Failure> {
-    match directory.remove_file(name) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(storage_failure(error)),
     }
 }

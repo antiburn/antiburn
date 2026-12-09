@@ -1,5 +1,5 @@
 use super::*;
-use std::fs;
+use std::{fs, io::Write};
 
 fn profile() -> tempfile::TempDir {
     let profile = tempfile::tempdir().unwrap();

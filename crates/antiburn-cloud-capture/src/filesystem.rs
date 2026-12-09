@@ -69,7 +69,16 @@ impl FileGeneration {
         {
             use std::os::windows::io::AsRawHandle;
             let handle = file.as_raw_handle();
-            let (volume, file_id) = crate::windows::file_identity(handle)?;
+            let (volume, file_id) = match crate::windows::file_identity(handle) {
+                // A zero file ID cannot prove that this is an admitted file.
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::InvalidInput
+                        && error.raw_os_error().is_none() =>
+                {
+                    return Err(Error::InvalidSource);
+                }
+                result => result?,
+            };
             let basic = crate::windows::basic_file_info(handle)?;
             let metadata = file.metadata()?;
             if !metadata.is_file() || crate::windows::file_links(handle)? != 1 {
