@@ -173,6 +173,7 @@ async fn crawl_folders(app: AppHandle) {
         {
             let mut walk =
                 FolderCatalog::new(roots.clone(), hints.iter().flatten().map(PathBuf::from));
+            walk.recheck_parents(host.suggestions.lock().await.parent_paths());
             if hints.is_some() {
                 previous = hints;
             }

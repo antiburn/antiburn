@@ -284,6 +284,14 @@ impl FolderCatalog {
         }
     }
 
+    /// Check previous suggestions even if the recent hints no longer include
+    /// them. Use the same access rules as the initial crawl.
+    pub(super) fn recheck_parents(&mut self, paths: Vec<PathBuf>) {
+        if let Some(walk) = &mut self.walk {
+            walk.recheck_parents(paths);
+        }
+    }
+
     /// Check a bounded page on a blocking worker. Return `More` with no rows
     /// if the worker has not returned by the deadline. A later call receives
     /// the same page. A stalled scan ends as `Incomplete`. An OS call in

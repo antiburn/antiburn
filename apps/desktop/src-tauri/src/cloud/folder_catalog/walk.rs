@@ -95,6 +95,15 @@ impl Walk {
         }
     }
 
+    pub(super) fn recheck_parents(&mut self, paths: Vec<PathBuf>) {
+        self.seeds.extend(
+            paths
+                .into_iter()
+                .take(MAX_AUTOMATIC_ROWS)
+                .map(|path| Seed::Container(path, 1)),
+        );
+    }
+
     pub(super) fn failed() -> Self {
         Self {
             gaps: true,

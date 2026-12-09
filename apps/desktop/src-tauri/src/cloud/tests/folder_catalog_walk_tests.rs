@@ -72,6 +72,35 @@ fn exhausted_visit_limit_releases_directory_handles_and_stays_limited() {
     );
 }
 
+#[test]
+fn recheck_can_find_a_parent_after_its_recorded_hint_disappears() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let policy = AccessPolicy::new(Some(home.clone()), Default::default());
+    let team = home.join("custom/team");
+    let git = team.join("repo/.git");
+    fs::create_dir_all(git.join("refs")).unwrap();
+    fs::create_dir(git.join("objects")).unwrap();
+    fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let roots = FolderRoots {
+        home: Some(home),
+        ..Default::default()
+    };
+    let mut walk = Walk::new(roots.clone(), []);
+    walk.recheck_parents(vec![team.clone()]);
+    let page = walk.advance(&policy, 100, Duration::from_secs(1));
+    assert_eq!(page.status, CatalogStatus::Complete);
+    assert_eq!(page.suggestion_ids.len(), 1);
+    assert_eq!(page.folders[0].path, team);
+
+    fs::remove_file(git.join("HEAD")).unwrap();
+    let mut walk = Walk::new(roots, []);
+    walk.recheck_parents(vec![team]);
+    let page = walk.advance(&policy, 100, Duration::from_secs(1));
+    assert_eq!(page.status, CatalogStatus::Complete);
+    assert!(page.suggestion_ids.is_empty());
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn selecting_an_unprotected_parent_does_not_allow_a_protected_child() {

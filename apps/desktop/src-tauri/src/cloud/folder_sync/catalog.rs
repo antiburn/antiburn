@@ -54,6 +54,14 @@ impl Default for Suggestions {
 }
 
 impl Suggestions {
+    /// Return previously proved parents in their display order.
+    pub(super) fn parent_paths(&self) -> Vec<PathBuf> {
+        self.parents
+            .iter()
+            .filter_map(|id| self.rows.get(id).map(|row| row.path.clone()))
+            .collect()
+    }
+
     /// Merge a page in first-seen order. A new identity replaces an old
     /// automatic row at the same path and requires its own review.
     pub(super) fn merge(&mut self, page: FolderPage) -> bool {
@@ -66,11 +74,13 @@ impl Suggestions {
                 continue;
             }
             if !self.rows.contains_key(&id) {
-                if let Some(old) = self.rows.values().find(|row| row.path == folder.path) {
-                    let old = old.id.as_str().to_owned();
-                    self.rows.remove(&old);
-                    self.order.retain(|id| id != &old);
-                    self.parents.retain(|id| id != &old);
+                if self.rows.values().any(|row| row.path == folder.path) {
+                    self.rows.retain(|id, row| {
+                        row.path != folder.path
+                            && (self.seen.contains(id) || !row.path.starts_with(&folder.path))
+                    });
+                    self.order.retain(|id| self.rows.contains_key(id));
+                    self.parents.retain(|id| self.rows.contains_key(id));
                 }
                 if self.rows.len() >= MAX_AUTOMATIC_ROWS {
                     self.pending.push(folder);
@@ -142,7 +152,10 @@ pub(super) struct FolderRow {
     name: String,
     display_path: String,
     kind: &'static str,
+    /// The existing hosts use this field to block every non-ready folder.
     access: &'static str,
+    /// The editor uses this state to choose the recovery action.
+    access_state: &'static str,
     counts: Counts,
     #[serde(skip_serializing_if = "Option::is_none")]
     session_count: Option<Count>,
@@ -517,7 +530,8 @@ impl Catalog {
                     } else {
                         "folder"
                     },
-                    access: match folder.access {
+                    access: if access { "ready" } else { "requires-access" },
+                    access_state: match folder.access {
                         FolderAccess::Ready => "ready",
                         FolderAccess::RequiresGrant(_) => "requires-access",
                         FolderAccess::Denied => "denied",
