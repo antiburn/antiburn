@@ -107,7 +107,7 @@ private func lookupFailure(_ error: Int32, cookie: Bool) throws -> String {
   throw StorageFailure("errno \(error)")
 }
 
-private func walkTarget(_ path: String, kind: String, remove: Bool) throws -> String {
+private func walkTarget(_ path: String, kind: String, remove: Bool, shallow: Bool) throws -> String {
   let parts = path.utf8.split(separator: 0x2f).map { String(decoding: $0, as: UTF8.self) }
   guard let name = parts.last else { throw StorageFailure("type") }
   // Save the canonical spelling before opening directories that can move.
@@ -131,6 +131,7 @@ private func walkTarget(_ path: String, kind: String, remove: Bool) throws -> St
   }
   let expected = kind == "directory" ? S_IFDIR : S_IFREG
   guard info.st_mode & S_IFMT == expected else { throw StorageFailure("type") }
+  if shallow && !remove { return "present" }
   if kind == "directory" {
     if remove && location == nil { throw StorageFailure("changed") }
     try name.withCString { try walkDirectory(parent, $0, location: location, depth: 0) }
@@ -142,11 +143,11 @@ private func walkTarget(_ path: String, kind: String, remove: Bool) throws -> St
 
 // The confirmed reset supplies selected types and paths. Return only safe
 // status strings and stop at the first failed lookup or removal.
-func walkTargets(remove: Bool) {
+func walkTargets(remove: Bool, shallow: Bool = false) {
   var args = CommandLine.arguments.dropFirst(2).makeIterator()
   do {
     while let kind = args.next(), let path = args.next() {
-      print(try walkTarget(path, kind: kind, remove: remove))
+      print(try walkTarget(path, kind: kind, remove: remove, shallow: shallow))
     }
   } catch let error as StorageFailure {
     print(error.status)

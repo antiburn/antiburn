@@ -73,6 +73,33 @@ fn exhausted_visit_limit_releases_directory_handles_and_stays_limited() {
 }
 
 #[test]
+fn invalid_recorded_seed_makes_the_crawl_incomplete() {
+    let policy = AccessPolicy::new(None, Default::default());
+    let mut walk = Walk::new(FolderRoots::default(), [PathBuf::from("relative")]);
+    let page = walk.advance(&policy, 1, Duration::from_secs(1));
+    assert_eq!(page.status, CatalogStatus::Incomplete);
+    assert!(page.folders.is_empty());
+}
+
+#[test]
+fn visit_limit_does_not_hide_a_gap() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let policy = AccessPolicy::new(Some(home.clone()), Default::default());
+    let mut walk = Walk::new(
+        FolderRoots {
+            home: Some(home),
+            ..Default::default()
+        },
+        [PathBuf::from("relative")],
+    );
+    walk.visits = MAX_VISITS;
+    let page = walk.advance(&policy, 1, Duration::from_secs(1));
+    assert_eq!(page.status, CatalogStatus::Incomplete);
+    assert!(!walk.has_work());
+}
+
+#[test]
 fn recheck_can_find_a_parent_after_its_recorded_hint_disappears() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().canonicalize().unwrap();
@@ -94,11 +121,19 @@ fn recheck_can_find_a_parent_after_its_recorded_hint_disappears() {
     assert_eq!(page.folders[0].path, team);
 
     fs::remove_file(git.join("HEAD")).unwrap();
-    let mut walk = Walk::new(roots, []);
+    let mut walk = Walk::new(roots.clone(), []);
     walk.recheck_parents(vec![team.clone()]);
     let page = walk.advance(&policy, 100, Duration::from_secs(1));
     assert_eq!(page.status, CatalogStatus::Complete);
     assert!(page.suggestion_ids.is_empty());
+    assert!(page.checked_parents.contains(&team));
+
+    fs::rename(team.join("repo"), team.with_file_name("previous-repo")).unwrap();
+    let mut walk = Walk::new(roots, [team.join("repo")]);
+    walk.recheck_parents(vec![team.clone()]);
+    let page = walk.advance(&policy, 100, Duration::from_secs(1));
+    assert_eq!(page.status, CatalogStatus::Complete);
+    assert!(page.folders.is_empty());
     assert!(page.checked_parents.contains(&team));
 }
 

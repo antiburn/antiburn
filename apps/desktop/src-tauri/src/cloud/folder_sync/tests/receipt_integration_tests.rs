@@ -252,7 +252,7 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
     {
         let mut state = server.state.lock().unwrap();
         state.part_origin = Some(server.service.resource.replace("127.0.0.1", "localhost"));
-        state.attempt_expires_at = Some("2099-01-01T00:00:00Z");
+        state.attempt_expires_at = Some("2099-01-01T00:00:00Z".into());
     }
     let owner = PolicyOwner {
         issuer: server.service.issuer.clone(),

@@ -120,7 +120,11 @@ impl FolderRoots {
                 Ok(suffix) => home.join(suffix),
                 Err(_) => path,
             })
-            .filter(|path| super::access::bounded_path(path) && seen.insert(path.clone()))
+            .filter(|path| {
+                let valid = super::access::bounded_path(path);
+                incomplete |= !valid;
+                valid && seen.insert(path.clone())
+            })
             .take(MAX_GHQ_ROOTS + 1)
             .collect();
         self.ghq_incomplete = incomplete || self.ghq_roots.len() > MAX_GHQ_ROOTS;

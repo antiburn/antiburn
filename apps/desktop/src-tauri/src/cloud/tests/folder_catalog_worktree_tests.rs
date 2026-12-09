@@ -113,6 +113,7 @@ fn counts_live_linked_worktrees_and_excludes_stale_registrations_and_other_clone
         WorktreeCount::Exact(0)
     );
     let live = fixture.add_worktree("live tree");
+    fs::create_dir(fixture.main.path.join(".git/worktrees/interrupted")).unwrap();
     let clone = fixture.home.join("stale-0");
     git(
         &fixture.home,
@@ -195,7 +196,9 @@ fn a_named_checkout_represents_verified_clones_and_counts_their_worktrees_once()
         assert!(display[&id].same_origin_as_primary);
     }
 
-    fs::create_dir(clone.join(".git/worktrees/incomplete")).unwrap();
+    let malformed = clone.join(".git/worktrees/malformed");
+    fs::create_dir(&malformed).unwrap();
+    fs::write(malformed.join("gitdir"), "").unwrap();
     let display = fixture.display(&[&named, &clone]);
     assert_eq!(display[&named_id].count, None);
     assert_eq!(display[&folder(&fixture.policy, &clone).id].count, None);
@@ -413,26 +416,36 @@ fn separate_git_directory_without_a_proved_link_is_unavailable() {
 }
 
 #[cfg(target_os = "macos")]
-#[test]
-fn denied_worktree_access_is_unknown_until_recovery() {
-    let mut fixture = Fixture::new();
+#[tokio::test]
+async fn background_worktree_count_stays_unavailable_after_a_grant() {
+    use super::super::{FolderCatalog, FolderRoots, inspect_folder_pick};
+
+    let fixture = Fixture::new();
     fs::create_dir(fixture.home.join("Documents")).unwrap();
     let protected = fixture.add_worktree("Documents/protected");
+    let roots = FolderRoots {
+        home: Some(fixture.home.clone()),
+        ..FolderRoots::default()
+    };
+    let grants = std::collections::HashSet::from(["Documents".to_owned()]);
+    let background = AccessPolicy::new(roots.home.clone(), grants);
     assert_eq!(
-        count(&fixture.policy, &fixture.main),
+        count(&background, &fixture.main),
         WorktreeCount::Unavailable
     );
     assert_eq!(
         fixture.display(&[&fixture.main.path])[&fixture.main.id].count,
         None
     );
-    fixture.policy.granted_dirs.insert("Documents".into());
+    let ready = inspect_folder_pick(&protected, &roots).await.folder;
+    assert_eq!(ready.access, FolderAccess::Ready);
+    let catalog = FolderCatalog::new(roots, []);
     assert_eq!(
-        count(&fixture.policy, &fixture.main),
-        WorktreeCount::Exact(1)
+        catalog.linked_worktree_count(&fixture.main).await,
+        WorktreeCount::Unavailable
     );
     assert_eq!(
-        fixture.display(&[&protected])[&folder(&fixture.policy, &protected).id].count,
-        Some(1)
+        catalog.linked_worktree_count(&ready).await,
+        WorktreeCount::Unavailable
     );
 }

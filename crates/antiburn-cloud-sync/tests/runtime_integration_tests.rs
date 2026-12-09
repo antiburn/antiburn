@@ -776,6 +776,153 @@ async fn new_capture_retries_when_an_earlier_upload_releases_the_source() {
 }
 
 #[tokio::test]
+async fn retry_hints_hold_the_delivery_or_its_destination_after_restart() {
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    server.state.lock().unwrap().reservation_failures.extend([
+        ("denied".into(), ("403 Forbidden", "2")),
+        ("rate-limited".into(), ("429 Too Many Requests", "3600")),
+    ]);
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    queue
+        .enqueue(vec![
+            tree.pi(&server.service, "denied", 6),
+            tree.pi(&server.service, "rate-limited", 5),
+            tree.pi(&server.service, "healthy", 3),
+        ])
+        .await
+        .unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until_checked(&server, async || released(&queue, "healthy").await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let (denied, limited) = queue
+        .read(|transaction| {
+            transaction
+                .query_row(
+                    "SELECT retry.ready_at_ms - unixepoch('subsec') * 1000,
+                            delivery.ready_at_ms - unixepoch('subsec') * 1000
+                     FROM sync_destination_retries AS retry
+                     CROSS JOIN sync_deliveries AS delivery
+                     WHERE retry.destination_id = 'synthetic-team'
+                       AND delivery.capture_id = 'rate-limited'",
+                    [],
+                    |row| Ok((row.get::<_, f64>(0)?, row.get::<_, f64>(1)?)),
+                )
+                .map_err(QueueError::from)
+        })
+        .await
+        .unwrap();
+    assert!((50_000.0..=60_000.0).contains(&denied));
+    assert!((290_000.0..=300_000.0).contains(&limited));
+    for id in ["denied", "rate-limited"] {
+        let record = tokio::fs::read(tree.spool().join(id).join("record.json"))
+            .await
+            .unwrap();
+        let saved: antiburn_cloud_capture::QueueEntry = serde_json::from_slice(&record).unwrap();
+        assert!(saved.reservation_request.is_some());
+        assert!(saved.reservation_id.is_none());
+    }
+
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    queue
+        .enqueue(vec![
+            tree.pi(&server.service, "another-team-job", 8),
+            tree.pi(&server.service, "another-personal-job", 7),
+        ])
+        .await
+        .unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until_checked(&server, async || {
+        released(&queue, "another-personal-job").await
+    })
+    .await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.refused_reservations, ["denied", "rate-limited"]);
+    assert_eq!(
+        state
+            .reserves
+            .iter()
+            .map(|(request, _)| request.identity.capture_id.as_str())
+            .collect::<Vec<_>>(),
+        ["healthy", "another-personal-job"]
+    );
+}
+
+#[tokio::test]
+async fn failed_reservation_checkpoint_preserves_the_request_without_dispatch() {
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let delivery = tree.pi(&server.service, "reserve-checkpoint", 1);
+    queue.enqueue(vec![delivery.clone()]).await.unwrap();
+    queue
+        .write(|transaction| {
+            transaction
+                .execute_batch(
+                    "CREATE TRIGGER reject_reservation_intent BEFORE UPDATE OF export_started
+                     ON sync_deliveries BEGIN SELECT RAISE(ABORT, 'synthetic interruption'); END;",
+                )
+                .map_err(QueueError::from)
+        })
+        .await
+        .unwrap();
+    let (_stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .unwrap()
+            .unwrap(),
+        Err(RuntimeError::Queue(QueueError::Unavailable))
+    ));
+    assert!(server.state.lock().unwrap().reserves.is_empty());
+    let record = tokio::fs::read(tree.spool().join("reserve-checkpoint/record.json"))
+        .await
+        .unwrap();
+    let saved: antiburn_cloud_capture::QueueEntry = serde_json::from_slice(&record).unwrap();
+    assert_eq!(
+        saved.reservation_request.as_ref().unwrap().identity,
+        delivery.identity
+    );
+
+    queue
+        .write(|transaction| {
+            transaction
+                .execute_batch("DROP TRIGGER reject_reservation_intent")
+                .map_err(QueueError::from)
+        })
+        .await
+        .unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until_checked(&server, async || {
+        released(&queue, "reserve-checkpoint").await
+    })
+    .await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.reserves.len(), 1);
+    assert_eq!(
+        Some(&state.reserves[0].0),
+        saved.reservation_request.as_ref()
+    );
+}
+
+#[tokio::test]
 async fn verified_receipt_survives_failed_sqlite_commit_and_source_removal() {
     let server = Loopback::start().await;
     let service = server.service.clone();

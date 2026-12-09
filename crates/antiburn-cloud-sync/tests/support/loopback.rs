@@ -40,6 +40,8 @@ pub struct State {
     pub peak_puts: usize,
     pub refuse_first_reservation: bool,
     pub lose_first_reservation: bool,
+    pub reservation_failures: BTreeMap<String, (&'static str, &'static str)>,
+    pub refused_reservations: Vec<String>,
     pub part_grant_requires_renewal: bool,
     pub defer_first_finalization: bool,
     pub renewals: usize,
@@ -229,6 +231,7 @@ async fn write_response(
     status: &str,
     body: &impl Serialize,
     attempt_expires_at: Option<&str>,
+    retry_after: Option<&str>,
 ) {
     let body = if status == "204 No Content" {
         Vec::new()
@@ -244,6 +247,9 @@ async fn write_response(
             headers,
             "Antiburn-Upload-Attempt: 00000000-0000-4000-8000-000000000042\r\nAntiburn-Upload-Expires-At: {expiry}\r\n"
         ).unwrap();
+    }
+    if let Some(delay) = retry_after {
+        write!(headers, "Retry-After: {delay}\r\n").unwrap();
     }
     headers.push_str("\r\n");
     if stream.write_all(headers.as_bytes()).await.is_ok() {
@@ -287,8 +293,24 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
             assert_eq!(digest, chunk.compressed_sha256);
             capture.parts.insert(key);
         }
-        write_response(&mut stream, "200 OK", &(), None).await;
+        write_response(&mut stream, "200 OK", &(), None, None).await;
     } else {
+        if request.method == "POST" && request.target == "/v1/captures" {
+            let reservation: ReservationRequest = serde_json::from_slice(&request.body).unwrap();
+            let id = reservation.identity.capture_id;
+            let refusal = {
+                let mut state = shared.lock().unwrap();
+                let refusal = state.reservation_failures.get(&id).copied();
+                if refusal.is_some() {
+                    state.refused_reservations.push(id);
+                }
+                refusal
+            };
+            if let Some((status, retry_after)) = refusal {
+                write_response(&mut stream, status, &(), None, Some(retry_after)).await;
+                return;
+            }
+        }
         let (response, release, expiry) = {
             let mut state = shared.lock().unwrap();
             let expiry = if request.target.ends_with("/part-urls")
@@ -309,7 +331,7 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
             release.acquire().await.unwrap().forget();
         }
         if let Some((status, body)) = response {
-            write_response(&mut stream, status, &body, expiry.as_deref()).await;
+            write_response(&mut stream, status, &body, expiry.as_deref(), None).await;
         }
     }
 }
