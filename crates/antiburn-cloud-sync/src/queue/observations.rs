@@ -492,9 +492,11 @@ fn select_delivery(
     if accepted {
         return Ok(0);
     }
-    let saved: Option<(String, String, bool)> = tx
+    let saved: Option<(String, String, bool, bool)> = tx
         .query_row(
-            "SELECT capture_id, state, export_started FROM sync_deliveries
+            "SELECT capture_id, state, export_started,
+                    json_extract(CAST(selection AS TEXT), '$.source_version') IS NOT ?7
+               FROM sync_deliveries
          WHERE issuer = ?1 AND resource = ?2 AND account_id = ?3 AND destination_id = ?4
            AND source_id = ?5 AND activity_key = ?6",
             params![
@@ -503,14 +505,20 @@ fn select_delivery(
                 workspace.owner.account_id,
                 workspace.id,
                 read.source_id,
-                activity.id
+                activity.id,
+                read.source_version,
             ],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
-    let capture_id = match &saved {
-        Some((capture_id, state, false)) if state == "selected" => capture_id.clone(),
+    let (selected_id, stale_id) = match &saved {
+        Some((capture_id, state, false, _)) if state == "selected" => (Some(capture_id), None),
+        Some((capture_id, state, false, true)) if state == "stale" => (None, Some(capture_id)),
         Some(_) => return Ok(0),
+        None => (None, None),
+    };
+    let capture_id = match selected_id {
+        Some(capture_id) => capture_id.clone(),
         None => tx.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?,
     };
     let delivery = Delivery {
@@ -550,7 +558,18 @@ fn select_delivery(
         ],
     )?;
     let selection = delivery.encode()?;
-    let inserted = if saved.is_none() {
+    let inserted = if let Some(stale_id) = stale_id {
+        tx.execute(
+            "DELETE FROM sync_delivery_policy WHERE capture_id = ?1",
+            [stale_id],
+        )?;
+        tx.execute(
+            "UPDATE sync_deliveries SET capture_id = ?2, activity_at_ms = ?3,
+                 selection = ?4, state = 'selected', ready_at_ms = 0, failures = 0
+             WHERE capture_id = ?1",
+            params![stale_id, capture_id, delivery.activity_at_ms, selection],
+        )?
+    } else if saved.is_none() {
         tx.execute(
             "INSERT INTO sync_deliveries (
                 capture_id, issuer, resource, account_id, destination_id, source_id,
@@ -570,9 +589,9 @@ fn select_delivery(
         )?
     } else {
         tx.execute(
-            "UPDATE sync_deliveries SET selection = ?2, ready_at_ms = 0
+            "UPDATE sync_deliveries SET selection = ?2, activity_at_ms = ?3, ready_at_ms = 0
              WHERE capture_id = ?1 AND selection != ?2",
-            params![capture_id, selection],
+            params![capture_id, selection, delivery.activity_at_ms],
         )?;
         0
     };

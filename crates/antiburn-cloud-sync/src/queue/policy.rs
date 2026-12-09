@@ -196,13 +196,11 @@ impl DispatchGuard {
         }
     }
 
-    /// Limit renewal and finalization replay for one fixed service attempt.
-    /// Count before sending so a lost reply or restart cannot reset the budget.
-    pub(crate) fn permit_recovery(
+    /// Limit renewal for one service attempt. The runtime owns finalization replay.
+    pub(crate) fn permit_renewal(
         &self,
         delivery: &Delivery,
         attempt: Option<&str>,
-        operation: &str,
     ) -> std::result::Result<(), TransportError> {
         let mut connection = open(&self.queue.path).map_err(|_| TransportError::Offline)?;
         let tx = connection
@@ -211,13 +209,11 @@ impl DispatchGuard {
         self.check_owner()?;
         let changed = tx.execute(
             "INSERT INTO sync_transfer_replays (capture_id, attempt, operation, sent, last_sent_at_ms)
-             VALUES (?1, ?2, ?3, 1, ?4)
+             VALUES (?1, ?2, 'renew', 1, ?3)
              ON CONFLICT (capture_id, attempt, operation) DO UPDATE
              SET sent = sent + 1, last_sent_at_ms = excluded.last_sent_at_ms
-             WHERE sent < 8 AND (
-                 operation != 'finalize' OR last_sent_at_ms + (2000 << (sent - 1)) <= ?4
-             )",
-            params![delivery.identity.capture_id, attempt.unwrap_or("legacy"), operation, super::now_ms()],
+             WHERE sent < 8",
+            params![delivery.identity.capture_id, attempt.unwrap_or("legacy"), super::now_ms()],
         ).map_err(|_| TransportError::Offline)?;
         if changed == 0 {
             return Err(TransportError::Backpressure);

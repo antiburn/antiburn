@@ -345,18 +345,12 @@ impl HttpTransport {
         self.dispatch.check(&self.delivery)?;
         let RequestAuthorization { bearer, fence } = self.authorize(operation)?;
         request = request.bearer_auth(bearer);
-        let recovery = match route {
-            Route::Renew => Some("renew"),
-            Route::Finalize => Some("finalize"),
-            _ => None,
-        };
-        if let Some(recovery) = recovery {
-            self.dispatch.permit_recovery(
+        if matches!(route, Route::Renew) {
+            self.dispatch.permit_renewal(
                 &self.delivery,
                 self.known_attempt
                     .as_ref()
                     .map(|attempt| attempt.id.as_str()),
-                recovery,
             )?;
         }
         let response = self.send(request, fence.as_ref(), check_spool)?;
@@ -833,7 +827,10 @@ impl Transport for HttpTransport {
     }
 }
 
-fn read_part_body(body: &mut dyn Read, chunk: &Chunk) -> Result<io::Cursor<Vec<u8>>, TransportError> {
+fn read_part_body(
+    body: &mut dyn Read,
+    chunk: &Chunk,
+) -> Result<io::Cursor<Vec<u8>>, TransportError> {
     if chunk.compressed_bytes > signed::MAX_PART_BYTES {
         return Err(TransportError::Rejected);
     }
