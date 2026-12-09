@@ -87,14 +87,16 @@ readers.
 Cloud folder counts read local index evidence for native Claude, Codex, and Pi
 transcripts and native OpenCode databases. An owned event or OpenCode's own
 session update field must place the session in the last 30 days.
-Filesystem modification times and child activity do not date a session for
-this count. Claude, Pi, and OpenCode contribute recorded working folders. Codex 0.160.1
+Pi `bashExecution` messages count as activity. Filesystem modification times
+and child activity do not date a session for this count. Claude, Pi, and
+OpenCode contribute recorded working folders. Codex 0.160.1
 paginated root rollouts also contribute paths from completed `FileChange`
 items with a matching thread and turn. A relative edit needs the turn's
 recorded working directory. A confirmed move can contribute two folders.
 Unsupported sources and incomplete reads can leave the index with a positive
-lower bound. This evidence does not change Burn Check coverage or Cloud
-upload eligibility.
+lower bound. Counts are unavailable if an index snapshot exceeds 8,192
+sessions or 16 MiB of directory data. This evidence does not change Burn Check
+coverage or Cloud upload eligibility.
 
 A transcript's project path is metadata, not authorization to read the project.
 Usable sessions can enter the index while repository enrichment is deferred,

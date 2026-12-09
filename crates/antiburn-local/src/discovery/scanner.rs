@@ -1435,7 +1435,7 @@ pub fn max_activity_event_epoch(content: &str, agent: AgentKind) -> Option<i64> 
                     value
                         .pointer("/message/role")
                         .and_then(serde_json::Value::as_str),
-                    Some("user" | "assistant" | "toolResult")
+                    Some("user" | "assistant" | "toolResult" | "bashExecution")
                 )
         }
         _ => false,
@@ -1549,6 +1549,24 @@ mod tests {
             .unix_timestamp();
         assert_eq!(
             max_activity_event_epoch(content, AgentKind::Codex),
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn max_activity_event_epoch_includes_pi_shell_messages() {
+        let content = concat!(
+            r#"{"type":"message","timestamp":"2026-06-26T21:20:00Z","message":{"role":"user"}}"#,
+            "\n",
+            r#"{"type":"message","timestamp":"2026-06-26T21:30:15Z","message":{"role":"bashExecution"}}"#,
+            "\n",
+            r#"{"type":"custom","timestamp":"2026-08-19T17:07:32Z"}"#,
+        );
+        let expected = OffsetDateTime::parse("2026-06-26T21:30:15Z", &Rfc3339)
+            .unwrap()
+            .unix_timestamp();
+        assert_eq!(
+            max_activity_event_epoch(content, AgentKind::Pi),
             Some(expected)
         );
     }
