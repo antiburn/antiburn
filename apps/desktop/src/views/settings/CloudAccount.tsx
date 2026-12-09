@@ -1,6 +1,6 @@
 import { ArrowUpRight, CircleAlert, Folder, LoaderCircle } from "lucide-react"
 import { useId, useState, type ReactNode } from "react"
-import { createPortal, flushSync } from "react-dom"
+import { flushSync } from "react-dom"
 import {
   type CloudSession,
   canBackfillUploads,
@@ -52,11 +52,14 @@ import {
   uploadPolicy,
 } from "../../onboarding/cloudSessionState"
 import { Skeleton } from "../../components/ui/Skeleton"
-import { Card } from "../../components/ui/Card"
-import { SectionGroup } from "../../components/ui/SectionGroup"
+import {
+  CloudFolderSyncHost,
+  type FolderSyncSettingsControls,
+} from "../../onboarding/CloudFolderSyncHost"
+import { cloudFolderSyncBinding } from "../../lib/cloudFolderSync"
 import { CloudAccountAvatar } from "../../components/CloudAccountAvatar"
 import { ToggleSwitch } from "../../components/ui/ToggleSwitch"
-import { SettingsRow } from "./SettingsSearchRows"
+import { SettingsRow, SettingsToggleRow } from "./SettingsSearchRows"
 import { writeClipboardText } from "../../lib/clipboard"
 import { personalCloudDestination } from "../../lib/cloudDestination"
 import {
@@ -368,6 +371,18 @@ function CloudDashboardShortcut({ open }: { open: () => Promise<void> }) {
   )
 }
 
+function CloudFolderPauseControl({ snapshot, saving, pause }: FolderSyncSettingsControls) {
+  return snapshot.hasApprovals ? (
+    <SettingsToggleRow
+      searchId="cloudUpload"
+      checked={snapshot.deviceUploadEnabled}
+      aria-busy={saving || undefined}
+      disabled={saving || (!snapshot.deviceUploadEnabled && snapshot.availability !== "ready")}
+      onChange={(enabled) => pause(!enabled)}
+    />
+  ) : null
+}
+
 /** Keep sign-out available when folder setup fails. */
 export function CloudAccount({
   session,
@@ -376,7 +391,6 @@ export function CloudAccount({
   folderRowId,
   uploadSwitchRowId,
   unifiedFolders = false,
-  workspaceProgressTarget,
 }: {
   session: CloudSession
   value: CloudViewSnapshot
@@ -385,13 +399,14 @@ export function CloudAccount({
   /** Lets the upload control guide the user to folder setup. */
   folderRowId?: string
   unifiedFolders?: boolean
-  /** Place workspace details after the unified folder controls. Null means the target is not mounted. */
-  workspaceProgressTarget?: HTMLElement | null | undefined
   /** The row ID when the caller renders an upload switch. */
   uploadSwitchRowId?: string | undefined
 }) {
   const [retryingSignInRead, setRetryingSignInRead] = useState(false)
   const [refreshingWorkspaces, setRefreshingWorkspaces] = useState(false)
+  const exactFolderSync = value.cloud.folderSyncVersion === 1
+  const folderSyncBinding = cloudFolderSyncBinding(value.cloud)
+  const folderSyncPort = session.folderSyncPort
   const accessUpdateWaiting = value.cloud.accessUpdate === "waiting"
   const waitingForBrowser = value.cloud.status === "opening" || value.cloud.status === "waiting"
   const checkingSignIn = value.cloud.status === "returned"
@@ -407,11 +422,12 @@ export function CloudAccount({
     value.cloud.status === "signed_in" && !value.projects?.error
       ? value.projects?.workspaces?.length
       : undefined
-  const canRefreshWorkspaces =
+  const verifiedAccount =
     value.cloud.status === "signed_in" &&
     !!value.cloud.identity &&
     personalCloudDestination(value.cloud.destination ?? null)
-  const showDashboard = canRefreshWorkspaces && value.cloud.dashboardAvailable
+  const canRefreshWorkspaces = verifiedAccount && !exactFolderSync
+  const showDashboard = verifiedAccount && value.cloud.dashboardAvailable
   const accountMessage = readFailed
     ? "Could not check Cloud sign-in."
     : (value.error ??
@@ -432,6 +448,7 @@ export function CloudAccount({
       </>
     )
   const loadingSyncStatus =
+    !exactFolderSync &&
     value.cloud.status === "signed_in" &&
     personalCloudDestination(value.cloud.destination ?? null) &&
     !value.ongoing &&
@@ -461,38 +478,39 @@ export function CloudAccount({
                     ? "Not signed in"
                     : "Antiburn Cloud is coming soon"}
           </p>
-          {value.cloud.identity && (workspaceCount !== undefined || canRefreshWorkspaces) && (
-            <div className="mt-1 flex flex-wrap items-center gap-x-3 type-footnote text-label-secondary">
-              {workspaceCount !== undefined && (
-                <p aria-live="polite">
-                  {workspaceCount} {workspaceCount === 1 ? "workspace" : "workspaces"}
-                </p>
-              )}
-              {canRefreshWorkspaces && (
-                <button
-                  type="button"
-                  className="rounded-control border-0 bg-transparent p-0 underline underline-offset-2 hover:text-label aria-disabled:opacity-50"
-                  aria-disabled={refreshingWorkspaces || undefined}
-                  aria-busy={refreshingWorkspaces || undefined}
-                  onClick={() => {
-                    if (refreshingWorkspaces) return
-                    setRefreshingWorkspaces(true)
-                    void session
-                      .retryFolderScope()
-                      .finally(() => setRefreshingWorkspaces(false))
-                  }}
-                >
-                  Refresh workspaces
-                </button>
-              )}
-              {showDashboard && (
-                <CloudDashboardShortcut
-                  key={value.cloud.identity.id}
-                  open={session.openDashboard}
-                />
-              )}
-            </div>
-          )}
+          {value.cloud.identity &&
+            (workspaceCount !== undefined || canRefreshWorkspaces || showDashboard) && (
+              <div className="mt-1 flex flex-wrap items-center gap-x-3 type-footnote text-label-secondary">
+                {workspaceCount !== undefined && (
+                  <p aria-live="polite">
+                    {workspaceCount} {workspaceCount === 1 ? "workspace" : "workspaces"}
+                  </p>
+                )}
+                {canRefreshWorkspaces && (
+                  <button
+                    type="button"
+                    className="rounded-control border-0 bg-transparent p-0 underline underline-offset-2 hover:text-label aria-disabled:opacity-50"
+                    aria-disabled={refreshingWorkspaces || undefined}
+                    aria-busy={refreshingWorkspaces || undefined}
+                    onClick={() => {
+                      if (refreshingWorkspaces) return
+                      setRefreshingWorkspaces(true)
+                      void session
+                        .retryFolderScope()
+                        .finally(() => setRefreshingWorkspaces(false))
+                    }}
+                  >
+                    Refresh workspaces
+                  </button>
+                )}
+                {showDashboard && (
+                  <CloudDashboardShortcut
+                    key={value.cloud.identity.id}
+                    open={session.openDashboard}
+                  />
+                )}
+              </div>
+            )}
           {accountMessage && (
             <p
               className={`type-footnote ${value.error ? "text-system-red-text" : "text-label-secondary"}`}
@@ -558,10 +576,40 @@ export function CloudAccount({
           cancel={session.cancel}
         />
       )}
-      {!loadingSyncStatus && children && (
+      {!exactFolderSync && !loadingSyncStatus && children && (
         <div className="border-t border-separator">{children}</div>
       )}
-      {loadingSyncStatus ? (
+      {exactFolderSync ? (
+        folderSyncBinding && folderSyncPort ? (
+          <CloudFolderSyncHost
+            key={JSON.stringify(folderSyncBinding)}
+            port={folderSyncPort}
+            binding={folderSyncBinding}
+            wrapEditor={(editor, loading) => (
+              <SettingsRow
+                searchId="cloudFolders"
+                id={folderRowId}
+                aria-busy={loading}
+                className="border-t border-separator"
+              >
+                {editor}
+              </SettingsRow>
+            )}
+            settingsControls={CloudFolderPauseControl}
+          />
+        ) : (
+          <SettingsRow
+            searchId="cloudFolders"
+            id={folderRowId}
+            className="border-t border-separator"
+            description={
+              value.cloud.status === "signed_in"
+                ? "Cloud folder setup is unavailable."
+                : "Sign in to manage Cloud folders."
+            }
+          />
+        )
+      ) : loadingSyncStatus ? (
         <>
           <CloudSettingsLoading
             account={false}
@@ -577,7 +625,6 @@ export function CloudAccount({
           folderRowId={folderRowId}
           uploadSwitchRowId={uploadSwitchRowId}
           unifiedFolders={unifiedFolders}
-          workspaceProgressTarget={workspaceProgressTarget}
         />
       )}
     </>
@@ -593,14 +640,12 @@ function CloudProjectsAccount({
   folderRowId,
   uploadSwitchRowId,
   unifiedFolders = false,
-  workspaceProgressTarget,
 }: {
   session: CloudSession
   value: CloudViewSnapshot
   folderRowId?: string | undefined
   uploadSwitchRowId?: string | undefined
   unifiedFolders?: boolean
-  workspaceProgressTarget?: HTMLElement | null | undefined
 }) {
   const fallbackFolderRowId = useId()
   const uploadActionWarningId = useId()
@@ -1242,32 +1287,23 @@ function CloudProjectsAccount({
     }
     session.clearUploadActionError(value.uploadActionError)
   }
-  const workspaceProgress = showWorkspaceProgress
-    ? scanPolicies.flatMap((policy) => {
-        const id = policy.destinationId
-        const scan = destinationScan(policy)
-        if (!scan || (!scan.active && (syncPending || syncActivityReported(policy)))) return []
-        return [
-          <CloudWorkspaceProgress
-            key={id}
-            workspace={id === personalId ? "Personal" : teamName(id, policy)}
-            scan={scan.label}
-            progress={scan.progress}
-          />,
-        ]
-      })
-    : []
-  const progressDetails =
-    workspaceProgressTarget === undefined
-      ? workspaceProgress
-      : workspaceProgressTarget && workspaceProgress.length > 0
-        ? createPortal(
-            <SectionGroup title="Cloud upload progress">
-              <Card divided={false}>{workspaceProgress}</Card>
-            </SectionGroup>,
-            workspaceProgressTarget,
-          )
-        : null
+  const workspaceProgress =
+    !unifiedFolders && showWorkspaceProgress
+      ? scanPolicies.flatMap((policy) => {
+          const id = policy.destinationId
+          const scan = destinationScan(policy)
+          if (!scan || (!scan.active && (syncPending || syncActivityReported(policy))))
+            return []
+          return [
+            <CloudWorkspaceProgress
+              key={id}
+              workspace={id === personalId ? "Personal" : teamName(id, policy)}
+              scan={scan.label}
+              progress={scan.progress}
+            />,
+          ]
+        })
+      : []
   return (
     <>
       {!unifiedFolders && (
@@ -1776,7 +1812,7 @@ function CloudProjectsAccount({
           </button>
         )}
       </footer>
-      {progressDetails}
+      {workspaceProgress}
     </>
   )
 }

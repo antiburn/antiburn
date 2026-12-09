@@ -205,6 +205,25 @@ export class CloudSession {
   }
   /** Return the stable snapshot expected by useSyncExternalStore. */
   getSnapshot = () => this.snapshot
+
+  /** Expose the exact folder commands only after desktop migration and cutover. */
+  get folderSyncPort() {
+    return this.snapshot.cloud.folderSyncVersion === 1 ? this.port.folderSync : undefined
+  }
+
+  /** Move the current account to completion only after the exact save succeeds. */
+  completeFolderSync = (grantId: string) => {
+    const { cloud, screen } = this.snapshot
+    if (
+      this.active &&
+      screen === "folders" &&
+      cloud.status === "signed_in" &&
+      cloud.grantId === grantId
+    ) {
+      this.projectSyncState = "started"
+      this.publish({ screen: "complete", error: null })
+    }
+  }
   /** Fence device upload controls when the account or grant authority changes. */
   deviceUploadAuthority = () => this.folderMoveScope.authority
   /** Observe snapshots without starting reads. The host owns the active subscription. */
@@ -297,6 +316,7 @@ export class CloudSession {
       void this.recheckCompletionTools()
       return
     }
+    if (this.snapshot.cloud.folderSyncVersion === 1) return
     const { projects } = this.snapshot
     if (this.folderGrantsChanged) {
       this.folderGrantsChanged = false
@@ -398,6 +418,15 @@ export class CloudSession {
       else if (patch.screen === "folders")
         patch.screen = value.status === "signed_in" ? "identity" : "handoff"
     }
+    if (
+      value.folderSyncVersion === 1 &&
+      this.snapshot.screen === "folders" &&
+      patch.screen === "complete" &&
+      previous.identity?.id === accountId &&
+      previous.grantId === value.grantId &&
+      this.projectSyncState !== "started"
+    )
+      patch.screen = "folders"
     if (sourcesChanged) patch.projects = null
     else if (!resetProjects && setupFailed && this.snapshot.projects)
       patch.projects = {
@@ -630,6 +659,7 @@ export class CloudSession {
   }
   /** Accept only the observed account's policy. No status event grants new consent. */
   private receiveOngoing(status: CloudOngoingStatus, includeTeams = false) {
+    if (this.snapshot.cloud.folderSyncVersion === 1) return
     const destination = ongoingDestination(this.snapshot.cloud, status)
     const device =
       status.deviceUploadEnabled === undefined
@@ -710,7 +740,9 @@ export class CloudSession {
   }
   /** Read folder evidence without saving draft choices. */
   loadProjects = (more = false, retryInBackground = true) =>
-    this.projectReader.load(more, retryInBackground)
+    this.snapshot.cloud.folderSyncVersion === 1
+      ? Promise.resolve()
+      : this.projectReader.load(more, retryInBackground)
   /** Check folder access without blocking the rest of the account pane. */
   retryFolderScope = () => this.projectReader.retryScope()
   /** Expose per-location permission actions only when the desktop adapter supports them. */

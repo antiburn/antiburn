@@ -161,9 +161,7 @@ export function SessionsStepSettings({
   const cloudUnavailable = !cloud.cloud.authEnabled || !cloud.cloud.captureEnabled
   const cloudFolderRowId = useId()
   const uploadRowId = useId()
-  const [workspaceProgressTarget, setWorkspaceProgressTarget] = useState<HTMLDivElement | null>(
-    null,
-  )
+  const exactFolderSync = cloud.cloud.folderSyncVersion === 1
   const canSetUpCloud =
     cloud.cloud.status === "signed_in" && cloud.cloud.destination?.kind === "personal"
   const hasSavedFolders = [cloud.ongoing, ...Object.values(cloud.teamStatuses ?? {})].some(
@@ -233,7 +231,6 @@ export function SessionsStepSettings({
               value={cloud}
               folderRowId={cloudFolderRowId}
               unifiedFolders
-              workspaceProgressTarget={workspaceProgressTarget}
               uploadSwitchRowId={showUploadSwitch ? uploadRowId : undefined}
             >
               {showUploadSwitch ? (
@@ -291,7 +288,7 @@ export function SessionsStepSettings({
         </SectionGroup>
       ) : null}
 
-      {info?.cloudEnabled && (
+      {info?.cloudEnabled && !exactFolderSync && (
         <SessionFoldersSection
           id={cloudFolderRowId}
           local={local}
@@ -299,8 +296,6 @@ export function SessionsStepSettings({
           value={cloud}
         />
       )}
-
-      {info?.cloudEnabled && <div ref={setWorkspaceProgressTarget} className="empty:hidden" />}
 
       <MonitoringSection settings={settings} update={update} />
       <RecentDaysSection settings={settings} update={update} />

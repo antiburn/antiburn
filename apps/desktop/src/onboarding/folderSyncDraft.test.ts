@@ -10,6 +10,7 @@ import {
   getFolderSyncRows,
   getFolderSyncSuggestions,
   getFolderSyncWorkspace,
+  getReviewedFolderAssignments,
   isFolderAncestor,
   removeFolderFromDraft,
   restoreFolderInDraft,
@@ -63,6 +64,33 @@ it("uses exact catalog ancestry and prevents duplicates under collapsed and bloc
   draft = addFolderToDraft(inputs, draft, "protected-child")
   expect(ids(draft.roots)).toEqual(["projects", "protected-parent"])
   expect(getFolderSyncRows(inputs, draft).at(-1)?.children).toEqual([])
+})
+
+it("keeps new descendants outside a reviewed branch until explicitly added", () => {
+  const { inputs } = createFolderSyncFixture("empty")
+  const seed = { roots: [], reviewedIds: [] }
+  const draft = addFolderToDraft(inputs, createFolderSyncDraft(inputs, seed), "projects")
+  const latest = {
+    ...inputs,
+    folders: [
+      ...inputs.folders,
+      {
+        id: "new-child",
+        parentId: "projects",
+        name: "New child",
+        displayPath: "~/Projects/New child",
+        kind: "folder" as const,
+        access: "ready" as const,
+      },
+    ],
+    suggestionIds: ["new-child"],
+  }
+  expect(ids(getReviewedFolderAssignments(latest, draft))).not.toContain("new-child")
+  expect(getFolderSyncSuggestions(latest, draft).map(({ id }) => id)).toEqual(["new-child"])
+  const added = addFolderToDraft(latest, draft, "new-child", teamWorkspaceId)
+  expect(
+    getFolderSyncReady(latest, added).filter(({ folderId }) => folderId === "new-child"),
+  ).toEqual([{ folderId: "new-child", workspaceId: teamWorkspaceId, assignment: "explicit" }])
 })
 
 describe("workspace inheritance", () => {

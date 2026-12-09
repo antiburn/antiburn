@@ -13,6 +13,7 @@ import {
 import { listen } from "./tauriEvents"
 import type { LocalToolsStatus } from "./ipcPayloads"
 import { desktopLocalTools } from "./localToolsIpc"
+import type { CloudFolderSyncPort } from "./cloudFolderSync"
 
 /** Closed desktop auth states. A signed-in account still needs content consent. */
 export type CloudStatus =
@@ -502,6 +503,8 @@ export interface CloudSnapshot {
   grantId?: string | null
   syncEnabled: boolean
   captureEnabled?: boolean
+  /** Set only after migration and exact folder routing are active. */
+  folderSyncVersion?: 1
   status: CloudStatus
   identity: { id: string; login: string; avatarUrl?: string | null } | null
   expiresAt?: number | null
@@ -522,6 +525,8 @@ export type SyncResult = { status: "unavailable" | "idle" | "starting" | "ambigu
  * Saved requests survive observer teardown and account cleanup.
  */
 export interface CloudPort {
+  /** Available to the renderer only with the matching desktop capability. */
+  folderSync?: CloudFolderSyncPort
   /** Current desktop home for display only. Missing proof keeps raw paths visible. */
   displayHome?(): Promise<string | null>
   /** Open the configured dashboard root without sending device proof. */
@@ -592,6 +597,21 @@ async function cloudCommand(command: string, args?: Record<string, unknown>) {
 }
 /** Invoke Cloud commands only when Rust AppInfo confirms the non-default feature. */
 export const desktopCloudPort: CloudPort = {
+  folderSync: {
+    read: (binding, refresh = false) =>
+      cloudOngoingCommand("cloud_folder_sync_read", { binding, refresh }),
+    watch: async (onChange) =>
+      (await cloudBuildEnabled()) ? listen("cloud:folder-sync-changed", onChange) : () => {},
+    inspect: (binding, path) =>
+      cloudOngoingCommand("cloud_folder_sync_inspect", { binding, path }),
+    requestAccess: (binding, folderId) =>
+      cloudOngoingCommand("cloud_folder_sync_request_access", { binding, folderId }),
+    save: (binding, confirmation) =>
+      cloudOngoingCommand("cloud_folder_sync_save", { binding, confirmation }),
+    setPaused: (binding, paused) =>
+      cloudOngoingCommand("cloud_folder_sync_set_paused", { binding, paused }),
+    syncNow: (binding) => cloudOngoingCommand("cloud_folder_sync_now", { binding }),
+  },
   displayHome: async () => {
     if (!hasShell()) return null
     const info = await appInfo()

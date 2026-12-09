@@ -11,6 +11,7 @@ import { ArrowUp, ArrowUpRight, Check, LoaderCircle, Plus } from "lucide-react"
 import appIcon from "../assets/app-icon.png"
 import { CloudAccountAvatar } from "../components/CloudAccountAvatar"
 import { cloudFolderLocalOnlyReason, type CloudPort } from "../lib/cloud"
+import { cloudFolderSyncBinding } from "../lib/cloudFolderSync"
 import { noteCloudAction } from "../lib/onboardingAnalytics"
 import {
   CloudSession,
@@ -22,6 +23,8 @@ import {
 } from "./CloudSession"
 import { CloudProjectFolders, teamUploadPrivacyNotice } from "./CloudOnboardingFolders"
 import { CloudFolderAccess } from "./CloudFolderAccess"
+import { CloudFolderSyncHost } from "./CloudFolderSyncHost"
+import { DeviceAccessUpdate } from "./DeviceAccessUpdate"
 import { CloudOnboardingLocalTools } from "./CloudOnboardingLocalTools"
 import { changeFolderWithFocus } from "./cloudFolderFocus"
 import { cloudCaptureUnsupported, cloudDiscoveryRetryMessage } from "./cloudProjectScope"
@@ -113,6 +116,10 @@ export function CloudOnboarding({
     session.getSnapshot,
     session.getSnapshot,
   )
+  const exactFolderSync = value.cloud.folderSyncVersion === 1
+  const folderSyncBinding = cloudFolderSyncBinding(value.cloud)
+  const folderSyncPort = session.folderSyncPort
+  const showExactFolders = exactFolderSync && value.screen === "folders"
   const personalSyncReady =
     value.cloud.destination?.kind === "personal" &&
     value.ongoing?.storageKnown &&
@@ -564,7 +571,7 @@ export function CloudOnboarding({
       setSavingFolderEdits(false)
     }
   }
-  return (
+  const accountAndLegacySetup = (
     <main
       ref={() => session.setVisible(visible)}
       data-paused={!visible || !documentVisible}
@@ -859,10 +866,14 @@ export function CloudOnboarding({
           </section>
           <section className="onboarding-copy cloud-ready-copy">
             <h1 className="type-onboarding-title" tabIndex={-1} ref={focusHeading}>
-              {syncReady ? "Syncing your sessions" : "Continue using Antiburn locally"}
+              {exactFolderSync
+                ? "Your folder choices are saved"
+                : syncReady
+                  ? "Syncing your sessions"
+                  : "Continue using Antiburn locally"}
             </h1>
             <p className="type-onboarding-body">
-              {personalSyncReady
+              {exactFolderSync || personalSyncReady
                 ? "Your folder choices are saved. Sessions will sync in the background."
                 : "Manage uploads in Settings. You can pause uploads and review saved work there."}
             </p>
@@ -880,32 +891,34 @@ export function CloudOnboarding({
               aria-label="Setup status"
               aria-live="polite"
             >
-              <div>
-                <span
-                  className={`cloud-sync-dot${syncing ? " is-syncing" : ""}${!syncReady ? " is-inactive" : ""}`}
-                  aria-hidden
-                />
-                <strong
-                  className={
-                    syncFailed ? "type-headline text-system-red-text" : "type-headline"
-                  }
-                >
-                  {ongoing && cloudUploadStatusUnknown(ongoing)
-                    ? cloudOngoingStatusMessage(ongoing)
-                    : value.sync.status === "starting"
-                      ? "Starting background sync"
-                      : value.sync.status === "ambiguous"
-                        ? "Sync not confirmed"
-                        : personalSyncReady
-                          ? "Syncing to Personal"
-                          : ongoing
-                            ? cloudOngoingStatusMessage(ongoing)
-                            : "Sync not confirmed"}
-                </strong>
-                <span className="type-callout text-onboarding-muted">
-                  Manage uploads in Settings
-                </span>
-              </div>
+              {!exactFolderSync && (
+                <div>
+                  <span
+                    className={`cloud-sync-dot${syncing ? " is-syncing" : ""}${!syncReady ? " is-inactive" : ""}`}
+                    aria-hidden
+                  />
+                  <strong
+                    className={
+                      syncFailed ? "type-headline text-system-red-text" : "type-headline"
+                    }
+                  >
+                    {ongoing && cloudUploadStatusUnknown(ongoing)
+                      ? cloudOngoingStatusMessage(ongoing)
+                      : value.sync.status === "starting"
+                        ? "Starting background sync"
+                        : value.sync.status === "ambiguous"
+                          ? "Sync not confirmed"
+                          : personalSyncReady
+                            ? "Syncing to Personal"
+                            : ongoing
+                              ? cloudOngoingStatusMessage(ongoing)
+                              : "Sync not confirmed"}
+                  </strong>
+                  <span className="type-callout text-onboarding-muted">
+                    Manage uploads in Settings
+                  </span>
+                </div>
+              )}
               <CloudOnboardingLocalTools
                 status={value.localTools}
                 onOpenSettings={onOpenSettings}
@@ -1050,6 +1063,48 @@ export function CloudOnboarding({
         </div>
       </footer>
     </main>
+  )
+  return (
+    <>
+      {folderSyncPort && folderSyncBinding && (
+        <CloudFolderSyncHost
+          key={JSON.stringify(folderSyncBinding)}
+          port={folderSyncPort}
+          binding={folderSyncBinding}
+          active={visible && showExactFolders}
+          onBack={() => void back()}
+          onContinueLocally={() => void finish()}
+          onStarted={() => session.completeFolderSync(folderSyncBinding.grantId)}
+          deviceAccess={
+            <DeviceAccessUpdate
+              value={value.cloud}
+              busy={value.busy}
+              update={session.begin}
+              cancel={session.cancel}
+            />
+          }
+        />
+      )}
+      {showExactFolders ? (
+        <div
+          hidden={!!(folderSyncPort && folderSyncBinding)}
+          ref={() => session.setVisible(visible)}
+          className="folder-sync-body"
+        >
+          <p role="status">Cloud folder setup is unavailable.</p>
+          <div className="flex gap-2">
+            <button className="onboarding-secondary" onClick={() => void back()}>
+              Back
+            </button>
+            <button className="onboarding-secondary" onClick={() => void finish()}>
+              Continue locally
+            </button>
+          </div>
+        </div>
+      ) : (
+        accountAndLegacySetup
+      )}
+    </>
   )
 }
 function subscribeVisibility(listener: () => void) {
