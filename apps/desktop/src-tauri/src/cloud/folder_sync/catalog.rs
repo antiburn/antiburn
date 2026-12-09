@@ -176,6 +176,9 @@ pub(super) struct FolderRow {
     /// Another catalog row represents this checkout in automatic lists.
     #[serde(skip_serializing_if = "Option::is_none")]
     primary_checkout_id: Option<String>,
+    /// Both checkout rows have the same verified fetch origin.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    same_origin_as_primary: Option<bool>,
     name: String,
     display_path: String,
     kind: &'static str,
@@ -664,6 +667,9 @@ impl Catalog {
                     primary_checkout_id: checkout
                         .and_then(|checkout| checkout.primary_id.as_ref())
                         .map(|id| id.as_str().into()),
+                    same_origin_as_primary: checkout
+                        .filter(|checkout| checkout.same_origin_as_primary)
+                        .map(|_| true),
                     name: path_name(&folder.path),
                     display_path: display_path(&folder.path, home),
                     kind: if folder.has_git_marker || checkout.is_some() {

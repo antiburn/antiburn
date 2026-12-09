@@ -452,6 +452,7 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
           id: "hotfix",
           parentId: "client",
           primaryCheckoutId: "brand",
+          sameOriginAsPrimary: true,
           name: "Brand hotfix",
           displayPath: "~/Projects/Client projects/Brand hotfix checkout with a long path",
           kind: "repository",

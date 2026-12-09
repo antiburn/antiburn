@@ -51,7 +51,7 @@ struct CommonDirectory {
 
 struct Checkout {
     common: CommonDirectory,
-    repository_name: Option<OsString>,
+    repository: Option<(RepositoryOrigin, OsString)>,
     identity: DirectoryIdentity,
 }
 
@@ -69,6 +69,7 @@ pub(in crate::cloud) struct CheckoutCandidate {
 #[derive(PartialEq, Eq)]
 pub(in crate::cloud) struct CheckoutDisplay {
     pub(in crate::cloud) primary_id: Option<FolderId>,
+    pub(in crate::cloud) same_origin_as_primary: bool,
     pub(in crate::cloud) count: Option<u32>,
 }
 
@@ -114,33 +115,42 @@ pub(super) fn display(
             verify_checkout(policy, &candidate.path, &candidate.directory_id)
             && Instant::now() < deadline
         {
-            let name_matches = checkout
-                .repository_name
-                .as_deref()
-                .is_some_and(|name| Some(name) == candidate.path.file_name());
+            let (origin, name_matches) =
+                checkout.repository.map_or((None, false), |(origin, name)| {
+                    (
+                        Some(origin),
+                        Some(name.as_os_str()) == candidate.path.file_name(),
+                    )
+                });
             // An epoch timestamp does not establish a usable checkout age.
             let birthdate =
                 (!checkout.identity.created.is_zero()).then_some(checkout.identity.created);
             groups.entry(checkout.common).or_default().push((
-                !name_matches,
-                birthdate.is_none(),
-                birthdate,
-                candidate.path,
-                candidate.editor_id,
+                (
+                    !name_matches,
+                    birthdate.is_none(),
+                    birthdate,
+                    candidate.path,
+                    candidate.editor_id,
+                ),
+                origin,
             ));
         }
     }
     let mut display = BTreeMap::new();
     for (common, mut members) in groups {
-        members.sort_unstable();
-        let mut members = members.into_iter().map(|(_, _, _, _, id)| id);
-        let primary = members.next().expect("each group has a checkout");
+        members.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        let mut members = members
+            .into_iter()
+            .map(|((_, _, _, _, id), origin)| (id, origin));
+        let (primary, primary_origin) = members.next().expect("each group has a checkout");
         let count = count_registrations(policy, &common, deadline, MAX_REGISTRATIONS).ok();
-        for secondary in members {
+        for (secondary, origin) in members {
             display.insert(
                 secondary,
                 CheckoutDisplay {
                     primary_id: Some(primary.clone()),
+                    same_origin_as_primary: origin.is_some() && origin == primary_origin,
                     count,
                 },
             );
@@ -149,6 +159,7 @@ pub(super) fn display(
             primary,
             CheckoutDisplay {
                 primary_id: None,
+                same_origin_as_primary: false,
                 count,
             },
         );
@@ -190,12 +201,12 @@ fn verify_checkout(
     {
         return Err(CheckoutError::Unavailable);
     }
-    let repository_name = config
+    let repository = config
         .as_deref()
-        .and_then(|config| fetch_repository_name(config, worktree_config.as_deref()));
+        .and_then(|config| fetch_repository(config, worktree_config.as_deref()));
     Ok(Some(Checkout {
         common,
-        repository_name,
+        repository,
         identity,
     }))
 }
@@ -215,24 +226,27 @@ fn verify_config(
     Ok(bytes)
 }
 
-/// Read the name from one unambiguous fetch URL in local config. This accepts
-/// plain URLs in the section Git writes. Rank by age without a proved name.
-fn fetch_repository_name(config: &[u8], worktree_config: Option<&[u8]>) -> Option<OsString> {
+/// Read one supported fetch origin and its name for display. A worktree
+/// config that can change the URL leaves both unknown.
+fn fetch_repository(
+    config: &[u8],
+    worktree_config: Option<&[u8]>,
+) -> Option<(RepositoryOrigin, OsString)> {
     if let Some(worktree_config) = worktree_config
-        && fetch_url(worktree_config)?.is_some()
+        && fetch_url(worktree_config, true)?.is_some()
     {
         return None;
     }
-    let url = fetch_url(config)??;
+    let url = fetch_url(config, false)??;
     let mut value = url.as_bytes().to_vec();
     value.push(0);
-    RepositoryOrigin::from_fetch_urls(&value)?;
+    let origin = RepositoryOrigin::from_fetch_urls(&value)?;
     let name = url.rsplit(['/', ':']).next()?;
-    Some(name.strip_suffix(".git").unwrap_or(name).into())
+    Some((origin, name.strip_suffix(".git").unwrap_or(name).into()))
 }
 
 /// Distinguish a missing URL from a section or value we cannot classify.
-fn fetch_url(bytes: &[u8]) -> Option<Option<&str>> {
+fn fetch_url(bytes: &[u8], worktree_config: bool) -> Option<Option<&str>> {
     let mut origin = false;
     let mut url = None;
     for line in std::str::from_utf8(bytes)
@@ -242,6 +256,14 @@ fn fetch_url(bytes: &[u8]) -> Option<Option<&str>> {
     {
         let line = line.trim();
         if let Some(header) = line.strip_prefix('[') {
+            if worktree_config
+                && header
+                    .split([' ', '\t', '.', ']'])
+                    .next()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("url"))
+            {
+                return None;
+            }
             origin = origin_section(header)?;
         } else if origin {
             let key = line.split([' ', '\t', '=']).next().unwrap_or_default();

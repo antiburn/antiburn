@@ -45,6 +45,7 @@ import {
   getReviewedFolderAssignments,
   getSuggestedCheckouts,
   isFolderAncestor,
+  omitRedundantWorktreeReviews,
   removeFolderFromDraft,
   setFolderAccess,
   setFolderExpanded,
@@ -1080,7 +1081,10 @@ export function CloudFolderSyncStep({
       : null
   const reviewedChildren =
     pending && "catalog" in pending && addConfirmation
-      ? getReviewedFolderAssignments(pending.catalog, addConfirmation).filter(
+      ? getReviewedFolderAssignments(
+          pending.catalog,
+          omitRedundantWorktreeReviews(pending.catalog, addConfirmation, seed?.reviewedIds),
+        ).filter(
           ({ folderId }) =>
             folderId !== pending.folder.id &&
             isFolderAncestor(pending.catalog, pending.folder.id, folderId),

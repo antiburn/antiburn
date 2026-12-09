@@ -169,35 +169,49 @@ fn a_named_linked_checkout_represents_its_group_but_not_a_separate_clone() {
     let clone_id = folder(&fixture.policy, &clone).id;
     assert_eq!(display[&named_id].count, Some(2));
     assert_eq!(display[&named_id].primary_id, None);
+    assert!(!display[&named_id].same_origin_as_primary);
     assert_eq!(display[&fixture.main.id].primary_id, Some(named_id.clone()));
+    assert!(display[&fixture.main.id].same_origin_as_primary);
     assert_eq!(display[&fixture.main.id].count, Some(2));
-    assert_eq!(display[&other_id].primary_id, Some(named_id));
+    assert_eq!(display[&other_id].primary_id, Some(named_id.clone()));
+    assert!(display[&other_id].same_origin_as_primary);
     assert_eq!(display[&other_id].count, Some(2));
     assert_eq!(display[&clone_id].count, Some(0));
     assert_eq!(display[&clone_id].primary_id, None);
+
+    fs::write(
+        fixture
+            .main
+            .path
+            .join(".git/worktrees/other/config.worktree"),
+        "[remote \"origin\"]\nurl = https://github.com/different/repo.git\n",
+    )
+    .unwrap();
+    let display = fixture.display(&[&other, &named]);
+    assert_eq!(display[&other_id].primary_id, Some(named_id));
+    assert!(!display[&other_id].same_origin_as_primary);
 }
 
 #[test]
 fn a_repository_name_needs_one_unambiguous_fetch_url() {
+    let name = |config: &[u8], worktree_config: Option<&[u8]>| {
+        fetch_repository(config, worktree_config).map(|(_, name)| name)
+    };
     let legacy = b"[remote.Origin]\nurl = https://github.com/example/repo.git\n";
-    assert_eq!(fetch_repository_name(legacy, None), Some("repo".into()));
+    assert_eq!(name(legacy, None), Some("repo".into()));
     let quoted = b"[REMOTE \t \"origin\"]\nurl = https://github.com/example/repo.git\n";
-    assert_eq!(fetch_repository_name(quoted, None), Some("repo".into()));
+    assert_eq!(name(quoted, None), Some("repo".into()));
     let distinct = b"[remote \"Origin\"]\nurl = https://github.com/example/other.git\n";
     assert_eq!(
-        fetch_repository_name(&[quoted.as_slice(), distinct].concat(), None),
+        name(&[quoted.as_slice(), distinct].concat(), None),
         Some("repo".into())
     );
-    assert_eq!(
-        fetch_repository_name(&[legacy.as_slice(), quoted].concat(), None),
-        None
-    );
-    assert_eq!(fetch_repository_name(quoted, Some(legacy)), None);
+    assert_eq!(name(&[legacy.as_slice(), quoted].concat(), None), None);
+    assert_eq!(name(quoted, Some(legacy)), None);
+    let rewrite = b"[url \"https://example.test/\"]\ninsteadOf = https://github.com/\n";
+    assert_eq!(name(quoted, Some(rewrite)), None);
     let malformed = b"[remote \"broken]origin\"]\nurl = https://github.com/example/other.git\n";
-    assert_eq!(
-        fetch_repository_name(&[quoted.as_slice(), malformed].concat(), None),
-        None
-    );
+    assert_eq!(name(&[quoted.as_slice(), malformed].concat(), None), None);
 }
 
 #[test]
@@ -245,6 +259,7 @@ fn a_local_checkout_name_does_not_win_without_repository_name_evidence() {
         display[&fixture.main.id].primary_id,
         Some(earlier_id.clone())
     );
+    assert!(!display[&fixture.main.id].same_origin_as_primary);
     assert_eq!(display[&earlier_id].count, Some(1));
 }
 

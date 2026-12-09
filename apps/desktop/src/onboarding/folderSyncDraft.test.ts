@@ -12,6 +12,7 @@ import {
   getFolderSyncWorkspace,
   getReviewedFolderAssignments,
   isFolderAncestor,
+  omitRedundantWorktreeReviews,
   removeFolderFromDraft,
   restoreFolderInDraft,
   setFolderAccess,
@@ -108,6 +109,7 @@ it("does not create a separate folder approval for a worktree represented by its
         id: "worktree",
         parentId: "projects",
         primaryCheckoutId: "antiburn",
+        sameOriginAsPrimary: true,
         name: "Antiburn hotfix",
         displayPath: "~/Projects/Antiburn hotfix",
         kind: "repository" as const,
@@ -116,12 +118,27 @@ it("does not create a separate folder approval for a worktree represented by its
     ],
   }
   const empty = createFolderSyncDraft(catalog)
-  const added = addFolderToDraft(catalog, empty, "projects")
+  const draft = addFolderToDraft(catalog, empty, "projects")
+  const added = omitRedundantWorktreeReviews(catalog, draft)
   expect(ids(getFolderSyncReady(catalog, added))).toContain("antiburn")
   expect(ids(getReviewedFolderAssignments(catalog, added))).not.toContain("worktree")
   expect(getFolderSyncRows(catalog, added)[0]?.reviewableChildren).not.toContainEqual(
     expect.objectContaining({ id: "worktree" }),
   )
+  const originless = {
+    ...catalog,
+    folders: catalog.folders.map((folder) =>
+      folder.id === "worktree" ? { ...folder, sameOriginAsPrimary: false } : folder,
+    ),
+  }
+  expect(
+    ids(getFolderSyncReady(originless, omitRedundantWorktreeReviews(originless, draft))),
+  ).toContain("worktree")
+  expect(
+    ids(
+      getFolderSyncReady(catalog, omitRedundantWorktreeReviews(catalog, draft, ["worktree"])),
+    ),
+  ).toContain("worktree")
   expect(
     ids(getFolderSyncReady(catalog, addFolderToDraft(catalog, empty, "worktree"))),
   ).toEqual(["worktree"])

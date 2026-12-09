@@ -114,8 +114,15 @@ async fn preloaded_and_picked_catalogs_keep_secondary_rows_and_native_paths() {
         let primary_row = rows.iter().find(|row| row.name == "docs").unwrap();
         let secondary_row = rows.iter().find(|row| row.name == "docs-feature").unwrap();
         assert_eq!(primary_row.counts.worktrees, Some(1));
+        assert!(
+            serde_json::to_value(primary_row)
+                .unwrap()
+                .get("sameOriginAsPrimary")
+                .is_none()
+        );
         let serialized = serde_json::to_value(secondary_row).unwrap();
         assert_eq!(serialized["primaryCheckoutId"], primary_row.id);
+        assert_eq!(serialized["sameOriginAsPrimary"], true);
         assert_eq!(secondary_row.parent_id, primary_row.parent_id);
         assert_eq!(secondary_row.counts.worktrees, Some(1));
         assert_eq!(catalog.saved_folder(&secondary_row.id).path, secondary);
@@ -139,6 +146,7 @@ fn an_unchanged_crawl_keeps_checkout_evidence_during_recheck() {
         repo.id.clone(),
         CheckoutDisplay {
             primary_id: None,
+            same_origin_as_primary: false,
             count: Some(2),
         },
     )]));

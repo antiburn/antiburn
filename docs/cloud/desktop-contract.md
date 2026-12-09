@@ -412,11 +412,11 @@ gets access. Use the picker to start access review for a protected folder.
 Filesystem access does not grant Cloud consent.
 
 The editor lists the primary checkout and shows a plain linked worktree count.
-It hides redundant rows for the same verified Git common directory. It prefers
-a folder whose name exactly matches the fetch repository name, then the oldest
-checkout when that age is known. Independent clones do not count as linked
-worktrees. A standalone choice or a worktree with a separate saved workspace
-keeps its own row.
+It hides redundant rows that share the same verified Git common directory
+and fetch origin. It prefers a folder whose name exactly matches the fetch
+repository name, then the oldest checkout when that age is known.
+Independent clones do not count as linked worktrees. A standalone choice
+or a worktree with a separate saved workspace keeps its own row.
 
 Approving the primary checkout adds its verified fetch `origin` to the
 approved repositories for that workspace. A hidden worktree needs no separate

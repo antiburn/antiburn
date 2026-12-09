@@ -15,6 +15,8 @@ export type Folder = {
   accessState?: FolderAccessState
   /** Display grouping only. This ID does not change ancestry or approval. */
   primaryCheckoutId?: FolderId
+  /** Both checkouts report the same unambiguous fetch origin. The worker verifies it again. */
+  sameOriginAsPrimary?: boolean
   organizationLabel?: string
   counts?: { sessions?: number; clones?: number; worktrees?: number }
   sessionCount?: {
@@ -244,15 +246,15 @@ function reviewedPrimary(
   index: Index,
   draft: FolderSyncDraft,
   folder: Folder,
-  branch?: ReadonlySet<FolderId>,
+  workspaceId: WorkspaceId,
 ) {
-  if (!folder.primaryCheckoutId) return false
+  if (!folder.primaryCheckoutId || !folder.sameOriginAsPrimary) return false
   const primaryId = folder.primaryCheckoutId
   const primary = membership(index, draft, primaryId)
   return (
-    !primary.excludedBy &&
-    (primary.covered || branch?.has(primaryId) === true) &&
-    !blockingFolder(index, draft, ancestry(index, primaryId))
+    primary.covered &&
+    !primary.blockedBy &&
+    effective(index, draft, primaryId)?.workspaceId === workspaceId
   )
 }
 
@@ -294,7 +296,7 @@ export function getFolderSyncRows(
               folderAccessState(child) === "ready" &&
               !state.covered &&
               !state.excludedBy &&
-              !reviewedPrimary(index, draft, child)
+              !reviewedPrimary(index, draft, child, workspaceId)
             )
           }),
     }
@@ -351,6 +353,7 @@ export function getFolderSyncWorktreeDuplicates(
     const primary = primaryId === undefined ? undefined : byId.get(primaryId)
     if (
       !primary ||
+      !row.folder.sameOriginAsPrimary ||
       primary.folder.primaryCheckoutId !== undefined ||
       primary.blockedBy ||
       primary.workspaceId !== row.workspaceId ||
@@ -364,6 +367,22 @@ export function getFolderSyncWorktreeDuplicates(
     primaryByWorktree.set(id, primary.folder.id)
   }
   return primaryByWorktree
+}
+
+/** Leave existing selections intact and omit new inherited worktree rules covered by the primary. */
+export function omitRedundantWorktreeReviews(
+  inputs: FolderSyncInputs,
+  draft: FolderSyncDraft,
+  savedReviewedIds: readonly FolderId[] = [],
+): FolderSyncDraft {
+  if (!draft.reviewedIds) return draft
+  const duplicates = getFolderSyncWorktreeDuplicates(getFolderSyncRows(inputs, draft))
+  if (!duplicates.size) return draft
+  const saved = new Set(savedReviewedIds)
+  return {
+    ...draft,
+    reviewedIds: draft.reviewedIds.filter((id) => !duplicates.has(id) || saved.has(id)),
+  }
 }
 /** Find the roots that can move under a new or restored parent without clearing other exclusions. */
 export function getFolderSyncOverlap(
@@ -404,26 +423,12 @@ function reviewBranch(
 ): FolderSyncDraft {
   if (draft.reviewedIds === undefined) return draft
   const reviewed = new Set(draft.reviewedIds)
-  const branch = new Set<FolderId>()
   function visit(id: FolderId) {
     if (draft.excludedIds.includes(id)) return
-    branch.add(id)
+    reviewed.add(id)
     for (const child of index.children.get(id) ?? []) visit(child.id)
   }
   visit(folderId)
-  for (const id of branch) {
-    const folder = index.byId.get(id)
-    // The primary can supply a verified origin rule. A hidden row needs no new folder rule.
-    if (
-      id === folderId ||
-      draft.assignments[id] !== undefined ||
-      index.children.get(id)?.length ||
-      !folder ||
-      !reviewedPrimary(index, draft, folder, branch)
-    ) {
-      reviewed.add(id)
-    }
-  }
   return { ...draft, reviewedIds: [...reviewed] }
 }
 /** Add a root, restore its exclusion, or reveal its existing row. Confirm overlaps separately. */

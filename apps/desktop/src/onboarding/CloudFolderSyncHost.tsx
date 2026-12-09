@@ -21,6 +21,7 @@ import {
   createFolderSyncDraft,
   getFolderSyncReady,
   getReviewedFolderAssignments,
+  omitRedundantWorktreeReviews,
 } from "./folderSyncDraft"
 
 /** Observe the account's catalog and durable status without replacing a newer reply. */
@@ -477,14 +478,19 @@ export function CloudFolderSyncHost({
         available: snapshot.availability === "ready",
         needsApprovalIds: snapshot.needsApprovalIds,
         save: async (draft, expectedRevision, reapproveFolderId) => {
-          const { roots, assignments, excludedIds, reviewedIds = [] } = draft
+          const selected = omitRedundantWorktreeReviews(
+            snapshot.inputs,
+            draft,
+            snapshot.saved.reviewedIds,
+          )
+          const { roots, assignments, excludedIds, reviewedIds = [] } = selected
           const savedDraft = createFolderSyncDraft(snapshot.inputs, snapshot.saved)
           const savedAssignments = new Map(
             getReviewedFolderAssignments(snapshot.inputs, savedDraft).map(
               ({ folderId, workspaceId }) => [folderId, workspaceId],
             ),
           )
-          const approveFolderIds = getFolderSyncReady(snapshot.inputs, draft)
+          const approveFolderIds = getFolderSyncReady(snapshot.inputs, selected)
             .filter(
               ({ folderId, workspaceId }) =>
                 !settings ||
@@ -497,7 +503,7 @@ export function CloudFolderSyncHost({
             expectedRevision,
             mode: settings ? "settings" : "onboarding",
             selection: { roots, assignments, excludedIds, reviewedIds },
-            assignments: getReviewedFolderAssignments(snapshot.inputs, draft),
+            assignments: getReviewedFolderAssignments(snapshot.inputs, selected),
             approveFolderIds,
           })
           const recoverStart = async () => {
