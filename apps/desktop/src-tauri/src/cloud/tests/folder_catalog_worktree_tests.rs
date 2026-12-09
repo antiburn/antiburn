@@ -31,14 +31,16 @@ impl Fixture {
                 "first commit",
             ],
         );
+        let policy = AccessPolicy {
+            home: Some(home.clone()),
+            granted_dirs: Default::default(),
+        };
+        let main = folder(&policy, &main);
         Self {
             _temp: temp,
-            policy: AccessPolicy {
-                home: Some(home.clone()),
-                granted_dirs: Default::default(),
-            },
+            policy,
             home,
-            main: folder(main),
+            main,
         }
     }
 
@@ -52,14 +54,8 @@ impl Fixture {
     }
 }
 
-fn folder(path: PathBuf) -> Folder {
-    Folder {
-        id: FolderId::for_path(&path),
-        path,
-        access: FolderAccess::Ready,
-        parent_id: None,
-        has_git_marker: true,
-    }
+fn folder(policy: &AccessPolicy, path: &Path) -> Folder {
+    policy.inspect_directory(path).unwrap().0
 }
 
 fn git(directory: &Path, args: &[&str]) {
@@ -110,15 +106,15 @@ fn counts_live_linked_worktrees_and_excludes_stale_registrations_and_other_clone
         WorktreeCount::Exact(1)
     );
     assert_eq!(
-        count(&fixture.policy, &folder(live)),
+        count(&fixture.policy, &folder(&fixture.policy, &live)),
         WorktreeCount::Exact(1)
     );
     assert_eq!(
-        count(&fixture.policy, &folder(clone)),
+        count(&fixture.policy, &folder(&fixture.policy, &clone)),
         WorktreeCount::Exact(0)
     );
     assert_eq!(
-        count(&fixture.policy, &folder(copied_marker)),
+        count(&fixture.policy, &folder(&fixture.policy, &copied_marker)),
         WorktreeCount::Unavailable
     );
     assert!(fixture.main.path.join(".git/worktrees/stale-5").is_dir());
@@ -128,7 +124,12 @@ fn counts_live_linked_worktrees_and_excludes_stale_registrations_and_other_clone
 fn unfinished_and_malformed_worktree_checks_are_not_zero() {
     let fixture = Fixture::new();
     assert_eq!(
-        check(&fixture.policy, &fixture.main, Instant::now()),
+        check(
+            &fixture.policy,
+            &fixture.main,
+            Instant::now(),
+            MAX_REGISTRATIONS
+        ),
         Err(WorktreeCount::Incomplete)
     );
     let registrations = fixture.main.path.join(".git/worktrees");
@@ -137,14 +138,35 @@ fn unfinished_and_malformed_worktree_checks_are_not_zero() {
         count(&fixture.policy, &fixture.main),
         WorktreeCount::Unavailable
     );
-    fs::remove_file(&registrations).unwrap();
+}
+
+#[test]
+fn worktree_registration_limit_never_returns_zero_for_a_partial_check() {
+    let fixture = Fixture::new();
+    let registrations = fixture.main.path.join(".git/worktrees");
     fs::create_dir(&registrations).unwrap();
-    for index in 0..=MAX_REGISTRATIONS {
-        fs::write(registrations.join(format!("entry-{index}")), "").unwrap();
+    for index in 0..3 {
+        let name = format!("stale-{index}");
+        let registration = registrations.join(&name);
+        fs::create_dir(&registration).unwrap();
+        fs::write(
+            registration.join("gitdir"),
+            format!("{}\n", fixture.home.join(name).join(".git").display()),
+        )
+        .unwrap();
     }
     assert_eq!(
+        check(
+            &fixture.policy,
+            &fixture.main,
+            Instant::now() + CHECK_TIME,
+            2
+        ),
+        Err(WorktreeCount::Incomplete)
+    );
+    assert_eq!(
         count(&fixture.policy, &fixture.main),
-        WorktreeCount::Incomplete
+        WorktreeCount::Exact(0)
     );
 }
 

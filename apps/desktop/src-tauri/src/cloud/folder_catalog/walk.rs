@@ -1,7 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    fs::{self, ReadDir},
-    io,
+    fs::ReadDir,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -14,7 +13,7 @@ use super::{
 const MAX_SEEDS: usize = 512;
 const MAX_FOLDERS: usize = 1024;
 const MAX_VISITS: usize = 16_384;
-// Depth-first traversal holds at most this many directory handles.
+// Depth-first traversal retains at most this many iterators between visits.
 const MAX_DEPTH: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -40,10 +39,11 @@ struct Directory {
 /// directory's entries to make a continuation.
 pub(super) struct Walk {
     seeds: VecDeque<Seed>,
-    roots: VecDeque<(PathBuf, bool)>,
+    roots: VecDeque<(Folder, bool)>,
     directories: Vec<Directory>,
     visited: BTreeMap<PathBuf, usize>,
     folders: BTreeMap<PathBuf, Folder>,
+    removed_ids: BTreeSet<FolderId>,
     visits: usize,
     limited: bool,
     gaps: bool,
@@ -101,6 +101,7 @@ impl Walk {
             directories: Vec::new(),
             visited: BTreeMap::new(),
             folders: BTreeMap::new(),
+            removed_ids: BTreeSet::new(),
             visits: 0,
             limited: false,
             gaps: false,
@@ -140,6 +141,7 @@ impl Walk {
         };
         FolderPage {
             folders: self.parent_updates(changed),
+            removed_ids: std::mem::take(&mut self.removed_ids).into_iter().collect(),
             status,
         }
     }
@@ -165,16 +167,11 @@ impl Walk {
                     if skip_child(&candidate, policy.home.as_deref()) {
                         return;
                     }
-                    match policy.open_directory(&candidate) {
-                        Ok((path, entries)) => {
-                            let has_git_marker = self.has_git_marker(&path);
-                            if suggest || has_git_marker {
-                                self.add(
-                                    path.clone(),
-                                    FolderAccess::Ready,
-                                    has_git_marker,
-                                    changed,
-                                );
+                    match policy.inspect_directory(&candidate) {
+                        Ok((folder, entries)) => {
+                            let path = folder.path.clone();
+                            if suggest || folder.has_git_marker {
+                                self.add(folder, changed);
                             }
                             self.descend(path, entries, remaining_depth, false);
                         }
@@ -182,7 +179,7 @@ impl Walk {
                         Err(access) => {
                             self.gaps = true;
                             if suggest {
-                                self.add(candidate, access, false, changed);
+                                self.add(Folder::blocked(candidate, access), changed);
                             }
                         }
                     }
@@ -190,28 +187,35 @@ impl Walk {
                 Err(_) => self.gaps = true,
                 Ok(_) => {}
             }
-        } else if let Some((path, suggest_children)) = self.roots.pop_front() {
-            match policy.open_directory(&path) {
-                Ok((path, entries)) => self.descend(path, entries, MAX_DEPTH, suggest_children),
-                Err(_) => self.gaps = true,
+        } else if let Some((root, suggest_children)) = self.roots.pop_front() {
+            match policy.inspect_directory(&root.path) {
+                Ok((folder, entries)) if root.id == folder.id => {
+                    self.descend(folder.path, entries, MAX_DEPTH, suggest_children);
+                }
+                result => {
+                    self.gaps = true;
+                    if self.folders.contains_key(&root.path) {
+                        let access = result.err().unwrap_or(FolderAccess::Unavailable);
+                        self.add(Folder::blocked(root.path, access), changed);
+                    }
+                }
             }
         }
     }
 
     fn visit_seed(&mut self, policy: &AccessPolicy, seed: Seed, changed: &mut BTreeSet<PathBuf>) {
-        match policy.open_directory(&seed.path) {
-            Ok((path, _)) => {
-                let has_git_marker = self.has_git_marker(&path);
-                if seed.kind != SeedKind::Ghq || has_git_marker {
-                    self.add(path.clone(), FolderAccess::Ready, has_git_marker, changed);
+        match policy.inspect_directory(&seed.path) {
+            Ok((folder, _)) => {
+                if seed.kind != SeedKind::Ghq || folder.has_git_marker {
+                    self.add(folder.clone(), changed);
                 }
                 self.roots
-                    .push_back((path, seed.kind == SeedKind::Container));
+                    .push_back((folder, seed.kind == SeedKind::Container));
             }
             Err(FolderAccess::Missing) if seed.kind != SeedKind::Selected => {}
             Err(access) => {
                 self.gaps = true;
-                self.add(seed.path, access, false, changed);
+                self.add(Folder::blocked(seed.path, access), changed);
             }
         }
     }
@@ -238,43 +242,18 @@ impl Walk {
         });
     }
 
-    fn has_git_marker(&mut self, path: &Path) -> bool {
-        match fs::symlink_metadata(path.join(".git")) {
-            Ok(metadata) => metadata.is_file() || metadata.is_dir(),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-            Err(_) => {
-                self.gaps = true;
-                false
-            }
-        }
-    }
-
-    fn add(
-        &mut self,
-        path: PathBuf,
-        access: FolderAccess,
-        has_git_marker: bool,
-        changed: &mut BTreeSet<PathBuf>,
-    ) {
-        if let Some(folder) = self.folders.get_mut(&path) {
-            if folder.access == access && folder.has_git_marker == has_git_marker {
+    fn add(&mut self, mut folder: Folder, changed: &mut BTreeSet<PathBuf>) {
+        if let Some(previous) = self.folders.get(&folder.path) {
+            folder.parent_id = previous.parent_id.clone();
+            if *previous == folder {
                 return;
             }
-            folder.access = access;
-            folder.has_git_marker = has_git_marker;
-        } else {
-            self.folders.insert(
-                path.clone(),
-                Folder {
-                    id: FolderId::for_path(&path),
-                    path: path.clone(),
-                    access,
-                    has_git_marker,
-                    parent_id: None,
-                },
-            );
+            if previous.id != folder.id {
+                self.removed_ids.insert(previous.id.clone());
+            }
         }
-        changed.insert(path);
+        changed.insert(folder.path.clone());
+        self.folders.insert(folder.path.clone(), folder);
     }
 
     /// Component order puts each parent before its descendants. Report a

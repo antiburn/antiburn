@@ -26,10 +26,11 @@ use walk::Walk;
 
 const PAGE_VISITS: usize = 128;
 const PAGE_TIME: Duration = Duration::from_millis(100);
+const INSPECT_TIME: Duration = Duration::from_secs(2);
 static FILESYSTEM_SLOTS: Semaphore = Semaphore::const_new(2);
 
-/// A device-local path ID. Renaming a folder changes its ID. This is not
-/// evidence that the contents or the OS permissions are unchanged.
+/// A device-local folder ID. A ready ID binds the canonical path and opened
+/// directory. A blocked ID identifies a display row and grants no authority.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FolderId(String);
 
@@ -39,10 +40,23 @@ impl FolderId {
         &self.0
     }
 
-    fn for_path(path: &Path) -> Self {
+    fn for_display(path: &Path) -> Self {
         Self(format!(
-            "folder-v1:{}",
+            "folder-display-v1:{}",
             URL_SAFE_NO_PAD.encode(Sha256::digest(path.as_os_str().as_encoded_bytes()))
+        ))
+    }
+
+    fn verified(path: &Path, identity: &access::DirectoryIdentity) -> Self {
+        let mut hash = Sha256::new();
+        hash.update(identity.volume.to_le_bytes());
+        hash.update(identity.file.to_le_bytes());
+        hash.update(identity.created.as_secs().to_le_bytes());
+        hash.update(identity.created.subsec_nanos().to_le_bytes());
+        hash.update(path.as_os_str().as_encoded_bytes());
+        Self(format!(
+            "folder-v2:{}",
+            URL_SAFE_NO_PAD.encode(hash.finalize())
         ))
     }
 }
@@ -71,6 +85,52 @@ pub struct Folder {
     pub has_git_marker: bool,
 }
 
+impl Folder {
+    fn blocked(path: PathBuf, access: FolderAccess) -> Self {
+        Self {
+            id: FolderId::for_display(&path),
+            path,
+            parent_id: None,
+            access,
+            has_git_marker: false,
+        }
+    }
+}
+
+/// Verify one absolute local path. Approval callers must compare a current
+/// `Ready` ID with the exact ID the user reviewed. A timeout or a directory
+/// whose identity cannot be proved returns an unavailable display row.
+pub async fn inspect_folder(
+    path: &Path,
+    home: Option<&Path>,
+    granted_dirs: &HashSet<String>,
+) -> Folder {
+    let deadline = Instant::now() + INSPECT_TIME;
+    let Ok(permit) = timeout_at(deadline, FILESYSTEM_SLOTS.acquire()).await else {
+        return Folder::blocked(path.to_owned(), FolderAccess::Unavailable);
+    };
+    let permit = permit.expect("catalog slots stay open");
+    let policy = access::AccessPolicy {
+        home: home.map(Path::to_owned),
+        granted_dirs: granted_dirs.clone(),
+    };
+    let owned_path = path.to_owned();
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        if Instant::now() >= deadline {
+            return Folder::blocked(owned_path, FolderAccess::Unavailable);
+        }
+        match policy.inspect_directory(&owned_path) {
+            Ok((folder, _)) => folder,
+            Err(access) => Folder::blocked(owned_path, access),
+        }
+    });
+    match timeout_at(deadline, task).await {
+        Ok(Ok(folder)) if Instant::now() < deadline => folder,
+        _ => Folder::blocked(path.to_owned(), FolderAccess::Unavailable),
+    }
+}
+
 /// Whether another page can advance the crawl under the same access policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CatalogStatus {
@@ -82,11 +142,12 @@ pub enum CatalogStatus {
     Incomplete,
 }
 
-/// Changes to the caller's current folder list. Merge by ID. A later page can
-/// return a row again when the crawl finds a closer parent.
+/// Changes to the caller's current folder list. Remove retired IDs, then
+/// merge rows by ID. A later page can report a closer parent.
 #[derive(Debug)]
 pub struct FolderPage {
     pub folders: Vec<Folder>,
+    pub removed_ids: Vec<FolderId>,
     pub status: CatalogStatus,
 }
 
@@ -187,6 +248,7 @@ impl Drop for FolderCatalog {
 fn waiting_page() -> FolderPage {
     FolderPage {
         folders: Vec::new(),
+        removed_ids: Vec::new(),
         status: CatalogStatus::More,
     }
 }
