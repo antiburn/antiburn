@@ -246,9 +246,13 @@ impl CodexChanges {
             self.complete = false;
             return;
         }
-        let timestamp = record
-            .get("timestamp")
-            .and_then(crate::analysis::records::parse_ts);
+        let timestamp = record["timestamp"]
+            .as_str()
+            .and_then(|stamp| {
+                time::OffsetDateTime::parse(stamp, &time::format_description::well_known::Rfc3339)
+                    .ok()
+            })
+            .map(time::OffsetDateTime::unix_timestamp);
         let change = timestamp
             .filter(|_| item["status"] == "completed")
             .and_then(|activity_epoch| {
