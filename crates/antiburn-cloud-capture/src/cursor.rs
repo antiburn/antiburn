@@ -45,6 +45,15 @@ enum CursorProvider {
 }
 
 impl CursorSource {
+    /// Return the identity of each store part used by this candidate.
+    #[cfg(unix)]
+    pub(crate) fn store_identities(&self, root: &Path) -> Result<Vec<(u64, u64)>> {
+        match &self.0 {
+            CursorProvider::Ide(source) => source.store_identities(root),
+            CursorProvider::Cli(source) => source.store_identities(root),
+        }
+    }
+
     /// Identify the native store layout without reading its payload.
     pub(crate) fn kind(&self) -> CaptureSourceKind {
         match &self.0 {

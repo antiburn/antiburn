@@ -274,6 +274,22 @@ impl CliRoot {
 }
 
 impl CliSource {
+    /// Return the transcript directory and paired chat store identities.
+    #[cfg(unix)]
+    pub(super) fn store_identities(&self, root: &Path) -> Result<Vec<(u64, u64)>> {
+        if self.root.path != root {
+            return Err(Error::IdentityMismatch);
+        }
+        let projects = root.ancestors().nth(2).ok_or(Error::InvalidSource)?;
+        self.root.projects.verify_path(projects)?;
+        self.directory
+            .verify_path(self.path.parent().ok_or(Error::InvalidSource)?)?;
+        Ok(vec![
+            self.root.transcripts.physical_identity()?,
+            self.root.chats.physical_identity()?,
+        ])
+    }
+
     /// Check the current exact sidecar without opening the transcript.
     pub(super) fn project_evidence(
         &self,
