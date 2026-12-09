@@ -1,4 +1,5 @@
 use super::*;
+use antiburn_local::repositories::repo_root_identity;
 use serde_json::json;
 use std::io::Write;
 use std::path::Path;
@@ -110,17 +111,16 @@ async fn index_watched_pi_append(store: &Store, home: &Path, path: &Path, now: i
     .unwrap();
     drop(file);
 
+    let source_identity = repo_root_identity(path);
     let log = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let burst = bursts.recv().await.expect("watcher stays connected");
             let work = crate::scan::scoped::classify_store_burst(store, home.into(), burst.paths)
                 .await
                 .unwrap();
-            if let Some(session) = work
-                .sessions
-                .iter()
-                .find(|session| Path::new(&session.source_label) == path)
-            {
+            if let Some(session) = work.sessions.iter().find(|session| {
+                repo_root_identity(Path::new(&session.source_label)) == source_identity
+            }) {
                 return crate::scan::scoped::live_file_log(
                     AgentKind::Pi,
                     PathBuf::from(&session.source_label),
@@ -290,9 +290,11 @@ async fn pi_history_preserves_verified_grouping_after_worktree_removal_and_expir
     let row = store.session(&key(observed)).unwrap().unwrap();
     assert_eq!(row.cwd.as_deref(), cwd.to_str());
     assert_eq!(row.recorded_cwd.as_deref(), cwd.to_str());
+    let folder_identity = |path: &str| repo_root_identity(Path::new(path));
+    let main_identity = repo_root_identity(&main);
     assert_eq!(
-        row.project_root.as_deref().map(Path::new),
-        Some(main.as_path())
+        row.project_root.as_deref().map(folder_identity),
+        Some(main_identity.clone())
     );
     assert_eq!(row.updated_at_epoch, Some(boundary));
     assert_eq!(row.activity_source, "event");
@@ -309,9 +311,12 @@ async fn pi_history_preserves_verified_grouping_after_worktree_removal_and_expir
         ).optional().unwrap()
     };
     let saved_checkout = observe(&store, observed).unwrap();
-    assert_eq!(Path::new(&saved_checkout.0), worktree);
+    assert_eq!(
+        folder_identity(&saved_checkout.0),
+        repo_root_identity(&worktree)
+    );
     assert!(!saved_checkout.1.is_empty());
-    assert_eq!(Path::new(&saved_checkout.2), main);
+    assert_eq!(folder_identity(&saved_checkout.2), main_identity);
     assert_eq!(saved_checkout.3, origin);
     assert!(saved_checkout.4 >= now);
 
@@ -328,8 +333,8 @@ async fn pi_history_preserves_verified_grouping_after_worktree_removal_and_expir
     assert_eq!(appended.updated_at_epoch, Some(now));
     assert_eq!(appended.recorded_cwd.as_deref(), cwd.to_str());
     assert_eq!(
-        appended.project_root.as_deref().map(Path::new),
-        Some(main.as_path())
+        appended.project_root.as_deref().map(folder_identity),
+        Some(main_identity.clone())
     );
 
     let moved = worktree.with_file_name("moved-worktree");
@@ -403,14 +408,17 @@ async fn pi_history_preserves_verified_grouping_after_worktree_removal_and_expir
     repositories::refresh_session_counts(&store).unwrap();
     let rows = repositories::list_session_folders(&store).await.unwrap();
     assert_eq!(rows.len(), 2);
+    let cwd_identity = repo_root_identity(&cwd);
     assert!(rows.iter().any(|row| {
         row.is_repository
-            && row.repo_root.as_deref().map(Path::new) == Some(main.as_path())
+            && row.repo_root.as_deref().map(folder_identity).as_deref()
+                == Some(main_identity.as_str())
             && row.session_count == 2
     }));
     assert!(rows.iter().any(|row| {
         !row.is_repository
-            && row.repo_root.as_deref().map(Path::new) == Some(cwd.as_path())
+            && row.repo_root.as_deref().map(folder_identity).as_deref()
+                == Some(cwd_identity.as_str())
             && row.session_count == 1
     }));
 
