@@ -96,6 +96,16 @@ pub trait Authority: Send + Sync {
     /// Check the current source grant and content permission without network I/O.
     fn check_source(&self, delivery: &Delivery) -> Result<(), TransportError>;
 
+    /// Check the provider's admitted source against any host store binding.
+    /// Use the actual handles or native identity, not just a display path.
+    fn check_open_source(
+        &self,
+        _: &Delivery,
+        _: &antiburn_cloud_capture::Candidate,
+    ) -> Result<(), TransportError> {
+        Ok(())
+    }
+
     /// Supply the bearer and request fence after checking this operation for
     /// the saved delivery. For `Put`, the adapter uses only the fence.
     /// Do not hold a database transaction while refreshing credentials.
@@ -166,6 +176,17 @@ impl TransportFactory for HttpTransportFactory {
             return Err(TransportError::Unauthorized);
         }
         self.authority.check_source(delivery)
+    }
+
+    fn check_open_source(
+        &self,
+        delivery: &Delivery,
+        candidate: &antiburn_cloud_capture::Candidate,
+    ) -> Result<(), TransportError> {
+        if self.service != delivery.service {
+            return Err(TransportError::Unauthorized);
+        }
+        self.authority.check_open_source(delivery, candidate)
     }
 
     fn connect(

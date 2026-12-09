@@ -531,35 +531,47 @@ fn permission(
             true,
         ));
     }
-    if !delivery.approved_folders.is_empty()
-        && unknown_reviewed_folders(
-            tx,
-            &serde_json::to_string(&workspace.owner)?,
+    let owner_key = serde_json::to_string(&workspace.owner)?;
+    let paths = if delivery.approved_folders.is_empty() {
+        None
+    } else {
+        folder_paths(tx, &owner_key)?
+    };
+    let cwd_current = paths.as_ref().is_none_or(|paths| {
+        !unknown_folder_paths(
             policy,
-            &delivery.folder_proofs,
-            evidence,
-        )?
-    {
-        return Ok(RetryPermission::Revoked);
-    }
+            paths,
+            delivery.folder_proofs.iter(),
+            recorded_folder_ids(evidence),
+        )
+    });
     let mut evidence = evidence.clone();
     let mut available = true;
     if !delivery.live_origins.is_empty() {
-        evidence.routes.retain(|route| {
-            matches!(route, RouteEvidence::OwnedCwd(_))
-                || route
-                    .live_origin(policy)
-                    .is_some_and(|(proof, _)| delivery.live_origins.contains(proof))
+        evidence.routes.retain(|route| match route {
+            RouteEvidence::OwnedCwd(_) => cwd_current,
+            RouteEvidence::LiveCheckoutOrigin { folders, proof } => {
+                delivery.live_origins.contains(proof)
+                    && paths.as_ref().is_none_or(|paths| {
+                        !unknown_folder_paths(
+                            policy,
+                            paths,
+                            live_origin_folders(&delivery.folder_proofs, proof),
+                            folders.iter(),
+                        )
+                    })
+            }
+            _ => false,
         });
     } else if !delivery.approved_folders.is_empty() {
         evidence
             .routes
-            .retain(|route| matches!(route, RouteEvidence::OwnedCwd(_)));
+            .retain(|route| cwd_current && matches!(route, RouteEvidence::OwnedCwd(_)));
     } else if let Some(cwd) = &delivery.pi_origin_cwd {
         evidence
             .routes
             .retain(|route| matches!(route, RouteEvidence::PiOrigin(..)));
-        let paths = folder_paths(tx, &serde_json::to_string(&workspace.owner)?)?;
+        let paths = folder_paths(tx, &owner_key)?;
         if let Some(paths) =
             paths.filter(|paths| policy.choices.keys().all(|id| paths.contains_key(id)))
         {
@@ -606,7 +618,16 @@ pub(super) fn unknown_reviewed_folders(
     let Some(paths) = folder_paths(tx, owner_key)? else {
         return Ok(false);
     };
-    let recorded: std::collections::BTreeSet<_> = evidence
+    Ok(unknown_folder_paths(
+        policy,
+        &paths,
+        proofs.iter(),
+        recorded_folder_ids(evidence),
+    ))
+}
+
+fn recorded_folder_ids(evidence: &SourceEvidence) -> impl Iterator<Item = &String> {
+    evidence
         .routes
         .iter()
         .filter_map(|route| match route {
@@ -615,16 +636,34 @@ pub(super) fn unknown_reviewed_folders(
             _ => None,
         })
         .flatten()
-        .collect();
-    Ok(policy.choices.keys().any(|id| {
+}
+
+/// Recheck policy paths only along the checkout proof used by this origin.
+fn live_origin_folders<'a>(
+    proofs: &'a [FolderProof],
+    origin: &'a LiveOriginProof,
+) -> impl Iterator<Item = &'a FolderProof> + Clone {
+    proofs.iter().filter(|folder| {
+        origin.cwd.starts_with(&folder.path) && folder.path.starts_with(&origin.checkout.path)
+    })
+}
+
+fn unknown_folder_paths<'a>(
+    policy: &PolicySnapshot,
+    paths: &BTreeMap<String, PathBuf>,
+    proofs: impl Iterator<Item = &'a FolderProof> + Clone,
+    ids: impl Iterator<Item = &'a String>,
+) -> bool {
+    let recorded: std::collections::BTreeSet<_> = ids.collect();
+    policy.choices.keys().any(|id| {
         !recorded.contains(id)
             && paths.get(id).is_some_and(|path| {
-                proofs.iter().any(|proof| {
+                proofs.clone().any(|proof| {
                     historical_path_is_under(&proof.path, path)
                         && historical_path_is_under(path, &proof.path)
                 })
             })
-    }))
+    })
 }
 
 fn folder_paths(

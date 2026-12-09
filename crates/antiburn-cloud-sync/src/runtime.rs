@@ -44,6 +44,11 @@ pub trait TransportFactory: Send + Sync + 'static {
     /// worker reopens the provider's stored locator.
     fn check_source(&self, delivery: &Delivery) -> Result<(), TransportError>;
 
+    /// Recheck the opened candidate when the host binds consent to a store.
+    fn check_open_source(&self, _: &Delivery, _: &Candidate) -> Result<(), TransportError> {
+        Ok(())
+    }
+
     /// Build an adapter from the saved delivery. Do not substitute a current
     /// default workspace or restart the session under another reservation ID.
     /// The adapter must supply the exact replayable reservation request.
@@ -519,6 +524,7 @@ impl<T: TransportFactory> Worker<T> {
         {
             return Err(CaptureError::IdentityMismatch);
         }
+        self.transport.check_open_source(delivery, &candidate)?;
         let mut candidate = if delivery.approved_folders.is_empty() {
             let read = candidate
                 .routing_evidence(&limits)?
@@ -527,10 +533,17 @@ impl<T: TransportFactory> Worker<T> {
             candidate
         } else {
             let folders = ProjectSelection::new(delivery.approved_folders.clone())?;
-            folders
+            let (candidate, paths) = folders
                 .admit_for_routing(&candidate, &limits)?
-                .map(|(candidate, _)| candidate)
-                .ok_or(CaptureError::SourceChanged)?
+                .ok_or(CaptureError::SourceChanged)?;
+            if delivery
+                .recorded_cwds
+                .as_ref()
+                .is_some_and(|saved| *saved != paths)
+            {
+                return Err(CaptureError::SourceChanged);
+            }
+            candidate
         };
         if check_activity {
             guard.check(delivery)?;

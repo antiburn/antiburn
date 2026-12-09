@@ -125,6 +125,7 @@ async fn observe(
             routes_complete: true,
         },
         capture_folders: delivery.approved_folders.clone(),
+        recorded_cwds: delivery.recorded_cwds.clone(),
         folder_proofs: Vec::new(),
         pi_origin_cwd: None,
     }
@@ -384,6 +385,59 @@ async fn live_checkout_origin_persists_the_exact_checkout_and_captures_the_owned
 }
 
 #[tokio::test]
+async fn reserved_version_requires_the_same_recorded_cwd_that_qualified() {
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    let owner = policy_owner(&server);
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let source = tree.pi(&server.service, SCOPE, 1);
+    let nested = tree.project.join("nested");
+    fs::create_dir(&nested).unwrap();
+    let transcript = &source.locator.location;
+    let changed = fs::read_to_string(transcript)
+        .unwrap()
+        .replace(tree.project.to_str().unwrap(), nested.to_str().unwrap());
+    fs::write(transcript, changed).unwrap();
+    let revision = save(
+        &queue,
+        &owner,
+        0,
+        [folder(&owner, "approved", "synthetic-personal")].into(),
+    )
+    .await;
+    let mut read = observe(&queue, &owner, &source, READ_AT, vec![cwd("approved")]).await;
+    read.recorded_cwds = Some(vec![tree.project.clone()]);
+    assert_eq!(
+        queue
+            .submit_source_page(page(&owner, revision, 0, read))
+            .await
+            .unwrap()
+            .new_deliveries,
+        1,
+    );
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until(async || {
+        queue
+            .read(|tx| {
+                Ok::<_, QueueError>(tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM sync_deliveries WHERE failures > 0)",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap()
+    })
+    .await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    assert!(server.state.lock().unwrap().reserves.is_empty());
+}
+
+#[tokio::test]
 async fn frozen_folder_delivery_can_keep_its_original_origin_grant() {
     use antiburn_cloud_sync::queue::{FolderProof, LiveOriginProof};
 
@@ -428,7 +482,15 @@ async fn frozen_folder_delivery_can_keep_its_original_origin_grant() {
         ],
     )
     .await;
-    read.folder_proofs.push(proof.checkout.clone());
+    let unrelated = tree.root.join("unrelated");
+    read.folder_proofs.extend([
+        proof.checkout.clone(),
+        FolderProof {
+            path: unrelated.clone(),
+            directory_id: "raw-unrelated".into(),
+            checkout_root: false,
+        },
+    ]);
     queue
         .submit_source_page(page(&owner, revision, 0, read))
         .await
@@ -446,7 +508,32 @@ async fn frozen_folder_delivery_can_keep_its_original_origin_grant() {
     );
     until(async || server.state.lock().unwrap().in_flight == 1).await;
     choices.remove("owned-checkout");
-    let revised = save(&queue, &owner, revision, choices).await;
+    choices.insert(
+        "new-exclusion".into(),
+        FolderChoice {
+            id: "new-exclusion".into(),
+            parent: None,
+            decision: FolderDecision::Excluded,
+        },
+    );
+    let revised = queue
+        .write({
+            let owner = owner.clone();
+            move |tx| {
+                Queue::set_folder_paths_in(
+                    tx,
+                    &owner,
+                    &[("new-exclusion".into(), unrelated)].into(),
+                )?;
+                let authority = authority(&choices);
+                Ok::<_, PolicyError>(
+                    Queue::save_policy_in(tx, &owner, revision, choices, &authority, READ_AT)?
+                        .revision,
+                )
+            }
+        })
+        .await
+        .unwrap();
     assert_eq!(
         queue.status(&capture_id).await.unwrap().unwrap().state,
         DeliveryState::Frozen
@@ -702,6 +789,14 @@ async fn check_interrupted_workspace_fanout(change_policy: bool) {
         assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 8);
         return;
     }
+    fs::remove_file(&source.locator.location).unwrap();
+    assert_eq!(
+        queue
+            .pending_approved_source_scopes(&owner, revision)
+            .await
+            .unwrap(),
+        [SCOPE]
+    );
     let resumed = queue
         .resume_source_page(&owner, SCOPE)
         .await

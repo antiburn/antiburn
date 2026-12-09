@@ -257,6 +257,24 @@ impl PolicyStore {
         Ok(())
     }
 
+    /// Release a failed reader without losing the earliest time of a read
+    /// whose activity could not be saved. Roll back on a stale token.
+    pub(crate) fn interrupt_observation(
+        tx: &Transaction<'_>,
+        fence: &ObservationFence,
+    ) -> Result<()> {
+        Self::finish_observation(tx, fence)?;
+        tx.execute(
+            "UPDATE cloud_policy_observation_timing
+             SET interrupted_before_ms = min(
+                 coalesce(interrupted_before_ms, started_at_ms), started_at_ms
+             )
+             WHERE source_key = ?1 AND started_at_ms >= 0",
+            [&fence.source_key],
+        )?;
+        Ok(())
+    }
+
     /// Release interrupted tokens at restart. Call only after taking exclusive
     /// ownership of the database and before starting any source readers.
     pub fn recover_observations(tx: &Transaction<'_>) -> Result<()> {

@@ -93,6 +93,10 @@ pub struct Delivery {
     pub approval_ids: BTreeSet<i64>,
     /// Folder roots that must still match the owned evidence at export.
     pub approved_folders: Vec<PathBuf>,
+    /// Full sorted CWD set used to route this version. Older selections may
+    /// lack this proof. Hosts can require it before dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_cwds: Option<Vec<PathBuf>>,
     /// Exact live directories and checkout boundaries behind the saved routes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub folder_proofs: Vec<FolderProof>,
@@ -117,6 +121,12 @@ fn valid_folder_proofs(proofs: &[FolderProof]) -> bool {
                 && !proof.directory_id.is_empty()
                 && proof.directory_id.len() <= 128
         })
+}
+
+fn valid_recorded_cwds(paths: &[PathBuf]) -> bool {
+    paths.len() <= 256
+        && paths.iter().all(|path| path.is_absolute())
+        && paths.windows(2).all(|pair| pair[0] < pair[1])
 }
 
 impl Delivery {
@@ -150,6 +160,10 @@ impl Delivery {
             || self.approved_folders.len() > 100
             || self.approved_folders.iter().any(|path| !path.is_absolute())
             || !valid_folder_proofs(&self.folder_proofs)
+            || self.recorded_cwds.as_ref().is_some_and(|paths| {
+                !valid_recorded_cwds(paths)
+                    || self.approved_folders.iter().any(|cwd| !paths.contains(cwd))
+            })
             || self.live_origins.len() > self.approved_folders.len()
             || self.live_origins.iter().any(|origin| {
                 !self.approved_folders.contains(&origin.cwd)

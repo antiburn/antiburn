@@ -2,7 +2,7 @@
 
 use super::{
     Delivery, FolderProof, LiveOriginProof, MAX_BATCH_BYTES, MAX_BATCH_DELIVERIES,
-    MAX_DELIVERY_BYTES, Queue, Service, now_ms, valid_folder_proofs,
+    MAX_DELIVERY_BYTES, Queue, Service, now_ms, valid_folder_proofs, valid_recorded_cwds,
 };
 use crate::policy::{
     Activity, ApprovalRule, Coverage, CoverageGap, ObservationFence, PolicyError, PolicyOwner,
@@ -41,6 +41,8 @@ pub struct SourceObservation {
     /// Exact CWD paths checked by the reader. These constrain the provider
     /// export, but only the resolver's saved approval IDs grant upload consent.
     pub capture_folders: Vec<PathBuf>,
+    /// Full sorted CWD set from provider evidence, including unrouted paths.
+    pub recorded_cwds: Option<Vec<PathBuf>>,
     /// The complete directory identities and boundaries checked for owned CWDs.
     pub folder_proofs: Vec<FolderProof>,
     /// The CWD whose absence the host verified for a historical Pi origin.
@@ -73,6 +75,8 @@ struct SavedObservation {
     source_version: String,
     evidence: SourceEvidence,
     capture_folders: Vec<PathBuf>,
+    #[serde(default)]
+    recorded_cwds: Option<Vec<PathBuf>>,
     #[serde(default)]
     folder_proofs: Vec<FolderProof>,
     #[serde(default)]
@@ -216,6 +220,13 @@ impl Queue {
             .await
     }
 
+    /// Release a reader whose result could not be saved. Later observations
+    /// retain the earliest time at which the failed reader could have seen it.
+    pub async fn interrupt_observation(&self, fence: ObservationFence) -> Result<()> {
+        self.write(move |tx| PolicyStore::interrupt_observation(tx, &fence))
+            .await
+    }
+
     /// Record the observed date before route checks or export sizing. Keep the
     /// fence active so no later reader can publish ahead of this source page.
     pub async fn record_observed_activity(
@@ -280,6 +291,33 @@ impl Queue {
                 PageTurn::Finished(result) => return Ok(result),
             }
         }
+    }
+
+    /// Find staged pages for approved scopes even when provider inventory
+    /// cannot reopen them. The host can finish them without new source reads.
+    pub async fn pending_approved_source_scopes(
+        &self,
+        owner: &PolicyOwner,
+        revision: i64,
+    ) -> Result<Vec<String>> {
+        let owner = owner.clone();
+        self.read(move |tx| {
+            if PolicyStore::revision(tx, &owner)? != revision || Queue::paused_in(tx, &owner)? {
+                return Ok(Vec::new());
+            }
+            let mut select = tx.prepare(
+                "SELECT p.root FROM sync_pending_source_pages p
+                 WHERE p.owner = ?1 AND EXISTS (
+                     SELECT 1 FROM cloud_policy_approval a
+                     WHERE a.owner = p.owner AND a.scope = p.root
+                 )
+                 ORDER BY p.root",
+            )?;
+            Ok(select
+                .query_map([serde_json::to_string(&owner)?], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+        .await
     }
 
     /// Report whether the host has enumerated all readable roots for this
@@ -662,6 +700,7 @@ fn make_observation(
         source_version,
         mut evidence,
         capture_folders,
+        recorded_cwds,
         folder_proofs,
         pi_origin_cwd,
     } = observation;
@@ -675,6 +714,9 @@ fn make_observation(
         || capture_folders.len() > 100
         || capture_folders.iter().any(|path| !path.is_absolute())
         || !valid_folder_proofs(&folder_proofs)
+        || recorded_cwds.as_ref().is_some_and(|paths| {
+            !valid_recorded_cwds(paths) || capture_folders.iter().any(|cwd| !paths.contains(cwd))
+        })
         || pi_origin_cwd
             .as_ref()
             .is_some_and(|path| !path.is_absolute())
@@ -689,6 +731,7 @@ fn make_observation(
         source_version,
         evidence,
         capture_folders,
+        recorded_cwds,
         folder_proofs,
         pi_origin_cwd,
         policy_revision: Some(policy_revision),
@@ -994,6 +1037,7 @@ fn select_delivery(
         activity_at_ms: activity.unix_millis,
         approval_ids,
         approved_folders,
+        recorded_cwds: read.recorded_cwds.clone(),
         folder_proofs,
         live_origins,
         pi_origin_cwd,

@@ -31,6 +31,7 @@ async fn pause_and_first_request_poll_share_the_writer_lock() {
         activity_at_ms: 1,
         approval_ids: [1].into(),
         approved_folders: vec![temp.path().to_path_buf()],
+        recorded_cwds: None,
         folder_proofs: Vec::new(),
         live_origins: Vec::new(),
         pi_origin_cwd: None,

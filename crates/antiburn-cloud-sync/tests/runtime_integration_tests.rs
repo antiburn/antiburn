@@ -116,6 +116,7 @@ impl Tree {
                 [1].into()
             },
             approved_folders,
+            recorded_cwds: None,
             folder_proofs: Vec::new(),
             live_origins: Vec::new(),
             pi_origin_cwd: None,
