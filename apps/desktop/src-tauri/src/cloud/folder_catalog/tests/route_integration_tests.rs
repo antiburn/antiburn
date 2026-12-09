@@ -112,7 +112,7 @@ async fn live_origin_verifier_rejects_a_changed_fetch_url() {
         "https://github.com/example/project.git",
     ]);
     let mut delivery = delivery(&cwd);
-    delivery.folder_proofs = inspect_route_folders(cwd.clone(), Some(checkout))
+    delivery.folder_proofs = inspect_route_folders(cwd.clone(), Some(checkout.clone()))
         .await
         .unwrap();
     delivery.live_origins.push(LiveOriginProof {

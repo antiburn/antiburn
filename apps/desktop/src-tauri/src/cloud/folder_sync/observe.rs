@@ -21,7 +21,7 @@ use antiburn_cloud_sync::{
 };
 use std::{
     collections::{BTreeSet, HashSet},
-    path::{Path, PathBuf},
+    path::Path,
 };
 use tauri::{AppHandle, Manager};
 
