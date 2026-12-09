@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 
 pub(crate) const OPENCODE_DATABASE_CURSOR_PREFIX: &str = "opencode-admission-v2:";
 const OPENCODE_DATABASE_KEY_PREFIX: &str = "opencode-db:";
+const FILE_STORE_KEY_PREFIX: &str = "file-store:";
 
 /// The database file that discovery admitted for one native OpenCode session.
 /// The cursor also binds the provider's raw session ID to that file.
@@ -52,10 +53,7 @@ impl OpenCodeDatabaseBinding {
     pub(crate) fn session_key(&self, native_id: &str) -> SessionKey {
         let store = serde_json::to_vec(&(&self.database_path, &self.file_identity))
             .expect("the admitted database path is serializable");
-        let scope: String = Sha256::digest(store)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let scope = sha256_hex(&store);
         SessionKey::new(
             "native",
             "opencode",
@@ -65,15 +63,30 @@ impl OpenCodeDatabaseBinding {
 }
 
 impl SessionKey {
+    /// Bind a native Pi or Codex ID to its admitted store root. Use this key
+    /// for local indexing and use the raw ID for provider queries.
+    pub(crate) fn for_file_store(&self, root: &Path) -> Self {
+        let root: PathBuf = root.components().collect();
+        let scope = sha256_hex(root.as_os_str().as_encoded_bytes());
+        Self::new(
+            self.environment_key.clone(),
+            self.agent.clone(),
+            format!("{FILE_STORE_KEY_PREFIX}{scope}:{}", self.session_id),
+        )
+    }
+
     /// Return the raw ID for provider queries. The desktop key still identifies
     /// the row and its dependent records.
     pub(crate) fn provider_session_id(&self) -> &str {
-        if self.environment_key == "native"
-            && self.agent == "opencode"
-            && let Some((scope, id)) = self
-                .session_id
-                .strip_prefix(OPENCODE_DATABASE_KEY_PREFIX)
-                .and_then(|key| key.split_once(':'))
+        let prefix = match (self.environment_key.as_str(), self.agent.as_str()) {
+            ("native", "opencode") => OPENCODE_DATABASE_KEY_PREFIX,
+            ("native", "pi" | "codex") => FILE_STORE_KEY_PREFIX,
+            _ => return &self.session_id,
+        };
+        if let Some((scope, id)) = self
+            .session_id
+            .strip_prefix(prefix)
+            .and_then(|key| key.split_once(':'))
             && scope.len() == 64
             && scope.bytes().all(|byte| byte.is_ascii_hexdigit())
             && !id.is_empty()
@@ -83,6 +96,69 @@ impl SessionKey {
         &self.session_id
     }
 }
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+impl Store {
+    /// Keep a raw ID for its exact saved file or exclusion. New profile
+    /// records use store keys. An unbound default store keeps the raw ID for
+    /// compatibility with native ID lookups.
+    pub(crate) fn file_store_session_key(
+        &self,
+        raw: &SessionKey,
+        path: &Path,
+        root: &Path,
+        default_store: bool,
+    ) -> Result<Option<SessionKey>> {
+        let connection = self.lock();
+        let legacy: Option<(String, String)> = connection
+            .query_row(
+                "SELECT source_kind, source_label FROM session
+                  WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3
+                 UNION ALL
+                 SELECT source_kind, source_label FROM excluded_session_group
+                  WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3
+                 LIMIT 1",
+                params![raw.environment_key, raw.agent, raw.session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let scoped = raw.for_file_store(root);
+        if let Some((kind, label)) = &legacy
+            && kind == "file"
+        {
+            let saved_path = Path::new(label);
+            if saved_path == path {
+                return Ok(Some(raw.clone()));
+            }
+            if saved_path.starts_with(root) {
+                // The old row does not prove which file owns this native ID.
+                return Ok(None);
+            }
+        }
+        let has_scoped = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM session
+                 WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3)
+             OR EXISTS(SELECT 1 FROM excluded_session_group
+                 WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3)",
+            params![scoped.environment_key, scoped.agent, scoped.session_id],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if default_store && legacy.is_none() && !has_scoped {
+            return Ok(Some(raw.clone()));
+        }
+        Ok(Some(scoped))
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/file_store_keys_integration_tests.rs"]
+mod file_store_tests;
 
 pub(super) fn opencode_database_session_key_in(
     connection: &Connection,

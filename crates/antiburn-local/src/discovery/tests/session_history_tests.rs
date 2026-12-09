@@ -46,7 +46,7 @@ fn codex_counts_only_completed_changes_joined_to_the_owned_turn() {
             "arguments":"proposed/file.rs"}}),
     ].iter().map(|record| format!("{record}\n")).collect::<String>();
 
-    let history = parse_history(content.as_bytes(), AgentKind::Codex, "thread").unwrap();
+    let history = parse_history(content.as_bytes(), AgentKind::Codex, "thread", i64::MAX).unwrap();
     assert_eq!(
         history.directories,
         BTreeSet::from([
@@ -56,6 +56,25 @@ fn codex_counts_only_completed_changes_joined_to_the_owned_turn() {
         ])
     );
     assert_eq!(history.activity_epoch, Some(1_791_367_202));
+
+    let conflict = json!({
+        "type":"turn_context","ordinal":7,
+        "payload":{"turn_id":"turn","cwd":root.path().join("replacement")},
+    });
+    let conflicted = parse_history(
+        format!("{content}{conflict}\n").as_bytes(),
+        AgentKind::Codex,
+        "thread",
+        i64::MAX,
+    )
+    .unwrap();
+    assert!(!conflicted.complete);
+    assert!(
+        !conflicted
+            .directories
+            .contains(&root.path().join("dev/app/old"))
+    );
+    assert!(conflicted.directories.contains(external.parent().unwrap()));
 }
 
 #[test]
@@ -68,8 +87,35 @@ fn pi_history_uses_an_owned_event_instead_of_a_transcript_or_header_date() {
         r#"{"type":"session_info","timestamp":"2026-12-07T10:00:00Z"}"#,
         "\n",
     );
-    let history = parse_history(content.as_bytes(), AgentKind::Pi, "pi-session").unwrap();
+    let history = parse_history(content.as_bytes(), AgentKind::Pi, "pi-session", i64::MAX).unwrap();
     assert_eq!(history.activity_epoch, Some(1_791_367_202));
-    let wrong_id = parse_history(content.as_bytes(), AgentKind::Pi, "other").unwrap();
+    let wrong_id = parse_history(content.as_bytes(), AgentKind::Pi, "other", i64::MAX).unwrap();
     assert!(wrong_id.activity_epoch.is_none());
+}
+
+#[test]
+fn claude_ignores_sidechain_paths_and_future_dates_before_selecting_activity() {
+    let root = tempfile::tempdir().unwrap();
+    let sidechain = root.path().join("sidechain");
+    let cwd = root.path().join("root");
+    let content = [
+        json!({"type":"user","sessionId":"thread","isSidechain":true,
+               "cwd":sidechain,"timestamp":"2026-12-08T10:00:00Z"}),
+        json!({"type":"user","sessionId":"thread","isSidechain":false,
+               "cwd":cwd,"timestamp":"2026-10-07T10:00:02Z"}),
+        json!({"type":"assistant","sessionId":"thread","isSidechain":false,
+               "cwd":cwd,"timestamp":"2027-01-07T10:00:00Z"}),
+    ]
+    .iter()
+    .map(|record| format!("{record}\n"))
+    .collect::<String>();
+    let history = parse_history(
+        content.as_bytes(),
+        AgentKind::Claude,
+        "thread",
+        1_800_000_000 - 3600 * 24 * 30,
+    )
+    .unwrap();
+    assert_eq!(history.activity_epoch, Some(1_791_367_202));
+    assert_eq!(history.directories, BTreeSet::from([cwd]));
 }

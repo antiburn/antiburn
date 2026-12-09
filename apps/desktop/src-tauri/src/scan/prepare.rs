@@ -152,23 +152,35 @@ pub(super) async fn prepare_description_with_read(
     let mut gate = GateCounts::default();
     let activity = if let Some(cutoff) = cutoff {
         let children = subagent_children_for(&log).await;
-        let (updated_at_epoch, activity_source, activity_cursor) = semantic_activity_for_log(
-            &log,
-            previous.as_ref(),
-            &children,
-            description
-                .read
-                .as_ref()
-                .and_then(|read| read.content.as_deref()),
-        )
-        .await;
+        let (mut updated_at_epoch, mut activity_source, activity_cursor) =
+            semantic_activity_for_log(
+                &log,
+                previous.as_ref(),
+                &children,
+                description
+                    .read
+                    .as_ref()
+                    .and_then(|read| read.content.as_deref()),
+            )
+            .await;
         if activity_source != "unknown" && updated_at_epoch.is_some_and(|at| at < cutoff) {
-            return PreparedDescription {
-                log,
-                previous,
-                outcome: PreparationOutcome::OutsideWindow,
-                gate,
+            let proved_at =
+                folder_evidence::codex_window_activity(policy.store, &description, unix_now())
+                    .await
+                    .filter(|&at| at >= cutoff);
+            let Some(at) = proved_at else {
+                if previous.is_none() {
+                    cold_pi::remember_expired(&description, cutoff, unix_now()).await;
+                }
+                return PreparedDescription {
+                    log,
+                    previous,
+                    outcome: PreparationOutcome::OutsideWindow,
+                    gate,
+                };
             };
+            updated_at_epoch = Some(at);
+            activity_source = "event".into();
         }
         Some(CandidateActivity {
             updated_at_epoch,
@@ -183,7 +195,7 @@ pub(super) async fn prepare_description_with_read(
         hooks.wait(&log, PreparationStage::Title).await;
     }
     let indexed_title = if description.admission_revision.is_none() {
-        indexed_title_for_candidate(&log, &description.key.session_id).await
+        indexed_title_for_candidate(&log, &description.key).await
     } else {
         None
     };
@@ -218,13 +230,13 @@ pub(super) async fn prepare_description_with_read(
     }
 }
 
-async fn indexed_title_for_candidate(log: &SessionLog, session_id: &str) -> Option<ResolvedTitle> {
-    if !should_batch_indexed_title(log) {
+async fn indexed_title_for_candidate(log: &SessionLog, key: &SessionKey) -> Option<ResolvedTitle> {
+    if !should_batch_indexed_title(log) || key.provider_session_id() != key.session_id {
         return None;
     }
     Explorers::DISK
         .get(&log.agent_type)
-        .indexed_session_title(session_id)
+        .indexed_session_title(&key.session_id)
         .await
 }
 
@@ -793,6 +805,39 @@ mod tests {
         )
         .await;
         assert!(matches!(copied.outcome, PreparationOutcome::OutsideWindow));
+    }
+
+    #[tokio::test]
+    async fn a_completed_codex_edit_admits_a_cold_session_with_an_old_mtime() {
+        let fixture = Fixture::new();
+        let journal = fixture.home().join("thread.jsonl");
+        let content = [
+            json!({"type":"session_meta","ordinal":0,"payload":{"id":"thread","cli_version":"0.160.1",
+                "source":"cli","thread_source":"user","history_mode":"paginated","cwd":fixture.cwd}}),
+            json!({"type":"turn_context","ordinal":1,"payload":{"turn_id":"turn","cwd":fixture.cwd}}),
+            json!({"type":"event_msg","ordinal":2,"timestamp":EVENT_TIME,"payload":{
+                "type":"item_completed","thread_id":"thread","turn_id":"turn",
+                "item":{"type":"FileChange","id":"edit","status":"completed",
+                    "changes":{"README.md":{"type":"add","content":"synthetic"}}}
+            }}),
+        ].iter().map(|record| format!("{record}\n")).collect::<String>();
+        std::fs::write(&journal, content).unwrap();
+        let prepared = prepare_description(
+            SessionLog {
+                agent_type: AgentKind::Codex,
+                source: SessionSource::File(journal),
+                updated_at: Some(event_epoch() - 40 * 86_400),
+                environment: DiscoveryEnvironment::Native,
+            },
+            fixture.home(),
+            HashSet::new(),
+            None,
+            Some(event_epoch()),
+        )
+        .await;
+        let (row, _) = accepted(prepared);
+        assert_eq!(row.updated_at_epoch, Some(event_epoch()));
+        assert_eq!(row.activity_source, "event");
     }
 
     #[tokio::test]

@@ -88,6 +88,36 @@ pub(crate) struct SessionTitleRefreshGuard {
 }
 
 impl Store {
+    /// Remove an earlier count proof when this source's new version cannot
+    /// enter the active window. Keep the local session and its cached display.
+    pub(crate) fn discard_stale_folder_evidence(
+        &self,
+        guard: &SessionWriteGuard,
+        source_version: &str,
+    ) -> Result<bool> {
+        let connection = self.lock();
+        if self.session_write_rejection(&connection, guard)?.is_some()
+            || guard.stored_binding.as_ref().is_none_or(|binding| {
+                binding.source_kind != "file" || binding.source_label != guard.source_label
+            })
+        {
+            return Ok(false);
+        }
+        let removed = connection.execute(
+            "DELETE FROM folder_session_evidence
+               WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3
+                 AND source_version IS NOT ?4",
+            params![
+                guard.key.environment_key,
+                guard.key.agent,
+                guard.key.session_id,
+                source_version
+            ],
+        )?;
+        guard.completed.store(true, Ordering::Release);
+        Ok(removed > 0)
+    }
+
     /// Capture the clear, deletion, and policy fence before discovery.
     pub fn capture_destructive_write_epoch(&self) -> u64 {
         let _connection = self.lock();

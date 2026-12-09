@@ -118,7 +118,13 @@ pub const MIGRATIONS: &[&str] = &[
     V100,
     V101,
     V102,
+    V103,
 ];
+
+/// Rebuild file count evidence with the owned-turn and activity date rules.
+const V103: &str = r#"
+DELETE FROM folder_session_evidence WHERE source_version LIKE 'file-history-v1:%';
+"#;
 
 /// Store local folder evidence with the session that owns it.
 const V102: &str = r#"

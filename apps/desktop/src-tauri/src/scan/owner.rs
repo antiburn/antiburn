@@ -137,6 +137,10 @@ pub(super) async fn refresh_titles(
                     return;
                 }
             };
+            let guards = guards
+                .into_iter()
+                .filter(|guard| guard.key.provider_session_id() == guard.key.session_id)
+                .collect::<Vec<_>>();
             for page in guards.chunks(256) {
                 let ids = page
                     .iter()
@@ -336,9 +340,15 @@ async fn prepare_source_refresh_identity(
     {
         // Read the file again when the size-based identity cache accepts it.
         let mut logs = prepare_description_logs(vec![description.log], &HashMap::new()).await?;
-        let Some(fresh) = logs.pop() else {
+        let Some(mut fresh) = logs.pop() else {
             return Ok(None);
         };
+        if fresh.key.provider_session_id() == description.key.provider_session_id() {
+            fresh.key = description.key.clone();
+        } else if description.key.provider_session_id() != description.key.session_id {
+            // A full discovery pass must establish a new scoped identity.
+            return Ok(None);
+        }
         if origin == WorkOrigin::Pass
             && fresh.key != description.key
             && !project_deferral_replays.contains(&fresh.key)
@@ -365,7 +375,14 @@ async fn source_refresh_reason(
 async fn prepare_scanned_candidate(
     store: &Store,
     log: SessionLog,
+    home: &std::path::Path,
+    cutoff: Option<i64>,
 ) -> anyhow::Result<(Option<DescriptionLog>, Option<SessionRecord>)> {
+    if let Some(cutoff) = cutoff
+        && cold_pi::is_expired(&log, cutoff).await
+    {
+        return Ok((None, None));
+    }
     if fingerprint::uses_bounded_admission(&log)
         && let SessionSource::ProviderDb { session_id, .. } = &log.source
     {
@@ -412,7 +429,14 @@ async fn prepare_scanned_candidate(
         .into_iter()
         .collect();
     let mut descriptions = prepare_description_logs(vec![log], &previous_map).await?;
-    Ok((descriptions.pop(), previous))
+    let Some(mut description) = descriptions.pop() else {
+        return Ok((None, previous));
+    };
+    if !file_session_key::bind(store, home, &mut description, previous.as_ref()).await? {
+        return Ok((None, previous));
+    }
+    let previous = previous.filter(|record| record.key == description.key);
+    Ok((Some(description), previous))
 }
 
 async fn run(
@@ -556,11 +580,17 @@ async fn run_with_titles(
                 activity_age_secs = work.activity.map(|at| unix_now().saturating_sub(at).max(0))
             );
             let store = writer.store.clone();
+            let home = policy.home.clone();
             let source_refresh = policy
                 .source_refresh
                 .as_ref()
                 .map(|keys| (writer.store.clone(), Arc::clone(keys)));
             let origin = work.origin;
+            let cutoff = match origin {
+                WorkOrigin::Pass => policy.cutoff,
+                WorkOrigin::Live => Some(current_window_cutoff(writer.io.now())),
+                WorkOrigin::Recovery => None,
+            };
             #[cfg(test)]
             let hooks = policy.hooks.clone();
             let handle = tasks.spawn(async move {
@@ -571,7 +601,7 @@ async fn run_with_titles(
                         .await;
                 }
                 let (prepared, previous) =
-                    match prepare_scanned_candidate(&store, work.payload).await {
+                    match prepare_scanned_candidate(&store, work.payload, &home, cutoff).await {
                         Ok((prepared, previous)) => (Ok(prepared), previous),
                         Err(error) => (Err(error), None),
                     };
@@ -944,6 +974,18 @@ async fn run_with_titles(
                                 PreparationOutcome::Rejected(key) => { writer.delete_rejected(&guard, &key).await; }
                                 PreparationOutcome::ProjectDeferred { .. } => unreachable!(),
                                 PreparationOutcome::OutsideWindow | PreparationOutcome::Skipped => {
+                                    if matches!(outcome, PreparationOutcome::OutsideWindow)
+                                        && !writer.io.cancelled()
+                                    {
+                                        match folder_evidence::discard_outside_window(
+                                            writer.store, &prepared.log, &key, guard.clone(),
+                                        ).await {
+                                            #[cfg(feature = "cloud")]
+                                            Ok(true) => writer.io.folder_counts_changed(),
+                                            Ok(_) => {}
+                                            Err(error) => writer.fail(error),
+                                        }
+                                    }
                                     if owner.origin == WorkOrigin::Pass { writer.outcomes.remove(&key); }
                                 }
                             }

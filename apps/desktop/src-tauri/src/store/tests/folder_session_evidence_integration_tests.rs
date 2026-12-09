@@ -89,6 +89,28 @@ fn a_snapshot_deduplicates_scoped_sessions_and_expires_at_the_inclusive_cutoff()
         .session(&SessionKey::new("native", "pi", "store-two:a"))
         .unwrap()
         .unwrap();
+    let unchanged = store
+        .begin_session_write(&retained.key, &retained.source_label)
+        .unwrap();
+    assert!(
+        !store
+            .discard_stale_folder_evidence(&unchanged, "synthetic")
+            .unwrap()
+    );
+    let corrected = store
+        .begin_session_write(&retained.key, &retained.source_label)
+        .unwrap();
+    assert!(
+        store
+            .discard_stale_folder_evidence(&corrected, "replacement-file")
+            .unwrap()
+    );
+    let after_correction = store
+        .folder_session_counts(&paths, now + 1, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_correction.counts[&parent].subtree, 0);
+    assert!(store.session(&retained.key).unwrap().is_some());
     let old_write = store
         .begin_session_write(&retained.key, &retained.source_label)
         .unwrap();
