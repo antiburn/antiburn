@@ -152,7 +152,7 @@ pub(super) fn display(
     let mut display = BTreeMap::new();
     let mut counts = BTreeMap::new();
     for (group, mut members) in groups {
-        members.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        members.sort_unstable_by_key(|(rank, _)| *rank);
         let ((_, _, _, _, primary), _) = members[0];
         let common_directories: BTreeSet<_> = members.iter().map(|(_, common)| *common).collect();
         let count = common_directories
