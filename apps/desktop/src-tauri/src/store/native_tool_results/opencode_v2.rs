@@ -1,7 +1,6 @@
 //! Fenced capture progress for OpenCode V2 event sessions.
 
 use std::cell::Cell;
-use std::path::PathBuf;
 
 use antiburn_local::analysis::opencode_v2_capture::{
     CaptureReconciliation, MAX_RECONCILIATION_BINDINGS, MAX_RECONCILIATION_BYTES,
@@ -21,6 +20,7 @@ use crate::store::native_tool_results::opencode_v2_status::{
     OpenCodeV2SourceStatus, SOURCE_SQL, upsert_source_status_in,
 };
 use crate::store::native_tool_results::trace_effects::{InvalidationEffects, PublicationEffects};
+pub(crate) use crate::store::selected_source::OpenCodeDatabaseBinding as OpenCodeV2AdmittedSource;
 use crate::store::selected_source::{
     LIVE_ACTIVATION_SQL, native_opencode_sqlite_format, opencode_v2_source_label,
 };
@@ -50,34 +50,6 @@ pub(crate) struct OpenCodeV2CaptureStart {
     pub cwd: String,
     pub admitted_source: OpenCodeV2AdmittedSource,
     pub baseline_sequence: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct OpenCodeV2AdmittedSource {
-    pub database_path: PathBuf,
-    pub file_identity: String,
-}
-
-impl OpenCodeV2AdmittedSource {
-    pub(crate) fn from_activity_cursor(cursor: &str, session_id: &str) -> Option<Self> {
-        let cursor = cursor.strip_prefix("opencode-admission-v2:")?;
-        let (database_path, admitted_session, file_identity, scope): (
-            PathBuf,
-            String,
-            String,
-            String,
-        ) = serde_json::from_str(cursor).ok()?;
-        (database_path.is_absolute()
-            && admitted_session == session_id
-            && !file_identity.is_empty()
-            && file_identity.len() <= 512
-            && !scope.is_empty())
-        .then_some(Self {
-            database_path,
-            file_identity,
-        })
-    }
 }
 
 #[derive(Debug, Clone)]

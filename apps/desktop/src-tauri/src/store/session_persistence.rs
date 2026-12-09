@@ -308,13 +308,18 @@ fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<
         && record.key.agent == "opencode"
         && record.source_kind == "providerDb"
         && (record.activity_cursor.starts_with("opencode-admission-v1:")
-            || record.activity_cursor.starts_with("opencode-admission-v2:")))
+            || record
+                .activity_cursor
+                .starts_with(selected_source::OPENCODE_DATABASE_CURSOR_PREFIX)))
     .then_some(record.activity_cursor.as_str());
-    let source_path = admission_revision.and_then(|revision| {
-        let value: serde_json::Value =
-            serde_json::from_str(revision.strip_prefix("opencode-admission-v2:")?).ok()?;
-        value.get(0)?.as_str().map(str::to_owned)
-    });
+    let source_path = admission_revision
+        .and_then(|revision| {
+            selected_source::OpenCodeDatabaseBinding::from_activity_cursor(
+                revision,
+                &record.key.session_id,
+            )
+        })
+        .and_then(|binding| binding.database_path.into_os_string().into_string().ok());
     let previous_state = connection
         .query_row(
             "SELECT source_generation, activity_cursor, incarnation FROM session

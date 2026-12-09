@@ -1,5 +1,51 @@
 use super::*;
 use antiburn_local::analysis::SourceFormat;
+use antiburn_local::discovery::{SourceStat, source_path_access};
+
+pub(crate) const OPENCODE_DATABASE_CURSOR_PREFIX: &str = "opencode-admission-v2:";
+
+/// The database file that discovery admitted for one native OpenCode session.
+/// The cursor also binds the provider's raw session ID to that file.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct OpenCodeDatabaseBinding {
+    pub database_path: PathBuf,
+    pub file_identity: String,
+}
+
+impl OpenCodeDatabaseBinding {
+    /// Read the binding only when the cursor names the expected provider session.
+    pub(crate) fn from_activity_cursor(cursor: &str, session_id: &str) -> Option<Self> {
+        let cursor = cursor.strip_prefix(OPENCODE_DATABASE_CURSOR_PREFIX)?;
+        let (database_path, admitted_session, file_identity, scope): (
+            PathBuf,
+            String,
+            String,
+            String,
+        ) = serde_json::from_str(cursor).ok()?;
+        (database_path.is_absolute()
+            && admitted_session == session_id
+            && !file_identity.is_empty()
+            && file_identity.len() <= 512
+            && !scope.is_empty())
+        .then_some(Self {
+            database_path,
+            file_identity,
+        })
+    }
+
+    /// Check the recorded file identity. Run this check on a blocking worker.
+    pub(crate) fn matches_file(&self) -> bool {
+        if !source_path_access(&self.database_path).is_allowed() {
+            return false;
+        }
+        std::fs::File::open(&self.database_path)
+            .ok()
+            .and_then(|file| SourceStat::from_open_std_file(&file))
+            .and_then(|stat| stat.identity)
+            .is_some_and(|identity| identity == self.file_identity)
+    }
+}
 
 pub(crate) const OPENCODE_V1_SOURCE_SQL: &str =
     "s.environment_key = 'native' AND s.agent = 'opencode'

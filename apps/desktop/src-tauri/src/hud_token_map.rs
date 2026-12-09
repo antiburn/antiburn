@@ -416,7 +416,7 @@ pub async fn get_hud_token_map(
         let source = if kind == AgentKind::Pi && record.source_kind == "file" {
             Some(SessionSource::File(record.source_label.clone().into()))
         } else {
-            analysis::locate(kind, &record.key.session_id, wsl_distro).await
+            analysis::locate_indexed_session_source(kind, record).await
         };
         let fingerprint = match &source {
             Some(source) => {

@@ -9,7 +9,8 @@ use super::super::publications::{
     PublicationGapKind, PublicationPolicy, ToolResultBatch, publish_coverage_in,
 };
 use crate::store::selected_source::{
-    LIVE_ACTIVATION_SQL, OPENCODE_V1_SOURCE_SQL, ROOT_SESSION_SQL,
+    LIVE_ACTIVATION_SQL, OPENCODE_DATABASE_CURSOR_PREFIX, OPENCODE_V1_SOURCE_SQL,
+    OpenCodeDatabaseBinding, ROOT_SESSION_SQL,
 };
 use crate::store::{Incarnation, SessionKey, Store};
 
@@ -29,7 +30,7 @@ fn candidates_sql() -> String {
            s.cwd, s.source_generation, s.updated_at_epoch,
            d.cursor_json, d.baseline_sequence, d.retry_count, d.observed_generation,
            d.pending, d.blocked, d.lease_expires_at_epoch, d.next_attempt_at_epoch,
-              d.service_ticket, d.history_gap, d.last_error, s.main_session,
+           d.service_ticket, d.history_gap, d.last_error, s.main_session, s.activity_cursor,
             (d.incarnation IS NULL OR d.incarnation <> s.incarnation
                 OR d.source_label <> s.source_label OR d.cwd IS NOT s.cwd
                  OR d.main_session <> s.main_session) AS reset
@@ -52,6 +53,7 @@ fn candidates_sql() -> String {
 #[derive(Debug, Clone)]
 pub(crate) struct OpenCodeJournalClaim {
     pub key: SessionKey,
+    pub(crate) activity_cursor: String,
     incarnation: Incarnation,
     source_label: String,
     cwd: Option<String>,
@@ -184,7 +186,8 @@ impl Store {
                      COALESCE(last_error NOT IN ('journal-history-incomplete',
                          'journal-main-session-unavailable'), 0),
                      (SELECT d.parser_revision FROM opencode_journal_delivery d WHERE d.environment_key = scheduled.environment_key
-                       AND d.agent = scheduled.agent AND d.session_id = scheduled.session_id)
+                        AND d.agent = scheduled.agent AND d.session_id = scheduled.session_id),
+                     activity_cursor
               FROM scheduled WHERE due_at <= ?2
                ORDER BY {order} service_ticket, session_id
              LIMIT 1",
@@ -200,6 +203,7 @@ impl Store {
                             row.get::<_, String>(1)?,
                             row.get::<_, String>(2)?,
                         ),
+                        activity_cursor: row.get(16)?,
                         incarnation: Incarnation(row.get(3)?),
                         source_label: row.get(4)?,
                         cwd: row.get(5)?,
@@ -587,7 +591,8 @@ fn current_generation(
     claim: &OpenCodeJournalClaim,
     now: i64,
 ) -> Result<Option<i64>> {
-    Ok(tx.query_row("SELECT s.source_generation FROM opencode_journal_delivery d JOIN session s
+    let source = tx.query_row("SELECT s.source_generation, s.activity_cursor
+        FROM opencode_journal_delivery d JOIN session s
         ON s.environment_key = d.environment_key AND s.agent = d.agent AND s.session_id = d.session_id
         WHERE d.environment_key = ?1 AND d.agent = ?2 AND d.session_id = ?3
           AND d.claim_fence = ?4 AND d.cursor_json IS ?5 AND d.lease_expires_at_epoch > ?6
@@ -600,7 +605,25 @@ fn current_generation(
                   OR (r.related_id = s.session_id AND r.kind = 'subagent'))))",
         params![claim.key.environment_key, claim.key.agent, claim.key.session_id,
             claim.claim_fence, claim.cursor_json, now, claim.incarnation.0,
-            claim.source_label, claim.cwd, PARSER_REVISION, claim.main_session], |row| row.get(0)).optional()?)
+            claim.source_label, claim.cwd, PARSER_REVISION, claim.main_session],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    ).optional()?;
+    // An append can advance the generation while the claim reads. A change
+    // of database cannot: its events do not belong to this claim.
+    let binding =
+        |cursor: &str| OpenCodeDatabaseBinding::from_activity_cursor(cursor, &claim.key.session_id);
+    Ok(source.and_then(|(generation, cursor)| {
+        if cursor == claim.activity_cursor
+            || (!cursor.starts_with(OPENCODE_DATABASE_CURSOR_PREFIX)
+                && !claim
+                    .activity_cursor
+                    .starts_with(OPENCODE_DATABASE_CURSOR_PREFIX))
+        {
+            return Some(generation);
+        }
+        let claimed = binding(&claim.activity_cursor)?;
+        (binding(&cursor) == Some(claimed)).then_some(generation)
+    }))
 }
 
 #[cfg(test)]

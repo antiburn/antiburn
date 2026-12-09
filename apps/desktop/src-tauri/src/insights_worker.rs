@@ -267,19 +267,56 @@ fn run_record_pass(
     if record.key.remote_host_id().is_some() {
         return Box::pin(async { analysis::unsupported_evidence_pass() });
     }
+    let opencode_database = crate::store::native_opencode_sqlite_format(
+        &record.key,
+        &record.source_kind,
+        &record.source_label,
+    )
+    .filter(|_| {
+        record.wsl_distro.is_none()
+            && record
+                .activity_cursor
+                .starts_with(crate::store::selected_source::OPENCODE_DATABASE_CURSOR_PREFIX)
+    })
+    .map(|format| (format, record.activity_cursor.clone()));
     run_record_pass_with(
         record,
         signal,
         claim_fence,
         store,
-        &|agent,
-          session_id,
-          wsl_distro,
-          claimed,
-          signal,
-          turn_row_store,
-          fork_parent_session_id| {
+        &move |agent,
+               session_id,
+               wsl_distro,
+               claimed,
+               signal,
+               turn_row_store,
+               fork_parent_session_id| {
+            let opencode_database = opencode_database.clone();
             Box::pin(async move {
+                if let Some((format, cursor)) = opencode_database {
+                    let Some(source) =
+                        analysis::locate_opencode_database(&session_id, format, &cursor).await
+                    else {
+                        return analysis::unavailable_evidence_pass(
+                            PassOutcome::SourceMissing,
+                            None,
+                            None,
+                        );
+                    };
+                    return analysis::analyze_located_for_evidence(
+                        agent,
+                        &session_id,
+                        claimed,
+                        signal,
+                        turn_row_store,
+                        fork_parent_session_id,
+                        analysis::LocatedTranscripts {
+                            source,
+                            children: Vec::new(),
+                        },
+                    )
+                    .await;
+                }
                 analysis::analyze_for_evidence(
                     agent,
                     &session_id,

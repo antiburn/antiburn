@@ -175,6 +175,75 @@ pub(crate) async fn run_page(store: &Store, source: SessionSource, now: i64) -> 
     .unwrap()
 }
 
+fn record_with_database_binding(fixture: &SyntheticJournal, revision: &str) -> SessionRecord {
+    use crate::store::selected_source::OPENCODE_DATABASE_CURSOR_PREFIX;
+    use antiburn_local::discovery::SourceStat;
+
+    let mut record = fixture.record("/synthetic");
+    let path = fixture.path.canonicalize().unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let identity = SourceStat::from_open_std_file(&file)
+        .unwrap()
+        .identity
+        .unwrap();
+    record.source_fingerprint = None;
+    record.updated_at_epoch = Some(100);
+    record.activity_cursor = format!(
+        "{OPENCODE_DATABASE_CURSOR_PREFIX}{}",
+        json!([path, record.key.session_id, identity, revision])
+    );
+    record
+}
+
+#[tokio::test]
+async fn journal_reads_the_admitted_database_after_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    let mut admitted = SyntheticJournal::new(16);
+    let mut duplicate = SyntheticJournal::new(16);
+    admitted.result(1);
+    duplicate.result(2);
+    let record = record_with_database_binding(&admitted, "first-snapshot");
+    store
+        .upsert_sessions(std::slice::from_ref(&record), &[])
+        .unwrap();
+    SyntheticJournal::enable_live(&store, "/synthetic");
+    drop(store);
+
+    let store = Store::open(directory.path()).unwrap();
+    assert!(
+        process_next(&store, &|| 100, &|_| {}, &|| {})
+            .await
+            .unwrap()
+    );
+    let results = store.native_tool_results_current(&record.key).unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].result.call_id.as_deref(), Some("call-1"));
+}
+
+#[test]
+fn journal_claim_accepts_an_append_but_rejects_a_database_change() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory(directory.path()).unwrap();
+    let admitted = SyntheticJournal::new(16);
+    let duplicate = SyntheticJournal::new(16);
+    SyntheticJournal::enable_live(&store, "/synthetic");
+    store
+        .upsert_sessions(&[record_with_database_binding(&admitted, "initial")], &[])
+        .unwrap();
+    let claim = store.claim_next_opencode_journal(100, 60).unwrap().unwrap();
+
+    store
+        .upsert_sessions(&[record_with_database_binding(&admitted, "append")], &[])
+        .unwrap();
+    assert!(store.renew_opencode_journal_lease(&claim, 101, 60).unwrap());
+
+    store
+        .upsert_sessions(&[record_with_database_binding(&duplicate, "new")], &[])
+        .unwrap();
+    assert!(!store.renew_opencode_journal_lease(&claim, 102, 60).unwrap());
+}
+
 #[tokio::test]
 async fn cold_journal_reads_require_an_enabled_exact_native_live_scope_and_an_active_main_session()
 {
@@ -353,8 +422,8 @@ async fn productive_journals_rotate_durably_and_drain_after_activity_expires_wit
                     order.lock().unwrap().push(key.session_id.clone());
                 },
                 &|| {},
-                &|key| {
-                    let source = if key.session_id == "first" {
+                &|claim| {
+                    let source = if claim.key.session_id == "first" {
                         first_source.clone()
                     } else {
                         second_source.clone()
