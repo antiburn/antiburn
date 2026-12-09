@@ -28,7 +28,6 @@ const emptyFolder = {
   displayPath: "/Example/Empty folder",
   kind: "folder",
   access: "ready",
-  sessionCount: { status: "checking" },
 } as const
 
 const binding = {
@@ -110,7 +109,10 @@ it("keeps an onboarding draft through Back and save failure, then completes afte
   render(<CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={done} />)
   const add = await screen.findByRole("button", { name: "Add folder" })
   fireEvent.click(add)
-  expect(await screen.findByText("Checking local sessions…")).toBeVisible()
+  expect(
+    await screen.findByRole("button", { name: "Workspace for Empty folder, Personal" }),
+  ).toBeEnabled()
+  expect(screen.queryByText("0 sessions")).toBeNull()
   expect(folderSync.inspect).toHaveBeenCalledExactlyOnceWith(binding, emptyFolder.displayPath)
   expect(folderSync.save).not.toHaveBeenCalled()
   fireEvent.click(screen.getByRole("button", { name: "Back" }))

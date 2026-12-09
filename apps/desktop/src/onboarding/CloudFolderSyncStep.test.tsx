@@ -92,6 +92,38 @@ async function chooseWorkspace(folder: string, workspace: string) {
   const option = await screen.findByRole("menuitemradio", { name: workspace })
   fireEvent.click(option)
 }
+
+it("uses distinct subtree and exact totals as the parent expands", () => {
+  const folders = inputs.folders.map((folder) => {
+    if (folder.id === "studio")
+      return {
+        ...folder,
+        sessionCount: { status: "lower-bound", exact: 2, subtree: 3 } as const,
+      }
+    if (folder.id === "brand")
+      return {
+        ...folder,
+        sessionCount: { status: "lower-bound", exact: 0, subtree: 1 } as const,
+      }
+    return folder
+  })
+  render(
+    <CloudFolderSyncStep
+      inputs={{ ...inputs, folders }}
+      actions={callbacks()}
+      seed={{ roots: [{ folderId: "studio", workspaceId: "personal" }] }}
+    />,
+  )
+  const disclosure = screen.getByRole("button", { name: "Subfolders of Studio" })
+  if (disclosure.getAttribute("aria-expanded") === "true") fireEvent.click(disclosure)
+  expect(screen.getByText("At least 3 sessions")).toBeVisible()
+  fireEvent.click(disclosure)
+  expect(screen.getByText("At least 2 sessions")).toBeVisible()
+  expect(screen.queryByText("At least 3 sessions")).toBeNull()
+  expect(screen.queryByText("At least 0 sessions")).toBeNull()
+  expect(screen.queryByText("At least 1 session")).toBeNull()
+})
+
 it("submits an immutable zero-session choice once and keeps local navigation separate", async () => {
   const startSync = vi.fn<(ready: readonly ReadyFolder[]) => void>()
   const actions = callbacks({

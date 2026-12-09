@@ -11,9 +11,11 @@ export type Folder = {
   access: "ready" | "requires-access"
   organizationLabel?: string
   counts?: { sessions?: number; clones?: number; worktrees?: number }
-  sessionCount?:
-    | { status: "current" | "last-checked"; count: number }
-    | { status: "checking" | "incomplete" | "unavailable" }
+  sessionCount?: {
+    status: "current" | "last-checked" | "lower-bound"
+    exact: number
+    subtree: number
+  }
 }
 /** A destination supplied by the host. */
 export type Workspace = {

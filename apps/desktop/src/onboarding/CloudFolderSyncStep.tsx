@@ -267,29 +267,31 @@ function Confirmation({
     </dialog>
   )
 }
+const countScope =
+  "Counts show local sessions active in the last 30 days. Collapsed folders include subfolders."
+
 function Identity({
   folder,
   blocked = false,
   childCount = 0,
+  includeSubfolders = childCount > 0,
 }: {
   folder: Folder
   blocked?: boolean
   childCount?: number
+  includeSubfolders?: boolean
 }) {
   const Icon = blocked ? FolderLock : folder.kind === "repository" ? FolderGit2 : FolderIcon
   const counts = folder.counts
   const sessionCount = folder.sessionCount
   let sessionLabel: string | undefined
-  if (sessionCount?.status === "current" || sessionCount?.status === "last-checked") {
-    const count = sessionCount.count
-    sessionLabel = `${count} local ${count === 1 ? "session" : "sessions"} in 30 days`
-    if (sessionCount.status === "last-checked") sessionLabel += " (last checked)"
-  } else if (sessionCount) {
-    sessionLabel = {
-      checking: "Checking local sessions…",
-      incomplete: "Local session count incomplete",
-      unavailable: "Local session count unavailable",
-    }[sessionCount.status]
+  if (sessionCount) {
+    const count = includeSubfolders ? sessionCount.subtree : sessionCount.exact
+    if (sessionCount.status !== "lower-bound" || count > 0) {
+      sessionLabel = `${count} ${count === 1 ? "session" : "sessions"}`
+      if (sessionCount.status === "last-checked") sessionLabel += " (last checked)"
+      if (sessionCount.status === "lower-bound") sessionLabel = `At least ${sessionLabel}`
+    }
   } else if (counts?.sessions !== undefined) {
     sessionLabel = `${counts.sessions} ${counts.sessions === 1 ? "session" : "sessions"}`
   }
@@ -321,7 +323,7 @@ function Identity({
           {blocked && <span className="folder-sync-warning">Access needed</span>}
           <>
             {sessionLabel && (
-              <span>
+              <span aria-description={countScope}>
                 <MessageSquare size={12} aria-hidden />
                 {sessionLabel}
               </span>
@@ -332,7 +334,7 @@ function Identity({
                 {counts.clones} {counts.clones === 1 ? "clone" : "clones"}
               </span>
             )}
-            {counts?.worktrees !== undefined && (sessionCount || counts.worktrees > 0) && (
+            {counts?.worktrees !== undefined && (
               <span>
                 <GitBranch size={12} aria-hidden />
                 {counts.worktrees} {counts.worktrees === 1 ? "worktree" : "worktrees"}
@@ -709,6 +711,7 @@ export function CloudFolderSyncStep({
             folder={row.folder}
             blocked={!!row.blockedBy}
             childCount={!row.expanded ? row.children.length : 0}
+            includeSubfolders={!row.expanded && row.children.length > 0}
           />
           <div className="folder-sync-actions">
             {row.blockedBy ? (
@@ -844,6 +847,9 @@ export function CloudFolderSyncStep({
   const Root = settings ? "div" : "main"
   const list = (
     <div className="folder-sync-lists">
+      <p className="type-callout text-onboarding-muted">
+        {countScope} Only supported Codex logs include file changes.
+      </p>
       <section aria-label="Added folders">
         {rows.length ? (
           <ul className="folder-sync-panel">{renderRows(rows)}</ul>

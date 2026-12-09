@@ -4,11 +4,8 @@ use super::super::folder_catalog::{
     CatalogStatus, Folder, FolderAccess, FolderCatalog, FolderId, FolderRoots, WorktreeCount,
     inspect_selected_folder,
 };
-use crate::{
-    scan::ScanController,
-    store::{Store, model::CURRENT_WINDOW_DAYS},
-};
-use rusqlite::params;
+use crate::store::{Store, folder_session_evidence::FolderSessionCounts};
+use antiburn_local::discovery::session_history::local_absolute_path;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -17,7 +14,6 @@ use std::{
 use tauri::{AppHandle, Manager};
 
 const MAX_ROWS: usize = 512;
-const SESSION_SECONDS: i64 = CURRENT_WINDOW_DAYS as i64 * 86_400;
 
 type Rows = BTreeMap<String, Folder>;
 
@@ -41,7 +37,8 @@ pub(super) struct FolderRow {
     kind: &'static str,
     access: &'static str,
     counts: Counts,
-    session_count: Count,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_count: Option<Count>,
 }
 
 #[derive(Default, Serialize)]
@@ -53,11 +50,7 @@ struct Counts {
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "kebab-case")]
 enum Count {
-    Current { count: u64 },
-    LastChecked { count: u64 },
-    Checking,
-    Incomplete,
-    Unavailable,
+    LowerBound { exact: u64, subtree: u64 },
 }
 
 /// One device-local crawl per editor host. A snapshot merges pages by ID.
@@ -70,7 +63,8 @@ pub(super) struct Catalog {
     picked: BTreeSet<PathBuf>,
     retired: BTreeSet<String>,
     directory_ids: BTreeMap<String, FolderId>,
-    counts: BTreeMap<String, u64>,
+    count_paths: Vec<PathBuf>,
+    counts: Option<FolderSessionCounts>,
     worktrees: BTreeMap<String, u32>,
 }
 
@@ -288,29 +282,35 @@ impl Catalog {
     pub(super) async fn rows(
         &mut self,
         app: &AppHandle,
-        status: CatalogStatus,
+        _status: CatalogStatus,
         inspected: Option<&str>,
     ) -> Vec<FolderRow> {
         let store = app.state::<Store>().inner().clone();
-        let folders: Vec<_> = self
+        let mut paths: Vec<_> = self
             .rows
             .values()
             .filter(|folder| folder.access == FolderAccess::Ready)
-            .map(|folder| (folder.id.as_str().to_owned(), folder.path.clone()))
+            .map(|folder| folder.path.clone())
             .collect();
-        let checked = tokio::task::spawn_blocking(move || session_counts(&store, folders))
-            .await
-            .ok()
-            .and_then(Result::ok);
-        let scan = app.state::<ScanController>();
-        let scan_status = scan.status();
-        let current = scan.first_current_pass_done()
-            && !scan_status.running
-            && !scan_status.cancelled
-            && scan_status.error.is_none();
-        if current && let Some(checked) = &checked {
-            self.counts
-                .extend(checked.iter().map(|(id, count)| (id.clone(), *count)));
+        paths.sort_unstable();
+        paths.dedup();
+        if self.count_paths != paths {
+            self.count_paths = paths.clone();
+            self.counts = None;
+        }
+        let previous = self
+            .counts
+            .as_ref()
+            .map(|counts| (counts.revision, counts.expires_at));
+        let now = super::super::now();
+        match tokio::task::spawn_blocking(move || {
+            store.folder_session_counts(&paths, now, previous)
+        })
+        .await
+        {
+            Ok(Ok(Some(counts))) => self.counts = Some(counts),
+            Ok(Ok(None)) => {}
+            _ => self.counts = None,
         }
         let worktree_check = inspected
             .and_then(|id| self.walk.as_ref().zip(self.rows.get(id)))
@@ -336,16 +336,20 @@ impl Catalog {
             .values()
             .map(|folder| {
                 let id = folder.id.as_str();
-                let count = self.counts.get(id).copied();
                 let access = folder.access == FolderAccess::Ready;
-                let session_count = match (access, checked.is_some(), count, status, current) {
-                    (false, _, _, _, _) | (true, false, None, _, _) => Count::Unavailable,
-                    (true, true, Some(count), _, true) => Count::Current { count },
-                    (true, _, Some(count), _, _) => Count::LastChecked { count },
-                    (_, _, None, CatalogStatus::More, _) => Count::Checking,
-                    (_, _, None, _, _) if scan_status.running => Count::Checking,
-                    (_, _, None, _, _) => Count::Incomplete,
-                };
+                let session_count = self
+                    .counts
+                    .as_ref()
+                    .filter(|_| access)
+                    .and_then(|counts| {
+                        let path = local_absolute_path(folder.path.to_str()?)?;
+                        counts.counts.get(&path)
+                    })
+                    .filter(|count| count.subtree > 0)
+                    .map(|count| Count::LowerBound {
+                        exact: count.exact,
+                        subtree: count.subtree,
+                    });
                 FolderRow {
                     id: id.into(),
                     parent_id: folder
@@ -375,32 +379,4 @@ fn path_name(path: &Path) -> String {
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
         .into_owned()
-}
-
-fn session_counts(
-    store: &Store,
-    folders: Vec<(String, PathBuf)>,
-) -> rusqlite::Result<BTreeMap<String, u64>> {
-    let now = super::super::now();
-    let connection = store.lock();
-    let mut query = connection.prepare(
-        "SELECT count(*) FROM session
-         WHERE environment_key = 'native' AND recorded_cwd = ?1
-           AND recorded_cwd <> ''
-           AND updated_at_epoch BETWEEN ?2 AND ?3",
-    )?;
-    folders
-        .into_iter()
-        .map(|(id, path)| {
-            let count = query.query_row(
-                params![
-                    path.to_string_lossy(),
-                    now.saturating_sub(SESSION_SECONDS),
-                    now
-                ],
-                |row| row.get(0),
-            )?;
-            Ok((id, count))
-        })
-        .collect()
 }
