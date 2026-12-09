@@ -90,14 +90,17 @@ impl SpoolClaim {
 
     /// Read the saved state without reading or opening any native source.
     /// Missing records with a publication or deletion marker return an error.
-    /// Export claims reject a nonempty preparation before the caller reopens
-    /// the source. Saved claims can inspect it for recovery.
+    /// Export claims reject a cancelled record or nonempty preparation before
+    /// the caller reopens the source. Saved claims can inspect them for recovery.
     pub fn entry(&mut self) -> Result<Option<QueueEntry>> {
         self.spool.check_lock()?;
         match self.spool.open_entry(&self.identity.capture_id) {
             Ok((directory, mut entry)) => {
                 if entry.identity != self.identity {
                     return Err(Error::IdentityMismatch);
+                }
+                if self.export && entry.state == CaptureState::Cancelled {
+                    return Err(Error::InterruptedCapture);
                 }
                 if !self.spool.recheck_damaged_entry(&directory, &mut entry)? {
                     return Ok(None);

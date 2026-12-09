@@ -44,6 +44,21 @@ pub trait TransportFactory: Send + Sync + 'static {
         delivery: &Delivery,
         transport: &mut Self::Adapter,
     ) -> Result<u64, TransportError>;
+
+    /// Report a service-directed wait for the most recent failed request.
+    /// The worker saves this wait without changing the capture identity.
+    fn retry_wait(&self, _transport: &Self::Adapter) -> Option<RetryWait> {
+        None
+    }
+}
+
+/// Retry scope for a failed capture API request.
+#[derive(Clone, Copy)]
+pub enum RetryWait {
+    /// Defer only the current delivery.
+    Delivery(Duration),
+    /// Defer requests to the same service, account, and destination.
+    Destination(Duration),
 }
 
 /// Worker startup or durable state failure. Per-delivery failures keep the
@@ -96,6 +111,8 @@ enum Outcome {
     QueueFailed(QueueError),
     Retry,
 }
+
+type LaneResult = (String, Outcome, u32, Option<RetryWait>);
 
 impl<T: TransportFactory> Runtime<T> {
     /// Take the existing exclusive spool lock before starting the worker. The
@@ -169,8 +186,8 @@ impl<T: TransportFactory> Runtime<T> {
 
     async fn fill_lanes(
         &self,
-        exports: &mut JoinSet<(String, Outcome, u32)>,
-        transfers: &mut JoinSet<(String, Outcome, u32)>,
+        exports: &mut JoinSet<LaneResult>,
+        transfers: &mut JoinSet<LaneResult>,
         transfer_ids: &mut Vec<String>,
         stop: &watch::Receiver<bool>,
     ) -> Result<(), RuntimeError> {
@@ -216,32 +233,49 @@ impl<T: TransportFactory> Runtime<T> {
 
     async fn checkpoint(
         &self,
-        (id, outcome, failures): (String, Outcome, u32),
+        (id, outcome, failures, wait): LaneResult,
     ) -> Result<(), RuntimeError> {
+        let delay_hint = match wait {
+            Some(RetryWait::Destination(delay)) => {
+                self.queue.defer_destination(&id, delay).await?;
+                Duration::ZERO
+            }
+            Some(RetryWait::Delivery(delay)) => delay,
+            None => Duration::ZERO,
+        };
         match outcome {
             Outcome::Saved {
                 entry,
                 delay,
                 failed,
             } => {
-                let delay = if failed { retry_delay(failures) } else { delay };
+                let delay = if failed {
+                    retry_delay(failures).max(delay_hint)
+                } else {
+                    delay
+                };
                 self.queue.save_entry(*entry, delay, failed).await?;
             }
             Outcome::Released => self.queue.release(&id).await?,
             Outcome::Stale => self.queue.mark_stale(&id).await?,
             Outcome::Blocked => self.queue.mark_blocked(&id).await?,
             Outcome::QueueFailed(error) => return Err(error.into()),
-            Outcome::Retry => self.queue.defer(&id, retry_delay(failures)).await?,
+            Outcome::Retry => {
+                self.queue
+                    .defer(&id, retry_delay(failures).max(delay_hint))
+                    .await?
+            }
         }
         Ok(())
     }
 }
 
 impl<T: TransportFactory> Worker<T> {
-    fn step(&self, work: Work) -> (String, Outcome, u32) {
+    fn step(&self, work: Work) -> LaneResult {
+        let mut wait = None;
         let result = match work.state {
-            DeliveryState::Selected => self.capture(&work.delivery, work.export_started),
-            DeliveryState::Frozen => self.transfer(&work.delivery),
+            DeliveryState::Selected => self.capture(&work.delivery, work.export_started, &mut wait),
+            DeliveryState::Frozen => self.transfer(&work.delivery, &mut wait),
             DeliveryState::Accepted => self.release(&work.delivery),
             DeliveryState::Stale | DeliveryState::Blocked => {
                 unreachable!("queue returned an inactive delivery")
@@ -256,12 +290,22 @@ impl<T: TransportFactory> Worker<T> {
             }
             Err(_) => Outcome::Retry,
         };
-        (work.delivery.identity.capture_id, outcome, work.failures)
+        (
+            work.delivery.identity.capture_id,
+            outcome,
+            work.failures,
+            wait,
+        )
     }
 
     /// Reuse a complete spool record after a crash between spool and SQLite
     /// writes. An absent spool after possible dispatch cannot authorize capture.
-    fn capture(&self, delivery: &Delivery, export_started: bool) -> Result<Outcome, CaptureError> {
+    fn capture(
+        &self,
+        delivery: &Delivery,
+        export_started: bool,
+        wait: &mut Option<RetryWait>,
+    ) -> Result<Outcome, CaptureError> {
         let mut claim = self.spool.claim_export(delivery.identity.clone())?;
         let saved = claim.entry()?;
         if let Some(entry) = &saved {
@@ -272,12 +316,34 @@ impl<T: TransportFactory> Worker<T> {
             return Err(CaptureError::InterruptedCapture);
         }
         let mut transport = self.transport.connect(delivery)?;
-        let candidate = match self.prepare(delivery, &mut claim, &mut transport) {
+        let result =
+            self.capture_source(delivery, export_started, saved, &mut claim, &mut transport);
+        *wait = self.transport.retry_wait(&transport);
+        result
+    }
+
+    /// Keep reservation replay and export on the same adapter and saved binding.
+    fn capture_source(
+        &self,
+        delivery: &Delivery,
+        export_started: bool,
+        saved: Option<QueueEntry>,
+        claim: &mut SpoolClaim,
+        transport: &mut T::Adapter,
+    ) -> Result<Outcome, CaptureError> {
+        let candidate = match self.prepare(delivery, claim, transport) {
             Ok(candidate) => candidate,
             Err(error) => {
-                if saved.is_some_and(|entry| entry.can_replay_reservation()) {
-                    self.mark_reservation_intent(delivery)?;
-                    claim.replay_reservation(&mut transport)?;
+                if self.transport.retry_wait(transport).is_none()
+                    && saved.is_some_and(|entry| entry.can_replay_reservation())
+                {
+                    if let Err(error) = self
+                        .queue
+                        .mark_reservation_intent(&delivery.identity.capture_id)
+                    {
+                        return Ok(Outcome::QueueFailed(error));
+                    }
+                    claim.replay_reservation(transport)?;
                 }
                 if matches!(error, CaptureError::SourceChanged)
                     && !export_started
@@ -292,13 +358,24 @@ impl<T: TransportFactory> Worker<T> {
             .source_version
             .starts_with(antiburn_cloud_capture::FILE_GENERATION_PREFIX)
             .then_some(delivery.source_version.as_str());
+        let mut checkpoint_error = None;
         let entry = claim.capture(
             &candidate,
             expected_generation,
             Default::default(),
-            &mut transport,
-            || self.mark_reservation_intent(delivery),
+            transport,
+            || {
+                self.queue
+                    .mark_reservation_intent(&delivery.identity.capture_id)
+                    .map_err(|error| {
+                        checkpoint_error = Some(error);
+                        CaptureError::Busy
+                    })
+            },
         );
+        if let Some(error) = checkpoint_error {
+            return Ok(Outcome::QueueFailed(error));
+        }
         if matches!(
             entry,
             Err(CaptureError::SourceChanged | CaptureError::FileGenerationChanged)
@@ -309,12 +386,6 @@ impl<T: TransportFactory> Worker<T> {
         }
         let entry = entry?;
         Ok(saved_outcome(entry, Duration::ZERO))
-    }
-
-    fn mark_reservation_intent(&self, delivery: &Delivery) -> antiburn_cloud_capture::Result<()> {
-        self.queue
-            .mark_reservation_intent(&delivery.identity.capture_id)
-            .map_err(|_| CaptureError::Transport(TransportError::Rejected))
     }
 
     fn prepare(
@@ -352,7 +423,11 @@ impl<T: TransportFactory> Worker<T> {
         Ok(candidate)
     }
 
-    fn transfer(&self, delivery: &Delivery) -> Result<Outcome, CaptureError> {
+    fn transfer(
+        &self,
+        delivery: &Delivery,
+        wait: &mut Option<RetryWait>,
+    ) -> Result<Outcome, CaptureError> {
         let mut claim = self.spool.claim_saved(delivery.identity.clone())?;
         let saved = claim.entry()?.ok_or(CaptureError::InterruptedCapture)?;
         if saved.state == CaptureState::Accepted {
@@ -388,6 +463,7 @@ impl<T: TransportFactory> Worker<T> {
                 Err(error) => return Ok(Outcome::QueueFailed(error)),
             }
         }
+        *wait = self.transport.retry_wait(&transport);
         let step = match result {
             Ok(step) => step,
             Err(_) => {

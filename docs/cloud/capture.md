@@ -68,6 +68,12 @@ reply it uses the same ID and body. It saves verified integrity acceptance and
 byte counts in SQLite before it releases the spool record and chunks. A restart
 can finish that commit from the spool receipt without access to the source.
 
+An HTTP 403 from the capture API saves a 60 to 300 second wait for new claims
+at the same service, account, and destination. It does not block local receipt
+release or other destinations. HTTP 429 and server errors can extend one
+delivery's retry delay with a `Retry-After` hint bounded to 1 to 300 seconds.
+These waits survive a worker restart.
+
 The Unix loopback tests cover eight receipts: Claude Code root and child, Codex,
 Pi, OpenCode V2, Cursor CLI, Cursor IDE inline composer, and Cursor Desktop
 chunked composer. The two Cursor composer cases use separate workspace and global
