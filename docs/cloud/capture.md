@@ -766,7 +766,11 @@ first header contains a UUID. The second contains the attempt's fixed deadline
 in RFC 3339 UTC. Both must occur exactly once or both must be absent. Desktop
 can use status without these headers until it saves an attempt ID. After that,
 Desktop retries a status reply that lacks matching headers. It keeps its saved
-receipts and bytes. Additional response JSON fields do not change these rules.
+receipts and bytes. A part URL reply can omit both headers even when Desktop
+has saved an attempt. Desktop uses the saved deadline and still checks the
+signed URL and any explicit expiry. When a part URL reply includes the
+headers, they must match the saved attempt. Additional response JSON fields
+do not change these rules.
 
 Cloud sets a 24-hour deadline for each attempt. The worker uses the service
 deadline and does not extend it on activity. `Spool::open` checks expired

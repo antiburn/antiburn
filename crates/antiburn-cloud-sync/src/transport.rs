@@ -620,7 +620,9 @@ impl HttpTransport {
         if response.status != 200 {
             return Err(TransportError::Rejected.into());
         }
-        if response.attempt != self.known_attempt {
+        // Cloud can omit attempt headers on the signed part grant. A grant
+        // cannot replace the attempt that the worker checked through status.
+        if response.attempt.is_some() && response.attempt != self.known_attempt {
             return Err(TransportError::Offline.into());
         }
         let part = serde_json::from_slice(&response.body).map_err(|_| TransportError::Rejected)?;

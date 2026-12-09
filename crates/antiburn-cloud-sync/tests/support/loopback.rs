@@ -291,16 +291,19 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
     } else {
         let (response, release, expiry) = {
             let mut state = shared.lock().unwrap();
+            let expiry = if request.target.ends_with("/part-urls")
+                || request.target.ends_with("/finalize")
+            {
+                None
+            } else {
+                state.attempt_expires_at
+            };
             let release = request
                 .target
                 .strip_prefix("/v1/captures/")
                 .and_then(|target| target.strip_suffix("/finalize"))
                 .and_then(|id| state.stalled_finalizations.remove(id));
-            (
-                api_request(request, origin, &mut state),
-                release,
-                state.attempt_expires_at,
-            )
+            (api_request(request, origin, &mut state), release, expiry)
         };
         if let Some(release) = release {
             release.acquire().await.unwrap().forget();

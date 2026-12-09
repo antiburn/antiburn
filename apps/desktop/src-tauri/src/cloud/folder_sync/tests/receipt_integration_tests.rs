@@ -237,8 +237,11 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
     let project = root.join("empty-project");
     fs::create_dir(&project).unwrap();
     let server = loopback::Loopback::start().await;
-    server.state.lock().unwrap().part_origin =
-        Some(server.service.resource.replace("127.0.0.1", "localhost"));
+    {
+        let mut state = server.state.lock().unwrap();
+        state.part_origin = Some(server.service.resource.replace("127.0.0.1", "localhost"));
+        state.attempt_expires_at = Some("2099-01-01T00:00:00Z");
+    }
     let owner = PolicyOwner {
         issuer: server.service.issuer.clone(),
         resource: server.service.resource.clone(),
