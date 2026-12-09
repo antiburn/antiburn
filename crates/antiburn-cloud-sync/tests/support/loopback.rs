@@ -52,7 +52,7 @@ pub struct State {
     pub lose_first_finalization: bool,
     pub hold_integrity: bool,
     pub status_reads: Vec<String>,
-    pub attempt_expires_at: Option<&'static str>,
+    pub attempt_expires_at: Option<String>,
     pub pending_first_finalization: bool,
     pub refuse_first_part_grant: bool,
     pub part_origin: Option<String>,
@@ -296,7 +296,7 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
             {
                 None
             } else {
-                state.attempt_expires_at
+                state.attempt_expires_at.clone()
             };
             let release = request
                 .target
@@ -309,7 +309,7 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
             release.acquire().await.unwrap().forget();
         }
         if let Some((status, body)) = response {
-            write_response(&mut stream, status, &body, expiry).await;
+            write_response(&mut stream, status, &body, expiry.as_deref()).await;
         }
     }
 }

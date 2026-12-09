@@ -217,7 +217,14 @@ impl<T: TransportFactory> Runtime<T> {
                     check_capacity = false;
                 }
                 let schedule = if retiring {
-                    Schedule::default()
+                    // Keep receipt deadlines active while the spool waits for its claims.
+                    Schedule {
+                        expires_at_ms: self
+                            .queue
+                            .next_receipt_expiry(expiry_notified_through_ms)
+                            .await?,
+                        ..Schedule::default()
+                    }
                 } else {
                     self.queue
                         .schedule(

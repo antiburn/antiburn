@@ -820,6 +820,20 @@ impl Queue {
         .await
     }
 
+    /// Retire due receipt credit and get the next deadline without selecting work.
+    pub(crate) async fn next_receipt_expiry(
+        &self,
+        notified_through_ms: i64,
+    ) -> Result<Option<i64>> {
+        self.read(move |tx| {
+            Ok(next_receipt_expiry_in(
+                tx,
+                notified_through_ms.min(now_ms()),
+            )?)
+        })
+        .await
+    }
+
     /// Take the newest ready jobs in one snapshot. When all spool slots are
     /// used, only check existing spool IDs in the export lane.
     /// Include receipt deadlines that passed since the last notification.
@@ -874,12 +888,8 @@ impl Queue {
                         active[index] = id;
                     }
                 }
-                schedule.expires_at_ms = tx.query_row(
-                    "SELECT min(attempt_expires_at_ms) FROM sync_deliveries
-                 WHERE state = 'frozen' AND confirmed_bytes > 0 AND attempt_expires_at_ms > ?1",
-                    [expiry_notified_through_ms.min(now)],
-                    |row| row.get(0),
-                )?;
+                schedule.expires_at_ms =
+                    next_receipt_expiry_in(tx, expiry_notified_through_ms.min(now))?;
                 Ok((schedule, malformed))
             })
             .await?;
@@ -1243,6 +1253,15 @@ fn open(path: &Path) -> Result<Connection> {
     connection.pragma_update(None, "synchronous", "FULL")?;
     connection.pragma_update(None, "cache_size", -512)?;
     Ok(connection)
+}
+
+fn next_receipt_expiry_in(tx: &Transaction<'_>, after_ms: i64) -> rusqlite::Result<Option<i64>> {
+    tx.query_row(
+        "SELECT min(attempt_expires_at_ms) FROM sync_deliveries
+         WHERE state = 'frozen' AND confirmed_bytes > 0 AND attempt_expires_at_ms > ?1",
+        [after_ms],
+        |row| row.get(0),
+    )
 }
 
 /// Keep a retired deadline as `-deadline - 1`. An older checkpoint for the

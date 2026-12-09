@@ -249,7 +249,7 @@ async fn pending_expired_attempt_replays_only_an_unconfirmed_finalize() {
         worker.await.unwrap().unwrap();
 
         // The first status reply with attempt headers arrives after expiry.
-        server.state.lock().unwrap().attempt_expires_at = Some("2025-01-01T00:00:00Z");
+        server.state.lock().unwrap().attempt_expires_at = Some("2025-01-01T00:00:00Z".into());
         advance_retry(&queue, false).await;
         let (stop, worker) = start(
             tree.open(queue.clone(), &server.service, Providers::new(), true)
@@ -550,6 +550,95 @@ async fn paused_receipt_expiry_during_a_queue_read_still_notifies() {
     assert_eq!(server.state.lock().unwrap().status_reads.len(), probes);
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn receipt_expiry_notifies_while_a_claim_delays_spool_retirement() {
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let held = tree.pi(&server.service, "held", 1);
+    let later = tree.pi(&server.service, "later-expiry", 2);
+    let waiting = tree.pi(&server.service, "waiting", 3);
+    let release = Arc::new(Semaphore::new(0));
+    let runtime = tree
+        .open(queue.clone(), &server.service, providers(), true)
+        .await;
+    let expiry = time::OffsetDateTime::now_utc() + time::Duration::seconds(5);
+    {
+        let mut state = server.state.lock().unwrap();
+        state.attempt_expires_at = Some(format!(
+            "{}T{:02}:{:02}:{:02}Z",
+            expiry.date(),
+            expiry.hour(),
+            expiry.minute(),
+            expiry.second(),
+        ));
+        state
+            .stalled_finalizations
+            .insert("held".into(), release.clone());
+    }
+    queue.enqueue(vec![held.clone()]).await.unwrap();
+    let (stop, worker) = start(runtime);
+    until_checked(&server, async || {
+        server.state.lock().unwrap().finalizations == ["held"]
+    })
+    .await;
+
+    // Keep a second credit deadline in SQLite. The held claim has the first
+    // deadline in both SQLite and the spool.
+    let first_bytes: u64 = queue
+        .write::<_, QueueError>(move |tx| {
+            let (deadline, confirmed): (i64, u64) = tx.query_row(
+                "SELECT attempt_expires_at_ms, confirmed_bytes FROM sync_deliveries
+                 WHERE capture_id = 'held'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert!(deadline > 0 && confirmed > 0);
+            Queue::enqueue_in(tx, vec![later, waiting])?;
+            tx.execute(
+                "UPDATE sync_deliveries SET state = 'frozen', required_bytes = 100,
+                     confirmed_bytes = 100, attempt_expires_at_ms = ?1, ready_at_ms = ?2
+                 WHERE capture_id = 'later-expiry'",
+                rusqlite::params![deadline + 1_500, i64::MAX],
+            )?;
+            tx.execute(
+                "UPDATE sync_deliveries SET ready_at_ms = ?1 WHERE capture_id = 'waiting'",
+                [deadline + 500],
+            )?;
+            Ok(confirmed)
+        })
+        .await
+        .unwrap();
+
+    let mut changes = queue.subscribe_changes();
+    let notifications = tokio::time::timeout(Duration::from_secs(9), async {
+        for expected_bytes in [first_bytes, first_bytes + 100] {
+            loop {
+                // Wait for the worker to notify before reading. A read can
+                // retire credit on its own.
+                changes.changed().await.unwrap();
+                let service = held.service.clone();
+                let account = held.identity.account_id.clone();
+                let counts = queue
+                    .read::<_, QueueError>(move |tx| Queue::outstanding_in(tx, &service, &account))
+                    .await
+                    .unwrap();
+                if counts.measured_bytes >= expected_bytes {
+                    assert_eq!(counts.measured_bytes, expected_bytes);
+                    break;
+                }
+            }
+        }
+    })
+    .await;
+    let reserves = server.state.lock().unwrap().reserves.len();
+    stop.send(true).unwrap();
+    release.add_permits(1);
+    worker.await.unwrap().unwrap();
+    notifications.expect("worker did not notify at both receipt deadlines");
+    assert_eq!(reserves, 1);
 }
 
 #[tokio::test]
