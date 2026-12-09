@@ -45,11 +45,15 @@ destinations. Desktop needs folder approval before it can sync.
    If a save reports a conflict, select **Reload saved folders** and review your
    choices before trying again.
 
-The count beside a folder describes local sessions in the last 30 days.
-Approval starts sync with verified activity from the previous 30 days,
-including the cutoff, then covers new matching activity. Those are separate
-measurements. A matching upload includes the full session, which can contain
-private thinking, secrets, or file text. See the
+The count beside a folder shows local sessions active in the last 30 days.
+Collapsed parents include their subfolders. Expand a parent to see its own
+count. If Desktop cannot check all sources, it shows a known minimum or
+omits the count.
+
+Each Cloud approval has its own fixed 30-day cutoff. It covers verified
+activity at that cutoff and newer activity that matches the approval. A folder
+count does not authorize uploads. A matching upload includes the full session,
+which can contain private thinking, secrets, or file text. See the
 [folder consent rules](desktop-contract.md#destination-and-content-consent).
 
 Earlier prerelease folder selections do not carry over. Add and approve those
