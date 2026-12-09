@@ -184,7 +184,6 @@ export const CROSS_WORKSPACE_INPUTS = {
   "fixtures/cloud/cursor/ide-workspace.sql": ["cloud-capture"],
   "fixtures/cloud/opencode/current.sql": ["cloud-capture", "shell"],
   "fixtures/cloud/opencode/earlier.sql": ["cloud-capture"],
-  "fixtures/cloud/six-routes": ["cloud-capture"],
   "fixtures/cloud/six-routes/": ["cloud-capture", "cloud-sync", "shell"],
   "fixtures/cloud/six-routes/opencode/opencode.sql": ["cloud-capture"],
   "plugins/antiburn-live/hooks/catalog.ts": ["engine"],

@@ -14,7 +14,7 @@ mod fixtures;
 
 const PACKAGE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../fixtures/cloud/six-routes"
+    "/../../fixtures/cloud/six-routes/"
 );
 const JANUARY_FIRST: i64 = 1_767_225_600_000;
 
