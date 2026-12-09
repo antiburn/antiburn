@@ -27,11 +27,7 @@ import { siGithub } from "simple-icons"
 import { Tooltip, TooltipPortalContext } from "../components/presentation/Tooltip"
 import { ScrollPane } from "../components/ui/ScrollPane"
 import { cloudWorkspaceLabel } from "../lib/cloudDestination"
-import {
-  mergePickedFolders,
-  recordPickedFolders,
-  type PickedFolders,
-} from "./folderSyncCatalog"
+import { mergePickedFolders } from "./folderSyncCatalog"
 import {
   addFolderToDraft,
   confirmFolderOverlap,
@@ -47,6 +43,7 @@ import {
   setFolderExpanded,
   setFolderWorkspace,
   type Folder,
+  type FolderPickerChanges,
   type FolderSyncActions,
   type FolderSyncDraft,
   type FolderSyncInputs,
@@ -63,8 +60,14 @@ const focusable = 'button:not(:disabled), [tabindex="0"], [href], input:not(:dis
 function workspaceLabel(workspace: Workspace) {
   return cloudWorkspaceLabel(workspace.kind, workspace.label)
 }
-function WorkspaceValue({ workspace }: { workspace: Workspace | undefined }) {
-  if (!workspace) return <span>Choose workspace</span>
+function WorkspaceValue({
+  workspace,
+  emptyLabel = "Workspace unavailable",
+}: {
+  workspace: Workspace | undefined
+  emptyLabel?: string
+}) {
+  if (!workspace) return <span>{emptyLabel}</span>
   const Icon = workspace.kind === "team" ? Users : User
   return (
     <>
@@ -95,6 +98,8 @@ function WorkspacePicker({
   const pointerOpen = useRef(false)
   const tabTarget = useRef<HTMLElement | null>(null)
   const selected = workspaces.find((workspace) => workspace.id === value)
+  const emptyLabel = value === null ? "Choose workspace" : "Workspace unavailable"
+  const label = selected ? workspaceLabel(selected) : emptyLabel
   const attachMenu = useCallback((node: HTMLDivElement | null) => {
     if (!node) return
     let attached = true
@@ -142,8 +147,8 @@ function WorkspacePicker({
             type="button"
             disabled={disabled}
             className="folder-sync-picker type-footnote rounded-control"
-            aria-label={`Workspace for ${folder.name}, ${selected ? workspaceLabel(selected) : "Choose workspace"}`}
-            title={selected ? workspaceLabel(selected) : undefined}
+            aria-label={`Workspace for ${folder.name}, ${label}`}
+            title={label}
             onPointerDown={(event) => {
               pointerOpen.current =
                 event.pointerType === "mouse" && event.button === 0 && !event.ctrlKey
@@ -152,7 +157,7 @@ function WorkspacePicker({
               pointerOpen.current = false
             }}
           >
-            <WorkspaceValue workspace={selected} />
+            <WorkspaceValue workspace={selected} emptyLabel={emptyLabel} />
             <ChevronDown size={12} aria-hidden />
           </button>
         </DropdownMenu.Trigger>
@@ -364,7 +369,7 @@ export function CloudFolderSyncStep({
   actions: FolderSyncActions
   active?: boolean
 }) {
-  const [pickedFolders, setPickedFolders] = useState<PickedFolders | null>(null)
+  const [pickedFolders, setPickedFolders] = useState<FolderPickerChanges | null>(null)
   const inputs = pickedFolders
     ? { ...hostInputs, folders: mergePickedFolders(hostInputs.folders, pickedFolders) }
     : hostInputs
@@ -498,12 +503,14 @@ export function CloudFolderSyncStep({
       inFlight.current = false
       setBusy(false)
       if (outcome.kind === "picked") {
-        const nextPicked = outcome.folders
-          ? recordPickedFolders(
-              pickedFolders ?? { additions: new Map(), parents: new Map() },
-              inputs.folders,
-              outcome.folders,
-            )
+        const nextPicked = outcome.changes
+          ? {
+              additions: [...(pickedFolders?.additions ?? []), ...outcome.changes.additions],
+              parentChanges: [
+                ...(pickedFolders?.parentChanges ?? []),
+                ...outcome.changes.parentChanges,
+              ],
+            }
           : pickedFolders
         const host = latestHostInputs.current
         setPickedFolders(nextPicked)
