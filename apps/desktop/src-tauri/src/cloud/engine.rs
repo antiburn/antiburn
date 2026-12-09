@@ -111,23 +111,7 @@ impl AccessRequest {
         if !current() {
             return Err(TransportError::Unauthorized);
         }
-        if let Some(generation) = membership_generation {
-            let eligible = self
-                .workspaces(transport, current)
-                .map_err(|error| match error {
-                    Failure::Offline | Failure::OfflineBeforeSend => TransportError::Offline,
-                    _ => TransportError::Unauthorized,
-                })?;
-            if !eligible.iter().any(|entry| {
-                entry.workspace.kind == WorkspaceKind::Team
-                    && entry.workspace.id == identity.destination_id
-                    && entry.membership_generation.as_deref() == Some(generation)
-            }) {
-                return Err(TransportError::Unauthorized);
-            }
-        } else if self.access.session.workspace.id != identity.destination_id {
-            return Err(TransportError::Unauthorized);
-        }
+        self.verify_capture_workspace(transport, identity, membership_generation, current)?;
         if !current() {
             return Err(TransportError::Unauthorized);
         }
@@ -145,6 +129,35 @@ impl AccessRequest {
                 on_dispatch()
             },
         )
+    }
+
+    /// Recheck the exact destination and Team membership for this access proof.
+    fn verify_capture_workspace(
+        &self,
+        transport: &dyn Transport,
+        identity: &antiburn_cloud_capture::CaptureIdentity,
+        membership_generation: Option<&str>,
+        current: &dyn Fn() -> bool,
+    ) -> Result<(), antiburn_cloud_capture::TransportError> {
+        use antiburn_cloud_capture::TransportError;
+        if let Some(generation) = membership_generation {
+            let eligible = self
+                .workspaces(transport, current)
+                .map_err(|error| match error {
+                    Failure::Offline | Failure::OfflineBeforeSend => TransportError::Offline,
+                    _ => TransportError::Unauthorized,
+                })?;
+            if !eligible.iter().any(|entry| {
+                entry.workspace.kind == WorkspaceKind::Team
+                    && entry.workspace.id == identity.destination_id
+                    && entry.membership_generation.as_deref() == Some(generation)
+            }) {
+                return Err(TransportError::Unauthorized);
+            }
+        } else if self.access.session.workspace.id != identity.destination_id {
+            return Err(TransportError::Unauthorized);
+        }
+        Ok(())
     }
 }
 
@@ -243,6 +256,49 @@ pub(super) struct SharedEngine<'a> {
 impl<'a> SharedEngine<'a> {
     pub(super) fn new(engine: &'a Mutex<Engine>, generation: u64) -> Self {
         Self { engine, generation }
+    }
+
+    /// Lend the standalone worker a token for the original account and
+    /// workspace. Do not hold the engine lock during the Team lookup.
+    pub(super) fn capture_token(
+        &mut self,
+        delivery: &antiburn_cloud_sync::queue::Delivery,
+        current: &dyn Fn() -> bool,
+    ) -> Result<String, antiburn_cloud_capture::TransportError> {
+        use antiburn_cloud_capture::TransportError;
+        let generation = self.generation;
+        let (request, transport) = self
+            .with_engine_mut(|engine| {
+                if engine.generation != generation
+                    || engine.config.as_ref().map(|config| config.issuer.as_str())
+                        != Some(delivery.service.issuer.as_str())
+                {
+                    return Err(TransportError::Unauthorized);
+                }
+                engine.capture_access(
+                    &delivery.identity,
+                    &delivery.service.resource,
+                    current,
+                    current,
+                )
+            })
+            .map_err(|_| TransportError::Unauthorized)??;
+        let live = || {
+            current()
+                && self
+                    .with_engine(|engine| engine.request_current(&request))
+                    .unwrap_or(false)
+        };
+        request.verify_capture_workspace(
+            transport.as_ref(),
+            &delivery.identity,
+            delivery.membership_generation.as_deref(),
+            &live,
+        )?;
+        if !live() {
+            return Err(TransportError::Unauthorized);
+        }
+        Ok(request.access.token.clone())
     }
 }
 

@@ -11,6 +11,7 @@ mod device_broker;
 mod engine;
 mod file_sources;
 pub mod folder_catalog;
+mod folder_sync;
 #[cfg(test)]
 #[cfg(debug_assertions)]
 mod http_tests;
@@ -207,6 +208,7 @@ pub(crate) struct Controller {
     engine: Mutex<Engine>,
     capture: Mutex<capture::Host>,
     sync: sync::Scheduler,
+    folder_sync: folder_sync::Host,
     project_cache: Mutex<projects::Cache>,
     project_listing: BlockingWork,
     project_listing_cache: Mutex<projects::Cache>,
@@ -422,6 +424,7 @@ pub fn initialize(
         setup_ready: AtomicBool::new(false),
         capture: Mutex::new(capture::Host::new(directory)),
         sync: sync::Scheduler::default(),
+        folder_sync: folder_sync::Host::new(directory),
         project_cache: Mutex::new(projects::Cache::default()),
         project_listing: BlockingWork::default(),
         project_listing_cache: Mutex::new(projects::Cache::default()),

@@ -42,7 +42,7 @@ path = "src/lib.rs"
 [features]
 default = []
 # Manual development builds only. Distribution builds do not select Cloud.
-cloud = ["tauri/dynamic-acl", "dep:antiburn-cloud-capture", "dep:hostname", "tokio/net"]
+cloud = ["tauri/dynamic-acl", "dep:antiburn-cloud-capture", "dep:antiburn-cloud-sync", "dep:hostname", "tokio/net"]
 # Set only by packaged distribution builds. Release-profile development runs
 # deliberately omit it so they cannot change the machine's login items.
 distribution = []
@@ -67,6 +67,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 antiburn-cloud-capture = { path = "../../../crates/antiburn-cloud-capture", optional = true, features = ["cloud"] }
+antiburn-cloud-sync = { path = "../../../crates/antiburn-cloud-sync", optional = true, features = ["cloud"] }
 antiburn-cli-runtime = { path = "../../../crates/antiburn-cli-runtime" }
 # Strict installed-check parsing, runtime selection, and decision contracts.
 antiburn-checks = { path = "../../../crates/antiburn-checks" }

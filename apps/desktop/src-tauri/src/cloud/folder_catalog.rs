@@ -43,6 +43,11 @@ impl FolderId {
         &self.0
     }
 
+    /// Restore a local editor ID. This supplies no directory access.
+    pub(super) fn from_saved(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+
     fn for_display(path: &Path) -> Self {
         Self(format!(
             "folder-display-v1:{}",
