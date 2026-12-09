@@ -18,7 +18,12 @@ fn record(id: &str, format: SourceFormat) -> SessionRecord {
         updated_at_epoch: Some(1000),
         activity_cursor: format!(
             "opencode-admission-v2:{}",
-            serde_json::json!(["/synthetic/opencode.db", id, "file-identity", "revision"])
+            serde_json::json!([
+                std::env::temp_dir().join("synthetic-opencode.db"),
+                id,
+                "file-identity",
+                "revision"
+            ])
         ),
         activity_source: "unknown".into(),
         subagent_count: 0,

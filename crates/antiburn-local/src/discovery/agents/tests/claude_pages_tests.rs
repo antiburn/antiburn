@@ -5,7 +5,7 @@ use tempfile::TempDir;
 const NOW: i64 = 1_700_000_000;
 
 fn write(root: &Path, relative: &str, content: &str, mtime: i64) -> PathBuf {
-    let path = root.join(relative);
+    let path = root.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR));
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, content).unwrap();
     set_file_mtime(&path, mtime);
@@ -161,10 +161,19 @@ async fn an_old_fork_keeps_its_metadata_if_the_transcript_changes_before_its_pag
         r#"{"type":"ai-title"}"#,
         NOW - 100,
     );
+    let cwd = home.path().join("repo");
     write(
         home.path(),
         ".claude/jobs/fork/state.json",
-        r#"{"interactiveLineage":true,"forkSessionId":"fork","forkParentSessionId":"original","sessionId":"fork","cwd":"/repo","name":"Follow-up"}"#,
+        &serde_json::json!({
+            "interactiveLineage": true,
+            "forkSessionId": "fork",
+            "forkParentSessionId": "original",
+            "sessionId": "fork",
+            "cwd": cwd,
+            "name": "Follow-up"
+        })
+        .to_string(),
         NOW - 100,
     );
     let roots: Arc<[PathBuf]> = vec![root.clone()].into();
@@ -191,7 +200,7 @@ async fn an_old_fork_keeps_its_metadata_if_the_transcript_changes_before_its_pag
         let (header, body) = content.split_once('\n').unwrap();
         let header: serde_json::Value = serde_json::from_str(header).unwrap();
         assert_eq!(header["aiTitle"], "Follow-up");
-        assert_eq!(header["cwd"], "/repo");
+        assert_eq!(header["cwd"].as_str(), cwd.to_str());
         assert_eq!(header["forkedFrom"]["sessionId"], "original");
         assert_eq!(body, appended);
         assert!(receiver.recv().await.unwrap().complete);
@@ -274,7 +283,15 @@ async fn native_pages_preserve_companion_precedence_and_cowork_sources() {
     write(
         home.path(),
         ".claude/jobs/fork/state.json",
-        r#"{"interactiveLineage":true,"forkSessionId":"fork","forkParentSessionId":"original","sessionId":"fork","cwd":"/repo","name":"Follow-up"}"#,
+        &serde_json::json!({
+            "interactiveLineage": true,
+            "forkSessionId": "fork",
+            "forkParentSessionId": "original",
+            "sessionId": "fork",
+            "cwd": home.path().join("repo"),
+            "name": "Follow-up"
+        })
+        .to_string(),
         NOW - 3,
     );
     write(
