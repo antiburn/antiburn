@@ -207,7 +207,9 @@ fn opencode_split_parts_need_both_exact_owners() {
     assert_eq!(first.0, 142);
     db.execute_batch(
         "INSERT INTO session_part
-           VALUES ('msg_child', 'ses_main', 0, 'text', NULL, 777, 777, '{\"text\":\"not owned\"}');",
+           VALUES ('msg_child', 'ses_main', 0, 'text', NULL, 777, 777, '{\"text\":\"not owned\"}');
+         UPDATE session_message SET data = json_set(data, '$.content[1].time.completed', 33)
+           WHERE id = 'msg_inline';",
     )
     .unwrap();
     assert_eq!(verified(&candidate), first);
@@ -219,6 +221,32 @@ fn opencode_split_parts_need_both_exact_owners() {
     let next = verified(&candidate);
     assert_eq!(next.0, 200);
     assert_ne!(next.1, first.1);
+}
+
+#[test]
+fn opencode_inline_tool_changes_count_as_activity() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap().join("opencode.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(include_str!("../../../fixtures/cloud/opencode/current.sql"))
+        .unwrap();
+    let candidate = reopen_opencode(&path, "ses_main", &Limits::default()).unwrap();
+    let mut previous = verified(&candidate);
+    for (field, value) in [
+        ("input", r#"{"time":"tool input"}"#),
+        ("content", r#"[{"type":"text","text":"new output"}]"#),
+        ("status", r#""failed""#),
+    ] {
+        db.execute(
+            "UPDATE session_message SET data = json_set(data, ?1, json(?2)) WHERE id = 'msg_inline'",
+            [format!("$.content[1].state.{field}").as_str(), value],
+        )
+        .unwrap();
+        let current = verified(&candidate);
+        assert_eq!(current.0, previous.0);
+        assert_ne!(current.1, previous.1);
+        previous = current;
+    }
 }
 
 #[test]
@@ -313,12 +341,12 @@ fn cursor_desktop_uses_exact_chunked_headers() {
     .unwrap();
     let composer = reopen_cursor_ide(&root, "synthetic-chunked", &Limits::default()).unwrap();
     db.execute_batch(
-        "UPDATE cursorDiskKV SET value = json_set(value, '$.createdAt', '2026-01-01T00:00:13Z')
+        "UPDATE cursorDiskKV SET value = json_set(value, '$.createdAt', '2026-01-01t00:00:13.12345678901z')
            WHERE key LIKE 'bubbleId:synthetic-chunked:%';",
     )
     .unwrap();
     let first = verified(&composer);
-    assert_eq!(first.0, JANUARY_FIRST + 13_000);
+    assert_eq!(first.0, JANUARY_FIRST + 13_123);
     db.execute_batch(
         "UPDATE cursorDiskKV SET value = json_set(value, '$.headerLog.generation', 'later-generation')
            WHERE key = 'composerData:synthetic-chunked';",
@@ -330,4 +358,38 @@ fn cursor_desktop_uses_exact_chunked_headers() {
     )
     .unwrap();
     assert!(composer.activity_evidence(&Limits::default()).is_err());
+}
+
+#[test]
+fn cursor_proofs_bound_the_utf8_length_of_utf16_text() {
+    let (_directory, root) = materialize(CaptureSourceKind::CursorIdeComposer);
+    let global = root
+        .ancestors()
+        .nth(2)
+        .unwrap()
+        .join("globalStorage/state.vscdb");
+    fs::remove_file(&global).unwrap();
+    let db = Connection::open(global).unwrap();
+    db.execute_batch("PRAGMA encoding = 'UTF-16le'; CREATE TABLE cursorDiskKV (key TEXT, value);")
+        .unwrap();
+    db.execute_batch(include_str!(
+        "../../../fixtures/cloud/cursor/ide-chunked.sql"
+    ))
+    .unwrap();
+    db.execute(
+        "UPDATE cursorDiskKV SET value = json_set(value, '$.text', ?1)
+         WHERE key = 'bubbleId:synthetic-chunked:z-user'",
+        ["界".repeat(1_000)],
+    )
+    .unwrap();
+    let composer = reopen_cursor_ide(&root, "synthetic-chunked", &Limits::default()).unwrap();
+    assert!(composer.activity_evidence(&Limits::default()).is_ok());
+    let limits = Limits {
+        source_bytes: 2_500,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        composer.activity_evidence(&limits),
+        Err(Error::Limit)
+    ));
 }

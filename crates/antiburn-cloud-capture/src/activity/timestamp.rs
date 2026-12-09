@@ -12,7 +12,7 @@ pub(crate) fn parse_timestamp(value: &str) -> Option<i64> {
     bytes.get(19)?;
     if bytes[4] != b'-'
         || bytes[7] != b'-'
-        || bytes[10] != b'T'
+        || !matches!(bytes[10], b'T' | b't')
         || bytes[13] != b':'
         || bytes[16] != b':'
     {
@@ -57,7 +57,7 @@ pub(crate) fn parse_timestamp(value: &str) -> Option<i64> {
                 .iter()
                 .take_while(|digit| digit.is_ascii_digit())
                 .count();
-            if !(1..=9).contains(&width) {
+            if width == 0 {
                 return None;
             }
             let precision = width.min(3);
@@ -67,7 +67,7 @@ pub(crate) fn parse_timestamp(value: &str) -> Option<i64> {
         offset => (0, offset),
     };
     let offset_seconds = match offset {
-        [b'Z'] => 0,
+        [b'Z' | b'z'] => 0,
         [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] => {
             let hours = digits(&[*h1, *h2])?;
             let minutes = digits(&[*m1, *m2])?;
@@ -99,6 +99,10 @@ mod tests {
     fn checks_calendar_and_offset_without_rounding_up() {
         assert_eq!(parse_timestamp("1970-01-01T01:00:00.001999+01:00"), Some(1));
         assert_eq!(
+            parse_timestamp("1970-01-01t00:00:00.12345678901z"),
+            Some(123)
+        );
+        assert_eq!(
             parse_timestamp("2000-02-29T00:00:00Z"),
             Some(951_782_400_000)
         );
@@ -110,6 +114,8 @@ mod tests {
             "2100-02-29T00:00:00Z",
             "2026-02-30T00:00:00Z",
             "2026-01-01T00:00:00",
+            "2026-01-01t00:00:00.z",
+            "2026-01-01t00:00:00.12345678901",
             "2026-01-01T00:00:00-00:00",
             "2026-01-01T00:00:00.00Z-00:00",
             "2026-01-01T24:00:00Z",

@@ -55,11 +55,16 @@ impl IdeSource {
             .as_ref()
             .and_then(millisecond_value);
         let mut scan = ActivityScan::new("cursor-ide");
-        let mut remaining = limits.source_bytes - composer_bytes;
+        let mut remaining = limits
+            .source_bytes
+            .checked_sub(composer_bytes)
+            .ok_or(Error::Limit)?;
         for row in &rows[bubbles_start..] {
             check_deadline(deadline)?;
             let bytes = proof_bytes(&global, "cursorDiskKV", locator, *row, remaining)?;
-            remaining -= bytes.len() as u64;
+            remaining = remaining
+                .checked_sub(bytes.len() as u64)
+                .ok_or(Error::Limit)?;
             let bubble: BubbleEvent =
                 serde_json::from_slice(&bytes).map_err(|_| Error::UnsupportedSource)?;
             if !super::safe_id(&bubble.bubble_id)

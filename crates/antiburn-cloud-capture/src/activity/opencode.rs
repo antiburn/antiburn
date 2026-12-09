@@ -144,11 +144,27 @@ impl MessageScan {
                 .bytes_left
                 .checked_sub(data.len() as u64)
                 .ok_or(Error::Limit)?;
-            let data = serde_json::from_slice(data).map_err(|_| Error::InvalidSource)?;
+            let mut data: serde_json::Value =
+                serde_json::from_slice(data).map_err(|_| Error::InvalidSource)?;
             let fields: &[&str] = match (table, kind) {
                 ("session_part", "tool") => &["id", "name", "state"],
                 ("session_part", _) => &["text"],
-                _ => &["text", "content", "files"],
+                _ => {
+                    if let Some(parts) = data
+                        .get_mut("content")
+                        .and_then(|value| value.as_array_mut())
+                    {
+                        for part in parts.iter_mut().filter_map(|part| part.as_object_mut()) {
+                            if matches!(
+                                part.get("type").and_then(|kind| kind.as_str()),
+                                Some("text" | "reasoning" | "tool")
+                            ) {
+                                part.remove("time");
+                            }
+                        }
+                    }
+                    &["text", "content", "files"]
+                }
             };
             let payload = event_fields(&data, fields)?;
             self.activity.event(
