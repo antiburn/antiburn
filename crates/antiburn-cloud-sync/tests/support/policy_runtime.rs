@@ -512,3 +512,57 @@ async fn interrupted_export_with_staged_bytes_cancels_before_release() {
     assert!(state.put_order.is_empty());
     assert!(state.cancellations.iter().all(|id| id == "interrupted"));
 }
+
+#[tokio::test]
+async fn late_integrity_receipt_wins_over_revocation_for_the_original_capture() {
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    let owner = policy_owner(&server);
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let source = tree.pi(&server.service, SCOPE, 2);
+    let revision = save(
+        &queue,
+        &owner,
+        0,
+        [folder(&owner, "a", "synthetic-team")].into(),
+    )
+    .await;
+    let observation = observe(&queue, &owner, &source, READ_AT, vec![cwd("a")]).await;
+    queue
+        .submit_source_page(page(&owner, revision, 0, observation))
+        .await
+        .unwrap();
+    let (capture_id, original) = selected(&tree);
+    let reply = Arc::new(Semaphore::new(0));
+    server
+        .state
+        .lock()
+        .unwrap()
+        .stalled_finalizations
+        .insert(capture_id.clone(), reply.clone());
+    let runtime = Runtime::open(
+        queue.clone(),
+        tree.spool(),
+        Limits::default(),
+        providers(),
+        factory(&server),
+    )
+    .await
+    .unwrap();
+    let (stop, worker) = start(runtime);
+    until(async || !server.state.lock().unwrap().finalizations.is_empty()).await;
+    save(&queue, &owner, revision, BTreeMap::new()).await;
+    assert_eq!(
+        queue.status(&capture_id).await.unwrap().unwrap().state,
+        DeliveryState::Revoked
+    );
+    assert!(tree.spool().join(&capture_id).join("record.json").exists());
+    reply.add_permits(1);
+    until(async || released(&queue, &capture_id).await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let status = queue.status(&capture_id).await.unwrap().unwrap();
+    assert_eq!(status.state, DeliveryState::Accepted);
+    assert_eq!(status.receipt.unwrap().status.identity, original.identity);
+    assert!(server.state.lock().unwrap().cancellations.is_empty());
+}

@@ -355,7 +355,7 @@ async fn renews_a_part_grant_and_replays_pending_finalization_after_restart() {
             .await,
     );
     until_checked(&server, async || {
-        server.state.lock().unwrap().finalizations == 1
+        server.state.lock().unwrap().finalizations.len() == 1
     })
     .await;
     stop.send(true).unwrap();
@@ -369,7 +369,7 @@ async fn renews_a_part_grant_and_replays_pending_finalization_after_restart() {
     worker.await.unwrap().unwrap();
     let state = server.state.lock().unwrap();
     assert_eq!(state.renewals, 1);
-    assert_eq!(state.finalizations, 2);
+    assert_eq!(state.finalizations.len(), 2);
     assert_eq!(state.reserves.len(), 1);
 }
 
