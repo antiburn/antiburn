@@ -21,7 +21,7 @@ mod loopback;
 
 const PACKAGE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../fixtures/cloud/six-routes"
+    "/../../../fixtures/cloud/six-routes/"
 );
 const APPROVED_AT: i64 = 1_767_225_599_000;
 const READ_AT: i64 = APPROVED_AT + 10_000;

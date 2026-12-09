@@ -176,10 +176,11 @@ test("routes capture inputs to capture, sync, and shell checks", () => {
   }
 });
 
-test("routes standalone sync changes without checking the desktop shell", () => {
+test("routes standalone sync changes to the desktop shell", () => {
   const outputs = plan("ready", ["crates/antiburn-cloud-sync/src/runtime.rs"]);
   assert.equal(outputs.engine_workspaces, "cloud-sync");
-  assert.equal(outputs.run_desktop, "false");
+  assert.equal(outputs.run_desktop, "true");
+  assert.equal(desktopWorkspaces(outputs), "shell");
 });
 
 test("fails closed for workflow and unknown paths", () => {

@@ -5,7 +5,7 @@ use std::fs;
 
 const PACKAGE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../fixtures/cloud/six-routes"
+    "/../../../fixtures/cloud/six-routes/"
 );
 const SCOPE: &str = "saved-root-scope";
 
