@@ -81,6 +81,7 @@ mod counts {
     };
 
     const WINDOW_SECONDS: i64 = super::super::model::CURRENT_WINDOW_DAYS as i64 * 86_400;
+    const MAX_DIRECTORY_BYTES: usize = 16 * 1024 * 1024;
 
     /// Both counts use the same index revision and date window.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -93,6 +94,7 @@ mod counts {
     #[derive(Debug, Default)]
     pub(crate) struct FolderSessionCounts {
         pub(crate) revision: u64,
+        pub(crate) checked_at: i64,
         pub(crate) expires_at: i64,
         pub(crate) counts: HashMap<PathBuf, FolderSessionCount>,
     }
@@ -104,18 +106,21 @@ mod counts {
             &self,
             paths: &[PathBuf],
             now: i64,
-            previous: Option<(u64, i64)>,
+            previous: Option<(u64, i64, i64)>,
         ) -> anyhow::Result<Option<FolderSessionCounts>> {
             let connection = self.lock();
             let revision =
                 connection.query_row("SELECT value FROM folder_session_revision", [], |row| {
                     row.get(0)
                 })?;
-            if previous.is_some_and(|(cached, expires)| cached == revision && now < expires) {
+            if previous.is_some_and(|(cached, checked_at, expires)| {
+                cached == revision && (checked_at..expires).contains(&now)
+            }) {
                 return Ok(None);
             }
             let mut snapshot = FolderSessionCounts {
                 revision,
+                checked_at: now,
                 expires_at: i64::MAX,
                 counts: paths
                     .iter()
@@ -132,12 +137,18 @@ mod counts {
             )?;
             let mut rows = query.query(params![now.saturating_sub(WINDOW_SECONDS), now])?;
             let mut subtree = HashSet::new();
+            let mut remaining_bytes = MAX_DIRECTORY_BYTES;
             while let Some(row) = rows.next()? {
                 let activity: i64 = row.get(0)?;
                 snapshot.expires_at = snapshot
                     .expires_at
                     .min(activity.saturating_add(WINDOW_SECONDS).saturating_add(1));
-                let directories: Vec<PathBuf> = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+                let directories = row.get_ref(1)?.as_str()?;
+                let Some(bytes) = remaining_bytes.checked_sub(directories.len()) else {
+                    break;
+                };
+                remaining_bytes = bytes;
+                let directories: Vec<PathBuf> = serde_json::from_str(directories)?;
                 subtree.clear();
                 let directories: HashSet<_> = directories
                     .iter()

@@ -51,13 +51,18 @@ fn a_snapshot_deduplicates_scoped_sessions_and_expires_at_the_inclusive_cutoff()
     assert_eq!((parent_count.exact, parent_count.subtree), (2, 3));
     assert_eq!((app_count.exact, app_count.subtree), (1, 2));
     assert_eq!(first.expires_at, now + 1);
-    let key = Some((first.revision, first.expires_at));
+    let key = Some((first.revision, first.checked_at, first.expires_at));
     assert!(
         store
             .folder_session_counts(&paths, now, key)
             .unwrap()
             .is_none()
     );
+    let clock_went_back = store
+        .folder_session_counts(&paths, now - 1, key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(clock_went_back.counts[&parent].subtree, 2);
     let after_expiry = store
         .folder_session_counts(&paths, now + 1, key)
         .unwrap()
@@ -71,7 +76,11 @@ fn a_snapshot_deduplicates_scoped_sessions_and_expires_at_the_inclusive_cutoff()
         .folder_session_counts(
             &paths,
             now + 1,
-            Some((after_expiry.revision, after_expiry.expires_at)),
+            Some((
+                after_expiry.revision,
+                after_expiry.checked_at,
+                after_expiry.expires_at,
+            )),
         )
         .unwrap()
         .unwrap();
@@ -108,7 +117,11 @@ fn a_snapshot_deduplicates_scoped_sessions_and_expires_at_the_inclusive_cutoff()
         .folder_session_counts(
             &paths,
             now + 1,
-            Some((after_delete.revision, after_delete.expires_at)),
+            Some((
+                after_delete.revision,
+                after_delete.checked_at,
+                after_delete.expires_at,
+            )),
         )
         .unwrap()
         .unwrap();

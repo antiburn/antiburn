@@ -150,6 +150,8 @@ pub const IGNORE_SCOPE: &str = "local";
 pub const EVENT_STARTED: &str = "scan:started";
 pub const EVENT_PROGRESS: &str = "scan:progress";
 pub const EVENT_FINISHED: &str = "scan:finished";
+#[cfg(feature = "cloud")]
+const EVENT_FOLDER_COUNTS_CHANGED: &str = "session:folder-counts-changed";
 
 /// W3: why a pass was requested. Every request site names its own purpose, so
 /// a log line answers "why is the machine scanning right now" without having
@@ -1604,6 +1606,17 @@ enum AdmissionIo {
 }
 
 impl AdmissionIo {
+    #[cfg(feature = "cloud")]
+    fn folder_counts_changed(&self) {
+        match self {
+            Self::App(app) => {
+                let _ = app.emit(EVENT_FOLDER_COUNTS_CHANGED, ());
+            }
+            #[cfg(test)]
+            Self::Test { .. } => {}
+        }
+    }
+
     fn cancelled(&self) -> bool {
         match self {
             Self::App(app) => app.state::<ScanController>().cancelled(),
@@ -1883,6 +1896,8 @@ impl IncrementalAdmission<'_> {
             };
         }
         let write_record = record.clone();
+        #[cfg(feature = "cloud")]
+        let checked_folder_evidence = folder_evidence.is_some();
         let evidence_agents = self.evidence_agents.clone();
         let committed = store_task(self.store, move |store| {
             if io.cancelled() {
@@ -1929,6 +1944,10 @@ impl IncrementalAdmission<'_> {
             );
             return None;
         };
+        #[cfg(feature = "cloud")]
+        if checked_folder_evidence {
+            self.io.folder_counts_changed();
+        }
         self.io.wake_workers();
         for observation in discovery_report(
             self.io.now(),
