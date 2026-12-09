@@ -63,7 +63,6 @@ async fn scan_at(store: &Store, home: &std::path::Path, logs: Vec<SessionLog>, e
         home: home.to_path_buf(),
         repository_policy: store.repository_policy_snapshot().unwrap(),
         cutoff: None,
-        include_non_repo_folders: true,
         progress: false,
         refresh_repositories: false,
         preparation_profile: PreparationProfile::Standard,

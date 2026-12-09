@@ -83,7 +83,6 @@ async fn describe_admitted(
     logs: Vec<SessionLog>,
     home: &std::path::Path,
     now: i64,
-    include_non_repo_folders: bool,
 ) -> (Described, Vec<Observation>, bool) {
     let previous = store.session_records().unwrap();
     let ignored = HashSet::new();
@@ -96,7 +95,6 @@ async fn describe_admitted(
             ignored: &ignored,
             previous_records: &previous,
             precomputed: &precomputed,
-            include_non_repo_folders,
             probe_app: None,
             incremental: Some(&mut writer),
         },
@@ -143,7 +141,6 @@ async fn admission_reports_follow_real_new_unchanged_and_appended_sources() {
         vec![log(AgentKind::Claude, path.clone(), 1_800_000_000)],
         home.path(),
         fixture_now(),
-        true,
     )
     .await;
     assert_eq!(first.records.len(), 1);
@@ -168,7 +165,6 @@ async fn admission_reports_follow_real_new_unchanged_and_appended_sources() {
         vec![log(AgentKind::Claude, path.clone(), 1_800_000_000)],
         home.path(),
         fixture_now(),
-        true,
     )
     .await;
     assert_eq!(second.records.len(), 1);
@@ -187,7 +183,6 @@ async fn admission_reports_follow_real_new_unchanged_and_appended_sources() {
         vec![log(AgentKind::Claude, path, 1_800_000_100)],
         home.path(),
         fixture_now() + 240,
-        true,
     )
     .await;
     assert_eq!(third.records.len(), 1);
@@ -259,7 +254,6 @@ async fn admission_reports_only_successful_rejected_deletions_with_store_evidenc
             vec![log(AgentKind::Claude, path.clone(), 1_800_000_050)],
             home.path(),
             1_800_000_050,
-            true,
         )
         .await;
         assert_eq!(described.rejected.len(), 1);
@@ -300,7 +294,6 @@ async fn assert_parsed_file_identity_is_admitted(
         vec![log(AgentKind::Claude, path.clone(), 1_800_000_000)],
         home,
         fixture_now(),
-        true,
     )
     .await;
     assert_eq!(described.records.len(), 1);
@@ -332,7 +325,6 @@ async fn assert_parsed_file_identity_is_admitted(
         vec![log(AgentKind::Claude, path, 1_800_000_000)],
         home,
         fixture_now(),
-        true,
     )
     .await;
     assert_eq!(unchanged.records, described.records);
@@ -409,7 +401,6 @@ async fn admission_detects_a_new_identity_behind_a_reused_label() {
         vec![log(AgentKind::Claude, path, 1_800_000_000)],
         home.path(),
         fixture_now(),
-        true,
     )
     .await;
     assert_eq!(described.records.len(), 1);

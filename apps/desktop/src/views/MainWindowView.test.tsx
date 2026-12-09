@@ -279,9 +279,9 @@ describe("MainWindowView", () => {
   it("opens a former step setting in its Settings pane from search", async () => {
     render(<MainWindowView />)
     fireEvent.keyDown(document, { key: "k", metaKey: isMacOS(), ctrlKey: !isMacOS() })
-    fireEvent.change(screen.getByRole("combobox"), { target: { value: "scan folders" } })
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "session retention" } })
     await act(async () => fireEvent.keyDown(screen.getByRole("combobox"), { key: "Enter" }))
-    expect(openSettingsWindow).toHaveBeenCalledWith("sessions", "sessionFolders")
+    expect(openSettingsWindow).toHaveBeenCalledWith("sessions", "retention")
     expect(screen.getByRole("tabpanel", { name: "Sessions" })).toBeVisible()
     expect(noteInteraction).toHaveBeenCalledWith({
       kind: "appSearchResultOpened",

@@ -74,14 +74,12 @@ pub(super) enum PreparationOutcome {
     },
     Rejected(SessionKey),
     OutsideWindow,
-    Deferred(String),
     Skipped,
 }
 
 pub(super) struct PreparationPolicy<'a> {
     pub(super) store: &'a Store,
     pub(super) repository: &'a RepositoryPolicySnapshot,
-    pub(super) include_non_repo_folders: bool,
     pub(super) non_repository_cwds: Option<&'a NonRepositoryCwds>,
 }
 
@@ -93,7 +91,6 @@ pub(super) async fn prepare_description(
     ignored: HashSet<String>,
     previous: Option<SessionRecord>,
     cutoff: Option<i64>,
-    include_non_repo_folders: bool,
 ) -> PreparedDescription {
     let descriptions = prepare_description_logs(
         vec![log.clone()],
@@ -132,7 +129,6 @@ pub(super) async fn prepare_description(
         PreparationPolicy {
             store: &store,
             repository: &repository,
-            include_non_repo_folders,
             non_repository_cwds: None,
         },
         None,
@@ -244,9 +240,27 @@ async fn admit_record(
         |path: &std::path::Path| git_project_access(policy.store, policy.repository, path);
     let path_access =
         |path: &std::path::Path| project_path_access(policy.store, policy.repository, path);
-    if record.cwd.is_none()
-        && record.source_kind == "file"
-        && record.key.agent == AgentKind::Claude.slug()
+    let previous = previous.filter(|previous| {
+        previous.key == record.key
+            && previous.source_kind == record.source_kind
+            && previous.source_label == record.source_label
+    });
+    if record.recorded_cwd.is_none() && record.cwd.is_none() {
+        record.cwd = previous.and_then(|record| record.cwd.clone());
+    }
+    let historical_root = previous
+        .filter(|previous| previous.cwd == record.cwd)
+        .and_then(|previous| previous.project_root.as_deref());
+    if [record.cwd.as_deref(), historical_root]
+        .into_iter()
+        .flatten()
+        .any(|path| repositories::project_path_is_ignored(ignored, path))
+    {
+        gate.ignored += 1;
+        return PreparationOutcome::Rejected(record.key);
+    }
+    let mut cwd = record.cwd.clone();
+    if cwd.is_none() && record.source_kind == "file" && record.key.agent == AgentKind::Claude.slug()
     {
         match scanner::resolve_claude_project_cwd_with_policy(
             std::path::Path::new(&record.source_label),
@@ -255,28 +269,24 @@ async fn admit_record(
         )
         .await
         {
-            Ok(Some(cwd)) => {
-                record.cwd = Some(cwd.to_string_lossy().into_owned());
-                changed = true;
-            }
-            Ok(None) => {}
+            Ok(resolved) => cwd = resolved.map(|path| path.to_string_lossy().into_owned()),
             Err((project, access)) => {
-                return defer_project(record, changed, previous, project, access, ignored, gate);
+                changed |= set_project_root(&mut record, historical_root);
+                return defer_project(record, changed, project, access, ignored, gate);
             }
         }
     }
-    let Some(cwd) = record.cwd.clone() else {
-        gate.missing_cwd += 1;
-        return PreparationOutcome::Rejected(record.key);
+    let Some(cwd) = cwd else {
+        changed |= set_project_root(&mut record, historical_root);
+        return PreparationOutcome::Accepted { record, changed };
     };
     if repositories::project_path_is_ignored(ignored, &cwd) {
         gate.ignored += 1;
         return PreparationOutcome::Rejected(record.key);
     }
-    let admission = guarded_repo_admission(
+    let project = resolve_session_checkout(
         &record,
         &cwd,
-        policy.include_non_repo_folders,
         &git_access,
         &path_access,
         policy
@@ -284,87 +294,62 @@ async fn admit_record(
             .filter(|_| record.key.environment_key == "native"),
     )
     .await;
-    let root = match admission {
-        RepoAdmission::DeferredProject(path, access) => {
-            return defer_project(record, changed, previous, path, access, ignored, gate);
-        }
-        admission => match apply_prepared_admission(admission, &mut record, &mut changed, gate) {
-            ControlFlow::Continue(root) => root,
-            ControlFlow::Break(outcome) => return outcome,
-        },
-    };
-    if let Some(root) = root {
-        let root = match guarded_main_repo_root(&root, &git_access, &path_access).await {
-            Ok(root) => root,
-            Err((path, access)) => {
-                return defer_project(record, changed, previous, path, access, ignored, gate);
+    let root = match project {
+        Ok(Some(checkout)) => {
+            if repositories::project_path_is_ignored(ignored, &checkout.to_string_lossy()) {
+                gate.ignored += 1;
+                return PreparationOutcome::Rejected(record.key);
             }
-        };
-        if repositories::project_path_is_ignored(ignored, &root.to_string_lossy())
-            || record
-                .cwd
-                .as_deref()
-                .is_some_and(|cwd| repositories::project_path_is_ignored(ignored, cwd))
-        {
-            gate.ignored += 1;
-            return PreparationOutcome::Rejected(record.key);
+            guarded_main_repo_root(&checkout, &git_access, &path_access)
+                .await
+                .map(Some)
         }
+        result => result,
+    };
+    let root = match root {
+        Ok(root) => root.map(|path| path.to_string_lossy().into_owned()),
+        Err((path, access)) => {
+            changed |= set_project_root(&mut record, historical_root);
+            return defer_project(record, changed, path, access, ignored, gate);
+        }
+    };
+    if root
+        .as_deref()
+        .is_some_and(|root| repositories::project_path_is_ignored(ignored, root))
+    {
+        gate.ignored += 1;
+        return PreparationOutcome::Rejected(record.key);
     }
+    changed |= set_project_root(&mut record, root.as_deref().or(historical_root));
     PreparationOutcome::Accepted { record, changed }
 }
 
+/// Return whether the session's display grouping needs a database update.
+fn set_project_root(record: &mut SessionRecord, root: Option<&str>) -> bool {
+    if record.project_root.as_deref() == root {
+        return false;
+    }
+    record.project_root = root.map(str::to_owned);
+    true
+}
+
 fn defer_project(
-    mut record: Box<SessionRecord>,
+    record: Box<SessionRecord>,
     changed: bool,
-    previous: Option<&SessionRecord>,
     path: PathBuf,
     access: ProjectAccessDecision,
     ignored: &HashSet<String>,
     gate: &mut GateCounts,
 ) -> PreparationOutcome {
-    let previous_cwd = previous.and_then(|record| record.cwd.as_deref());
-    if repositories::project_path_is_ignored(ignored, &path.to_string_lossy())
-        || previous_cwd.is_some_and(|cwd| repositories::project_path_is_ignored(ignored, cwd))
-    {
+    if repositories::project_path_is_ignored(ignored, &path.to_string_lossy()) {
         gate.ignored += 1;
         return PreparationOutcome::Rejected(record.key);
-    }
-    if let Some(cwd) = previous_cwd {
-        record.cwd = Some(cwd.to_owned());
     }
     PreparationOutcome::ProjectDeferred {
         record,
         changed,
         path,
         access,
-    }
-}
-
-fn apply_prepared_admission(
-    admission: RepoAdmission,
-    record: &mut SessionRecord,
-    changed: &mut bool,
-    gate: &mut GateCounts,
-) -> ControlFlow<PreparationOutcome, Option<PathBuf>> {
-    let mut rejected = Vec::new();
-    let mut git_hold = GitHold::default();
-    match apply_repo_admission(
-        admission,
-        record,
-        changed,
-        gate,
-        &mut rejected,
-        &mut git_hold,
-    ) {
-        ControlFlow::Continue(root) => ControlFlow::Continue(root),
-        ControlFlow::Break(()) => ControlFlow::Break(match git_hold.error {
-            Some(error) => PreparationOutcome::Deferred(error),
-            None => PreparationOutcome::Rejected(
-                rejected
-                    .pop()
-                    .expect("repository rejection supplies a session key"),
-            ),
-        }),
     }
 }
 
@@ -487,7 +472,6 @@ mod tests {
             HashSet::new(),
             None,
             Some(event_epoch()),
-            false,
         )
         .await;
         assert_eq!(first.log.source_label(), fixture.log.source_label());
@@ -500,6 +484,7 @@ mod tests {
             SessionKey::new("native", AgentKind::Claude.slug(), SESSION_ID)
         );
         assert_eq!(record.cwd.as_deref(), fixture.cwd.to_str());
+        assert_eq!(record.project_root.as_deref(), fixture.cwd.to_str());
         assert_eq!(record.title.as_deref(), Some("Repair the synthetic build"));
         assert_eq!(record.updated_at_epoch, Some(event_epoch()));
         assert_eq!(record.activity_source, "event");
@@ -513,7 +498,6 @@ mod tests {
             HashSet::new(),
             Some(previous.clone()),
             Some(event_epoch()),
-            false,
         )
         .await;
         assert_eq!(second.previous.as_ref(), Some(&previous));
@@ -535,18 +519,16 @@ mod tests {
         let deny = |_: &Path| ProjectAccessDecision::DeferredUncertain;
         let cwds = NonRepositoryCwds::default();
 
-        let admission =
-            guarded_repo_admission(&record, cwd, true, &allow, &allow, Some(&cwds)).await;
-        assert!(matches!(admission, RepoAdmission::Folder));
+        let root = resolve_session_checkout(&record, cwd, &allow, &allow, Some(&cwds)).await;
+        assert_eq!(root, Ok(None));
         assert!(cwds.lock().unwrap().contains(&fixture.cwd));
-        let blocked = guarded_repo_admission(&record, cwd, true, &deny, &allow, Some(&cwds)).await;
-        assert!(matches!(blocked, RepoAdmission::DeferredProject(_, _)));
+        let blocked = resolve_session_checkout(&record, cwd, &deny, &allow, Some(&cwds)).await;
+        assert!(blocked.is_err());
 
         git_command(&fixture.cwd, &["init", "-q"]);
         let next_pass = NonRepositoryCwds::default();
-        let admission =
-            guarded_repo_admission(&record, cwd, true, &allow, &allow, Some(&next_pass)).await;
-        assert!(matches!(admission, RepoAdmission::Repository(_)));
+        let root = resolve_session_checkout(&record, cwd, &allow, &allow, Some(&next_pass)).await;
+        assert_eq!(root, Ok(Some(fixture.cwd.clone())));
         assert!(next_pass.lock().unwrap().is_empty());
     }
 
@@ -615,7 +597,6 @@ mod tests {
             &PreparationPolicy {
                 store: &store,
                 repository: &snapshot,
-                include_non_repo_folders: false,
                 non_repository_cwds: None,
             },
             &mut GateCounts::default(),
@@ -641,7 +622,6 @@ mod tests {
             &PreparationPolicy {
                 store: &store,
                 repository: &snapshot,
-                include_non_repo_folders: false,
                 non_repository_cwds: None,
             },
             &mut GateCounts::default(),
@@ -654,7 +634,8 @@ mod tests {
         else {
             panic!("expected a recovered cwd after the grant, got {allowed:?}");
         };
-        assert_eq!(recovered.cwd.as_deref(), cwd.to_str());
+        assert!(recovered.cwd.is_none());
+        assert_eq!(recovered.project_root.as_deref(), cwd.to_str());
     }
 
     #[tokio::test]
@@ -667,7 +648,6 @@ mod tests {
             HashSet::new(),
             None,
             None,
-            false,
         )
         .await;
         let previous = *accepted(initial).0;
@@ -677,7 +657,6 @@ mod tests {
             HashSet::new(),
             Some(previous.clone()),
             Some(event_epoch() + 1),
-            false,
         )
         .await;
         assert!(matches!(outside.outcome, PreparationOutcome::OutsideWindow));
@@ -690,7 +669,6 @@ mod tests {
             HashSet::new(),
             None,
             Some(event_epoch() + 1),
-            false,
         )
         .await;
         assert!(matches!(cold.outcome, PreparationOutcome::OutsideWindow));
@@ -720,7 +698,6 @@ mod tests {
             HashSet::new(),
             None,
             Some(event_epoch() + 60),
-            false,
         )
         .await;
         let (record, _) = accepted(prepared);
@@ -738,7 +715,6 @@ mod tests {
             HashSet::new(),
             None,
             None,
-            false,
         )
         .await;
         let previous = *accepted(initial).0;
@@ -749,7 +725,6 @@ mod tests {
             ignored,
             Some(previous.clone()),
             None,
-            true,
         )
         .await;
         assert_rejected(&prepared);
@@ -764,58 +739,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn production_preparation_enforces_the_folder_setting_for_cached_records() {
+    async fn production_preparation_keeps_non_git_and_missing_folders() {
         let fixture = Fixture::new();
-        let excluded = prepare_description(
-            fixture.log.clone(),
-            fixture.home(),
-            HashSet::new(),
-            None,
-            None,
-            false,
-        )
-        .await;
-        assert_rejected(&excluded);
-        assert_eq!(
-            excluded.gate,
-            GateCounts {
-                no_repo: 1,
-                ..GateCounts::default()
+        for exists in [true, false] {
+            if !exists {
+                std::fs::remove_dir(&fixture.cwd).unwrap();
             }
-        );
-
-        let included = prepare_description(
-            fixture.log.clone(),
-            fixture.home(),
-            HashSet::new(),
-            None,
-            None,
-            true,
-        )
-        .await;
-        assert_eq!(
-            included.gate,
-            GateCounts {
-                folder: 1,
-                ..GateCounts::default()
-            }
-        );
-        let previous = *accepted(included).0;
-        let excluded_again = prepare_description(
-            fixture.log.clone(),
-            fixture.home(),
-            HashSet::new(),
-            Some(previous),
-            None,
-            false,
-        )
-        .await;
-        assert_rejected(&excluded_again);
-        assert_eq!(excluded_again.gate.no_repo, 1);
+            let prepared = prepare_description(
+                fixture.log.clone(),
+                fixture.home(),
+                HashSet::new(),
+                None,
+                None,
+            )
+            .await;
+            let (record, _) = accepted(prepared);
+            assert_eq!(record.cwd.as_deref(), fixture.cwd.to_str());
+            assert!(record.project_root.is_none());
+        }
     }
 
     #[tokio::test]
-    async fn production_preparation_rejects_subagents_and_missing_cwd() {
+    async fn production_preparation_rejects_subagents_but_keeps_sessions_without_cwd() {
         let fixture = Fixture::new();
         git_command(&fixture.cwd, &["init", "-q"]);
         let mut sidechain = fixture.user_event();
@@ -827,7 +772,6 @@ mod tests {
             HashSet::new(),
             None,
             None,
-            true,
         )
         .await;
         assert_rejected(&subagent);
@@ -848,17 +792,11 @@ mod tests {
             HashSet::new(),
             None,
             None,
-            true,
         )
         .await;
-        assert_rejected(&missing);
-        assert_eq!(
-            missing.gate,
-            GateCounts {
-                missing_cwd: 1,
-                ..GateCounts::default()
-            }
-        );
+        let (record, _) = accepted(missing);
+        assert!(record.cwd.is_none());
+        assert!(record.project_root.is_none());
     }
 
     #[tokio::test]
@@ -877,23 +815,16 @@ mod tests {
             HashSet::new(),
             None,
             None,
-            false,
         )
         .await;
         let (record, changed) = accepted(prepared);
         assert!(changed);
-        assert_eq!(record.cwd.as_deref(), repository.to_str());
+        assert_eq!(record.cwd.as_deref(), fixture.cwd.to_str());
+        assert_eq!(record.project_root.as_deref(), repository.to_str());
 
         let ignored = HashSet::from([repository.to_string_lossy().into_owned()]);
-        let excluded = prepare_description(
-            fixture.log.clone(),
-            fixture.home(),
-            ignored,
-            None,
-            None,
-            true,
-        )
-        .await;
+        let excluded =
+            prepare_description(fixture.log.clone(), fixture.home(), ignored, None, None).await;
         assert_rejected(&excluded);
         assert_eq!(
             excluded.gate,
@@ -937,22 +868,15 @@ mod tests {
             HashSet::new(),
             None,
             None,
-            false,
         )
         .await;
         let (record, _) = accepted(included);
         assert_eq!(record.cwd.as_deref(), worktree.to_str());
+        assert_eq!(record.project_root.as_deref(), fixture.cwd.to_str());
 
         let ignored = HashSet::from([fixture.cwd.to_string_lossy().into_owned()]);
-        let excluded = prepare_description(
-            fixture.log.clone(),
-            fixture.home(),
-            ignored,
-            None,
-            None,
-            false,
-        )
-        .await;
+        let excluded =
+            prepare_description(fixture.log.clone(), fixture.home(), ignored, None, None).await;
         assert_rejected(&excluded);
         assert_eq!(
             excluded.gate,
@@ -973,15 +897,8 @@ mod tests {
             content: format!("{}\n", fixture.user_event()),
             source_format: None,
         };
-        let prepared = prepare_description(
-            log,
-            fixture.home(),
-            HashSet::new(),
-            None,
-            Some(i64::MAX),
-            false,
-        )
-        .await;
+        let prepared =
+            prepare_description(log, fixture.home(), HashSet::new(), None, Some(i64::MAX)).await;
         assert!(matches!(
             prepared.outcome,
             PreparationOutcome::Accepted { .. }
@@ -993,36 +910,8 @@ mod tests {
             content: String::new(),
             source_format: None,
         };
-        let skipped =
-            prepare_description(log, fixture.home(), HashSet::new(), None, None, false).await;
+        let skipped = prepare_description(log, fixture.home(), HashSet::new(), None, None).await;
         assert!(matches!(skipped.outcome, PreparationOutcome::Skipped));
         assert_eq!(skipped.gate, GateCounts::default());
-    }
-
-    #[tokio::test]
-    async fn a_git_outage_defers_a_prepared_record_without_rejecting_it() {
-        let fixture = Fixture::new();
-        git_command(&fixture.cwd, &["init", "-q"]);
-        let prepared = prepare_description(
-            fixture.log.clone(),
-            fixture.home(),
-            HashSet::new(),
-            None,
-            None,
-            false,
-        )
-        .await;
-        let (mut record, mut changed) = accepted(prepared);
-        let mut gate = GateCounts::default();
-        let result = apply_prepared_admission(
-            RepoAdmission::GitUnavailable("synthetic Git outage".into()),
-            &mut record,
-            &mut changed,
-            &mut gate,
-        );
-        assert!(matches!(result,
-            ControlFlow::Break(PreparationOutcome::Deferred(error)) if error == "synthetic Git outage"
-        ));
-        assert_eq!(gate, GateCounts::default());
     }
 }

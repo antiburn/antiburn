@@ -115,7 +115,16 @@ pub const MIGRATIONS: &[&str] = &[
     V97,
     V98,
     V99,
+    V100,
 ];
+
+/// Keep local repository grouping separate from the working directory.
+const V100: &str = r#"
+ALTER TABLE session ADD COLUMN project_root TEXT;
+UPDATE session SET cwd = recorded_cwd
+ WHERE recorded_cwd <> '' AND cwd IS NOT recorded_cwd;
+DELETE FROM setting WHERE key = 'includeNonRepoFolders';
+"#;
 
 /// Keep existing desktop IDs only where the recorded cursor proves the store.
 const V99: &str = r#"

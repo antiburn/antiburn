@@ -1157,6 +1157,7 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    #[cfg(test)]
     pub fn scan_root_entries(&self) -> Result<Vec<crate::dto::ScanRootItem>> {
         let connection = self.lock();
         let mut statement =
@@ -1170,6 +1171,7 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    #[cfg(test)]
     pub fn set_scan_root_enabled(&self, path: &str, enabled: bool) -> Result<()> {
         let mut connection = self.lock();
         let tx = connection.transaction()?;
@@ -1191,6 +1193,7 @@ impl Store {
     }
 
     /// Enable a scan root. An empty path leaves the scan roots unchanged.
+    #[cfg(test)]
     pub fn add_scan_root(&self, path: &str) -> Result<()> {
         let path = path.trim_end_matches(['/', '\\']);
         if path.is_empty() {
@@ -1214,6 +1217,7 @@ impl Store {
     }
 
     /// Forget a scan root. Idempotent.
+    #[cfg(test)]
     pub fn remove_scan_root(&self, path: &str) -> Result<()> {
         let path = path.trim_end_matches(['/', '\\']);
         let mut connection = self.lock();

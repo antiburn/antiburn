@@ -291,17 +291,14 @@ export function SessionsStepSettings({
         </SectionGroup>
       ) : null}
 
-      <SessionFoldersSection
-        id={cloudFolderRowId}
-        sources={session}
-        local={local}
-        cloud={cloudSession}
-        value={info?.cloudEnabled ? cloud : null}
-        includeNonRepoFolders={settings.includeNonRepoFolders}
-        onIncludeNonRepoFoldersChange={(next) => {
-          void update({ includeNonRepoFolders: next }).then(() => session.refresh())
-        }}
-      />
+      {info?.cloudEnabled && (
+        <SessionFoldersSection
+          id={cloudFolderRowId}
+          local={local}
+          cloud={cloudSession}
+          value={cloud}
+        />
+      )}
 
       {info?.cloudEnabled && <div ref={setWorkspaceProgressTarget} className="empty:hidden" />}
 

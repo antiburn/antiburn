@@ -180,7 +180,7 @@ test("onboarding keeps the open folder picker through refocus and rejects a lost
   )
 })
 
-test("real Settings keeps the folder picker and scan switch during discovery and an access change", async ({
+test("real Settings keeps the folder picker during discovery and an access change", async ({
   page,
 }) => {
   await page.emulateMedia({ reducedMotion: "reduce" })
@@ -190,12 +190,11 @@ test("real Settings keeps the folder picker and scan switch during discovery and
   await page.getByRole("tab", { name: "Sessions", exact: true }).click()
   const section = page.getByRole("group", { name: "Session folders" })
   const row = section.getByRole("listitem").filter({
-    has: page.getByRole("switch", { name: "Scan antiburn locally" }),
+    has: page.getByText("antiburn", { exact: true }),
   })
-  const scan = row.getByRole("switch")
   const picker = row.getByRole("combobox", { name: /Sync destination for antiburn:/ })
   const notesRow = section.getByRole("listitem").filter({
-    has: page.getByRole("switch", { name: "Scan research-notes locally" }),
+    has: page.getByText("research-notes", { exact: true }),
   })
   const notesPicker = notesRow.getByRole("combobox")
   const notes = folder("research-notes", "/Users/fixture/research-notes")
@@ -251,7 +250,6 @@ test("real Settings keeps the folder picker and scan switch during discovery and
   await pageRequested(page, 4)
   await expect(row.getByText("48 sessions")).toBeVisible()
   await expect(row.getByText("1 worktree")).toBeVisible()
-  await expect(scan).toBeChecked()
   await expect(picker).toHaveValue("fixture-personal")
   await expect(picker).toBeFocused()
   await expect(picker.and(page.locator("select:open"))).toHaveCount(1)
@@ -294,15 +292,6 @@ test("real Settings keeps the folder picker and scan switch during discovery and
   await expect(row.getByRole("alert")).toContainText("This workspace can’t receive uploads.")
   await expect(picker).toHaveValue("fixture-personal")
   await expect(picker).toBeFocused()
-  await expect(scan).toBeChecked()
   await expect(page.locator("body")).not.toHaveAttribute("data-folder-policy-writes")
   await expect(section.getByRole("combobox").last()).toHaveAccessibleName(/A new folder/)
-  await page.keyboard.press("Tab")
-  await expect(scan).toBeFocused()
-
-  await section.getByRole("button", { name: "Add a folder…" }).click()
-  await expect(
-    section.getByRole("switch", { name: "Scan search location /Users/fixture/new-folder" }),
-  ).toBeChecked()
-  await expect(picker).toHaveValue("fixture-personal")
 })

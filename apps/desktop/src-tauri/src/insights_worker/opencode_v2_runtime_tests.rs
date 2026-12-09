@@ -419,6 +419,7 @@ fn record(session: &str) -> SessionRecord {
         title_source: Some("explicit".into()),
         cwd: Some("/repo".into()),
         recorded_cwd: Some(String::new()),
+        project_root: None,
         surface: "cli".into(),
         updated_at_epoch: Some(unix_now()),
         activity_cursor: format!(

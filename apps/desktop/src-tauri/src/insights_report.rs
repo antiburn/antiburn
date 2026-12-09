@@ -1183,6 +1183,7 @@ pub(crate) mod tests {
             title_source: None,
             cwd: None,
             recorded_cwd: Some(String::new()),
+            project_root: None,
             surface: "cli".to_owned(),
             updated_at_epoch: Some(updated_at_epoch),
             activity_cursor: String::new(),

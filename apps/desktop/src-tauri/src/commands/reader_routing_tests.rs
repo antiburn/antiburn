@@ -47,6 +47,7 @@ fn seed_scenario(store: &Store, now: i64) -> SessionKey {
                 title_source: None,
                 cwd: None,
                 recorded_cwd: Some(String::new()),
+                project_root: None,
                 surface: "unknown".to_string(),
                 updated_at_epoch: Some(now),
                 activity_cursor: "synthetic".to_string(),

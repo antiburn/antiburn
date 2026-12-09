@@ -86,7 +86,6 @@
 
 use antiburn_local::analysis::RawSource;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -101,10 +100,8 @@ use antiburn_local::discovery::{
 };
 use antiburn_local::model::AgentKind;
 use antiburn_local::paths::home_dir;
-#[cfg(test)]
-use antiburn_local::paths::ignored_paths;
 use antiburn_local::paths::protected::ProjectAccessDecision;
-use antiburn_local::platform::environment::{self, DiscoveryEnvironment};
+use antiburn_local::platform::environment::DiscoveryEnvironment;
 use antiburn_local::platform::git;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Notify;
@@ -181,10 +178,6 @@ pub enum ScanTrigger {
     /// A settings save that widened the activity
     /// window, or resumed discovery.
     SettingsTransition,
-    /// A repository was included or ignored.
-    RepositoryToggle,
-    /// A scan root was added.
-    ScanRootAdded,
     /// A protected folder's access was granted or discovered.
     FolderAccessGranted,
     /// The local index was cleared.
@@ -203,8 +196,6 @@ impl ScanTrigger {
             ScanTrigger::SourceRefresh { .. } => "source_refresh",
             ScanTrigger::WatcherOverflow => "watcher_overflow",
             ScanTrigger::SettingsTransition => "settings_transition",
-            ScanTrigger::RepositoryToggle => "repository_toggle",
-            ScanTrigger::ScanRootAdded => "scan_root_added",
             ScanTrigger::FolderAccessGranted => "folder_access_granted",
             ScanTrigger::IndexCleared => "index_cleared",
             ScanTrigger::ManualRescan => "manual_rescan",
@@ -218,8 +209,7 @@ impl ScanTrigger {
     /// repository the list has not already seen — a new `cwd` only arrives
     /// through a session's own upsert, and `list_changed` already covers
     /// that case for them. Every other trigger names an action that can
-    /// change the repository set directly (a toggle, a new scan root, a
-    /// settings transition), so it refreshes unconditionally. Matched
+    /// change the repository set directly, so it refreshes unconditionally. Matched
     /// exhaustively, with no `_` arm, so a new variant forces this decision
     /// rather than defaulting into it silently.
     pub fn refreshes_repositories(&self) -> bool {
@@ -230,8 +220,6 @@ impl ScanTrigger {
             | ScanTrigger::WatcherOverflow => false,
             ScanTrigger::Launch
             | ScanTrigger::SettingsTransition
-            | ScanTrigger::RepositoryToggle
-            | ScanTrigger::ScanRootAdded
             | ScanTrigger::FolderAccessGranted
             | ScanTrigger::IndexCleared
             | ScanTrigger::ManualRescan => true,
@@ -1284,7 +1272,6 @@ async fn pass(
         Ok((fence, store.repository_policy_snapshot()?))
     })
     .await?;
-    let include_non_repo_folders = store.settings_snapshot().include_non_repo_folders;
     let home = home_dir().unwrap_or_default();
 
     let mut incremental = IncrementalAdmission {
@@ -1306,7 +1293,6 @@ async fn pass(
             progress: full_pass,
             home,
             repository_policy,
-            include_non_repo_folders,
             refresh_repositories: trigger.refreshes_repositories(),
             preparation_profile: match trigger {
                 ScanTrigger::Tick => owner::PreparationProfile::Periodic,
@@ -2254,7 +2240,6 @@ async fn describe_with_states(
             ignored,
             previous_records,
             precomputed: &std::collections::HashMap::new(),
-            include_non_repo_folders: false,
             probe_app: None,
             incremental: None,
         },
@@ -2263,10 +2248,9 @@ async fn describe_with_states(
     .await
 }
 
-/// Describe `logs` and apply the repository scan gate.
+/// Describe `logs` and check explicit exclusions.
 ///
-/// `include_non_repo_folders` keeps a session whose CWD has no repository
-/// under that CWD. See [`repo_admission`]. `precomputed` holds the activity
+/// `precomputed` holds the activity
 /// [`filter_current_window`] already worked out for a candidate, keyed the
 /// same way as `previous_records`; a history pass (which skips that filter)
 /// passes an empty map, and every candidate falls back to describe's own
@@ -2284,7 +2268,6 @@ struct DescribeInputs<'a, 'incremental> {
     ignored: &'a std::collections::HashSet<String>,
     previous_records: &'a std::collections::HashMap<SessionActivityKey, SessionRecord>,
     precomputed: &'a std::collections::HashMap<SessionActivityKey, CandidateActivity>,
-    include_non_repo_folders: bool,
     probe_app: Option<&'a AppHandle>,
     incremental: Option<&'incremental mut IncrementalAdmission<'a>>,
 }
@@ -2300,14 +2283,9 @@ async fn describe_with_gate(
         ignored,
         previous_records,
         precomputed,
-        include_non_repo_folders,
         probe_app,
         incremental,
     } = inputs;
-    // Scan unit fixtures skip the repository gate. The `repo_admission` tests
-    // cover the setting.
-    #[cfg(test)]
-    let _ = include_non_repo_folders;
     let mut logs = match prepare_description_logs(logs, previous_records).await {
         Ok(logs) => logs,
         Err(error) => {
@@ -2332,7 +2310,6 @@ async fn describe_with_gate(
     let mut list_changed = false;
     let mut gate = GateCounts::default();
     let mut incremental = incremental;
-    let mut git_hold = GitHold::default();
     let mut read_completed = 0_usize;
     let mut read_total = total_logs;
     let mut read_done = 0_usize;
@@ -2481,31 +2458,11 @@ async fn describe_with_gate(
         }
         match joined {
             Ok((_, DescribeOutcome::Session(record), changed_record, guard)) => {
-                if record.cwd.is_none() {
-                    #[cfg(test)]
-                    if incremental.is_none() {
-                        if changed_record {
-                            changed.push(record.key.clone());
-                        }
-                        records.push(*record);
-                        continue;
-                    }
-                    {
-                        gate.missing_cwd += 1;
-                        if let Some(writer) = incremental.as_deref_mut() {
-                            writer
-                                .delete_rejected(
-                                    guard.as_ref().expect("a dispatched write has a guard"),
-                                    &record.key,
-                                )
-                                .await;
-                        }
-                        rejected.push(record.key.clone());
-                        continue;
-                    }
-                }
-                let cwd = record.cwd.as_deref().expect("the CWD was checked above");
-                if ignored_paths::set_contains(ignored, cwd) {
+                if record
+                    .cwd
+                    .as_deref()
+                    .is_some_and(|cwd| repositories::project_path_is_ignored(ignored, cwd))
+                {
                     gate.ignored += 1;
                     if let Some(writer) = incremental.as_deref_mut() {
                         writer
@@ -2518,82 +2475,21 @@ async fn describe_with_gate(
                     rejected.push(record.key.clone());
                     continue;
                 }
-                // Scan unit fixtures use synthetic paths instead of Git
-                // repositories. Production always resolves the repository.
-                #[cfg(test)]
-                if incremental.is_none() {
-                    if changed_record {
-                        changed.push(record.key.clone());
-                    }
-                    records.push(*record);
+                if changed_record {
+                    changed.push(record.key.clone());
+                }
+                if let Some(writer) = incremental.as_deref_mut()
+                    && !writer
+                        .commit(
+                            guard.as_ref().expect("a dispatched write has a guard"),
+                            &record,
+                            changed_record,
+                        )
+                        .await
+                {
                     continue;
                 }
-                {
-                    let cwd = cwd.to_string();
-                    let mut record = record;
-                    let mut changed_record = changed_record;
-                    let admission = repo_admission(&record, &cwd, include_non_repo_folders).await;
-                    let ControlFlow::Continue(root) = apply_repo_admission(
-                        admission,
-                        &mut record,
-                        &mut changed_record,
-                        &mut gate,
-                        &mut rejected,
-                        &mut git_hold,
-                    ) else {
-                        if rejected.contains(&record.key)
-                            && let Some(writer) = incremental.as_deref_mut()
-                        {
-                            writer
-                                .delete_rejected(
-                                    guard.as_ref().expect("a dispatched write has a guard"),
-                                    &record.key,
-                                )
-                                .await;
-                        }
-                        continue;
-                    };
-                    if let Some(root) = root {
-                        let root = git::canonical_main_repo_root(&root).await;
-                        // Apply the shared opt-out gate to both the working
-                        // directory and the canonical main root. This also
-                        // covers linked worktrees. Use `record.cwd`: it holds
-                        // the inferred repository when the scan moved the
-                        // session from a parent folder.
-                        if ignored_paths::is_session_ignored(
-                            ignored,
-                            record.cwd.as_deref().or(Some(&cwd)),
-                            &root.to_string_lossy(),
-                        ) {
-                            gate.ignored += 1;
-                            if let Some(writer) = incremental.as_deref_mut() {
-                                writer
-                                    .delete_rejected(
-                                        guard.as_ref().expect("a dispatched write has a guard"),
-                                        &record.key,
-                                    )
-                                    .await;
-                            }
-                            rejected.push(record.key.clone());
-                            continue;
-                        }
-                    }
-                    if changed_record {
-                        changed.push(record.key.clone());
-                    }
-                    if let Some(writer) = incremental.as_deref_mut()
-                        && !writer
-                            .commit(
-                                guard.as_ref().expect("a dispatched write has a guard"),
-                                &record,
-                                changed_record,
-                            )
-                            .await
-                    {
-                        continue;
-                    }
-                    records.push(*record);
-                }
+                records.push(*record);
             }
             Ok((_, DescribeOutcome::Subagent(key), _, guard)) => {
                 gate.subagent += 1;
@@ -2609,28 +2505,6 @@ async fn describe_with_gate(
             }
             Ok((_, DescribeOutcome::Skip, _, _)) | Err(_) => {}
         }
-    }
-    if let Some(error) = &git_hold.error {
-        ::tracing::warn!(
-            event = "scan_git_unavailable",
-            sessions = git_hold.sessions,
-            error = %error,
-        );
-        if let Some(writer) = incremental.as_deref_mut() {
-            writer.fail(anyhow::anyhow!(
-                "Git cannot resolve session repositories: {error}"
-            ));
-        }
-    }
-    if gate != GateCounts::default() {
-        ::tracing::debug!(
-            event = "scan_repo_gate",
-            missing_cwd = gate.missing_cwd,
-            ignored = gate.ignored,
-            subagent = gate.subagent,
-            no_repo = gate.no_repo,
-            folder = gate.folder,
-        );
     }
     // Fixtures without a writer still expose the gate's membership decision.
     if !rejected.is_empty() {
@@ -2680,81 +2554,37 @@ fn describe_loop_has_work<T, U>(
     !descriptions.is_empty() || !pending.is_empty() || !probes.is_empty()
 }
 
-/// Map the read stage's internal gate tally to the IPC payload shape. `kept`
-/// is not a [`GateCounts`] field: it is the caller's own count of records
-/// that passed the gate, since [`GateCounts`] only tracks exclusions.
+/// Report sessions kept and removed by explicit exclusions.
 fn read_gate_counts(gate: &GateCounts, kept: usize) -> ReadGateCounts {
     ReadGateCounts {
         kept,
-        outside_repository: gate.no_repo,
         excluded: gate.ignored,
-        unreadable: gate.missing_cwd,
     }
 }
 
-/// Why one scan pass rejected sessions, and how many it kept as folders. The
-/// counts go to the log, so a missing session has a reason.
+/// Reasons an admitted source does not produce a top-level session.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct GateCounts {
-    missing_cwd: usize,
     ignored: usize,
     subagent: usize,
-    no_repo: usize,
-    folder: usize,
-}
-
-/// How the repository scan gate files a session.
-#[derive(Debug, PartialEq, Eq)]
-enum RepoAdmission {
-    /// The CWD is in this repository.
-    Repository(std::path::PathBuf),
-    /// The CWD is a parent folder, and the transcript worked in this
-    /// repository below it.
-    InferredRepository(std::path::PathBuf),
-    /// No repository applies, and the settings keep the session under its CWD.
-    Folder,
-    /// No repository applies.
-    Rejected,
-    /// Git cannot run, so the gate cannot decide. The string holds the error.
-    GitUnavailable(String),
-    /// Project access is unavailable. The transcript can still be indexed.
-    DeferredProject(PathBuf, ProjectAccessDecision),
 }
 
 /// Remember definitive Git misses for exact native paths in one periodic pass.
 type NonRepositoryCwds = Mutex<HashSet<PathBuf>>;
 
-/// Apply the repository scan gate to one session with the CWD `cwd`.
-#[cfg(test)]
-async fn repo_admission(
+/// Resolve a current checkout when access allows it. Git errors leave grouping
+/// unknown. They do not prevent the session from entering the local index.
+async fn resolve_session_checkout(
     record: &SessionRecord,
     cwd: &str,
-    include_non_repo_folders: bool,
-) -> RepoAdmission {
-    let grants = std::collections::HashSet::new();
-    guarded_repo_admission(
-        record,
-        cwd,
-        include_non_repo_folders,
-        &|path| antiburn_local::paths::protected::git_project_access(path, &grants),
-        &|path| antiburn_local::paths::protected::project_path_access(path, &grants),
-        None,
-    )
-    .await
-}
-
-async fn guarded_repo_admission(
-    record: &SessionRecord,
-    cwd: &str,
-    include_non_repo_folders: bool,
     git_access: &(impl Fn(&std::path::Path) -> ProjectAccessDecision + Sync + ?Sized),
     path_access: &(impl Fn(&std::path::Path) -> ProjectAccessDecision + Sync + ?Sized),
     non_repository_cwds: Option<&NonRepositoryCwds>,
-) -> RepoAdmission {
+) -> Result<Option<PathBuf>, (PathBuf, ProjectAccessDecision)> {
     let cwd = std::path::Path::new(cwd);
     let access = git_access(cwd);
     if access != ProjectAccessDecision::Allowed {
-        return RepoAdmission::DeferredProject(cwd.to_path_buf(), access);
+        return Err((cwd.to_path_buf(), access));
     }
     let known_folder =
         non_repository_cwds.is_some_and(|cwds| cwds.lock().is_ok_and(|paths| paths.contains(cwd)));
@@ -2764,9 +2594,8 @@ async fn guarded_repo_admission(
         git::repo_root_if_any_at(cwd).await
     };
     match root {
-        Ok(Some(root)) => return RepoAdmission::Repository(root),
-        // Only a CWD that Git reports as outside every repository can move
-        // to a repository below it or stay as a folder.
+        Ok(Some(root)) => return Ok(Some(root)),
+        // Only infer a checkout below the CWD when Git rules out the CWD itself.
         Ok(None) => {
             const CWD_LIMIT: usize = 1024;
             if !known_folder
@@ -2780,115 +2609,29 @@ async fn guarded_repo_admission(
         Err(error) => {
             let access = path_access(cwd);
             if access != ProjectAccessDecision::Allowed {
-                return RepoAdmission::DeferredProject(cwd.to_path_buf(), access);
+                return Err((cwd.to_path_buf(), access));
             }
             if is_git_project_permission_error(&error) {
-                return RepoAdmission::DeferredProject(
-                    cwd.to_path_buf(),
-                    ProjectAccessDecision::DeferredUncertain,
-                );
+                return Err((cwd.to_path_buf(), ProjectAccessDecision::DeferredUncertain));
             }
-            return git_error_admission(&error, git_runs(cwd).await);
+            return Ok(None);
         }
     }
     if record.source_kind == "file" {
-        match scanner::infer_repo_root_below_cwd_with_policy(
+        return scanner::infer_repo_root_below_cwd_with_policy(
             std::path::Path::new(&record.source_label),
             cwd,
             git_access,
         )
-        .await
-        {
-            Ok(Some(root)) => return RepoAdmission::InferredRepository(root),
-            Ok(None) => {}
-            Err((path, access)) => return RepoAdmission::DeferredProject(path, access),
-        }
+        .await;
     }
-    if include_non_repo_folders {
-        RepoAdmission::Folder
-    } else {
-        RepoAdmission::Rejected
-    }
-}
-
-/// Sessions that the repository gate holds because Git cannot run.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct GitHold {
-    sessions: usize,
-    /// The first Git error of the pass.
-    error: Option<String>,
-}
-
-/// Apply one [`RepoAdmission`] to `record`.
-///
-/// `Continue` keeps the record, with the repository root to check against the
-/// opt-out list, if any. `Break` drops the record from this pass. A rejected
-/// record also goes into `rejected`, and the scan deletes its stored row. A
-/// held record does not: the scan keeps its stored row, if any, adds no new
-/// row, and admits the session on a later pass when Git runs again.
-fn apply_repo_admission(
-    admission: RepoAdmission,
-    record: &mut SessionRecord,
-    changed_record: &mut bool,
-    gate: &mut GateCounts,
-    rejected: &mut Vec<SessionKey>,
-    git_hold: &mut GitHold,
-) -> ControlFlow<(), Option<std::path::PathBuf>> {
-    match admission {
-        RepoAdmission::Repository(root) => ControlFlow::Continue(Some(root)),
-        RepoAdmission::InferredRepository(root) => {
-            record.cwd = Some(root.to_string_lossy().into_owned());
-            // Persist the new CWD, also for a reused record.
-            *changed_record = true;
-            ControlFlow::Continue(Some(root))
-        }
-        RepoAdmission::DeferredProject(..) => ControlFlow::Continue(None),
-        RepoAdmission::Folder => {
-            gate.folder += 1;
-            ControlFlow::Continue(None)
-        }
-        RepoAdmission::Rejected => {
-            gate.no_repo += 1;
-            rejected.push(record.key.clone());
-            ControlFlow::Break(())
-        }
-        RepoAdmission::GitUnavailable(error) => {
-            git_hold.sessions += 1;
-            git_hold.error.get_or_insert(error);
-            ControlFlow::Break(())
-        }
-    }
+    Ok(None)
 }
 
 fn is_git_project_permission_error(error: &anyhow::Error) -> bool {
     let message = error.to_string();
     message.starts_with("git rev-parse --show-toplevel failed:")
         && (message.contains("Permission denied") || message.contains("Operation not permitted"))
-}
-
-/// File a session when Git fails for its CWD. A Git that cannot run at all
-/// (for example, macOS blocks `/usr/bin/git` until the Xcode license is
-/// accepted) says nothing about the CWD, so the gate does not reject it.
-fn git_error_admission(error: &anyhow::Error, git_runs: bool) -> RepoAdmission {
-    if git_runs {
-        RepoAdmission::Rejected
-    } else {
-        RepoAdmission::GitUnavailable(format!("{error:#}"))
-    }
-}
-
-/// The environment that runs Git for `cwd`. This is the same selection that
-/// `git::repo_root_if_any_at` uses, so the probe tests the Git that failed.
-fn git_probe_environment(cwd: &std::path::Path) -> DiscoveryEnvironment {
-    environment::environment_from_mounted_path(cwd).unwrap_or_default()
-}
-
-/// True when `git --version` runs and succeeds in the environment for `cwd`.
-/// The probe does not pass `cwd` to Git, so a missing CWD cannot fail it.
-async fn git_runs(cwd: &std::path::Path) -> bool {
-    git::run_git_output_in_environment(&git_probe_environment(cwd), None, &["--version"], &[])
-        .await
-        .is_ok_and(|output| output.status.success())
 }
 
 /// Every session key `previous_records` already held, keyed the way
@@ -3543,6 +3286,7 @@ async fn describe_one_with_activity(
         title,
         title_source,
         cwd: metadata.and_then(|metadata| metadata.cwd.clone()),
+        project_root: None,
         recorded_cwd: metadata.map(|metadata| metadata.recorded_cwd.clone().unwrap_or_default()),
         surface: surface.to_string(),
         updated_at_epoch,

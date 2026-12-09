@@ -15,6 +15,7 @@ fn session(transcript: &Path, id: &str, last_activity: i64) -> SessionRecord {
         title_source: None,
         cwd: None,
         recorded_cwd: None,
+        project_root: None,
         surface: "cli".into(),
         updated_at_epoch: Some(last_activity),
         activity_cursor: String::new(),
@@ -38,10 +39,6 @@ async fn startup_expires_legacy_forever_sessions_and_leaves_transcripts_on_disk(
     {
         let connection = store.lock();
         connection
-            .execute_batch("DROP TABLE opencode_legacy_database_key; DROP INDEX opencode_v2_selection_native_id;")
-            .unwrap();
-        connection.pragma_update(None, "user_version", 97).unwrap();
-        connection
             .execute(
                 "INSERT OR REPLACE INTO setting (key, value) VALUES ('sessionDataRetentionDays', ?1)",
                 [RETAIN_SESSION_DATA_FOREVER.to_string()],
@@ -52,6 +49,16 @@ async fn startup_expires_legacy_forever_sessions_and_leaves_transcripts_on_disk(
         .upsert_sessions(&[expired.clone(), recent.clone()], &["claude-code"])
         .unwrap();
     assert!(store.evidence(&expired.key).unwrap().is_some());
+    store
+        .lock()
+        .execute_batch(
+            "DROP TRIGGER IF EXISTS temp.activity_session_update;
+             DROP TABLE opencode_legacy_database_key;
+             DROP INDEX opencode_v2_selection_native_id;
+             ALTER TABLE session DROP COLUMN project_root;
+             PRAGMA user_version = 97;",
+        )
+        .unwrap();
     drop(store);
 
     let store = open_store(data_dir).await.unwrap();

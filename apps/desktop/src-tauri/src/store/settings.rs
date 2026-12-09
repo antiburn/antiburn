@@ -8,7 +8,6 @@ use rusqlite::{Connection, params};
 use super::{
     AppSettings, DisabledAgents, DiskSpaceDisplay, HiddenMeters, Milestones, NudgePlacement,
     SessionBadgeMetric, SidebarUsagePatch, Store, ThemePreference, WorkingWeek,
-    bump_repository_policy_generation_in,
 };
 
 impl Store {
@@ -70,10 +69,9 @@ impl Store {
         let tx = connection.transaction()?;
         let previous = read_settings(&tx)?;
         let saved = settings.clone().normalized();
-        write_settings(&tx, &previous, &saved)?;
+        write_settings(&tx, &saved)?;
         let result = apply(&tx, &previous, &saved)?;
         tx.commit()?;
-        self.fence_folder_policy_change(&previous, &saved);
         self.update_settings_snapshot(&saved);
         Ok((previous, saved, result))
     }
@@ -107,10 +105,9 @@ impl Store {
         saved.sidebar_usage_pins = previous.sidebar_usage_pins.clone();
         saved.sidebar_usage_appearance = previous.sidebar_usage_appearance.clone();
         let saved = saved.normalized();
-        write_settings(&tx, &previous, &saved)?;
+        write_settings(&tx, &saved)?;
         let result = apply(&tx, &previous, &saved)?;
         tx.commit()?;
-        self.fence_folder_policy_change(&previous, &saved);
         self.update_settings_snapshot(&saved);
         Ok((previous, saved, result))
     }
@@ -138,18 +135,10 @@ impl Store {
         let mut saved = previous.clone();
         let result = update(&mut saved)?;
         let saved = saved.normalized();
-        write_settings(&tx, &previous, &saved)?;
+        write_settings(&tx, &saved)?;
         tx.commit()?;
-        self.fence_folder_policy_change(&previous, &saved);
         self.update_settings_snapshot(&saved);
         Ok((previous, saved, result))
-    }
-
-    fn fence_folder_policy_change(&self, previous: &AppSettings, saved: &AppSettings) {
-        if previous.include_non_repo_folders != saved.include_non_repo_folders {
-            self.destructive_write_epoch
-                .fetch_add(1, std::sync::atomic::Ordering::Release);
-        }
     }
 
     /// Replace every preference, returning what was actually stored (clamped).
@@ -208,10 +197,6 @@ pub(super) fn read_settings(connection: &Connection) -> Result<AppSettings> {
             .get("discoveryPaused")
             .map(|value| value == "true")
             .unwrap_or(defaults.discovery_paused),
-        include_non_repo_folders: stored
-            .get("includeNonRepoFolders")
-            .map(|value| value == "true")
-            .unwrap_or(defaults.include_non_repo_folders),
         cloud_upload_enabled: stored
             .get("cloudUploadEnabled")
             .map(|value| value == "true")
@@ -318,15 +303,8 @@ pub(super) fn read_settings(connection: &Connection) -> Result<AppSettings> {
     .normalized())
 }
 
-/// Write normalized preferences and fence folder policy changes in the same transaction.
-fn write_settings(
-    transaction: &rusqlite::Transaction<'_>,
-    previous: &AppSettings,
-    settings: &AppSettings,
-) -> Result<()> {
-    if previous.include_non_repo_folders != settings.include_non_repo_folders {
-        bump_repository_policy_generation_in(transaction)?;
-    }
+/// Write normalized preferences in the caller's transaction.
+fn write_settings(transaction: &rusqlite::Transaction<'_>, settings: &AppSettings) -> Result<()> {
     let mut put = transaction.prepare(
         "INSERT INTO setting (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -360,10 +338,6 @@ fn write_settings(
     put.execute(params![
         "discoveryPaused",
         bool_text(settings.discovery_paused)
-    ])?;
-    put.execute(params![
-        "includeNonRepoFolders",
-        bool_text(settings.include_non_repo_folders)
     ])?;
     put.execute(params![
         "cloudUploadEnabled",

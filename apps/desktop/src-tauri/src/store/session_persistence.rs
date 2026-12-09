@@ -13,6 +13,7 @@ mod admission_tests {
             title: None,
             title_source: None,
             cwd: Some("/synthetic".into()),
+            project_root: None,
             recorded_cwd: Some(String::new()),
             surface: "cli".into(),
             updated_at_epoch: Some(1000),
@@ -163,11 +164,7 @@ mod admission_tests {
             .pending_source_fingerprint(&record.key)
             .unwrap()
             .unwrap();
-        store
-            .update_settings(|settings| {
-                settings.include_non_repo_folders = !settings.include_non_repo_folders;
-            })
-            .unwrap();
+        store.grant_dir("Documents").unwrap();
         assert!(
             !store
                 .complete_source_fingerprint(&pending, "stale-policy", 1000)
@@ -365,12 +362,12 @@ fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<
              activity_cursor, activity_source, subagent_count,
              first_seen_at, last_seen_at, source_fingerprint, source_generation,
                incarnation, admission_revision, strict_fingerprint_pending, fingerprint_source_path,
-               source_format, recorded_cwd)
+               source_format, recorded_cwd, project_root)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7,
                  CASE WHEN ?7 IS NOT NULL THEN ?8 ELSE NULL END,
                  ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15, ?16,
                  CASE WHEN ?16 IS NOT NULL THEN 1 ELSE 0 END,
-                   ?17, ?18, CASE WHEN ?18 IS NOT NULL THEN 1 ELSE 0 END, ?19, ?20, ?21)
+                   ?17, ?18, CASE WHEN ?18 IS NOT NULL THEN 1 ELSE 0 END, ?19, ?20, ?21, ?22)
          ON CONFLICT(environment_key, agent, session_id) DO UPDATE SET
              source_kind = excluded.source_kind,
               source_label = excluded.source_label,
@@ -382,8 +379,10 @@ fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<
                  WHEN session.title IS NOT NULL THEN session.title_source
                  ELSE NULL
              END,
-             cwd = COALESCE(excluded.cwd, session.cwd),
+             cwd = CASE WHEN excluded.recorded_cwd IS NOT NULL THEN excluded.cwd
+                        ELSE COALESCE(excluded.cwd, session.cwd) END,
              recorded_cwd = COALESCE(excluded.recorded_cwd, session.recorded_cwd),
+             project_root = excluded.project_root,
              surface = excluded.surface,
              updated_at_epoch = CASE
                  WHEN session.activity_source = 'event'
@@ -484,6 +483,7 @@ fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<
             source_path,
             source_format,
             record.recorded_cwd,
+            record.project_root,
         ],
     )?;
 
@@ -857,7 +857,7 @@ pub(super) const SESSION_SELECT_SQL: &str =
                          AND r.session_id = s.session_id
                          AND r.kind = 'forkParent'
                        LIMIT 1),
-                    s.source_fingerprint, s.recorded_cwd
+                    s.source_fingerprint, s.recorded_cwd, s.project_root
                FROM session s";
 
 pub(super) fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
@@ -881,6 +881,7 @@ pub(super) fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sess
         fork_parent_session_id: row.get(14)?,
         source_fingerprint: row.get(15)?,
         recorded_cwd: row.get(16)?,
+        project_root: row.get(17)?,
     })
 }
 
