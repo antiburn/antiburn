@@ -23,6 +23,7 @@ export default defineConfig(async () => ({
     alias: {
       "@tauri-apps/api/core": fixture("./fakes/core.ts"),
       "@tauri-apps/api/event": fixture("./fakes/event.ts"),
+      "@tauri-apps/api/path": fixture("./fakes/path.ts"),
       "@tauri-apps/api/window": fixture("./fakes/window.ts"),
       "@tauri-apps/api/dpi": fixture("./fakes/dpi.ts"),
       "@tauri-apps/api/webviewWindow": fixture("./fakes/webviewWindow.ts"),

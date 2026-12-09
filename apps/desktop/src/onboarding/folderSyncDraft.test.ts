@@ -296,6 +296,19 @@ describe("removal and restoration", () => {
     )
   })
 
+  it("includes a previously excluded sibling after the last retained root is removed", () => {
+    const { inputs } = createFolderSyncFixture("empty")
+    let draft = addFolderToDraft(inputs, createFolderSyncDraft(inputs), "projects")
+    draft = removeFolderFromDraft(inputs, draft, "website")
+    draft = setFolderWorkspace(inputs, draft, "antiburn", teamWorkspaceId)
+    draft = removeFolderFromDraft(inputs, draft, "projects", "keep")
+    draft = removeFolderFromDraft(inputs, draft, "antiburn")
+    draft = removeFolderFromDraft(inputs, draft, "experiments")
+    expect(draft.excludedIds).not.toContain("website")
+    draft = addFolderToDraft(inputs, draft, "work")
+    expect(ids(getFolderSyncReady(inputs, draft))).toContain("website")
+  })
+
   it("keeps nested children outside an excluded parent and restores through overlap", () => {
     const { inputs } = createFolderSyncFixture("empty")
     let draft = addFolderToDraft(inputs, createFolderSyncDraft(inputs), "work")

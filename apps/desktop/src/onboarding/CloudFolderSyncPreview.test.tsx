@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { beforeAll, expect, it, vi } from "vitest"
 import { CloudFolderSyncPreview } from "./CloudFolderSyncPreview"
 
+vi.mock("@tauri-apps/api/path", () => ({ homeDir: async () => "/Users/fixture/" }))
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }))
 
 vi.mock("./CloudSession", () => {
@@ -88,7 +89,7 @@ it("recognizes a previously picked folder and confirms when its parent is picked
 
 it("keeps a denied folder in the draft and lets the user resolve access", async () => {
   render(<CloudFolderSyncPreview />)
-  pickFolder("~/Documents")
+  pickFolder("/Users/fixture/Documents")
 
   const access = await screen.findByRole("dialog", { name: "Allow access to Documents?" })
   const deny = within(access).getByRole("button", { name: "Don’t Allow" })

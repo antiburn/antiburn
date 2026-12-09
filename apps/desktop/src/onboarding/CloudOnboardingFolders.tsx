@@ -19,7 +19,7 @@ import {
   type CloudProjectGroup,
   type CloudWorkspace,
 } from "../lib/cloud"
-import { matchingCloudTeamForFolder } from "../lib/cloudDestination"
+import { cloudWorkspaceLabel, matchingCloudTeamForFolder } from "../lib/cloudDestination"
 
 import { detectPlatform } from "../lib/platform"
 import { restoreFocusAfterFolderControlRemoval } from "./cloudFolderFocus"
@@ -344,8 +344,7 @@ export function CloudFolderSyncControl({
 }
 
 function cloudFolderDestinationLabel({ kind, name }: CloudWorkspace) {
-  if (kind === "personal") return "Personal"
-  return name.trim().toLowerCase() === "personal" ? `${name} (Team)` : name
+  return cloudWorkspaceLabel(kind, kind === "personal" ? "Personal" : name)
 }
 
 /** Render a folder and connect its displayed counts to the row controls. */

@@ -1,8 +1,17 @@
 import type { Folder, FolderSyncInputs, FolderSyncSeed, Workspace } from "./folderSyncDraft"
 
 /** Named synthetic previews share a stable catalog and workspace identity. */
-export type FolderSyncScenario =
-  "empty" | "large" | "overlap-shared" | "overlap-mixed" | "removal" | "access-parent"
+export const folderSyncScenarios = [
+  "empty",
+  "large",
+  "overlap-shared",
+  "overlap-mixed",
+  "removal",
+  "access-parent",
+] as const
+
+/** A scenario accepted by the folder editor preview. */
+export type FolderSyncScenario = (typeof folderSyncScenarios)[number]
 
 /** Synthetic scenarios supply catalog data and initial folder choices. */
 export type FolderSyncFixture = {

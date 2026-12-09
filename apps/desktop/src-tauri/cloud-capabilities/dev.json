@@ -1,11 +1,12 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "cloud-dev",
-  "description": "Allow isolated Cloud previews to read appearance, choose a folder, and control their own window.",
+  "description": "Allow isolated Cloud previews to read appearance, match picked folders to their catalog, and control their own window.",
   "windows": ["cloud-dev"],
   "permissions": [
     "core:event:allow-listen",
     "core:event:allow-unlisten",
+    "core:path:allow-resolve-directory",
     "dialog:allow-open",
     "allow-get-settings",
     "allow-cloud-preview-window"

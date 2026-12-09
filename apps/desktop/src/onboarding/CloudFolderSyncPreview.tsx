@@ -1,5 +1,5 @@
-import { useId, useRef, useState } from "react"
-import { CloudFolderSyncStep } from "./CloudFolderSyncStep"
+import { useState } from "react"
+import { CloudFolderSyncStep, FolderSyncConfirmation } from "./CloudFolderSyncStep"
 import { createFolderSyncFixture, type FolderSyncScenario } from "./folderSyncFixtures"
 import type { AccessOutcome, Folder, ReadyFolder } from "./folderSyncDraft"
 import { pickFolderSyncDirectory } from "./folderSyncPicker"
@@ -103,58 +103,19 @@ function PreviewAccessDialog({
   prompt: AccessPrompt
   onClose: () => void
 }) {
-  const id = useId()
-  const dialog = useRef<HTMLDialogElement | null>(null)
-
   function close(outcome: AccessOutcome) {
-    if (!dialog.current?.open) return
-    dialog.current.close()
     onClose()
     prompt.resolve(outcome)
   }
 
   return (
-    <dialog
-      ref={(element) => {
-        dialog.current = element
-        if (element && !element.open) {
-          element.showModal()
-          element.querySelector<HTMLButtonElement>("[data-preview-cancel]")?.focus()
-        }
-      }}
-      aria-labelledby={id}
-      aria-describedby={`${id}-description`}
-      onCancel={(event) => {
-        event.preventDefault()
-        close("denied")
-      }}
-      onKeyDown={(event) => {
-        if (event.key !== "Tab") return
-        const buttons =
-          event.currentTarget.querySelectorAll<HTMLButtonElement>("button:enabled")
-        const first = buttons[0]
-        const last = buttons[buttons.length - 1]
-        if (document.activeElement === (event.shiftKey ? first : last)) {
-          event.preventDefault()
-          const target = event.shiftKey ? last : first
-          target?.focus()
-        }
-      }}
-      className="m-auto max-h-[calc(100%_-_2rem)] w-[min(438px,calc(100%_-_2rem))] overflow-auto rounded-popover border border-onboarding-edge bg-onboarding-paper p-4 text-onboarding-ink shadow-popover backdrop:bg-modal-scrim"
+    <FolderSyncConfirmation
+      title={`Allow access to ${prompt.folder.name}?`}
+      description={`Antiburn needs access to ${prompt.folder.displayPath} to sync sessions from this folder.`}
+      onCancel={() => close("denied")}
     >
-      <h2 className="type-title-3 mb-3" id={id}>
-        Allow access to {prompt.folder.name}?
-      </h2>
-      <p className="type-body text-onboarding-muted" id={`${id}-description`}>
-        Antiburn needs access to {prompt.folder.displayPath} to sync sessions from this folder.
-      </p>
-      <div className="onboarding-footer mt-3 justify-end p-0!">
-        <button
-          type="button"
-          className="onboarding-secondary"
-          data-preview-cancel
-          onClick={() => close("denied")}
-        >
+      <div className="folder-sync-dialog-actions">
+        <button type="button" data-dialog-cancel onClick={() => close("denied")}>
           Don’t Allow
         </button>
         <button
@@ -165,6 +126,6 @@ function PreviewAccessDialog({
           Allow
         </button>
       </div>
-    </dialog>
+    </FolderSyncConfirmation>
   )
 }

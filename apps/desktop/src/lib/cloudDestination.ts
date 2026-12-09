@@ -1,6 +1,13 @@
 /** Pure destination checks. This policy cannot create grants or authorize content reads. */
 import type { CloudProjectGroup, CloudWorkspace } from "./cloud"
 
+/** Distinguish a Team named Personal from the Personal workspace. */
+export function cloudWorkspaceLabel(kind: CloudWorkspace["kind"], label: string): string {
+  return kind === "team" && label.trim().toLowerCase() === "personal"
+    ? `${label} (Team)`
+    : label
+}
+
 /** Compare organizations with the login that Rust verifies and normalizes. */
 export function workspaceGithubBinding(workspace: CloudWorkspace): string | undefined {
   const organization = workspace.githubOrganization

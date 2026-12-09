@@ -59,7 +59,7 @@ test("runs a zero-session draft without discovery, host actions, or external req
   await expect(addFolder(page)).toBeFocused()
   await expect(page.getByRole("dialog")).toHaveCount(0)
 
-  await pickFolder(page, "~/Documents")
+  await pickFolder(page, "/Users/fixture/Documents")
   const access = page.getByRole("dialog", { name: "Allow access to Documents?" })
   await expect(access.getByRole("button", { name: "Don’t Allow" })).toBeFocused()
   await page.keyboard.press("Escape")
@@ -115,7 +115,7 @@ test("keeps child removal reversible and confirms an all-or-nothing parent remov
   await removeCampaigns.click()
   await expect(removeCampaigns).toHaveCount(0)
   await expect(workspace(page, "Studio")).toBeVisible()
-  await pickFolder(page, "~/Studio/Campaigns")
+  await pickFolder(page, "/Users/fixture/Studio/Campaigns")
   await expect(removeCampaigns).toBeVisible()
 
   await chooseWorkspace(page, "Brand", "Personal")

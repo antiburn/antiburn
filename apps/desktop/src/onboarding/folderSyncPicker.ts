@@ -1,7 +1,9 @@
+import { homeDir } from "@tauri-apps/api/path"
 import { open } from "@tauri-apps/plugin-dialog"
 import type { Folder, PickerOutcome } from "./folderSyncDraft"
 
-function pathKey(path: string) {
+function pathKey(path: string, home: string) {
+  if (path === "~" || path.startsWith("~/")) path = `${home}${path.slice(1)}`
   const windows = /^[a-z]:[\\/]|^\\\\/i.test(path)
   const normalized = windows ? path.replaceAll("\\", "/").toLowerCase() : path
   return normalized.replace(/\/+$/, "") || "/"
@@ -18,8 +20,9 @@ export async function pickFolderSyncDirectory(
   const path = await open({ title: "Choose a folder", directory: true, multiple: false })
   if (path === null) return { kind: "cancelled" }
 
-  const key = pathKey(path)
-  const paths = folders.map((folder) => ({ folder, key: pathKey(folder.displayPath) }))
+  const home = (await homeDir()).replace(/[\\/]+$/, "")
+  const key = pathKey(path, home)
+  const paths = folders.map((folder) => ({ folder, key: pathKey(folder.displayPath, home) }))
   const existing = paths.find((entry) => entry.key === key)
   if (existing) return { kind: "picked", folderId: existing.folder.id }
 
