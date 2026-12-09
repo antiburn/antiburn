@@ -79,6 +79,8 @@ pub use jev::client::evaluate_custom as evaluate_custom_system_one;
 pub use jev::config as jev_config;
 #[cfg(feature = "cloud")]
 mod cloud;
+#[cfg(feature = "cloud")]
+pub use cloud::folder_catalog;
 #[cfg(all(debug_assertions, feature = "cloud"))]
 mod cloud_dev;
 pub mod jev_cloudflare;
