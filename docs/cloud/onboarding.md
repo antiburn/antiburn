@@ -50,6 +50,11 @@ Collapsed parents include their subfolders. Expand a parent to see its own
 count. If Desktop cannot check all sources, it shows a known minimum or
 omits the count.
 
+Linked worktrees usually appear as a count on the primary checkout. Approve
+that checkout for a workspace to sync eligible sessions from worktrees with
+the same verified Git fetch `origin`. You do not need to add each worktree.
+Without a verified `origin`, use **Add folder** to approve another checkout.
+
 Each Cloud approval has its own fixed 30-day cutoff. It covers verified
 activity at that cutoff and newer activity that matches the approval. A folder
 count does not authorize uploads. A matching upload includes the full session,

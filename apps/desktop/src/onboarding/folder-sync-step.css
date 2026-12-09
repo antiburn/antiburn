@@ -65,6 +65,19 @@
 .folder-sync-lists h2 {
   margin: 0 0 5px;
 }
+.folder-sync-settings {
+  container-type: inline-size;
+}
+.folder-sync-settings .folder-sync-lists {
+  gap: 12px;
+}
+.folder-sync-upload > p:first-child {
+  grid-column: 1;
+}
+.folder-sync-upload > .ui-settings-row-control:not(:empty) {
+  grid-column: 2;
+  padding-block-start: 0;
+}
 .folder-sync-panel,
 .folder-sync-children ul {
   list-style: none;
@@ -132,6 +145,16 @@
 .folder-sync-metadata > span + span::before {
   content: "·";
   opacity: 0.4;
+}
+.folder-sync-settings .folder-sync-metadata > span {
+  white-space: nowrap;
+}
+.folder-sync-settings .folder-sync-metadata > .folder-sync-path {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .folder-sync-glyph {
   pointer-events: none;
@@ -214,6 +237,30 @@
 .folder-sync-children > div {
   min-height: 0;
   overflow: hidden;
+}
+@container (max-width: 420px) {
+  .folder-sync-settings .folder-sync-row {
+    --folder-indent: calc(min(var(--folder-depth), 2) * 14px);
+    grid-template-columns: 20px minmax(0, 1fr);
+    gap: 0 8px;
+    padding-inline-start: calc(22px + var(--folder-indent));
+  }
+  .folder-sync-settings .folder-sync-disclosure {
+    inset-inline-start: var(--folder-indent);
+    inset-block: 0 auto;
+  }
+  .folder-sync-settings .folder-sync-actions,
+  .folder-sync-settings .folder-sync-suggest-add {
+    grid-column: 2;
+    justify-self: end;
+  }
+  .folder-sync-settings .folder-sync-actions {
+    grid-template-columns: minmax(0, 1fr) 40px;
+    width: min(100%, 205px);
+  }
+  .folder-sync-settings .folder-sync-resolve {
+    max-width: 100%;
+  }
 }
 .folder-sync-children[data-expanded="true"] {
   grid-template-rows: 1fr;

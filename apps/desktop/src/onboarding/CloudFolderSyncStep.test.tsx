@@ -124,6 +124,61 @@ it("uses distinct subtree and exact totals as the parent expands", () => {
   expect(screen.queryByText("At least 1 session")).toBeNull()
 })
 
+it("groups inherited worktrees without changing their workspace or hiding an override", () => {
+  const folders: FolderSyncInputs["folders"] = [
+    ...inputs.folders.map((folder) =>
+      folder.id === "brand" ? { ...folder, counts: { sessions: 4, worktrees: 2 } } : folder,
+    ),
+    {
+      id: "hotfix",
+      parentId: "studio",
+      primaryCheckoutId: "brand",
+      name: "Hotfix",
+      displayPath: "~/Studio/Hotfix",
+      kind: "repository",
+      access: "ready",
+    },
+    {
+      id: "support",
+      parentId: "studio",
+      primaryCheckoutId: "brand",
+      name: "Support",
+      displayPath: "~/Studio/Support",
+      kind: "repository",
+      access: "ready",
+    },
+  ]
+  const actions = callbacks()
+  const renderStep = (catalog: typeof folders) => (
+    <CloudFolderSyncStep
+      inputs={{ ...inputs, folders: catalog }}
+      actions={actions}
+      seed={{
+        roots: [{ folderId: "studio", workspaceId: "personal" }],
+        assignments: { support: "team" },
+      }}
+    />
+  )
+  const view = render(
+    renderStep(folders.map(({ primaryCheckoutId: _primary, ...folder }) => folder)),
+  )
+  screen.getByRole("button", { name: "Workspace for Hotfix, Personal" }).focus()
+  view.rerender(renderStep(folders))
+  const primary = screen.getByRole("group", { name: "Brand, ~/Studio/Brand" })
+  expect(primary).toHaveFocus()
+  expect(within(primary).getByText("2 worktrees")).toBeVisible()
+  expect(within(primary).queryByRole("button", { name: /worktrees/i })).toBeNull()
+  expect(screen.queryByRole("group", { name: "Hotfix, ~/Studio/Hotfix" })).toBeNull()
+  expect(screen.getByRole("group", { name: "Support, ~/Studio/Support" })).toBeVisible()
+  fireEvent.click(screen.getByRole("button", { name: "Start syncing" }))
+  expect(actions.startSync).toHaveBeenCalledWith(
+    expect.arrayContaining([
+      { folderId: "hotfix", workspaceId: "personal", assignment: "inherited" },
+      { folderId: "support", workspaceId: "team", assignment: "explicit" },
+    ]),
+  )
+})
+
 it("submits an immutable zero-session choice once and keeps local navigation separate", async () => {
   const startSync = vi.fn<(ready: readonly ReadyFolder[]) => void>()
   const actions = callbacks({

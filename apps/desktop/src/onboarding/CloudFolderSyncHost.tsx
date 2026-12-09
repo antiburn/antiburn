@@ -367,22 +367,9 @@ export function CloudFolderSyncHost({
     (syncErrorRevision === uploadStatus.savedRevision || uploadStatus.check?.phase === "failed")
   const statusLine = (
     <div className="mt-2 flex flex-wrap items-center gap-2 type-footnote text-label-secondary">
-      {uploadActionEnabled && (
-        <button
-          type="button"
-          className="ui-push-button shrink-0 aria-disabled:opacity-50"
-          aria-busy={syncPending || undefined}
-          aria-disabled={uploadStatus.paused || syncPending || upload.failed || undefined}
-          onClick={() => {
-            if (!upload.failed) void syncNow()
-          }}
-        >
-          Sync now
-        </button>
-      )}
-      <span>
+      <span className="min-w-0 flex-1">
         {message.phase}
-        {message.detail && `${message.phase === "Last checked" ? " " : " · "}${message.detail}`}
+        {message.detail && ` · ${message.detail}`}
       </span>
       <span className="sr-only" role="status">
         {message.announcement ?? message.phase}
@@ -395,8 +382,23 @@ export function CloudFolderSyncHost({
           Try again
         </PushButton>
       )}
+      {uploadActionEnabled && (
+        <button
+          type="button"
+          className="ui-push-button ms-auto shrink-0 aria-disabled:opacity-50"
+          aria-busy={syncPending || undefined}
+          aria-disabled={uploadStatus.paused || syncPending || upload.failed || undefined}
+          onClick={() => {
+            if (!upload.failed) void syncNow()
+          }}
+        >
+          Sync now
+        </button>
+      )}
       {uploadStatus && pauseErrorRevision === uploadStatus.savedRevision && (
-        <span role="alert">Could not change the upload setting. Try again.</span>
+        <span className="basis-full" role="alert">
+          Could not change the upload setting. Try again.
+        </span>
       )}
     </div>
   )

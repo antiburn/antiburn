@@ -421,23 +421,63 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
         authEnabled:
           new URLSearchParams(window.location.search).get("onboardingCloud") === "enabled",
       }
-    case "cloud_folder_sync_read":
+    case "cloud_folder_sync_read": {
+      const folders: CloudFolderSyncSnapshot["inputs"]["folders"] = [
+        {
+          id: "projects",
+          parentId: null,
+          name: "Projects",
+          displayPath: "~/Projects",
+          kind: "folder",
+          access: "ready",
+        },
+        {
+          id: "client",
+          parentId: "projects",
+          name: "Client projects",
+          displayPath: "~/Projects/Client projects",
+          kind: "folder",
+          access: "ready",
+        },
+        {
+          id: "brand",
+          parentId: "client",
+          name: "Brand",
+          displayPath: "~/Projects/Client projects/Brand primary checkout with a long path",
+          kind: "repository",
+          access: "ready",
+          counts: { worktrees: 1 },
+        },
+        {
+          id: "hotfix",
+          parentId: "client",
+          primaryCheckoutId: "brand",
+          name: "Brand hotfix",
+          displayPath: "~/Projects/Client projects/Brand hotfix checkout with a long path",
+          kind: "repository",
+          access: "ready",
+        },
+      ]
       return {
         sequence: 1,
         revision: "1:fixture",
         inputs: {
-          folders: [],
+          folders,
           suggestionIds: [],
           workspaces: [
             { id: "personal", label: "Personal", kind: "personal" },
             { id: "studio", label: "Studio", kind: "team" },
           ],
         },
-        saved: { roots: [], reviewedIds: [] },
+        saved: {
+          roots: [{ folderId: "projects", workspaceId: "personal" }],
+          reviewedIds: folders.map(({ id }) => id),
+        },
         needsApprovalIds: [],
         availability: "ready",
         workspaceCount: 2,
       } satisfies CloudFolderSyncSnapshot
+    }
     case "cloud_folder_sync_status":
       return {
         sequence: 1,

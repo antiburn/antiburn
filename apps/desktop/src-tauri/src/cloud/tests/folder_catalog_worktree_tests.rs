@@ -14,8 +14,15 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_existing_directory(None)
+    }
+
+    fn with_existing_directory(name: Option<&str>) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
+        if let Some(name) = name {
+            fs::create_dir(home.join(name)).unwrap();
+        }
         let main = home.join("main");
         fs::create_dir(&main).unwrap();
         git(&main, &["init", "--quiet"]);
@@ -49,6 +56,24 @@ impl Fixture {
             &["worktree", "add", "--detach", path.to_str().unwrap()],
         );
         path
+    }
+
+    fn display(&self, folders: &[&Path]) -> BTreeMap<FolderId, CheckoutDisplay> {
+        super::display(
+            &self.policy,
+            folders
+                .iter()
+                .map(|path| {
+                    let folder = folder(&self.policy, path);
+                    CheckoutCandidate {
+                        editor_id: folder.id.clone(),
+                        directory_id: folder.id,
+                        path: folder.path,
+                    }
+                })
+                .collect(),
+            Instant::now() + CHECK_TIME,
+        )
     }
 }
 
@@ -116,6 +141,132 @@ fn counts_live_linked_worktrees_and_excludes_stale_registrations_and_other_clone
         WorktreeCount::Unavailable
     );
     assert!(fixture.main.path.join(".git/worktrees/stale-5").is_dir());
+}
+
+#[test]
+fn a_named_linked_checkout_represents_its_group_but_not_a_separate_clone() {
+    let fixture = Fixture::new();
+    let origin = "https://github.com/example/repo.git";
+    git(&fixture.main.path, &["remote", "add", "origin", origin]);
+    let named = fixture.add_worktree("repo");
+    let other = fixture.add_worktree("other");
+    let stale = fixture.add_worktree("stale");
+    fs::remove_dir_all(stale).unwrap();
+    let clone = fixture.home.join("clone");
+    git(
+        &fixture.home,
+        &[
+            "clone",
+            fixture.main.path.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    git(&clone, &["remote", "set-url", "origin", origin]);
+
+    let display = fixture.display(&[&other, &clone, &fixture.main.path, &named]);
+    let named_id = folder(&fixture.policy, &named).id;
+    let other_id = folder(&fixture.policy, &other).id;
+    let clone_id = folder(&fixture.policy, &clone).id;
+    assert_eq!(display[&named_id].count, Some(2));
+    assert_eq!(display[&named_id].primary_id, None);
+    assert_eq!(display[&fixture.main.id].primary_id, Some(named_id.clone()));
+    assert_eq!(display[&fixture.main.id].count, Some(2));
+    assert_eq!(display[&other_id].primary_id, Some(named_id));
+    assert_eq!(display[&other_id].count, Some(2));
+    assert_eq!(display[&clone_id].count, Some(0));
+    assert_eq!(display[&clone_id].primary_id, None);
+}
+
+#[test]
+fn a_repository_name_needs_one_unambiguous_fetch_url() {
+    let legacy = b"[remote.Origin]\nurl = https://github.com/example/repo.git\n";
+    assert_eq!(fetch_repository_name(legacy, None), Some("repo".into()));
+    let quoted = b"[REMOTE \t \"origin\"]\nurl = https://github.com/example/repo.git\n";
+    assert_eq!(fetch_repository_name(quoted, None), Some("repo".into()));
+    let distinct = b"[remote \"Origin\"]\nurl = https://github.com/example/other.git\n";
+    assert_eq!(
+        fetch_repository_name(&[quoted.as_slice(), distinct].concat(), None),
+        Some("repo".into())
+    );
+    assert_eq!(
+        fetch_repository_name(&[legacy.as_slice(), quoted].concat(), None),
+        None
+    );
+    assert_eq!(fetch_repository_name(quoted, Some(legacy)), None);
+    let malformed = b"[remote \"broken]origin\"]\nurl = https://github.com/example/other.git\n";
+    assert_eq!(
+        fetch_repository_name(&[quoted.as_slice(), malformed].concat(), None),
+        None
+    );
+}
+
+#[test]
+fn earliest_checkout_represents_the_group_when_no_name_matches() {
+    let fixture = Fixture::new();
+    git(
+        &fixture.main.path,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/repo.git",
+        ],
+    );
+    let oldest = fixture.add_worktree("z-oldest");
+    let newest = fixture.add_worktree("a-newest");
+    let oldest_id = folder(&fixture.policy, &oldest).id;
+    let newest_id = folder(&fixture.policy, &newest).id;
+    let created = |path| fixture.policy.directory_identity(path).unwrap().created;
+    let (primary, secondary) = if created(&oldest) < created(&newest) {
+        (oldest_id, newest_id)
+    } else {
+        (newest_id, oldest_id)
+    };
+
+    // The main checkout is not a catalog row. A linked checkout can represent
+    // the group without changing the count or adding a new row.
+    let display = fixture.display(&[&newest, &oldest]);
+    assert_eq!(display[&primary].count, Some(2));
+    assert_eq!(display[&secondary].primary_id, Some(primary.clone()));
+    assert!(!display.contains_key(&fixture.main.id));
+    let alone = fixture.display(&[&oldest]);
+    let checkout = &alone[&folder(&fixture.policy, &oldest).id];
+    assert_eq!(checkout.primary_id, None);
+    assert_eq!(checkout.count, Some(2));
+}
+
+#[test]
+fn a_local_checkout_name_does_not_win_without_repository_name_evidence() {
+    let fixture = Fixture::with_existing_directory(Some("earlier"));
+    let earlier = fixture.add_worktree("earlier");
+    let earlier_id = folder(&fixture.policy, &earlier).id;
+    let display = fixture.display(&[&fixture.main.path, &earlier]);
+    assert_eq!(
+        display[&fixture.main.id].primary_id,
+        Some(earlier_id.clone())
+    );
+    assert_eq!(display[&earlier_id].count, Some(1));
+}
+
+#[cfg(unix)]
+#[test]
+fn copied_and_symlinked_metadata_cannot_supply_grouping_evidence() {
+    let fixture = Fixture::new();
+    let linked = fixture.add_worktree("linked");
+    let copied = fixture.home.join("copied");
+    fs::create_dir(&copied).unwrap();
+    fs::copy(linked.join(".git"), copied.join(".git")).unwrap();
+    let symlinked = fixture.home.join("symlinked");
+    fs::create_dir(&symlinked).unwrap();
+    std::os::unix::fs::symlink(fixture.main.path.join(".git"), symlinked.join(".git")).unwrap();
+
+    let display = fixture.display(&[&copied, &symlinked, &fixture.main.path, &linked]);
+    assert_eq!(display.len(), 2);
+    assert_eq!(display[&fixture.main.id].count, Some(1));
+    assert_eq!(
+        display[&folder(&fixture.policy, &linked).id].primary_id,
+        Some(fixture.main.id.clone())
+    );
 }
 
 #[test]
@@ -191,14 +342,22 @@ fn separate_git_directory_without_a_proved_link_is_unavailable() {
 fn denied_worktree_access_is_unknown_until_recovery() {
     let mut fixture = Fixture::new();
     fs::create_dir(fixture.home.join("Documents")).unwrap();
-    fixture.add_worktree("Documents/protected");
+    let protected = fixture.add_worktree("Documents/protected");
     assert_eq!(
         count(&fixture.policy, &fixture.main),
         WorktreeCount::Unavailable
+    );
+    assert_eq!(
+        fixture.display(&[&fixture.main.path])[&fixture.main.id].count,
+        None
     );
     fixture.policy.granted_dirs.insert("Documents".into());
     assert_eq!(
         count(&fixture.policy, &fixture.main),
         WorktreeCount::Exact(1)
+    );
+    assert_eq!(
+        fixture.display(&[&protected])[&folder(&fixture.policy, &protected).id].count,
+        Some(1)
     );
 }

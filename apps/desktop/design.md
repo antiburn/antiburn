@@ -2119,6 +2119,13 @@ and removal targets measure 40px. Fine-pointer hover fills measure 16px by 24px
 for disclosure and 24px square for removal. Suggested Add has a 40px target and
 28px hover fill.
 
+Settings uses a 12px gap between the folder list and suggestions. Long paths
+use an ellipsis and show the full label on hover. Counts stay together as they
+wrap. Below a 420px list width, move actions below the name and stop adding
+indent after the second level. Keep the upload status on the left under the
+switch and align **Sync now** with the right edge. Show the linked worktree
+count as text on the primary checkout.
+
 Workspace controls use Personal and the supplied Team label. The workspace menu
 mixes onboarding paper with 6% onboarding ink for its surface and uses accent-fill
 for the highlighted item. Menu items reserve the same leading glyph, label and

@@ -121,7 +121,7 @@ function CloudFolderPauseControl({
   return (
     <SettingsToggleRow
       searchId="cloudUpload"
-      className="border-t border-separator"
+      className="folder-sync-upload border-t border-separator"
       checked={!status.paused}
       aria-busy={saving || undefined}
       onChange={(enabled) => pause(!enabled)}

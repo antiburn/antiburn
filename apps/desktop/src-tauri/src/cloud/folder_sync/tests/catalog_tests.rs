@@ -25,6 +25,152 @@ fn page(folders: Vec<Folder>, parents: &[&str], status: CatalogStatus) -> Folder
 }
 
 #[test]
+fn display_paths_are_home_relative_only_on_macos_and_linux() {
+    let home = Path::new(if cfg!(windows) {
+        r"C:\Users\example"
+    } else {
+        "/home/example"
+    });
+    let project = home.join("dev").join("example");
+    let adjacent = home.with_file_name("example-other").join("dev");
+    if cfg!(any(target_os = "macos", target_os = "linux")) {
+        assert_eq!(display_path(home, Some(home)), "~");
+        assert_eq!(display_path(&project, Some(home)), "~/dev/example");
+    } else {
+        assert_eq!(
+            display_path(&project, Some(home)),
+            project.to_str().unwrap()
+        );
+    }
+    assert_eq!(display_path(&project, None), project.to_str().unwrap());
+    assert_eq!(
+        display_path(&adjacent, Some(home)),
+        adjacent.to_str().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn preloaded_and_picked_catalogs_keep_secondary_rows_and_native_paths() {
+    use crate::cloud::folder_catalog::{FolderCatalog, inspect_folder_pick};
+    use std::fs;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let parent = home.join("dev");
+    let primary = parent.join("docs");
+    let secondary = parent.join("docs-feature");
+    let common = primary.join(".git");
+    let registration = common.join("worktrees/docs-feature");
+    fs::create_dir_all(common.join("refs")).unwrap();
+    fs::create_dir(common.join("objects")).unwrap();
+    fs::write(
+        common.join("config"),
+        "[remote \"origin\"]\n\turl = https://github.com/example/docs.git\n",
+    )
+    .unwrap();
+    fs::create_dir_all(&registration).unwrap();
+    fs::create_dir(&secondary).unwrap();
+    for git_dir in [&common, &registration] {
+        fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    }
+    fs::write(registration.join("commondir"), "../..\n").unwrap();
+    fs::write(
+        registration.join("gitdir"),
+        format!("{}\n", secondary.join(".git").display()),
+    )
+    .unwrap();
+    fs::write(
+        secondary.join(".git"),
+        format!("gitdir: {}\n", registration.display()),
+    )
+    .unwrap();
+
+    let roots = FolderRoots {
+        home: Some(home.clone()),
+        ..Default::default()
+    };
+    let mut crawl = FolderCatalog::new(roots.clone(), []);
+    let mut suggestions = Suggestions::default();
+    loop {
+        let page = crawl.next_page().await.unwrap();
+        let done = page.status != CatalogStatus::More;
+        suggestions.merge(page);
+        if done {
+            break;
+        }
+    }
+    let mut preloaded = Catalog::default();
+    preloaded.merge_suggestions(&suggestions);
+    let mut picked = Catalog::default();
+    picked
+        .remember_pick(inspect_folder_pick(&parent, &roots).await)
+        .unwrap();
+
+    for catalog in [preloaded, picked] {
+        let checkouts = checkout_display(Some(home.clone()), catalog.checkout_candidates())
+            .await
+            .unwrap();
+        let rows = catalog.display_rows(Some(&home), &checkouts);
+        let primary_row = rows.iter().find(|row| row.name == "docs").unwrap();
+        let secondary_row = rows.iter().find(|row| row.name == "docs-feature").unwrap();
+        assert_eq!(primary_row.counts.worktrees, Some(1));
+        let serialized = serde_json::to_value(secondary_row).unwrap();
+        assert_eq!(serialized["primaryCheckoutId"], primary_row.id);
+        assert_eq!(secondary_row.parent_id, primary_row.parent_id);
+        assert_eq!(secondary_row.counts.worktrees, Some(1));
+        assert_eq!(catalog.saved_folder(&secondary_row.id).path, secondary);
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
+            assert_eq!(secondary_row.display_path, "~/dev/docs-feature");
+        }
+        assert_eq!(catalog.folders().len(), 3);
+    }
+}
+
+#[test]
+fn an_unchanged_crawl_keeps_checkout_evidence_during_recheck() {
+    let mut suggestions = Suggestions::default();
+    let mut catalog = Catalog::default();
+    let repo = folder("repo", "repo");
+    let completed = || page(vec![repo.clone()], &["repo"], CatalogStatus::Complete);
+    assert!(suggestions.merge(completed()));
+    catalog.merge_suggestions(&suggestions);
+    let previous = catalog.clone();
+    let evidence = Arc::new(CheckoutRows::from([(
+        repo.id.clone(),
+        CheckoutDisplay {
+            primary_id: None,
+            count: Some(2),
+        },
+    )]));
+    {
+        let mut cache = catalog.checkouts.lock().unwrap();
+        cache.rows = Some(Arc::clone(&evidence));
+        cache.checked_at = Some(Instant::now());
+    }
+
+    catalog.merge_suggestions(&suggestions);
+    assert!(catalog.checkouts.lock().unwrap().checked_at.is_some());
+    assert!(suggestions.merge(completed()));
+    catalog.merge_suggestions(&suggestions);
+    assert!(Arc::ptr_eq(&previous.checkouts, &catalog.checkouts));
+    {
+        let cache = catalog.checkouts.lock().unwrap();
+        assert!(Arc::ptr_eq(cache.rows.as_ref().unwrap(), &evidence));
+        assert!(cache.checked_at.is_none());
+    }
+
+    let replacement = folder("replacement", "repo");
+    assert!(suggestions.merge(page(
+        vec![replacement],
+        &["replacement"],
+        CatalogStatus::Complete
+    )));
+    catalog.merge_suggestions(&suggestions);
+    assert!(!Arc::ptr_eq(&previous.checkouts, &catalog.checkouts));
+    assert!(catalog.checkouts.lock().unwrap().rows.is_none());
+}
+
+#[test]
 fn catalog_appends_parents_and_only_withdraws_them_after_a_complete_recheck() {
     let mut suggestions = Suggestions::default();
     let mut catalog = Catalog::default();

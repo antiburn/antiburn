@@ -98,6 +98,35 @@ it("keeps new descendants outside a reviewed branch until explicitly added", () 
   expect(getFolderSyncMembership(latest, removed, "new-child").excludedBy).toBe("new-child")
 })
 
+it("does not create a separate folder approval for a worktree represented by its primary", () => {
+  const { inputs } = createFolderSyncFixture("empty")
+  const catalog = {
+    ...inputs,
+    folders: [
+      ...inputs.folders,
+      {
+        id: "worktree",
+        parentId: "projects",
+        primaryCheckoutId: "antiburn",
+        name: "Antiburn hotfix",
+        displayPath: "~/Projects/Antiburn hotfix",
+        kind: "repository" as const,
+        access: "ready" as const,
+      },
+    ],
+  }
+  const empty = createFolderSyncDraft(catalog)
+  const added = addFolderToDraft(catalog, empty, "projects")
+  expect(ids(getFolderSyncReady(catalog, added))).toContain("antiburn")
+  expect(ids(getReviewedFolderAssignments(catalog, added))).not.toContain("worktree")
+  expect(getFolderSyncRows(catalog, added)[0]?.reviewableChildren).not.toContainEqual(
+    expect.objectContaining({ id: "worktree" }),
+  )
+  expect(
+    ids(getFolderSyncReady(catalog, addFolderToDraft(catalog, empty, "worktree"))),
+  ).toEqual(["worktree"])
+})
+
 it("keeps a reviewed child visible when the catalog finds an intermediate folder", () => {
   const { inputs } = createFolderSyncFixture("empty")
   const draft = createFolderSyncDraft(inputs, {

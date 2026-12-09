@@ -1,13 +1,15 @@
 use std::{
-    ffi::OsStr,
+    collections::BTreeMap,
+    ffi::{OsStr, OsString},
     path::{Component, Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use super::{
-    Folder, FolderAccess,
-    access::{AccessPolicy, DirectoryIdentity, EntryKind, bounded_path},
+    Folder, FolderAccess, FolderId,
+    access::{AccessPolicy, DirectoryIdentity, EntryKind, bounded_path, same_directory_name},
 };
+use crate::cloud::repository_origin::RepositoryOrigin;
 
 const MAX_REGISTRATIONS: usize = 512;
 const MAX_POINTER_BYTES: usize = 8192;
@@ -41,6 +43,35 @@ enum CheckoutError {
     Unavailable,
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct CommonDirectory {
+    path: PathBuf,
+    identity: DirectoryIdentity,
+}
+
+struct Checkout {
+    common: CommonDirectory,
+    repository_name: Option<OsString>,
+    identity: DirectoryIdentity,
+}
+
+/// A current editor row and its expected native directory identity.
+#[derive(PartialEq, Eq)]
+pub(in crate::cloud) struct CheckoutCandidate {
+    pub(in crate::cloud) editor_id: FolderId,
+    pub(in crate::cloud) directory_id: FolderId,
+    pub(in crate::cloud) path: PathBuf,
+}
+
+/// Display evidence for one verified checkout. The primary ID is another row
+/// in the same snapshot. Each row carries the same exact group count when
+/// available, so a separately selected secondary row can display it.
+#[derive(PartialEq, Eq)]
+pub(in crate::cloud) struct CheckoutDisplay {
+    pub(in crate::cloud) primary_id: Option<FolderId>,
+    pub(in crate::cloud) count: Option<u32>,
+}
+
 impl From<FolderAccess> for CheckoutError {
     fn from(access: FolderAccess) -> Self {
         match access {
@@ -67,33 +98,188 @@ pub(super) fn count(policy: &AccessPolicy, folder: &Folder, deadline: Instant) -
     }
 }
 
+/// Group only rows with the same verified common directory. Fetch origin names
+/// can rank rows in that group but do not group independent clones.
+pub(super) fn display(
+    policy: &AccessPolicy,
+    candidates: Vec<CheckoutCandidate>,
+    deadline: Instant,
+) -> BTreeMap<FolderId, CheckoutDisplay> {
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for candidate in candidates {
+        if Instant::now() >= deadline {
+            break;
+        }
+        if let Ok(Some(checkout)) =
+            verify_checkout(policy, &candidate.path, &candidate.directory_id)
+            && Instant::now() < deadline
+        {
+            let name_matches = checkout
+                .repository_name
+                .as_deref()
+                .is_some_and(|name| Some(name) == candidate.path.file_name());
+            // An epoch timestamp does not establish a usable checkout age.
+            let birthdate =
+                (!checkout.identity.created.is_zero()).then_some(checkout.identity.created);
+            groups.entry(checkout.common).or_default().push((
+                !name_matches,
+                birthdate.is_none(),
+                birthdate,
+                candidate.path,
+                candidate.editor_id,
+            ));
+        }
+    }
+    let mut display = BTreeMap::new();
+    for (common, mut members) in groups {
+        members.sort_unstable();
+        let mut members = members.into_iter().map(|(_, _, _, _, id)| id);
+        let primary = members.next().expect("each group has a checkout");
+        let count = count_registrations(policy, &common, deadline, MAX_REGISTRATIONS).ok();
+        for secondary in members {
+            display.insert(
+                secondary,
+                CheckoutDisplay {
+                    primary_id: Some(primary.clone()),
+                    count,
+                },
+            );
+        }
+        display.insert(
+            primary,
+            CheckoutDisplay {
+                primary_id: None,
+                count,
+            },
+        );
+    }
+    display
+}
+
 /// Verify a checkout for display without launching Git or looking for an
 /// ancestor checkout. All metadata reads use the caller's folder access rules.
 pub(super) fn check_checkout(policy: &AccessPolicy, folder: &Folder) -> CheckoutCheck {
-    let check = || -> Result<(), CheckoutError> {
-        let Some((git, common)) = checkout_metadata(policy, &folder.path)? else {
-            return Err(CheckoutError::Invalid);
-        };
-        for (path, allow_bare) in [
-            (common.join("config"), git != common),
-            (git.join("config.worktree"), false),
-        ] {
-            let config = policy.read_regular(&path, MAX_CONFIG_BYTES)?;
-            if config.is_some_and(|bytes| !config_allows_checkout(&bytes, allow_bare)) {
-                return Err(CheckoutError::Unavailable);
-            }
-        }
-        if policy.inspect_folder(&folder.path)?.id != folder.id {
-            return Err(CheckoutError::Unavailable);
-        }
-        Ok(())
-    };
-    match check() {
-        Ok(()) => CheckoutCheck::Verified,
-        Err(CheckoutError::Invalid) => CheckoutCheck::NotCheckout,
+    match verify_checkout(policy, &folder.path, &folder.id) {
+        Ok(Some(_)) => CheckoutCheck::Verified,
+        Ok(None) | Err(CheckoutError::Invalid) => CheckoutCheck::NotCheckout,
         Err(CheckoutError::Protected) => CheckoutCheck::Excluded,
         Err(CheckoutError::Unavailable) => CheckoutCheck::Incomplete,
     }
+}
+
+/// Bind the checkout and common metadata to guarded directory identities.
+/// Do not use the local repository name as evidence of a shared directory.
+fn verify_checkout(
+    policy: &AccessPolicy,
+    path: &Path,
+    expected: &FolderId,
+) -> Result<Option<Checkout>, CheckoutError> {
+    let marker = path.join(".git");
+    let Some(kind) = marker_kind(policy, &marker)? else {
+        return Ok(None);
+    };
+    let identity = policy.directory_identity(path)?;
+    if &FolderId::verified(path, &identity) != expected {
+        return Err(CheckoutError::Unavailable);
+    }
+    let (git, common) = checkout_metadata(policy, path, marker, kind)?;
+    let config = verify_config(policy, &common.path.join("config"), git != common.path)?;
+    let worktree_config = verify_config(policy, &git.join("config.worktree"), false)?;
+    if policy.directory_identity(path)? != identity
+        || policy.directory_identity(&common.path)? != common.identity
+    {
+        return Err(CheckoutError::Unavailable);
+    }
+    let repository_name = config
+        .as_deref()
+        .and_then(|config| fetch_repository_name(config, worktree_config.as_deref()));
+    Ok(Some(Checkout {
+        common,
+        repository_name,
+        identity,
+    }))
+}
+
+fn verify_config(
+    policy: &AccessPolicy,
+    path: &Path,
+    allow_bare: bool,
+) -> Result<Option<Vec<u8>>, CheckoutError> {
+    let bytes = policy.read_regular(path, MAX_CONFIG_BYTES)?;
+    if bytes
+        .as_deref()
+        .is_some_and(|bytes| !config_allows_checkout(bytes, allow_bare))
+    {
+        return Err(CheckoutError::Unavailable);
+    }
+    Ok(bytes)
+}
+
+/// Read the name from one unambiguous fetch URL in local config. This accepts
+/// plain URLs in the section Git writes. Rank by age without a proved name.
+fn fetch_repository_name(config: &[u8], worktree_config: Option<&[u8]>) -> Option<OsString> {
+    if let Some(worktree_config) = worktree_config
+        && fetch_url(worktree_config)?.is_some()
+    {
+        return None;
+    }
+    let url = fetch_url(config)??;
+    let mut value = url.as_bytes().to_vec();
+    value.push(0);
+    RepositoryOrigin::from_fetch_urls(&value)?;
+    let name = url.rsplit(['/', ':']).next()?;
+    Some(name.strip_suffix(".git").unwrap_or(name).into())
+}
+
+/// Distinguish a missing URL from a section or value we cannot classify.
+fn fetch_url(bytes: &[u8]) -> Option<Option<&str>> {
+    let mut origin = false;
+    let mut url = None;
+    for line in std::str::from_utf8(bytes)
+        .ok()?
+        .trim_start_matches('\u{feff}')
+        .lines()
+    {
+        let line = line.trim();
+        if let Some(header) = line.strip_prefix('[') {
+            origin = origin_section(header)?;
+        } else if origin {
+            let key = line.split([' ', '\t', '=']).next().unwrap_or_default();
+            if !key.eq_ignore_ascii_case("url") {
+                continue;
+            }
+            let value = line[key.len()..].trim_start().strip_prefix('=')?.trim();
+            if url.replace(value).is_some() {
+                return None;
+            }
+        }
+    }
+    Some(url)
+}
+
+/// Git folds case in the legacy dotted subsection form. A quoted subsection
+/// keeps its case. Reject syntax we cannot classify without Git.
+fn origin_section(header: &str) -> Option<bool> {
+    let (section, trailing) = header.split_once(']')?;
+    let trailing = trailing.trim_start();
+    if !trailing.is_empty() && !trailing.starts_with(['#', ';']) {
+        return None;
+    }
+    let section = section.trim_end();
+    if section.eq_ignore_ascii_case("remote.origin") {
+        return Some(true);
+    }
+    let Some((name, subsection)) = section.split_once([' ', '\t']) else {
+        return Some(false);
+    };
+    if !name.eq_ignore_ascii_case("remote") {
+        return Some(false);
+    }
+    let subsection = subsection.trim().strip_prefix('"')?.strip_suffix('"')?;
+    if subsection.contains(['\\', '"']) {
+        return None;
+    }
+    Some(subsection == "origin")
 }
 
 /// Accept local config that cannot redirect the worktree. Skip includes and
@@ -157,28 +343,34 @@ fn check(
     registration_limit: usize,
 ) -> Result<Option<u32>, WorktreeCount> {
     require_time(deadline)?;
-    let (checked, _) = policy
-        .inspect_directory(&folder.path)
-        .map_err(|_| WorktreeCount::Unavailable)?;
-    if checked.id != folder.id {
+    if !policy
+        .inspect_folder(&folder.path)
+        .is_ok_and(|current| current.id == folder.id)
+    {
         return Err(WorktreeCount::Unavailable);
     }
-    let common = checkout_metadata(policy, &checked.path)?;
-    require_time(deadline)?;
-    let Some((_, common)) = common else {
+    let Some(checkout) = verify_checkout(policy, &folder.path, &folder.id)? else {
+        require_time(deadline)?;
         return Ok(None);
     };
-    let common_id = policy
-        .directory_identity(&common)
-        .map_err(|_| WorktreeCount::Unavailable)?;
-    let registrations = common.join("worktrees");
+    count_registrations(policy, &checkout.common, deadline, registration_limit).map(Some)
+}
+
+fn count_registrations(
+    policy: &AccessPolicy,
+    common: &CommonDirectory,
+    deadline: Instant,
+    registration_limit: usize,
+) -> Result<u32, WorktreeCount> {
+    require_time(deadline)?;
+    let registrations = common.path.join("worktrees");
     let kind = marker_kind(policy, &registrations)?;
     require_time(deadline)?;
     match kind {
         None => {
-            recheck_common(policy, &common, &common_id)?;
+            recheck_common(policy, &common.path, &common.identity)?;
             require_time(deadline)?;
-            return Ok(Some(0));
+            return Ok(0);
         }
         Some(EntryKind::Directory) => {}
         Some(_) => return Err(WorktreeCount::Unavailable),
@@ -191,9 +383,9 @@ fn check(
     loop {
         require_time(deadline)?;
         let Some((index, entry)) = entries.next() else {
-            recheck_common(policy, &common, &common_id)?;
+            recheck_common(policy, &common.path, &common.identity)?;
             require_time(deadline)?;
-            return Ok(Some(count));
+            return Ok(count);
         };
         if index == registration_limit {
             return Err(WorktreeCount::Incomplete);
@@ -205,7 +397,10 @@ fn check(
         if kind == EntryKind::Link {
             return Err(WorktreeCount::Unavailable);
         }
-        if kind == EntryKind::Directory && live_checkout(policy, &common, &path)?.is_some() {
+        if kind == EntryKind::Directory
+            && live_checkout(policy, &common.path, &path, None)?.is_some()
+        {
+            verify_config(policy, &path.join("config.worktree"), false)?;
             count += 1;
         }
     }
@@ -225,41 +420,45 @@ fn recheck_common(
 fn checkout_metadata(
     policy: &AccessPolicy,
     checkout: &Path,
-) -> Result<Option<(PathBuf, PathBuf)>, CheckoutError> {
-    let marker = checkout.join(".git");
-    let Some(kind) = marker_kind(policy, &marker)? else {
-        return Ok(None);
-    };
-    let (git, common) = if kind == EntryKind::Directory {
-        if marker_kind(policy, &marker.join("commondir"))?.is_some() {
-            return Err(CheckoutError::Unavailable);
-        }
-        verify_head(policy, &marker)?;
+    marker: PathBuf,
+    kind: EntryKind,
+) -> Result<(PathBuf, CommonDirectory), CheckoutError> {
+    let (git, path) = if kind == EntryKind::Directory {
         (marker.clone(), marker)
     } else if kind == EntryKind::File {
         let git_dir = checkout_reference(policy, checkout, &marker)?;
+        policy.lexical_check(&git_dir)?;
+        if git_dir.parent().and_then(Path::file_name) != Some(OsStr::new("worktrees")) {
+            return Err(CheckoutError::Unavailable);
+        }
         let (git_dir, _) = policy.open_directory(&git_dir)?;
         let registrations = git_dir.parent().ok_or(CheckoutError::Unavailable)?;
         if registrations.file_name() != Some(OsStr::new("worktrees")) {
             return Err(CheckoutError::Unavailable);
         }
         let common = registrations.parent().ok_or(CheckoutError::Unavailable)?;
-        if live_checkout(policy, common, &git_dir)?.as_deref() != Some(checkout) {
-            return Err(CheckoutError::Unavailable);
-        }
         let common = common.to_path_buf();
         (git_dir, common)
     } else {
         return Err(CheckoutError::Invalid);
     };
+    let identity = policy.directory_identity(&path)?;
     for name in ["objects", "refs"] {
-        let path = common.join(name);
-        if marker_kind(policy, &path)?.is_none() {
+        let entry = path.join(name);
+        if marker_kind(policy, &entry)?.is_none() {
             return Err(CheckoutError::Invalid);
         }
-        policy.open_directory(&path)?;
+        policy.open_directory(&entry)?;
     }
-    Ok(Some((git, common)))
+    if git == path {
+        if marker_kind(policy, &git.join("commondir"))?.is_some() {
+            return Err(CheckoutError::Unavailable);
+        }
+        verify_head(policy, &git)?;
+    } else if live_checkout(policy, &path, &git, Some(checkout))?.as_deref() != Some(checkout) {
+        return Err(CheckoutError::Unavailable);
+    }
+    Ok((git, CommonDirectory { path, identity }))
 }
 
 /// A live registration needs a readable checkout with the exact reverse
@@ -268,6 +467,7 @@ fn live_checkout(
     policy: &AccessPolicy,
     common: &Path,
     registration: &Path,
+    expected_checkout: Option<&Path>,
 ) -> Result<Option<PathBuf>, CheckoutError> {
     let bytes = read_required(policy, &registration.join("gitdir"))?;
     let marker = pointer(registration, &bytes, b"")?;
@@ -275,6 +475,10 @@ fn live_checkout(
         return Err(CheckoutError::Unavailable);
     }
     let checkout = marker.parent().ok_or(CheckoutError::Unavailable)?;
+    policy.lexical_check(checkout)?;
+    if expected_checkout.is_some_and(|expected| !same_directory_name(checkout, expected)) {
+        return Ok(None);
+    }
     let (checkout, _) = match policy.open_directory(checkout) {
         Ok(directory) => directory,
         Err(FolderAccess::Missing) => return Ok(None),
@@ -287,6 +491,10 @@ fn live_checkout(
         Some(_) => return Err(CheckoutError::Unavailable),
     }
     let reference = checkout_reference(policy, &checkout, &marker)?;
+    policy.lexical_check(&reference)?;
+    if !same_directory_name(&reference, registration) {
+        return Ok(None);
+    }
     let (reference, _) = match policy.open_directory(&reference) {
         Ok(directory) => directory,
         Err(FolderAccess::Missing) => return Ok(None),
@@ -297,6 +505,10 @@ fn live_checkout(
     }
     let bytes = read_required(policy, &registration.join("commondir"))?;
     let declared_common = pointer(registration, &bytes, b"")?;
+    policy.lexical_check(&declared_common)?;
+    if !same_directory_name(&declared_common, common) {
+        return Err(CheckoutError::Unavailable);
+    }
     let (declared_common, _) = policy.open_directory(&declared_common)?;
     if declared_common != common {
         return Err(CheckoutError::Unavailable);

@@ -1,9 +1,9 @@
 //! Keep native folder locators separate from renderer labels.
 
 use super::super::folder_catalog::{
-    CatalogStatus, Folder, FolderAccess, FolderId, FolderPage, FolderPick, FolderRoots,
-    MAX_AUTOMATIC_ROWS, WorktreeCount, inspect_folder_review, inspect_saved_folder,
-    linked_worktree_count,
+    CatalogStatus, CheckoutCandidate, CheckoutDisplay, Folder, FolderAccess, FolderId, FolderPage,
+    FolderPick, FolderRoots, MAX_AUTOMATIC_ROWS, checkout_display, inspect_folder_review,
+    inspect_saved_folder,
 };
 use crate::store::{Store, folder_session_evidence::FolderSessionCounts};
 use antiburn_local::discovery::session_history::local_absolute_path;
@@ -11,14 +11,19 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
+    time::Duration,
 };
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::time::{Instant, timeout};
 
 const MAX_ROWS: usize = 512;
 const MAX_RETIRED_ROWS: usize = 384;
+const CHECKOUT_RESPONSE_TIME: Duration = Duration::from_millis(150);
+const CHECKOUT_RECHECK_TIME: Duration = Duration::from_secs(60);
 
 type Rows = BTreeMap<String, Folder>;
+type CheckoutRows = BTreeMap<FolderId, CheckoutDisplay>;
 
 #[cfg(test)]
 #[path = "tests/catalog_tests.rs"]
@@ -66,7 +71,8 @@ impl Suggestions {
     /// Merge a page in first-seen order. A new identity replaces an old
     /// automatic row at the same path and requires its own review.
     pub(super) fn merge(&mut self, page: FolderPage) -> bool {
-        let mut changed = self.status != page.status;
+        // A completed crawl can find Git metadata changes under the same IDs.
+        let mut changed = self.status != page.status || page.status != CatalogStatus::More;
         self.status = page.status;
         for folder in page.folders {
             let id = folder.id.as_str().to_owned();
@@ -167,6 +173,9 @@ pub(super) struct SavedFolder {
 pub(super) struct FolderRow {
     id: String,
     parent_id: Option<String>,
+    /// Another catalog row represents this checkout in automatic lists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    primary_checkout_id: Option<String>,
     name: String,
     display_path: String,
     kind: &'static str,
@@ -199,6 +208,15 @@ enum Count {
     },
 }
 
+/// Share one read across snapshots with the same checkout candidates.
+/// Keep display evidence during a recheck of those candidates.
+#[derive(Default)]
+struct CheckoutCache {
+    rows: Option<Arc<CheckoutRows>>,
+    checked_at: Option<Instant>,
+    pending: bool,
+}
+
 /// One device-local crawl per editor host. A snapshot merges pages by ID.
 /// Confirmed folder paths are saved separately with the policy.
 #[derive(Clone, Default)]
@@ -213,7 +231,7 @@ pub(super) struct Catalog {
     directory_ids: BTreeMap<String, FolderId>,
     count_paths: Vec<PathBuf>,
     counts: Option<Arc<FolderSessionCounts>>,
-    worktrees: BTreeMap<String, u32>,
+    checkouts: Arc<Mutex<CheckoutCache>>,
 }
 
 impl Catalog {
@@ -252,6 +270,7 @@ impl Catalog {
                     .or_insert_with(|| FolderId::from_saved(directory_id));
             }
         }
+        self.checkouts = Arc::default();
         self.refresh_parents();
     }
 
@@ -284,7 +303,6 @@ impl Catalog {
     pub(super) fn copy_display_counts(&mut self, checked: Catalog) {
         self.count_paths = checked.count_paths;
         self.counts = checked.counts;
-        self.worktrees = checked.worktrees;
     }
 
     pub(super) fn saved_folder(&self, id: &str) -> SavedFolder {
@@ -318,6 +336,7 @@ impl Catalog {
         if self.suggestions_revision == Some(suggestions.revision) {
             return;
         }
+        let previous_checkouts = self.checkout_candidates();
         self.suggestions_revision = Some(suggestions.revision);
         let mut editor_ids = BTreeMap::new();
         for id in &suggestions.order {
@@ -356,6 +375,14 @@ impl Catalog {
             self.order.retain(|id| self.rows.contains_key(id));
         }
         self.refresh_parents();
+        if previous_checkouts != self.checkout_candidates() {
+            self.checkouts = Arc::default();
+        } else if suggestions.status != CatalogStatus::More {
+            self.checkouts
+                .lock()
+                .expect("checkout cache lock")
+                .checked_at = None;
+        }
     }
 
     pub(super) fn remember_pick(&mut self, pick: FolderPick) -> Result<String, String> {
@@ -366,6 +393,7 @@ impl Catalog {
         self.picked.insert(id.clone());
         self.suggestions_revision = None;
         self.add_children(pick.children);
+        self.checkouts = Arc::default();
         self.refresh_parents();
         Ok(id)
     }
@@ -385,6 +413,9 @@ impl Catalog {
     pub(super) fn recover_access(&mut self, id: &str, checked: Folder) -> Result<(), String> {
         let old = self.rows.get_mut(id).ok_or("The folder list changed.")?;
         if checked.access != FolderAccess::Ready {
+            if old.access != checked.access {
+                self.checkouts = Arc::default();
+            }
             old.access = checked.access;
             return Ok(());
         }
@@ -393,6 +424,7 @@ impl Catalog {
             .get(id)
             .is_some_and(|expected| expected != &checked.id)
         {
+            self.checkouts = Arc::default();
             old.access = FolderAccess::Missing;
             return Ok(());
         }
@@ -401,6 +433,7 @@ impl Catalog {
         checked.id = old.id.clone();
         checked.parent_id = old.parent_id.clone();
         self.rows.insert(id.into(), checked);
+        self.checkouts = Arc::default();
         self.refresh_parents();
         Ok(())
     }
@@ -486,9 +519,10 @@ impl Catalog {
         &mut self,
         app: &AppHandle,
         _status: CatalogStatus,
-        inspected: Option<&str>,
+        _inspected: Option<&str>,
     ) -> Vec<FolderRow> {
         let store = app.state::<Store>().inner().clone();
+        let home = app.path().home_dir().ok();
         let mut paths: Vec<_> = self
             .rows
             .values()
@@ -506,41 +540,107 @@ impl Catalog {
             .as_ref()
             .map(|counts| (counts.revision, counts.checked_at, counts.expires_at));
         let now = super::super::now();
-        match tokio::task::spawn_blocking(move || {
-            store.folder_session_counts(&paths, now, previous)
-        })
-        .await
-        {
+        let session_count =
+            tokio::task::spawn_blocking(move || store.folder_session_counts(&paths, now, previous));
+        let (session_count, checkouts) =
+            tokio::join!(session_count, self.checkout_rows(app, home.clone()));
+        match session_count {
             Ok(Ok(Some(counts))) => self.counts = Some(Arc::new(counts)),
             Ok(Ok(None)) => {}
             _ => self.counts = None,
         }
-        let worktree_check = inspected
-            .and_then(|id| self.rows.get(id))
-            .filter(|folder| folder.has_git_marker)
-            .map(|folder| {
-                let mut inspected = folder.clone();
-                if let Some(id) = self.directory_ids.get(folder.id.as_str()) {
-                    inspected.id = id.clone();
+        self.display_rows(home.as_deref(), &checkouts)
+    }
+
+    /// Reuse checkout evidence for session-count refreshes. A slow fresh read
+    /// can publish a later snapshot without delaying the first rows.
+    async fn checkout_rows(&self, app: &AppHandle, home: Option<PathBuf>) -> Arc<CheckoutRows> {
+        let (previous, task) = {
+            let mut cache = self.checkouts.lock().expect("checkout cache lock");
+            let previous = cache.rows.clone();
+            let stale = cache
+                .checked_at
+                .is_none_or(|checked| checked.elapsed() >= CHECKOUT_RECHECK_TIME);
+            let task = if stale && !cache.pending {
+                let candidates = self.checkout_candidates();
+                if candidates.is_empty() {
+                    return Arc::default();
                 }
-                (
-                    folder.id.as_str().to_owned(),
-                    linked_worktree_count(&inspected),
-                )
-            });
-        if let Some((id, check)) = worktree_check {
-            if let WorktreeCount::Exact(count) = check.await {
-                self.worktrees.insert(id, count);
+                cache.pending = true;
+                let cache = Arc::downgrade(&self.checkouts);
+                let app = app.clone();
+                Some(tokio::spawn(async move {
+                    let rows = checkout_display(home, candidates).await.map(Arc::new);
+                    let Some(cache) = cache.upgrade() else {
+                        return rows.unwrap_or_default();
+                    };
+                    let (changed, current) = {
+                        let mut cache = cache.lock().expect("checkout cache lock");
+                        let changed = rows.as_ref().is_some_and(|rows| {
+                            cache
+                                .rows
+                                .as_deref()
+                                .map_or(!rows.is_empty(), |previous| previous != rows.as_ref())
+                        });
+                        if let Some(rows) = rows {
+                            cache.rows = Some(rows);
+                        }
+                        cache.checked_at = Some(Instant::now());
+                        cache.pending = false;
+                        (changed, cache.rows.clone().unwrap_or_default())
+                    };
+                    if changed {
+                        let _ = app.emit(super::EVENT_CHANGED, ());
+                    }
+                    current
+                }))
             } else {
-                self.worktrees.remove(&id);
-            }
+                None
+            };
+            (previous, task)
+        };
+        if let Some(previous) = previous {
+            return previous;
         }
+        if let Some(task) = task
+            && let Ok(Ok(rows)) = timeout(CHECKOUT_RESPONSE_TIME, task).await
+        {
+            return rows;
+        }
+        Arc::default()
+    }
+
+    /// Review-only rows outside the current catalog cannot represent a checkout.
+    fn checkout_candidates(&self) -> Vec<CheckoutCandidate> {
+        self.order
+            .iter()
+            .filter(|id| {
+                self.automatic.contains(*id)
+                    || self.picked.contains(*id)
+                    || self.saved.contains(*id)
+            })
+            .filter_map(|id| {
+                let folder = &self.rows[id];
+                if folder.access != FolderAccess::Ready {
+                    return None;
+                }
+                Some(CheckoutCandidate {
+                    editor_id: folder.id.clone(),
+                    directory_id: self.directory_ids.get(id)?.clone(),
+                    path: folder.path.clone(),
+                })
+            })
+            .collect()
+    }
+
+    fn display_rows(&self, home: Option<&Path>, checkouts: &CheckoutRows) -> Vec<FolderRow> {
         self.order
             .iter()
             .filter_map(|id| self.rows.get(id))
             .map(|folder| {
                 let id = folder.id.as_str();
                 let access = folder.access == FolderAccess::Ready;
+                let checkout = checkouts.get(&folder.id);
                 let session_count = self
                     .counts
                     .as_ref()
@@ -561,9 +661,12 @@ impl Catalog {
                         .parent_id
                         .as_ref()
                         .map(|parent| parent.as_str().into()),
+                    primary_checkout_id: checkout
+                        .and_then(|checkout| checkout.primary_id.as_ref())
+                        .map(|id| id.as_str().into()),
                     name: path_name(&folder.path),
-                    display_path: folder.path.to_string_lossy().into_owned(),
-                    kind: if folder.has_git_marker {
+                    display_path: display_path(&folder.path, home),
+                    kind: if folder.has_git_marker || checkout.is_some() {
                         "repository"
                     } else {
                         "folder"
@@ -578,13 +681,27 @@ impl Catalog {
                         FolderAccess::Unavailable => "unavailable",
                     },
                     counts: Counts {
-                        worktrees: self.worktrees.get(id).copied(),
+                        worktrees: checkout.and_then(|checkout| checkout.count),
                     },
                     session_count,
                 }
             })
             .collect()
     }
+}
+
+fn display_path(path: &Path, home: Option<&Path>) -> String {
+    if cfg!(any(target_os = "linux", target_os = "macos"))
+        && let Some(home) = home.filter(|home| home.is_absolute())
+        && let Ok(suffix) = path.strip_prefix(home)
+    {
+        return if suffix.as_os_str().is_empty() {
+            "~".into()
+        } else {
+            Path::new("~").join(suffix).to_string_lossy().into_owned()
+        };
+    }
+    path.to_string_lossy().into_owned()
 }
 
 fn path_name(path: &Path) -> String {

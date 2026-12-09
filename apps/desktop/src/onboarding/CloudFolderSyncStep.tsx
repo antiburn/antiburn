@@ -28,6 +28,7 @@ import {
 import { siGithub } from "simple-icons"
 import { Tooltip, TooltipPortalContext } from "../components/presentation/Tooltip"
 import { ScrollPane } from "../components/ui/ScrollPane"
+import { folderSyncUploadScope } from "../lib/cloudFolderSync"
 import {
   addFolderToDraft,
   confirmFolderOverlap,
@@ -40,6 +41,7 @@ import {
   getFolderSyncRows,
   getFolderSyncSuggestions,
   getFolderSyncWorkspace,
+  getFolderSyncWorktreeDuplicates,
   getReviewedFolderAssignments,
   getSuggestedCheckouts,
   isFolderAncestor,
@@ -275,13 +277,34 @@ function Confirmation({
   )
 }
 
-const countScope =
-  "Counts show local sessions active in the last 30 days. Collapsed folders include subfolders."
+const countScope = "Local sessions from the last 30 days. Collapsed folders include subfolders."
 
-type FolderListProps = { catalog: FolderSyncInputs; children: ReactNode }
+type FolderListProps = {
+  catalog: FolderSyncInputs
+  primaryByWorktree: ReadonlyMap<string, string>
+  children: ReactNode
+}
 type ScrollAnchor = {
   viewport: Element
   rows: readonly { element: HTMLElement; top: number }[]
+  focused?: { element: Element; folderId: string } | undefined
+}
+
+function rowId(id: string) {
+  return `folder-sync-row-${encodeURIComponent(id)}`
+}
+
+/** Find the visible control for a row in a closed folder. */
+function closedFolderControl(row: HTMLElement | null) {
+  const selector = ".folder-sync-children[inert]"
+  const panels = row?.closest<HTMLElement>(selector)
+  if (!panels) return null
+  let outermost = panels
+  for (let panel = panels.parentElement?.closest<HTMLElement>(selector); panel;) {
+    outermost = panel
+    panel = panel.parentElement?.closest<HTMLElement>(selector)
+  }
+  return document.querySelector<HTMLButtonElement>(`[aria-controls="${outermost.id}"]`)
 }
 
 function FolderAccessActions({
@@ -358,13 +381,14 @@ class FolderList extends Component<FolderListProps, object, ScrollAnchor | null>
       },
     )
     // Menus can move focus into a portal. Their trigger still belongs to the row.
-    const focused = list.contains(document.activeElement)
-      ? document.activeElement?.closest("[data-folder-id]")
-      : list
-          .querySelector('.folder-sync-picker[data-state="open"]')
-          ?.closest("[data-folder-id]")
+    const control = list.contains(document.activeElement)
+      ? document.activeElement
+      : list.querySelector('.folder-sync-picker[data-state="open"]')
+    const focused = control?.closest("[data-folder-id]")
+    const folderId = focused?.getAttribute("data-folder-id")
     return {
       viewport: scroller,
+      focused: control && folderId ? { element: control, folderId } : undefined,
       rows: [
         ...rows.filter((row) => row === focused),
         ...rows.filter((row) => row !== focused),
@@ -376,6 +400,15 @@ class FolderList extends Component<FolderListProps, object, ScrollAnchor | null>
     if (!anchor) return
     const row = anchor.rows.find(({ element }) => element.isConnected)
     if (row) anchor.viewport.scrollTop += row.element.getBoundingClientRect().top - row.top
+    const focused = anchor.focused
+    if (focused && !focused.element.isConnected && document.activeElement === document.body) {
+      const primaryId = this.props.primaryByWorktree.get(focused.folderId)
+      if (primaryId) {
+        const replacement = document.getElementById(rowId(primaryId))
+        const target = closedFolderControl(replacement) ?? replacement
+        target?.focus({ preventScroll: true })
+      }
+    }
   }
 
   render() {
@@ -396,13 +429,16 @@ function Identity({
   folder,
   blocked = false,
   childCount = 0,
+  showWorktreeCount = true,
 }: {
   folder: Folder
   blocked?: boolean
   childCount?: number
+  showWorktreeCount?: boolean
 }) {
   const Icon = blocked ? FolderLock : folder.kind === "repository" ? FolderGit2 : FolderIcon
   const counts = folder.counts
+  const worktrees = counts?.worktrees
   const sessionCount = folder.sessionCount
   let sessionLabel: string | undefined
   if (sessionCount) {
@@ -439,11 +475,13 @@ function Identity({
           )}
         </div>
         <div className="folder-sync-metadata type-callout text-onboarding-muted">
-          <span>{folder.displayPath}</span>
+          <span className="folder-sync-path" title={folder.displayPath}>
+            {folder.displayPath}
+          </span>
           {blocked && <span className="folder-sync-warning">Access needed</span>}
           <>
             {sessionLabel && (
-              <span aria-description={countScope}>
+              <span aria-description={countScope} title={countScope}>
                 <MessageSquare size={12} aria-hidden />
                 {sessionLabel}
               </span>
@@ -454,10 +492,10 @@ function Identity({
                 {counts.clones} {counts.clones === 1 ? "clone" : "clones"}
               </span>
             )}
-            {counts?.worktrees !== undefined && (
+            {showWorktreeCount && !!worktrees && (
               <span>
                 <GitBranch size={12} aria-hidden />
-                {counts.worktrees} {counts.worktrees === 1 ? "worktree" : "worktrees"}
+                {worktrees} {worktrees === 1 ? "worktree" : "worktrees"}
               </span>
             )}
             {childCount > 0 && (
@@ -565,11 +603,26 @@ export function CloudFolderSyncStep({
   const rows = getFolderSyncRows(inputs, draft),
     suggestions = getFolderSyncSuggestions(inputs, draft),
     ready = getFolderSyncReady(inputs, draft)
+  const primaryByWorktree = getFolderSyncWorktreeDuplicates(
+    rows,
+    confirmation?.needsApprovalIds,
+  )
+  const readyIds = new Set(ready.map(({ folderId }) => folderId))
+  const suggestedParents = new Set(suggestions.map(({ id }) => id))
+  const representedCheckoutIds = new Set(readyIds)
+  for (const folder of inputs.folders) {
+    if (
+      folder.parentId &&
+      suggestedParents.has(folder.parentId) &&
+      folder.kind === "repository" &&
+      folderAccessState(folder) === "ready"
+    )
+      representedCheckoutIds.add(folder.id)
+  }
   const byId = new Map(inputs.folders.map((folder) => [folder.id, folder]))
   const workspaces = new Map(inputs.workspaces.map((workspace) => [workspace.id, workspace]))
   const available = confirmation?.available ?? true
   const canChooseWorkspace = inputs.workspaces.some((item) => !item.unavailableReason)
-  const rowId = (id: string) => `folder-sync-row-${encodeURIComponent(id)}`
   if (settings && !pending && !busy && !saveError && revision !== confirmation?.revision) {
     setRevision(confirmation?.revision)
     setDraft({ ...createFolderSyncDraft(inputs, seed), expansion: draft.expansion })
@@ -846,12 +899,10 @@ export function CloudFolderSyncStep({
       )
     })
   }
-  function renderRows(
-    branches: readonly FolderSyncRow[],
-    depth = 0,
-    parent: FolderSyncRow | null = null,
-  ): ReactNode {
-    return branches.map((row) => (
+  function renderRow(row: FolderSyncRow, depth: number, parent: FolderSyncRow | null) {
+    const children = row.children.filter((child) => !primaryByWorktree.has(child.folder.id))
+    const childCount = children.length + row.reviewableChildren.length
+    return (
       <li key={row.folder.id}>
         <div
           id={rowId(row.folder.id)}
@@ -862,7 +913,7 @@ export function CloudFolderSyncStep({
           style={{ "--folder-depth": depth } as CSSProperties}
           aria-label={`${row.folder.name}, ${row.folder.displayPath}`}
         >
-          {!row.blockedBy && (row.children.length > 0 || row.reviewableChildren.length > 0) && (
+          {!row.blockedBy && childCount > 0 && (
             <button
               type="button"
               disabled={busy}
@@ -890,7 +941,10 @@ export function CloudFolderSyncStep({
           <Identity
             folder={row.folder}
             blocked={!!row.blockedBy}
-            childCount={!row.expanded ? row.children.length + row.reviewableChildren.length : 0}
+            childCount={!row.expanded ? childCount : 0}
+            showWorktreeCount={
+              !row.folder.primaryCheckoutId || !readyIds.has(row.folder.primaryCheckoutId)
+            }
           />
           <div className="folder-sync-actions">
             {row.blockedBy ? (
@@ -955,7 +1009,7 @@ export function CloudFolderSyncStep({
             </button>
           </div>
         </div>
-        {!row.blockedBy && (row.children.length > 0 || row.reviewableChildren.length > 0) && (
+        {!row.blockedBy && childCount > 0 && (
           <div
             id={`${rowId(row.folder.id)}-children`}
             className="folder-sync-children"
@@ -966,7 +1020,7 @@ export function CloudFolderSyncStep({
           >
             <div>
               <ul>
-                {renderRows(row.children, depth + 1, row)}
+                {children.map((child) => renderRow(child, depth + 1, row))}
                 {row.reviewableChildren.map((child) => (
                   <li key={child.id}>
                     <div
@@ -995,7 +1049,7 @@ export function CloudFolderSyncStep({
           </div>
         )}
       </li>
-    ))
+    )
   }
   const pendingOverlap =
     pending?.kind === "overlap"
@@ -1065,13 +1119,10 @@ export function CloudFolderSyncStep({
   }
   const Root = settings ? "div" : "main"
   const list = (
-    <FolderList catalog={inputs}>
-      <p className="type-callout text-onboarding-muted">
-        {countScope} Only supported Codex logs include file changes.
-      </p>
+    <FolderList catalog={inputs} primaryByWorktree={primaryByWorktree}>
       <section aria-label="Added folders">
         {rows.length ? (
-          <ul className="folder-sync-panel">{renderRows(rows)}</ul>
+          <ul className="folder-sync-panel">{rows.map((row) => renderRow(row, 0, null))}</ul>
         ) : (
           <div className="folder-sync-empty">
             <FolderIcon size={20} aria-hidden />
@@ -1101,7 +1152,7 @@ export function CloudFolderSyncStep({
           </h2>
           <ul className="folder-sync-panel">
             {suggestions.map((folder) => {
-              const children = getSuggestedCheckouts(inputs, folder.id)
+              const children = getSuggestedCheckouts(inputs, folder.id, representedCheckoutIds)
               const expanded = Boolean(openSuggestions[folder.id])
               const childrenId = `${rowId(folder.id)}-suggested-checkouts`
               return (
@@ -1184,7 +1235,7 @@ export function CloudFolderSyncStep({
       className={
         active
           ? settings
-            ? "folder-sync-step"
+            ? "folder-sync-step folder-sync-settings"
             : "onboarding-shell folder-sync-step"
           : "hidden!"
       }
@@ -1205,9 +1256,7 @@ export function CloudFolderSyncStep({
               </div>
             ) : (
               <p className="type-onboarding-body text-onboarding-muted">
-                {confirmation
-                  ? "Sync full sessions from approved folders and matching Git checkouts, starting with the last 30 days."
-                  : "Choose folders and subfolders to include when you start syncing."}
+                Choose folders and subfolders to include when you start syncing.
               </p>
             )}
             <button
@@ -1275,6 +1324,8 @@ export function CloudFolderSyncStep({
               ref={startButton}
               type="button"
               className="onboarding-primary"
+              aria-description={confirmation ? folderSyncUploadScope : undefined}
+              title={confirmation ? folderSyncUploadScope : undefined}
               disabled={busy || !available || ready.length === 0 || saveError?.conflict}
               onClick={async () => {
                 if (inFlight.current) return
@@ -1325,10 +1376,9 @@ export function CloudFolderSyncStep({
             pending.workspaceId !== null &&
             confirmation && (
               <p>
-                This sends full matching sessions to{" "}
+                Sync full sessions to{" "}
                 {workspaces.get(pending.workspaceId)?.label ?? "the selected workspace"}.
-                Matching Git checkouts can also sync. New approvals include the last 30 days of
-                activity.
+                Includes matching Git checkouts and activity from the last 30 days.
               </p>
             )}
           {pending.kind === "approve" && (
@@ -1506,16 +1556,21 @@ export function CloudFolderSyncStep({
           const request = focusRequest
           if (!request || pending || busy) return
           setFocusRequest(null)
-          const row = "id" in request ? document.getElementById(rowId(request.id)) : null
+          const primaryId = "id" in request ? primaryByWorktree.get(request.id) : undefined
+          const row =
+            "id" in request ? document.getElementById(rowId(primaryId ?? request.id)) : null
           let target: HTMLElement | null = addButton.current
           if (request.kind === "start") target = startButton.current
           else if (request.kind === "element")
             target = request.element?.isConnected ? request.element : addButton.current
           else if (request.kind === "workspace")
-            target = row?.querySelector<HTMLElement>(".folder-sync-picker") ?? addButton.current
+            target =
+              closedFolderControl(row) ??
+              (primaryId ? row : row?.querySelector<HTMLElement>(".folder-sync-picker")) ??
+              addButton.current
           else if (request.kind === "row") {
-            target = row
-            if (request.reveal) row?.scrollIntoView?.({ block: "nearest" })
+            target = closedFolderControl(row) ?? row ?? addButton.current
+            if (request.reveal) target?.scrollIntoView?.({ block: "nearest" })
           } else if (request.kind === "ordinary") {
             const bounds = viewport.current?.getBoundingClientRect()
             const fits = (element: HTMLElement) => {

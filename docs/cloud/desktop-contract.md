@@ -411,11 +411,18 @@ On macOS, automatic suggestions omit protected folders even after the app
 gets access. Use the picker to start access review for a protected folder.
 Filesystem access does not grant Cloud consent.
 
-The editor can show a count of linked worktrees. The count does not grant
-consent. A verified checkout can add a repository rule to its folder
-approval. That rule applies only to a supported route for the same
-repository. Another checkout can match if Desktop verifies the same fetch
-origin and the recorded working directory belongs to that checkout.
+The editor lists the primary checkout and shows a plain linked worktree count.
+It hides redundant rows for the same verified Git common directory. It prefers
+a folder whose name exactly matches the fetch repository name, then the oldest
+checkout when that age is known. Independent clones do not count as linked
+worktrees. A standalone choice or a worktree with a separate saved workspace
+keeps its own row.
+
+Approving the primary checkout adds its verified fetch `origin` to the
+approved repositories for that workspace. A hidden worktree needs no separate
+folder approval. It can match the repository rule if Desktop verifies the same
+fetch origin and the recorded working directory belongs to that checkout.
+The display group and count give no upload permission.
 Desktop checks the checkout identity and fetch origin again before dispatch.
 The identity includes the authority and complete repository path.
 The verifier keeps the transport when it cannot prove two URL forms are
@@ -550,8 +557,10 @@ Folder row counts do not contribute to these measurements.
 
 During discovery, a known upload count is a lower bound. Access, source, or
 activity gaps cannot produce an exact total or **Up to date**. Settings shows
-**Up to date** only after discovery and routing finish without gaps and the
-queue owes no deliveries. It omits a byte total if only some deliveries have
+**Up to date** only after discovery and routing finish without gaps under the
+current grant and saved folder choices, and the queue owes no deliveries.
+If Desktop could not check all sessions and knows of no uploads left, Settings
+reports the incomplete check. It omits a byte total if only some deliveries have
 plans. A delivery can have zero bytes left while Cloud still verifies it.
 Accepted, canceled, excluded, and revoked deliveries are out of the owed
 counts, even if the worker keeps an old request to reconcile it. **Uploading**

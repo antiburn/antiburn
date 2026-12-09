@@ -3,7 +3,7 @@ import { ArrowUp, ArrowUpRight, Check, Plus } from "lucide-react"
 import appIcon from "../assets/app-icon.png"
 import { CloudAccountAvatar } from "../components/CloudAccountAvatar"
 import type { CloudPort } from "../lib/cloud"
-import { cloudFolderSyncBinding } from "../lib/cloudFolderSync"
+import { cloudFolderSyncBinding, folderSyncUploadScope } from "../lib/cloudFolderSync"
 import { noteCloudAction } from "../lib/onboardingAnalytics"
 import { CloudSession, cloudGithubSignInLabel, cloudStatusMessage } from "./CloudSession"
 import { CloudFolderSyncHost } from "./CloudFolderSyncHost"
@@ -245,7 +245,9 @@ export function CloudOnboarding({
                 <h1 className="type-onboarding-title" tabIndex={-1} ref={focusHeading}>
                   You’re signed in to antiburn
                 </h1>
-                {!canContinue && (
+                {canContinue ? (
+                  <p className="type-callout text-onboarding-muted">{folderSyncUploadScope}</p>
+                ) : (
                   <p className="type-callout text-onboarding-muted" role="status">
                     Desktop could not verify your Personal workspace. Check again or continue
                     locally.

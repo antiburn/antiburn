@@ -13,6 +13,8 @@ export type Folder = {
   kind: "folder" | "repository"
   access: "ready" | "requires-access"
   accessState?: FolderAccessState
+  /** Display grouping only. This ID does not change ancestry or approval. */
+  primaryCheckoutId?: FolderId
   organizationLabel?: string
   counts?: { sessions?: number; clones?: number; worktrees?: number }
   sessionCount?: {
@@ -238,6 +240,22 @@ function includedChildren(index: Index, draft: FolderSyncDraft, folderId: Folder
   })
 }
 
+function reviewedPrimary(
+  index: Index,
+  draft: FolderSyncDraft,
+  folder: Folder,
+  branch?: ReadonlySet<FolderId>,
+) {
+  if (!folder.primaryCheckoutId) return false
+  const primaryId = folder.primaryCheckoutId
+  const primary = membership(index, draft, primaryId)
+  return (
+    !primary.excludedBy &&
+    (primary.covered || branch?.has(primaryId) === true) &&
+    !blockingFolder(index, draft, ancestry(index, primaryId))
+  )
+}
+
 /** Derive the list tree. Access hides a blocked branch's children. */
 export function getFolderSyncRows(
   inputs: FolderSyncInputs,
@@ -275,7 +293,8 @@ export function getFolderSyncRows(
               child.kind === "repository" &&
               folderAccessState(child) === "ready" &&
               !state.covered &&
-              !state.excludedBy
+              !state.excludedBy &&
+              !reviewedPrimary(index, draft, child)
             )
           }),
     }
@@ -298,13 +317,53 @@ export function getFolderSyncSuggestions(
 }
 
 /** Preview only the readable, direct repositories supplied for this suggestion. */
-export function getSuggestedCheckouts(inputs: FolderSyncInputs, parentId: FolderId) {
+export function getSuggestedCheckouts(
+  inputs: FolderSyncInputs,
+  parentId: FolderId,
+  representedCheckoutIds: ReadonlySet<FolderId>,
+) {
   return inputs.folders.filter(
     (folder) =>
       folder.parentId === parentId &&
       folder.kind === "repository" &&
-      folderAccessState(folder) === "ready",
+      folderAccessState(folder) === "ready" &&
+      (!folder.primaryCheckoutId || !representedCheckoutIds.has(folder.primaryCheckoutId)),
   )
+}
+
+/** Hide redundant inherited rows for display without changing their approvals. */
+export function getFolderSyncWorktreeDuplicates(
+  roots: readonly FolderSyncRow[],
+  needsApprovalIds: readonly FolderId[] = [],
+) {
+  const byId = new Map<FolderId, FolderSyncRow>()
+  function visit(rows: readonly FolderSyncRow[]) {
+    for (const row of rows) {
+      byId.set(row.folder.id, row)
+      visit(row.children)
+    }
+  }
+  visit(roots)
+  const primaryByWorktree = new Map<FolderId, FolderId>()
+  const needsApproval = new Set(needsApprovalIds)
+  for (const [id, row] of byId) {
+    const primaryId = row.folder.primaryCheckoutId
+    const primary = primaryId === undefined ? undefined : byId.get(primaryId)
+    if (
+      !primary ||
+      primary.folder.primaryCheckoutId !== undefined ||
+      primary.blockedBy ||
+      primary.workspaceId !== row.workspaceId ||
+      row.assignment !== "inherited" ||
+      row.blockedBy ||
+      row.children.length ||
+      row.reviewableChildren.length ||
+      needsApproval.has(id)
+    )
+      continue
+    primaryByWorktree.set(id, primary.folder.id)
+  }
+  return primaryByWorktree
 }
 /** Find the roots that can move under a new or restored parent without clearing other exclusions. */
 export function getFolderSyncOverlap(
@@ -345,12 +404,26 @@ function reviewBranch(
 ): FolderSyncDraft {
   if (draft.reviewedIds === undefined) return draft
   const reviewed = new Set(draft.reviewedIds)
+  const branch = new Set<FolderId>()
   function visit(id: FolderId) {
     if (draft.excludedIds.includes(id)) return
-    reviewed.add(id)
+    branch.add(id)
     for (const child of index.children.get(id) ?? []) visit(child.id)
   }
   visit(folderId)
+  for (const id of branch) {
+    const folder = index.byId.get(id)
+    // The primary can supply a verified origin rule. A hidden row needs no new folder rule.
+    if (
+      id === folderId ||
+      draft.assignments[id] !== undefined ||
+      index.children.get(id)?.length ||
+      !folder ||
+      !reviewedPrimary(index, draft, folder, branch)
+    ) {
+      reviewed.add(id)
+    }
+  }
   return { ...draft, reviewedIds: [...reviewed] }
 }
 /** Add a root, restore its exclusion, or reveal its existing row. Confirm overlaps separately. */

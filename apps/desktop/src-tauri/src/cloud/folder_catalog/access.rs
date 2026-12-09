@@ -27,7 +27,7 @@ pub(in crate::cloud) struct AccessPolicy {
     pub(super) selected: Option<PathBuf>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct DirectoryIdentity {
     pub(super) volume: u64,
     pub(super) file: u128,

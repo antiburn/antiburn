@@ -14,9 +14,10 @@ pub(super) use route::{
     verify_delivery_live_origins,
 };
 pub use worktrees::WorktreeCount;
+pub(super) use worktrees::{CheckoutCandidate, CheckoutDisplay};
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -359,12 +360,28 @@ impl FolderCatalog {
     }
 }
 
-/// Check the worktree count under the same no-prompt rules as the crawl.
-pub(super) fn linked_worktree_count(
-    folder: &Folder,
-) -> impl Future<Output = WorktreeCount> + Send + use<> {
-    let access = access::AccessPolicy::new(antiburn_local::paths::home_dir(), HashSet::new());
-    count_linked_worktrees(Arc::new(access), folder)
+/// Check the editor's visible catalog under the same no-prompt rules as the
+/// crawl. The worker holds its slot until any in-flight filesystem call ends.
+/// If the worker does not return, callers can keep their previous evidence.
+pub(super) async fn checkout_display(
+    home: Option<PathBuf>,
+    candidates: Vec<CheckoutCandidate>,
+) -> Option<BTreeMap<FolderId, CheckoutDisplay>> {
+    if candidates.is_empty() {
+        return Some(BTreeMap::new());
+    }
+    let deadline = Instant::now() + worktrees::CHECK_TIME;
+    let Ok(permit) = timeout_at(deadline, FILESYSTEM_SLOTS.acquire()).await else {
+        return None;
+    };
+    let permit = permit.expect("catalog slots stay open");
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let access = access::AccessPolicy::new(home, HashSet::new());
+        worktrees::display(&access, candidates, deadline.into_std())
+    });
+    // A worker that reaches its deadline can still return the groups it proved.
+    timeout_at(deadline + PAGE_TIME, task).await.ok()?.ok()
 }
 
 fn count_linked_worktrees(

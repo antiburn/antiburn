@@ -21,6 +21,10 @@ export function cloudFolderSyncBinding(cloud: CloudSnapshot): CloudFolderSyncBin
     : null
 }
 
+/** Explain what Start syncing approves in Desktop. */
+export const folderSyncUploadScope =
+  "Syncs full sessions from your chosen folders and matching Git checkouts, starting with the last 30 days."
+
 /** Queue work and worker activity for the current grant and saved revision. */
 export type CloudFolderSyncStatus = {
   sequence: number
