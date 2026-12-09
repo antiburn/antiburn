@@ -760,11 +760,13 @@ impl Queue {
 
     /// Take the newest ready jobs in one snapshot. When all spool slots are
     /// used, only check existing spool IDs in the export lane.
+    /// Include receipt deadlines that passed since the last notification.
     pub(crate) async fn schedule(
         &self,
         can_export: bool,
         full_spool: Option<Vec<String>>,
         mut active: [String; 3],
+        expiry_notified_through_ms: i64,
         owner: WorkerOwner,
     ) -> Result<Schedule> {
         self.run(move |connection| {
@@ -801,7 +803,7 @@ impl Queue {
             schedule.expires_at_ms = tx.query_row(
                 "SELECT min(attempt_expires_at_ms) FROM sync_deliveries
                  WHERE state = 'frozen' AND confirmed_bytes > 0 AND attempt_expires_at_ms > ?1",
-                [now],
+                [expiry_notified_through_ms.min(now)],
                 |row| row.get(0),
             )?;
             Ok(schedule)
@@ -991,9 +993,12 @@ impl Queue {
             .map_err(Into::into)
     }
 
+    /// Defer a failed claim only while its state still matches. A policy
+    /// change can make the original capture immediately ready to reconcile.
     pub(crate) async fn defer(
         &self,
         capture_id: &str,
+        claimed_state: DeliveryState,
         delay: Duration,
         owner: WorkerOwner,
     ) -> Result<()> {
@@ -1002,15 +1007,18 @@ impl Queue {
         self.run(move |connection| {
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             owner.check()?;
-            expect_one(tx.execute(
+            let updated = tx.execute(
                 "UPDATE sync_deliveries
                  SET ready_at_ms = CASE WHEN attempt_expires_at_ms > ?3
                                         THEN min(?2, attempt_expires_at_ms) ELSE ?2 END,
-                     failures = min(failures + 1, 20) WHERE capture_id = ?1",
-                params![capture_id, due_at(delay), now_ms()],
-            )?)?;
+                     failures = min(failures + 1, 20)
+                 WHERE capture_id = ?1 AND state = ?4 AND spool_released = 0",
+                params![capture_id, due_at(delay), now_ms(), claimed_state.as_str()],
+            )?;
             tx.commit()?;
-            queue.publish_change();
+            if updated != 0 {
+                queue.publish_change();
+            }
             Ok(())
         })
         .await

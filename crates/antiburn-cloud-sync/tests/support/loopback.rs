@@ -48,8 +48,10 @@ pub struct State {
     pub finalizations: Vec<String>,
     pub finalization_requests: Vec<Vec<u8>>,
     pub failed_finalizations: usize,
+    pub lose_first_finalization: bool,
     pub hold_integrity: bool,
     pub status_reads: Vec<String>,
+    pub attempt_expires_at: Option<&'static str>,
     pub pending_first_finalization: bool,
     pub refuse_first_part_grant: bool,
     pub renewals: usize,
@@ -221,16 +223,28 @@ async fn request(stream: &mut TcpStream, shared: &Mutex<State>) -> Option<Reques
     })
 }
 
-async fn write_response(stream: &mut TcpStream, status: &str, body: &impl Serialize) {
+async fn write_response(
+    stream: &mut TcpStream,
+    status: &str,
+    body: &impl Serialize,
+    attempt_expires_at: Option<&str>,
+) {
     let body = if status == "204 No Content" {
         Vec::new()
     } else {
         serde_json::to_vec(body).unwrap()
     };
-    let headers = format!(
-        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+    let mut headers = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n",
         body.len()
     );
+    if let Some(expiry) = attempt_expires_at {
+        write!(
+            headers,
+            "Antiburn-Upload-Attempt: 00000000-0000-4000-8000-000000000042\r\nAntiburn-Upload-Expires-At: {expiry}\r\n"
+        ).unwrap();
+    }
+    headers.push_str("\r\n");
     if stream.write_all(headers.as_bytes()).await.is_ok() {
         let _ = stream.write_all(&body).await;
     }
@@ -272,22 +286,26 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
             assert_eq!(digest, chunk.compressed_sha256);
             capture.parts.insert(key);
         }
-        write_response(&mut stream, "200 OK", &()).await;
+        write_response(&mut stream, "200 OK", &(), None).await;
     } else {
-        let (response, release) = {
+        let (response, release, expiry) = {
             let mut state = shared.lock().unwrap();
             let release = request
                 .target
                 .strip_prefix("/v1/captures/")
                 .and_then(|target| target.strip_suffix("/finalize"))
                 .and_then(|id| state.stalled_finalizations.remove(id));
-            (api_request(request, origin, &mut state), release)
+            (
+                api_request(request, origin, &mut state),
+                release,
+                state.attempt_expires_at,
+            )
         };
         if let Some(release) = release {
             release.acquire().await.unwrap().forget();
         }
         if let Some((status, body)) = response {
-            write_response(&mut stream, status, &body).await;
+            write_response(&mut stream, status, &body, expiry).await;
         }
     }
 }
@@ -449,6 +467,9 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
             assert_eq!(capture.parts.len(), plan.chunks.len());
             state.finalizations.push(id.into());
             state.finalization_requests.push(request.body);
+            if std::mem::take(&mut state.lose_first_finalization) {
+                return None;
+            }
             if state.failed_finalizations != 0 {
                 state.failed_finalizations -= 1;
                 return Some(("503 Unavailable", Value::Null));

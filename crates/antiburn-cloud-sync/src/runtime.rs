@@ -118,7 +118,7 @@ enum Outcome {
     QueueFailed(QueueError),
     ConfirmCancelled,
     RecoveryRequired,
-    Retry,
+    Retry(DeliveryState),
 }
 
 type LaneResult = (String, Outcome, u32);
@@ -179,6 +179,7 @@ impl<T: TransportFactory> Runtime<T> {
         let mut full_spool = None;
         let mut fallback = Instant::now() + QUEUE_RECHECK;
         let mut expiry: Option<i64> = None;
+        let mut expiry_notified_through_ms = now_ms();
         let mut result = async {
             while !stopped(&stop) {
                 if Instant::now() >= fallback {
@@ -188,6 +189,7 @@ impl<T: TransportFactory> Runtime<T> {
                 }
                 if expiry.is_some_and(|deadline| deadline <= now_ms()) {
                     self.queue.publish_change();
+                    expiry_notified_through_ms = expiry_notified_through_ms.max(now_ms());
                 }
                 if check_policy {
                     check_policy = self
@@ -217,6 +219,7 @@ impl<T: TransportFactory> Runtime<T> {
                                 transfer_ids.get(1).cloned().unwrap_or_default(),
                                 export_id.clone(),
                             ],
+                            expiry_notified_through_ms,
                             self.worker.owner.clone(),
                         )
                         .await?
@@ -236,17 +239,26 @@ impl<T: TransportFactory> Runtime<T> {
                     self.spawn_lane(&mut transfers, work)?;
                 }
                 expiry = schedule.expires_at_ms;
-                let deadline =
+                let now = now_ms();
+                let expiry_due = expiry.is_some_and(|deadline| deadline <= now);
+                if expiry_due {
+                    self.queue.publish_change();
+                    expiry_notified_through_ms = expiry_notified_through_ms.max(now);
+                    expiry = None;
+                }
+                let deadline = if expiry_due {
+                    Instant::now()
+                } else {
                     schedule
                         .ready_at_ms
                         .into_iter()
                         .chain(expiry)
                         .min()
                         .map_or(fallback, |due| {
-                            let wait =
-                                Duration::from_millis(due.saturating_sub(now_ms()).max(0) as u64);
+                            let wait = Duration::from_millis(due.saturating_sub(now).max(0) as u64);
                             fallback.min(Instant::now() + wait.min(QUEUE_RECHECK))
-                        });
+                        })
+                };
                 tokio::select! {
                     biased;
                     _ = stop.changed() => {}
@@ -357,7 +369,11 @@ impl<T: TransportFactory> Runtime<T> {
             Outcome::Released => self.queue.release(&id, owner).await?,
             Outcome::ConfirmCancelled => self.queue.confirm_cancelled(&id, owner).await?,
             Outcome::RecoveryRequired => self.queue.require_recovery(&id, owner).await?,
-            Outcome::Retry => self.queue.defer(&id, retry_delay(failures), owner).await?,
+            Outcome::Retry(state) => {
+                self.queue
+                    .defer(&id, state, retry_delay(failures), owner)
+                    .await?
+            }
         }
         Ok(())
     }
@@ -388,7 +404,7 @@ impl<T: TransportFactory> Worker<T> {
                     Outcome::Blocked
                 }
             }
-            Err(_) => Outcome::Retry,
+            Err(_) => Outcome::Retry(work.state),
         };
         Ok((work.delivery.identity.capture_id, outcome, work.failures))
     }
@@ -547,9 +563,11 @@ impl<T: TransportFactory> Worker<T> {
             Ok(step)
                 if saved.state == CaptureState::AwaitingIntegrity
                     && step.entry.state == CaptureState::AwaitingIntegrity
-                    && step.entry.upload_attempt == saved.upload_attempt
-                    && step.uploaded_chunk.is_none() =>
+                    && step.uploaded_chunk.is_none()
+                    && !transfer_progressed(&saved, &step.entry)
+                    && (!step.entry.attempt_retired || !step.entry.completion_submitted) =>
             {
+                // Keep polling an expired attempt after a confirmed submission.
                 Some(FinalizationReplay::Pending)
             }
             _ => None,

@@ -765,11 +765,14 @@ attempts. Expiry clears provisional receipts and sets `attempt_retired`.
 The record and chunks still count toward local spool capacity. The
 reservation, manifest, plan, and finalization intent remain.
 If a status reply arrives after expiry, only matching integrity acceptance can
-restore credit for that attempt. On reconnect, Desktop checks status. If
-finalization may have reached Cloud and status conflicts, Desktop replays the
-exact finalize request before renewal. A replacement attempt starts without
-the old receipts under the same capture and plan. If the renewal reply was
-lost, Desktop confirms the new ID by reading the frozen plan under the saved
+restore credit for that attempt. On reconnect, Desktop checks status. If a
+matching status is pending after expiry and the finalize reply was lost,
+Desktop can replay the exact request. If Desktop already received a `202`,
+it keeps polling a pending retired attempt. A pending status alone does not
+authorize renewal. If finalization may have reached Cloud and status conflicts,
+Desktop replays the exact finalize request before renewal. A replacement attempt
+starts without the old receipts under the same capture and plan. If the renewal
+reply was lost, Desktop confirms the new ID by reading the frozen plan under the saved
 reservation. It then saves the attempt and asks for fresh status. When renewal
 supplies the first ID for an older capture, Desktop clears unbound receipts
 before asking for status. If Cloud refused finalization, Desktop can submit it
