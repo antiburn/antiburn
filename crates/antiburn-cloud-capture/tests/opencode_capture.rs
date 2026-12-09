@@ -5,7 +5,9 @@ use flate2::read::GzDecoder;
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+use std::fs;
 use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 #[path = "../src/sqlite_native/test_decode.rs"]
@@ -15,14 +17,47 @@ use test_decode::{NativeCell, decode, observable_columns};
 const CURRENT: &str = include_str!("../../../fixtures/cloud/opencode/current.sql");
 
 #[derive(Default)]
-struct SavedTransport {
+struct SavedTransport<'a> {
     confirmed: BTreeSet<ChunkKey>,
     uploads: Vec<Vec<u8>>,
     reserves: usize,
     offline: bool,
+    reservation_session: Option<&'a str>,
+    saved_request: Option<ReservationRequest>,
+    before_source_read: Option<&'a dyn Fn()>,
 }
 
-impl Transport for SavedTransport {
+impl Transport for SavedTransport<'_> {
+    fn reservation_request(
+        &self,
+        identity: &CaptureIdentity,
+        maximum_expanded_bytes: u64,
+    ) -> std::result::Result<Option<ReservationRequest>, TransportError> {
+        Ok(self.reservation_session.map(|session| ReservationRequest {
+            identity: identity.clone(),
+            agent: "opencode".into(),
+            source_format: "OpenCodeSqliteV2".into(),
+            native_session_id: session.into(),
+            maximum_expanded_bytes,
+            membership_generation: None,
+        }))
+    }
+
+    fn reserve_saved(
+        &mut self,
+        request: &ReservationRequest,
+    ) -> std::result::Result<String, TransportError> {
+        self.saved_request = Some(request.clone());
+        self.reserve(&request.identity, request.maximum_expanded_bytes)
+    }
+
+    fn check_source_authority(&self) -> std::result::Result<(), TransportError> {
+        if let Some(before_source_read) = self.before_source_read {
+            before_source_read();
+        }
+        Ok(())
+    }
+
     fn reserve(
         &mut self,
         _: &CaptureIdentity,
@@ -146,6 +181,181 @@ fn expanded(root: &Path, identity: &CaptureIdentity, stream: &CapturedStream) ->
         GzDecoder::new(file).read_to_end(&mut bytes).unwrap();
     }
     bytes
+}
+
+#[test]
+fn measured_sqlite_capture_keeps_its_reservation_when_equal_size_bytes_change() {
+    for lost_reply in [false, true] {
+        let temporary = tempfile::tempdir().unwrap();
+        let project = temporary.path().canonicalize().unwrap();
+        let database = project.join("opencode.db");
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE session_v2(id TEXT PRIMARY KEY, directory TEXT);
+                 CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, type TEXT,
+                    seq INTEGER, data BLOB, UNIQUE(session_id, seq));
+                 INSERT INTO session_message VALUES ('first','session','synthetic',1,X'6161');",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO session_v2 VALUES ('session',?1)",
+                [project.to_str().unwrap()],
+            )
+            .unwrap();
+        let set_message = |bytes: &[u8]| {
+            connection
+                .execute("UPDATE session_message SET data=?1", [bytes])
+                .unwrap();
+        };
+        let candidate = selected(&database, "session");
+        let mut admitted = ProjectSelection::new(vec![project.clone()])
+            .unwrap()
+            .admit(&candidate)
+            .unwrap()
+            .unwrap();
+        let limits = Limits::default();
+        let (digest, bytes) = admitted.measure_sqlite_export(&limits, None).unwrap();
+        let id = identity(&admitted, "measured-sqlite");
+        let root = project.join("spool");
+        let mut spool = Spool::open(&root, limits).unwrap();
+        let mut transport = SavedTransport {
+            reservation_session: Some("session"),
+            offline: lost_reply,
+            ..Default::default()
+        };
+
+        if lost_reply {
+            assert!(matches!(
+                spool.capture(id.clone(), &admitted, Default::default(), &mut transport),
+                Err(Error::Transport(TransportError::Offline))
+            ));
+            transport.offline = false;
+        }
+        let change = || set_message(b"bb");
+        transport.before_source_read = Some(&change);
+        let result = if lost_reply {
+            spool.retry_reservation(id.clone(), &admitted, Default::default(), &mut transport)
+        } else {
+            spool.capture(id.clone(), &admitted, Default::default(), &mut transport)
+        };
+        assert!(matches!(result, Err(Error::SourceChanged)));
+        let entry = spool.entries().unwrap().remove(0);
+        assert_eq!(entry.identity, id);
+        assert_eq!(entry.state, CaptureState::Preparing);
+        assert_eq!(
+            entry.reservation_id.as_deref(),
+            Some("synthetic-reservation")
+        );
+        assert_eq!(entry.reservation_request, transport.saved_request);
+        assert!(spool.is_empty_preparation(&entry).unwrap());
+
+        set_message(b"aa");
+        transport.before_source_read = None;
+        let entry = spool
+            .retry_reservation(id, &admitted, Default::default(), &mut transport)
+            .unwrap();
+        assert_eq!(entry.state, CaptureState::Queued);
+        let stream = &entry.manifest.unwrap().streams[0];
+        assert_eq!(stream.expanded_bytes, bytes);
+        assert_eq!(stream.expanded_sha256, digest);
+    }
+}
+
+#[test]
+fn sqlite_growth_removes_only_chunks_written_by_the_failed_export() {
+    for retain_interrupted_chunk in [false, true] {
+        let temporary = tempfile::tempdir().unwrap();
+        let project = temporary.path().canonicalize().unwrap();
+        let database = project.join("opencode.db");
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE session_v2(id TEXT PRIMARY KEY, directory TEXT);
+                 CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, type TEXT,
+                    seq INTEGER, data BLOB, UNIQUE(session_id, seq));
+                 INSERT INTO session_message VALUES
+                    ('first','session','synthetic',1,zeroblob(7000000));",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO session_v2 VALUES ('session',?1)",
+                [project.to_str().unwrap()],
+            )
+            .unwrap();
+        let limits = Limits::default();
+        let selection = ProjectSelection::new(vec![project.clone()]).unwrap();
+        let candidate = selected(&database, "session");
+        let mut admitted = selection.admit(&candidate).unwrap().unwrap();
+        let (_, measured) = admitted.measure_sqlite_export(&limits, None).unwrap();
+        assert!(measured > CHUNK_BYTES && measured < 2 * CHUNK_BYTES);
+        let identity = identity(&admitted, "growing-sqlite");
+        let root = project.join("spool");
+        let previous = root
+            .join(&identity.capture_id)
+            .join("chunk-native-rows-00002.gz");
+        let grow = || {
+            if retain_interrupted_chunk {
+                // Model an older staged file appearing after the empty check.
+                fs::write(&previous, b"retained staged bytes").unwrap();
+                fs::set_permissions(&previous, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            connection
+                .execute(
+                    "INSERT INTO session_message VALUES
+                     ('added-message','session','synthetic',2,zeroblob(100000))",
+                    [],
+                )
+                .unwrap();
+        };
+        let mut transport = SavedTransport {
+            reservation_session: Some("session"),
+            before_source_read: Some(&grow),
+            ..SavedTransport::default()
+        };
+        let mut spool = Spool::open(&root, limits).unwrap();
+
+        assert!(matches!(
+            spool.capture(
+                identity.clone(),
+                &admitted,
+                Default::default(),
+                &mut transport
+            ),
+            Err(Error::Limit)
+        ));
+        let entry = spool.entries().unwrap().remove(0);
+        assert_eq!(entry.identity, identity);
+        assert_eq!(entry.state, CaptureState::Preparing);
+        assert_eq!(
+            entry.reservation_id.as_deref(),
+            Some("synthetic-reservation")
+        );
+        assert_eq!(entry.reservation_request, transport.saved_request);
+        assert!(entry.manifest.is_none());
+        assert_eq!(
+            spool.is_empty_preparation(&entry).unwrap(),
+            !retain_interrupted_chunk
+        );
+        let names: BTreeSet<_> = fs::read_dir(previous.parent().unwrap())
+            .unwrap()
+            .map(|file| file.unwrap().file_name().into_string().unwrap())
+            .collect();
+        if retain_interrupted_chunk {
+            assert_eq!(
+                names,
+                BTreeSet::from([
+                    "record.json".to_owned(),
+                    "chunk-native-rows-00002.gz".to_owned(),
+                ])
+            );
+            assert_eq!(fs::read(previous).unwrap(), b"retained staged bytes");
+        } else {
+            assert_eq!(names, BTreeSet::from(["record.json".to_owned()]));
+        }
+    }
 }
 
 #[test]

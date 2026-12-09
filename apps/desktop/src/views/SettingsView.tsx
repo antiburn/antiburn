@@ -86,7 +86,7 @@ export function SettingsView() {
   const [targetFocus] = useState(() => new SettingsTargetFocus())
   const paneRenderers: Record<SettingsPane, () => ReactNode> = {
     general: () => <GeneralPane {...controller} />,
-    cli: () => <CliSection />,
+    cli: () => <CliSection showDebugSkill={info?.debugSkillSupported === true} />,
     agents: () => (
       <Pane
         title="Agents"

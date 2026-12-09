@@ -1139,6 +1139,7 @@ pub enum BurnCheckSourceFormat {
     KiroCliV2Bundle,
     KiroCliV3Bundle,
     KiroChatSaveExport,
+    KiroCrewJsonl,
     AmpThreadJson,
     AmpFileChanges,
     WindsurfWorkspaceJson,
@@ -1179,6 +1180,7 @@ impl From<SourceFormat> for BurnCheckSourceFormat {
             SourceFormat::KiroCliV2Bundle => Self::KiroCliV2Bundle,
             SourceFormat::KiroCliV3Bundle => Self::KiroCliV3Bundle,
             SourceFormat::KiroChatSaveExport => Self::KiroChatSaveExport,
+            SourceFormat::KiroCrewJsonl => Self::KiroCrewJsonl,
             SourceFormat::AmpThreadJson => Self::AmpThreadJson,
             SourceFormat::AmpFileChanges => Self::AmpFileChanges,
             SourceFormat::WindsurfWorkspaceJson => Self::WindsurfWorkspaceJson,
@@ -2985,6 +2987,8 @@ pub struct AppInfo {
     pub cloud_enabled: bool,
     /// True when Rust enables debug assertions for this binary.
     pub debug_build: bool,
+    /// True only when this profile and platform support the debug skill.
+    pub debug_skill_supported: bool,
     /// CPU architecture this binary was compiled for, e.g. `aarch64`.
     pub arch: String,
     /// Version of the active runtime pricing catalog.

@@ -249,12 +249,19 @@ struct FakeTransport {
     negotiate_calls: usize,
     status_calls: usize,
     complete_calls: usize,
+    attempt: Option<UploadAttempt>,
+    replacement_attempt: Option<UploadAttempt>,
+    renew_calls: usize,
     reuse_all: bool,
     accepted: bool,
     accept_on_complete: bool,
     fail_upload_after_receipt: bool,
     fail_negotiate_after_registration: bool,
+    lose_status_after_renewal: bool,
+    before_status_reply: Option<Box<dyn FnOnce()>>,
     fail_complete: bool,
+    before_complete_reply: Option<Box<dyn FnOnce()>>,
+    finalize_conflict: bool,
     bad_identity: bool,
     bad_hash: bool,
     duplicate_receipt: bool,
@@ -316,6 +323,29 @@ impl FakeTransport {
 }
 
 impl Transport for FakeTransport {
+    fn take_upload_attempt(&mut self) -> Option<UploadAttempt> {
+        self.attempt.clone()
+    }
+
+    fn renew_transfer(
+        &mut self,
+        reservation: &str,
+        manifest: &CaptureManifest,
+        plan: Option<&UploadPlan>,
+    ) -> std::result::Result<(), TransportError> {
+        assert_eq!(reservation, "synthetic-reservation");
+        assert_eq!(self.manifest.as_ref(), Some(manifest));
+        assert_eq!(plan.unwrap().manifest_sha256, manifest.sha256().unwrap());
+        self.renew_calls += 1;
+        self.attempt = Some(
+            self.replacement_attempt
+                .take()
+                .ok_or(TransportError::Conflict)?,
+        );
+        self.confirmed.clear();
+        Ok(())
+    }
+
     fn reserve(
         &mut self,
         _: &CaptureIdentity,
@@ -340,6 +370,9 @@ impl Transport for FakeTransport {
         self.manifest = Some(manifest.clone());
         if self.fail_negotiate_after_registration {
             self.fail_negotiate_after_registration = false;
+            if let Some(attempt) = self.replacement_attempt.take() {
+                self.attempt = Some(attempt);
+            }
             return Err(TransportError::Offline);
         }
         let mut required_transfer_bytes = 0;
@@ -414,7 +447,28 @@ impl Transport for FakeTransport {
             let first = self.uploaded.first().unwrap().0.clone();
             self.confirmed.remove(&first);
         }
+        if let Some(before_reply) = self.before_status_reply.take() {
+            before_reply();
+        }
         Ok(self.response(manifest, plan))
+    }
+
+    fn status_with_checkpoint(
+        &mut self,
+        reservation: &str,
+        manifest: &CaptureManifest,
+        plan: &UploadPlan,
+        save_attempt: &mut dyn FnMut(UploadAttempt) -> Result<()>,
+    ) -> Result<ServerStatus> {
+        if std::mem::take(&mut self.lose_status_after_renewal) {
+            self.renew_transfer(reservation, manifest, Some(plan))?;
+            if let Some(before_reply) = self.before_status_reply.take() {
+                before_reply();
+            }
+            save_attempt(self.attempt.clone().unwrap())?;
+            return Err(TransportError::Offline.into());
+        }
+        Ok(self.status(reservation, manifest, plan)?)
     }
 
     fn upload_part(
@@ -446,9 +500,15 @@ impl Transport for FakeTransport {
         _: &UploadPlan,
     ) -> std::result::Result<(), TransportError> {
         self.complete_calls += 1;
+        if let Some(before_reply) = self.before_complete_reply.take() {
+            before_reply();
+        }
         if self.fail_complete {
             self.fail_complete = false;
             return Err(TransportError::Offline);
+        }
+        if self.finalize_conflict {
+            return Err(TransportError::Conflict);
         }
         if self.accept_on_complete {
             self.accepted = true;
@@ -783,8 +843,7 @@ fn restart_reconciles_lost_part_response_without_reading_the_source_again() {
         CaptureState::Accepted
     );
     assert!(
-        !temp
-            .path()
+        temp.path()
             .join("spool/capture-resume/chunk-transcript-00000.gz")
             .exists()
     );
@@ -1669,8 +1728,10 @@ fn an_accepted_flag_without_integrity_evidence_never_releases_bytes() {
     entry.state = CaptureState::Accepted;
     fs::write(&record, serde_json::to_vec(&entry).unwrap()).unwrap();
     drop(queue);
+    let mut queue = spool(&temp);
+    assert!(queue.entries().unwrap().is_empty());
     assert!(matches!(
-        Spool::open(&temp.path().join("spool"), Limits::default()),
+        queue.acknowledge_accepted(&entry.identity),
         Err(Error::CorruptSpool)
     ));
     assert!(
@@ -2313,12 +2374,9 @@ fn accepted_receipts_survive_restart_until_the_host_acknowledges_them() {
     ));
     let entry = queue.resume(&id, &mut transport).unwrap();
     let accepted = entry.accepted_source_fingerprint().unwrap();
-    assert!(
-        !temp
-            .path()
-            .join("spool/accepted-receipt/chunk-transcript-00000.gz")
-            .exists()
-    );
+    let root = temp.path().join("spool/accepted-receipt");
+    let manifest = entry.manifest.as_ref().unwrap();
+    let chunks = saved_chunks(&root, manifest);
     assert!(matches!(queue.cancel(&id), Err(Error::AlreadyAccepted)));
     drop(queue);
     let mut queue = spool(&temp);
@@ -2351,7 +2409,9 @@ fn accepted_receipts_survive_restart_until_the_host_acknowledges_them() {
             .entry,
         entry
     );
+    assert_eq!(saved_chunks(&root, manifest), chunks);
     queue.acknowledge_accepted(&id).unwrap();
+    assert!(!root.exists());
     assert!(queue.entries().unwrap().is_empty());
     drop(queue);
     assert!(spool(&temp).entries().unwrap().is_empty());
@@ -2592,13 +2652,7 @@ fn saved_acceptance_recovers_the_pending_state_before_cancellation() {
         let fingerprint = recovered.accepted_source_fingerprint().unwrap();
         assert!(fingerprint.matches_source(manifest));
         assert!(matches!(queue.cancel(&id), Err(Error::AlreadyAccepted)));
-        for key in chunks.keys() {
-            assert!(
-                !root
-                    .join(format!("chunk-{}-{:05}.gz", key.stream_id, key.index))
-                    .exists()
-            );
-        }
+        assert_eq!(saved_chunks(&root, manifest), chunks);
         drop(queue);
 
         let mut queue = spool(&temp);
@@ -2608,6 +2662,7 @@ fn saved_acceptance_recovers_the_pending_state_before_cancellation() {
             Some(fingerprint)
         );
         queue.acknowledge_accepted(&id).unwrap();
+        assert!(!root.exists());
         assert!(queue.entries().unwrap().is_empty());
     }
 }
@@ -2715,13 +2770,277 @@ fn unsupported_saved_formats_preserve_the_record_and_every_chunk() {
         let record = serde_json::to_vec(&record).unwrap();
         fs::write(root.join("record.json"), &record).unwrap();
         drop(queue);
+        let mut queue = spool(&temp);
+        assert!(queue.entries().unwrap().is_empty());
         assert!(matches!(
-            Spool::open(&temp.path().join("spool"), Limits::default()),
+            queue.cancel(&entry.identity),
             Err(Error::UnsupportedFormat)
         ));
         assert_eq!(fs::read(root.join("record.json")).unwrap(), record);
         assert_eq!(saved_chunks(&root, manifest), chunks);
     }
+}
+
+#[test]
+fn damaged_records_and_unrecognized_markers_do_not_block_a_healthy_upload() {
+    let temp = temporary();
+    let root = temp.path().join("spool");
+    let limits = Limits {
+        queue_entries: 4,
+        ..Limits::default()
+    };
+    let mut queue = Spool::open(&root, limits.clone()).unwrap();
+    let source = candidate("main");
+    let mut transport = FakeTransport::default();
+    let healthy = identity("main", "healthy");
+    queue
+        .capture(healthy.clone(), &source, BTreeMap::new(), &mut transport)
+        .unwrap();
+    let mut retained = Vec::new();
+    for (id, name) in [
+        ("damaged", "damaged"),
+        ("unpublished", ".new-unpublished"),
+        ("deleting", ".delete-deleting"),
+    ] {
+        let entry = queue
+            .capture(
+                identity("main", id),
+                &source,
+                BTreeMap::new(),
+                &mut transport,
+            )
+            .unwrap();
+        let directory = root.join(name);
+        if id == name {
+            fs::write(directory.join("record.json"), b"broken record").unwrap();
+        } else {
+            fs::rename(root.join(id), &directory).unwrap();
+        }
+        let record = fs::read(directory.join("record.json")).unwrap();
+        let manifest = entry.manifest.unwrap();
+        let chunks = saved_chunks(&directory, &manifest);
+        retained.push((directory, record, manifest, chunks));
+    }
+    drop(queue);
+
+    let mut queue = Spool::open(&root, limits).unwrap();
+    let entries = queue.entries().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].identity, healthy);
+    for id in ["healthy", "damaged", "unpublished", "deleting"] {
+        assert!(!queue.is_absent(&identity("main", id)).unwrap());
+    }
+    assert!(matches!(
+        queue.capture(
+            identity("main", "new-id"),
+            &source,
+            BTreeMap::new(),
+            &mut transport
+        ),
+        Err(Error::SpoolCapacity)
+    ));
+    transport.accept_on_complete = true;
+    assert_eq!(
+        queue.resume(&healthy, &mut transport).unwrap().state,
+        CaptureState::Accepted
+    );
+    queue.acknowledge_accepted(&healthy).unwrap();
+    assert!(queue.is_absent(&healthy).unwrap());
+    for (directory, record, manifest, chunks) in retained {
+        assert!(
+            queue
+                .capture(
+                    manifest.identity.clone(),
+                    &source,
+                    BTreeMap::new(),
+                    &mut transport
+                )
+                .is_err()
+        );
+        assert_eq!(fs::read(directory.join("record.json")).unwrap(), record);
+        assert_eq!(saved_chunks(&directory, &manifest), chunks);
+    }
+    assert_eq!(transport.reserve_calls, 4);
+}
+
+#[test]
+fn a_replaced_lock_file_invalidates_the_inventory() {
+    let temp = temporary();
+    let queue = spool(&temp);
+    let root = temp.path().join("spool");
+    let lock = root.join("queue.lock");
+    fs::rename(&lock, root.join("previous-lock")).unwrap();
+    assert!(queue.entries().is_err());
+    fs::write(&lock, b"").unwrap();
+    fs::set_permissions(lock, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(matches!(queue.entries(), Err(Error::Busy)));
+}
+
+#[test]
+fn a_repaired_capture_retires_its_attempt_and_can_be_cancelled_without_reopening() {
+    use std::time::{Duration, SystemTime};
+
+    let temp = temporary();
+    let mut queue = spool(&temp);
+    let id = identity("main", "repair-without-reopen");
+    let deadline = SystemTime::now() + Duration::from_secs(3600);
+    let mut transport = FakeTransport {
+        attempt: Some(
+            UploadAttempt::new("00000000-0000-4000-8000-000000000010", deadline).unwrap(),
+        ),
+        ..FakeTransport::default()
+    };
+    queue
+        .capture(
+            id.clone(),
+            &candidate("main"),
+            BTreeMap::new(),
+            &mut transport,
+        )
+        .unwrap();
+    let uploaded = queue.resume_step(&id, &mut transport).unwrap();
+    assert!(uploaded.progress.confirmed_upload_bytes > 0);
+
+    let directory = temp.path().join("spool").join(&id.capture_id);
+    let unexpected = directory.join("unexpected");
+    fs::write(&unexpected, b"keep").unwrap();
+    fs::set_permissions(&unexpected, fs::Permissions::from_mode(0o600)).unwrap();
+    let record = directory.join("record.json");
+    let before = fs::read(&record).unwrap();
+    fs::write(&record, b"incomplete record").unwrap();
+    queue.retire_expired_attempts(deadline).unwrap();
+    assert!(queue.entries().unwrap().is_empty());
+    assert!(!queue.is_absent(&id).unwrap());
+
+    fs::write(&record, before).unwrap();
+    assert!(queue.entries().unwrap().is_empty());
+    assert!(queue.cancel(&id).is_err());
+    assert_eq!(fs::read(&unexpected).unwrap(), b"keep");
+
+    fs::remove_file(unexpected).unwrap();
+    let repaired = queue.entries().unwrap().remove(0);
+    assert_eq!(repaired.identity, id);
+    assert!(repaired.attempt_retired);
+    assert!(repaired.server_status.is_none());
+    assert_eq!(repaired.progress().unwrap().confirmed_upload_bytes, 0);
+    assert_eq!(repaired.manifest, uploaded.entry.manifest);
+    let saved: QueueEntry = serde_json::from_slice(&fs::read(record).unwrap()).unwrap();
+    assert_eq!(saved, repaired);
+    queue.cancel(&id).unwrap();
+    assert!(queue.is_absent(&id).unwrap());
+}
+
+#[test]
+fn a_damaged_accepted_layout_cannot_block_another_capture_or_prove_absence() {
+    let temp = temporary();
+    let mut queue = spool(&temp);
+    let first = identity("main", "damaged-after-acceptance");
+    let healthy = identity("main", "healthy-pending");
+    let source = candidate("main");
+    let mut transport = FakeTransport {
+        accept_on_complete: true,
+        ..FakeTransport::default()
+    };
+    queue
+        .capture(first.clone(), &source, BTreeMap::new(), &mut transport)
+        .unwrap();
+    queue.resume(&first, &mut transport).unwrap();
+    let mut transport = FakeTransport::default();
+    queue
+        .capture(healthy.clone(), &source, BTreeMap::new(), &mut transport)
+        .unwrap();
+    let directory = temp.path().join("spool").join(&first.capture_id);
+    fs::write(directory.join("unknown"), b"preserve this file").unwrap();
+    let accepted = fs::read(directory.join("record.json")).unwrap();
+    let entries = queue.entries().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].identity, healthy);
+    assert!(!queue.is_absent(&first).unwrap());
+    assert!(queue.acknowledge_accepted(&first).is_err());
+    assert_eq!(fs::read(directory.join("record.json")).unwrap(), accepted);
+    assert!(directory.join("chunk-transcript-00000.gz").exists());
+    assert!(
+        queue
+            .resume_step(&healthy, &mut transport)
+            .unwrap()
+            .uploaded_chunk
+            .is_some()
+    );
+}
+
+#[test]
+fn an_oversized_record_counts_toward_the_spool_byte_limit() {
+    let temp = temporary();
+    let root = temp.path().join("spool");
+    let limits = Limits {
+        spool_bytes: 5 * RECORD_BYTES,
+        ..Limits::default()
+    };
+    let mut queue = Spool::open(&root, limits.clone()).unwrap();
+    let source = candidate("main");
+    let mut transport = FakeTransport::default();
+    queue
+        .capture(
+            identity("main", "oversized"),
+            &source,
+            BTreeMap::new(),
+            &mut transport,
+        )
+        .unwrap();
+    drop(queue);
+    let path = root.join("oversized/record.json");
+    let size = 3 * RECORD_BYTES;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(size)
+        .unwrap();
+
+    let mut queue = Spool::open(&root, limits).unwrap();
+    assert!(queue.entries().unwrap().is_empty());
+    assert!(matches!(
+        queue.capture(
+            identity("main", "next-id"),
+            &source,
+            BTreeMap::new(),
+            &mut transport
+        ),
+        Err(Error::SpoolCapacity)
+    ));
+    assert_eq!(transport.reserve_calls, 1);
+    assert_eq!(fs::metadata(path).unwrap().len(), size);
+}
+
+#[test]
+fn restart_finishes_an_interrupted_acknowledgment_with_a_valid_receipt() {
+    let temp = temporary();
+    let mut queue = spool(&temp);
+    let id = identity("main", "interrupted-ack");
+    let mut transport = FakeTransport {
+        accept_on_complete: true,
+        ..FakeTransport::default()
+    };
+    queue
+        .capture(
+            id.clone(),
+            &candidate("main"),
+            BTreeMap::new(),
+            &mut transport,
+        )
+        .unwrap();
+    assert_eq!(
+        queue.resume(&id, &mut transport).unwrap().state,
+        CaptureState::Accepted
+    );
+    drop(queue);
+
+    let root = temp.path().join("spool");
+    let marker = root.join(".delete-interrupted-ack");
+    fs::rename(root.join(&id.capture_id), &marker).unwrap();
+    fs::remove_file(marker.join("chunk-transcript-00000.gz")).unwrap();
+    assert!(spool(&temp).entries().unwrap().is_empty());
+    assert!(!marker.exists());
 }
 
 #[test]
@@ -2781,11 +3100,37 @@ fn spool_rejects_non_utf8_names_without_releasing_pending_bytes() {
     let manifest = entry.manifest.unwrap();
     let before = saved_chunks(&root, &manifest);
     let invalid = std::ffi::OsString::from_vec(b"unexpected-\xff".to_vec());
-    fs::write(root.join(invalid), b"unexpected spool file").unwrap();
+    fs::write(root.join(&invalid), b"unexpected spool file").unwrap();
     drop(queue);
+    let mut queue = spool(&temp);
+    assert!(queue.entries().unwrap().is_empty());
+    let mut transport = FakeTransport::default();
     assert!(matches!(
-        Spool::open(&temp.path().join("spool"), Limits::default()),
-        Err(Error::CorruptSpool)
+        queue.capture(
+            identity("main", "new-id"),
+            &candidate("main"),
+            BTreeMap::new(),
+            &mut transport
+        ),
+        Err(Error::SpoolCapacity)
     ));
+    assert_eq!(transport.reserve_calls, 0);
     assert_eq!(saved_chunks(&root, &manifest), before);
+
+    fs::rename(root.join(&invalid), temp.path().join("spool").join(invalid)).unwrap();
+    drop(queue);
+    let mut queue = spool(&temp);
+    let entries = queue.entries().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].identity, manifest.identity);
+    assert!(matches!(
+        queue.capture(
+            identity("main", "new-id"),
+            &candidate("main"),
+            BTreeMap::new(),
+            &mut transport
+        ),
+        Err(Error::SpoolCapacity)
+    ));
+    assert_eq!(transport.reserve_calls, 0);
 }

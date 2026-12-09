@@ -46,17 +46,18 @@ The image downloads over HTTPS and must match its checksum. The minimal image
 has no CA certificates. Apt first installs the pinned CA package and its
 dependencies from `http://archive.ubuntu.com/ubuntu`, using signed Ubuntu metadata.
 The script then uses the Ubuntu Noble archive, updates, and security repositories
-over HTTPS to install curl, Python, and their dependencies. It keeps package
-authentication and TLS verification enabled, and both metadata updates fail on
-any download error. The script records the installed package versions in the
-job log. These packages are CI test tools.
+over HTTPS to install curl, Node.js from `universe`, and their dependencies.
+It keeps package authentication and TLS verification enabled. Both metadata
+updates fail on any download error. The script records the installed package
+versions in the job log. These packages are CI test tools.
 
 The script creates a new `antiburn` user and HOME inside that distro. It restarts
 only that distro, then checks its default user without a user override. Commands
 use `wsl.exe --exec` so a Linux shell cannot expand curl arguments. The test
-starts one Python loopback HTTP service as that user. The service creates a
-random password in a mode-0600 registration under that HOME and removes it at
-shutdown. Neither the test nor its output records the password or headers.
+starts one synthetic Node.js HTTP service on loopback as that user. The service
+creates a random password in a mode-0600 registration under that HOME and
+removes it at shutdown. Neither the test nor its output records the password or
+headers.
 The Linux service exits after at most 120 seconds even if the test host stops.
 No real user registration, transcript, database, or service is used.
 
@@ -82,7 +83,7 @@ elapsed bridge time. These are test measurements, not a general performance
 promise.
 
 Provisioning downloads a `30,028,293`-byte Ubuntu base archive, the CA bootstrap,
-and the curl/Python packages and their dependencies. It uses runner disk for
+and the curl and Node.js packages and their dependencies. It uses runner disk for
 the extracted distro, package cache, and Rust build outputs. WSL 2 also starts
 its Linux VM.
 This is more work than the normal synthetic unit suite. Setup has a ten-minute

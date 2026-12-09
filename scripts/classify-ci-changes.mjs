@@ -180,6 +180,7 @@ export const CROSS_WORKSPACE_INPUTS = {
   "fixtures/cloud/opencode/current.sql": ["cloud-capture", "shell"],
   "fixtures/cloud/opencode/earlier.sql": ["cloud-capture"],
   "fixtures/cloud/six-routes/": ["cloud-capture", "shell"],
+  "fixtures/cloud/six-routes/opencode/opencode.sql": ["cloud-capture"],
   "plugins/antiburn-live/hooks/catalog.ts": ["engine"],
 };
 

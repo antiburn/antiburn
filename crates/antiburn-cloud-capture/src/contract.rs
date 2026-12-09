@@ -7,6 +7,7 @@ use crate::MetadataSections;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io::Read;
+use std::time::SystemTime;
 
 /// Supported manifest and metadata version, not a native agent runtime version.
 pub const CAPTURE_VERSION: u32 = 1;
@@ -20,6 +21,8 @@ pub const METADATA_BYTES: u64 = 64 * 1024;
 pub const RECORD_BYTES: u64 = 512 * 1024;
 /// Maximum queue entries, including unacknowledged accepted receipts.
 pub const MAX_QUEUE_ENTRIES: usize = 512;
+/// Largest expanded capture supported by the version 1 protocol, including metadata.
+pub const MAX_EXPANDED_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Prefix for local file generation keys. These keys never enter the wire format.
 pub const FILE_GENERATION_PREFIX: &str = "file-generation-v1:";
@@ -77,10 +80,9 @@ fn deserialize_version<'de, D: serde::Deserializer<'de>>(
 ///
 /// Discovery bounds apply to one root, not all roots selected by the host.
 /// `source_bytes` and `capture_bytes` limit expanded input. `spool_bytes` bounds
-/// compressed files plus two reserved record slots per entry. Keep limits large
-/// enough for existing entries until they are released; lowering them can prevent
-/// the spool from opening. The host must also bound source roots, selections, and
-/// workers. Invalid bounds return [`Error::Limit`] when opening or discovering.
+/// compressed files plus two reserved record slots per entry. Lower byte limits
+/// do not invalidate a frozen manifest. The host must also bound source roots,
+/// selections, and workers. Invalid bounds return [`Error::Limit`].
 #[derive(Clone, Debug)]
 pub struct Limits {
     /// Maximum directory-tree or SQLite schema entries inspected per source.
@@ -103,7 +105,7 @@ impl Default for Limits {
             discovery_entries: 4096,
             discovery_sessions: 512,
             source_bytes: 512 * 1024 * 1024,
-            capture_bytes: 1024 * 1024 * 1024,
+            capture_bytes: MAX_EXPANDED_BYTES,
             spool_bytes: 2 * 1024 * 1024 * 1024,
             queue_entries: MAX_QUEUE_ENTRIES,
         }
@@ -117,9 +119,9 @@ impl Limits {
             || self.discovery_sessions == 0
             || self.discovery_sessions > MAX_QUEUE_ENTRIES
             || self.source_bytes == 0
-            || self.source_bytes > 1024 * 1024 * 1024
+            || self.source_bytes > MAX_EXPANDED_BYTES
             || self.capture_bytes == 0
-            || self.capture_bytes > 1024 * 1024 * 1024
+            || self.capture_bytes > MAX_EXPANDED_BYTES
             || self.spool_bytes == 0
             || self.spool_bytes > 16 * 1024 * 1024 * 1024
             || self.queue_entries == 0
@@ -170,6 +172,83 @@ pub(crate) fn safe_id(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+/// The complete, non-secret body of a Desktop reservation. Keep it with the
+/// capture before the first request. A replay sends these same fields, including
+/// the original expanded bound and the explicit null membership for Personal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReservationRequest {
+    /// Fixed account, workspace, source, and capture.
+    pub identity: CaptureIdentity,
+    /// Maximum expanded capture size, including metadata.
+    pub maximum_expanded_bytes: u64,
+    /// Provider that owns the selected session.
+    pub agent: String,
+    /// Provider format that Desktop will capture.
+    pub source_format: String,
+    /// Provider's session identity at selection.
+    pub native_session_id: String,
+    /// Saved Team membership generation, or `None` for Personal.
+    pub membership_generation: Option<String>,
+}
+
+impl ReservationRequest {
+    pub(crate) fn valid_for(&self, identity: &CaptureIdentity) -> bool {
+        let valid_native_id = match (self.agent.as_str(), self.source_format.as_str()) {
+            #[cfg(unix)]
+            ("opencode", "OpenCodeSqliteV2") => {
+                crate::opencode::validate_id(&self.native_session_id).is_ok()
+            }
+            _ => safe_id(&self.native_session_id),
+        };
+        &self.identity == identity
+            && (METADATA_BYTES..=MAX_EXPANDED_BYTES).contains(&self.maximum_expanded_bytes)
+            && safe_id(&self.agent)
+            && safe_id(&self.source_format)
+            && valid_native_id
+            && self.membership_generation.as_ref().is_none_or(|value| {
+                !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
+            })
+    }
+}
+
+/// A Cloud transfer attempt and its fixed UTC deadline. The capture and plan
+/// survive a replacement attempt. A deadline is never an acceptance receipt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadAttempt {
+    /// Cloud's canonical UUID for the attempt.
+    pub id: String,
+    /// The instant Cloud set when it created this attempt.
+    pub expires_at: SystemTime,
+}
+
+impl UploadAttempt {
+    /// Validate the UUID and preserve the full precision of the service deadline.
+    pub fn new(id: &str, expires_at: SystemTime) -> Result<Self> {
+        if id.len() != 36
+            || !id.bytes().enumerate().all(|(index, byte)| {
+                if matches!(index, 8 | 13 | 18 | 23) {
+                    byte == b'-'
+                } else {
+                    byte.is_ascii_hexdigit()
+                }
+            })
+            || expires_at < SystemTime::UNIX_EPOCH
+        {
+            return Err(Error::InvalidServerStatus);
+        }
+        Ok(Self {
+            id: id.to_ascii_lowercase(),
+            expires_at,
+        })
+    }
+
+    /// Check the order of two attempts after the service proves their binding.
+    /// A replacement has a different ID and a later fixed deadline.
+    pub fn is_newer_than(&self, saved: &Self) -> bool {
+        self.id != saved.id && self.expires_at > saved.expires_at
+    }
 }
 
 /// A directly proved source edge, not a claim of shared ownership or access.
@@ -440,7 +519,7 @@ impl AcceptedSourceFingerprint {
     }
 }
 
-/// Durable queue states. Only acceptance or explicit cancellation releases bytes.
+/// Durable queue states. Accepted bytes stay until the host acknowledges them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CaptureState {
@@ -450,7 +529,7 @@ pub enum CaptureState {
     Queued,
     /// Completion intent is saved. Submission may need its same idempotent retry.
     AwaitingIntegrity,
-    /// Integrity is accepted. Keep the receipt until the host acknowledges it.
+    /// Keep the receipt and retry bytes until the host commits its terminal state.
     Accepted,
     /// Explicit cancellation is saved. Startup can finish local deletion.
     Cancelled,
@@ -469,6 +548,16 @@ pub struct QueueEntry {
     pub state: CaptureState,
     /// Fixed server reservation, absent before reservation succeeds.
     pub reservation_id: Option<String>,
+    /// Exact reservation inputs. Older entries and transports can lack this proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation_request: Option<ReservationRequest>,
+    /// Last validated attempt. A server without attempt headers supplies none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_attempt: Option<UploadAttempt>,
+    /// This attempt no longer occupies a transfer slot. Keep its finalization
+    /// intent so a lost reply can be reconciled before any replacement transfer.
+    #[serde(default)]
+    pub attempt_retired: bool,
     /// Frozen descriptors, present only after all stream bytes are saved.
     pub manifest: Option<CaptureManifest>,
     /// First validated negotiation, kept unchanged through all later turns.
@@ -480,6 +569,18 @@ pub struct QueueEntry {
 }
 
 impl QueueEntry {
+    /// An empty preparation with the exact request can reconcile an unknown
+    /// reserve reply. The spool rechecks the directory before it sends anything.
+    pub fn can_replay_reservation(&self) -> bool {
+        self.state == CaptureState::Preparing
+            && self.reservation_request.is_some()
+            && self.reservation_id.is_none()
+            && self.manifest.is_none()
+            && self.upload_plan.is_none()
+            && self.server_status.is_none()
+            && !self.completion_submitted
+    }
+
     /// Return the bound comparison key only for an integrity-accepted snapshot.
     ///
     /// Persist it with the terminal request before removing the retained receipt
@@ -513,7 +614,7 @@ pub struct ChunkKey {
     pub index: u32,
 }
 
-/// The frozen transfer decision. Reused chunks still remain local until acceptance.
+/// The frozen transfer decision. A reuse decision never releases local bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChunkDisposition {
@@ -595,8 +696,8 @@ pub struct ServerStatus {
     /// Verification covers compressed and expanded chunk lengths and digests,
     /// stream lengths and digests, and manifest and metadata bindings, including
     /// reused chunks. Stored-part receipts or optional storage checksum metadata
-    /// cannot replace these checks. Only this acceptance permits automatic release
-    /// of local retry bytes.
+    /// cannot replace these checks. The host commits this acceptance and transfer
+    /// progress before it releases local retry bytes.
     pub integrity_accepted: bool,
 }
 
@@ -630,6 +731,16 @@ pub struct ResumeStep {
     pub progress: TransferProgress,
     /// The one body sent and confirmed this turn, absent for polling/completion.
     pub uploaded_chunk: Option<ChunkKey>,
+}
+
+/// Why the host wants to repeat a saved finalization. A conflict probe for a
+/// service without attempt headers does not repeat the earlier lease renewal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FinalizationReplay {
+    /// Status still reports pending integrity.
+    Pending,
+    /// Status or an earlier replay reported a conflict.
+    AfterConflict,
 }
 
 /// Closed transport failures safe to expose without raw service diagnostics.
@@ -680,6 +791,55 @@ pub trait Transport {
         Ok(())
     }
 
+    /// Build the complete reservation without I/O. Desktop supplies the exact
+    /// request for durable replay. Older transports use `reserve` directly and
+    /// cannot automatically replay an unknown reply.
+    fn reservation_request(
+        &self,
+        _identity: &CaptureIdentity,
+        _maximum_expanded_bytes: u64,
+    ) -> std::result::Result<Option<ReservationRequest>, TransportError> {
+        Ok(None)
+    }
+
+    /// Send the saved reservation under current account and destination authority.
+    /// A transport that supplies a request must use its saved source and membership
+    /// fields without consulting a live source or current folder default.
+    fn reserve_saved(
+        &mut self,
+        _request: &ReservationRequest,
+    ) -> std::result::Result<String, TransportError> {
+        Err(TransportError::Rejected)
+    }
+
+    /// Return the last new attempt metadata received during the call, including
+    /// a successful renewal followed by a lost reply. Never return a signed URL.
+    fn take_upload_attempt(&mut self) -> Option<UploadAttempt> {
+        None
+    }
+
+    /// Start reconciliation for this saved capture. If finalization could have
+    /// been sent, resolve its status before renewing transfer work.
+    fn set_recovery_context(
+        &mut self,
+        _attempt: Option<&UploadAttempt>,
+        _finalization_intent: bool,
+    ) {
+    }
+
+    /// Renew an unfinished transfer under the same reservation and frozen plan.
+    /// The service can renew idle expiry without changing the attempt or fixed
+    /// deadline. Return any attempt metadata through `take_upload_attempt`.
+    /// A refusal preserves all saved data.
+    fn renew_transfer(
+        &mut self,
+        _reservation_id: &str,
+        _manifest: &CaptureManifest,
+        _plan: Option<&UploadPlan>,
+    ) -> std::result::Result<(), TransportError> {
+        Err(TransportError::Conflict)
+    }
+
     /// Reserve the fixed identity before full desktop capture reads source content.
     ///
     /// A separate, authorized local project-evidence scan can read bounded native
@@ -689,13 +849,10 @@ pub trait Transport {
     /// `maximum_expanded_bytes` includes conservative generated-metadata space.
     /// Use the capture ID for reservation idempotency. Return a reservation ID
     /// with 1 through 128 ASCII letters, digits, hyphens, or underscores.
-    /// Failure leaves a `Preparing` entry. Only a proved [`TransportError::Backpressure`]
-    /// refusal can use [`crate::Spool::retry_reservation`] under the same capture ID.
-    /// The host must recheck current authorization and unchanged source observation,
-    /// then durably clear its saved capacity proof before reservation I/O.
-    /// The spool requires a present empty entry with no reservation or partial files.
-    /// Missing or quarantined entries cannot retry. Unknown delivery and other
-    /// failures cannot automatically read a later source generation.
+    /// Failure leaves a `Preparing` entry. An exact saved request permits a
+    /// reservation replay after an unknown reply. Without that request, only a
+    /// proved capacity refusal permits a retry. Neither permits reading a later
+    /// source generation. See [`crate::Spool::retry_reservation`].
     fn reserve(
         &mut self,
         identity: &CaptureIdentity,
@@ -714,6 +871,19 @@ pub trait Transport {
         manifest: &CaptureManifest,
     ) -> std::result::Result<UploadPlan, TransportError>;
 
+    /// Register a saved manifest while the spool still owns its lock.
+    /// An adapter that makes more than one request must call `check_spool`
+    /// before each dispatch, including renewal and retry. Stop on its first error.
+    fn negotiate_with_spool_check(
+        &mut self,
+        reservation_id: &str,
+        manifest: &CaptureManifest,
+        check_spool: &dyn Fn() -> Result<()>,
+    ) -> Result<UploadPlan> {
+        check_spool()?;
+        Ok(self.negotiate(reservation_id, manifest)?)
+    }
+
     /// Read service-confirmed stored transfers and acceptance for the frozen request.
     ///
     /// Do not infer confirmation from bytes sent or a successful upload response.
@@ -731,6 +901,38 @@ pub trait Transport {
         manifest: &CaptureManifest,
         plan: &UploadPlan,
     ) -> std::result::Result<ServerStatus, TransportError>;
+
+    /// Read status for the spool. Save an independently confirmed replacement
+    /// before requesting its status. Stop on a save error. Report the status
+    /// response's own attempt through `take_upload_attempt`. A saved attempt
+    /// must match exactly, even after acceptance. A capture that has never
+    /// learned an attempt can use status without one.
+    /// Transports that make a single status request can use the default.
+    /// Use `status_with_spool_check` to check ownership within retries.
+    fn status_with_checkpoint(
+        &mut self,
+        reservation_id: &str,
+        manifest: &CaptureManifest,
+        plan: &UploadPlan,
+        _save_attempt: &mut dyn FnMut(UploadAttempt) -> Result<()>,
+    ) -> Result<ServerStatus> {
+        Ok(self.status(reservation_id, manifest, plan)?)
+    }
+
+    /// Reconcile saved status and checkpoint any confirmed replacement attempt.
+    /// Call `check_spool` before each dispatch, including renewal, plan readback,
+    /// and follow-up status. Stop on a spool check or checkpoint error.
+    fn status_with_spool_check(
+        &mut self,
+        reservation_id: &str,
+        manifest: &CaptureManifest,
+        plan: &UploadPlan,
+        check_spool: &dyn Fn() -> Result<()>,
+        save_attempt: &mut dyn FnMut(UploadAttempt) -> Result<()>,
+    ) -> Result<ServerStatus> {
+        check_spool()?;
+        self.status_with_checkpoint(reservation_id, manifest, plan, save_attempt)
+    }
 
     /// Send this exact saved gzip body for the supplied stream-local chunk key.
     ///
@@ -752,10 +954,27 @@ pub trait Transport {
         body: &mut dyn Read,
     ) -> std::result::Result<(), TransportError>;
 
+    /// Upload a saved part while the spool still owns its lock.
+    /// Call `check_spool` before each dispatch, including a part grant, renewal,
+    /// retry, or body upload. Stop on its first error.
+    fn upload_part_with_spool_check(
+        &mut self,
+        reservation_id: &str,
+        manifest: &CaptureManifest,
+        plan: &UploadPlan,
+        (key, chunk): (&ChunkKey, &Chunk),
+        body: &mut dyn Read,
+        check_spool: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        check_spool()?;
+        Ok(self.upload_part(reservation_id, manifest, plan, key, chunk, body)?)
+    }
+
     /// Submit completion only after all required uploads have confirmed receipts.
     ///
     /// The spool saves intent first. A failed or lost response may repeat this
     /// request with the same capture ID, manifest, and plan; make it idempotent.
+    /// Return a conflict before renewing so the spool can check for a new attempt.
     /// After `Ok(())`, the spool polls status instead of submitting again.
     /// Submission, including HTTP 202, is not integrity acceptance.
     fn complete(
@@ -764,15 +983,26 @@ pub trait Transport {
         manifest: &CaptureManifest,
         plan: &UploadPlan,
     ) -> std::result::Result<(), TransportError>;
+
+    /// Probe the exact saved finalization after a conflict. The spool owns lease
+    /// renewal after this probe. A successful replay does not prove acceptance.
+    fn replay_finalization(
+        &mut self,
+        reservation_id: &str,
+        manifest: &CaptureManifest,
+        plan: &UploadPlan,
+    ) -> std::result::Result<(), TransportError> {
+        self.complete(reservation_id, manifest, plan)
+    }
 }
 
 /// Capture failures without native content, paths, or raw provider diagnostics.
 ///
 /// Errors do not cancel entries or authorize recapture. Inspect the saved state:
-/// `Preparing` requires explicit cancellation unless a proved capacity refusal
-/// meets [`crate::Spool::retry_reservation`]'s empty-entry and host proof rules.
+/// `Preparing` needs an exact saved request, a proved capacity refusal, or
+/// explicit cancellation. See [`crate::Spool::retry_reservation`].
 /// A queued retry keeps its identity, metadata, plan, and saved bodies. Corruption
-/// can block the whole spool and needs operator recovery rather than deletion.
+/// isolates a damaged entry and never authorizes deletion.
 #[derive(Debug)]
 pub enum Error {
     /// Filesystem error kind without the original path or error message.
@@ -793,8 +1023,8 @@ pub enum Error {
     InvalidMetadata,
     /// A pinned file generation or admitted database binding changed.
     SourceChanged,
-    /// The expected generation did not match the pin. No new entry or
-    /// reservation was created. An existing capacity-retry entry remains intact.
+    /// The expected generation did not match the pin before this reservation
+    /// call. An earlier request may still have reached Cloud.
     FileGenerationChanged,
     /// A configured byte, count, size, or execution bound was reached.
     Limit,
@@ -806,7 +1036,7 @@ pub enum Error {
     CorruptSpool,
     /// Another spool executor or a SQLite lock prevents current work.
     Busy,
-    /// A preparing capture cannot resume native reads under the same ID.
+    /// The saved state does not permit this capture or replay operation.
     InterruptedCapture,
     /// A caller supplied different frozen request bindings.
     IdentityMismatch,

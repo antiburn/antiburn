@@ -239,7 +239,7 @@ test("Cloud keyboard navigation and reduced-motion completion remain usable at l
   await openCloud(page, "complete", "dark", 125)
   await expect(page.getByRole("button", { name: "Done", exact: true })).toBeInViewport()
   await expect(page.getByText("Cloud sync not started", { exact: true })).toBeVisible()
-  await expect(page.getByText("Setting up local tools", { exact: true })).toBeVisible()
+  await expect(page.getByText("Ready to continue", { exact: true })).toBeVisible()
   await expect(page.locator(".cloud-ready-questions li")).toHaveCount(2)
   await expect(page.locator(".cloud-ready-questions li").first()).toHaveCSS(
     "animation-name",
@@ -300,11 +300,10 @@ test("Cloud Dev walkthrough signs in and syncs simulated folders", async ({ page
   await page.getByRole("button", { name: "Start syncing", exact: true }).click()
   await expect(page.getByRole("heading", { name: "Syncing your sessions" })).toBeVisible()
   await expect(page.getByText("Syncing to Personal", { exact: true })).toBeVisible()
-  await expect(page.getByText("Local tools ready", { exact: true })).toBeVisible()
-  await expect(page.getByText("CLI installed", { exact: true })).toBeVisible()
-  await expect(page.getByText("Skill installed", { exact: true })).toBeVisible()
+  await expect(page.getByText("CLI installed", { exact: true })).toBeInViewport({ ratio: 1 })
+  await expect(page.getByText("Skill installed", { exact: true })).toBeInViewport({ ratio: 1 })
   await expect(page.locator(".cloud-sync-dot.is-syncing")).toHaveCount(0)
-  await expect(page.locator(".cloud-agent-tick")).toHaveCount(1)
+  await expect(page.locator("svg.lucide-check.cloud-agent-tick")).toBeInViewport({ ratio: 1 })
   await page.getByRole("button", { name: "Done", exact: true }).click()
   await expect(page.locator("body")).toHaveAttribute("data-completed", "true")
 })
@@ -323,7 +322,8 @@ test("prototype completion indicators pulse only for active sync", async ({ page
     await page.emulateMedia({ reducedMotion: "reduce" })
     await expect(dot).toHaveCSS("animation-name", "none")
     await openCloud(page, "dev-complete-pending", theme)
-    await expect(page.locator(".cloud-agent-tick")).toHaveCount(0)
+    await expect(page.getByText("Ready to continue", { exact: true })).toBeInViewport()
+    await expect(page.locator("svg.lucide-check.cloud-agent-tick")).toBeInViewport()
     await expect(page.locator(".cloud-sync-dot.is-syncing")).toHaveCount(0)
   }
 })
@@ -669,8 +669,14 @@ test("background and full sync use the same footer and cannot overlap from Setti
   )
   const footer = page.locator("footer")
   const progress = footer.getByRole("status")
+  const announcement = footer.locator('[aria-live="polite"]')
+  const workspace = page.getByRole("region", { name: "Personal upload progress" })
   const action = footer.getByRole("button", { name: /^(Sync now|Syncing)$/ })
   await expect(progress).toHaveText("Syncing 2 of 5 sessions found (12 MB transferred)")
+  await expect(progress).toHaveAttribute("aria-live", "off")
+  await expect(announcement).toHaveText("Syncing sessions")
+  await expect(workspace).toContainText("2 sessions accepted")
+  await expect(workspace).not.toHaveAttribute("aria-live")
   await expect(page.getByText("5 sessions found", { exact: true })).toBeVisible()
   await expect(action).toHaveText("Syncing")
   await expect(action).toBeDisabled()
@@ -678,6 +684,16 @@ test("background and full sync use the same footer and cannot overlap from Setti
   await expect(page.locator("body")).not.toHaveAttribute("data-sync-calls")
   await capture(page, "background-sync", "cloud-sync-coordination")
 
+  await page.evaluate(() =>
+    window.dispatchEvent(
+      new CustomEvent("cloud-fixture:fail-transfer", { detail: "upload_unavailable" }),
+    ),
+  )
+  await expect(progress).toHaveText("Uploads unavailable")
+  await expect(announcement).toHaveText("Uploads unavailable")
+  await expect(workspace).toHaveCount(0)
+  await expect(page.getByText("5 sessions found", { exact: true })).toBeVisible()
+  await expect(action).toBeDisabled()
   await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:finish-transfer")))
   await expect(action).toBeEnabled()
   await expect(action).toHaveText("Sync now")
@@ -822,6 +838,7 @@ for (const theme of ["light", "dark"] as const) {
       const settings = page.getByRole("main", { name: "Cloud Settings preview" })
       const footer = settings.locator("footer")
       const status = footer.getByRole("status")
+      const announcement = footer.locator('[aria-live="polite"]')
       const sync = footer.getByRole("button", { name: /^(Sync now|Syncing)$/ })
       await expect(sync).toHaveText("Sync now")
       await expect(sync).toBeEnabled()
@@ -861,10 +878,12 @@ for (const theme of ["light", "dark"] as const) {
         await capture(page, `${theme}-${width}-${phase}`, "cloud-sync-status")
       }
       await busy("Syncing 1 of 5 sessions found (12 MB transferred)", "checking-folders")
+      await expect(announcement).toHaveText("Checking folders")
       await sync.dispatchEvent("click")
       await expect(page.locator("body")).toHaveAttribute("data-sync-calls", "1")
       await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:finish-sync")))
       await busy("Syncing 1 of 5 sessions (12 MB transferred)", "upload")
+      await expect(announcement).toHaveText("Syncing sessions")
       await page.evaluate(() =>
         window.dispatchEvent(new Event("cloud-fixture:recover-transfer")),
       )
@@ -873,6 +892,7 @@ for (const theme of ["light", "dark"] as const) {
         window.dispatchEvent(new Event("cloud-fixture:update-transfer")),
       )
       await busy("Syncing 2 of 5 sessions (17 MB transferred)", "next-upload")
+      await expect(announcement).toHaveText("Syncing sessions")
       await expect(status).not.toContainText("2 MB of 5 MB")
       await page.evaluate(() =>
         window.dispatchEvent(new Event("cloud-fixture:finish-transfer")),
@@ -880,6 +900,7 @@ for (const theme of ["light", "dark"] as const) {
       await expect(status).toHaveText(
         "Last full scan • 5 of 5 sessions uploaded • 85 MB of 85 MB transferred",
       )
+      await expect(announcement).toHaveText("Folder sync is idle")
       await expect(sync).toHaveText("Sync now")
       await expect(sync).toBeEnabled()
       await expect(sync).not.toBeFocused()
@@ -893,6 +914,7 @@ for (const theme of ["light", "dark"] as const) {
         "Cloud is offline. Saved uploads are kept.",
       )
       await expect(status).toHaveText("Cloud offline")
+      await expect(announcement).toHaveText("Cloud offline")
       await expect(status).not.toContainText("sessions")
       await expect(status).not.toContainText("uploaded")
       await footer.scrollIntoViewIfNeeded()
@@ -1246,10 +1268,11 @@ for (const zoom of [1, 2]) {
     await expect(sync).toBeDisabled()
     await expect(sync).not.toBeFocused()
     const status = footer.getByRole("status")
-    await expect(status).toHaveText("Syncing 2 of 436 sessions found")
-    const text = status.getByText("Syncing 2 of 436 sessions found")
+    const message = "Syncing 2 of 436 sessions found (0 B transferred)"
+    await expect(status).toHaveText(message)
+    const text = status.getByText(message)
     await expect(text).toHaveCSS("white-space", "normal")
-    await expect(text).toHaveAttribute("title", "Syncing 2 of 436 sessions found")
+    await expect(text).toHaveAttribute("title", message)
     expect(await status.evaluate((line) => line.scrollWidth <= line.clientWidth)).toBe(true)
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(672)
   })
@@ -1480,40 +1503,62 @@ for (const theme of ["light", "dark"] as const) {
   }) => {
     await openCloud(page, "tools-live", theme)
     await page.setViewportSize({ width: 640, height: 620 })
-    for (const [phase, title] of [
-      ["pending", "Setting up local tools"],
-      ["ready", "Local tools ready"],
-      ["failed", "Local tools setup failed"],
+    const tick = page.locator("svg.lucide-check.cloud-agent-tick")
+    const green = await page.evaluate(() => {
+      const sample = document.createElement("span")
+      sample.style.color = "var(--color-system-green)"
+      document.body.append(sample)
+      const color = getComputedStyle(sample).color
+      sample.remove()
+      return color
+    })
+    const done = page.getByRole("button", { name: "Done", exact: true })
+    const settings = page.getByRole("button", { name: "Open CLI settings", exact: true })
+    for (const [outcome, title, detail] of [
+      ["pending", "Ready to continue", "You can check the CLI later in Settings."],
+      ["installed", "CLI installed", "Antiburn manages updates."],
+      ["ready", "CLI installed", "Skill installed"],
+      ["failed", "CLI needs repair", "Open CLI settings and choose Repair."],
+      [
+        "test-failed",
+        "CLI installed",
+        "CLI test failed. Open CLI settings, expand Technical details, then choose Repair.",
+      ],
     ] as const) {
-      await page.evaluate((phase) => {
-        window.dispatchEvent(new Event(`fixture:local-tools-${phase}`))
-      }, phase)
+      await page.evaluate((outcome) => {
+        window.dispatchEvent(new Event(`fixture:local-tools-${outcome}`))
+      }, outcome)
       await expect(page.getByText(title, { exact: true })).toBeInViewport({ ratio: 1 })
-      await expect(page.getByRole("button", { name: "Done", exact: true })).toBeInViewport({
-        ratio: 1,
-      })
+      await expect(page.getByText(detail, { exact: true })).toBeInViewport({ ratio: 1 })
+      await expect(done).toBeInViewport({ ratio: 1 })
+      await expect(done).toBeEnabled()
       await expect(page.getByRole("button", { name: "Refresh folders" })).toHaveCount(0)
       await expect(page.getByText("Local integration is active", { exact: true })).toHaveCount(
         0,
       )
       await expect(page.getByText("Local agent ready", { exact: true })).toHaveCount(0)
-      if (phase === "ready") {
-        for (const status of [
-          "CLI installed",
-          "Skill installed",
-          "Terminal command ready: antiburn-dev",
-        ]) {
-          await expect(page.getByText(status, { exact: true })).toBeInViewport({ ratio: 1 })
-        }
-      }
-      if (phase === "failed")
+      if (outcome === "failed") {
+        await expect(tick).toHaveCount(0)
         await expect(
-          page.getByText("CLI installed but could not start. Try Repair in Settings → CLI.", {
-            exact: true,
-          }),
-        ).toBeInViewport({ ratio: 1 })
-      await capture(page, `${theme}-local-tools-${phase}`)
+          page.locator(".cloud-outcomes svg.lucide-circle-alert.text-system-red-text"),
+        ).toBeInViewport()
+      } else {
+        await expect(tick).toBeInViewport({ ratio: 1 })
+        await expect(tick).toHaveCSS("color", green)
+      }
+      if (outcome === "failed" || outcome === "test-failed")
+        await expect(settings).toBeInViewport({ ratio: 1 })
+      await capture(page, `${theme}-local-tools-${outcome}`)
     }
+    await page.keyboard.press("Tab")
+    await expect(settings).toBeFocused()
+    await expect(page.locator("body")).not.toHaveAttribute("data-opened-settings-pane", "cli")
+    await page.keyboard.press("Enter")
+    await expect(page.locator("body")).toHaveAttribute("data-opened-settings-pane", "cli")
+    await page.keyboard.press("Tab")
+    await expect(done).toBeFocused()
+    await page.keyboard.press("Enter")
+    await expect(page.locator("body")).toHaveAttribute("data-completed", "true")
   })
 
   test(`incomplete empty discovery stays neutral with pinned actions in ${theme}`, async ({
@@ -1609,7 +1654,7 @@ for (const theme of ["light", "dark"] as const) {
     await expect(sync).not.toBeFocused()
     await expect(sync).toHaveAttribute("aria-busy", "true")
     await expect(sync.locator('span[aria-hidden="true"] svg')).toBeVisible()
-    await expect(status).toHaveText("Syncing 2 of 436 sessions found")
+    await expect(status).toHaveText("Syncing 2 of 436 sessions found (0 B transferred)")
     await expectWarningAboveFooter(failure, footer)
     await expect(retry).toBeEnabled()
     const busyBounds = await sync.boundingBox()
@@ -1620,7 +1665,7 @@ for (const theme of ["light", "dark"] as const) {
     await expect(page.getByText(/uploaded ·|Transferred/)).toHaveCount(0)
     await capture(page, `cloud-account-${theme}-blocked`, "cloud-sync-status")
     await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:finish-sync")))
-    await expect(status).toHaveText("Syncing 3 of 8 sessions")
+    await expect(status).toHaveText("Syncing 3 of 8 sessions (0 B transferred)")
     await expect(sync).toHaveText("Syncing")
     await expect(sync).toBeDisabled()
     await page.evaluate(() => window.dispatchEvent(new Event("cloud-fixture:update-transfer")))

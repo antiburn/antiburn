@@ -1,15 +1,22 @@
 //! Own the private spool used by ongoing Desktop capture.
 
 use super::Folder;
-use crate::store::cloud_capture::SourceSelection;
+use crate::store::{
+    Store,
+    cloud_capture::{SourceSelection, sync::progress::Scan},
+};
 use antiburn_cloud_capture::{Limits, Spool};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 /// Serialize access to the process-owned spool. Logout does not remove saved state.
 pub struct Host {
     directory: PathBuf,
     spool: Option<Spool>,
     limits: Limits,
+    prepared_receipt_replay: bool,
 }
 
 impl Host {
@@ -19,10 +26,23 @@ impl Host {
             directory: directory.join("cloud-capture-v1"),
             spool: None,
             limits: Limits::default(),
+            prepared_receipt_replay: false,
         }
     }
 
-    /// Open one process-owned spool only inside admitted blocking work.
+    /// Personal and Team runners share the spool. Mark unsettled scans once,
+    /// before any runner can apply a retained receipt.
+    pub(super) fn prepare_receipt_replay(&mut self, store: &Store) -> Result<(), String> {
+        if !self.prepared_receipt_replay {
+            Scan::invalidate_unsettled_scans(store)
+                .map_err(|_| "Could not resume saved upload discovery.")?;
+            self.prepared_receipt_replay = true;
+        }
+        Ok(())
+    }
+
+    /// Check transfer deadlines before each blocking turn, including turns
+    /// without account or upload permission. This never contacts Cloud.
     pub(super) fn spool(&mut self) -> Result<&mut Spool, String> {
         if self.spool.is_none() {
             self.spool = Some(
@@ -30,9 +50,14 @@ impl Host {
                     .map_err(|_| "Desktop capture storage is unavailable. Saved bytes are kept.")?,
             );
         }
-        self.spool
+        let spool = self
+            .spool
             .as_mut()
-            .ok_or_else(|| "Desktop capture storage is unavailable.".into())
+            .ok_or("Desktop capture storage is unavailable.")?;
+        spool
+            .retire_expired_attempts(SystemTime::now())
+            .map_err(|_| "Could not save expired upload attempts. Saved bytes are kept.")?;
+        Ok(spool)
     }
 
     /// Close storage so the next open can finish an interrupted deletion.

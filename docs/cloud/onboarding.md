@@ -58,6 +58,10 @@ Choose **Start syncing** to approve the selected folders. If Desktop cannot
 confirm a workspace's folders, review the remaining choices and try again.
 Desktop does not resubmit folders it has confirmed.
 
+You can select **Done** while Desktop checks the CLI. A green **Ready to
+continue** means you can finish without waiting. If the CLI needs repair,
+open **Settings > CLI** and select **Repair**. Your folders can still sync.
+
 In **Settings > Sessions**, a discovered Cloud folder can show a local scan
 switch next to its sync control. Local-only folders and added search locations
 appear in **Session folders**. Changing local scanning leaves saved upload

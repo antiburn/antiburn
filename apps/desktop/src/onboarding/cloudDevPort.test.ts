@@ -22,6 +22,14 @@ describe("Cloud Dev simulation", () => {
         expect((await port.localTools.read()).phase).toBe(scenario.slice(9))
     }
   })
+  it("previews a confirmed missing CLI on the failed completion screen", async () => {
+    const port = createCloudDevPort("complete-failed")
+    expect(await port.localTools.read()).toMatchObject({
+      phase: "failed",
+      reason: "cli_unavailable",
+      cliInstalled: false,
+    })
+  })
   it("cancels a simulated callback and disposes delayed work", async () => {
     vi.useFakeTimers()
     const port = createCloudDevPort("walkthrough")

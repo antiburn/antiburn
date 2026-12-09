@@ -1685,7 +1685,7 @@ fn later_settings_page_keeps_its_recent_scope_when_other_windows_scan() {
     };
     let first = fixture
         .cache
-        .with_listing_reader("settings", &read_first_page);
+        .with_listing_reader("settings", read_first_page);
     assert_eq!(first.groups.len(), 1);
     assert_eq!(Path::new(&first.groups[0].path), recent);
     let cursor = first.next_cursor.unwrap();
@@ -1698,7 +1698,7 @@ fn later_settings_page_keeps_its_recent_scope_when_other_windows_scan() {
         )
         .unwrap();
     for label in ["main", "onboarding"] {
-        let newer = fixture.cache.with_listing_reader(label, &read_first_page);
+        let newer = fixture.cache.with_listing_reader(label, read_first_page);
         assert_eq!(Path::new(&newer.groups[0].path), old);
     }
 
@@ -1717,7 +1717,7 @@ fn later_settings_page_keeps_its_recent_scope_when_other_windows_scan() {
     assert!(
         fixture
             .cache
-            .with_listing_reader("main", &read_next_page)
+            .with_listing_reader("main", read_next_page)
             .policy_generation
             .is_none()
     );
@@ -3209,6 +3209,40 @@ fn deferred_claude_evidence_advances_and_a_missing_candidate_cannot_skip_the_nex
 }
 
 #[test]
+fn confirm_project_reads_a_candidate_deferred_by_the_claude_budget() {
+    let fixture = Fixture::new();
+    let base = fixture.directory.path().canonicalize().unwrap();
+    let root = base.join("claude");
+    fs::create_dir(&root).unwrap();
+    let unrelated = base.join("unrelated");
+    fs::create_dir(&unrelated).unwrap();
+    write_indexed_claude(&fixture.store, &root, &unrelated, "a");
+    write_indexed_claude(&fixture.store, &root, &unrelated, "b");
+    write_indexed_claude(&fixture.store, &root, Path::new(&fixture.project), "c");
+    let projects = [ProjectSelection {
+        source_kind: SourceKind::ClaudeJsonl,
+        source_path: root.to_str().unwrap().into(),
+        project_path: fixture.project.clone(),
+    }]
+    .into();
+    let mut cache = Cache {
+        claude_scan_limit: Some(1),
+        ..Cache::default()
+    };
+
+    confirm_project_choices(
+        &fixture.store,
+        &mut cache,
+        &fixture.binding(),
+        &[(group_id("native", &fixture.project), true)].into(),
+        &projects,
+        &|| true,
+    )
+    .unwrap();
+    assert_eq!(cache.evidence.len(), 3);
+}
+
+#[test]
 fn cloud_project_discovery_uses_recorded_claude_code_sources_at_the_production_boundary() {
     let mut fixture = Fixture::new();
     let source = fixture
@@ -3299,12 +3333,12 @@ fn cloud_project_discovery_uses_recorded_claude_code_sources_at_the_production_b
         .append(true)
         .open(&transcript)
         .unwrap();
-    for _ in 0..65 {
+    for _ in 0..129 {
         file.write_all(record.as_bytes()).unwrap();
     }
     let large_size = file.metadata().unwrap().len();
     drop(file);
-    assert!(large_size > CLAUDE_SCAN_BYTES);
+    assert!(large_size > 128 * 1024 * 1024);
     let discovery = fixture.discover(known.0.clone());
     assert!(!discovery.partial);
     let group = &discovery.groups[0];

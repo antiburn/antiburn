@@ -17,7 +17,10 @@ use std::path::{Path, PathBuf};
 
 #[path = "../../../fixtures/cloud/six-routes/materialize.rs"]
 mod fixtures;
+#[path = "../src/sqlite_native/test_decode.rs"]
+mod test_decode;
 use fixtures::{CURSOR_CLI_SESSION_ID, PROJECT_TOKEN};
+use test_decode::{NativeCell, decode, observable_columns};
 
 const PACKAGE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -234,7 +237,7 @@ fn run_route(
     assert_eq!(queued.state, CaptureState::Queued);
     let manifest = queued.manifest.clone().unwrap();
 
-    // Capture metadata stream shape before acceptance releases bytes.
+    // Read the metadata stream before acknowledging the capture.
     let metadata_bytes = expanded(
         &spool_path.join(&identity.capture_id),
         &manifest,
@@ -327,6 +330,7 @@ fn check_metadata(
     agent: &str,
     source_format: &str,
     native_session_id: &str,
+    relationship_kind: &str,
 ) {
     let metadata = &outcome.metadata;
     assert_eq!(metadata["version"], 1);
@@ -335,7 +339,7 @@ fn check_metadata(
     assert_eq!(metadata["native_session_id"], native_session_id);
     assert!(metadata["native_agent_id"].is_null());
     assert_eq!(metadata["history_completeness"], "unknown");
-    assert_eq!(metadata["relationship"]["kind"], "unknown");
+    assert_eq!(metadata["relationship"]["kind"], relationship_kind);
     assert_eq!(metadata["sections"], serde_json::json!({}));
 
     // Native titles stay in native source bytes; CaptureMetadata has no title.
@@ -394,6 +398,7 @@ fn claude_jsonl_folder_selected_through_spool() {
         "claude-code",
         "ClaudeJsonl",
         "synthetic-main-session",
+        "unknown",
     );
     assert!(
         outcome.metadata["owned_version_complete"]
@@ -522,6 +527,7 @@ fn codex_jsonl_folder_selected_through_spool() {
         "codex",
         "CodexJsonl",
         "019b76da-a801-7000-8000-000000000002",
+        "unknown",
     );
 
     let transcript = outcome
@@ -561,7 +567,7 @@ fn pi_jsonl_folder_selected_through_spool() {
     assert_eq!(candidate.source_kind(), CaptureSourceKind::PiJsonl);
 
     let outcome = run_route(&tree, candidate, CaptureSourceKind::PiJsonl, "capture-pi");
-    check_metadata(&outcome, "pi", "PiJsonl", "synthetic-pi-session");
+    check_metadata(&outcome, "pi", "PiJsonl", "synthetic-pi-session", "unknown");
 
     let transcript = outcome
         .manifest
@@ -602,8 +608,15 @@ fn pi_jsonl_folder_selected_through_spool() {
 fn opencode_sqlite_v2_folder_selected_through_spool() {
     let tree = SyntheticTree::new();
     let database = tree.materialize(CaptureSourceKind::OpenCodeSqliteV2);
+    fs::create_dir(tree.root.join("project-other")).unwrap();
 
     let candidates = discover_opencode(&database, &Limits::default()).unwrap();
+    let parent = candidates
+        .iter()
+        .find(|candidate| candidate.native_session_id() == "synthetic-opencode-parent")
+        .expect("the parent is a separate source");
+    assert!(tree.selection().admit(parent).unwrap().is_none());
+    let scoped_parent = parent.clone().in_source_scope(SCOPE).unwrap();
     let candidate = candidates
         .iter()
         .find(|candidate| candidate.native_session_id() == "synthetic-opencode-session")
@@ -622,6 +635,15 @@ fn opencode_sqlite_v2_folder_selected_through_spool() {
         "opencode",
         "OpenCodeSqliteV2",
         "synthetic-opencode-session",
+        "child",
+    );
+    assert_eq!(
+        outcome.metadata["relationship"],
+        serde_json::json!({
+            "kind": "child",
+            "parent_source_id": scoped_parent.source_id(),
+            "proof": "opencode-session-v2-parent",
+        })
     );
 
     let rows = outcome
@@ -656,11 +678,52 @@ fn opencode_sqlite_v2_folder_selected_through_spool() {
         &outcome.native_streams,
         "synthetic-persona"
     ));
-    // No database copy; typed cells are framed native rows.
-    assert!(native_contains_sqlite(
+    let (encoding, tables) = decode(&outcome.native_streams).unwrap();
+    assert_eq!(encoding, "UTF-8");
+    assert_eq!(
+        tables
+            .iter()
+            .map(|table| table.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "session_v2",
+            "session_message",
+            "session_inbox",
+            "blob_ref",
+            "blob"
+        ]
+    );
+    let [session, messages, inbox, blob_ref, blob] = tables.as_slice() else {
+        panic!("capture did not contain the selected tables");
+    };
+    assert_eq!(session.rows.len(), 1);
+    assert_eq!(messages.rows.len(), 2);
+    assert!(!native_sqlite_cell_contains(
         &outcome.native_streams,
-        "Synthetic request."
+        "Unapproved parent content."
     ));
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    assert_eq!(
+        session.columns,
+        observable_columns(&connection, "session_v2")
+    );
+    assert_eq!(session.columns.last().unwrap().name, "time_busy");
+    assert_eq!(session.rows[0].last(), Some(&NativeCell::Integer(43)));
+    assert_eq!(
+        inbox.columns,
+        observable_columns(&connection, "session_inbox")
+    );
+    assert_eq!(inbox.columns.last().unwrap().name, "wake_on_restart");
+    assert_eq!(inbox.rows.len(), 2);
+    assert_eq!(inbox.rows[0].last(), Some(&NativeCell::Integer(0)));
+    assert_eq!(inbox.rows[1].last(), Some(&NativeCell::Integer(1)));
+    assert_eq!(blob_ref.rows.len(), 1);
+    assert_eq!(
+        blob_ref.rows[0][1],
+        NativeCell::Text(b"synthetic-msg-1".to_vec())
+    );
+    assert_eq!(blob.rows.len(), 1);
+    assert_eq!(blob.rows[0][5], NativeCell::Blob(b"abc".to_vec()));
 }
 
 // ---------------------------------------------------------------------------
@@ -695,6 +758,7 @@ fn cursor_ide_composer_folder_selected_through_spool() {
         "cursor",
         "CursorIdeComposer",
         "synthetic-ide-composer",
+        "unknown",
     );
 
     let rows = outcome
@@ -754,6 +818,7 @@ fn cursor_cli_agent_jsonl_folder_selected_through_spool() {
         "cursor",
         "CursorCliAgentJsonl",
         CURSOR_CLI_SESSION_ID,
+        "unknown",
     );
 
     let transcript = outcome

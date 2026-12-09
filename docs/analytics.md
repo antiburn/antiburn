@@ -705,14 +705,32 @@ UI appears and nothing is queued or sent.
 each request:
 
 ```bash
-python3 -c "
-from http.server import BaseHTTPRequestHandler, HTTPServer
-class H(BaseHTTPRequestHandler):
-    def do_POST(self):
-        n = int(self.headers.get('content-length', 0))
-        print(self.path, self.rfile.read(n).decode(), flush=True)
-        self.send_response(200); self.end_headers()
-HTTPServer(('127.0.0.1', 8787), H).serve_forever()"
+node --input-type=module <<'JS'
+import { createServer } from "node:http";
+const server = createServer(async (request, response) => {
+  if (request.method !== "POST") {
+    response.writeHead(405).end();
+    return;
+  }
+  request.setEncoding("utf8");
+  let body = "";
+  try {
+    for await (const part of request) {
+      body += part;
+      if (body.length > 64 * 1024) {
+        response.writeHead(413).end();
+        return;
+      }
+    }
+  } catch {
+    response.destroy();
+    return;
+  }
+  console.log(request.url, body);
+  response.writeHead(200).end();
+});
+server.listen(8787, "127.0.0.1");
+JS
 ```
 
 Then build against it. Plain `http` is accepted only on loopback, which exists

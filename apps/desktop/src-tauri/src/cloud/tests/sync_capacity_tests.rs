@@ -22,6 +22,7 @@ fn waiting_repository_jobs_use_the_saved_project_path() {
         repository_origin: Some("github.com/team/repo".into()),
         recorded_project_paths: Some(vec!["/repo/child".into()]),
         observation_key: "observation".into(),
+        accepted_manifest_sha256: None,
         state: JobState::WaitingForCapacity,
         reservation_retry_at: Some(1),
     };
@@ -62,6 +63,7 @@ fn saved_job_upload_guard_rejects_generated_codex_session_folders() {
         repository_origin: None,
         recorded_project_paths: Some(vec![generated]),
         observation_key: "observation".into(),
+        accepted_manifest_sha256: None,
         state: JobState::WaitingForCapacity,
         reservation_retry_at: Some(1),
     };

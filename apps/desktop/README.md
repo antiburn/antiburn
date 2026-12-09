@@ -147,16 +147,18 @@ blobs. External attachment files and URL downloads remain excluded.
 
 Project lookup can read bounded local transcript bytes without uploading them.
 Unknown or incomplete CWD evidence cannot authorize capture; a Claude record
-above 8 MiB makes the scan incomplete. The desktop source profile is capped at
-128 MiB per transcript or expanded OpenCode native-row stream, with lower limits
-when required by current service capabilities. Oversized source is not clipped.
+above 8 MiB makes the scan incomplete. Desktop applies the service's expanded
+byte limit to the whole capture, including metadata and any companion. A 1 GB
+advertisement means 1,000,000,000 bytes. Oversized sessions stay local. See
+the [Desktop capture limits](../../docs/cloud/desktop-contract.md#capture-limits) for the source
+allowance and the Desktop 0.13.0 limit.
 Settings provides explicit provider-source access when a supported source is missing.
 
 **Start syncing** does not wait for capture or upload to finish. **Done** remains
 available, and closing onboarding does not pause the saved background policy.
-In Settings → Sessions, **Upload sessions to Personal** pauses only Personal
-uploads. Turn off a team folder in its workspace controls to stop new work for
-that folder. **Retry saved uploads** retries work under its original bindings.
+In Settings → Sessions, **Upload sessions to Antiburn Cloud** pauses all
+destinations on this device. Turn off a folder to stop new work for that folder.
+**Retry saved uploads** retries work under its original bindings.
 Pausing, signing out, or changing accounts does not retarget saved capture bytes.
 Automatic spool release requires verified integrity acceptance, not a successful
 transfer or progress count. Interrupted captures need recovery rather than
@@ -231,6 +233,23 @@ pnpm --filter @antiburn/desktop test
 pnpm --filter @antiburn/desktop build        # frontend bundle only
 pnpm --filter @antiburn/desktop icons        # regenerate app and tray icons
 ```
+
+On Linux, check the bundled onboarding demo in WebKitGTK with the shipping
+content security policy. On Debian or Ubuntu, install `gjs`, `gir1.2-gtk-3.0`,
+`gir1.2-soup-3.0`, and `gir1.2-webkit2-4.1`. Run from the repository root:
+
+```sh
+pnpm --filter @antiburn/desktop build
+gjs -m apps/desktop/scripts/check-onboarding-webkitgtk.mjs
+```
+
+For a headless run, install `xvfb` and `xauth` and prefix the GJS command with
+`xvfb-run -a`. Expect one `PASS` with the popover window first and one with the
+onboarding window first.
+
+The check uses stub windows. It checks that the Limits demo loads, hides, and
+resumes, and that its iframe cannot read the parent document. It does not check
+Tauri's native bridge.
 
 The `dev`, `dev:bundle`, and `tauri` scripts load `apps/desktop/.env` when it
 exists. The shell environment takes precedence. `.env.example` lists the Google

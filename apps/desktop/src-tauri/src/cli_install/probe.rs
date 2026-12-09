@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use antiburn_local::platform::process::{BoundedOutputOptions, bounded_headless_output_with_stdin};
+use antiburn_local::platform::process::{
+    BoundedOutput, BoundedOutputOptions, bounded_headless_output_with_stdin,
+};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
@@ -16,6 +18,19 @@ struct Capabilities {
     delivery_protocols: Vec<String>,
 }
 
+/// The CLI ran and returned a response that failed capability verification.
+#[derive(Debug)]
+pub(crate) struct CapabilityFailure(anyhow::Error);
+
+impl std::fmt::Display for CapabilityFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for CapabilityFailure {}
+
+/// Test the validated executable. Only a completed, invalid response carries `CapabilityFailure`.
 pub async fn test(runtime: &CliRuntime) -> Result<()> {
     run(runtime, DEADLINE).await
 }
@@ -46,6 +61,15 @@ async fn run(runtime: &CliRuntime, deadline: Duration) -> Result<()> {
             anyhow::Error::new(error).context("Could not complete the installed CLI test")
         }
     })?;
+    ensure!(
+        output.status.code().is_some(),
+        "CLI test ended without an exit code ({})",
+        output.status
+    );
+    verify(runtime, output).map_err(|error| anyhow::Error::new(CapabilityFailure(error)))
+}
+
+fn verify(runtime: &CliRuntime, output: BoundedOutput) -> Result<()> {
     ensure!(!output.stdout_truncated, "CLI test output is too large");
     ensure!(
         !output.stderr_truncated,
@@ -106,8 +130,18 @@ mod tests {
             "printf '%s' '{\"version\":\"0.1.0\",\"delivery_protocols\":[]}'",
             "printf diagnostics >&2",
         ] {
-            assert!(fixture(script, DEADLINE).await.is_err());
+            let failure = fixture(script, DEADLINE).await.unwrap_err();
+            assert!(failure.is::<CapabilityFailure>());
         }
+    }
+
+    #[tokio::test]
+    async fn a_signal_before_exit_leaves_the_capability_test_inconclusive() {
+        let error = fixture("printf diagnostics >&2\nkill -TERM \"$$\"", DEADLINE)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("without an exit code"));
+        assert!(!error.is::<CapabilityFailure>());
     }
 
     #[tokio::test]
@@ -119,9 +153,11 @@ mod tests {
         .await
         .unwrap_err();
         assert!(output.to_string().contains("too large"));
+        assert!(output.is::<CapabilityFailure>());
         let timeout = fixture("while :; do :; done", Duration::from_millis(50))
             .await
             .unwrap_err();
         assert!(timeout.to_string().contains("timed out"));
+        assert!(!timeout.is::<CapabilityFailure>());
     }
 }

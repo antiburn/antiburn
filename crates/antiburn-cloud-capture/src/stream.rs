@@ -15,6 +15,10 @@ use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Write;
 
+#[cfg(all(test, unix))]
+#[path = "tests/stream_tests.rs"]
+mod tests;
+
 /// Name a chunk from a validated stream key, never a source path.
 pub(crate) fn chunk_name(key: &ChunkKey) -> String {
     format!("chunk-{}-{:05}.gz", key.stream_id, key.index)
@@ -56,14 +60,15 @@ pub(crate) struct ChunkStream<'a> {
     current: Option<CurrentChunk>,
     chunks: Vec<Chunk>,
     digest: Sha256,
-    pub bytes: u64,
+    bytes: u64,
+    maximum_expanded: u64,
     compressed_bytes: u64,
     maximum_compressed: u64,
 }
 
 impl<'a> ChunkStream<'a> {
     /// Set up a stream; create a chunk only when nonempty input arrives.
-    pub fn new(directory: &'a Directory, stream_id: &str, maximum_compressed: u64) -> Self {
+    pub fn new(directory: &'a Directory, stream_id: &str, maximum_expanded: u64) -> Self {
         Self {
             directory,
             stream_id: stream_id.into(),
@@ -71,13 +76,17 @@ impl<'a> ChunkStream<'a> {
             chunks: Vec::new(),
             digest: Sha256::new(),
             bytes: 0,
+            maximum_expanded,
             compressed_bytes: 0,
-            maximum_compressed,
+            maximum_compressed: maximum_expanded + maximum_expanded / 100 + 1024,
         }
     }
 
-    /// Split exact expanded bytes at fixed boundaries; the caller owns its input cap.
+    /// Check the reservation before writing, even if the new input compresses well.
     pub fn write(&mut self, mut bytes: &[u8]) -> Result<()> {
+        if bytes.len() as u64 > self.maximum_expanded.saturating_sub(self.bytes) {
+            return Err(Error::Limit);
+        }
         while !bytes.is_empty() {
             if self.current.is_none() {
                 let file = self.directory.file(
@@ -133,6 +142,25 @@ impl<'a> ChunkStream<'a> {
             compressed_sha256: hex(&output.digest.finalize()),
         });
         Ok(())
+    }
+
+    /// Remove only chunks this stream created with exclusive file creation.
+    /// Use this after a proved SQLite size limit, before saving any manifest.
+    /// Keep the staged files if the spool no longer owns its lock.
+    #[cfg(unix)]
+    pub fn discard(mut self, check_spool: impl FnOnce() -> Result<()>) -> Result<()> {
+        check_spool()?;
+        let count = self.chunks.len() + usize::from(self.current.take().is_some());
+        for index in 0..count {
+            self.directory.remove(
+                &chunk_name(&ChunkKey {
+                    stream_id: self.stream_id.clone(),
+                    index: index as u32,
+                }),
+                false,
+            )?;
+        }
+        self.directory.sync()
     }
 
     /// Sync all members and publish descriptors, including an empty-file digest.

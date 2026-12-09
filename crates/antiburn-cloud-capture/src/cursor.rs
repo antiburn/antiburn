@@ -135,6 +135,7 @@ impl CursorSource {
             source_scope: None,
             project_paths: Vec::new(),
             project_selection: None,
+            sqlite_export: None,
         }
     }
 }

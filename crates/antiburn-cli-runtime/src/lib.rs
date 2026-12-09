@@ -9,8 +9,8 @@ mod windows;
 #[cfg(unix)]
 pub use lifecycle::TerminalLink;
 pub use lifecycle::{
-    CliInstallState, CliRuntime, Installation, Manifest, RuntimeDigestCache, file_name,
-    validate_directory_ancestors, validate_owned_file,
+    CliInstallState, CliRuntime, Installation, Manifest, RuntimeDigestCache, RuntimeUnavailable,
+    file_name, validate_directory_ancestors, validate_owned_file,
 };
 #[cfg(unix)]
 pub use shell_profile::{append_path_config, read_shell_profile};

@@ -1,8 +1,8 @@
 //! Read sync status without interrupting the sync worker.
 
 use super::{
-    Controller, DestinationBinding, RequestAuthority, SharedEngine, State, Status, Store, auth,
-    can_return_sync_status, eligible_team, ensure_cloud_setup, has_folders, record_status,
+    Controller, DestinationBinding, RequestAuthority, Runner, SharedEngine, State, Status, Store,
+    auth, can_return_sync_status, eligible_team, ensure_cloud_setup, has_folders, record_status,
     retry_policy_for_revision, saved_policy_status, saved_team_runner_status, saved_team_statuses,
 };
 use std::sync::{Arc, atomic::Ordering};
@@ -204,7 +204,7 @@ pub(super) fn read_exact(
         |_| {},
     );
     if !setup_failed {
-        let runners = controller
+        let mut runners = controller
             .sync
             .team_runners
             .lock()
@@ -219,7 +219,36 @@ pub(super) fn read_exact(
         result.team_statuses = saved_team_statuses(
             &store,
             principal.as_ref(),
-            |policy| saved_team_runner_status(&runners, principal.as_ref()?, policy),
+            |policy| {
+                let session = principal.as_ref()?;
+                if policy.paused || !eligible.is_some_and(Result::is_ok) {
+                    return saved_team_runner_status(&runners, session, policy);
+                }
+                // saved_team_statuses checked membership before this read.
+                // Its first status after restart can precede the first Team turn.
+                let team = (
+                    policy.destination_id.clone(),
+                    policy.membership_generation.clone()?,
+                );
+                let runner = runners
+                    .entry((session.user.id.clone(), team.0.clone()))
+                    .or_default();
+                if runner.team.as_ref() != Some(&team) {
+                    *runner = Runner {
+                        team: Some(team),
+                        ..Runner::default()
+                    };
+                }
+                runner.observe_retry_grant(session);
+                Some(runner.report_status(
+                    &store,
+                    &mut host,
+                    &authority,
+                    false,
+                    &account_current,
+                    |_| {},
+                ))
+            },
             eligible,
         )?;
     }

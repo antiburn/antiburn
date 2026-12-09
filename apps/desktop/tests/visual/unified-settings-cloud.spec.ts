@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test"
+import type { CloudOngoingStatus } from "../../src/lib/cloud"
 
 for (const theme of ["light", "dark"] as const) {
   test(`real Settings unifies local and Cloud folders in ${theme}`, async ({
@@ -147,6 +148,83 @@ test("real Settings retries seven interrupted uploads while other uploads contin
       },
     },
   ])
+})
+
+test("real Settings shows saved folder counts only when the current scan reports them", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 720, height: 680 })
+  await page.goto("/tests/visual/?surface=settings&unifiedSettings=1")
+  await page.getByRole("tab", { name: "Sessions", exact: true }).click()
+  const folders = page.getByRole("group", { name: "Session folders" })
+  const destination = folders.getByRole("combobox", { name: /Sync destination for antiburn:/ })
+  await expect(folders.getByText("48 sessions", { exact: true })).toBeVisible()
+  await expect(destination).toHaveValue("fixture-personal")
+
+  const savedFolders = [
+    { groupId: "fixture-repo", path: "/Users/fixture/antiburn" },
+    { groupId: "fixture-archived", path: "/Users/fixture/archived" },
+  ]
+  const source = {
+    sourceKind: "claude_jsonl",
+    sourcePath: "/Users/fixture/.claude/projects/fixture-antiburn",
+  } as const
+  const saved: CloudOngoingStatus = {
+    accountId: "fixture-account",
+    destinationId: "fixture-personal",
+    status: "ready",
+    storageKnown: true,
+    deviceUploadEnabled: true,
+    consentVersion: "desktop-project-sync-v1",
+    policyRevision: "fixture-settings-policy",
+    paused: false,
+    projects: savedFolders.map(({ path }) => ({ ...source, projectPath: path })),
+    selectedSources: [{ sourceKind: source.sourceKind, path: source.sourcePath }],
+    savedFolders,
+    queuedCount: 0,
+    interruptedCount: 0,
+    fencedCount: 0,
+    acceptedCount: 0,
+    suppressedCount: 0,
+    progress: {
+      negotiated: false,
+      totalCompressedBytes: 0,
+      requiredTransferBytes: 0,
+      reusedBytes: 0,
+      confirmedUploadBytes: 0,
+    },
+  }
+  const uploadProgress = {
+    uploaded: 1,
+    total: 11,
+    folderFound: { "fixture-repo": 9, "fixture-archived": 2 },
+  }
+  const reportStatus = (status: CloudOngoingStatus) =>
+    page.evaluate(
+      (status) => window.__ANTIBURN_VISUAL_EMIT__?.("cloud:sync-changed", status),
+      status,
+    )
+
+  await reportStatus({ ...saved, status: "route_denied", uploadProgress })
+  await expect(folders.getByText("9 sessions found", { exact: true })).toBeVisible()
+  await expect(folders.getByText("2 sessions found", { exact: true })).toBeVisible()
+  await expect(destination).toHaveAccessibleDescription(/9 sessions found/)
+
+  await reportStatus({ ...saved, status: "offline" })
+  await expect(folders.getByText("48 sessions", { exact: true })).toBeVisible()
+  await expect(folders.getByText(/sessions found/)).toHaveCount(0)
+
+  await reportStatus({
+    ...saved,
+    status: "syncing",
+    backgroundSyncInProgress: true,
+    queuedCount: 1,
+    uploadProgress,
+  })
+  await expect(page.locator("footer").getByRole("status")).toHaveText("1 saved upload pending")
+  await expect(folders.getByText("48 sessions", { exact: true })).toBeVisible()
+  await expect(folders.getByText(/sessions found/)).toHaveCount(0)
+  await expect(destination).toHaveValue("fixture-personal")
 })
 
 test("a failed folder check shows a status and keeps retry at the list level", async ({

@@ -113,6 +113,27 @@ it("updates a saved folder count from its own scan and leaves other rows alone",
   act(() => emitSync(scan(28)))
   expect(screen.getByText("28 sessions found")).toBeVisible()
   expect(screen.queryByText("99 sessions found")).not.toBeInTheDocument()
+
+  const { backgroundSyncInProgress: _sweep, ...savedScan } = scan(28)
+  act(() =>
+    emitSync({ ...savedScan, status: "ready", automaticRecoveryCount: 1, queuedCount: 1 }),
+  )
+  expect(screen.getByText("28 sessions found")).toBeVisible()
+  expect(footerStatus()).toHaveTextContent(/^1 saved upload pending$/)
+  expect(screen.queryByRole("region", { name: "Personal upload progress" })).toBeNull()
+
+  act(() => emitSync({ ...savedScan, status: "route_denied" }))
+  expect(screen.getByText("28 sessions found")).toBeVisible()
+  expect(footerStatus()).toHaveTextContent(/^Workspace denied uploads$/)
+  expect(screen.queryByRole("region", { name: "Personal upload progress" })).toBeNull()
+
+  const { backgroundProgress: _progress, ...unmeasured } = savedScan
+  act(() => emitSync({ ...unmeasured, status: "offline" }))
+  expect(screen.queryByText("28 sessions found")).not.toBeInTheDocument()
+  expect(screen.getByText("12 sessions")).toBeVisible()
+
+  act(() => emitSync({ ...savedScan, status: "reauth_required" }))
+  expect(screen.queryByText("28 sessions found")).not.toBeInTheDocument()
 })
 
 it.each([false, true])(
@@ -363,14 +384,119 @@ it("keeps verified progress when another workspace's upload status is unavailabl
   await screen.findByText("2 workspaces")
   const message = await screen.findByText("Syncing 8 of 98 session uploads found")
   const activity = within(message.closest("footer")!).getByRole("status")
-  expect(screen.queryByText(/queued|sessions accepted/)).not.toBeInTheDocument()
+  const teamDetail = screen.getByRole("region", { name: "Example Team upload progress" })
+  expect(teamDetail).toHaveTextContent("2 sessions accepted; total unknown")
+  expect(teamDetail).toHaveTextContent("Compressed transfer: Unknown")
   act(() => emitSync({ ...team, storageKnown: false, status: "storage_unavailable" }))
   expect(activity).toHaveTextContent(/^Syncing 6 of 96 sessions$/)
+  expect(teamDetail).not.toBeInTheDocument()
+  expect(screen.getByRole("region", { name: "Personal upload progress" })).toHaveTextContent(
+    "6 of 96 sessions accepted",
+  )
 })
 
-it.each(["paused", "consent_required", "offline"] as const)(
+it("reads the last background sync on open and tracks each workspace independently", async () => {
+  const { port, ongoing, emitSync } = cloudProjectFixture()
+  port.workspaces = vi.fn(async () => [
+    { id: "synthetic-personal", name: "Personal", kind: "personal" as const },
+    { id: "synthetic-team", name: "Example Team", kind: "team" as const },
+  ])
+  const personal = ongoingStatus({
+    status: "ready",
+    consentVersion: "desktop-project-sync-v1",
+    deviceUploadEnabled: true,
+    projects: projectGroup().projects,
+    backgroundSyncInProgress: false,
+    backgroundProgress: {
+      uploaded: 98,
+      total: 98,
+      transfer: { sentBytes: 0, totalBytes: 0 },
+    },
+  })
+  const team = {
+    ...personal,
+    destinationId: "synthetic-team",
+    fullSyncInProgress: true,
+    uploadProgress: {
+      uploaded: 97,
+      total: 98,
+      transfer: { sentBytes: 12_500_000, totalBytes: 12_500_000 },
+    },
+  }
+  ongoing.status.mockResolvedValue({ ...personal, teamStatuses: [team] })
+  render(<Account session={new CloudSession(port, { analytics: false })} />)
+  const background = await screen.findByRole("region", { name: "Personal upload progress" })
+  expect(background).toHaveTextContent("Last background sync")
+  expect(background).toHaveTextContent("98 of 98 sessions accepted")
+  expect(background).toHaveTextContent("Compressed transfer: 0 B to transfer")
+  const explicit = await screen.findByRole("region", { name: "Example Team upload progress" })
+  expect(explicit).toHaveTextContent("Full scan")
+  expect(explicit).toHaveTextContent("97 of 98 sessions accepted")
+  expect(explicit).toHaveTextContent("Compressed transfer: 12.5 MB of 12.5 MB confirmed")
+
+  act(() =>
+    emitSync({
+      ...team,
+      fullSyncInProgress: false,
+      backgroundSyncInProgress: true,
+      backgroundProgress: {
+        uploaded: 2,
+        found: 7,
+        total: null,
+        transfer: { sentBytes: 0, totalBytes: null },
+      },
+    }),
+  )
+  expect(explicit).toHaveTextContent("Background sync")
+  expect(explicit).toHaveTextContent("2 sessions accepted • 7 sessions found so far")
+  expect(explicit).toHaveTextContent("Compressed transfer: 0 B confirmed so far; total unknown")
+  expect(explicit).not.toHaveTextContent("12.5 MB")
+  expect(background).toHaveTextContent("98 of 98 sessions accepted")
+
+  act(() =>
+    emitSync({
+      ...personal,
+      fullSyncInProgress: true,
+      uploadProgress: { uploaded: 8, total: 10 },
+    }),
+  )
+  const activity = footerStatus()
+  expect(activity).toHaveTextContent(/^Syncing 8 of 10 sessions$/)
+  expect(activity).toHaveAttribute("aria-live", "off")
+  expect(background).not.toHaveAttribute("aria-live")
+  expect(explicit).not.toHaveAttribute("aria-live")
+  act(() =>
+    emitSync({
+      ...team,
+      fullSyncInProgress: false,
+      backgroundSyncInProgress: true,
+      backgroundProgress: {
+        uploaded: 3,
+        found: 7,
+        total: 7,
+        scanIncomplete: true,
+        transfer: { sentBytes: 0, totalBytes: 0 },
+      },
+    }),
+  )
+  expect(activity).toHaveTextContent(/^Syncing 8 of 10 sessions$/)
+  expect(explicit).toHaveTextContent("Example Team · Background sync")
+  expect(explicit).toHaveTextContent("3 sessions accepted • 7 sessions found so far")
+  expect(explicit).toHaveTextContent("Compressed transfer: 0 B confirmed so far; total unknown")
+  expect(ongoing.backfill).not.toHaveBeenCalled()
+})
+
+it.each([
+  ["paused", "Last full scan • 1 of 5 sessions uploaded • 12 MB of 85 MB transferred"],
+  [
+    "consent_required",
+    "Last full scan • 1 of 5 sessions uploaded • 12 MB of 85 MB transferred",
+  ],
+  ["offline", "Cloud offline"],
+  ["route_denied", "Workspace denied uploads"],
+] as const)(
   "excludes %s workspace counters while another workspace uploads",
-  async (status) => {
+  async (status, idleMessage) => {
     const { port, ongoing, emitSync } = cloudProjectFixture()
     port.workspaces = vi.fn(async () => [
       { id: "synthetic-personal", name: "Personal", kind: "personal" as const },
@@ -406,14 +532,11 @@ it.each(["paused", "consent_required", "offline"] as const)(
     render(<Account session={new CloudSession(port, { analytics: false })} />)
     await screen.findByText("2 workspaces")
     expect(footerStatus()).toHaveTextContent(/^Syncing 1 of 5 sessions \(12 MB transferred\)$/)
+    expect(screen.queryByRole("region", { name: "Example Team upload progress" })).toBeNull()
     act(() =>
       emitSync({ ...personal, status: "ready", queuedCount: 0, fullSyncInProgress: false }),
     )
-    expect(footerStatus()).toHaveTextContent(
-      status === "offline"
-        ? /^Cloud offline$/
-        : /^Last full scan • 1 of 5 sessions uploaded • 12 MB of 85 MB transferred$/,
-    )
+    expect(footerStatus().textContent).toBe(idleMessage)
   },
 )
 
@@ -615,11 +738,15 @@ it("waits for Team workspace verification before showing its active counts", asy
   const sync = await screen.findByRole("button", { name: "Syncing" })
   expect(sync).toBeDisabled()
   expect(footerStatus()).toHaveTextContent(/^Syncing sessions$/)
+  expect(screen.queryByRole("region", { name: /Team upload progress/ })).not.toBeInTheDocument()
   fireEvent.click(sync)
   expect(ongoing.backfill).not.toHaveBeenCalled()
 
   await act(async () => verify(workspaces))
   expect(footerStatus()).toHaveTextContent(/^Syncing 2 of 5 sessions$/)
+  expect(
+    screen.getByRole("region", { name: "Example Team upload progress" }),
+  ).toHaveTextContent("2 of 5 sessions accepted")
   act(() => emitSync({ ...team, status: "syncing", backgroundSyncInProgress: false }))
   expect(screen.getByRole("button", { name: "Sync now" })).toBe(sync)
   expect(sync).toBeEnabled()
@@ -1166,13 +1293,23 @@ it("shows current counts for a saved folder outside the indexed list", async () 
   await showOtherSavedFolders()
   const row = screen.getByRole("switch", { name: `Sync ${path} to Personal` }).parentElement!
   expect(within(row).queryByText("12 sessions found")).not.toBeInTheDocument()
-  act(() =>
-    emitSync({
-      ...status,
-      backgroundProgress: { uploaded: 1, total: null, folderFound: { [groupId]: 7 } },
-    }),
-  )
+  const backgroundProgress = { uploaded: 1, total: null, folderFound: { [groupId]: 7 } }
+  act(() => emitSync({ ...status, backgroundProgress }))
   expect(within(row).getByText("7 sessions found")).toBeVisible()
+
+  act(() => emitSync({ ...status, backgroundProgress, status: "upload_unavailable" }))
+  expect(within(row).getByText("7 sessions found")).toBeVisible()
+  expect(footerStatus()).toHaveTextContent(/^Uploads unavailable$/)
+  expect(screen.queryByRole("region", { name: "Personal upload progress" })).toBeNull()
+
+  const { backgroundSyncInProgress: _sweep, ...savedScan } = status
+  act(() => emitSync({ ...savedScan, backgroundProgress, fencedCount: 1, queuedCount: 2 }))
+  expect(within(row).getByText("7 sessions found")).toBeVisible()
+  expect(footerStatus()).toHaveTextContent(/^2 saved uploads pending$/)
+
+  act(() => emitSync({ ...status, fencedCount: 1, queuedCount: 2 }))
+  expect(within(row).queryByText(/sessions found/)).not.toBeInTheDocument()
+  expect(footerStatus()).toHaveTextContent(/^2 saved uploads pending$/)
 })
 
 it("keeps a saved team folder bound to that team after membership is lost", async () => {
@@ -2441,6 +2578,9 @@ it("omits combined counters until every workspace has scan progress", async () =
   render(<Account session={new CloudSession(port, { analytics: false })} />)
   await screen.findByText("2 workspaces")
   expect(footerStatus()).toHaveTextContent(/^2 saved uploads pending$/)
+  const teamDetail = screen.getByRole("region", { name: "Example Team upload progress" })
+  expect(teamDetail).toHaveTextContent("Session count unknown")
+  expect(teamDetail).toHaveTextContent("Compressed transfer: Unknown")
   expect(screen.getByRole("button", { name: "Syncing" })).toBeDisabled()
   act(() =>
     emitSync({
@@ -2455,6 +2595,8 @@ it("omits combined counters until every workspace has scan progress", async () =
   expect(footerStatus()).toHaveTextContent(
     /^Syncing 3 of 13 session uploads \(15 MB transferred\)$/,
   )
+  expect(teamDetail).toHaveTextContent("2 of 8 sessions accepted")
+  expect(teamDetail).toHaveTextContent("3 MB of 10 MB confirmed")
 })
 
 it("keeps session and byte progress visible through scanning and automatic recovery", async () => {
@@ -2471,6 +2613,7 @@ it("keeps session and byte progress visible through scanning and automatic recov
   const sync = await findEnabledSyncButton()
   const folder = await screen.findByRole("switch", { name: /Sync Studio/ })
   const footer = within(sync.closest("footer")!)
+  const announcement = sync.closest("footer")!.querySelector('[aria-live="polite"]')!
   sync.focus()
   const scan = (uploaded: number, found?: number) => ({
     ...saved,
@@ -2480,9 +2623,21 @@ it("keeps session and byte progress visible through scanning and automatic recov
     uploadProgress: { uploaded, total: null, ...(found === undefined ? {} : { found }) },
   })
 
-  act(() => emitSync(scan(0)))
+  const startingScan = scan(0)
+  act(() =>
+    emitSync({
+      ...startingScan,
+      uploadProgress: {
+        ...startingScan.uploadProgress,
+        transfer: { sentBytes: 0, totalBytes: null },
+      },
+    }),
+  )
   const activity = footer.getByRole("status")
   expect(activity).toHaveTextContent(/^Checking folders$/)
+  expect(activity).toHaveAttribute("aria-live", "off")
+  expect(announcement).toHaveTextContent(/^Checking folders$/)
+  expect(announcement).toHaveAttribute("aria-atomic", "true")
   expect(footer.queryByText(/queued|automatically|accepted|enabled/)).not.toBeInTheDocument()
   expect(footer.queryByRole("progressbar")).not.toBeInTheDocument()
   expect(footer.getByRole("button", { name: "Syncing" })).toBe(sync)
@@ -2492,6 +2647,8 @@ it("keeps session and byte progress visible through scanning and automatic recov
   expect(folder).toBeChecked()
   expect(ongoing.setProject).not.toHaveBeenCalled()
 
+  const updates = new MutationObserver(() => {})
+  updates.observe(announcement, { childList: true, characterData: true, subtree: true })
   act(() => emitSync(scan(1)))
   expect(activity).toHaveTextContent(/^1 session uploaded$/)
   act(() => emitSync(scan(0, 436)))
@@ -2510,6 +2667,9 @@ it("keeps session and byte progress visible through scanning and automatic recov
     }),
   )
   expect(activity).toHaveTextContent(/^Syncing 3 of 436 sessions found \(12 MB transferred\)$/)
+  expect(announcement).toHaveTextContent(/^Checking folders$/)
+  expect(updates.takeRecords()).toHaveLength(0)
+  updates.disconnect()
   act(() =>
     emitSync({
       ...saved,
@@ -2545,6 +2705,7 @@ it("keeps session and byte progress visible through scanning and automatic recov
     }),
   )
   expect(activity).toHaveTextContent(/^Syncing 3 of 10 sessions \(12 MB transferred\)$/)
+  expect(announcement).toHaveTextContent(/^Syncing sessions$/)
   expect(
     within(activity).getByText("Syncing 3 of 10 sessions (12 MB transferred)"),
   ).toHaveAttribute("title", "Syncing 3 of 10 sessions (12 MB transferred)")
@@ -2586,6 +2747,7 @@ it("keeps session and byte progress visible through scanning and automatic recov
   expect(activity).toHaveTextContent(
     /^Last full scan • 4 of 10 sessions uploaded • 20 MB of 85 MB transferred$/,
   )
+  expect(announcement).toHaveTextContent(/^Folder sync is idle$/)
   expect(sync).toBeEnabled()
   act(() =>
     emitSync({
@@ -2600,6 +2762,7 @@ it("keeps session and byte progress visible through scanning and automatic recov
   expect(activity).toHaveTextContent(
     /^Last full scan • 10 of 10 sessions uploaded • 85 MB of 85 MB transferred$/,
   )
+  expect(announcement).toHaveTextContent(/^Folder sync is idle$/)
   expect(sync).toBeEnabled()
   expect(footer.getByRole("button", { name: "Sync now" })).toBe(sync)
 })
@@ -2682,7 +2845,7 @@ it("hides cached totals and progress after saved upload storage becomes unknown"
   }
   ongoing.status.mockResolvedValueOnce(unavailable).mockResolvedValue(healthy)
   act(() => emitSync(unavailable))
-  expect(screen.getByText("Status unavailable")).toBeVisible()
+  expect(status).toHaveTextContent(/^Status unavailable$/)
   expect(status).not.toHaveTextContent("7 accepted")
   expect(status).not.toHaveTextContent("2 queued")
   expect(status).not.toHaveTextContent(/sessions uploaded|transferred|\?/)

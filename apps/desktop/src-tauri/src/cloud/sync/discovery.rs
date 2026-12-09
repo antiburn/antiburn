@@ -8,7 +8,7 @@ use crate::{
     cloud::{file_sources, projects},
     store::cloud_capture::{
         SourceKind, SourceSelection,
-        sync::{Job, MAX_RECORDED_PROJECT_PATH_BYTES, Policy},
+        sync::{Job, MAX_RECORDED_PROJECT_PATH_BYTES, Policy, SelectedSource, valid_project_path},
     },
 };
 use antiburn_cloud_capture::{
@@ -22,7 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const OPENCODE_DIGEST_SLICE: Duration = Duration::from_millis(250);
+const SQLITE_EXPORT_SLICE: Duration = Duration::from_millis(250);
 
 /// One admitted candidate with only native recorded project evidence.
 pub(super) struct Selection {
@@ -30,10 +30,54 @@ pub(super) struct Selection {
     pub(super) scope: String,
     pub(super) project: String,
     pub(super) observation: String,
+    /// Database and WAL generation before measuring the selected rows. This stays in memory.
+    pub(super) sqlite_generation: Option<String>,
     pub(super) repository_origin: Option<String>,
+    pub(super) recorded_paths: Vec<String>,
     /// One saved folder rule proved by this discovery page. Never used for consent.
     pub(super) folder_group_id: Option<String>,
 }
+
+impl Selection {
+    /// Reuse the discovery measurement unless the store changed or the selection was reopened.
+    /// Return the new observation for an undispatched selection. The caller
+    /// must save it before sending a reservation. The spool checks the digest
+    /// again on the snapshot it freezes after reservation.
+    pub(super) fn refresh_sqlite_measurement(
+        &self,
+        admitted: &mut Candidate,
+        limits: &Limits,
+        saved_observation: &str,
+    ) -> Result<Option<String>, String> {
+        if let Some(prefix) = sqlite_observation_prefix(admitted.source_kind())
+            && (self.observation != saved_observation
+                || self.sqlite_generation.as_ref() != Some(&source_observation(admitted)?))
+        {
+            let (digest, _) = admitted
+                .measure_sqlite_export(limits, None)
+                .map_err(|_| "Could not measure the approved session.")?;
+            let observation = format!("{prefix}:{digest}");
+            return Ok((observation != saved_observation).then_some(observation));
+        }
+        Ok(None)
+    }
+
+    /// Persist routing evidence without retaining provider handles in SQLite.
+    pub(super) fn source(&self) -> SelectedSource<'_> {
+        SelectedSource {
+            source_scope_id: &self.scope,
+            project_path: &self.project,
+            source_id: self.candidate.source_id(),
+            observation_key: &self.observation,
+            repository_origin: self.repository_origin.as_deref(),
+            recorded_project_paths: Some(&self.recorded_paths),
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[path = "../tests/sqlite_measurement_integration_tests.rs"]
+mod sqlite_measurement_tests;
 
 /// Memory-only position in the current policy's source sweep. A restart repeats
 /// the sweep; durable source keys and accepted state prevent duplicate jobs.
@@ -84,10 +128,10 @@ pub(super) fn discover_policy(
     .map(|(candidates, _, _)| candidates)
 }
 
-/// Apply the desktop source size limit when reading project or version evidence.
+/// Discovery can precede negotiation. Capture rechecks the service's current limit.
 pub(in crate::cloud) fn metadata_limits() -> Limits {
     Limits {
-        source_bytes: 128 * 1024 * 1024,
+        source_bytes: antiburn_cloud_capture::MAX_EXPANDED_BYTES,
         ..Limits::default()
     }
 }
@@ -95,7 +139,7 @@ pub(in crate::cloud) fn metadata_limits() -> Limits {
 /// Share a 512-entry budget across the remaining roots in one sweep page.
 /// Use provider source keys, not file age or the desktop activity date range.
 /// Keep bad sessions visible without discarding healthy selections or the cursor.
-/// Yield between OpenCode exports so other Cloud work can use the worker.
+/// Yield between SQLite exports so other Cloud work can use the worker.
 #[cfg(all(test, unix))]
 pub(super) fn discover_policy_page(
     policy: &Policy,
@@ -106,7 +150,7 @@ pub(super) fn discover_policy_page(
     discover_policy_page_with_clock(policy, current, cache, cursor, Instant::now)
 }
 
-/// Read a sweep page. The clock measures the OpenCode digest budget for the turn.
+/// Read a sweep page. The clock measures the SQLite export budget for the turn.
 #[cfg(all(test, unix))]
 pub(super) fn discover_policy_page_with_clock(
     policy: &Policy,
@@ -133,7 +177,7 @@ pub(super) fn scan_policy_page(
     let mut selected = Vec::new();
     let mut discovered = 0usize;
     let mut coverage = DiscoveryCoverage::default();
-    let mut opencode_digest_deadline = None;
+    let mut sqlite_export_deadline = None;
     for (index, root) in policy.roots.iter().enumerate().skip(cursor.root) {
         if !current() {
             return Err("Cloud account changed.".into());
@@ -172,8 +216,11 @@ pub(super) fn scan_policy_page(
         let budget = 512 - discovered;
         let page = if root.source_kind.is_codex_or_pi() {
             if inventory.as_ref().is_none_or(|(owner, _)| *owner != index) {
-                let scan = file_sources::TreeScan::new(root.source_kind, Path::new(&root.path))
-                    .map_err(|_| "Invalid session root.")?;
+                let Ok(scan) = file_sources::TreeScan::new(root.source_kind, Path::new(&root.path))
+                else {
+                    coverage.blocked = true;
+                    continue;
+                };
                 *inventory = Some((index, scan));
             }
             let (_, scan) = inventory.as_mut().expect("initialized above");
@@ -220,7 +267,7 @@ pub(super) fn scan_policy_page(
         };
         coverage.partial |= page.partial;
         discovered += page.visited;
-        for candidate in page.candidates {
+        for mut candidate in page.candidates {
             if !current() {
                 return Err("Cloud account changed.".into());
             }
@@ -349,9 +396,12 @@ pub(super) fn scan_policy_page(
             if !current() {
                 return Err("Cloud upload controls changed.".into());
             }
-            if candidate.source_kind() == CaptureSourceKind::OpenCodeSqliteV2 {
+            if matches!(
+                candidate.source_kind(),
+                CaptureSourceKind::OpenCodeSqliteV2 | CaptureSourceKind::CursorIdeComposer
+            ) {
                 let now = now();
-                if now >= *opencode_digest_deadline.get_or_insert(now + OPENCODE_DIGEST_SLICE) {
+                if now >= *sqlite_export_deadline.get_or_insert(now + SQLITE_EXPORT_SLICE) {
                     // One export can run past the budget. Keep the first unread
                     // source on the next page instead of reporting a gap.
                     coverage.opencode_slice_yielded = true;
@@ -368,10 +418,11 @@ pub(super) fn scan_policy_page(
                     ));
                 }
             }
-            let observation = match candidate_observation(
-                &candidate,
+            let (observation, sqlite_generation) = match candidate_observation(
+                &mut candidate,
                 &evidence,
-                repository_projects.as_ref().unwrap_or(&projects),
+                Some(repository_projects.as_ref().unwrap_or(&projects)),
+                &metadata_limits(),
             ) {
                 Ok(observation) => observation,
                 Err(_) => {
@@ -395,14 +446,35 @@ pub(super) fn scan_policy_page(
             } else {
                 exact_folder_group_id(&verified_folders, evidence.project_paths())
             };
+            let Some(recorded_paths) = evidence
+                .project_paths()
+                .iter()
+                .map(|path| {
+                    path.to_str()
+                        .filter(|path| valid_project_path(path))
+                        .map(str::to_owned)
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                coverage.blocked = true;
+                continue;
+            };
+            let Ok(candidate) = candidate.in_source_scope(&root.source_scope_id) else {
+                coverage.blocked = true;
+                continue;
+            };
+            if candidate.source_id().len() > 512 || recorded_paths.len() > 256 {
+                coverage.blocked = true;
+                continue;
+            }
             selected.push(Selection {
-                candidate: candidate
-                    .in_source_scope(&root.source_scope_id)
-                    .map_err(|_| "Could not bind a session source.")?,
+                candidate,
                 scope: root.source_scope_id.clone(),
                 project: project.to_owned(),
                 observation,
+                sqlite_generation,
                 repository_origin,
+                recorded_paths,
                 folder_group_id,
             });
         }
@@ -483,29 +555,25 @@ mod repository_paging_tests {
 pub(super) struct DiscoveryCoverage {
     pub(super) blocked: bool,
     pub(super) partial: bool,
+    /// Both SQLite exporters use this flag to yield to other scheduler work.
     pub(super) opencode_slice_yielded: bool,
     pub(super) tree_slice_yielded: bool,
 }
 
-/// Compare a fresh source generation and bounded metadata digest with the fixed
-/// job hint. This hint never replaces full project admission or capture checks.
+/// Return the job observation and, for SQLite, the generation used to size the export.
+/// Neither value replaces project admission or the spool's byte checks.
 fn candidate_observation(
-    candidate: &Candidate,
+    candidate: &mut Candidate,
     evidence: &antiburn_cloud_capture::ProjectEvidence,
-    projects: &antiburn_cloud_capture::ProjectSelection,
-) -> Result<String, String> {
-    if candidate.source_kind() == CaptureSourceKind::OpenCodeSqliteV2 {
+    projects: Option<&antiburn_cloud_capture::ProjectSelection>,
+    limits: &Limits,
+) -> Result<(String, Option<String>), String> {
+    if let Some(prefix) = sqlite_observation_prefix(candidate.source_kind()) {
+        let generation = source_observation(candidate)?;
         return candidate
-            .opencode_content_digest(&metadata_limits(), projects)
-            .map(|digest| format!("opencode-native-v1:{digest}"))
+            .measure_sqlite_export(limits, projects)
+            .map(|(digest, _)| (format!("{prefix}:{digest}"), Some(generation)))
             .map_err(|_| "Could not check the approved session's native content.".into());
-    }
-    #[cfg(unix)]
-    if candidate.source_kind() == CaptureSourceKind::CursorIdeComposer {
-        return candidate
-            .cursor_content_digest(&metadata_limits(), projects)
-            .map(|digest| format!("cursor-ide-native-v1:{digest}"))
-            .map_err(|_| "Could not check the approved Cursor composer's native content.".into());
     }
     if uses_file_generation(candidate) {
         #[cfg(unix)]
@@ -515,11 +583,20 @@ fn candidate_observation(
                 .flatten()
                 .collect::<Vec<_>>(),
         )
+        .map(|key| (key, None))
         .map_err(|_| "Could not check the session file generation.".into());
         #[cfg(not(unix))]
         return Err("Session capture is not supported on this platform.".into());
     }
-    legacy_file_observation(candidate, evidence)
+    legacy_file_observation(candidate, evidence).map(|key| (key, None))
+}
+
+fn sqlite_observation_prefix(kind: CaptureSourceKind) -> Option<&'static str> {
+    match kind {
+        CaptureSourceKind::OpenCodeSqliteV2 => Some("opencode-native-v1"),
+        CaptureSourceKind::CursorIdeComposer => Some("cursor-ide-native-v1"),
+        _ => None,
+    }
 }
 
 /// A fresh file capture must match the same local version at the spool pin.
@@ -537,17 +614,17 @@ fn uses_file_generation(candidate: &Candidate) -> bool {
 /// Read the new generation on both sides of that comparison. The spool checks
 /// the same generation again before it retries the reservation.
 pub(super) fn check_retry_observation(
-    candidate: &Candidate,
+    candidate: &mut Candidate,
     evidence: &antiburn_cloud_capture::ProjectEvidence,
-    projects: &antiburn_cloud_capture::ProjectSelection,
     saved: &str,
+    limits: &Limits,
 ) -> Result<String, String> {
-    let observed = candidate_observation(candidate, evidence, projects)?;
+    let (observed, _) = candidate_observation(candidate, evidence, None, limits)?;
     if observed == saved
         || (uses_file_generation(candidate)
             && !saved.starts_with(antiburn_cloud_capture::FILE_GENERATION_PREFIX)
             && legacy_file_observation(candidate, evidence)? == saved
-            && candidate_observation(candidate, evidence, projects)? == observed)
+            && candidate_observation(candidate, evidence, None, limits)?.0 == observed)
     {
         return Ok(observed);
     }
@@ -579,40 +656,31 @@ pub(in crate::cloud) fn discover_root_page(
     if remaining == 0 {
         return Err("Session discovery is still loading.".into());
     }
+    let limits = Limits {
+        discovery_sessions: remaining,
+        ..metadata_limits()
+    };
     match kind {
-        SourceKind::ClaudeJsonl => discover_claude_page(
-            Path::new(path),
-            after,
-            &Limits {
-                discovery_sessions: remaining,
-                ..Limits::default()
-            },
-        )
-        .map(|page| file_sources::Page {
-            visited: page.candidates.len(),
-            candidates: page.candidates,
-            next_cursor: page.next_cursor,
-            partial: false,
-        })
-        .map_err(|_| "Could not list the selected Claude source.".into()),
-        SourceKind::OpenCodeSqliteV2 => discover_opencode_page(
-            Path::new(path),
-            after,
-            &Limits {
-                discovery_sessions: remaining,
-                ..Limits::default()
-            },
-        )
-        .map(|page| file_sources::Page {
-            visited: page.candidates.len(),
-            candidates: page.candidates,
-            next_cursor: page.next_cursor,
-            partial: false,
-        })
-        .map_err(|_| {
-            "Could not list the selected session source. Check its access and supported format."
-                .into()
-        }),
+        SourceKind::ClaudeJsonl => discover_claude_page(Path::new(path), after, &limits)
+            .map(|page| file_sources::Page {
+                visited: page.candidates.len(),
+                candidates: page.candidates,
+                next_cursor: page.next_cursor,
+                partial: false,
+            })
+            .map_err(|_| "Could not list the selected Claude source.".into()),
+        SourceKind::OpenCodeSqliteV2 => discover_opencode_page(Path::new(path), after, &limits)
+            .map(|page| file_sources::Page {
+                visited: page.candidates.len(),
+                candidates: page.candidates,
+                next_cursor: page.next_cursor,
+                partial: false,
+            })
+            .map_err(|error| {
+                tracing::debug!(event = "cloud_opencode_discovery_failed", reason = ?error);
+                "Could not list the selected session source. Check its access and supported format."
+                    .into()
+            }),
         SourceKind::CodexJsonl
         | SourceKind::PiJsonl
         | SourceKind::CursorIdeComposer
@@ -620,13 +688,7 @@ pub(in crate::cloud) fn discover_root_page(
             kind,
             Path::new(path),
             after,
-            &file_sources::root_limits(
-                kind,
-                Limits {
-                    discovery_sessions: remaining,
-                    ..metadata_limits()
-                },
-            ),
+            &file_sources::root_limits(kind, limits),
         )
         .map_err(|_| {
             "Could not list the selected session source. Check access and source limits.".into()
@@ -643,7 +705,7 @@ pub(super) fn discover_root(
 ) -> Result<Vec<Candidate>, String> {
     let limits = Limits {
         discovery_sessions: remaining.max(1),
-        ..Limits::default()
+        ..metadata_limits()
     };
     let candidates = match kind {
         SourceKind::ClaudeJsonl => discover_claude(Path::new(path), &limits),
@@ -725,7 +787,7 @@ fn source_file_metadata(candidate: &Candidate) -> Result<Vec<Option<std::fs::Met
         {
             paths.push(candidate.source_path().with_extension("meta.json"));
         }
-        antiburn_cloud_capture::CaptureSourceKind::OpenCodeSqliteV2 => {
+        CaptureSourceKind::OpenCodeSqliteV2 | CaptureSourceKind::CursorIdeComposer => {
             let mut wal = candidate.source_path().as_os_str().to_owned();
             wal.push("-wal");
             paths.push(wal.into());

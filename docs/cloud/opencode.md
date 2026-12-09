@@ -87,6 +87,21 @@ The original layout and its `event_position` extension qualify for exclusion.
 Other `automation` layouts are unsupported. Discovery checks only its schema,
 and capture does not read, select, or export its rows.
 
+The verified OpenCode 2.4.5 `blob_v2` catalog is also excluded. Its `session_id`
+is a label. It has no foreign key, and OpenCode stores the bytes in separate
+files keyed by hash. Desktop validates the catalog schema without reading its
+rows. Neither a matching label nor a catalog hash proves ownership or adds
+media to a capture. Other `blob_v2` layouts are unsupported. The separate
+`blob_ref` and `blob` selection rules still apply.
+
+The OpenCode 2.4.5 inbox migration adds `wake_on_restart` as an integer with a
+`false` default and a `NOT NULL` constraint. Older inbox layouts can omit this
+column. When present, Desktop requires the native `INTEGER NOT NULL` shape
+with a literal `false` or `0` default. The typed stream does not carry schema
+defaults. It keeps the stored SQLite integer in each owned `session_inbox` row
+and keeps SQLite's actual `session_v2` column order, including the position of
+`time_busy` in a migrated database.
+
 This supports additive changes within the selection contract. It does not
 promise lossless support for an unknown future storage redesign. Views, virtual
 tables, generated columns, and selected `WITHOUT ROWID` tables are unsupported.
@@ -244,8 +259,9 @@ than casting an oversized cell to a BLOB.
 
 `Busy`, `Limit`, `InvalidSource`, `UnsupportedSource`, and `SourceChanged` are
 closed errors. Diagnostics contain no native values, paths, or raw SQLite
-messages. An error cannot publish a clipped capture. Interrupted bytes remain
-private under the spool's normal recovery rules.
+messages. Desktop logs the error category for a skipped OpenCode database at
+debug level. An error cannot publish a clipped capture.
+Interrupted bytes remain private under the spool's normal recovery rules.
 
 For a temporary lock or deadline, retry with a new capture after explicitly
 cancelling the interrupted one. For unsupported schema, keep the native store
@@ -280,6 +296,17 @@ about every historical producer.
   replaces schedules. The [event-position migration](https://github.com/anomalyco/opencode/blob/a9156f58ea38442c4a8adac8fd1c83ac7272a56f/packages/core/src/database/migration/20261116181958_automation_event_position.ts)
   adds the optional column. These pins establish the exclusion, not a new
   general OpenCode release range.
+- OpenCode `v2.4.5`, commit
+  [`891bb1ba`](https://github.com/anomalyco/opencode/tree/891bb1ba27226896e237752663fa4d9e5067ed1d):
+  the [blob catalog schema](https://github.com/anomalyco/opencode/blob/891bb1ba27226896e237752663fa4d9e5067ed1d/packages/core/src/blob-store/sql.ts)
+  defines the non-owned session label and separate file storage. The
+  [hash migration](https://github.com/anomalyco/opencode/blob/891bb1ba27226896e237752663fa4d9e5067ed1d/packages/core/src/database/migration/20261202041631_blob_hash.ts)
+  defines the SQLite layout Desktop excludes. The
+  [inbox migration](https://github.com/anomalyco/opencode/blob/891bb1ba27226896e237752663fa4d9e5067ed1d/packages/core/src/database/migration/20261201211559_inbox_wake_on_restart.ts)
+  adds `wake_on_restart`.
+  The [six-route fixture](../../fixtures/cloud/six-routes/README.md) covers a
+  populated catalog, selected inbox rows, and a parent outside the approved
+  folder.
 
 Focused checks:
 

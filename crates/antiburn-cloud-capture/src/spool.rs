@@ -13,9 +13,14 @@ use crate::protocol::{
 use crate::stream::{ChunkStream, NativeMetadata, chunk_name};
 use crate::*;
 use sha2::{Digest, Sha256};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, Metadata};
 use std::io::{Read, Seek};
 use std::path::Path;
+use std::time::SystemTime;
+
+mod inventory;
 
 const MAX_DIRECTORY_FILES: usize = 132;
 const LEGACY_CODEX_EXCLUSIONS: &str = ".codex-excluded";
@@ -62,6 +67,9 @@ pub struct Spool {
     root: Directory,
     limits: Limits,
     _lock: File,
+    next_attempt_deadline: Cell<Option<SystemTime>>,
+    // Keep the time of a failed check. A clock change must not undo an observed expiry.
+    damaged_entries: RefCell<BTreeMap<String, SystemTime>>,
 }
 
 impl Spool {
@@ -72,17 +80,16 @@ impl Spool {
     /// files require mode `0600` and one hard link. Another executor returns
     /// [`Error::Busy`].
     ///
-    /// Opening finishes interrupted publication and terminal deletion. It also
+    /// Opening removes an unpublished directory only when it is empty or holds
+    /// just its complete initial record. Conflicting names for one ID stay in
+    /// place. Opening also finishes terminal deletion,
     /// recovers a validated accepted status saved with an older pending state,
-    /// retains the accepted receipt, and releases its chunks. It does not resume
-    /// native reads or contact a transport.
+    /// and retires expired attempts. Accepted receipts and chunks stay until
+    /// the host commits progress and acknowledges them. Opening does not read
+    /// native sources or contact a transport.
     ///
-    /// One corrupt record can block the whole spool. Preserve its private files
-    /// for operator recovery; do not delete entries to make opening succeed.
-    /// Restore prior limits if lower limits no longer admit saved entries.
-    /// An unsupported saved manifest returns [`Error::UnsupportedFormat`] without
-    /// rewriting it or releasing its chunks. Use its original build to drain or
-    /// explicitly cancel; never change version fields or recompress a retry.
+    /// A damaged or unsupported capture stays in place for recovery and cannot
+    /// authorize another capture under its ID. Other valid entries can resume.
     pub fn open(root: &Path, limits: Limits) -> Result<Self> {
         limits.validate()?;
         let root = Directory::open(root)?;
@@ -92,27 +99,49 @@ impl Spool {
             Err(error) => return Err(error),
         };
         lock.try_lock().map_err(|_| Error::Busy)?;
-        let spool = Self {
+        let mut spool = Self {
             root,
             limits,
             _lock: lock,
+            next_attempt_deadline: Cell::new(None),
+            damaged_entries: RefCell::default(),
         };
         spool.recover_terminal_entries()?;
-        spool.usage()?;
+        spool.retire_expired_attempts(SystemTime::now())?;
         Ok(spool)
     }
 
-    /// Read bounded queue snapshots ordered by capture ID, including receipts.
+    /// Retire expired provisional transfers without contacting Cloud. Run on
+    /// startup, wake, and regular scheduler turns even when uploads are paused.
     ///
-    /// This does not read chunk bodies or contact the service. The host must
-    /// reconcile pending entries and acknowledge accepted ones separately.
-    pub fn entries(&self) -> Result<Vec<QueueEntry>> {
-        let mut entries = Vec::new();
-        for directory in self.directories()? {
-            entries.push(self.read_entry(&directory)?);
+    /// A retired attempt keeps its capture ID, reservation, manifest, plan,
+    /// finalization intent, and every chunk. Only matching integrity acceptance
+    /// or receipts for a replacement attempt can restore transfer credit.
+    pub fn retire_expired_attempts(&mut self, now: SystemTime) -> Result<()> {
+        if self.next_attempt_deadline.get().is_none_or(|at| at > now) {
+            return Ok(());
         }
-        entries.sort_by(|left, right| left.identity.capture_id.cmp(&right.identity.capture_id));
-        Ok(entries)
+        let entries = self.entries_at(now)?;
+        self.next_attempt_deadline.set(None);
+        for mut entry in entries {
+            if Self::retire_if_due(&mut entry, now) {
+                let result = self
+                    .root
+                    .open_dir(&entry.identity.capture_id)
+                    .and_then(|directory| {
+                        self.check_entry_layout(&directory, &entry)?;
+                        self.save(&directory, &entry)
+                    });
+                if result.is_err() {
+                    self.damaged_entries
+                        .get_mut()
+                        .insert(entry.identity.capture_id, now);
+                }
+            } else {
+                self.remember_deadline(&entry);
+            }
+        }
+        Ok(())
     }
 
     /// The host must obtain consent and bind this source to the destination
@@ -145,12 +174,14 @@ impl Spool {
             return Err(Error::IdentityMismatch);
         }
         let name = identity.capture_id.clone();
+        self.check_available_id(&name)?;
         match self.root.open_dir(&name) {
             Ok(directory) => {
                 let existing = self.read_directory_entry(&directory, &name)?;
                 if existing.identity != identity {
                     return Err(Error::IdentityMismatch);
                 }
+                self.check_entry_layout(&directory, &existing)?;
                 // A repeated capture call must not read a newer source generation.
                 return Ok(existing);
             }
@@ -160,18 +191,15 @@ impl Spool {
         self.capture_source(identity, candidate, sections, transport, None)
     }
 
-    /// Retry a proved capacity refusal under the same identity, without removing
-    /// the entry or replacing any saved bytes.
+    /// Retry an empty preparation under its fixed identity and saved request.
     ///
-    /// The host must durably record a definitive reservation backpressure result,
-    /// clear that retry permission before this call, and recheck current consent,
-    /// source identity, source observation, and project admission. Unknown prior
-    /// errors do not permit this call. A crash after retry starts requires normal
-    /// interrupted-capture recovery, not another inferred capacity retry.
+    /// The host must recheck current consent, source identity, observation, and
+    /// project admission. If the entry has no exact request, the host must have
+    /// recorded a definitive capacity refusal and clear its proof before retry.
     ///
-    /// Only a present `Preparing` entry with no reservation, manifest, plan,
-    /// status, completion, or files beyond `record.json` can retry. Missing,
-    /// quarantined, reserved, and partial entries fail without changing bytes.
+    /// No manifest, plan, status, completion or files beyond `record.json` may
+    /// exist. An empty entry with a known reservation and exact request must
+    /// receive the same reservation again before reading content.
     pub fn retry_reservation(
         &mut self,
         identity: CaptureIdentity,
@@ -183,18 +211,52 @@ impl Spool {
         if identity.source_id != candidate.source_id {
             return Err(Error::IdentityMismatch);
         }
+        self.check_available_id(&identity.capture_id)?;
         let directory = self.root.open_dir(&identity.capture_id)?;
         let entry = self.read_directory_entry(&directory, &identity.capture_id)?;
         if entry.identity != identity {
             return Err(Error::IdentityMismatch);
         }
         if entry.state != CaptureState::Preparing
-            || entry.reservation_id.is_some()
+            || (entry.reservation_id.is_some() && entry.reservation_request.is_none())
             || !Self::preparation_is_empty(&entry, &directory)?
         {
             return Err(Error::InterruptedCapture);
         }
-        self.capture_source(identity, candidate, sections, transport, Some(directory))
+        self.capture_source(
+            identity,
+            candidate,
+            sections,
+            transport,
+            Some((directory, entry)),
+        )
+    }
+
+    /// Reconcile an unknown reservation reply without opening the provider
+    /// source. The host must verify current account, destination, and consent.
+    /// Save the returned reservation before allowing cancellation or a later
+    /// capture of the same, rechecked source generation. A lost spool lock or a
+    /// changed preparation prevents saving the reply.
+    pub fn replay_reservation(
+        &mut self,
+        identity: &CaptureIdentity,
+        transport: &mut impl Transport,
+    ) -> Result<QueueEntry> {
+        identity.validate()?;
+        let (directory, mut entry) = self.open_entry(&identity.capture_id)?;
+        if entry.identity != *identity {
+            return Err(Error::IdentityMismatch);
+        }
+        if !entry.can_replay_reservation() || !Self::preparation_is_empty(&entry, &directory)? {
+            return Err(Error::InterruptedCapture);
+        }
+        let maximum_expanded = entry
+            .reservation_request
+            .as_ref()
+            .ok_or(Error::CorruptSpool)?
+            .maximum_expanded_bytes;
+        self.reserve_preparation(&mut entry, maximum_expanded, transport)?;
+        Ok(entry)
     }
 
     /// Prepare bounded source reads and reserve before saving native bytes.
@@ -205,9 +267,33 @@ impl Spool {
         candidate: &Candidate,
         sections: MetadataSections,
         transport: &mut impl Transport,
-        directory: Option<Directory>,
+        existing: Option<(Directory, QueueEntry)>,
     ) -> Result<QueueEntry> {
         validate_sections(&sections)?;
+        let limits = &self.limits;
+        let saved_maximum = existing
+            .as_ref()
+            .and_then(|(_, entry)| entry.reservation_request.as_ref())
+            .map(|request| request.maximum_expanded_bytes);
+        // Workspace proof can exceed a small session's export. Apply its measured
+        // size to the spool writer, not to the provider's independent proof reads.
+        #[cfg(unix)]
+        let sqlite_bytes = candidate.sqlite_export.as_ref().map_or_else(
+            || {
+                let maximum = saved_maximum
+                    .unwrap_or(limits.capture_bytes)
+                    .min(limits.capture_bytes);
+                limits.source_bytes.min(maximum.saturating_sub(1))
+            },
+            |(_, bytes)| *bytes,
+        );
+        if candidate
+            .sqlite_export
+            .as_ref()
+            .is_some_and(|(_, bytes)| *bytes > limits.source_bytes)
+        {
+            return Err(Error::Limit);
+        }
         if let Some(selection) = &candidate.project_selection {
             selection.verify_directories()?;
         }
@@ -227,7 +313,7 @@ impl Spool {
                     let maximum = if index > 0 {
                         METADATA_BYTES
                     } else {
-                        self.limits.source_bytes
+                        limits.source_bytes
                     };
                     if metadata.len() > maximum {
                         return Err(Error::Limit);
@@ -250,7 +336,7 @@ impl Spool {
                 )
             }
             CandidateSource::Codex(source, _) | CandidateSource::Pi(source) => {
-                let (mut file, pinned) = source.pin(&self.limits)?;
+                let (mut file, pinned) = source.pin(limits)?;
                 verify_file_generation(
                     transport.expected_file_generation(),
                     std::slice::from_ref(&pinned),
@@ -270,18 +356,16 @@ impl Spool {
                 (PreparedSource::HeaderFile { file, pinned }, size, 1)
             }
             #[cfg(unix)]
-            CandidateSource::OpenCode(source) => (
-                PreparedSource::OpenCode(source),
-                self.limits.source_bytes,
-                1,
-            ),
+            CandidateSource::OpenCode(source) => {
+                (PreparedSource::OpenCode(source), sqlite_bytes, 1)
+            }
             #[cfg(unix)]
             CandidateSource::Cursor(source) => {
                 let selection = candidate
                     .project_selection
                     .as_ref()
                     .ok_or(Error::InvalidSource)?;
-                let pin = source.pin(&self.limits)?;
+                let pin = source.pin(limits)?;
                 if let Some(pin) = &pin {
                     verify_file_generation(
                         transport.expected_file_generation(),
@@ -290,7 +374,7 @@ impl Spool {
                 }
                 let bytes = pin
                     .as_ref()
-                    .map_or(self.limits.source_bytes, crate::cursor::CursorPin::len);
+                    .map_or(sqlite_bytes, crate::cursor::CursorPin::len);
                 (
                     PreparedSource::Cursor {
                         source,
@@ -302,41 +386,72 @@ impl Spool {
                 )
             }
         };
-        let maximum_expanded = native_bytes
-            .checked_add(METADATA_BYTES)
-            .ok_or(Error::Limit)?;
-        if maximum_expanded > self.limits.capture_bytes {
+        // Every capture needs a nonempty metadata stream. Reserve up to its
+        // upper bound, then check its encoded length before freezing the capture.
+        if native_bytes >= limits.capture_bytes {
             return Err(Error::Limit);
         }
+        if saved_maximum.is_some_and(|maximum| native_bytes >= maximum) {
+            return Err(Error::SourceChanged);
+        }
+        let maximum_expanded = (native_bytes + METADATA_BYTES)
+            .min(limits.capture_bytes)
+            .min(saved_maximum.unwrap_or(limits.capture_bytes));
         let (used, count) = self.usage()?;
         let maximum_compressed =
             maximum_expanded + native_bytes / 100 + native_streams as u64 * 1024 + 2048;
-        let new_entry = directory.is_none();
+        let new_entry = existing.is_none();
         let disk_reservation = maximum_compressed + if new_entry { 2 * RECORD_BYTES } else { 0 };
         if (new_entry && count >= self.limits.queue_entries)
             || disk_reservation > self.limits.spool_bytes.saturating_sub(used)
         {
             return Err(Error::SpoolCapacity);
         }
-        let mut entry = QueueEntry {
-            identity,
-            state: CaptureState::Preparing,
-            reservation_id: None,
-            manifest: None,
-            upload_plan: None,
-            server_status: None,
-            completion_submitted: false,
+        let (directory, mut entry) = match existing {
+            Some((directory, entry)) => (Some(directory), entry),
+            None => (
+                None,
+                QueueEntry {
+                    identity,
+                    state: CaptureState::Preparing,
+                    reservation_id: None,
+                    reservation_request: None,
+                    upload_attempt: None,
+                    attempt_retired: false,
+                    manifest: None,
+                    upload_plan: None,
+                    server_status: None,
+                    completion_submitted: false,
+                },
+            ),
         };
-        let directory = match directory {
-            Some(directory) => directory,
-            None => self.create_entry(&entry.identity.capture_id, &entry)?,
-        };
-        let reservation_id = transport.reserve(&entry.identity, maximum_expanded)?;
-        if !safe_id(&reservation_id) {
-            return Err(Error::InvalidServerStatus);
+        if entry.reservation_request.is_none() {
+            entry.reservation_request =
+                transport.reservation_request(&entry.identity, maximum_expanded)?;
+            if let Some(request) = &entry.reservation_request {
+                if !request.valid_for(&entry.identity)
+                    || request.maximum_expanded_bytes != maximum_expanded
+                    || request.native_session_id != candidate.native_session_id()
+                {
+                    return Err(Error::IdentityMismatch);
+                }
+                if let Some(directory) = &directory {
+                    // Legacy capacity retries must also save the request before dispatch.
+                    self.save(directory, &entry)?;
+                }
+            }
         }
-        entry.reservation_id = Some(reservation_id);
-        self.save(&directory, &entry)?;
+        if directory.is_none() {
+            self.create_entry(&entry.identity.capture_id, &entry)?;
+        }
+        if entry
+            .reservation_request
+            .as_ref()
+            .is_some_and(|request| request.native_session_id != candidate.native_session_id())
+        {
+            return Err(Error::SourceChanged);
+        }
+        let directory = self.reserve_preparation(&mut entry, maximum_expanded, transport)?;
         transport.check_source_authority()?;
 
         let (mut streams, metadata) = match prepared {
@@ -345,27 +460,74 @@ impl Spool {
                 files,
                 pinned,
             } => capture_claude(&directory, candidate, source, files, pinned, sections)?,
-            PreparedSource::HeaderFile { file, pinned } => {
-                capture_header_file(&directory, candidate, file, pinned, sections)?
-            }
+            PreparedSource::HeaderFile { file, pinned } => capture_header_file(
+                &directory,
+                candidate,
+                file,
+                pinned,
+                sections,
+                maximum_expanded,
+            )?,
             #[cfg(unix)]
             PreparedSource::OpenCode(source) => {
-                capture_opencode(&directory, candidate, source, &self.limits, sections)?
+                capture_opencode(self, &directory, candidate, source, native_bytes, sections)?
             }
             #[cfg(unix)]
             PreparedSource::Cursor {
                 source,
                 selection,
                 pin,
-            } => capture_cursor(&directory, source, selection, pin, &self.limits, sections)?,
+            } => capture_cursor(
+                self,
+                &directory,
+                source,
+                selection,
+                pin,
+                native_bytes,
+                sections,
+            )?,
         };
-        validate_section_bindings(&metadata.sections, &streams)?;
-        let metadata_fingerprint = metadata.stable_fingerprint()?;
-        let metadata = encode_bounded(&metadata, METADATA_BYTES)?;
+        let validate_export = || {
+            if candidate.sqlite_export.as_ref().is_some_and(|(digest, _)| {
+                streams.first().map(|stream| &stream.expanded_sha256) != Some(digest)
+            }) {
+                return Err(Error::SourceChanged);
+            }
+            validate_section_bindings(&metadata.sections, &streams)?;
+            let fingerprint = metadata.stable_fingerprint()?;
+            let metadata = encode_bounded(&metadata, METADATA_BYTES)?;
+            let native_size: u64 = streams.iter().map(|stream| stream.expanded_bytes).sum();
+            if native_size + metadata.len() as u64 > maximum_expanded {
+                return Err(Error::Limit);
+            }
+            Ok((fingerprint, metadata))
+        };
+        let (metadata_fingerprint, metadata) = match validate_export() {
+            Ok(metadata) => metadata,
+            Err(error @ (Error::Limit | Error::SourceChanged)) => {
+                // These chunks came from this preparation. Keep the reservation
+                // record. No manifest or upload plan exists.
+                self.check_lock()?;
+                for stream in &streams {
+                    for chunk in &stream.chunks {
+                        directory.remove(
+                            &chunk_name(&ChunkKey {
+                                stream_id: stream.stream_id.clone(),
+                                index: chunk.index,
+                            }),
+                            false,
+                        )?;
+                    }
+                }
+                directory.sync()?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         let stream_count = streams.len() + 1;
         let (id, role, schema) =
             stream_spec(candidate.source_kind(), stream_count - 1, stream_count);
-        let mut stream = ChunkStream::new(&directory, id, METADATA_BYTES + 2048);
+        let mut stream = ChunkStream::new(&directory, id, METADATA_BYTES);
         stream.write(&metadata)?;
         streams.push(stream.finish(role, schema)?);
         let mut manifest = CaptureManifest {
@@ -467,20 +629,44 @@ impl Spool {
     /// The caller must recheck current consent and authorization before each
     /// turn. Errors never authorize a new identity, destination, or body.
     /// `Preparing` returns [`Error::InterruptedCapture`]. Acceptance saves state
-    /// and verified status together before releasing chunks; its receipt remains
-    /// until [`Self::acknowledge_accepted`].
+    /// and verified status together. Its receipt and chunks remain until the
+    /// host commits its progress and calls [`Self::acknowledge_accepted`].
     pub fn resume_step(
         &mut self,
         identity: &CaptureIdentity,
         transport: &mut impl Transport,
     ) -> Result<ResumeStep> {
+        self.advance_capture(identity, transport, true)
+    }
+
+    /// Advance a capture whose host owns the finalization replay budget.
+    ///
+    /// Poll an existing finalization intent even if its reply was lost. The host
+    /// can call [`Self::replay_finalization`] after the poll. That call saves a
+    /// successful submission on the attempt before any further work.
+    /// Return after saving and checking a replacement so the host can use its
+    /// retry state on the next turn.
+    pub fn resume_step_without_finalization_replay(
+        &mut self,
+        identity: &CaptureIdentity,
+        transport: &mut impl Transport,
+    ) -> Result<ResumeStep> {
+        self.advance_capture(identity, transport, false)
+    }
+
+    fn advance_capture(
+        &mut self,
+        identity: &CaptureIdentity,
+        transport: &mut impl Transport,
+        replay_finalization: bool,
+    ) -> Result<ResumeStep> {
         identity.validate()?;
         let name = &identity.capture_id;
-        let directory = self.root.open_dir(name)?;
-        let mut entry = self.read_directory_entry(&directory, name)?;
+        let (directory, mut entry) = self.open_entry(name)?;
         if entry.identity != *identity {
             return Err(Error::IdentityMismatch);
         }
+        self.recheck_damaged_entry(&directory, &mut entry)?;
         if entry.state == CaptureState::Preparing {
             return Err(Error::InterruptedCapture);
         }
@@ -488,72 +674,267 @@ impl Spool {
             entry.state,
             CaptureState::Accepted | CaptureState::Cancelled
         ) {
-            if entry.state == CaptureState::Accepted {
-                self.release_accepted_bytes(name)?;
-            }
             return step_result(entry, None);
+        }
+        if Self::retire_if_due(&mut entry, SystemTime::now()) {
+            self.save(&directory, &entry)?;
         }
         let manifest = entry.manifest.clone().ok_or(Error::CorruptSpool)?;
         let reservation = entry.reservation_id.clone().ok_or(Error::CorruptSpool)?;
         let plan = match entry.upload_plan.clone() {
             Some(plan) => plan,
-            None => transport.negotiate(&reservation, &manifest)?,
+            None => {
+                let plan = self.transfer_call(&directory, &mut entry, transport, |transport| {
+                    let plan =
+                        transport.negotiate_with_spool_check(&reservation, &manifest, &|| {
+                            self.check_lock()
+                        })?;
+                    validate_plan(&plan, &manifest)?;
+                    Ok(plan)
+                })?;
+                entry.upload_plan = Some(plan.clone());
+                self.save(&directory, &entry)?;
+                plan
+            }
         };
-        validate_plan(&plan, &manifest)?;
-        if entry.upload_plan.is_none() {
-            entry.upload_plan = Some(plan.clone());
-            self.save(&directory, &entry)?;
+        let attempt = entry.upload_attempt.clone();
+        let confirmed = self.reconcile_status(
+            &directory,
+            &mut entry,
+            transport,
+            &reservation,
+            &manifest,
+            &plan,
+        )?;
+        if entry.state == CaptureState::Accepted
+            || (!replay_finalization && entry.upload_attempt != attempt)
+        {
+            return step_result(entry, None);
         }
-        let status = transport.status(&reservation, &manifest, &plan)?;
-        let confirmed = self.save_status(&directory, &mut entry, status)?;
-        if entry.state == CaptureState::Accepted {
+        if entry.attempt_retired && entry.state != CaptureState::AwaitingIntegrity {
+            self.renew_attempt(
+                &directory,
+                &mut entry,
+                transport,
+                (&reservation, &manifest, &plan),
+            )?;
             return step_result(entry, None);
         }
         let missing = plan.chunks.iter().find(|chunk| {
             chunk.disposition == ChunkDisposition::Upload && !confirmed.contains(&chunk.key)
         });
-        if let Some(planned) = missing {
+        if let Some(planned) = missing
+            && !entry.attempt_retired
+        {
             let chunk = manifest.chunk(&planned.key).ok_or(Error::CorruptSpool)?;
             let body = self.checked_part(&directory, &planned.key, chunk)?;
-            transport.upload_part(
+            self.transfer_call(&directory, &mut entry, transport, |transport| {
+                transport.upload_part_with_spool_check(
+                    &reservation,
+                    &manifest,
+                    &plan,
+                    (&planned.key, chunk),
+                    &mut body.take(chunk.compressed_bytes),
+                    &|| self.check_lock(),
+                )
+            })?;
+            let confirmed = self.reconcile_status(
+                &directory,
+                &mut entry,
+                transport,
                 &reservation,
                 &manifest,
                 &plan,
-                &planned.key,
-                chunk,
-                &mut body.take(chunk.compressed_bytes),
             )?;
-            let status = transport.status(&reservation, &manifest, &plan)?;
-            let confirmed = self.save_status(&directory, &mut entry, status)?;
             if !confirmed.contains(&planned.key) {
+                if entry.attempt_retired {
+                    return step_result(entry, None);
+                }
                 return Err(Error::Transport(crate::TransportError::Offline));
             }
             return step_result(entry, Some(planned.key.clone()));
         }
-        if !entry.completion_submitted {
+        if !entry.completion_submitted
+            && (replay_finalization || entry.state != CaptureState::AwaitingIntegrity)
+        {
             // Save intent before the idempotent completion request.
             entry.state = CaptureState::AwaitingIntegrity;
             self.save(&directory, &entry)?;
-            transport.complete(&reservation, &manifest, &plan)?;
-            entry.completion_submitted = true;
-            self.save(&directory, &entry)?;
-            let status = transport.status(&reservation, &manifest, &plan)?;
-            self.save_status(&directory, &mut entry, status)?;
+            self.submit_finalization(
+                &directory,
+                &mut entry,
+                transport,
+                (&reservation, &manifest, &plan),
+                false,
+            )?;
+            if entry.state != CaptureState::AwaitingIntegrity {
+                // A replacement observed during submission has no confirmed parts yet.
+                return step_result(entry, None);
+            }
+            self.reconcile_status(
+                &directory,
+                &mut entry,
+                transport,
+                &reservation,
+                &manifest,
+                &plan,
+            )?;
         }
         step_result(entry, None)
     }
 
-    /// Commit verified acceptance with its state before releasing saved chunks.
-    fn save_status(
+    /// Replay a saved finalization after a status probe. Call only under current
+    /// authority and bounded backoff. A conflict can renew the same lease even
+    /// before the fixed deadline. The transport must count each replay it sends,
+    /// including a second request after same-attempt renewal. If renewal changes
+    /// the attempt, save it and reconcile status before submitting again.
+    /// A `202` keeps all chunks.
+    pub fn replay_finalization(
+        &mut self,
+        identity: &CaptureIdentity,
+        reason: FinalizationReplay,
+        transport: &mut impl Transport,
+    ) -> Result<ResumeStep> {
+        identity.validate()?;
+        let (directory, mut entry) = self.open_entry(&identity.capture_id)?;
+        if entry.identity != *identity {
+            return Err(Error::IdentityMismatch);
+        }
+        self.recheck_damaged_entry(&directory, &mut entry)?;
+        if entry.state != CaptureState::AwaitingIntegrity {
+            return Err(Error::InterruptedCapture);
+        }
+        let manifest = entry.manifest.clone().ok_or(Error::CorruptSpool)?;
+        let plan = entry.upload_plan.clone().ok_or(Error::CorruptSpool)?;
+        let reservation = entry.reservation_id.clone().ok_or(Error::CorruptSpool)?;
+        self.submit_finalization(
+            &directory,
+            &mut entry,
+            transport,
+            (&reservation, &manifest, &plan),
+            reason == FinalizationReplay::AfterConflict,
+        )?;
+        step_result(entry, None)
+    }
+
+    fn submit_finalization(
         &self,
         directory: &Directory,
         entry: &mut QueueEntry,
-        status: ServerStatus,
-    ) -> Result<std::collections::BTreeSet<ChunkKey>> {
-        let manifest = entry.manifest.as_ref().ok_or(Error::CorruptSpool)?;
-        let plan = entry.upload_plan.as_ref().ok_or(Error::CorruptSpool)?;
+        transport: &mut impl Transport,
+        binding: (&str, &CaptureManifest, &UploadPlan),
+        after_conflict: bool,
+    ) -> Result<()> {
+        let (reservation, manifest, plan) = binding;
+        let result = self.transfer_call(directory, entry, transport, |transport| {
+            let response = if after_conflict {
+                transport.replay_finalization(reservation, manifest, plan)
+            } else {
+                transport.complete(reservation, manifest, plan)
+            };
+            Ok(response?)
+        });
+        if matches!(result, Err(Error::Transport(TransportError::Conflict)))
+            && (!after_conflict || entry.upload_attempt.is_some())
+        {
+            let previous_attempt = entry.upload_attempt.clone();
+            self.renew_attempt(directory, entry, transport, binding)?;
+            if entry.upload_attempt != previous_attempt {
+                // Only status for the renewed attempt can confirm its parts.
+                return Ok(());
+            }
+            self.transfer_call(directory, entry, transport, |transport| {
+                Ok(transport.replay_finalization(reservation, manifest, plan)?)
+            })?;
+        } else {
+            result?;
+        }
+        if entry.state == CaptureState::AwaitingIntegrity && !entry.completion_submitted {
+            // An acknowledgment can omit attempt metadata. Keep the saved
+            // attempt; only matching status can confirm its receipts.
+            self.check_lock()?;
+            entry.completion_submitted = true;
+            self.save(directory, entry)?;
+        }
+        Ok(())
+    }
+
+    fn renew_attempt(
+        &self,
+        directory: &Directory,
+        entry: &mut QueueEntry,
+        transport: &mut impl Transport,
+        (reservation, manifest, plan): (&str, &CaptureManifest, &UploadPlan),
+    ) -> Result<()> {
+        transport.set_recovery_context(
+            entry.upload_attempt.as_ref(),
+            entry.state == CaptureState::AwaitingIntegrity,
+        );
+        self.check_lock()?;
+        let result = transport.renew_transfer(reservation, manifest, Some(plan));
+        let attempt = transport.take_upload_attempt();
+        self.check_lock()?;
+        let first_attempt = entry.upload_attempt.is_none() && attempt.is_some();
+        if Self::update_attempt(entry, attempt)? {
+            if first_attempt {
+                // A refused legacy finalization needs a new submission after status.
+                entry.completion_submitted = false;
+            }
+            self.save(directory, entry)?;
+        }
+        result?;
+        if entry.attempt_retired {
+            // Cloud can still consider the old attempt live when the local clock is ahead.
+            return Err(Error::Transport(TransportError::Offline));
+        }
+        Ok(())
+    }
+
+    /// Commit only receipts that bind to this exact manifest, plan and attempt.
+    fn reconcile_status(
+        &self,
+        directory: &Directory,
+        entry: &mut QueueEntry,
+        transport: &mut impl Transport,
+        reservation: &str,
+        manifest: &CaptureManifest,
+        plan: &UploadPlan,
+    ) -> Result<BTreeSet<ChunkKey>> {
+        transport.set_recovery_context(
+            entry.upload_attempt.as_ref(),
+            entry.state == CaptureState::AwaitingIntegrity,
+        );
+        self.check_lock()?;
+        let result = transport.status_with_spool_check(
+            reservation,
+            manifest,
+            plan,
+            &|| self.check_lock(),
+            &mut |attempt| {
+                self.check_lock()?;
+                if Self::update_attempt(entry, Some(attempt))? {
+                    self.save(directory, entry)?;
+                }
+                Ok(())
+            },
+        );
+        let attempt = transport.take_upload_attempt();
+        self.check_lock()?;
+        let status = result?;
+        if entry.upload_attempt.is_some() && entry.upload_attempt != attempt {
+            return Err(Error::InvalidServerStatus);
+        }
         let confirmed = validate_status(&status, manifest, plan)?;
         validate_status_progress(entry.server_status.as_ref(), &status)?;
+        let attempt_changed = Self::update_attempt(entry, attempt)?;
+        if entry.attempt_retired && !status.integrity_accepted {
+            // The deadline can pass during the status request. Keep the saved
+            // finalization intent, but use no provisional receipts from this attempt.
+            if attempt_changed {
+                self.save(directory, entry)?;
+            }
+            return Ok(BTreeSet::new());
+        }
         let state = if status.integrity_accepted {
             CaptureState::Accepted
         } else if entry.state == CaptureState::AwaitingIntegrity
@@ -568,15 +949,132 @@ impl Spool {
         } else {
             entry.state
         };
-        if entry.state != state || entry.server_status.as_ref() != Some(&status) {
+        if attempt_changed || entry.state != state || entry.server_status.as_ref() != Some(&status)
+        {
             entry.state = state;
             entry.server_status = Some(status);
             self.save(directory, entry)?;
         }
-        if entry.state == CaptureState::Accepted {
-            self.release_accepted_bytes(&entry.identity.capture_id)?;
-        }
         Ok(confirmed)
+    }
+
+    /// Save the attempt from a validated transfer response. An error can follow
+    /// a successful renewal whose attempt still needs to be saved.
+    fn transfer_call<T: Transport, R>(
+        &self,
+        directory: &Directory,
+        entry: &mut QueueEntry,
+        transport: &mut T,
+        call: impl FnOnce(&mut T) -> Result<R>,
+    ) -> Result<R> {
+        transport.set_recovery_context(
+            entry.upload_attempt.as_ref(),
+            entry.state == CaptureState::AwaitingIntegrity,
+        );
+        self.check_lock()?;
+        let result = call(transport);
+        let attempt = transport.take_upload_attempt();
+        self.check_lock()?;
+        if matches!(result, Ok(_) | Err(Error::Transport(_)))
+            && Self::update_attempt(entry, attempt)?
+        {
+            self.save(directory, entry)?;
+        }
+        result
+    }
+
+    /// Reserve only while this executor owns the spool. Save the reply only if
+    /// the same preparation is still empty and its record has not changed.
+    fn reserve_preparation(
+        &self,
+        entry: &mut QueueEntry,
+        maximum_expanded: u64,
+        transport: &mut impl Transport,
+    ) -> Result<Directory> {
+        transport.set_recovery_context(entry.upload_attempt.as_ref(), false);
+        self.check_lock()?;
+        let reservation = match &entry.reservation_request {
+            Some(request) => transport.reserve_saved(request)?,
+            None => transport.reserve(&entry.identity, maximum_expanded)?,
+        };
+        let attempt = transport.take_upload_attempt();
+        self.check_lock()?;
+        let (directory, saved) = self.open_entry(&entry.identity.capture_id)?;
+        if saved != *entry || !Self::preparation_is_empty(entry, &directory)? {
+            return Err(Error::InterruptedCapture);
+        }
+        if !safe_id(&reservation)
+            || entry
+                .reservation_id
+                .as_ref()
+                .is_some_and(|saved| *saved != reservation)
+        {
+            return Err(Error::InvalidServerStatus);
+        }
+        entry.reservation_id = Some(reservation);
+        Self::update_attempt(entry, attempt)?;
+        self.save(&directory, entry)?;
+        Ok(directory)
+    }
+
+    /// Keep a fixed deadline per ID. The first ID invalidates unbound receipts,
+    /// but does not prove that Cloud replaced a pending finalization.
+    fn update_attempt(entry: &mut QueueEntry, attempt: Option<UploadAttempt>) -> Result<bool> {
+        let mut changed = false;
+        if let Some(attempt) = attempt {
+            let attempt = UploadAttempt::new(&attempt.id, attempt.expires_at)?;
+            if entry.upload_attempt.as_ref() != Some(&attempt) {
+                if entry
+                    .upload_attempt
+                    .as_ref()
+                    .is_some_and(|saved| !attempt.is_newer_than(saved))
+                {
+                    return Err(Error::InvalidServerStatus);
+                }
+                if !entry
+                    .server_status
+                    .as_ref()
+                    .is_some_and(|status| status.integrity_accepted)
+                {
+                    entry.server_status = None;
+                    if entry.upload_attempt.is_some() {
+                        entry.completion_submitted = false;
+                        if entry.state == CaptureState::AwaitingIntegrity {
+                            entry.state = CaptureState::Queued;
+                        }
+                    }
+                }
+                entry.upload_attempt = Some(attempt);
+                entry.attempt_retired = false;
+                changed = true;
+            }
+        }
+        Ok(Self::retire_if_due(entry, SystemTime::now()) || changed)
+    }
+
+    fn remember_deadline(&self, entry: &QueueEntry) {
+        if let Some(deadline) = active_deadline(entry)
+            && self
+                .next_attempt_deadline
+                .get()
+                .is_none_or(|at| deadline < at)
+        {
+            self.next_attempt_deadline.set(Some(deadline));
+        }
+    }
+
+    fn retire_if_due(entry: &mut QueueEntry, now: SystemTime) -> bool {
+        let stale_receipts = entry.attempt_retired
+            && entry
+                .server_status
+                .as_ref()
+                .is_some_and(|status| !status.integrity_accepted);
+        if stale_receipts || active_deadline(entry).is_some_and(|at| at <= now) {
+            entry.attempt_retired = true;
+            entry.server_status = None;
+            return true;
+        }
+        false
     }
 
     /// Check that the same preparation still has only its queue record.
@@ -593,6 +1091,7 @@ impl Spool {
         }
         entry.identity.validate()?;
         let name = &entry.identity.capture_id;
+        self.check_available_id(name)?;
         let directory = self.root.open_dir(name)?;
         Ok(self.read_directory_entry(&directory, name)? == *entry
             && Self::preparation_is_empty(entry, &directory)?)
@@ -604,7 +1103,7 @@ impl Spool {
     /// cancellation first. Recheck the record and directory before the atomic
     /// rename that starts local deletion. Preserve accepted and staged bytes.
     pub fn cancel_empty_preparation(&mut self, entry: &QueueEntry) -> Result<()> {
-        if !self.is_empty_preparation(entry)? {
+        if entry.can_replay_reservation() || !self.is_empty_preparation(entry)? {
             return Err(Error::InterruptedCapture);
         }
         self.release_entry(&entry.identity.capture_id)
@@ -627,23 +1126,31 @@ impl Spool {
     /// Accepted entries return [`Error::AlreadyAccepted`] and retain their receipt.
     pub fn cancel(&mut self, identity: &CaptureIdentity) -> Result<()> {
         identity.validate()?;
+        self.check_lock()?;
         let name = &identity.capture_id;
+        self.check_available_id(name)?;
         let directory = self.root.open_dir(name)?;
         let mut entry = self.read_directory_entry(&directory, name)?;
         if entry.identity != *identity {
             return Err(Error::IdentityMismatch);
         }
-        if entry.state == CaptureState::Accepted {
+        if entry.state == CaptureState::Accepted
+            || entry
+                .server_status
+                .as_ref()
+                .is_some_and(|status| status.integrity_accepted)
+        {
             return Err(Error::AlreadyAccepted);
         }
-        Self::deletable_files(&directory)?;
+        self.check_entry_layout(&directory, &entry)?;
         entry.state = CaptureState::Cancelled;
         self.save(&directory, &entry)?;
         self.release_entry(name)
     }
 
-    /// Call only after the host durably saves the accepted fingerprint and
-    /// terminal request state. Until then, the accepted receipt stays queued.
+    /// Call only after the host commits the accepted fingerprint, transfer
+    /// progress, and terminal request state. This releases the receipt and
+    /// all remaining retry chunks, even when an old build released some early.
     ///
     /// The identity must match exactly. Pending entries return
     /// [`Error::NotAccepted`]. An I/O failure may leave deletion in progress;
@@ -661,6 +1168,7 @@ impl Spool {
     }
 
     fn create_entry(&self, name: &str, entry: &QueueEntry) -> Result<Directory> {
+        self.check_available_id(name)?;
         let pending_name = format!(".new-{}", entry.identity.capture_id);
         let pending = self.root.create_dir(&pending_name)?;
         self.save(&pending, entry)?;
@@ -669,7 +1177,11 @@ impl Spool {
     }
 
     fn save(&self, directory: &Directory, entry: &QueueEntry) -> Result<()> {
-        directory.save_record(&encode_bounded(entry, RECORD_BYTES)?)
+        let record = encode_bounded(entry, RECORD_BYTES)?;
+        self.check_lock()?;
+        directory.save_record(&record)?;
+        self.remember_deadline(entry);
+        Ok(())
     }
 
     fn read_entry(&self, name: &str) -> Result<QueueEntry> {
@@ -677,15 +1189,25 @@ impl Spool {
     }
 
     fn read_directory_entry(&self, directory: &Directory, name: &str) -> Result<QueueEntry> {
-        let record: serde_json::Value =
-            serde_json::from_slice(&directory.read_bounded("record.json", RECORD_BYTES)?)?;
-        if let Some(manifest) = record.get("manifest").filter(|value| !value.is_null())
-            && manifest.get("version").and_then(serde_json::Value::as_u64)
-                != Some(u64::from(CAPTURE_VERSION))
-        {
-            return Err(Error::UnsupportedFormat);
+        let bytes = directory.read_bounded("record.json", RECORD_BYTES)?;
+        match serde_json::from_slice(&bytes) {
+            Ok(entry) => Self::validate_entry(name, entry),
+            Err(_) => {
+                // Inspect the version only to identify incompatible formats.
+                // Never replay from a JSON object that collapsed duplicate fields.
+                let record: serde_json::Value = serde_json::from_slice(&bytes)?;
+                if let Some(manifest) = record.get("manifest").filter(|value| !value.is_null())
+                    && manifest.get("version").and_then(serde_json::Value::as_u64)
+                        != Some(u64::from(CAPTURE_VERSION))
+                {
+                    return Err(Error::UnsupportedFormat);
+                }
+                Err(Error::CorruptSpool)
+            }
         }
-        let entry: QueueEntry = serde_json::from_value(record)?;
+    }
+
+    fn validate_entry(name: &str, entry: QueueEntry) -> Result<QueueEntry> {
         entry.identity.validate().map_err(|_| Error::CorruptSpool)?;
         if name != entry.identity.capture_id {
             return Err(Error::CorruptSpool);
@@ -695,8 +1217,33 @@ impl Spool {
         {
             return Err(Error::CorruptSpool);
         }
+        if entry
+            .reservation_request
+            .as_ref()
+            .is_some_and(|request| !request.valid_for(&entry.identity))
+            || (entry.attempt_retired && entry.upload_attempt.is_none())
+        {
+            return Err(Error::CorruptSpool);
+        }
+        if let Some(attempt) = &entry.upload_attempt
+            && (entry.reservation_id.is_none()
+                || UploadAttempt::new(&attempt.id, attempt.expires_at)
+                    .as_ref()
+                    .ok()
+                    != Some(attempt))
+        {
+            return Err(Error::CorruptSpool);
+        }
         if let Some(manifest) = &entry.manifest {
-            validate_manifest(manifest, &self.limits)?;
+            // Current admission limits apply to new captures. A service limit
+            // change cannot invalidate a previously frozen manifest or receipt.
+            validate_manifest(
+                manifest,
+                &Limits {
+                    source_bytes: crate::contract::MAX_EXPANDED_BYTES,
+                    ..Limits::default()
+                },
+            )?;
             if manifest.identity != entry.identity {
                 return Err(Error::CorruptSpool);
             }
@@ -723,7 +1270,7 @@ impl Spool {
         {
             return Err(Error::CorruptSpool);
         }
-        entry.progress().map_err(|_| Error::CorruptSpool)?;
+        let progress = entry.progress().map_err(|_| Error::CorruptSpool)?;
         if entry.state == CaptureState::Accepted
             && (entry.manifest.is_none()
                 || entry.reservation_id.is_none()
@@ -736,101 +1283,27 @@ impl Spool {
             return Err(Error::CorruptSpool);
         }
         if entry.state == CaptureState::AwaitingIntegrity {
-            let progress = entry.progress().map_err(|_| Error::CorruptSpool)?;
-            if entry.server_status.is_none()
-                || !progress.negotiated
-                || progress.confirmed_upload_bytes != progress.required_transfer_bytes
-            {
+            let valid_status = match &entry.server_status {
+                Some(_) => progress.confirmed_upload_bytes == progress.required_transfer_bytes,
+                // Expiry and the first attempt ID clear receipts but keep the finalization intent.
+                None => entry.upload_attempt.is_some(),
+            };
+            if !progress.negotiated || !valid_status {
                 return Err(Error::CorruptSpool);
             }
         }
         Ok(entry)
     }
 
-    fn directories(&self) -> Result<Vec<String>> {
-        let mut directories = Vec::new();
-        for name in self.root.names(self.limits.queue_entries + 2)? {
-            // Keep old exclusion archives outside active spool accounting.
-            if name == LEGACY_CODEX_EXCLUSIONS || name == "queue.lock" {
-                continue;
-            }
-            if directories.len() >= self.limits.queue_entries {
-                return Err(Error::Limit);
-            }
-            if !(safe_id(&name)
-                || name.strip_prefix(".new-").is_some_and(safe_id)
-                || name.strip_prefix(".delete-").is_some_and(safe_id))
-            {
-                return Err(Error::CorruptSpool);
-            }
-            self.root.open_dir(&name)?;
-            directories.push(name);
-        }
-        Ok(directories)
-    }
-
-    fn usage(&self) -> Result<(u64, usize)> {
-        let directories = self.directories()?;
-        let mut used = 0u64;
-        for name in &directories {
-            used = used
-                .checked_add(entry_bytes(&self.root.open_dir(name)?)?)
-                .ok_or(Error::Limit)?;
-            if used > self.limits.spool_bytes {
-                return Err(Error::Limit);
-            }
-        }
-        Ok((used, directories.len()))
-    }
-
-    fn recover_terminal_entries(&self) -> Result<()> {
-        for name in self.directories()? {
-            if name.starts_with(".new-") || name.starts_with(".delete-") {
-                // These names identify incomplete publication or released bytes.
-                self.remove_entry(&name)?;
-                continue;
-            }
-            let mut entry = self.read_entry(&name)?;
-            if matches!(
-                entry.state,
-                CaptureState::Queued | CaptureState::AwaitingIntegrity
-            ) && entry
-                .server_status
-                .as_ref()
-                .is_some_and(|status| status.integrity_accepted)
-            {
-                // Older records can save acceptance before the state transition.
-                entry.state = CaptureState::Accepted;
-                self.save(&self.root.open_dir(&name)?, &entry)?;
-            }
-            if entry.state == CaptureState::Accepted {
-                self.release_accepted_bytes(&name)?;
-            } else if entry.state == CaptureState::Cancelled {
-                self.release_entry(&name)?;
-            }
-        }
-        Ok(())
-    }
-
     fn release_entry(&self, name: &str) -> Result<()> {
+        self.check_lock()?;
+        self.check_available_id(name)?;
+        let directory = self.root.open_dir(name)?;
+        let entry = self.read_directory_entry(&directory, name)?;
+        self.check_entry_layout(&directory, &entry)?;
         let deleting = format!(".delete-{name}");
         self.root.rename(name, &deleting)?;
         self.remove_entry(&deleting)
-    }
-
-    fn release_accepted_bytes(&self, name: &str) -> Result<()> {
-        let directory = self.root.open_dir(name)?;
-        for file_name in directory.names(MAX_DIRECTORY_FILES)? {
-            if file_name == "record.json" || file_name == "record.next" {
-                continue;
-            }
-            if !file_name.starts_with("chunk-") || !file_name.ends_with(".gz") {
-                return Err(Error::CorruptSpool);
-            }
-            directory.file(&file_name, false)?;
-            directory.remove(&file_name, false)?;
-        }
-        directory.sync()
     }
 
     fn deletable_files(directory: &Directory) -> Result<Vec<String>> {
@@ -856,6 +1329,10 @@ impl Spool {
         for file in files {
             directory.remove(&file, false)?;
         }
+        self.remove_empty_directory(name, &directory)
+    }
+
+    fn remove_empty_directory(&self, name: &str, directory: &Directory) -> Result<()> {
         directory.sync()?;
         self.root.remove(name, true)?;
         self.root.sync()?;
@@ -887,20 +1364,23 @@ impl Spool {
     }
 }
 
-fn entry_bytes(directory: &Directory) -> Result<u64> {
-    // Each entry reserves room for both record files.
-    let mut used = 2 * RECORD_BYTES;
-    for name in directory.names(MAX_DIRECTORY_FILES)? {
-        let size = directory.file(&name, false)?.metadata()?.len();
-        if name == "record.json" || name == "record.next" {
-            if size > RECORD_BYTES {
-                return Err(Error::CorruptSpool);
-            }
-        } else {
-            used = used.checked_add(size).ok_or(Error::Limit)?;
-        }
+fn active_deadline(entry: &QueueEntry) -> Option<SystemTime> {
+    if entry.attempt_retired
+        || matches!(
+            entry.state,
+            CaptureState::Accepted | CaptureState::Cancelled
+        )
+        || entry
+            .server_status
+            .as_ref()
+            .is_some_and(|status| status.integrity_accepted)
+    {
+        return None;
     }
-    Ok(used)
+    entry
+        .upload_attempt
+        .as_ref()
+        .map(|attempt| attempt.expires_at)
 }
 
 /// Stream one pinned file generation after its reservation is durable.
@@ -930,7 +1410,7 @@ fn capture_claude(
         }
         let (id, role, schema) = stream_spec(CaptureSourceKind::ClaudeJsonl, index, stream_count);
         let size = pinned[index].len();
-        let mut stream = ChunkStream::new(directory, id, size + size / 100 + 1024);
+        let mut stream = ChunkStream::new(directory, id, size);
         let mut remaining = size;
         while remaining > 0 {
             let count = remaining.min(buffer.len() as u64) as usize;
@@ -981,6 +1461,7 @@ fn capture_header_file(
     mut file: File,
     pinned: Metadata,
     sections: MetadataSections,
+    maximum_expanded: u64,
 ) -> Result<(Vec<CapturedStream>, CaptureMetadata)> {
     if !same_source(&pinned, &file.metadata()?) {
         return Err(Error::SourceChanged);
@@ -1005,10 +1486,16 @@ fn capture_header_file(
     {
         return Err(Error::SourceChanged);
     }
+    // Header-based formats know their metadata before copying the transcript.
+    let size = pinned.len();
+    if size + METADATA_BYTES > maximum_expanded
+        && size + encode_bounded(&metadata, METADATA_BYTES)?.len() as u64 > maximum_expanded
+    {
+        return Err(Error::Limit);
+    }
     file.rewind()?;
     let (id, role, schema) = stream_spec(candidate.source_kind(), 0, 2);
-    let size = pinned.len();
-    let mut stream = ChunkStream::new(directory, id, size + size / 100 + 1024);
+    let mut stream = ChunkStream::new(directory, id, size);
     let mut remaining = size;
     let mut buffer = [0u8; 64 * 1024];
     while remaining > 0 {
@@ -1032,25 +1519,27 @@ fn capture_header_file(
 #[cfg(unix)]
 /// Freeze one SQLite snapshot within the source and compressed-spool budgets.
 fn capture_opencode(
+    spool: &Spool,
     directory: &Directory,
     candidate: &Candidate,
     source: &crate::opencode::OpenCodeSource,
-    limits: &Limits,
+    maximum_bytes: u64,
     sections: MetadataSections,
 ) -> Result<(Vec<CapturedStream>, CaptureMetadata)> {
     let (id, role, schema) = stream_spec(CaptureSourceKind::OpenCodeSqliteV2, 0, 2);
-    let maximum_compressed = limits.source_bytes + limits.source_bytes / 100 + 1024;
-    let mut stream = ChunkStream::new(directory, id, maximum_compressed);
-    let emit = |bytes: &[u8]| {
-        if bytes.len() as u64 > limits.source_bytes.saturating_sub(stream.bytes) {
-            return Err(Error::Limit);
-        }
-        stream.write(bytes)
-    };
+    let mut stream = ChunkStream::new(directory, id, maximum_bytes);
+    let emit = |bytes: &[u8]| stream.write(bytes);
     let exported = match &candidate.project_selection {
-        Some(selection) => crate::opencode::export_in_project(source, limits, selection, emit)?,
-        None => crate::opencode::export(source, limits, emit)?,
+        Some(selection) => {
+            crate::opencode::export_in_project(source, &spool.limits, selection, emit)
+        }
+        None => crate::opencode::export(source, &spool.limits, emit),
     };
+    if matches!(exported, Err(Error::Limit)) {
+        stream.discard(|| spool.check_lock())?;
+        return Err(Error::Limit);
+    }
+    let exported = exported?;
     if let Some(selection) = &candidate.project_selection {
         selection.verify_directories()?;
     }
@@ -1096,17 +1585,23 @@ fn capture_opencode(
 #[cfg(unix)]
 /// Save only the selected Cursor native stream after reservation.
 fn capture_cursor(
+    spool: &Spool,
     directory: &Directory,
     source: &crate::cursor::CursorSource,
     selection: &ProjectSelection,
     pin: Option<crate::cursor::CursorPin>,
-    limits: &Limits,
+    maximum_bytes: u64,
     sections: MetadataSections,
 ) -> Result<(Vec<CapturedStream>, CaptureMetadata)> {
     let (id, role, schema) = stream_spec(source.kind(), 0, 2);
-    let maximum_compressed = limits.source_bytes + limits.source_bytes / 100 + 1024;
-    let mut stream = ChunkStream::new(directory, id, maximum_compressed);
-    source.export(limits, selection, pin, |bytes| stream.write(bytes))?;
+    let mut stream = ChunkStream::new(directory, id, maximum_bytes);
+    let sqlite = pin.is_none();
+    let exported = source.export(&spool.limits, selection, pin, |bytes| stream.write(bytes));
+    if sqlite && matches!(exported, Err(Error::Limit)) {
+        stream.discard(|| spool.check_lock())?;
+        return Err(Error::Limit);
+    }
+    exported?;
     selection.verify_directories()?;
     Ok((
         vec![stream.finish(role, schema)?],

@@ -103,10 +103,11 @@ impl AccessRequest {
         dispatch: (
             &dyn Fn() -> bool,
             impl FnOnce() -> Result<(), antiburn_cloud_capture::TransportError>,
+            impl FnOnce() -> Result<(), antiburn_cloud_capture::TransportError>,
         ),
     ) -> Result<super::upload::ApiResponse, antiburn_cloud_capture::TransportError> {
         use antiburn_cloud_capture::TransportError;
-        let (current, before_send) = dispatch;
+        let (current, check_source, on_dispatch) = dispatch;
         if !current() {
             return Err(TransportError::Unauthorized);
         }
@@ -130,11 +131,20 @@ impl AccessRequest {
         if !current() {
             return Err(TransportError::Unauthorized);
         }
-        before_send()?;
-        if !current() {
-            return Err(TransportError::Unauthorized);
-        }
-        super::upload::api_request(&self.config, &self.access.token, identity, route, body)
+        check_source()?;
+        super::upload::api_request(
+            &self.config,
+            &self.access.token,
+            identity,
+            route,
+            body,
+            || {
+                if !current() {
+                    return Err(TransportError::Unauthorized);
+                }
+                on_dispatch()
+            },
+        )
     }
 }
 
@@ -174,6 +184,8 @@ pub(super) trait RequestAuthority {
 
     /// Auth rotation uses the account fence. The content fence blocks dispatch
     /// without revoking the account. A 403 does not invalidate cached access.
+    /// Check source state before building the request. Charge the replay only
+    /// after the final authority check, immediately before sending.
     fn capture_request(
         &mut self,
         identity: &antiburn_cloud_capture::CaptureIdentity,
@@ -181,10 +193,14 @@ pub(super) trait RequestAuthority {
         route: super::upload::Route,
         body: &impl serde::Serialize,
         authority: (&dyn Fn() -> bool, &dyn Fn() -> bool),
-        before_send: impl FnOnce() -> Result<(), antiburn_cloud_capture::TransportError>,
+        dispatch: (
+            impl FnOnce() -> Result<(), antiburn_cloud_capture::TransportError>,
+            impl FnOnce() -> Result<(), antiburn_cloud_capture::TransportError>,
+        ),
     ) -> Result<super::upload::ApiResponse, antiburn_cloud_capture::TransportError> {
         use antiburn_cloud_capture::TransportError;
         let (account_current, current) = authority;
+        let (check_source, on_dispatch) = dispatch;
         let generation = self.expected_generation();
         let (request, transport) = self
             .with_engine_mut(|engine| {
@@ -208,7 +224,8 @@ pub(super) trait RequestAuthority {
                             .with_engine(|engine| engine.request_current(&request))
                             .unwrap_or(false)
                 },
-                before_send,
+                check_source,
+                on_dispatch,
             ),
         )?;
         self.with_engine_mut(|engine| engine.finish_capture_request(&request, current, response))

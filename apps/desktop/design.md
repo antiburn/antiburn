@@ -1164,8 +1164,9 @@ Notes for what isn't expressible as a token:
   account order, separated by “ / ”. Use trailing `type-caption`, `label-secondary`,
   tabular figures. No duplicate footer pills. Agents opens a summary page with session
   links and an Agent settings action. Memories shows a file count once known; omit it
-  before the first successful read and until onboarding completes. Settings stays
-  disabled during onboarding, including its keyboard shortcut.
+  before the first successful read and until onboarding completes. During
+  onboarding, the sidebar, menus, and keyboard shortcut keep Settings disabled.
+  The completion screen can open CLI settings for a confirmed CLI problem.
 - **Onboarding docking** — completed step cards share a view-transition name with their
   sidebar destination and shrink into that row. Checks and its result dock into Checks.
   Each step after Welcome has Back; Back changes the visible step without restarting
@@ -2153,12 +2154,11 @@ Active background sync pulses opacity from 1 to 0.4 with
 `--cloud-sync-pulse-duration`; hidden windows pause it and reduced motion disables
 it. The inactive dot uses onboarding-muted. Terminal sync states do not pulse.
 The completion heading and footer report the observed sync state, not upload
-acceptance. A green 12px tick marks "Local tools ready" with "CLI installed · Skill
-installed". This status comes from CLI and skill setup, not vendor callbacks or
-host skill discovery. Pending tool setup settles from events. Failed setup points
-to Repair in Settings → CLI and does not block Done or Cloud folder discovery.
-An unverified terminal PATH does not show a setup warning on completion.
-Settings → CLI still shows how to check the terminal command.
+acceptance. A green 12px tick marks a verified CLI installation. A skill
+conflict or a terminal PATH issue does not remove the tick. When setup is
+pending or the status check is inconclusive, show the same tick with
+"Ready to continue". Reserve repair guidance for a confirmed CLI problem.
+The user can open CLI settings or select Done.
 
 Grouped Cloud folder rows use a 72px minimum height, 16px folder icon, session
 count, and a switch. Onboarding selects new groups by default. Its list fills the available height and

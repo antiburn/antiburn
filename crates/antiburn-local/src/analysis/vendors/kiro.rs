@@ -1,14 +1,14 @@
-//! Kiro CLI V2 bundle reader.
+//! Kiro CLI V2 and Crew session reader.
 //!
 //! This reader retains only model, token, and tool identity facts. It does not
 //! retain prompts, messages, tool input, tool results, paths, or permissions.
 
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufRead, BufReader};
 
 use serde_json::Value;
 
-use crate::analysis::framing::{BoundedJsonlReader, FramedRecord, PartialReason};
+use crate::analysis::framing::{BoundedJsonlReader, FramedRecord, PartialReason, RecordSkip};
 use crate::analysis::interface::{
     RawSource, RecordSink, SessionCollector, SessionInput, SessionReader, SessionSummary,
     VisitOutcome,
@@ -16,6 +16,7 @@ use crate::analysis::interface::{
 use crate::analysis::model::{
     NormalizedEvent, NormalizedSession, Role, ToolCall, ToolCategory, Usage,
 };
+use crate::analysis::source_validity::{AppendOnlyGuarantee, PinnedSource, SourceClaim};
 use crate::analysis::{SourceCapabilities, SourceFormat};
 
 pub struct KiroSessionReader;
@@ -40,6 +41,14 @@ impl SessionReader for KiroSessionReader {
         input: &SessionInput,
         sink: &mut dyn RecordSink,
     ) -> anyhow::Result<VisitOutcome> {
+        if input.source_format == SourceFormat::KiroCrewJsonl {
+            let RawSource::File(path) = &input.source else {
+                anyhow::bail!("Kiro Crew source must be a single JSONL file");
+            };
+            let summary = visit_crew(BufReader::new(File::open(path)?), &|| false, sink)?;
+            sink.finish(summary);
+            return Ok(VisitOutcome::Unvalidated);
+        }
         if input.source_format != SourceFormat::KiroCliV2Bundle {
             sink.record(crate::analysis::NormalizedRecord::Unusable(
                 PartialReason::MalformedRecord,
@@ -97,6 +106,142 @@ impl SessionReader for KiroSessionReader {
         sink.finish(summary);
         Ok(VisitOutcome::Unvalidated)
     }
+
+    /// Read a Crew log through the claimed file handle. Accept it only if the
+    /// full file still matches the claim after the read.
+    fn visit_claimed(
+        &self,
+        input: &SessionInput,
+        claim: &SourceClaim,
+        _guarantee: AppendOnlyGuarantee,
+        cancel: &dyn Fn() -> bool,
+        sink: &mut dyn RecordSink,
+    ) -> anyhow::Result<VisitOutcome> {
+        let (SourceFormat::KiroCrewJsonl, RawSource::File(path)) =
+            (input.source_format, &input.source)
+        else {
+            anyhow::bail!("claimed streaming requires a Kiro Crew JSONL file");
+        };
+        let mut pinned = match PinnedSource::open(path, claim.clone())? {
+            Ok(pinned) => pinned,
+            Err(reason) => return Ok(VisitOutcome::SourceChanged(reason)),
+        };
+        let summary = visit_crew(BufReader::new(pinned.reader(claim.boundary)), cancel, sink)?;
+        if let Some(reason) = pinned.recheck_full()? {
+            return Ok(VisitOutcome::SourceChanged(reason));
+        }
+        anyhow::ensure!(
+            pinned.consumed() == claim.boundary,
+            "Kiro Crew read stopped before the claimed file size"
+        );
+        sink.finish(summary);
+        Ok(VisitOutcome::AcceptedFull)
+    }
+}
+
+/// Read a Kiro Crew session log: one `.jsonl` whose first line is a
+/// `{"_type":"metadata",…}` header and whose remaining lines are
+/// `{"role":"user"|"assistant"|"tool","content":…}` records.
+///
+/// Crew logs provide no per-turn token usage. The reader emits only model
+/// identity for each assistant record. A `role:"tool"` record provides a tool
+/// result without a typed tool name, so the reader does not create a `ToolCall`.
+/// The reader does not retain prompts, message bodies, or tool content.
+fn visit_crew(
+    reader: impl BufRead,
+    cancel: &dyn Fn() -> bool,
+    sink: &mut dyn RecordSink,
+) -> anyhow::Result<SessionSummary> {
+    let mut invalid = false;
+    let mut model: Option<String> = None;
+    let mut framed = BoundedJsonlReader::new(reader);
+    let mut first = true;
+    while let Some(record) = framed.next_record(cancel) {
+        match record {
+            FramedRecord::Skipped(RecordSkip::Cancelled { index }) => {
+                anyhow::bail!("Kiro Crew record {index} read was cancelled");
+            }
+            FramedRecord::Skipped(skip) => {
+                invalid = true;
+                sink.record(crate::analysis::NormalizedRecord::Unusable(
+                    skip.partial_reason(),
+                ));
+            }
+            FramedRecord::Complete { bytes, .. } => {
+                let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
+                    invalid = true;
+                    sink.record(crate::analysis::NormalizedRecord::Unusable(
+                        PartialReason::MalformedRecord,
+                    ));
+                    first = false;
+                    continue;
+                };
+                if first {
+                    first = false;
+                    if value.get("_type").and_then(Value::as_str) == Some("metadata") {
+                        model = value
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .filter(|value| !value.is_empty())
+                            .map(str::to_owned);
+                        continue;
+                    }
+                    // A Crew log starts with a metadata header. Without it, the
+                    // reader cannot identify the session model and marks the read partial.
+                    invalid = true;
+                    sink.record(crate::analysis::NormalizedRecord::Unusable(
+                        PartialReason::MalformedRecord,
+                    ));
+                }
+                match value.get("role").and_then(Value::as_str) {
+                    Some("assistant") => {
+                        sink.record(crate::analysis::NormalizedRecord::MetricsEvent(Box::new(
+                            crew_assistant_event(model.as_deref()),
+                        )));
+                    }
+                    Some(role) if CREW_NON_MODEL_ROLES.contains(&role) => {}
+                    // A new or absent role can represent a model turn. Report it
+                    // instead of dropping it without notice.
+                    _ => {
+                        invalid = true;
+                        sink.record(crate::analysis::NormalizedRecord::Unusable(
+                            PartialReason::MalformedRecord,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let mut summary = SessionSummary {
+        model,
+        ..SessionSummary::default()
+    };
+    if invalid {
+        summary.coverage_gaps.push(PartialReason::MalformedRecord);
+    }
+    Ok(summary)
+}
+
+/// Lists the Crew record roles that carry no model turn: the user's prompt,
+/// tool results, and dashboard-side events (errors, attached files, injected
+/// context, cards, system notices, MCP OAuth prompts).
+const CREW_NON_MODEL_ROLES: &[&str] = &[
+    "user",
+    "tool",
+    "error",
+    "file",
+    "inject",
+    "card",
+    "system",
+    "notice",
+    "mcp_oauth",
+];
+
+/// Represent one Crew assistant turn with model identity and no usage.
+fn crew_assistant_event(model: Option<&str>) -> NormalizedEvent {
+    let mut event = NormalizedEvent::new(Role::Assistant);
+    event.model = model.map(str::to_owned);
+    event
 }
 
 fn observe_turn_usage(metadata: &Value, default_model: Option<&str>, sink: &mut dyn RecordSink) {
@@ -390,5 +535,128 @@ mod tests {
         };
         std::fs::remove_file(messages_path).unwrap();
         assert!(KiroSessionReader.normalize(&input).is_err());
+    }
+
+    fn crew_input(temp: &TempDir) -> SessionInput {
+        let path = temp.path().join("dashboard_chat-1-1793312743.jsonl");
+        std::fs::write(
+            &path,
+            include_str!("../../../tests/fixtures/kiro_crew_bundle/session.jsonl"),
+        )
+        .unwrap();
+        SessionInput {
+            agent: "kiro".to_owned(),
+            session_id: "dashboard_chat-1-1793312743".to_owned(),
+            source: RawSource::File(path),
+            source_format: SourceFormat::KiroCrewJsonl,
+            fork_parent_session_id: None,
+        }
+    }
+
+    #[test]
+    fn crew_log_emits_model_identity_per_assistant_turn_without_usage() {
+        let temp = TempDir::new().unwrap();
+        let input = crew_input(&temp);
+        let session = KiroSessionReader.normalize(&input).unwrap();
+
+        // Two assistant records → two events; the user and tool records add none.
+        assert_eq!(session.events.len(), 2);
+        assert_eq!(session.model.as_deref(), Some("safe-model"));
+        for event in &session.events {
+            assert_eq!(event.model.as_deref(), Some("safe-model"));
+            // Crew logs carry no per-turn usage and no typed tool-call identity.
+            assert_eq!(event.usage, Usage::default());
+            assert!(event.tools.is_empty());
+        }
+        assert_eq!(
+            KiroSessionReader.capabilities(&input),
+            SourceCapabilities::uncharacterized(SourceFormat::KiroCrewJsonl)
+        );
+    }
+
+    #[test]
+    fn crew_log_without_a_model_is_still_read() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("dashboard_chat-2-1793312744.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"_type":"metadata","title":"no model","agent":"kirocrew","model":""}"#,
+                "\n",
+                r#"{"role":"user","content":"hi"}"#,
+                "\n",
+                r#"{"role":"assistant","content":"hello"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let input = SessionInput {
+            agent: "kiro".to_owned(),
+            session_id: "dashboard_chat-2-1793312744".to_owned(),
+            source: RawSource::File(path),
+            source_format: SourceFormat::KiroCrewJsonl,
+            fork_parent_session_id: None,
+        };
+        let session = KiroSessionReader.normalize(&input).unwrap();
+        assert_eq!(session.events.len(), 1);
+        assert_eq!(session.model, None);
+        assert_eq!(session.events[0].model, None);
+    }
+
+    fn crew_coverage(temp: &TempDir, body: &str) -> RecordCoverage {
+        let path = temp.path().join("dashboard_chat-3-1793312745.jsonl");
+        std::fs::write(&path, body).unwrap();
+        let input = SessionInput {
+            agent: "kiro".to_owned(),
+            session_id: "dashboard_chat-3-1793312745".to_owned(),
+            source: RawSource::File(path),
+            source_format: SourceFormat::KiroCrewJsonl,
+            fork_parent_session_id: None,
+        };
+        let mut sink = SessionCollector::new("kiro", "dashboard_chat-3-1793312745");
+        KiroSessionReader.visit(&input, &mut sink).unwrap();
+        sink.coverage()
+    }
+
+    #[test]
+    fn crew_log_with_known_roles_is_complete() {
+        let temp = TempDir::new().unwrap();
+        let body = concat!(
+            r#"{"_type":"metadata","model":"safe-model"}"#,
+            "\n",
+            r#"{"role":"user","content":"hi"}"#,
+            "\n",
+            r#"{"role":"inject","content":"x"}"#,
+            "\n",
+            r#"{"role":"assistant","content":"hello"}"#,
+            "\n",
+            r#"{"role":"notice","content":"y"}"#,
+            "\n",
+        );
+        assert_eq!(crew_coverage(&temp, body), RecordCoverage::Complete);
+    }
+
+    #[test]
+    fn crew_log_without_a_metadata_header_is_partial() {
+        let temp = TempDir::new().unwrap();
+        let body = concat!(
+            r#"{"role":"user","content":"hi"}"#,
+            "\n",
+            r#"{"role":"assistant","content":"hello"}"#,
+            "\n",
+        );
+        assert_eq!(crew_coverage(&temp, body), RecordCoverage::Partial);
+    }
+
+    #[test]
+    fn crew_log_with_an_unknown_role_is_partial() {
+        let temp = TempDir::new().unwrap();
+        for record in [
+            r#"{"role":"agent","content":"hello"}"#,
+            r#"{"content":"no role"}"#,
+        ] {
+            let body = format!("{{\"_type\":\"metadata\",\"model\":\"m\"}}\n{record}\n");
+            assert_eq!(crew_coverage(&temp, &body), RecordCoverage::Partial);
+        }
     }
 }

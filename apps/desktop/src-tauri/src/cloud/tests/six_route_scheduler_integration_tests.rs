@@ -58,28 +58,56 @@ fn six_route_fixtures_reach_accepted_receipts_through_desktop() {
             &BTreeMap::new(),
         )
         .unwrap();
-    fixture.restart_scheduler();
+    let opencode = fixture
+        .policy
+        .roots
+        .iter()
+        .find(|root| root.source_kind == SourceKind::OpenCodeSqliteV2)
+        .unwrap();
+    let opencode_scope = opencode.source_scope_id.clone();
+    let database = rusqlite::Connection::open(&opencode.path).unwrap();
+    database
+        .execute_batch("ALTER TABLE blob_v2 ADD COLUMN unsupported_payload BLOB")
+        .unwrap();
+
     fixture.schedule_backfill();
-    for _ in 0..100 {
-        fixture.runner.next_integrity_poll = None;
-        fixture.turn();
-        if fixture
-            .store
-            .cloud_sync_outcome_counts("account", "personal", &fixture.service.origin)
-            .unwrap()
-            .0
-            == 7
-        {
-            break;
+    let run_until_accepted = |fixture: &mut Fixture, expected| {
+        for _ in 0..100 {
+            fixture.runner.next_integrity_poll = None;
+            fixture.turn();
+            if fixture
+                .store
+                .cloud_sync_outcome_counts("account", "personal", &fixture.service.origin)
+                .unwrap()
+                .0
+                == expected
+            {
+                return;
+            }
         }
-    }
-    let accepted = fixture
-        .store
-        .cloud_sync_outcome_counts("account", "personal", &fixture.service.origin)
-        .unwrap()
-        .0;
+        panic!("Desktop did not accept {expected} sessions");
+    };
+    run_until_accepted(&mut fixture, 6);
+    assert!(fixture.runner.discovery_blocked);
+    assert!(
+        fixture
+            .service
+            .reserve_identities
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|id| id.source_id.split_once('/').unwrap().0 != opencode_scope)
+    );
+
+    // Restore the supported schema, then restart with the same consent and receipts.
+    database
+        .execute_batch("ALTER TABLE blob_v2 DROP COLUMN unsupported_payload")
+        .unwrap();
+    drop(database);
+    fixture.restart_scheduler();
+    run_until_accepted(&mut fixture, 7);
+
     let ids = fixture.service.reserve_identities.lock().unwrap();
-    assert_eq!(accepted, 7, "reserved: {ids:?}");
     assert_eq!(ids.len(), 7);
     for root in &fixture.policy.roots {
         let expected = if root.source_kind == SourceKind::ClaudeJsonl {

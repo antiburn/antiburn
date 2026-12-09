@@ -21,7 +21,7 @@ export function localToolsStatus(
   return {
     revision,
     phase,
-    cliInstalled: phase === "ready",
+    cliInstalled: phase === "installed" || phase === "ready",
     cliTested: phase === "ready",
     skillInstalled: phase === "ready",
     terminal: phase === "ready" ? { command: "antiburn-dev", availability: "ready" } : null,

@@ -86,7 +86,7 @@ it("uses Start as explicit grouped consent without saving row defaults", async (
   fireEvent.click(start)
   expect(await screen.findByRole("heading", { name: "Syncing your sessions" })).toBeVisible()
   expect(ongoing.enable).toHaveBeenCalledOnce()
-  expect(screen.getByText("Local tools unavailable")).toBeVisible()
+  expect(screen.getByText("Ready to continue")).toBeVisible()
   expect(screen.queryByRole("progressbar")).not.toBeInTheDocument()
   expect(screen.queryByRole("button", { name: /Retry|Remove/ })).not.toBeInTheDocument()
   fireEvent.click(screen.getByRole("button", { name: "Done" }))

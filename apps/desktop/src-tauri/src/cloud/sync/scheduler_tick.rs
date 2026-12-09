@@ -1,6 +1,6 @@
 //! Schedule Cloud turns without holding the sync worker between turns.
 
-use super::{emit_status, turn_team_workspace};
+use super::{Policy, Runner, State, emit_status, turn_team_workspace};
 use crate::{
     cloud::{
         Controller, emit_snapshot,
@@ -13,22 +13,72 @@ use std::{sync::atomic::Ordering, time::Duration};
 use tauri::{AppHandle, Manager};
 use tokio::{sync::Notify, time::Instant};
 
-const DISCOVERY_CONTINUATION_DELAY: Duration = Duration::from_millis(50);
+const CONTINUATION_DELAY: Duration = Duration::from_millis(50);
 const SYNC_TICK_DELAY: Duration = Duration::from_secs(2);
+
+impl Runner {
+    /// A successful chunk or a bounded source scan can request a short turn.
+    /// The next turn checks the current grant, device switch and policy again.
+    pub(super) fn discovery_continuation_due(&self) -> bool {
+        (self.continue_upload
+            || (self.continue_discovery
+                && (self.waiting_inventory.is_some()
+                    || (self.discovery_cursor.is_some() && self.candidates.is_empty()))))
+            && self.state != State::StorageUnavailable
+    }
+
+    /// Recount saved jobs on the regular tick and when discovery or transfer advances.
+    pub(super) fn should_report_turn(&self, regular_tick: bool, failed: bool) -> bool {
+        regular_tick || failed || !self.saved_job_page_only || self.last_status.is_none()
+    }
+}
+
+/// Short turns rotate among ready continuations without moving the regular cursor.
+#[derive(Default)]
+pub(super) struct TeamTurnCursors {
+    regular: Option<String>,
+    short: Option<String>,
+}
+
+impl TeamTurnCursors {
+    /// Destinations arrive in ID order. Wrap only within the current turn's list.
+    pub(super) fn next<'a>(
+        &mut self,
+        destinations: &[&'a Policy],
+        regular_tick: bool,
+    ) -> Option<&'a Policy> {
+        let cursor = if regular_tick {
+            &mut self.regular
+        } else {
+            &mut self.short
+        };
+        let policy = destinations
+            .iter()
+            .copied()
+            .find(|policy| {
+                cursor
+                    .as_ref()
+                    .is_none_or(|previous| &policy.destination_id > previous)
+            })
+            .or_else(|| destinations.first().copied())?;
+        *cursor = Some(policy.destination_id.clone());
+        Some(policy)
+    }
+}
 
 /// Start once from Cloud initialization, regardless of renderer lifetime.
 /// Wait for the previous turn before requesting another.
 pub(in crate::cloud) fn start(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut next_tick = Instant::now() + SYNC_TICK_DELAY;
-        let mut continue_discovery = false;
+        let mut continue_work = false;
         loop {
             let controller = app.state::<Controller>();
             let regular_tick =
-                wait_for_sync_tick(&controller.sync.wake, next_tick, continue_discovery).await;
+                wait_for_sync_tick(&controller.sync.wake, next_tick, continue_work).await;
             let content_generation = controller.sync.generation.load(Ordering::Acquire);
             let worker_app = app.clone();
-            continue_discovery = controller
+            continue_work = controller
                 .sync_work
                 .run(move || run_tick(&worker_app, regular_tick, content_generation))
                 .await
@@ -40,18 +90,17 @@ pub(in crate::cloud) fn start(app: AppHandle) {
     });
 }
 
-/// Let a control change or the regular deadline take priority over discovery.
-async fn wait_for_sync_tick(wake: &Notify, next_tick: Instant, continue_discovery: bool) -> bool {
+/// Controls and the regular deadline take priority over short upload and discovery turns.
+async fn wait_for_sync_tick(wake: &Notify, next_tick: Instant, continue_work: bool) -> bool {
     tokio::select! {
         biased;
         _ = wake.notified() => true,
         _ = tokio::time::sleep_until(next_tick) => true,
-        _ = tokio::time::sleep(DISCOVERY_CONTINUATION_DELAY), if continue_discovery => false,
+        _ = tokio::time::sleep(CONTINUATION_DELAY), if continue_work => false,
     }
 }
 
-/// Run under the sync worker permit. A discovery tick skips runners that did
-/// not advance an OpenCode slice. Return whether there is another ready slice.
+/// Short ticks serve only runners that yielded after a chunk or a discovery slice.
 fn run_tick(app: &AppHandle, regular_tick: bool, content_generation: u64) -> Result<bool, String> {
     let controller = app.state::<Controller>();
     let account_generation = controller.account_generation.load(Ordering::Acquire);
@@ -101,7 +150,7 @@ fn run_tick(app: &AppHandle, regular_tick: bool, content_generation: u64) -> Res
                     &mut project_cache,
                 )
                 .is_err();
-        if current() {
+        if current() && runner.should_report_turn(regular_tick, failed) {
             let value =
                 runner.report_status(&store, &mut host, &engine, failed, &account_current, |_| {});
             engine
@@ -150,7 +199,7 @@ mod tests {
             assert!(Instant::now() < next_tick);
         }
         let before_wake = Instant::now();
-        assert!(before_wake - started >= 2 * DISCOVERY_CONTINUATION_DELAY);
+        assert!(before_wake - started >= 2 * CONTINUATION_DELAY);
         wake.notify_one();
         assert!(wait_for_sync_tick(&wake, next_tick, true).await);
         assert_eq!(Instant::now(), before_wake);

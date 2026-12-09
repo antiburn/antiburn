@@ -141,6 +141,10 @@ impl Directory {
         } else {
             libc::O_RDONLY
         };
+        self.private_file(name, flags)
+    }
+
+    fn private_file(&self, name: &str, flags: i32) -> Result<File> {
         let file = self.open_at(name, flags)?;
         let metadata = file.metadata()?;
         let owner = unsafe { libc::geteuid() };
@@ -152,6 +156,25 @@ impl Directory {
             return Err(Error::CorruptSpool);
         }
         Ok(file)
+    }
+
+    /// Finish writing a known record without truncating its verified prefix.
+    /// The caller holds the spool lock and sets the prefix length that proves
+    /// the identity of the write.
+    /// Leave the file intact if it cannot prove that it belongs to this write.
+    pub fn finish_record_write(&self, expected: &[u8], prefix_bytes: usize) -> Result<bool> {
+        let mut file = self.private_file("record.next", libc::O_RDWR | libc::O_APPEND)?;
+        let mut written = Vec::new();
+        (&mut file)
+            .take(expected.len() as u64 + 1)
+            .read_to_end(&mut written)?;
+        if written.len() < prefix_bytes || !expected.starts_with(&written) {
+            return Ok(false);
+        }
+        file.write_all(&expected[written.len()..])?;
+        file.sync_all()?;
+        self.rename("record.next", "record.json")?;
+        Ok(true)
     }
 
     /// Keep opens relative and nonblocking so a replaced FIFO cannot stall capture.
@@ -375,6 +398,31 @@ impl SourceDirectoryGeneration {
         })
     }
 
+    /// Encode the generation for a temporary inventory in this process.
+    pub fn to_bytes(&self) -> [u8; 48] {
+        let mut bytes = [0; 48];
+        bytes.as_chunks_mut::<8>().0.copy_from_slice(&[
+            self.device.to_le_bytes(),
+            self.inode.to_le_bytes(),
+            self.modified.0.to_le_bytes(),
+            self.modified.1.to_le_bytes(),
+            self.changed.0.to_le_bytes(),
+            self.changed.1.to_le_bytes(),
+        ]);
+        bytes
+    }
+
+    /// Decode bytes from [`Self::to_bytes`] in the same process.
+    pub fn from_bytes(bytes: [u8; 48]) -> Self {
+        let fields = bytes.as_chunks::<8>().0;
+        Self {
+            device: u64::from_le_bytes(fields[0]),
+            inode: u64::from_le_bytes(fields[1]),
+            modified: (i64::from_le_bytes(fields[2]), i64::from_le_bytes(fields[3])),
+            changed: (i64::from_le_bytes(fields[4]), i64::from_le_bytes(fields[5])),
+        }
+    }
+
     /// Reopen without following links. An inaccessible or changed directory
     /// cannot settle a native ID for this scan.
     pub fn matches_path(&self, path: &Path) -> Result<bool> {
@@ -387,6 +435,22 @@ impl SourceDirectoryGeneration {
             let _ = path;
             Err(Error::UnsupportedPlatform)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SourceDirectoryGeneration;
+
+    #[test]
+    fn directory_generation_bytes_preserve_identity_and_times() {
+        let generation = SourceDirectoryGeneration {
+            device: u64::MAX,
+            inode: u64::MAX - 1,
+            modified: (-100, 20),
+            changed: (300, 40),
+        };
+        assert!(SourceDirectoryGeneration::from_bytes(generation.to_bytes()) == generation);
     }
 }
 
@@ -426,6 +490,9 @@ impl Directory {
         Err(Error::UnsupportedPlatform)
     }
     pub fn file(&self, _: &str, _: bool) -> Result<File> {
+        Err(Error::UnsupportedPlatform)
+    }
+    pub fn finish_record_write(&self, _: &[u8], _: usize) -> Result<bool> {
         Err(Error::UnsupportedPlatform)
     }
     fn source_names_bounded(&self, _: usize, _: bool) -> Result<Vec<OsString>> {

@@ -27,19 +27,23 @@ fingerprints, typed metadata sections, frozen upload plans, limits, acceptance,
 and platform scope. Use `resume_step` to bound each scheduler turn to one saved
 chunk. The host owns persistent selections, accepted fingerprints, and fair
 scheduling.
-After acceptance, save the accepted fingerprint and terminal request durably,
-then call `acknowledge_accepted` to remove the retained receipt.
 
 ## Host integration
 
 1. Authorize a supported provider source. Scope each candidate with the host's
    stable account and device-local source scope.
 2. Save request and consent bindings, then capture with a new globally unique ID.
-   If capture leaves `Preparing`, cancel explicitly before using a new ID.
+   Replay a lost reservation reply with the exact saved request. Recheck the
+   source generation before reading any content from an empty preparation.
 3. Schedule one `resume_step` per pending request after checking current consent.
    Retry saved bytes and bindings, not a new source generation.
-4. Save the accepted fingerprint and terminal request durably, then acknowledge
-   the accepted receipt. Executor stop and logout do not cancel requests.
+4. Check attempt deadlines at startup, on wake, and during regular work. Expiry
+   retires the transfer but keeps the saved chunks and plan. If validated status
+   still reports pending integrity for an expired `AwaitingIntegrity` entry,
+   call `Spool::replay_finalization` with bounded retries and backoff. See the
+   [durable queue contract](../../docs/cloud/capture.md#durable-queue-and-bounded-execution).
+5. Commit the accepted fingerprint, transfer progress, and terminal request.
+   Then call `acknowledge_accepted` to release the chunks and receipt.
 
 Use `discover_claude` for an authorized project directory or `discover_opencode`
 for an authorized V2 database. `Candidate::source_kind()` identifies the native

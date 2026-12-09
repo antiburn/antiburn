@@ -14,7 +14,7 @@ use antiburn_local::platform::environment::{discover_wsl_environments, wsl_to_wi
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 
-const SERVER: &str = include_str!("fixtures/opencode_wsl_acceptance/server.py");
+const SERVER: &str = include_str!("fixtures/opencode_wsl_acceptance/server.mjs");
 
 struct Service {
     home: PathBuf,
@@ -90,8 +90,8 @@ async fn production_bridge_reads_registered_wsl_service_without_starting_opencod
             "--user",
             "antiburn",
             "--exec",
-            "python3",
-            "-u",
+            "node",
+            "--input-type=module",
             "-",
             "/home/antiburn",
         ])
@@ -100,7 +100,7 @@ async fn production_bridge_reads_registered_wsl_service_without_starting_opencod
         .stderr(Stdio::inherit())
         .kill_on_drop(true)
         .spawn()
-        .expect("Start only the isolated synthetic Python service");
+        .expect("Start only the isolated synthetic OpenCode service");
     let mut service = Service { home, child };
     let mut stdin = service.child.stdin.take().unwrap();
     stdin.write_all(SERVER.as_bytes()).await.unwrap();

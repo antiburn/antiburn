@@ -53,6 +53,73 @@ async fn evidence_pass_rejects_a_file_that_changed_after_discovery() {
 }
 
 #[test]
+fn kiro_crew_format_requires_a_direct_session_log() {
+    let format = |path| source_format(AgentKind::Kiro, &SessionSource::File(path));
+    let root = std::path::PathBuf::from("/home/tester/.kiro/crew/sessions");
+
+    assert_eq!(
+        format(root.join("crew-session.jsonl")),
+        SourceFormat::KiroCrewJsonl
+    );
+    assert_eq!(
+        format(root.join(".index/crew-session.jsonl")),
+        SourceFormat::KiroSessionJson
+    );
+    assert_eq!(
+        format(root.join("cron_worker.jsonl")),
+        SourceFormat::KiroSessionJson
+    );
+}
+
+#[tokio::test]
+async fn kiro_crew_file_publishes_model_without_usage() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let directory = temp.path().join(".kiro/crew/sessions");
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("crew-session.jsonl");
+    std::fs::write(
+        &path,
+        concat!(
+            r#"{"_type":"metadata","model":"safe-model"}"#,
+            "\n",
+            r#"{"role":"assistant","content":"Synthetic reply"}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    let fingerprint = claim_file(&path).unwrap().fingerprint;
+    let pass = analyze_located_for_evidence(
+        AgentKind::Kiro,
+        "crew-session",
+        ClaimedSource {
+            path: Some(path.clone()),
+            fingerprint: Some(fingerprint.clone()),
+            generation: 1,
+            inline_claude_desktop: false,
+        },
+        PassSignal::new(),
+        None,
+        None,
+        LocatedTranscripts {
+            source: SessionSource::File(path),
+            children: Vec::new(),
+        },
+    )
+    .await;
+
+    assert_eq!(pass.outcome, PassOutcome::Published);
+    assert_eq!(
+        pass.source_fingerprint.as_deref(),
+        Some(fingerprint.as_str())
+    );
+    let metrics = pass.analysis.metrics.unwrap();
+    assert_eq!(metrics.model.as_deref(), Some("safe-model"));
+    assert_eq!(metrics.event_count, 1);
+    assert_eq!((metrics.tokens_in, metrics.tokens_out), (0, 0));
+    assert!(pass.analysis.cost.is_none());
+}
+
+#[test]
 fn cached_total_tokens_sums_every_model_and_component() {
     let json = r#"{
         "claude-opus-4-6": {"input_tokens": 10, "output_tokens": 20, "cache_read_tokens": 5, "cache_creation_tokens": 3},

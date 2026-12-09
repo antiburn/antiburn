@@ -70,7 +70,7 @@ const skillStore = createExternalStore<{ status: LocalToolsStatus | null; error:
 })
 
 function skillMessage(status: LocalToolsStatus | null) {
-  if (!status || status.phase === "unavailable") return null
+  if (!status || status.phase === "unavailable" || status.phase === "installed") return null
   if (status.skillInstalled) return "Debug skill installed"
   if (status.phase === "pending") return "Checking debug skill…"
   if (!status.cliTested) return "Debug skill setup needs a working CLI. Select Repair."
@@ -111,12 +111,14 @@ function statusKey(state: CliInstallState | null, error: string | null) {
   return JSON.stringify([state, error])
 }
 
-export function CliSection() {
+/** Read the managed CLI in every build. Only supported debug builds check the debug skill. */
+export function CliSection({ showDebugSkill = false }: { showDebugSkill?: boolean }) {
   const { state, error } = useSyncExternalStore(cliStore.subscribe, cliStore.getSnapshot)
-  const { status: skill, error: skillError } = useSyncExternalStore(
-    skillStore.subscribe,
-    skillStore.getSnapshot,
+  const debugSkill = useSyncExternalStore(
+    showDebugSkill ? skillStore.subscribe : () => () => undefined,
+    showDebugSkill ? skillStore.getSnapshot : () => null,
   )
+  const skill = debugSkill?.status ?? null
   const [busy, setBusy] = useState<"test" | "repair" | "copy" | null>(null)
   const technicalDetails = useRef<HTMLDivElement>(null)
   const operationPending = useRef(false)
@@ -149,7 +151,7 @@ export function CliSection() {
   const detail = error || state?.diagnostic || result?.error
   const needsRepair = Boolean(error || state?.diagnostic || (state && !state.runtime))
   const terminal = state?.terminal
-  const skillStatus = skillError
+  const skillStatus = debugSkill?.error
     ? "Couldn’t check the debug skill. Reopen CLI settings to try again."
     : skillMessage(skill)
   const showRepair =
