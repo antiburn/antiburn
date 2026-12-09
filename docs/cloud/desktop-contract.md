@@ -401,11 +401,13 @@ includes because they can point outside the checked locations. The crawl
 reports an incomplete result when it skips these sources. You can set
 `GHQ_ROOT` to the ghq root paths or choose a folder directly.
 
-The folder catalog checks local work locations in bounded pages. It can
-suggest project folders before those folders have sessions in the local
-index. Desktop does not suggest the whole home directory. Use the directory
-picker if a folder does not appear. On macOS, use **Resolve access** for a
-protected folder. Access checks do not approve the folder.
+The folder catalog checks local work locations in bounded pages. Desktop
+suggests a parent when it verifies a Git working tree in one of the parent's
+immediate children. A project can qualify before it has indexed sessions.
+Use **Add folder** to choose a repo, an empty folder, or a folder without Git.
+On macOS, automatic suggestions omit protected folders even after the app
+gets access. Use the picker to start access review for a protected folder.
+Filesystem access does not grant Cloud consent.
 
 The editor can show a count of linked worktrees. The count does not grant
 consent. A verified checkout can add a repository rule to its folder
@@ -426,10 +428,12 @@ A path match cannot cross an unreviewed checkout boundary. Replacing a
 directory at the same path does not carry over its folder identity or
 approval.
 
-The local count on a folder row comes from indexed sessions with that exact
-recorded CWD and activity in the rolling 30-day window. It does not say how
-many sessions can upload. Desktop can show a last checked count or say the
-count is incomplete or unavailable.
+An expanded folder or a folder without child rows counts sessions that touched
+that exact folder. A collapsed parent includes all descendants, even when the
+catalog has no row for them. A session counts once per result. Counts use the
+source-recorded working folder and confirmed local changes where the provider
+records them. They use verified session activity in the rolling 30-day window.
+Counts do not authorize uploads or estimate the upload queue.
 
 ### Source access and discovery limits
 
@@ -579,11 +583,12 @@ Synthetic service-transport HTTP tests run only with debug assertions enabled.
 General Cloud tests remain enabled in every test profile. These mocks do not
 prove a live service connection.
 
-The macOS and Linux worker loopback suite checks eight separate integrity
-receipts. See the [receipt cases](capture.md#standalone-sync-worker). Windows
-has a capture-library cross-check only. Enabling Desktop sync on Windows
-requires native receipt and filesystem access checks. Hosted service receipts
-and receipts from packaged Desktop builds remain unverified.
+The Desktop backend loopback test saves a folder policy, reads provider-owned
+activity and requires eight integrity receipts in one workspace. See the
+[receipt cases](capture.md#standalone-sync-worker). CI also runs the standalone
+worker receipt test on Windows. Desktop capture stays disabled there until the
+Windows host passes native access and receipt checks. Loopback tests use
+synthetic credentials and do not prove hosted or packaged Desktop delivery.
 
 Run desktop Rust formatting, Clippy, and focused Nextest checks with `--features cloud`.
 Run `cargo nextest run --release --features cloud -E 'test(cloud_auth)'` in
