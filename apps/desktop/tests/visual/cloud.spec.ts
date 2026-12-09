@@ -59,7 +59,10 @@ test("shows only the primary checkout with a worktree count in narrow Settings",
   await page.getByRole("tab", { name: "Sessions", exact: true }).click()
   const toggle = page.getByRole("switch", { name: "Upload sessions to Antiburn Cloud" })
   const sync = page.getByRole("button", { name: "Sync now" })
-  const [toggleBounds, syncBounds] = await Promise.all([toggle.boundingBox(), sync.boundingBox()])
+  const [toggleBounds, syncBounds] = await Promise.all([
+    toggle.boundingBox(),
+    sync.boundingBox(),
+  ])
   expect(syncBounds!.x + syncBounds!.width).toBeCloseTo(toggleBounds!.x + toggleBounds!.width)
   await page.getByRole("button", { name: "Subfolders of Client projects" }).click()
   const primary = page.getByRole("group", { name: /^Brand,/ })
