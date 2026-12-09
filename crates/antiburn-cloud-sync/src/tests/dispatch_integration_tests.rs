@@ -3,7 +3,7 @@ use crate::queue::Service;
 use antiburn_cloud_capture::{CaptureIdentity, CaptureSourceKind, SourceLocator};
 
 #[tokio::test]
-async fn no_policy_writer_can_commit_during_first_request_poll() {
+async fn pause_and_first_request_poll_share_the_writer_lock() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("cloud.sqlite");
     let queue = Queue::open(path.clone()).await.unwrap();
@@ -35,10 +35,12 @@ async fn no_policy_writer_can_commit_during_first_request_poll() {
     queue.enqueue(vec![delivery.clone()]).await.unwrap();
 
     tokio::task::spawn_blocking(move || {
-        let owner = Arc::new(queue.acquire_owner().unwrap());
-        let guard = queue.dispatch_guard(owner, false);
+        let policy_owner = owner(&delivery);
+        let owner_lock = Arc::new(queue.acquire_owner().unwrap());
+        let guard = queue.dispatch_guard(owner_lock, false);
         let mut writer = Connection::open(path).unwrap();
         writer.busy_timeout(std::time::Duration::ZERO).unwrap();
+        guard.check(&delivery).unwrap();
         guard
             .admit::<_, TransportError>(&delivery, || {
                 let attempt = writer.transaction_with_behavior(TransactionBehavior::Immediate);
@@ -50,11 +52,20 @@ async fn no_policy_writer_can_commit_during_first_request_poll() {
                 Ok(())
             })
             .unwrap();
-        writer
+        let tx = writer
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .unwrap()
-            .commit()
             .unwrap();
+        Queue::set_paused_in(&tx, &policy_owner, true).unwrap();
+        tx.commit().unwrap();
+
+        assert!(matches!(
+            guard.check(&delivery),
+            Err(TransportError::Unauthorized)
+        ));
+        assert!(matches!(
+            guard.admit::<(), TransportError>(&delivery, || panic!("pause must block admission")),
+            Err(TransportError::Unauthorized)
+        ));
     })
     .await
     .unwrap();

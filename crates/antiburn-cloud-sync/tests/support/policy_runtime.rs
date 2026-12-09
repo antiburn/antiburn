@@ -445,6 +445,111 @@ fn factory(server: &Loopback) -> HttpTransportFactory {
 }
 
 #[tokio::test]
+async fn paused_account_yields_both_lanes_and_resumes_the_same_deliveries() {
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    let owner = policy_owner(&server);
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let source = tree.pi(&server.service, SCOPE, 1);
+    let personal = folder(&owner, "a", "synthetic-personal");
+    let team = folder(&owner, "b", "synthetic-team");
+    let revision = save(&queue, &owner, 0, [personal.clone()].into()).await;
+    let observation = observe(&queue, &owner, &source, READ_AT, vec![cwd("a"), cwd("b")]).await;
+    queue
+        .submit_source_page(page(&owner, revision, 0, observation))
+        .await
+        .unwrap();
+    let (frozen_id, _) = selected(&tree);
+    let gate = server.stall_first_put(&frozen_id);
+    let runtime = Runtime::open(
+        queue.clone(),
+        tree.spool(),
+        Limits::default(),
+        providers(),
+        factory(&server),
+    )
+    .await
+    .unwrap();
+    let (stop, worker) = start(runtime);
+    until(async || server.state.lock().unwrap().in_flight == 1).await;
+
+    let paused_policy = queue
+        .write({
+            let owner = owner.clone();
+            move |tx| {
+                let choices = [personal, team].into();
+                let proof = authority(&choices);
+                Queue::set_paused_in(tx, &owner, true)?;
+                Queue::save_policy_in(tx, &owner, revision, choices, &proof, READ_AT + 1)
+            }
+        })
+        .await
+        .unwrap();
+    gate.add_permits(1);
+    until(async || queue.policy_progress(&owner).await.unwrap().uploads_left == 2).await;
+
+    let mut other = tree.pi(&server.service, "other", 1);
+    other.identity.account_id = "other-account".into();
+    queue.enqueue(vec![other]).await.unwrap();
+    until(async || released(&queue, "other").await).await;
+    assert_eq!(
+        queue.status(&frozen_id).await.unwrap().unwrap().state,
+        DeliveryState::Frozen
+    );
+    let selected_id: String = queue
+        .read::<_, QueueError>(|tx| {
+            Ok(tx.query_row(
+                "SELECT capture_id FROM sync_deliveries WHERE state = 'selected'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    {
+        let state = server.state.lock().unwrap();
+        assert_eq!(state.reserves.len(), 2);
+        assert_eq!(state.put_order, [frozen_id.as_str(), "other", "other"]);
+    }
+
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    queue
+        .write({
+            let owner = owner.clone();
+            move |tx| {
+                assert!(Queue::paused_in(tx, &owner)?);
+                Queue::set_paused_in(tx, &owner, false)
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(queue.load_policy(&owner).await.unwrap(), paused_policy);
+    let runtime = Runtime::open(
+        queue.clone(),
+        tree.spool(),
+        Limits::default(),
+        providers(),
+        factory(&server),
+    )
+    .await
+    .unwrap();
+    let (stop, worker) = start(runtime);
+    until(async || released(&queue, &frozen_id).await && released(&queue, &selected_id).await)
+        .await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let state = server.state.lock().unwrap();
+    let ids: Vec<_> = state
+        .reserves
+        .iter()
+        .map(|(request, _)| request.identity.capture_id.as_str())
+        .collect();
+    assert_eq!(ids, [frozen_id.as_str(), "other", selected_id.as_str()]);
+}
+
+#[tokio::test]
 async fn revocation_reconciles_the_original_id_and_releases_only_after_cancellation() {
     let tree = Tree::new();
     let server = Loopback::start().await;
@@ -477,7 +582,23 @@ async fn revocation_reconciles_the_original_id_and_releases_only_after_cancellat
     .unwrap();
     let (stop, worker) = start(runtime);
     until(async || server.state.lock().unwrap().in_flight == 1).await;
-    save(&queue, &owner, revision, BTreeMap::new()).await;
+    queue
+        .write({
+            let owner = owner.clone();
+            move |tx| {
+                Queue::set_paused_in(tx, &owner, true)?;
+                Queue::save_policy_in(
+                    tx,
+                    &owner,
+                    revision,
+                    BTreeMap::new(),
+                    &SaveAuthority::default(),
+                    READ_AT,
+                )
+            }
+        })
+        .await
+        .unwrap();
     assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 0);
     gate.add_permits(1);
     until(async || !server.state.lock().unwrap().cancellations.is_empty()).await;

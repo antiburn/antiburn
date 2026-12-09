@@ -78,9 +78,13 @@ The worker saves the exact reservation request before dispatch. After a lost
 reply it uses the same ID and body. It saves verified integrity acceptance and
 byte counts in SQLite before it releases the spool record and chunks. A restart
 can finish that commit from the spool receipt without access to the source.
-The first poll of a request shares the SQLite writer lock with approval saves.
-The worker releases that lock before it waits for the response. A save can stop
-new requests. It cannot undo a request that already started.
+The first poll of a request shares the SQLite writer lock with approval and
+pause saves. The worker releases that lock before it waits for the response.
+A save can stop new requests. It cannot undo a request that already started.
+Pause applies to one account on this device. The worker skips that account's
+selected and frozen deliveries while it is paused. It can still reconcile
+revoked deliveries and release bytes after saving a verified receipt or confirmed
+cancellation. Resume keeps the saved approval dates, capture IDs, and spool bytes.
 When no saved approval survives, the worker stops content dispatch and removes
 the delivery from the owed counts. It keeps the original reservation and spool
 bytes until it can save a verified receipt or confirmed cancellation. An

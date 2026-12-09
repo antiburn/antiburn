@@ -29,6 +29,12 @@ pub(super) fn migrate(connection: &mut Connection) -> Result<()> {
             capture_id TEXT PRIMARY KEY NOT NULL,
             evidence BLOB NOT NULL
          ) STRICT;
+         CREATE TABLE IF NOT EXISTS sync_paused_accounts (
+             issuer TEXT NOT NULL,
+             resource TEXT NOT NULL,
+             account_id TEXT NOT NULL,
+             PRIMARY KEY (issuer, resource, account_id)
+         ) STRICT;
          CREATE TABLE IF NOT EXISTS sync_transfer_replays (
             capture_id TEXT NOT NULL,
             attempt TEXT NOT NULL,
@@ -72,7 +78,7 @@ impl DispatchGuard {
     }
 
     /// Validate the saved destination, selection, and current approval.
-    /// If a revision removed authority, stop before sending the request.
+    /// Stop normal work if the account is paused on this device.
     pub fn check(&self, delivery: &Delivery) -> std::result::Result<(), TransportError> {
         self.check_owner()?;
         let mut connection = open(&self.queue.path).map_err(|_| TransportError::Offline)?;
@@ -82,7 +88,7 @@ impl DispatchGuard {
         self.check_in(&tx, delivery)
     }
 
-    /// Admit a request under the same SQLite writer lock as policy saves.
+    /// Admit a request under the same SQLite writer lock as policy and pause saves.
     /// Call `start` for the first poll only. Never wait for the network in
     /// `start`.
     pub fn admit<T, E>(
@@ -171,6 +177,9 @@ impl DispatchGuard {
                 return Ok(false);
             }
             let owner = owner(delivery);
+            if Queue::paused_in(tx, &owner)? {
+                return Ok(false);
+            }
             let policy = PolicyStore::load(tx, &owner)?;
             match evidence {
                 Some(evidence) => {
@@ -234,6 +243,40 @@ impl Queue {
     pub async fn load_policy(&self, owner: &PolicyOwner) -> Result<PolicySnapshot> {
         let owner = owner.clone();
         self.read(move |tx| PolicyStore::load(tx, &owner)).await
+    }
+
+    /// Save the account's upload pause on this device. Use the editor's write
+    /// transaction so pause and folder changes become visible together.
+    /// This does not change approvals, delivery IDs, or reconciliation.
+    pub fn set_paused_in(tx: &Transaction<'_>, owner: &PolicyOwner, paused: bool) -> Result<()> {
+        let key = params![owner.issuer, owner.resource, owner.account_id];
+        if paused {
+            tx.execute(
+                "INSERT INTO sync_paused_accounts (issuer, resource, account_id)
+                 VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+                key,
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM sync_paused_accounts
+                 WHERE issuer = ?1 AND resource = ?2 AND account_id = ?3",
+                key,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Read the account's upload pause in the caller's database snapshot.
+    /// An account with no pause record can dispatch approved work.
+    pub fn paused_in(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<bool> {
+        Ok(tx.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM sync_paused_accounts
+                WHERE issuer = ?1 AND resource = ?2 AND account_id = ?3
+             )",
+            params![owner.issuer, owner.resource, owner.account_id],
+            |row| row.get(0),
+        )?)
     }
 
     /// Commit the complete reviewed choice set, stop revoked delivery dispatch,

@@ -545,8 +545,9 @@ impl Queue {
         .await
     }
 
-    /// Select the newest ready delivery across all workspaces. The worker
-    /// excludes its current claims and holds one spool owner lock.
+    /// Select the newest ready delivery across all workspaces. For paused
+    /// accounts, select only reconciliation and terminal cleanup. Exclude
+    /// current claims and check spool ownership.
     pub(crate) async fn next(
         &self,
         lane: Lane,
@@ -563,9 +564,14 @@ impl Queue {
             };
             let query = format!(
                 "SELECT selection, state, export_started, failures, evidence
-                 FROM sync_deliveries LEFT JOIN sync_delivery_policy USING (capture_id)
-                 WHERE {states} AND ready_at_ms <= ?1
-                   AND capture_id NOT IN (?2, ?3, ?4) AND spool_released = 0
+                  FROM sync_deliveries LEFT JOIN sync_delivery_policy USING (capture_id)
+                  WHERE {states} AND ready_at_ms <= ?1
+                    AND capture_id NOT IN (?2, ?3, ?4) AND spool_released = 0
+                    AND (state NOT IN ('selected', 'frozen') OR NOT EXISTS (
+                        SELECT 1 FROM sync_paused_accounts AS paused
+                        WHERE (paused.issuer, paused.resource, paused.account_id) =
+                              (sync_deliveries.issuer, sync_deliveries.resource, sync_deliveries.account_id)
+                    ))
                  ORDER BY activity_at_ms DESC, source_id, destination_id, issuer, resource, capture_id
                  LIMIT 1"
             );
