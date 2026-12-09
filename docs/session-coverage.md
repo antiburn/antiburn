@@ -48,6 +48,13 @@ does not expand local parsing, normalized evidence, or Burn Check support below.
 
 ## Project access and transcript indexing
 
+Native Pi discovery checks the default store and distinct absolute stores named
+by `PI_AGENT_DIR` and `PI_CODING_AGENT_DIR`. Oh My Pi keeps ownership of stores
+under its configuration root. Codex discovery checks the default store and
+`CODEX_HOME`. An older Codex date folder can contain a recently resumed thread,
+so folder dates do not end a scan. Both readers send bounded locator batches to
+the local scanner without collecting all matching files first.
+
 A transcript's project path is metadata, not authorization to read the project.
 Usable sessions can enter the index while repository enrichment is deferred,
 including with the repository-only preference enabled. Existing explicit

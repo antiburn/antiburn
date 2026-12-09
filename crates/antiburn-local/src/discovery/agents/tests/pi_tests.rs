@@ -1,5 +1,6 @@
 use super::*;
 use crate::discovery::scanner::{self, TitleSource};
+use crate::discovery::{SessionSource, recent_files_with_exts};
 use std::time::UNIX_EPOCH;
 use tempfile::TempDir;
 
@@ -8,17 +9,22 @@ fn pi_sessions_dir(home: &Path) -> PathBuf {
 }
 
 #[test]
-fn agent_dir_accepts_pi_environment_overrides() {
-    let home = Path::new("/synthetic/home");
-    let legacy = Path::new("/synthetic/pi-agent");
-    let current = Path::new("/synthetic/pi-coding-agent");
-
-    assert_eq!(agent_dir_in(home, Some(legacy), None), legacy);
-    assert_eq!(agent_dir_in(home, None, Some(current)), current);
-    assert_eq!(agent_dir_in(home, Some(legacy), Some(current)), current);
+fn session_roots_include_the_default_and_distinct_overrides() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    let legacy = home.join("legacy");
+    let current = home.join("current");
     assert_eq!(
-        agent_dir_in(home, None, None),
-        home.join(".pi").join("agent")
+        session_roots_in(home, Some(&legacy), Some(&current)),
+        [
+            pi_sessions_dir(home),
+            legacy.join("sessions"),
+            current.join("sessions")
+        ]
+    );
+    assert_eq!(
+        session_roots_in(home, Some(&legacy), Some(&legacy)).len(),
+        2
     );
 }
 
@@ -223,12 +229,9 @@ async fn test_owns_path_rejects_unrelated_path() {
 
 #[tokio::test]
 async fn test_surface_paths_only_populates_cli() {
-    let home = Path::new("/Users/foo");
-    let sp = PiExplorer.surface_paths(home);
-    assert_eq!(
-        sp.cli,
-        vec![home.join(".pi").join("agent").join("sessions")]
-    );
+    let home = TempDir::new().unwrap();
+    let sp = PiExplorer.surface_paths(home.path());
+    assert_eq!(sp.cli, vec![pi_sessions_dir(home.path())]);
     assert!(sp.ide_desktop.is_empty());
     assert!(sp.mirror.is_empty());
 }

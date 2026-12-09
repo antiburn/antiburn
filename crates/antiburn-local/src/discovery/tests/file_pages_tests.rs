@@ -1,0 +1,55 @@
+use super::*;
+use std::{collections::HashSet, fs};
+
+#[tokio::test]
+async fn streams_multiple_stores_and_finds_a_late_insert_on_the_next_walk() {
+    let temp = tempfile::tempdir().unwrap();
+    let stores = ["default", "other"].map(|name| temp.path().join(name));
+    for store in &stores {
+        fs::create_dir_all(store.join("project")).unwrap();
+        fs::write(store.join("project/same-id.jsonl"), "").unwrap();
+        fs::write(store.join("project/ignored.txt"), "").unwrap();
+    }
+    let expected = stores
+        .iter()
+        .map(|root| root.join("project/same-id.jsonl"))
+        .collect::<HashSet<_>>();
+    let mut early = open_walk(&stores);
+    let first = early.recv().await.unwrap();
+    assert_eq!(first.candidates.len(), 1);
+    assert!(!first.complete);
+    let initial = paths(first).chain(collect(early).await).collect();
+    assert_eq!(expected, initial);
+
+    let late = stores[0].join("project/late.jsonl");
+    fs::write(&late, "").unwrap();
+    let after_insert = collect(open_walk(&stores)).await;
+    assert_eq!(after_insert, expected.into_iter().chain([late]).collect());
+}
+
+fn paths(batch: DiscoveryBatch) -> impl Iterator<Item = PathBuf> {
+    batch.candidates.into_iter().map(|log| match log.source {
+        SessionSource::File(path) => path,
+        _ => panic!("expected a file"),
+    })
+}
+
+fn open_walk(stores: &[PathBuf]) -> mpsc::Receiver<DiscoveryBatch> {
+    let (tx, rx) = mpsc::channel(1);
+    tokio::spawn(FilePages::new(stores.to_vec(), 1, 1, 0).send(AgentKind::Pi, 1, is_jsonl, tx));
+    rx
+}
+
+async fn collect(mut rx: mpsc::Receiver<DiscoveryBatch>) -> HashSet<PathBuf> {
+    let mut result = HashSet::new();
+    while let Some(batch) = rx.recv().await {
+        let complete = batch.complete;
+        assert!(batch.candidates.len() <= 1);
+        result.extend(paths(batch));
+        if complete {
+            assert!(rx.recv().await.is_none());
+            return result;
+        }
+    }
+    panic!("traversal ended without a completion marker");
+}

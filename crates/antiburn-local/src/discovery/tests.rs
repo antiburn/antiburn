@@ -824,6 +824,21 @@ fn opencode_duplicate_selection_keeps_wsl_environments_separate() {
     assert_eq!(native.dedupe_key(), logs[1].dedupe_key());
 }
 
+#[test]
+fn opencode_duplicate_selection_keeps_independent_stores_separate() {
+    use crate::analysis::SourceFormat::OpenCodeSqliteV2;
+
+    let home = opencode_db_log("ses_same", OpenCodeSqliteV2);
+    let mut profile = home.clone();
+    let SessionSource::ProviderDb { db_path, .. } = &mut profile.source else {
+        unreachable!("test log is a database source");
+    };
+    *db_path = PathBuf::from("/another/opencode.db");
+    let mut logs = vec![home, profile];
+    dedupe_environment_sessions(&mut logs);
+    assert_eq!(logs.len(), 2);
+}
+
 /// Synthetic home that anchors the `/Users/x/...` paths used by these
 /// tests. Build IDE/desktop paths via `app_config_dir_in` so they
 /// resolve to the current platform's bucket (macOS:
