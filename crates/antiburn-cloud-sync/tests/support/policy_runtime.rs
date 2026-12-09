@@ -385,7 +385,7 @@ async fn live_checkout_origin_persists_the_exact_checkout_and_captures_the_owned
 }
 
 #[tokio::test]
-async fn reserved_version_requires_the_same_recorded_cwd_that_qualified() {
+async fn changed_recorded_cwd_marks_the_selection_stale_before_reservation() {
     let tree = Tree::new();
     let server = Loopback::start().await;
     let owner = policy_owner(&server);
@@ -415,21 +415,17 @@ async fn reserved_version_requires_the_same_recorded_cwd_that_qualified() {
             .new_deliveries,
         1,
     );
+    let (capture_id, _) = selected(&tree);
     let (stop, worker) = start(
         tree.open(queue.clone(), &server.service, providers(), true)
             .await,
     );
     until(async || {
         queue
-            .read(|tx| {
-                Ok::<_, QueueError>(tx.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM sync_deliveries WHERE failures > 0)",
-                    [],
-                    |row| row.get(0),
-                )?)
-            })
+            .status(&capture_id)
             .await
             .unwrap()
+            .is_some_and(|status| status.state == DeliveryState::Stale && status.receipt.is_none())
     })
     .await;
     stop.send(true).unwrap();

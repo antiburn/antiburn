@@ -473,10 +473,6 @@ impl Queue {
                          id INTEGER PRIMARY KEY CHECK (id = 1),
                          path TEXT NOT NULL
                      ) STRICT;
-                     CREATE TABLE IF NOT EXISTS sync_finalization_replays (
-                         capture_id TEXT PRIMARY KEY NOT NULL,
-                         replays INTEGER NOT NULL
-                     ) STRICT;
                      CREATE TABLE IF NOT EXISTS sync_spool_identity (
                          id INTEGER PRIMARY KEY CHECK (id = 1),
                          physical_id TEXT NOT NULL
@@ -731,8 +727,11 @@ impl Queue {
         T: Send + 'static,
         E: From<QueueError> + Send + 'static,
     {
+        let queue = self.clone();
         self.run::<_, E>(move |connection| {
-            retire_expired_credit(connection, now_ms()).map_err(QueueError::from)?;
+            if retire_expired_credit(connection, now_ms()).map_err(QueueError::from)? {
+                queue.publish_change();
+            }
             let transaction = connection.transaction().map_err(QueueError::from)?;
             work(&transaction)
         })
@@ -749,11 +748,12 @@ impl Queue {
     ) -> Result<Outstanding> {
         Ok(transaction.query_row(
             "SELECT count(DISTINCT source_id), count(*), count(required_bytes),
-                    coalesce(sum(required_bytes - confirmed_bytes), 0)
+                    coalesce(sum(required_bytes -
+                      CASE WHEN attempt_expires_at_ms <= ?4 THEN 0 ELSE confirmed_bytes END), 0)
              FROM sync_deliveries
              WHERE issuer = ?1 AND resource = ?2 AND account_id = ?3
                AND state IN ('selected', 'frozen', 'blocked')",
-            params![service.issuer, service.resource, account_id],
+            params![service.issuer, service.resource, account_id, now_ms()],
             |row| {
                 Ok(Outstanding {
                     sessions: row.get(0)?,
@@ -929,27 +929,6 @@ impl Queue {
         )?)?;
         tx.commit()?;
         Ok(())
-    }
-
-    /// Charge a recovery turn before replay. A process restart cannot restore
-    /// the budget after a request may have reached the service.
-    pub(crate) fn claim_finalization_replay(
-        &self,
-        capture_id: &str,
-        limit: u32,
-        owner: &WorkerOwner,
-    ) -> Result<bool> {
-        let mut connection = open(&self.path)?;
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        owner.check()?;
-        let permitted = tx.execute(
-            "INSERT INTO sync_finalization_replays (capture_id, replays)
-             SELECT capture_id, 1 FROM sync_deliveries WHERE capture_id = ?1 AND state = 'frozen'
-             ON CONFLICT (capture_id) DO UPDATE SET replays = replays + 1 WHERE replays < ?2",
-            params![capture_id, limit],
-        )? == 1;
-        tx.commit()?;
-        Ok(permitted)
     }
 
     pub(crate) async fn save_entry(
@@ -1268,7 +1247,7 @@ fn open(path: &Path) -> Result<Connection> {
 
 /// Keep a retired deadline as `-deadline - 1`. An older checkpoint for the
 /// same attempt cannot restore its provisional credit after a clock change.
-fn retire_expired_credit(connection: &Connection, now: i64) -> rusqlite::Result<()> {
+fn retire_expired_credit(connection: &Connection, now: i64) -> rusqlite::Result<bool> {
     const DUE: &str = "state = 'frozen' AND confirmed_bytes > 0
                        AND attempt_expires_at_ms BETWEEN 0 AND ?1";
     let due: bool = connection.query_row(
@@ -1276,17 +1255,18 @@ fn retire_expired_credit(connection: &Connection, now: i64) -> rusqlite::Result<
         [now],
         |row| row.get(0),
     )?;
-    if due {
-        connection.execute(
-            &format!(
-                "UPDATE sync_deliveries
-                 SET confirmed_bytes = 0, attempt_expires_at_ms = -attempt_expires_at_ms - 1
-                 WHERE {DUE}"
-            ),
-            [now],
-        )?;
+    if !due {
+        return Ok(false);
     }
-    Ok(())
+    let retired = connection.execute(
+        &format!(
+            "UPDATE sync_deliveries
+             SET confirmed_bytes = 0, attempt_expires_at_ms = -attempt_expires_at_ms - 1
+             WHERE {DUE}"
+        ),
+        [now],
+    )?;
+    Ok(retired > 0)
 }
 
 fn expect_one(rows: usize) -> Result<()> {

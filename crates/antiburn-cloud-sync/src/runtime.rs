@@ -27,7 +27,6 @@ use tokio::{
 };
 
 const TRANSFER_SLOTS: usize = 2;
-const FINALIZATION_REPLAY_LIMIT: u32 = 3;
 const QUEUE_RECHECK: Duration = Duration::from_secs(60);
 
 /// Register a provider for each supported source format. An optional
@@ -126,7 +125,6 @@ enum Outcome {
     Released,
     Stale(Box<Delivery>),
     Blocked,
-    QueueFailed(QueueError),
     ConfirmCancelled,
     RecoveryRequired,
     Retry(DeliveryState),
@@ -376,7 +374,6 @@ impl<T: TransportFactory> Runtime<T> {
             }
             Outcome::Stale(delivery) => self.queue.mark_stale(*delivery, owner).await?,
             Outcome::Blocked => self.queue.mark_blocked(&id, owner).await?,
-            Outcome::QueueFailed(error) => return Err(error.into()),
             Outcome::Released => self.queue.release(&id, owner).await?,
             Outcome::ConfirmCancelled => self.queue.confirm_cancelled(&id, owner).await?,
             Outcome::RecoveryRequired => self.queue.require_recovery(&id, owner).await?,
@@ -593,17 +590,7 @@ impl<T: TransportFactory> Worker<T> {
             _ => None,
         };
         if let Some(reason) = replay {
-            match self.queue.claim_finalization_replay(
-                &delivery.identity.capture_id,
-                FINALIZATION_REPLAY_LIMIT,
-                &self.owner,
-            ) {
-                Ok(true) => {
-                    result = claim.replay_finalization(reason, &mut transport);
-                }
-                Ok(false) => {}
-                Err(error) => return Ok(Outcome::QueueFailed(error)),
-            }
+            result = claim.replay_finalization(reason, &mut transport);
         }
         let step = match result {
             Ok(step) => step,
