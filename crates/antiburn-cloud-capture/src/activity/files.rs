@@ -8,7 +8,7 @@ use crate::opencode::check_deadline;
 use crate::{CodexHeaderPolicy, Error, Limits, PROJECT_RECORD_BYTES, Result};
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{BufRead, BufReader, Read};
 use std::time::Instant;
 
@@ -223,13 +223,14 @@ pub(crate) fn inspect_cursor_cli(scan: &mut ActivityScan, first: bool, raw: &[u8
 }
 
 /// Read complete records from one regular, single-link file. Reopen through the
-/// admitted directory to reject replacement at the source entry.
+/// admitted directory to reject replacement at the source entry. Return the
+/// generation that was read so callers can bind their proof to that version.
 pub(crate) fn scan_file(
     open: impl Fn() -> Result<File>,
     limits: &Limits,
     deadline: Instant,
     mut inspect: impl FnMut(bool, &[u8]) -> Result<()>,
-) -> Result<()> {
+) -> Result<Metadata> {
     let mut file = open()?;
     let before = file.metadata()?;
     if !same_source(&before, &before) {
@@ -264,7 +265,8 @@ pub(crate) fn scan_file(
     if remaining > 0 {
         return Err(Error::InvalidSource);
     }
-    check_deadline(deadline)
+    check_deadline(deadline)?;
+    Ok(before)
 }
 
 #[cfg(test)]

@@ -43,6 +43,8 @@ mod protocol;
 #[cfg(feature = "cloud")]
 mod provider;
 #[cfg(feature = "cloud")]
+pub mod routing;
+#[cfg(feature = "cloud")]
 mod spool;
 #[cfg(all(feature = "cloud", unix))]
 mod sqlite_native;
