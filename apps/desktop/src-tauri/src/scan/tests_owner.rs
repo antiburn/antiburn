@@ -491,12 +491,32 @@ async fn opencode_admission_barrier(
         .unwrap();
     let store = Store::open(state.path()).unwrap();
     SyntheticJournal::enable_live(&store, cwd);
+    let log = SessionLog {
+        agent_type: AgentKind::OpenCode,
+        source: source.source(),
+        updated_at: Some(now),
+        environment: DiscoveryEnvironment::Native,
+    };
     let mut old = source.record(cwd);
     old.updated_at_epoch = Some(now - 420);
     old.activity_source = "unknown".into();
+    let revision = fingerprint::admission_revision(&log).await.unwrap();
+    let prefix = crate::store::selected_source::OPENCODE_DATABASE_CURSOR_PREFIX;
+    let mut binding: serde_json::Value =
+        serde_json::from_str(revision.strip_prefix(prefix).unwrap()).unwrap();
+    binding[3] = serde_json::json!("previous-snapshot");
+    old.activity_cursor = format!("{prefix}{binding}");
+    old.source_fingerprint = None;
+    let key = old.key.clone();
     store
         .upsert_sessions(&[old], &agents::evidence_cohort())
         .unwrap();
+    let pending = store.pending_source_fingerprint(&key).unwrap().unwrap();
+    assert!(
+        store
+            .complete_source_fingerprint(&pending, "old-fingerprint", now)
+            .unwrap()
+    );
     store
         .claim_next_opencode_journal(now - 420, 60)
         .unwrap()
@@ -521,12 +541,6 @@ async fn opencode_admission_barrier(
             .unwrap()
             .is_none()
     );
-    let log = SessionLog {
-        agent_type: AgentKind::OpenCode,
-        source: source.source(),
-        updated_at: Some(now),
-        environment: DiscoveryEnvironment::Native,
-    };
     let (entered, mut arrivals) = mpsc::unbounded_channel();
     let hooks = Arc::new(PreparationHooks {
         stage: if replace_before_completion {
@@ -833,21 +847,15 @@ async fn recover_early_v80_source_at(now: i64, recent: bool) {
     let store = Store::open(state.path()).unwrap();
     assert_eq!(store.next_source_fingerprint_attempt().unwrap(), Some(0));
     recover_at(&store, state.path(), now).await;
-    assert!(store.pending_source_fingerprint(&key).unwrap().is_some());
+    let legacy = store.session(&key).unwrap().unwrap();
+    assert!(legacy.activity_cursor.starts_with("opencode-admission-v1:"));
+    assert!(legacy.source_fingerprint.is_none());
+    let scoped_key = opencode_database_test_key(&source.path, "native-session");
     if !recent {
-        let indexed = store.session(&key).unwrap().unwrap();
-        assert!(
-            indexed
-                .activity_cursor
-                .starts_with("opencode-admission-v1:")
-        );
-        assert!(indexed.source_fingerprint.is_none());
+        assert!(store.session(&scoped_key).unwrap().is_none());
         return;
     }
-    assert_eq!(store.next_source_fingerprint_attempt().unwrap(), Some(0));
-    recover_at(&store, state.path(), now).await;
-    assert!(store.pending_source_fingerprint(&key).unwrap().is_none());
-    let recovered = store.session(&key).unwrap().unwrap();
+    let recovered = store.session(&scoped_key).unwrap().unwrap();
     assert!(
         recovered
             .activity_cursor

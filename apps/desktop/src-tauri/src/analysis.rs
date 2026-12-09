@@ -49,7 +49,9 @@ use antiburn_local::insights::{DetectorId, clean_facts_complete, eligible};
 
 use crate::agents::{supports_analysis, vendor_label};
 use crate::dto::{BillableTokens, OrchestrationStatus, SubagentMember};
-use crate::store::selected_source::{OPENCODE_DATABASE_CURSOR_PREFIX, OpenCodeDatabaseBinding};
+#[cfg(test)]
+use crate::store::selected_source::OPENCODE_DATABASE_CURSOR_PREFIX;
+use crate::store::selected_source::OpenCodeDatabaseBinding;
 use crate::store::{
     AnalysisRecord, ProjectionRevisions, RelationKind, SessionKey, SourcePublishMode,
     SourcePublishOutcome, Store,
@@ -887,23 +889,24 @@ pub(crate) async fn locate_indexed_session_source(
             &record.source_label,
         )
     {
-        return locate_opencode_database(&record.key.session_id, format, &record.activity_cursor)
-            .await;
+        return locate_opencode_database(
+            record.key.provider_session_id(),
+            format,
+            &record.activity_cursor,
+        )
+        .await;
     }
     locate(agent, &record.key.session_id, record.wsl_distro.as_deref()).await
 }
 
 /// Resolve a native OpenCode session in the admitted database. A missing or
 /// replaced database must not redirect a read to another profile with the same ID.
-/// Rows without a database binding retain the legacy lookup.
+/// An older row without a database binding can still show its cached history.
 pub(crate) async fn locate_opencode_database(
     session_id: &str,
     format: SourceFormat,
     activity_cursor: &str,
 ) -> Option<SessionSource> {
-    if !activity_cursor.starts_with(OPENCODE_DATABASE_CURSOR_PREFIX) {
-        return locate(AgentKind::OpenCode, session_id, None).await;
-    }
     let binding = OpenCodeDatabaseBinding::from_activity_cursor(activity_cursor, session_id)?;
     let session_id = session_id.to_owned();
     tokio::task::spawn_blocking(move || {

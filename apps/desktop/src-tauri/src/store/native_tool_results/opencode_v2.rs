@@ -164,7 +164,7 @@ impl Store {
             }
             let Some(current_source) = OpenCodeV2AdmittedSource::from_activity_cursor(
                 &record.activity_cursor,
-                &record.key.session_id,
+                record.key.provider_session_id(),
             ) else {
                 continue;
             };
@@ -567,11 +567,14 @@ impl Store {
         lease_secs: i64,
     ) -> Result<Option<Vec<OpenCodeV2CaptureClaim>>> {
         ensure!(
-            snapshot.baseline.len() == starts.len()
-                && starts
-                    .iter()
-                    .all(|start| snapshot.baseline.get(&start.key.session_id)
-                        == Some(&start.baseline_sequence)),
+            starts.first().is_some_and(|first| starts
+                .iter()
+                .all(|start| { start.admitted_source == first.admitted_source }))
+                && snapshot.baseline.len() == starts.len()
+                && starts.iter().all(|start| snapshot
+                    .baseline
+                    .get(start.key.provider_session_id())
+                    == Some(&start.baseline_sequence)),
             "V2 reconciliation watermark does not match capture start"
         );
         ensure!(
@@ -825,7 +828,7 @@ impl Store {
             return Ok(false);
         }
         for claim in claims {
-            let Some(boundary) = boundaries.get(&claim.key.session_id) else {
+            let Some(boundary) = boundaries.get(claim.key.provider_session_id()) else {
                 continue;
             };
             let last: Option<u64> = tx.query_row(
@@ -909,7 +912,7 @@ impl Store {
         for result in &results {
             if result.source_format != SourceFormat::OpenCodeSqliteV2
                 || !matches!(result.position, ToolResultPosition::OpenCodeV2Event { sequence: n, .. } if n == sequence)
-                || result.session_id != claim.key.session_id
+                || result.session_id != claim.key.provider_session_id()
                 || result.record_id.as_deref().is_none_or(str::is_empty)
                 || result.call_id.as_deref().is_none_or(str::is_empty)
                 || !result.finality
@@ -1295,7 +1298,7 @@ fn clear_scope_retirement(tx: &Transaction<'_>, claim: &OpenCodeV2CaptureClaim) 
     let admitted_source = cursor
         .as_deref()
         .and_then(|cursor| {
-            OpenCodeV2AdmittedSource::from_activity_cursor(cursor, &claim.key.session_id)
+            OpenCodeV2AdmittedSource::from_activity_cursor(cursor, claim.key.provider_session_id())
         })
         .map(|source| serde_json::to_string(&source))
         .transpose()?;
@@ -1330,7 +1333,7 @@ fn preparation_claim(
     }
     let Some(admitted_source) = OpenCodeV2AdmittedSource::from_activity_cursor(
         &record.activity_cursor,
-        &record.key.session_id,
+        record.key.provider_session_id(),
     ) else {
         return Ok(None);
     };
@@ -1524,7 +1527,7 @@ fn reconcile_capture_bindings(
         let result = &binding.observation;
         let Some(claim) = claims
             .iter()
-            .find(|claim| claim.key.session_id == result.session_id)
+            .find(|claim| claim.key.provider_session_id() == result.session_id)
         else {
             return Ok(false);
         };
@@ -1582,7 +1585,7 @@ fn reconcile_capture_bindings(
             != snapshot
                 .bindings
                 .iter()
-                .filter(|binding| binding.observation.session_id == claim.key.session_id)
+                .filter(|binding| binding.observation.session_id == claim.key.provider_session_id())
                 .count()
         {
             return Ok(false);
@@ -1591,7 +1594,7 @@ fn reconcile_capture_bindings(
     for binding in snapshot.bindings.iter().filter(|binding| !binding.retained) {
         let claim = claims
             .iter()
-            .find(|claim| claim.key.session_id == binding.observation.session_id)
+            .find(|claim| claim.key.provider_session_id() == binding.observation.session_id)
             .context("missing V2 reconciliation claim")?;
         let mut removal = binding.observation.clone();
         removal.change = ToolResultChange::Removal;
@@ -1726,7 +1729,7 @@ fn read_admitted_source(
         .optional()?
         .flatten();
     Ok(cursor.and_then(|cursor| {
-        OpenCodeV2AdmittedSource::from_activity_cursor(&cursor, &key.session_id)
+        OpenCodeV2AdmittedSource::from_activity_cursor(&cursor, key.provider_session_id())
     }))
 }
 

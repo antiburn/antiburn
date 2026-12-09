@@ -272,12 +272,7 @@ fn run_record_pass(
         &record.source_kind,
         &record.source_label,
     )
-    .filter(|_| {
-        record.wsl_distro.is_none()
-            && record
-                .activity_cursor
-                .starts_with(crate::store::selected_source::OPENCODE_DATABASE_CURSOR_PREFIX)
-    })
+    .filter(|_| record.wsl_distro.is_none())
     .map(|format| (format, record.activity_cursor.clone()));
     run_record_pass_with(
         record,
@@ -362,7 +357,7 @@ fn run_record_pass_with(
     run_pass_with_writer(signal.clone(), writer, |writer| {
         analyze(
             agent,
-            record.key.session_id.clone(),
+            record.key.provider_session_id().to_owned(),
             record.wsl_distro.clone(),
             analysis::ClaimedSource {
                 path: (record.source_kind == "file").then(|| record.source_label.clone().into()),

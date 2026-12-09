@@ -44,7 +44,7 @@ pub(super) async fn process_next(
     on_claimed: &(dyn Fn() + Send + Sync),
 ) -> anyhow::Result<bool> {
     process_next_with(store, clock, announce, on_claimed, &|claim| {
-        let session = claim.key.session_id.clone();
+        let session = claim.key.provider_session_id().to_owned();
         let cursor = claim.activity_cursor.clone();
         Box::pin(async move {
             analysis::locate_opencode_database(&session, SourceFormat::OpenCodeSqliteV1, &cursor)
@@ -110,10 +110,10 @@ async fn process_next_with(
     let read_started = std::time::Instant::now();
     let future = analysis::read_opencode_journal_page(
         source,
-        claim.key.session_id.clone(),
+        claim.key.provider_session_id().to_owned(),
         OpenCodeDatabaseBinding::from_activity_cursor(
             &claim.activity_cursor,
-            &claim.key.session_id,
+            claim.key.provider_session_id(),
         ),
         cursor,
         claim.baseline_sequence,

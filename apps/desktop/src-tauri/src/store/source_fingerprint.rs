@@ -216,7 +216,10 @@ impl Store {
         pending: &PendingSourceFingerprint,
     ) -> Result<()> {
         self.lock().execute(
-            "UPDATE session SET fingerprint_source_path = NULL, source_fingerprint = NULL,
+            "UPDATE session SET fingerprint_source_path = NULL,
+                     source_fingerprint = CASE
+                         WHEN admission_revision LIKE 'opencode-admission-v1:%'
+                         THEN source_fingerprint END,
                     strict_fingerprint_pending = 0, fingerprint_in_flight = 0,
                     fingerprint_next_attempt_at_epoch = NULL, fingerprint_retry_count = 0
               WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3

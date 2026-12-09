@@ -656,7 +656,8 @@ impl Store {
             "WITH legacy AS (
                 SELECT rowid, session_id, CASE WHEN json_valid(substr(admission_revision, ?1))
                     THEN json_extract(substr(admission_revision, ?1), '$[0]') END AS physical
-                  FROM session WHERE fingerprint_source_path IS NULL
+                   FROM session WHERE fingerprint_source_path IS NULL
+                     AND strict_fingerprint_pending = 1
                     AND environment_key = 'native' AND agent = 'opencode'
                     AND admission_revision LIKE 'opencode-admission-v1:%'
              ) UPDATE session SET fingerprint_source_path = (
@@ -2525,6 +2526,7 @@ impl Store {
         tx.execute("DELETE FROM provider_usage_period", [])?;
         tx.execute("DELETE FROM opencode_v2_capture", [])?;
         tx.execute("DELETE FROM opencode_v2_selection", [])?;
+        tx.execute("DELETE FROM opencode_legacy_database_key", [])?;
         let sessions = tx.execute("DELETE FROM session", [])?;
         native_tool_results::clear_local_data_in(&tx)?;
         Store::clear_burn_check_session_data_in(&tx)?;
