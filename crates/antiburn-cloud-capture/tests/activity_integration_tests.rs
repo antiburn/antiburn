@@ -173,21 +173,22 @@ fn opencode_activity_uses_message_owner_and_ignores_wal_and_extras() {
     let limits = Limits::default();
     let candidate = reopen_opencode(&path, "synthetic-opencode-session", &limits).unwrap();
     let first = verified(&candidate);
-    assert_eq!(first.0, 2);
+    assert_eq!(first.0, JANUARY_FIRST + 2_000);
     db.execute_batch(
-        "UPDATE session_v2 SET time_updated = 670, title = 'changed';
-         UPDATE session_message SET time_updated = 680 WHERE session_id = 'synthetic-opencode-parent';
-         UPDATE session_message SET data = json_set(data, '$.time.completed', 680, '$.metadata.new', 1)
+        "UPDATE session_v2 SET time_updated = 1767225667000, title = 'changed';
+         UPDATE session_message SET time_updated = 1767225668000 WHERE session_id = 'synthetic-opencode-parent';
+         UPDATE session_message SET data = json_set(data, '$.time.completed', 1767225668000, '$.metadata.new', 1)
            WHERE id = 'synthetic-msg-2';
-         UPDATE session_inbox SET time_created = 690;
-         UPDATE blob_v2 SET time_updated = 700;
+         UPDATE session_inbox SET time_created = 1767225669000;
+         UPDATE blob_v2 SET time_updated = 1767225670000;
          INSERT INTO global_state VALUES ('unrelated new WAL frame');",
     )
     .unwrap();
     assert_eq!(verified(&candidate), first);
-    db.execute_batch(
+    db.execute(
         "INSERT INTO session_message VALUES
-           ('synthetic-msg-3', 'synthetic-opencode-session', 'user', 3, 2, 2, '{\"text\":\"next\"}');",
+           ('synthetic-msg-3', 'synthetic-opencode-session', 'user', 3, ?1, ?1, '{\"text\":\"next\"}');",
+        [first.0],
     )
     .unwrap();
     let next = verified(&candidate);
@@ -295,11 +296,17 @@ fn cursor_ide_fingerprints_referenced_bubbles_and_checks_their_identity() {
     let (_directory, root) = materialize(CaptureSourceKind::CursorIdeComposer);
     let limits = Limits::default();
     let composer = reopen_cursor_ide(&root, "synthetic-ide-composer", &limits).unwrap();
+    let db = Connection::open(composer.source_path()).unwrap();
+    db.execute_batch(
+        "UPDATE cursorDiskKV SET value = json_remove(value, '$.createdAt')
+           WHERE key IN ('bubbleId:synthetic-ide-composer:synthetic-user',
+                         'bubbleId:synthetic-ide-composer:synthetic-assistant');",
+    )
+    .unwrap();
     assert_eq!(
         composer.activity_evidence(&limits).unwrap(),
         ActivityEvidence::Unknown
     );
-    let db = Connection::open(composer.source_path()).unwrap();
     db.execute_batch(
         "UPDATE cursorDiskKV
            SET value = json_set(value, '$.lastUpdatedAt', 1767225605000)
