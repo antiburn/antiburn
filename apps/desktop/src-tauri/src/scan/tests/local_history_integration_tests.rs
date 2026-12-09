@@ -97,6 +97,36 @@ fn indexed_pi_ids(store: &Store) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn pi_checkout_retries_after_git_can_read_the_recorded_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().canonicalize().unwrap();
+    let cwd = home.join("synthetic-project");
+    std::fs::create_dir(&cwd).unwrap();
+    std::fs::write(cwd.join(".git"), "invalid gitfile").unwrap();
+    let now = unix_now();
+    let id = "019e61cd-aaaa-7bbb-8ccc-dddddddddddd";
+    let path = pi_session(&home, id, &cwd, now, now);
+    let log = SessionLog {
+        agent_type: AgentKind::Pi,
+        source: SessionSource::File(path),
+        updated_at: Some(now),
+        environment: DiscoveryEnvironment::Native,
+    };
+    let key = SessionKey::new("native", AgentKind::Pi.slug(), id);
+    let store = Store::open_in_memory(&home).unwrap();
+
+    index(&store, &home, vec![log.clone()], now).await;
+    assert!(store.session(&key).unwrap().unwrap().project_root.is_none());
+    assert!(store.pi_checkout_pending(&key).unwrap());
+
+    std::fs::remove_file(cwd.join(".git")).unwrap();
+    git(&cwd, &["init", "-q"]);
+    index(&store, &home, vec![log], now).await;
+    assert!(store.session(&key).unwrap().unwrap().project_root.is_some());
+    assert!(!store.pi_checkout_pending(&key).unwrap());
+}
+
+#[tokio::test]
 async fn pi_history_preserves_verified_grouping_after_worktree_removal_and_expires() {
     const FIXTURE_HOME: &str = "ANTIBURN_TEST_PI_HISTORY_HOME";
     let Some(home) = std::env::var_os(FIXTURE_HOME).map(PathBuf::from) else {
@@ -340,6 +370,13 @@ async fn pi_history_preserves_verified_grouping_after_worktree_removal_and_expir
             .any(|log| matches!(&log.source, SessionSource::File(path) if path == &excluded_path))
     );
     index(&store, &home, discovered, now + 1).await;
+    assert!(store.session(&key(excluded)).unwrap().is_none());
+    assert!(store.session(&key(cold)).unwrap().is_some());
+
+    assert!(store.delete_session(&key(excluded)).unwrap().is_none());
+    store.clear_local_session_data().unwrap();
+    std::fs::remove_dir_all(&worktree).unwrap();
+    index(&store, &home, discover_pi(now + 1).await, now + 1).await;
     assert!(store.session(&key(excluded)).unwrap().is_none());
     assert!(store.session(&key(cold)).unwrap().is_some());
 }

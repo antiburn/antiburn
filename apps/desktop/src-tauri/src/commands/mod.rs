@@ -21,6 +21,7 @@ use antiburn_local::analysis::{
 use antiburn_local::insights::{
     DetectorSelection, NotAssessedReason, ReportCatalogs, session_badges_with_selection,
 };
+use antiburn_local::paths::scan_roots as engine_scan_roots;
 use antiburn_local::paths::{home_dir, protected};
 use antiburn_local::pricing::ModelTokens;
 use antiburn_local::repositories as repositories_engine;
@@ -2237,6 +2238,43 @@ pub async fn list_session_folders(app: tauri::AppHandle) -> CommandResult<Vec<Re
         .map_err(fail)
 }
 
+/// Include or exclude one local session folder and refresh the session list.
+#[tauri::command]
+pub async fn set_repository_enabled(
+    app: tauri::AppHandle,
+    key: String,
+    enabled: bool,
+) -> CommandResult<()> {
+    let store = app.state::<Store>();
+    if !repositories::set_enabled(&store, &key, enabled)
+        .await
+        .map_err(fail)?
+    {
+        return Err("This scan folder is no longer listed.".into());
+    }
+    if enabled {
+        app.state::<ScanController>()
+            .request(ScanTrigger::ScanFoldersChanged);
+    } else {
+        crate::session_lifecycle::report(
+            &app,
+            crate::session_lifecycle::SyncObservation::Removed {
+                scope: crate::session_lifecycle::RemovalScope::Broad,
+                reason: crate::session_lifecycle::RemovalReason::Purged,
+                revision: store.revision(),
+            },
+        );
+    }
+    crate::session_lifecycle::report(
+        &app,
+        crate::session_lifecycle::SyncObservation::IndexChanged {
+            reason: crate::session_lifecycle::IndexChangeReason::Invalidated,
+        },
+    );
+    crate::jev::settings::changed(&app);
+    Ok(())
+}
+
 /// Only the projection bridge emits this lifecycle scope with canonical sequences.
 pub const SESSION_LIFECYCLE_EVENT: &str = "session:lifecycle";
 
@@ -2258,6 +2296,77 @@ pub const BURN_CHECK_SNOOZES_CHANGED_EVENT: &str = "checks:snoozes-changed";
 pub async fn refresh_repositories(app: tauri::AppHandle) -> CommandResult<Vec<RepositoryItem>> {
     repositories::refresh(&app).await.map_err(fail)?;
     list_repositories(app).await
+}
+
+static SCAN_ROOT_EDIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// List saved search locations, including disabled ones.
+#[tauri::command]
+pub async fn list_scan_roots(
+    app: tauri::AppHandle,
+) -> CommandResult<Vec<crate::dto::ScanRootItem>> {
+    let _guard = SCAN_ROOT_EDIT.lock().await;
+    sync_scan_root_mirror(app.state::<Store>().inner().clone()).await
+}
+
+/// Change whether the scanner uses a saved search location.
+#[tauri::command]
+pub async fn set_scan_root_enabled(
+    app: tauri::AppHandle,
+    path: String,
+    enabled: bool,
+) -> CommandResult<Vec<crate::dto::ScanRootItem>> {
+    let roots = change_scan_roots(&app, move |store| {
+        store.set_scan_root_enabled(&path, enabled)
+    })
+    .await?;
+    if enabled {
+        app.state::<ScanController>()
+            .request(ScanTrigger::ScanFoldersChanged);
+    }
+    Ok(roots)
+}
+
+/// Remove a saved search location.
+#[tauri::command]
+pub async fn remove_scan_root(
+    app: tauri::AppHandle,
+    path: String,
+) -> CommandResult<Vec<crate::dto::ScanRootItem>> {
+    change_scan_roots(&app, move |store| store.remove_scan_root(&path)).await
+}
+
+/// Serialize edits through the SQLite update and the retryable engine mirror.
+async fn change_scan_roots(
+    app: &tauri::AppHandle,
+    change: impl FnOnce(&Store) -> anyhow::Result<()> + Send + 'static,
+) -> CommandResult<Vec<crate::dto::ScanRootItem>> {
+    let _guard = SCAN_ROOT_EDIT.lock().await;
+    let store = app.state::<Store>().inner().clone();
+    let editing_store = store.clone();
+    run_blocking(move || change(&editing_store).map_err(fail)).await?;
+    sync_scan_root_mirror(store).await
+}
+
+async fn sync_scan_root_mirror(store: Store) -> CommandResult<Vec<crate::dto::ScanRootItem>> {
+    let state_dir = store.state_dir().to_path_buf();
+    let (roots, mirror) = run_blocking(move || {
+        let roots = store.scan_root_entries().map_err(fail)?;
+        let mirror = engine_scan_roots::load_scan_roots(store.state_dir());
+        Ok((roots, mirror))
+    })
+    .await?;
+    let enabled = roots.iter().filter(|root| root.enabled);
+    if !enabled
+        .clone()
+        .map(|root| std::path::Path::new(&root.path))
+        .eq(mirror.iter().map(|path| path.as_path()))
+    {
+        engine_scan_roots::replace_scan_roots(&state_dir, enabled.map(|root| root.path.as_str()))
+            .await
+            .map_err(fail)?;
+    }
+    Ok(roots)
 }
 
 /* -------------------------------------------------------------------------

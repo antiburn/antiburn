@@ -877,6 +877,29 @@ export async function listSessionFolders(): Promise<RepositoryItemPayload[]> {
   return (await invoke<RepositoryItemPayload[]>("list_session_folders")) ?? []
 }
 
+export interface ScanRootItem {
+  path: string
+  enabled: boolean
+}
+
+/** Read saved search locations, including disabled ones. */
+export async function listScanRoots(): Promise<ScanRootItem[]> {
+  if (!hasShell()) return []
+  return (await invoke<ScanRootItem[]>("list_scan_roots")) ?? []
+}
+
+export function setRepositoryEnabled(key: string, enabled: boolean) {
+  return invoke<void>("set_repository_enabled", { key, enabled })
+}
+
+export function setScanRootEnabled(path: string, enabled: boolean) {
+  return invoke<ScanRootItem[]>("set_scan_root_enabled", { path, enabled })
+}
+
+export function removeScanRoot(path: string) {
+  return invoke<ScanRootItem[]>("remove_scan_root", { path })
+}
+
 /** Open the project directory through the native file manager. */
 export type ProjectFolderTarget =
   | { kind: "session"; environmentKey: string; agent: string; sessionId: string }

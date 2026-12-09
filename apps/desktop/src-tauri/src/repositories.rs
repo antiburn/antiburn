@@ -95,10 +95,22 @@ fn load_ignored_paths(state_dir: &Path) -> anyhow::Result<HashSet<String>> {
         .collect())
 }
 
-/// Load legacy path exclusions before the local index is available to scans.
+/// Apply saved exclusions before the local index is available to scans.
 pub(crate) fn reconcile_startup_exclusions(store: &Store) -> anyhow::Result<usize> {
-    let paths = load_ignored_paths(store.state_dir())?;
+    let paths = legacy_ignored_paths_for_index(store.state_dir())?;
     store.reconcile_ignored_sessions(&paths)
+}
+
+/// Keep SQLite exclusions in force if the legacy JSON cannot be parsed.
+/// Leave the legacy file in place so its contents can still be recovered.
+fn legacy_ignored_paths_for_index(state_dir: &Path) -> anyhow::Result<HashSet<String>> {
+    match load_ignored_paths(state_dir) {
+        Err(error) if error.downcast_ref::<serde_json::Error>().is_some() => {
+            tracing::warn!(event = "legacy_ignored_paths_invalid");
+            Ok(HashSet::new())
+        }
+        result => result,
+    }
 }
 
 /// Re-derive the repository list and persist it.
@@ -131,7 +143,7 @@ async fn refresh_once(store: &Store) -> anyhow::Result<RepositoryPolicyPublishOu
             let policy = read_store.repository_policy_snapshot()?;
             let mut ignored = policy.ignored_paths.clone();
             // Include legacy exclusions when rebuilding the repository list.
-            ignored.extend(load_ignored_paths(read_store.state_dir())?);
+            ignored.extend(legacy_ignored_paths_for_index(read_store.state_dir())?);
             let sessions = read_store.recent_local_sessions_excluding(
                 0,
                 MAX_SESSIONS_CONSIDERED,
@@ -376,9 +388,7 @@ pub fn list(store: &Store) -> anyhow::Result<Vec<RepositoryItem>> {
 
 struct SessionFolderListing {
     rows: Vec<RepositoryItem>,
-    #[cfg(test)]
     enabled_worktrees: Vec<String>,
-    #[cfg(test)]
     worktrees_complete: bool,
 }
 
@@ -550,9 +560,7 @@ async fn session_folder_listing(
     });
     Ok(SessionFolderListing {
         rows,
-        #[cfg(test)]
         enabled_worktrees,
-        #[cfg(test)]
         worktrees_complete,
     })
 }
@@ -640,25 +648,21 @@ fn collect_worktree_paths(
     true
 }
 
-#[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct ScanFolderPolicyError(pub(crate) String);
 
-#[cfg(test)]
 impl std::fmt::Display for ScanFolderPolicyError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(&self.0)
     }
 }
 
-#[cfg(test)]
 impl std::error::Error for ScanFolderPolicyError {}
 
 /// Include or ignore one repository.
 ///
 /// The Store owns the policy. The ignored-path file mirrors it for scan readers.
 /// Repeat the request to retry a failed file update or session purge.
-#[cfg(test)]
 pub async fn set_enabled(store: &Store, key: &str, enabled: bool) -> anyhow::Result<bool> {
     let store = store.clone();
     let key = key.to_owned();
@@ -672,33 +676,46 @@ pub async fn set_enabled(store: &Store, key: &str, enabled: bool) -> anyhow::Res
     .await?
 }
 
-#[cfg(test)]
 async fn update_repository_policy(store: &Store, key: &str, enabled: bool) -> anyhow::Result<bool> {
     if let Some(path) = key.strip_prefix("session-folder:") {
         let owned_store = store.clone();
         let path = path.to_owned();
         if enabled {
-            return tauri::async_runtime::spawn_blocking(move || {
+            let check_path = path.clone();
+            let mirrored = tauri::async_runtime::spawn_blocking(move || {
                 let mut exclusions = owned_store.excluded_session_folders()?;
-                if !exclusions.remove(&path) {
-                    return Ok(false);
+                if !exclusions.remove(&check_path) {
+                    return Ok(None);
                 }
-                exclusions.extend(load_ignored_paths(owned_store.state_dir())?);
+                let mut legacy = load_ignored_paths(owned_store.state_dir())?;
+                let mirrored = legacy.remove(&ignored_paths::normalize(&check_path));
+                exclusions.extend(legacy);
                 exclusions.extend(owned_store.repositories()?.into_iter().filter_map(|repo| {
                     (!repo.enabled)
                         .then_some(repo.repo_root.or(repo.suspected_path))
                         .flatten()
                 }));
                 anyhow::ensure!(
-                    !project_path_is_ignored(&exclusions, &path),
+                    !project_path_is_ignored(&exclusions, &check_path),
                     ScanFolderPolicyError(
                         "Another scan exclusion still covers this folder.".into()
                     )
                 );
-                owned_store.set_session_folder_enabled(&path, true, &[])?;
-                Ok(true)
+                Ok::<_, anyhow::Error>(Some(mirrored))
             })
-            .await?;
+            .await??;
+            let Some(mirrored) = mirrored else {
+                return Ok(false);
+            };
+            if mirrored {
+                ignored_paths::unignore_path(store.state_dir(), IGNORE_SCOPE, &path).await?;
+            }
+            let owned_store = store.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                owned_store.set_session_folder_enabled(&path, true, &[])
+            })
+            .await??;
+            return Ok(true);
         }
         let listing = session_folder_listing(store, true).await?;
         anyhow::ensure!(
@@ -767,7 +784,6 @@ async fn update_repository_policy(store: &Store, key: &str, enabled: bool) -> an
 /// Remove every stored session whose working directory the reader has opted
 /// out of, using the same containment test the scan gate applies on the way
 /// in. Returns how many rows were removed.
-#[cfg(test)]
 pub fn purge_ignored_sessions(store: &Store) -> anyhow::Result<usize> {
     store.purge_ignored_sessions()
 }

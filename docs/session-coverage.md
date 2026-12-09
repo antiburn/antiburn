@@ -1831,11 +1831,18 @@ startup, the desktop imports older file-based exclusions and removes matching
 index rows even if the checkout is gone. The original transcripts stay on disk.
 If the match depends on a verified repository group, the desktop keeps that
 group for the same session source within the retention window. This keeps a
-rescan from restoring an excluded session after its worktree is removed.
+rescan from restoring an excluded session after its worktree is removed,
+including when the user clears the local index.
+Use Saved scan settings to restore an excluded folder or change a saved
+repository search location. If an older exclusion file contains invalid JSON,
+the desktop leaves it in place and still applies the exclusions saved in SQLite.
 
 For Pi files, discovery uses file modification time to find candidates. When
-the scan finds a timestamped user, assistant, or tool-result message, it uses
-the message time to determine the session's age.
+the scan finds a timestamped user, assistant, tool-result, or `bashExecution`
+message, it uses the message time to determine the session's age. The scan
+retries the checkout check when access or a Git error prevents it from
+checking the recorded working directory. For Codex, a bounded read can prove
+recent activity. An older date in an incomplete read cannot prove expiry.
 
 Before it runs Git, antiburn checks up to 4,096 entries in each `refs` or
 `worktrees` metadata tree. Directories count toward the limit. If entries

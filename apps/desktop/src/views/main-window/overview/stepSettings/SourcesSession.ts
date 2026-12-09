@@ -1,10 +1,15 @@
 import {
   getConsentDiagnostics,
   getFolderPermissions,
+  listScanRoots,
   listSessionFolders,
   recheckFolderPermissions,
   refreshRepositories,
+  removeScanRoot,
+  setRepositoryEnabled,
+  setScanRootEnabled,
   type RepositoryItemPayload,
+  type ScanRootItem,
 } from "../../../../lib/ipc"
 import type {
   FolderPermissions,
@@ -19,6 +24,7 @@ const EMPTY_PERMISSIONS: FolderPermissions = {
 
 export type SourcesSnapshot = {
   repositories: LocalRepositoryItem[]
+  scanRoots: ScanRootItem[]
   folderError?: string | undefined
   permissions: FolderPermissions
   /** True while the repository list is being (re)built from disk. */
@@ -71,6 +77,7 @@ export class SourcesSession {
 
   private snapshot: SourcesSnapshot = {
     repositories: [],
+    scanRoots: [],
     permissions: EMPTY_PERMISSIONS,
     scanning: true,
   }
@@ -118,6 +125,23 @@ export class SourcesSession {
     this.update({ repositories: toItems(repos), folderError })
   }
 
+  /** Restore a saved exclusion and refresh the visible folders. */
+  restoreFolder = async (key: string): Promise<void> => {
+    await setRepositoryEnabled(key, true)
+    await this.readFolders()
+    this.onFoldersRefreshed?.()
+  }
+
+  toggleRoot = async (path: string, enabled: boolean): Promise<void> => {
+    const scanRoots = await setScanRootEnabled(path, enabled)
+    this.update({ scanRoots })
+  }
+
+  removeRoot = async (path: string): Promise<void> => {
+    const scanRoots = await removeScanRoot(path)
+    this.update({ scanRoots })
+  }
+
   loadPermissions = async (): Promise<void> => {
     const next = await getFolderPermissions().catch(() => null)
     if (next) this.update({ permissions: next })
@@ -148,8 +172,9 @@ export class SourcesSession {
   private start = async (): Promise<void> => {
     this.started = true
     const generation = ++this.generation
-    const [repos, permissions] = await Promise.all([
+    const [repos, scanRoots, permissions] = await Promise.all([
       listSessionFolders().catch(() => undefined),
+      listScanRoots().catch(() => undefined),
       getFolderPermissions()
         .then((value) => value ?? EMPTY_PERMISSIONS)
         .catch(() => EMPTY_PERMISSIONS),
@@ -158,6 +183,7 @@ export class SourcesSession {
 
     this.update({
       repositories: repos ? toItems(repos) : this.snapshot.repositories,
+      scanRoots: scanRoots ?? this.snapshot.scanRoots,
       folderError: repos
         ? undefined
         : "Could not load scan folders. Reopen Settings to try again.",

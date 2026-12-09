@@ -51,7 +51,7 @@ pub async fn read_file_history(
         }
         let mut reader = BufReader::new((&file).take(MAX_READ_BYTES));
         let mut history = parse_history(&mut reader, agent, &session_id, observed_at).ok()?;
-        history.complete &= expected.size < MAX_READ_BYTES;
+        history.complete &= expected.size <= MAX_READ_BYTES;
         if SourceStat::from_open_std_file(&source_fs::open(&path).ok()?)? != expected {
             return None;
         }
@@ -62,16 +62,23 @@ pub async fn read_file_history(
     .flatten()
 }
 
-/// Prove activity from a bounded metadata preview without trusting a file date.
-pub fn verified_codex_activity(preview: &str, session_id: &str, observed_at: i64) -> Option<i64> {
-    parse_history(
+/// Read owned Codex activity from a metadata preview. A bounded preview can
+/// prove a recent event. Only a complete file can prove there is no later event.
+pub fn codex_preview_history(
+    preview: &str,
+    complete_file: bool,
+    session_id: &str,
+    observed_at: i64,
+) -> Option<FileHistory> {
+    let mut history = parse_history(
         preview.as_bytes(),
         AgentKind::Codex,
         session_id,
         observed_at,
     )
-    .ok()?
-    .activity_epoch
+    .ok()?;
+    history.complete &= complete_file;
+    Some(history)
 }
 
 /// Return Pi activity only when the caller supplied the complete, owned file.
@@ -189,9 +196,11 @@ fn parse_history(
                     };
                     history.activity_epoch =
                         history.activity_epoch.max(Some(change.activity_epoch));
-                    if history.directories.len() == MAX_DIRECTORIES {
+                    if history.directories.len() == MAX_DIRECTORIES
+                        && !history.directories.contains(&directory)
+                    {
                         history.complete = false;
-                        break;
+                        continue;
                     }
                     history.directories.insert(directory);
                 }

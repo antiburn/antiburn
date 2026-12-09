@@ -1520,7 +1520,7 @@ impl RemediationController {
                 &finding.environment_key,
                 current_editor_platform(),
             )
-            // Older attribution could bind a global file without checking workspace overrides.
+            // A missing CWD cannot rule out workspace overrides in older attribution.
             && project_root.is_some()
         {
             let Some(mut context) = config_context(

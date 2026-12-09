@@ -121,7 +121,22 @@ pub const MIGRATIONS: &[&str] = &[
     V103,
     V104,
     V105,
+    V106,
 ];
+
+/// Older rows without a checkout need one scan with the current grouping rules.
+const V106: &str = r#"
+INSERT OR IGNORE INTO pending_pi_checkout
+SELECT s.environment_key, s.agent, s.session_id
+  FROM session AS s
+ WHERE s.environment_key = 'native' AND s.agent = 'pi' AND s.source_kind = 'file'
+   AND s.project_root IS NULL AND s.recorded_cwd <> ''
+   AND NOT EXISTS (
+       SELECT 1 FROM session_checkout_observation AS o
+        WHERE o.environment_key = s.environment_key AND o.agent = s.agent
+          AND o.session_id = s.session_id
+   );
+"#;
 
 /// Keep a deferred Pi checkout check pending across a permission grant or restart.
 const V105: &str = r#"
