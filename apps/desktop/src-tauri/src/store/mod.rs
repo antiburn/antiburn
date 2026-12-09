@@ -1160,7 +1160,7 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    #[cfg(test)]
+    /// List saved scan roots, including disabled roots.
     pub fn scan_root_entries(&self) -> Result<Vec<crate::dto::ScanRootItem>> {
         let connection = self.lock();
         let mut statement =
@@ -1174,7 +1174,7 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    #[cfg(test)]
+    /// Update a saved scan root and invalidate scans that use the old policy.
     pub fn set_scan_root_enabled(&self, path: &str, enabled: bool) -> Result<()> {
         let mut connection = self.lock();
         let tx = connection.transaction()?;
@@ -1220,7 +1220,6 @@ impl Store {
     }
 
     /// Forget a scan root. Idempotent.
-    #[cfg(test)]
     pub fn remove_scan_root(&self, path: &str) -> Result<()> {
         let path = path.trim_end_matches(['/', '\\']);
         let mut connection = self.lock();
@@ -2506,6 +2505,7 @@ impl Store {
     /// clear must get a higher incarnation than its cleared row.
     /// `evidence_claim_fence_seq` is kept for the same reason: a pass that
     /// started before the clear must not share a fence with a new claim.
+    /// Keep source bindings that enforce explicit exclusions after a rescan.
     ///
     /// Returns how many sessions it removed and the revision after the
     /// commit. Every session row is absent at that revision.
@@ -2537,7 +2537,6 @@ impl Store {
         tx.execute("DELETE FROM opencode_v2_capture", [])?;
         tx.execute("DELETE FROM opencode_v2_selection", [])?;
         tx.execute("DELETE FROM opencode_legacy_database_key", [])?;
-        tx.execute("DELETE FROM excluded_session_group", [])?;
         let sessions = tx.execute("DELETE FROM session", [])?;
         native_tool_results::clear_local_data_in(&tx)?;
         Store::clear_burn_check_session_data_in(&tx)?;
@@ -2563,7 +2562,8 @@ impl Store {
     }
 
     /// Delete local content and analysis for one session. Keep native V2 selection
-    /// history so retained V1 migration copies stay hidden.
+    /// history so retained V1 migration copies stay hidden. Keep explicit
+    /// exclusion bindings so a later scan still applies the saved policy.
     ///
     /// Local records only. The provider's transcript is never touched — see
     /// [`crate::commands::delete_session_data`].
@@ -2573,11 +2573,6 @@ impl Store {
     pub fn delete_session(&self, key: &SessionKey) -> Result<Option<(Incarnation, Revision)>> {
         let mut connection = self.lock();
         let tx = connection.transaction()?;
-        tx.execute(
-            "DELETE FROM excluded_session_group
-              WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3",
-            params![key.environment_key, key.agent, key.session_id],
-        )?;
         let removed = delete_session_in(&tx, key)?;
         if removed.is_some() && key.environment_key == "native" {
             reconcile_project_deferrals(&tx)?;

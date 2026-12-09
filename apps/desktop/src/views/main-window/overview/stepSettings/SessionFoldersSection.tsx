@@ -426,6 +426,7 @@ function AccountSessionFolders({ id, local, cloud, value }: SessionFoldersProps)
             const descriptionId = `${id}-${encodeURIComponent(key)}`
             const statusId = `${descriptionId}-sync-status`
             const availableLocal = items.filter((item) => item.status !== "not_cloned")
+            const locallyExcluded = items.some((item) => !item.enabled)
             const exact =
               !discovered && localPaths.has(group.path)
                 ? exactByPath.get(group.path)
@@ -456,13 +457,15 @@ function AccountSessionFolders({ id, local, cloud, value }: SessionFoldersProps)
               ? cloud.settingsFolderDestinations(group.id)
               : (exact?.map(({ destination }) => destination) ?? [])
             const eligible =
+              !locallyExcluded &&
               !!projects?.loaded &&
               !!group.captureSupported &&
               !group.discoveryStale &&
               group.groupingComplete !== false
             const incomplete = group.discoveryStale || incompletePaths.has(group.path)
-            const unavailableReason =
-              value?.cloud.setupError === cloudCaptureUnsupported
+            const unavailableReason = locallyExcluded
+              ? "Local scanning is off. See Saved scan settings."
+              : value?.cloud.setupError === cloudCaptureUnsupported
                 ? cloudCaptureUnsupported
                 : !value?.cloud.captureEnabled && !value?.cloud.setupError
                   ? "Cloud capture is unavailable on this device."
@@ -478,7 +481,7 @@ function AccountSessionFolders({ id, local, cloud, value }: SessionFoldersProps)
               !!savedTarget ||
               choicePending ||
               eligible ||
-              (projects?.loaded && group.previouslyEligible)
+              (!locallyExcluded && projects?.loaded && group.previouslyEligible)
             const folderCheckFailed =
               canCheckFolder &&
               !eligible &&
@@ -529,7 +532,7 @@ function AccountSessionFolders({ id, local, cloud, value }: SessionFoldersProps)
                               (!!value && !teamFoldersToConfirm(value, workspace.id)),
                           )}
                           choicePending={choicePending}
-                          disableWorkspaceOptions={!canStageDestination}
+                          disableWorkspaceOptions={!canStageDestination || locallyExcluded}
                           disableOffOption={!!exactSaved && !exactSaved.revision}
                           forceWorkspacePicker
                           onSelect={(selected, workspace) => {

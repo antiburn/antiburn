@@ -21,7 +21,7 @@ import { SESSION_RETENTION_DESCRIPTION } from "../../../../lib/presentation/sess
 import { useFolderPermissionFlow } from "../../../../lib/useFolderPermissionFlow"
 import { SettingsRow, SettingsToggleRow } from "../../../settings/SettingsSearchRows"
 import { useAppSettings, type AppSettingsController } from "../../../settings/useAppSettings"
-import { MonitoringSection, ScanningSection } from "./SessionSourcesSections"
+import { MonitoringSection, SavedScanSettings, ScanningSection } from "./SessionSourcesSections"
 import { SessionFoldersSection } from "./SessionFoldersSection"
 import { SourcesSession } from "./SourcesSession"
 
@@ -308,6 +308,7 @@ export function SessionsStepSettings({
       <RetentionSection />
 
       <ScanningSection discoveryPaused={settings.discoveryPaused} />
+      <SavedScanSettings local={local} sources={session} />
 
       <IndexedSessionsSection info={info} />
     </>

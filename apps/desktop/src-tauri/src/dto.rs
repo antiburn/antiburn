@@ -3416,7 +3416,9 @@ pub struct MemoryFactsDto {
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
+/// A saved search location and whether the desktop uses it.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ScanRootItem {
     pub path: String,
     pub enabled: bool,

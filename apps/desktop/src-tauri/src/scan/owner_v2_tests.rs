@@ -256,7 +256,7 @@ async fn opencode_absent_cwd_is_checked_once_and_repairs_older_metadata() {
         store
             .folder_session_activity_for_version(&key, &folder_version)
             .unwrap(),
-        Some(Some(1))
+        Some((Some(1), true))
     );
     let revision = store.revision();
     scan_at(&store, home.path(), vec![log.clone()], 1001).await;

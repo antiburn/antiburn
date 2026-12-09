@@ -9,7 +9,6 @@ use anyhow::Result;
 use rusqlite::{Connection, params};
 
 use crate::repositories::project_path_is_ignored;
-#[cfg(test)]
 use crate::repositories::{ScanFolderPolicyError, is_project_descendant, project_path_identity};
 
 use super::{
@@ -56,7 +55,6 @@ pub(super) fn read_excluded_session_groups_in(
 
 impl Store {
     /// Remove sessions that match the saved path exclusions.
-    #[cfg(test)]
     pub fn purge_ignored_sessions(&self) -> Result<usize> {
         self.reconcile_ignored_sessions(&HashSet::new())
     }
@@ -242,7 +240,6 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<HashSet<_>>>()?)
     }
 
-    #[cfg(test)]
     pub fn set_session_folder_enabled(
         &self,
         path: &str,
@@ -299,7 +296,6 @@ impl Store {
     }
 
     /// Include or ignore one repository.
-    #[cfg(test)]
     pub fn set_repository_enabled(&self, key: &str, enabled: bool) -> Result<bool> {
         let mut connection = self.lock();
         let tx = connection.transaction()?;
@@ -377,7 +373,6 @@ fn replace_repositories_in(
     Ok(())
 }
 
-#[cfg(test)]
 fn validate_standalone_exclusion(
     tx: &rusqlite::Transaction<'_>,
     path: &str,

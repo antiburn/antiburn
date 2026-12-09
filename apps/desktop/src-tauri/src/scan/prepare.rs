@@ -153,6 +153,7 @@ pub(super) async fn prepare_description_with_read(
     let mut gate = GateCounts::default();
     let activity = if let Some(cutoff) = cutoff {
         let children = subagent_children_for(&log).await;
+        let mut window_uncertain = false;
         let (mut updated_at_epoch, mut activity_source, activity_cursor) =
             semantic_activity_for_log(
                 &log,
@@ -165,28 +166,36 @@ pub(super) async fn prepare_description_with_read(
             )
             .await;
         if activity_source != "unknown" && updated_at_epoch.is_some_and(|at| at < cutoff) {
-            let proved_at =
-                folder_evidence::codex_window_activity(policy.store, &description, unix_now())
-                    .await
-                    .filter(|&at| at >= cutoff);
-            let Some(at) = proved_at else {
-                if previous.is_none() {
-                    cold_pi::remember_expired(&description, cutoff, unix_now()).await;
+            match folder_evidence::codex_window_activity(policy.store, &description, unix_now())
+                .await
+            {
+                Some((Some(at), _)) if at >= cutoff => {
+                    updated_at_epoch = Some(at);
+                    activity_source = "event".into();
                 }
-                return PreparedDescription {
-                    log,
-                    previous,
-                    outcome: PreparationOutcome::OutsideWindow,
-                    gate,
-                };
-            };
-            updated_at_epoch = Some(at);
-            activity_source = "event".into();
+                Some((_, false)) => {
+                    updated_at_epoch = None;
+                    activity_source = "unknown".into();
+                    window_uncertain = true;
+                }
+                _ => {
+                    if previous.is_none() {
+                        cold_pi::remember_expired(&description, cutoff, unix_now()).await;
+                    }
+                    return PreparedDescription {
+                        log,
+                        previous,
+                        outcome: PreparationOutcome::OutsideWindow,
+                        gate,
+                    };
+                }
+            }
         }
         Some(CandidateActivity {
             updated_at_epoch,
             activity_source,
             activity_cursor,
+            window_uncertain,
         })
     } else {
         None
@@ -291,7 +300,7 @@ async fn admit_record(
             Ok(pending) => pending,
             Err(error) => {
                 tracing::warn!(%error, "could not read pending Pi checkout check");
-                false
+                true
             }
         }
     } else {
@@ -346,26 +355,53 @@ async fn admit_record(
             .filter(|_| record.key.environment_key == "native"),
     )
     .await;
-    let finish_checkout = tracked_pi && (previous.is_none() || pending_checkout);
-    let mut observation = None;
+    let check_checkout = tracked_pi && (!same_pi_cwd || pending_checkout);
+    let mut checkout_check = None;
     let root = match project {
-        Ok(Some(checkout)) => {
+        Ok(CheckoutResolution::Repository {
+            root: checkout,
+            direct,
+        }) => {
             if repositories::project_path_is_ignored(ignored, &checkout.to_string_lossy()) {
                 gate.ignored += 1;
                 return PreparationOutcome::Rejected(record.key);
             }
-            let root = guarded_main_repo_root(&checkout, &git_access, &path_access).await;
-            if let Ok(root) = &root
-                && finish_checkout
-                && record.recorded_cwd.as_deref() == Some(cwd.as_str())
-                && std::path::Path::new(&cwd).starts_with(&checkout)
-                && !repositories::project_path_is_ignored(ignored, &root.to_string_lossy())
-            {
-                observation = checkout_observation::observe(&checkout, root, &git_access).await;
+            match guarded_main_repo_root(&checkout, &git_access, &path_access).await {
+                Ok(root) => {
+                    if repositories::project_path_is_ignored(ignored, &root.to_string_lossy()) {
+                        gate.ignored += 1;
+                        return PreparationOutcome::Rejected(record.key);
+                    }
+                    if check_checkout {
+                        if direct && record.recorded_cwd.as_deref() == Some(cwd.as_str()) {
+                            match checkout_observation::observe(&checkout, &root, &git_access).await
+                            {
+                                Some(observed) => {
+                                    checkout_check =
+                                        Some(PiCheckoutCheck::Finished(Some(observed)));
+                                }
+                                None => {
+                                    checkout_check = Some(PiCheckoutCheck::Deferred);
+                                }
+                            }
+                        } else {
+                            checkout_check = Some(PiCheckoutCheck::Finished(None));
+                        }
+                    }
+                    Ok(Some(root))
+                }
+                Err(deferred) => Err(deferred),
             }
-            root.map(Some)
         }
-        result => result,
+        Ok(CheckoutResolution::NotRepository) => {
+            checkout_check = check_checkout.then_some(PiCheckoutCheck::Finished(None));
+            Ok(None)
+        }
+        Ok(CheckoutResolution::Retry) => {
+            checkout_check = check_checkout.then_some(PiCheckoutCheck::Deferred);
+            Ok(None)
+        }
+        Err(deferred) => Err(deferred),
     };
     let root = match root {
         Ok(root) => root.map(|path| path.to_string_lossy().into_owned()),
@@ -374,18 +410,16 @@ async fn admit_record(
             return defer_project(record, changed, path, access, ignored, gate);
         }
     };
-    if root
-        .as_deref()
-        .is_some_and(|root| repositories::project_path_is_ignored(ignored, root))
-    {
-        gate.ignored += 1;
-        return PreparationOutcome::Rejected(record.key);
-    }
-    changed |= set_project_root(&mut record, root.as_deref());
+    let root = if matches!(checkout_check, Some(PiCheckoutCheck::Deferred)) {
+        None
+    } else {
+        root.as_deref()
+    };
+    changed |= set_project_root(&mut record, root);
     PreparationOutcome::Accepted {
         record,
         changed,
-        checkout: finish_checkout.then_some(PiCheckoutCheck::Finished(observation)),
+        checkout: checkout_check,
     }
 }
 
@@ -641,7 +675,7 @@ mod tests {
         let cwds = NonRepositoryCwds::default();
 
         let root = resolve_session_checkout(&record, cwd, &allow, &allow, Some(&cwds)).await;
-        assert_eq!(root, Ok(None));
+        assert_eq!(root, Ok(CheckoutResolution::NotRepository));
         assert!(cwds.lock().unwrap().contains(&fixture.cwd));
         let blocked = resolve_session_checkout(&record, cwd, &deny, &allow, Some(&cwds)).await;
         assert!(blocked.is_err());
@@ -649,7 +683,13 @@ mod tests {
         git_command(&fixture.cwd, &["init", "-q"]);
         let next_pass = NonRepositoryCwds::default();
         let root = resolve_session_checkout(&record, cwd, &allow, &allow, Some(&next_pass)).await;
-        assert_eq!(root, Ok(Some(fixture.cwd.clone())));
+        assert_eq!(
+            root,
+            Ok(CheckoutResolution::Repository {
+                root: fixture.cwd.clone(),
+                direct: true,
+            })
+        );
         assert!(next_pass.lock().unwrap().is_empty());
     }
 
@@ -889,6 +929,52 @@ mod tests {
         let (row, _) = accepted(prepared);
         assert_eq!(row.updated_at_epoch, Some(event_epoch()));
         assert_eq!(row.activity_source, "event");
+    }
+
+    #[tokio::test]
+    async fn a_truncated_codex_preview_does_not_prove_expiry() {
+        use std::io::{BufWriter, Write};
+
+        let fixture = Fixture::new();
+        let journal = fixture.home().join("thread.jsonl");
+        let header = json!({"type":"session_meta","ordinal":0,"payload":{"id":"thread",
+            "cli_version":"0.160.1","source":"cli","thread_source":"user",
+            "history_mode":"paginated","cwd":fixture.cwd}});
+        let turn = json!({"type":"turn_context","ordinal":1,"payload":{"turn_id":"turn","cwd":fixture.cwd}});
+        let edit = json!({"type":"event_msg","ordinal":259,"timestamp":EVENT_TIME,"payload":{
+            "type":"item_completed","thread_id":"thread","turn_id":"turn",
+            "item":{"type":"FileChange","id":"edit","status":"completed",
+                "changes":{"README.md":{"type":"add","content":"synthetic"}}}
+        }});
+        let mut file = BufWriter::new(std::fs::File::create(&journal).unwrap());
+        writeln!(file, "{header}\n{turn}").unwrap();
+        let padding = " ".repeat(64 * 1024);
+        for ordinal in 2..259 {
+            writeln!(
+                file,
+                r#"{{"type":"compacted","ordinal":{ordinal}}}{padding}"#
+            )
+            .unwrap();
+        }
+        writeln!(file, "{edit}").unwrap();
+        file.into_inner().unwrap();
+
+        let prepared = prepare_description(
+            SessionLog {
+                agent_type: AgentKind::Codex,
+                source: SessionSource::File(journal),
+                updated_at: Some(event_epoch() - 40 * 86_400),
+                environment: DiscoveryEnvironment::Native,
+            },
+            fixture.home(),
+            HashSet::new(),
+            None,
+            Some(event_epoch()),
+        )
+        .await;
+        let (row, _) = accepted(prepared);
+        assert_eq!(row.activity_source, "unknown");
+        assert_eq!(row.updated_at_epoch, None);
     }
 
     #[tokio::test]

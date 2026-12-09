@@ -68,7 +68,7 @@ fn early_local_history_schemas_keep_saved_session_groups() {
 }
 
 #[test]
-fn checkout_pending_migration_keeps_only_a_matching_saved_deferral() {
+fn checkout_pending_migration_schedules_older_rows_with_no_proved_group() {
     use crate::store::SessionKey;
     use serde_json::json;
 
@@ -82,7 +82,10 @@ fn checkout_pending_migration_keeps_only_a_matching_saved_deferral() {
              cwd, recorded_cwd, first_seen_at, last_seen_at, incarnation)
          VALUES ('native','pi','pending','file','/pending','/Documents/a','/Documents/a','now','now',3),
                 ('native','pi','replaced','file','/replaced','/Documents/b','/Documents/b','now','now',5),
-                ('native','pi','unknown','file','/unknown','/Documents/c','/Documents/c','now','now',7);",
+                ('native','pi','unknown','file','/unknown','/Documents/c','/Documents/c','now','now',7),
+                ('native','pi','grouped','file','/grouped','/Documents/d','/Documents/d','now','now',9),
+                ('native','pi','no-cwd','file','/no-cwd',NULL,'','now','now',11);
+         UPDATE session SET project_root = '/repo' WHERE session_id = 'grouped';",
     ).unwrap();
     let deferral = |id, incarnation| {
         json!({
@@ -106,6 +109,8 @@ fn checkout_pending_migration_keeps_only_a_matching_saved_deferral() {
     let store = Store::from_connection(connection, directory.path().into()).unwrap();
     let key = |id| SessionKey::new("native", "pi", id);
     assert!(store.pi_checkout_pending(&key("pending")).unwrap());
-    assert!(!store.pi_checkout_pending(&key("replaced")).unwrap());
-    assert!(!store.pi_checkout_pending(&key("unknown")).unwrap());
+    assert!(store.pi_checkout_pending(&key("replaced")).unwrap());
+    assert!(store.pi_checkout_pending(&key("unknown")).unwrap());
+    assert!(!store.pi_checkout_pending(&key("grouped")).unwrap());
+    assert!(!store.pi_checkout_pending(&key("no-cwd")).unwrap());
 }

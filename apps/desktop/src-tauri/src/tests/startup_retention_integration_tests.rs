@@ -93,6 +93,65 @@ async fn startup_imports_legacy_exclusions_for_missing_checkouts_before_indexing
 }
 
 #[tokio::test]
+async fn malformed_legacy_exclusions_do_not_block_startup_or_discard_saved_exclusions() {
+    let directory = tempfile::tempdir().unwrap();
+    let data_dir = directory.path().join("app");
+    let excluded_path = directory.path().join("excluded");
+    let store = Store::open(&data_dir).unwrap();
+    let paths = [excluded_path.to_string_lossy().into_owned()]
+        .into_iter()
+        .collect();
+    store.reconcile_ignored_sessions(&paths).unwrap();
+    let legacy = antiburn_local::paths::ignored_paths::state_path(store.state_dir());
+    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    std::fs::write(&legacy, r#"{"orgs":"#).unwrap();
+    drop(store);
+
+    let store = open_store(data_dir).await.unwrap();
+    assert!(
+        store
+            .repository_policy_snapshot()
+            .unwrap()
+            .ignored_paths
+            .is_superset(&paths)
+    );
+    assert_eq!(std::fs::read_to_string(&legacy).unwrap(), r#"{"orgs":"#);
+}
+
+#[tokio::test]
+async fn restore_removes_an_imported_exclusion_from_the_index_and_legacy_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let data_dir = directory.path().join("app");
+    let path = directory.path().join("excluded");
+    let path = path.to_str().unwrap();
+    let store = Store::open(&data_dir).unwrap();
+    antiburn_local::paths::ignored_paths::ignore_path(
+        store.state_dir(),
+        crate::scan::IGNORE_SCOPE,
+        path,
+    )
+    .await
+    .unwrap();
+    drop(store);
+
+    let store = open_store(data_dir.clone()).await.unwrap();
+    assert!(
+        crate::repositories::set_enabled(&store, &format!("session-folder:{path}"), true)
+            .await
+            .unwrap()
+    );
+    drop(store);
+    let reopened = open_store(data_dir).await.unwrap();
+    assert!(
+        !reopened
+            .repository_policy_snapshot()
+            .unwrap()
+            .ignored_paths
+            .contains(path)
+    );
+}
+
+#[tokio::test]
 async fn startup_expires_legacy_forever_sessions_and_leaves_transcripts_on_disk() {
     let directory = tempfile::tempdir().unwrap();
     let data_dir = directory.path().join("app");

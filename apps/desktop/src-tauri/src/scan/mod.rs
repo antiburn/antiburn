@@ -185,6 +185,8 @@ pub enum ScanTrigger {
     /// A settings save that widened the activity
     /// window, or resumed discovery.
     SettingsTransition,
+    /// The user changed a saved local scan folder.
+    ScanFoldersChanged,
     /// A protected folder's access was granted or discovered.
     FolderAccessGranted,
     /// The local index was cleared.
@@ -203,6 +205,7 @@ impl ScanTrigger {
             ScanTrigger::SourceRefresh { .. } => "source_refresh",
             ScanTrigger::WatcherOverflow => "watcher_overflow",
             ScanTrigger::SettingsTransition => "settings_transition",
+            ScanTrigger::ScanFoldersChanged => "scan_folders_changed",
             ScanTrigger::FolderAccessGranted => "folder_access_granted",
             ScanTrigger::IndexCleared => "index_cleared",
             ScanTrigger::ManualRescan => "manual_rescan",
@@ -227,6 +230,7 @@ impl ScanTrigger {
             | ScanTrigger::WatcherOverflow => false,
             ScanTrigger::Launch
             | ScanTrigger::SettingsTransition
+            | ScanTrigger::ScanFoldersChanged
             | ScanTrigger::FolderAccessGranted
             | ScanTrigger::IndexCleared
             | ScanTrigger::ManualRescan => true,
@@ -2193,6 +2197,13 @@ struct CandidateActivity {
     updated_at_epoch: Option<i64>,
     activity_source: String,
     activity_cursor: String,
+    window_uncertain: bool,
+}
+
+impl CandidateActivity {
+    fn use_for_description(&self) -> bool {
+        self.activity_source == "event" || self.window_uncertain
+    }
 }
 
 /// The sub-agent transcripts one orchestrator-capable log lists, or an empty
@@ -2250,6 +2261,7 @@ async fn filter_current_window(
                     updated_at_epoch,
                     activity_source,
                     activity_cursor,
+                    window_uncertain: false,
                 },
             ));
         }
@@ -2668,6 +2680,13 @@ struct GateCounts {
 /// Remember definitive Git misses for exact native paths in one periodic pass.
 type NonRepositoryCwds = Mutex<HashSet<PathBuf>>;
 
+#[derive(Debug, PartialEq, Eq)]
+enum CheckoutResolution {
+    Repository { root: PathBuf, direct: bool },
+    NotRepository,
+    Retry,
+}
+
 /// Resolve a current checkout when access allows it. Git errors leave grouping
 /// unknown. They do not prevent the session from entering the local index.
 async fn resolve_session_checkout(
@@ -2676,7 +2695,7 @@ async fn resolve_session_checkout(
     git_access: &(impl Fn(&std::path::Path) -> ProjectAccessDecision + Sync + ?Sized),
     path_access: &(impl Fn(&std::path::Path) -> ProjectAccessDecision + Sync + ?Sized),
     non_repository_cwds: Option<&NonRepositoryCwds>,
-) -> Result<Option<PathBuf>, (PathBuf, ProjectAccessDecision)> {
+) -> Result<CheckoutResolution, (PathBuf, ProjectAccessDecision)> {
     let cwd = std::path::Path::new(cwd);
     let access = git_access(cwd);
     if access != ProjectAccessDecision::Allowed {
@@ -2690,7 +2709,7 @@ async fn resolve_session_checkout(
         git::repo_root_if_any_at(cwd).await
     };
     match root {
-        Ok(Some(root)) => return Ok(Some(root)),
+        Ok(Some(root)) => return Ok(CheckoutResolution::Repository { root, direct: true }),
         // Only infer a checkout below the CWD when Git rules out the CWD itself.
         Ok(None) => {
             const CWD_LIMIT: usize = 1024;
@@ -2710,18 +2729,31 @@ async fn resolve_session_checkout(
             if is_git_project_permission_error(&error) {
                 return Err((cwd.to_path_buf(), ProjectAccessDecision::DeferredUncertain));
             }
-            return Ok(None);
+            if tokio::fs::metadata(cwd)
+                .await
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            {
+                // A checkout created here later cannot prove the original session's group.
+                return Ok(CheckoutResolution::NotRepository);
+            }
+            return Ok(CheckoutResolution::Retry);
         }
     }
     if record.source_kind == "file" {
-        return scanner::infer_repo_root_below_cwd_with_policy(
+        let root = scanner::infer_repo_root_below_cwd_with_policy(
             std::path::Path::new(&record.source_label),
             cwd,
             git_access,
         )
-        .await;
+        .await?;
+        if let Some(root) = root {
+            return Ok(CheckoutResolution::Repository {
+                root,
+                direct: false,
+            });
+        }
     }
-    Ok(None)
+    Ok(CheckoutResolution::NotRepository)
 }
 
 fn is_git_project_permission_error(error: &anyhow::Error) -> bool {
@@ -3067,9 +3099,9 @@ async fn describe_candidate_with_read(
     let result = if read.is_none()
         && previous.as_ref().is_some_and(|record| record.key == key)
         && activity.as_ref().is_none_or(|activity| {
-            activity.activity_source != "event"
+            !activity.use_for_description()
                 || previous.as_ref().is_some_and(|record| {
-                    record.activity_source == "event"
+                    record.activity_source == activity.activity_source
                         && record.updated_at_epoch == activity.updated_at_epoch
                 })
         })
@@ -3414,11 +3446,10 @@ async fn describe_one_with_activity(
         children = children.len()
     );
 
-    // Reuse the current-window filter's answer only when it found an event
-    // timestamp. The filter reads the tail only, so its mtime fallback can
-    // miss events that the preview holds.
+    // Reuse an event date or an incomplete Codex window check. A file mtime
+    // fallback can miss events in the metadata preview.
     let (updated_at_epoch, activity_source, activity_cursor) =
-        match precomputed_activity.filter(|activity| activity.activity_source == "event") {
+        match precomputed_activity.filter(CandidateActivity::use_for_description) {
             Some(activity) => (
                 activity.updated_at_epoch,
                 activity.activity_source,

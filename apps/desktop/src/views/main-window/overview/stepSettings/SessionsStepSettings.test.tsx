@@ -87,6 +87,44 @@ describe("SessionsStepSettings scanning and indexing", () => {
     expect(screen.getByRole("button", { name: "Rescan" })).toBeInTheDocument()
     expect(screen.queryByText("Older sessions")).not.toBeInTheDocument()
     expect(screen.queryByRole("button", { name: "Scan now" })).not.toBeInTheDocument()
+    expect(screen.queryByText("Saved scan settings")).not.toBeInTheDocument()
+  })
+
+  it("lets readers restore excluded folders and manage saved search locations without Cloud", async () => {
+    const path = "/Example/Projects"
+    const folder = "/Example/Projects/Studio"
+    let restored = false
+    mockCommands({
+      list_scan_roots: [{ path, enabled: true }],
+      list_session_folders: () =>
+        restored
+          ? []
+          : [{ key: "studio", fullName: "Studio", repoRoot: folder, enabled: false }],
+      set_repository_enabled: () => {
+        restored = true
+      },
+      set_scan_root_enabled: [{ path, enabled: false }],
+      remove_scan_root: [],
+    })
+    render(<SessionsStepSettings />)
+
+    fireEvent.click(await screen.findByRole("button", { name: `Scan ${folder} again` }))
+    await waitFor(() => expect(screen.queryByText("Scan again")).not.toBeInTheDocument())
+    expect(invoke).toHaveBeenCalledWith("set_repository_enabled", {
+      key: "studio",
+      enabled: true,
+    })
+
+    const root = screen.getByRole("switch", { name: `Scan search location ${path}` })
+    fireEvent.click(root)
+    await waitFor(() => expect(root).not.toBeChecked())
+    expect(invoke).toHaveBeenCalledWith("set_scan_root_enabled", { path, enabled: false })
+
+    fireEvent.click(screen.getByRole("button", { name: `Remove search location ${path}` }))
+    await waitFor(() =>
+      expect(screen.queryByText("Saved scan settings")).not.toBeInTheDocument(),
+    )
+    expect(invoke).toHaveBeenCalledWith("remove_scan_root", { path })
   })
 
   it("persists the activity window", async () => {

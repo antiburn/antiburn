@@ -99,13 +99,13 @@ fn file_version(path: &Path, stat: Option<&SourceStat>) -> String {
     })
 }
 
-/// Check completed Codex changes before applying the local retention cutoff.
-/// Use the metadata preview or the checked source version after an unchanged read.
+/// Read the best available Codex activity and whether the date is final.
+/// An incomplete result can prove recent activity but cannot prove expiry.
 pub(super) async fn codex_window_activity(
     store: &Store,
     description: &super::DescriptionLog,
     observed_at: i64,
-) -> Option<i64> {
+) -> Option<(Option<i64>, bool)> {
     let log = &description.log;
     if log.agent_type != AgentKind::Codex || !log.environment.is_native() {
         return None;
@@ -114,13 +114,17 @@ pub(super) async fn codex_window_activity(
         return None;
     };
     let raw_id = description.key.provider_session_id().to_owned();
-    if let Some(content) = description
-        .read
-        .as_ref()
-        .and_then(|read| read.content.clone())
+    if let Some(read) = &description.read
+        && let Some(content) = read.content.clone()
     {
+        let complete_file = read
+            .stat
+            .as_ref()
+            .is_some_and(|stat| stat.size == content.len() as u64)
+            && session_history::file_history_stat(path).await == read.stat;
         return tokio::task::spawn_blocking(move || {
-            session_history::verified_codex_activity(&content, &raw_id, observed_at)
+            session_history::codex_preview_history(&content, complete_file, &raw_id, observed_at)
+                .map(|history| (history.activity_epoch, history.complete))
         })
         .await
         .ok()
@@ -135,12 +139,18 @@ pub(super) async fn codex_window_activity(
     .await
     .ok()
     .flatten();
-    if let Some(stored) = stored {
-        return stored.filter(|&at| at <= observed_at);
+    if let Some((activity, complete)) = stored {
+        return Some((activity.filter(|&at| at <= observed_at), complete));
     }
-    session_history::read_file_history(path.clone(), AgentKind::Codex, raw_id, stat, observed_at)
-        .await?
-        .activity_epoch
+    let history = session_history::read_file_history(
+        path.clone(),
+        AgentKind::Codex,
+        raw_id,
+        stat,
+        observed_at,
+    )
+    .await?;
+    Some((history.activity_epoch, history.complete))
 }
 
 /// An outside-window file must not keep the count from its previous bytes.

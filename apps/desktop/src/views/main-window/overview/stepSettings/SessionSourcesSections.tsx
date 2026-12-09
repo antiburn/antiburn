@@ -1,14 +1,18 @@
 import { RefreshCw } from "lucide-react"
-import { useCallback, useSyncExternalStore, type ReactNode } from "react"
+import { useCallback, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 
+import { MiddleTruncatedPath } from "../../../../components/presentation/MiddleTruncatedPath"
 import { Card } from "../../../../components/ui/Card"
 import { PushButton } from "../../../../components/ui/PushButton"
+import { Row } from "../../../../components/ui/Row"
 import { SectionGroup } from "../../../../components/ui/SectionGroup"
+import { ToggleSwitch } from "../../../../components/ui/ToggleSwitch"
 import { scanNow } from "../../../../lib/ipc"
 import { scanStatusStore, withKnownAgents } from "../../../../lib/scanStatusStore"
 import { scanStatusLabel } from "../../../popover/ScanStatusBar"
 import { SettingsRow, SettingsToggleRow } from "../../../settings/SettingsSearchRows"
 import type { AppSettingsController } from "../../../settings/useAppSettings"
+import type { SourcesSession, SourcesSnapshot } from "./SourcesSession"
 
 /**
  * Render session monitoring and scan actions.
@@ -68,6 +72,91 @@ export function ScanningSection({ discoveryPaused }: { discoveryPaused: boolean 
             Antiburn scans for sessions active in the last 30 days.
           </ScanRowText>
         </SettingsRow>
+      </Card>
+    </SectionGroup>
+  )
+}
+
+/** Let readers manage scan choices saved before local history included all folders. */
+export function SavedScanSettings({
+  local,
+  sources,
+}: {
+  local: SourcesSnapshot
+  sources: SourcesSession
+}) {
+  const running = useRef(false)
+  const [pending, setPending] = useState(false)
+  const [error, setError] = useState("")
+  const excluded = local.repositories.filter((folder) => !folder.enabled)
+  if (!excluded.length && !local.scanRoots.length && !error) return null
+
+  async function run(change: () => Promise<void>) {
+    if (running.current) return
+    running.current = true
+    setPending(true)
+    setError("")
+    try {
+      await change()
+    } catch (cause) {
+      setError(typeof cause === "string" ? cause : "Could not update scan settings. Try again.")
+    } finally {
+      running.current = false
+      setPending(false)
+    }
+  }
+
+  return (
+    <SectionGroup title="Saved scan settings">
+      <Card>
+        {excluded.map((folder) => {
+          const name = folder.repoRoot ?? folder.suspectedPath ?? folder.fullName
+          return (
+            <Row
+              key={folder.key}
+              label={<MiddleTruncatedPath path={name} displayPath={name} />}
+              description="Local scanning is off."
+              trailing={
+                <PushButton
+                  ariaLabel={`Scan ${name} again`}
+                  disabled={pending}
+                  onClick={() => void run(() => sources.restoreFolder(folder.key))}
+                >
+                  Scan again
+                </PushButton>
+              }
+            />
+          )
+        })}
+        {local.scanRoots.map(({ path, enabled }) => (
+          <Row
+            key={path}
+            label={<MiddleTruncatedPath path={path} displayPath={path} />}
+            description="Search location for local repositories."
+            trailing={
+              <div className="flex items-center gap-2">
+                <ToggleSwitch
+                  aria-label={`Scan search location ${path}`}
+                  checked={enabled}
+                  aria-disabled={pending}
+                  onCheckedChange={(next) => void run(() => sources.toggleRoot(path, next))}
+                />
+                <PushButton
+                  ariaLabel={`Remove search location ${path}`}
+                  disabled={pending}
+                  onClick={() => void run(() => sources.removeRoot(path))}
+                >
+                  Remove
+                </PushButton>
+              </div>
+            }
+          />
+        ))}
+        {error && (
+          <p role="alert" className="px-4 py-2 type-footnote text-label">
+            {error}
+          </p>
+        )}
       </Card>
     </SectionGroup>
   )
