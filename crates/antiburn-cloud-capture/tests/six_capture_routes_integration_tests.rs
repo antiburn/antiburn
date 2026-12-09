@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 mod fixtures;
 #[path = "../src/sqlite_native/test_decode.rs"]
 mod test_decode;
-use fixtures::{CURSOR_CLI_SESSION_ID, PROJECT_TOKEN};
+use fixtures::{CURSOR_CLI_SESSION_ID, CURSOR_DESKTOP_SESSION_ID, PROJECT_TOKEN};
 use test_decode::{NativeCell, decode, observable_columns};
 
 const PACKAGE: &str = concat!(
@@ -780,6 +780,39 @@ fn cursor_ide_composer_folder_selected_through_spool() {
     assert!(native_sqlite_cell_contains(
         &outcome.native_streams,
         "Synthetic native title"
+    ));
+    assert!(!native_sqlite_cell_contains(
+        &outcome.native_streams,
+        "do not capture"
+    ));
+}
+
+#[test]
+fn cursor_desktop_chunked_composer_folder_selected_through_spool() {
+    let tree = SyntheticTree::new();
+    let workspace =
+        fixtures::materialize_cursor_desktop(Path::new(PACKAGE), &tree.root, &tree.project);
+    let page = discover_cursor_ide_page(&workspace, None, &Limits::default()).unwrap();
+    let [candidate] = page.candidates.as_slice() else {
+        panic!("expected one Cursor Desktop composer");
+    };
+    assert_eq!(candidate.native_session_id(), CURSOR_DESKTOP_SESSION_ID);
+    let outcome = run_route(
+        &tree,
+        candidate.clone(),
+        CaptureSourceKind::CursorIdeComposer,
+        "capture-cursor-desktop",
+    );
+    check_metadata(
+        &outcome,
+        "cursor",
+        "CursorIdeComposer",
+        CURSOR_DESKTOP_SESSION_ID,
+        "unknown",
+    );
+    assert!(native_sqlite_cell_contains(
+        &outcome.native_streams,
+        "Synthetic Desktop reply"
     ));
     assert!(!native_sqlite_cell_contains(
         &outcome.native_streams,

@@ -438,6 +438,11 @@ jobs:
           if [[ "$RUN_NO_ANALYTICS_CHECK" == "true" ]]; then args+=(--no-analytics-check); fi
           node scripts/ci-rust.mjs "${args[@]}"
 
+      - name: Check Desktop Cloud capture receipts
+        if: matrix.part.name == 'shell' && runner.os != 'Windows'
+        working-directory: apps/desktop/src-tauri
+        run: cargo nextest run --locked --features cloud --no-tests=fail -E 'test(six_route_fixtures_reach)'
+
   desktop-frontend:
     name: desktop app (frontend, ${{ matrix.name }})
     needs: classify

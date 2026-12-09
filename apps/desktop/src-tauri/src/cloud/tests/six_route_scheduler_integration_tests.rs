@@ -38,6 +38,12 @@ fn six_route_fixtures_reach_accepted_receipts_through_desktop() {
         }
     })
     .collect();
+    let cursor_desktop =
+        fixtures::materialize_cursor_desktop(Path::new(PACKAGE), &fixture.root, &project);
+    roots.push(SourceSelection {
+        source_kind: SourceKind::CursorIdeComposer,
+        path: cursor_desktop.to_str().unwrap().into(),
+    });
     roots.sort();
     let projects: Vec<_> = roots
         .iter()
@@ -87,7 +93,7 @@ fn six_route_fixtures_reach_accepted_receipts_through_desktop() {
         }
         panic!("Desktop did not accept {expected} sessions");
     };
-    run_until_accepted(&mut fixture, 6);
+    run_until_accepted(&mut fixture, 7);
     assert!(fixture.runner.discovery_blocked);
     assert!(
         fixture
@@ -105,10 +111,13 @@ fn six_route_fixtures_reach_accepted_receipts_through_desktop() {
         .unwrap();
     drop(database);
     fixture.restart_scheduler();
-    run_until_accepted(&mut fixture, 7);
+    run_until_accepted(&mut fixture, 8);
 
     let ids = fixture.service.reserve_identities.lock().unwrap();
-    assert_eq!(ids.len(), 7);
+    assert_eq!(ids.len(), 8);
+    assert!(ids.iter().any(|identity| {
+        identity.source_id.rsplit_once('/').unwrap().1 == fixtures::CURSOR_DESKTOP_SESSION_ID
+    }));
     for root in &fixture.policy.roots {
         let expected = if root.source_kind == SourceKind::ClaudeJsonl {
             2

@@ -16,6 +16,7 @@ historical producer release; see `docs/cloud/capture.md`, `docs/cloud/cursor.md`
 | Pi | `PiJsonl` | `PiJsonl` | `pi/2026-01-01T00-00-00-000Z_synthetic-pi-session.jsonl`. `<timestamp>_<id>.jsonl`, first line `type: "session"`, `version: 3`, `id`, `cwd`. |
 | OpenCode | `OpenCodeSqliteV2` | `OpenCodeSqliteV2` | `opencode/opencode.sql`. OpenCode 2.4.5 capture shapes with an approved child and a parent outside its folder. The source includes `session_inbox.wake_on_restart`, `blob_ref`, `blob`, and a populated `blob_v2` catalog. Apply to a SQLite database in a private temporary directory. |
 | Cursor IDE | `CursorIdeComposer` | `CursorIdeComposer` | `cursor-ide/workspace.sql`, `cursor-ide/global.sql`, `cursor-ide/workspace.json`. Seed `User/workspaceStorage/synthetic-workspace/state.vscdb`, `User/globalStorage/state.vscdb`, write `workspace.json`. `name` carries a synthetic title. |
+| Cursor Desktop | `CursorIdeComposer` | `CursorIdeComposer` | `cursor-desktop/workspace.sql` and `cursor-desktop/global.sql`. A second paired store uses the chunked `_v: 18` header layout and records its own workspace and composer IDs. |
 | Cursor CLI | `CursorCliAgentJsonl` | `CursorCliAgentJsonl` | `cursor-cli/synthetic-cli-session.jsonl`, `cursor-cli/meta.json`. Assemble `.cursor/projects/<project-key>/agent-transcripts/synthetic-cli-session/synthetic-cli-session.jsonl` and `.cursor/chats/<md5(cwd)>/synthetic-cli-session/meta.json`. `cwd` must match the approved folder. `<project-key>` is the canonical project path without its leading slash, slashes replaced by hyphens; `<md5(cwd)>` is the lowercase MD5 of the exact canonical `cwd`. |
 
 ## `__SYNTHETIC_PROJECT__`
@@ -60,5 +61,7 @@ The capture tests check the native streams. The Desktop test uses a saved
 folder policy and gets local acceptance receipts from a synthetic HTTP service.
 An unsupported catalog layout first blocks OpenCode. After the test restores
 the supported layout and restarts the scheduler, OpenCode syncs under the same
-folder approval. Claude's main session and child have separate receipts. The
-other five providers have one receipt each.
+folder approval. The test requires eight receipts. Claude's main session and
+child each have a receipt. Cursor IDE and Cursor Desktop each use the composer
+route and have separate receipts. Codex, Pi, OpenCode, and Cursor CLI each have
+one receipt.
