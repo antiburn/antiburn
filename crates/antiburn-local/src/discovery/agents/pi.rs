@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use crate::discovery::file_pages::{FilePages, is_jsonl};
 use crate::discovery::scanner::AgentKind;
 use crate::discovery::{
-    AgentExplorer, DiscoveryBatch, SessionLog, SurfacePaths, WatchRoot, env_path_when_real_home,
-    home_dir,
+    AgentExplorer, DirectSessionSource, DiscoveryBatch, SessionLog, SurfacePaths, WatchRoot,
+    env_path_when_real_home, home_dir,
 };
 use async_trait::async_trait;
 use tokio::sync::mpsc;
@@ -43,6 +43,11 @@ impl AgentExplorer for PiExplorer {
         session_pages(now, since_secs)
             .send(agent, batch_size, is_jsonl, sender)
             .await;
+    }
+
+    /// Find the newest file with the exact native ID across the Pi stores.
+    async fn direct_session_source(&self, session_id: &str) -> DirectSessionSource {
+        find_session_source(session_pages(0, 0), session_id).await
     }
 
     /// Owns the Pi agent sessions tree at `~/.pi/agent/sessions/**`. Single
@@ -78,12 +83,6 @@ impl AgentExplorer for PiExplorer {
             .collect()
     }
 
-    // Title lookup: inherits the `Scan` default. Pi has no per-session index
-    // (the file-per-session layout still requires a `read_dir` walk to locate
-    // a session by id), so a Direct point query is no cheaper than the
-    // batched scan path — and Scan additionally populates
-    // `AppState::session_surfaces` as a side effect, which Direct skips.
-
     /// Pi filenames are `{ISO-timestamp}_{UUIDv7}.jsonl`. The header also has
     /// an ID, but the filename remains the stable discovery identity source.
     /// Recover the UUID suffix so the scanner can populate `session_id`.
@@ -98,6 +97,33 @@ impl AgentExplorer for PiExplorer {
             .filter(|s| !s.is_empty())
             .map(String::from)
     }
+}
+
+async fn find_session_source(pages: FilePages, session_id: &str) -> DirectSessionSource {
+    let (send, mut receive) = mpsc::channel::<DiscoveryBatch>(1);
+    let id = session_id.to_owned();
+    let matches = move |path: &Path| {
+        is_jsonl(path) && PiExplorer.recover_session_id_from_path(path).as_deref() == Some(&id)
+    };
+    let select = async {
+        let mut selected: Option<SessionLog> = None;
+        while let Some(batch) = receive.recv().await {
+            for candidate in batch.candidates {
+                if selected.as_ref().is_none_or(|current| {
+                    candidate.updated_at > current.updated_at
+                        || (candidate.updated_at == current.updated_at
+                            && candidate.source_label() < current.source_label())
+                }) {
+                    selected = Some(candidate);
+                }
+            }
+        }
+        selected
+    };
+    let (_, selected) = tokio::join!(pages.send(AgentKind::Pi, 64, matches, send), select);
+    selected.map_or(DirectSessionSource::Missing, |log| {
+        DirectSessionSource::Found(log.source)
+    })
 }
 
 #[cfg(test)]
@@ -160,35 +186,6 @@ async fn log_dirs_in(home: &Path) -> Vec<PathBuf> {
         }
     }
     dirs
-}
-
-/// Find a session file by UUID suffix across all log directories.
-///
-/// Test-only helper retained for the session-id / title-extraction tests that
-/// model the on-disk layout end-to-end. Pi has no durable title index, so
-/// production titles come from transcript metadata recorded at ingest time,
-/// not from a lookup through this helper.
-#[cfg(test)]
-async fn find_session_file_by_id(dirs: &[PathBuf], session_id: &str) -> Option<PathBuf> {
-    let suffix = format!("_{session_id}.jsonl");
-    for dir in dirs {
-        let mut entries = match crate::discovery::source_fs::asynchronous::read_dir(dir).await {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let path = entry.path();
-            let matches = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.ends_with(&suffix))
-                .unwrap_or(false);
-            if matches {
-                return Some(path);
-            }
-        }
-    }
-    None
 }
 
 #[cfg(test)]
