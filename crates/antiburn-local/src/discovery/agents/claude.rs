@@ -22,12 +22,16 @@ use super::claude_transcript_index::{TranscriptIndex, is_cli_session_id};
 use crate::discovery::scanner;
 use crate::discovery::scanner::AgentKind;
 use crate::discovery::{
-    AgentExplorer, DirectSessionSource, SessionLog, SessionSource, SurfacePaths, TitleLookupKind,
-    WatchRoot, app_config_dir_in, collect_dirs_with_exts, extract_json_string_field, home_dir,
-    recent_files_with_exts,
+    AgentExplorer, DirectSessionSource, DiscoveryBatch, SessionLog, SessionSource, SurfacePaths,
+    TitleLookupKind, WatchRoot, app_config_dir_in, collect_dirs_with_exts,
+    extract_json_string_field, home_dir, recent_files_with_exts, send_discovery_batches,
 };
 use async_trait::async_trait;
 use serde::Deserialize;
+use tokio::sync::mpsc;
+
+#[path = "claude_pages.rs"]
+mod pages;
 
 pub struct ClaudeExplorer;
 
@@ -76,6 +80,23 @@ impl AgentExplorer for ClaudeExplorer {
             None => return Vec::new(),
         };
         discover_recent_in(&home, now, since_secs).await
+    }
+
+    /// Read transcript locators in bounded pages. Resolve desktop manifests and
+    /// fork jobs before delivery so their file bindings are emitted once.
+    async fn discover_recent_batches(
+        &self,
+        agent: AgentKind,
+        now: i64,
+        since_secs: i64,
+        batch_size: usize,
+        sender: mpsc::Sender<DiscoveryBatch>,
+    ) {
+        let Some(home) = home_dir() else {
+            send_discovery_batches(agent, &mut Vec::new(), batch_size, true, &sender).await;
+            return;
+        };
+        pages::send_recent(&home, agent, now, since_secs, batch_size, sender).await;
     }
 
     /// Claude is the fallback agent: `infer_agent_type` returns
@@ -391,16 +412,32 @@ async fn locate_transcript_in(home: &Path, session_id: &str) -> Option<PathBuf> 
 /// The result holds the project directories of `~/.claude/projects` and of
 /// each nested Claude Desktop root (see [`nested_projects_roots_blocking`]).
 async fn all_log_dirs_in(home: &Path) -> Vec<PathBuf> {
+    project_dirs_in_roots(log_roots_in(home).await).await
+}
+
+/// List the project directories in root lookup order for point queries and
+/// companion lookups. The transcript page reader walks these roots directly.
+pub(super) async fn project_dirs_in_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    tokio::task::spawn_blocking(move || {
+        roots
+            .iter()
+            .flat_map(|root| project_dirs_blocking(root))
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Find the roots in lookup order. Enumerate their projects only when needed.
+async fn log_roots_in(home: &Path) -> Vec<PathBuf> {
     let projects_dir = home.join(".claude").join("projects");
     let trees = desktop_session_trees_in(home);
     tokio::task::spawn_blocking(move || {
-        let mut dirs = project_dirs_blocking(&projects_dir);
+        let mut roots = vec![projects_dir];
         for tree in &trees {
-            for root in nested_projects_roots_blocking(tree) {
-                dirs.extend(project_dirs_blocking(&root));
-            }
+            roots.extend(nested_projects_roots_blocking(tree));
         }
-        dirs
+        roots
     })
     .await
     .unwrap_or_default()
@@ -673,24 +710,16 @@ async fn discover_recent_including_subagent_parents(
     update_discovered_with_subagent_mtimes(&mut discovered).await;
     merge_recent_subagent_parent_logs(&mut discovered, &project_dirs, now - since_secs).await;
 
-    // One index serves every manifest and fork job in this scan, so each
-    // project directory is listed one time, not one time per id.
     let transcripts = TranscriptIndex::new(&project_dirs);
-    let manifest_dirs = desktop_manifest_dirs_in(home).await;
-    for manifest in recent_files_with_exts(&manifest_dirs, now, since_secs, &["json"]).await {
-        if let Some(log) =
-            desktop_manifest_session_log(home, &transcripts, manifest.path, manifest.mtime_epoch)
-                .await
-        {
-            merge_session_log(&mut discovered, log);
-        }
+    for log in recent_desktop_manifests(home, &transcripts, now, since_secs)
+        .await
+        .into_values()
+    {
+        merge_session_log(&mut discovered, log);
     }
 
     for log in interactive_fork_job_logs(home, &transcripts, now - since_secs).await {
-        // The job adapter enriches a title-only transcript with the explicit
-        // parent and CWD, so it must replace the plain file candidate even when
-        // both files have the same one-second mtime.
-        discovered.insert(log.source_label(), log);
+        discovered.insert(log.label.clone(), log.into_session_log().await);
     }
 
     let mut logs = discovered.into_values().collect::<Vec<_>>();
@@ -700,6 +729,26 @@ async fn discover_recent_including_subagent_parents(
             .cmp(&b.updated_at.unwrap_or_default())
             .then_with(|| a.source_label().cmp(&b.source_label()))
     });
+    logs
+}
+
+/// Return the newest manifest for each source label.
+async fn recent_desktop_manifests(
+    home: &Path,
+    transcripts: &TranscriptIndex,
+    now: i64,
+    since_secs: i64,
+) -> HashMap<String, SessionLog> {
+    let mut logs = HashMap::new();
+    let manifest_dirs = desktop_manifest_dirs_in(home).await;
+    for manifest in recent_files_with_exts(&manifest_dirs, now, since_secs, &["json"]).await {
+        if let Some(log) =
+            desktop_manifest_session_log(home, transcripts, manifest.path, manifest.mtime_epoch)
+                .await
+        {
+            merge_session_log(&mut logs, log);
+        }
+    }
     logs
 }
 
@@ -718,11 +767,48 @@ fn valid_claude_job_cwd(value: &str) -> bool {
         && (Path::new(value).is_absolute() || value.starts_with('/'))
 }
 
+/// Keep only the job header and transcript path until the session is delivered.
+struct ForkJobLog {
+    transcript: Option<PathBuf>,
+    header: serde_json::Value,
+    label: String,
+    updated_at: i64,
+}
+
+impl ForkJobLog {
+    /// Add the job's explicit parent, title, and CWD to the original records.
+    /// A job without a readable transcript still has a session header.
+    async fn into_session_log(self) -> SessionLog {
+        let transcript = match self.transcript.as_deref() {
+            Some(path) => crate::discovery::source_fs::asynchronous::read_to_string(path)
+                .await
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+        let content = if transcript.is_empty() {
+            self.header.to_string()
+        } else {
+            format!("{}\n{transcript}", self.header)
+        };
+        SessionLog {
+            environment: Default::default(),
+            agent_type: AgentKind::Claude,
+            source: SessionSource::Inline {
+                label: self.label,
+                content,
+                source_format: None,
+            },
+            updated_at: Some(self.updated_at),
+        }
+    }
+}
+
+/// Find interactive fork jobs that can supply missing transcript metadata.
 async fn interactive_fork_job_logs(
     home: &Path,
     transcripts: &TranscriptIndex,
     cutoff: i64,
-) -> Vec<SessionLog> {
+) -> Vec<ForkJobLog> {
     let jobs_root = home.join(".claude").join("jobs");
     let Ok(mut entries) = crate::discovery::source_fs::asynchronous::read_dir(&jobs_root).await
     else {
@@ -763,21 +849,20 @@ async fn interactive_fork_job_logs(
         }
 
         let transcript_path = transcripts.resolve(child_id).await;
-        let transcript_mtime = transcript_path
-            .as_deref()
-            .and_then(file_mtime_epoch_blocking)
-            .unwrap_or_default();
-        let state_mtime = file_mtime_epoch_blocking(&state_path).unwrap_or_default();
-        let updated_at = transcript_mtime.max(state_mtime);
+        let path = transcript_path.clone();
+        let updated_at = tokio::task::spawn_blocking(move || {
+            let transcript_mtime = path
+                .as_deref()
+                .and_then(file_mtime_epoch_blocking)
+                .unwrap_or_default();
+            let state_mtime = file_mtime_epoch_blocking(&state_path).unwrap_or_default();
+            transcript_mtime.max(state_mtime)
+        })
+        .await
+        .unwrap_or_default();
         if updated_at < cutoff {
             continue;
         }
-        let transcript = match transcript_path.as_deref() {
-            Some(path) => crate::discovery::source_fs::asynchronous::read_to_string(path)
-                .await
-                .unwrap_or_default(),
-            None => String::new(),
-        };
         let title = state
             .name
             .as_deref()
@@ -791,24 +876,15 @@ async fn interactive_fork_job_logs(
             "aiTitle": title,
             "forkedFrom": { "sessionId": parent_id }
         });
-        let content = if transcript.is_empty() {
-            header.to_string()
-        } else {
-            format!("{header}\n{transcript}")
-        };
         let label = transcript_path
             .as_deref()
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_else(|| format!("claude-fork-job:{child_id}"));
-        logs.push(SessionLog {
-            environment: Default::default(),
-            agent_type: AgentKind::Claude,
-            source: SessionSource::Inline {
-                label,
-                content,
-                source_format: None,
-            },
-            updated_at: Some(updated_at),
+        logs.push(ForkJobLog {
+            transcript: transcript_path,
+            header,
+            label,
+            updated_at,
         });
     }
     logs
@@ -965,12 +1041,7 @@ mod tests {
         set_file_mtime(&transcript, 1_700_000_000);
         set_file_mtime(&state, 1_700_000_000);
 
-        let logs = interactive_fork_job_logs(
-            home.path(),
-            &TranscriptIndex::new(&[project]),
-            1_699_999_999,
-        )
-        .await;
+        let logs = discover_recent_in(home.path(), 1_700_000_000, 1).await;
 
         assert_eq!(logs.len(), 1);
         let SessionSource::Inline { content, .. } = &logs[0].source else {
