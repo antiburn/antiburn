@@ -9,6 +9,6 @@ INSERT INTO cursorDiskKV VALUES (
     'composerConvHeaders:synthetic-desktop-composer:000000',
     '[{"bubbleId":"desktop-user","type":1},{"bubbleId":"desktop-reply","type":2}]'
 );
-INSERT INTO cursorDiskKV VALUES ('bubbleId:synthetic-desktop-composer:desktop-user', '{"bubbleId":"desktop-user","type":1,"text":"Synthetic Desktop prompt"}');
-INSERT INTO cursorDiskKV VALUES ('bubbleId:synthetic-desktop-composer:desktop-reply', '{"bubbleId":"desktop-reply","type":2,"text":"Synthetic Desktop reply"}');
+INSERT INTO cursorDiskKV VALUES ('bubbleId:synthetic-desktop-composer:desktop-user', '{"bubbleId":"desktop-user","type":1,"createdAt":1767225601000,"text":"Synthetic Desktop prompt"}');
+INSERT INTO cursorDiskKV VALUES ('bubbleId:synthetic-desktop-composer:desktop-reply', '{"bubbleId":"desktop-reply","type":2,"createdAt":1767225602000,"text":"Synthetic Desktop reply"}');
 INSERT INTO cursorDiskKV VALUES ('bubbleId:synthetic-desktop-composer:unreferenced', 'do not capture');

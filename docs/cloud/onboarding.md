@@ -67,6 +67,3 @@ approval, use **Sync folder**. **Sync now** checks for work under the current
 approvals. **Upload sessions to Antiburn Cloud** pauses or resumes the device.
 The [sync status](desktop-contract.md#sync-progress) reports remaining
 sessions, uploads, and bytes when it can verify them.
-
-Local **Session folders** controls where Desktop scans for local use.
-Changing that list does not approve Cloud uploads.

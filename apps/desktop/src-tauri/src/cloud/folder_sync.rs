@@ -917,3 +917,7 @@ async fn lock_reviewed_account(
 #[cfg(test)]
 #[path = "folder_sync/tests/editor_integration_tests.rs"]
 mod tests;
+
+#[cfg(all(test, unix, debug_assertions))]
+#[path = "folder_sync/tests/receipt_integration_tests.rs"]
+mod receipts;

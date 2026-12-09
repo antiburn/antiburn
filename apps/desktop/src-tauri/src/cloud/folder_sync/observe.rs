@@ -80,7 +80,7 @@ pub(super) async fn observe(
     ))
 }
 
-async fn make_observation(
+pub(super) async fn make_observation(
     read: SourceRead,
     saved: &SavedEditor,
     policy: &PolicySnapshot,

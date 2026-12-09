@@ -71,7 +71,7 @@ async fn run(app: &AppHandle, host: &Host, config: &Config) -> anyhow::Result<()
     }
 }
 
-fn providers() -> Providers {
+pub(super) fn providers() -> Providers {
     use CaptureSourceKind::*;
     [
         ClaudeJsonl,

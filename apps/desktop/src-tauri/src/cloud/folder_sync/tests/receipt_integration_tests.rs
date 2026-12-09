@@ -1,0 +1,425 @@
+//! Check receipts after Desktop saves a folder and reads provider evidence.
+
+use super::*;
+use crate::cloud::folder_catalog::verify_delivery_folders;
+use crate::cloud::work::BlockingWork;
+use crate::store::cloud_capture::RootScope;
+use antiburn_cloud_capture::{CaptureSourceKind, Limits, TransportError};
+use antiburn_cloud_sync::{
+    policy::{Coverage, FolderRoutes},
+    queue::{Delivery, SourcePage},
+    runtime::Runtime,
+    transport::{Authority, HttpTransportFactory, Operation, RequestAuthorization, RequestFence},
+};
+use std::{fs, sync::Arc, time::Duration};
+use tokio::sync::watch;
+
+#[path = "../../../../../../../fixtures/cloud/six-routes/materialize.rs"]
+mod fixtures;
+#[path = "../../../../../../../crates/antiburn-cloud-sync/tests/support/loopback.rs"]
+mod loopback;
+
+const PACKAGE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../fixtures/cloud/six-routes"
+);
+const APPROVED_AT: i64 = 1_767_225_599_000;
+const READ_AT: i64 = APPROVED_AT + 10_000;
+const LEGACY_DRAFT: &str = r#"{"screen":"folders","folderSync":{"roots":[]}}"#;
+const LEGACY_REQUEST: &str = r#"{"request_id":"legacy","account_id":"synthetic-account","destination_id":"synthetic-personal","consent_version":"native-full-content-v1","roots":[],"sources":[],"discovery_complete":false,"cancelled":false}"#;
+
+fn seed_legacy_data(database: &Path) {
+    let connection = rusqlite::Connection::open(database).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE cloud_setup (
+                 account_id TEXT NOT NULL, workspace_id TEXT NOT NULL, draft_json TEXT NOT NULL,
+                 PRIMARY KEY (account_id, workspace_id)
+             );
+             CREATE TABLE cloud_capture_request (
+                 request_id TEXT PRIMARY KEY, account_id TEXT NOT NULL,
+                 destination_id TEXT NOT NULL, created_at INTEGER NOT NULL, record_json TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO cloud_setup VALUES ('synthetic-account', 'synthetic-personal', ?1)",
+            [LEGACY_DRAFT],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO cloud_capture_request VALUES
+                ('legacy', 'synthetic-account', 'synthetic-personal', ?1, ?2)",
+            (APPROVED_AT, LEGACY_REQUEST),
+        )
+        .unwrap();
+}
+
+struct TestAuthority;
+struct TestFence;
+
+impl RequestFence for TestFence {
+    fn admit(&self, start: &mut dyn FnMut()) -> Result<(), TransportError> {
+        start();
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl Authority for TestAuthority {
+    fn check_source(&self, delivery: &Delivery) -> Result<(), TransportError> {
+        if !verify_delivery_folders(delivery, &HashSet::new()) {
+            return Err(TransportError::Unauthorized);
+        }
+        Ok(())
+    }
+
+    async fn authorize(
+        &self,
+        delivery: &Delivery,
+        _: Operation,
+    ) -> Result<RequestAuthorization, TransportError> {
+        assert_eq!(delivery.identity.account_id, "synthetic-account");
+        assert_eq!(delivery.identity.destination_id, "synthetic-personal");
+        assert!(!delivery.approval_ids.is_empty());
+        Ok(RequestAuthorization::new(
+            "synthetic-access".into(),
+            TestFence,
+        ))
+    }
+
+    fn authorize_upload_target(
+        &self,
+        delivery: &Delivery,
+        origin: &str,
+        path: &str,
+    ) -> Result<(), TransportError> {
+        if origin != delivery.service.resource || !path.starts_with("/parts/") {
+            return Err(TransportError::Unauthorized);
+        }
+        Ok(())
+    }
+}
+
+fn materialize_sources(root: &Path, project: &Path) -> Vec<RootScope> {
+    use CaptureSourceKind::*;
+    let package = Path::new(PACKAGE);
+    let mut sources: Vec<_> = [
+        ("claude", ClaudeJsonl),
+        ("codex", CodexJsonl),
+        ("pi", PiJsonl),
+        ("opencode", OpenCodeSqliteV2),
+        ("cursor-ide", CursorIdeComposer),
+        ("cursor-cli", CursorCliAgentJsonl),
+    ]
+    .into_iter()
+    .map(|(scope, format)| RootScope {
+        path: fixtures::materialize(package, &root.join(scope), project, format)
+            .to_str()
+            .unwrap()
+            .to_owned(),
+        source_scope_id: scope.into(),
+        source_kind: format.into(),
+    })
+    .collect();
+    sources.push(RootScope {
+        path: fixtures::materialize_cursor_desktop(package, root, project)
+            .to_str()
+            .unwrap()
+            .to_owned(),
+        source_scope_id: "cursor-desktop".into(),
+        source_kind: CursorIdeComposer.into(),
+    });
+    sources
+}
+
+async fn scan_sources(
+    queue: &Queue,
+    owner: &PolicyOwner,
+    sources: Vec<RootScope>,
+) -> BTreeMap<String, (String, Option<String>)> {
+    let (policy, saved, _, _) = load(queue, owner).await.unwrap();
+    let limits = Limits::default();
+    let reads = BlockingWork::default();
+    let mut found = BTreeMap::new();
+    for root in sources {
+        let scope = root.source_scope_id.clone();
+        let mut scan = sources::ProviderScan::new(root).unwrap();
+        let mut checkpoint = queue.load_source_cursor(owner, &scope).await.unwrap();
+        loop {
+            let page = scan
+                .read_page(checkpoint.cursor.as_deref(), &limits, &|| true, &|_, _| {
+                    false
+                })
+                .unwrap();
+            assert!(!page.partial);
+            let mut observations = Vec::new();
+            for source in page.sources {
+                let fence = queue
+                    .begin_observation(owner, source.source_id())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let read = sources::read_source(source, &limits, &|| true).unwrap();
+                let observation = observe::make_observation(
+                    read,
+                    &saved,
+                    &policy,
+                    limits.clone(),
+                    &reads,
+                    fence,
+                    READ_AT,
+                )
+                .await;
+                if observation
+                    .capture_folders
+                    .iter()
+                    .any(|path| saved.folders.values().any(|folder| *path == folder.path))
+                {
+                    found.insert(
+                        observation.source_id.clone(),
+                        (
+                            observation.locator.native_session_id.clone(),
+                            observation.locator.native_agent_id.clone(),
+                        ),
+                    );
+                }
+                observations.push(observation);
+            }
+            let complete = page.complete;
+            checkpoint = queue
+                .submit_source_page(SourcePage {
+                    owner: owner.clone(),
+                    revision: policy.revision,
+                    root: scope.clone(),
+                    expected_sequence: checkpoint.sequence,
+                    next_cursor: page.next_cursor,
+                    coverage: Coverage {
+                        discovering: !complete,
+                        gaps: Default::default(),
+                    },
+                    observations,
+                })
+                .await
+                .unwrap()
+                .cursor;
+            if complete {
+                break;
+            }
+        }
+    }
+    found
+}
+
+#[tokio::test]
+async fn reviewed_desktop_folder_reaches_eight_provider_receipts() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let project = root.join("empty-project");
+    fs::create_dir(&project).unwrap();
+    let server = loopback::Loopback::start().await;
+    let owner = PolicyOwner {
+        issuer: server.service.issuer.clone(),
+        resource: server.service.resource.clone(),
+        account_id: "synthetic-account".into(),
+    };
+    let workspace = Workspace {
+        owner: owner.clone(),
+        id: "synthetic-personal".into(),
+        membership_generation: None,
+    };
+    let database = root.join("sessions.sqlite");
+    let old_spool = root.join("cloud-capture-v1");
+    fs::create_dir(&old_spool).unwrap();
+    let old_chunk = old_spool.join("old-chunk.gz");
+    fs::write(&old_chunk, b"synthetic prerelease spool").unwrap();
+    seed_legacy_data(&database);
+    let queue = open_queue(database.clone()).await.unwrap();
+    let (policy, saved, progress, _) = load(&queue, &owner).await.unwrap();
+    assert!(policy.approvals.is_empty());
+    assert!(saved.selection.roots.is_empty());
+    assert_eq!(progress.uploads_left, 0);
+    drop(queue);
+    let queue = open_queue(database.clone()).await.unwrap();
+    let sources = materialize_sources(&root, &project);
+    let source_scopes: BTreeSet<_> = sources
+        .iter()
+        .map(|source| source.source_scope_id.clone())
+        .collect();
+    let row = inspect_folder(&project, &HashSet::new()).await;
+    assert_eq!(row.access, FolderAccess::Ready);
+    let id = row.id.as_str().to_owned();
+    let review = FolderReview {
+        expected_revision: 0,
+        policy_revision: 0,
+        selection: Selection {
+            roots: vec![selection::Root {
+                folder_id: id.clone(),
+                workspace_id: workspace.id.clone(),
+            }],
+            reviewed_ids: [id.clone()].into(),
+            ..Selection::default()
+        },
+        folders: [(
+            id.clone(),
+            SavedFolder {
+                path: project,
+                directory_id: Some(id.clone()),
+            },
+        )]
+        .into(),
+        choices: [(
+            id.clone(),
+            FolderChoice {
+                id: id.clone(),
+                parent: None,
+                decision: FolderDecision::Approved {
+                    workspace: workspace.clone(),
+                    source_scopes: source_scopes.clone(),
+                    inherited: false,
+                    routes: FolderRoutes::Full { origin: None },
+                },
+            },
+        )]
+        .into(),
+        authority: SaveAuthority {
+            workspaces: [workspace.clone()].into(),
+            folder_scopes: source_scopes
+                .into_iter()
+                .map(|scope| (id.clone(), scope))
+                .collect(),
+            ..SaveAuthority::default()
+        },
+    };
+    let account = owner.clone();
+    queue
+        .write(move |tx| review.commit(tx, &account, APPROVED_AT))
+        .await
+        .unwrap()
+        .unwrap();
+    let queue = open_queue(database.clone()).await.unwrap();
+    assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 0);
+    let mut expected = scan_sources(&queue, &owner, sources.clone()).await;
+    assert_eq!(expected.len(), 8);
+    let expected_ids = [
+        ("synthetic-main-session", None),
+        ("synthetic-main-session", Some("synthetic-worker")),
+        ("019b76da-a801-7000-8000-000000000002", None),
+        ("synthetic-pi-session", None),
+        ("synthetic-opencode-session", None),
+        ("synthetic-ide-composer", None),
+        (fixtures::CURSOR_DESKTOP_SESSION_ID, None),
+        (fixtures::CURSOR_CLI_SESSION_ID, None),
+    ];
+    for (native_id, child) in expected_ids {
+        assert!(
+            expected
+                .values()
+                .any(|(id, agent)| id == native_id && agent.as_deref() == child)
+        );
+    }
+    assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 8);
+
+    let worker = Runtime::open(
+        queue.clone(),
+        root.join("current-spool"),
+        Limits::default(),
+        worker::providers(),
+        HttpTransportFactory::new(server.service.clone(), Arc::new(TestAuthority)).unwrap(),
+    )
+    .await
+    .unwrap();
+    let first_id: String = queue
+        .read(|tx| {
+            Ok::<_, anyhow::Error>(tx.query_row(
+                "SELECT capture_id FROM sync_deliveries ORDER BY capture_id LIMIT 1",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    let release = server.stall_first_put(&first_id);
+    server.state.lock().unwrap().hold_integrity = true;
+    let (stop, stopping) = watch::channel(false);
+    let task = tokio::spawn(worker.run(stopping));
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !server.state.lock().unwrap().put_order.contains(&first_id) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the selected capture should send a part");
+    assert!(queue.policy_progress(&owner).await.unwrap().uploads_left > 0);
+    release.add_permits(1);
+    let finalized = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let finalized: BTreeSet<_> = server
+                .state
+                .lock()
+                .unwrap()
+                .finalizations
+                .iter()
+                .cloned()
+                .collect();
+            if finalized.len() == 8 {
+                break finalized;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("all eight uploads should reach finalization");
+    assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 8);
+    server.state.lock().unwrap().hold_integrity = false;
+    for id in finalized {
+        server.accept_integrity(&id);
+    }
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while queue.policy_progress(&owner).await.unwrap().uploads_left > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("eight receipts should finish");
+    stop.send(true).unwrap();
+    task.await.unwrap().unwrap();
+    let reservations = server.state.lock().unwrap().reserves.clone();
+    assert_eq!(reservations.len(), 8);
+    for (request, _) in reservations {
+        let (native_id, _) = expected.remove(&request.identity.source_id).unwrap();
+        assert_eq!(request.native_session_id, native_id);
+        assert_eq!(request.identity.destination_id, workspace.id);
+        let receipt = queue
+            .status(&request.identity.capture_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .receipt
+            .unwrap();
+        assert_eq!(receipt.status.identity, request.identity);
+        assert!(receipt.status.integrity_accepted);
+    }
+    assert!(expected.is_empty());
+    let queue = open_queue(database).await.unwrap();
+    scan_sources(&queue, &owner, sources).await;
+    assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 0);
+    assert_eq!(fs::read(old_chunk).unwrap(), b"synthetic prerelease spool");
+    let legacy = queue
+        .read(|tx| {
+            Ok::<_, anyhow::Error>((
+                tx.query_row("SELECT draft_json FROM cloud_setup", [], |row| {
+                    row.get::<_, String>(0)
+                })?,
+                tx.query_row("SELECT record_json FROM cloud_capture_request", [], |row| {
+                    row.get::<_, String>(0)
+                })?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(legacy.0, LEGACY_DRAFT);
+    assert_eq!(legacy.1, LEGACY_REQUEST);
+}

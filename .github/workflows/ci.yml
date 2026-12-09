@@ -438,10 +438,19 @@ jobs:
           if [[ "$RUN_NO_ANALYTICS_CHECK" == "true" ]]; then args+=(--no-analytics-check); fi
           node scripts/ci-rust.mjs "${args[@]}"
 
-      - name: Check Desktop Cloud capture receipts
+      - name: Check Desktop Cloud folder approval
         if: matrix.part.name == 'shell' && runner.os != 'Windows'
         working-directory: apps/desktop/src-tauri
-        run: cargo nextest run --locked --features cloud --no-tests=fail -E 'test(six_route_fixtures_reach)'
+        run: >-
+          cargo nextest run --locked --features cloud --lib --no-tests=fail
+          -E 'test(=cloud::folder_sync::tests::editor_revision_and_folder_approval_commit_together)'
+
+      - name: Check Desktop Cloud receipts from reviewed folders
+        if: matrix.part.name == 'shell' && runner.os != 'Windows'
+        working-directory: apps/desktop/src-tauri
+        run: >-
+          cargo nextest run --locked --features cloud --lib --no-tests=fail
+          -E 'test(=cloud::folder_sync::receipts::reviewed_desktop_folder_reaches_eight_provider_receipts)'
 
   desktop-frontend:
     name: desktop app (frontend, ${{ matrix.name }})
