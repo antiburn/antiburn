@@ -17,6 +17,8 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, PolicyError>;
+// Each workspace can write one bounded selection and one bounded evidence row.
+const WORKSPACES_PER_TRANSACTION: usize = MAX_BATCH_BYTES / (2 * MAX_DELIVERY_BYTES);
 
 /// Durable progress for one provider store. Advance `sequence` on every
 /// committed page, including an empty last page.
@@ -79,6 +81,29 @@ struct SavedObservation {
     policy_revision: Option<i64>,
 }
 
+#[derive(Deserialize, Serialize)]
+struct PendingPage {
+    revision: i64,
+    sequence: i64,
+    next_cursor: Option<String>,
+    coverage: Coverage,
+    sources: Vec<String>,
+    next_source: usize,
+    routing: RoutingPosition,
+    new_deliveries: usize,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct RoutingPosition {
+    next_workspace: usize,
+    incomplete: bool,
+}
+
+struct RoutingTurn {
+    added: usize,
+    complete: bool,
+}
+
 pub(super) fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     let tx = db.transaction()?;
     tx.execute_batch(
@@ -95,6 +120,10 @@ pub(super) fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
          ) STRICT;
          CREATE TABLE IF NOT EXISTS sync_policy_reevaluation (
              owner TEXT PRIMARY KEY NOT NULL, revision INTEGER NOT NULL, after_source TEXT NOT NULL
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS sync_pending_source_pages (
+             owner TEXT NOT NULL, root TEXT NOT NULL, work TEXT NOT NULL,
+             PRIMARY KEY (owner, root)
          ) STRICT;",
     )?;
     let scoped = tx.query_row(
@@ -114,6 +143,16 @@ pub(super) fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
              ALTER TABLE sync_source_cursors ADD COLUMN sweep_start INTEGER NOT NULL DEFAULT 0;
              ALTER TABLE sync_source_cursors ADD COLUMN complete_start INTEGER NOT NULL DEFAULT 0;",
         )?;
+    }
+    let reevaluation_routing = tx.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM pragma_table_info('sync_policy_reevaluation') WHERE name = 'routing'
+         )",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !reevaluation_routing {
+        tx.execute_batch("ALTER TABLE sync_policy_reevaluation ADD COLUMN routing TEXT;")?;
     }
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS sync_current_source_gaps
@@ -194,11 +233,53 @@ impl Queue {
         .await
     }
 
-    /// Commit first-read times, routing, and cursor advancement in one write.
-    /// A stale page records first-read times and releases its tokens. It does
-    /// not update routes or advance the cursor. Reread under the current policy.
+    /// Save observations, route them in bounded writes, then advance the cursor.
+    /// A stale page only records first-read times and releases read tokens.
     pub async fn submit_source_page(&self, page: SourcePage) -> Result<SourcePageResult> {
-        self.write(move |tx| submit_page(tx, page)).await?
+        let owner = page.owner.clone();
+        let root = page.root.clone();
+        self.write(move |tx| stage_page(tx, page)).await??;
+        self.resume_source_page(&owner, &root)
+            .await?
+            .ok_or(PolicyError::StaleCursor)
+    }
+
+    /// Finish any page interrupted after its observations committed. Call before
+    /// reading the provider. A different revision leaves the cursor unchanged.
+    pub async fn resume_source_page(
+        &self,
+        owner: &PolicyOwner,
+        root: &str,
+    ) -> Result<Option<SourcePageResult>> {
+        let owner_key = serde_json::to_string(owner)?;
+        let root = root.to_owned();
+        let pending = {
+            let owner_key = owner_key.clone();
+            let root = root.clone();
+            self.read(move |tx| {
+                Ok::<_, PolicyError>(tx.query_row(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM sync_pending_source_pages WHERE owner = ?1 AND root = ?2
+                     )",
+                    params![owner_key, root],
+                    |row| row.get::<_, bool>(0),
+                )?)
+            })
+            .await?
+        };
+        if !pending {
+            return Ok(None);
+        }
+        loop {
+            let (owner, owner_key, root) = (owner.clone(), owner_key.clone(), root.clone());
+            match self
+                .write(move |tx| resume_page(tx, &owner, &owner_key, &root))
+                .await?
+            {
+                PageTurn::Pending => continue,
+                PageTurn::Finished(result) => return Ok(result),
+            }
+        }
     }
 
     /// Report whether the host has enumerated all readable roots for this
@@ -360,7 +441,7 @@ fn load_cursor(tx: &Transaction<'_>, owner: &str, root: &str) -> Result<SourceCu
         .map(Option::unwrap_or_default)
 }
 
-fn submit_page(tx: &Transaction<'_>, page: SourcePage) -> Result<Result<SourcePageResult>> {
+fn stage_page(tx: &Transaction<'_>, page: SourcePage) -> Result<Result<()>> {
     if page.observations.len() > MAX_BATCH_DELIVERIES
         || page.root.is_empty()
         || page.root.len() > 512
@@ -372,21 +453,26 @@ fn submit_page(tx: &Transaction<'_>, page: SourcePage) -> Result<Result<SourcePa
     {
         return Err(PolicyError::InvalidRecord);
     }
-    let policy = match require_revision(tx, &page.owner, page.revision) {
-        Ok(policy) => policy,
+    match require_revision(tx, &page.owner, page.revision) {
+        Ok(_) => (),
         Err(error @ PolicyError::StaleRevision { .. }) => return discard_page(tx, page, error),
         Err(error) => return Err(error),
     };
     let owner = serde_json::to_string(&page.owner)?;
     let cursor = load_cursor(tx, &owner, &page.root)?;
-    if cursor.sequence != page.expected_sequence {
+    let pending = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sync_pending_source_pages WHERE owner = ?1 AND root = ?2)",
+        params![owner, page.root],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if cursor.sequence != page.expected_sequence || pending {
         return discard_page(tx, page, PolicyError::StaleCursor);
     }
     let sequence = cursor
         .sequence
         .checked_add(1)
         .ok_or(PolicyError::InvalidRecord)?;
-    let mut new_deliveries = 0;
+    let mut sources = BTreeSet::new();
     let mut bytes = 0;
     for observation in page.observations {
         let read = make_observation(tx, &page.owner, &page.root, page.revision, observation)?;
@@ -413,7 +499,7 @@ fn submit_page(tx: &Transaction<'_>, page: SourcePage) -> Result<Result<SourcePa
             ],
         )?;
         if changed == 1 {
-            new_deliveries += route_observation(tx, &owner, &policy, &read)?;
+            sources.insert(read.source_id);
         } else {
             tx.execute(
                 "UPDATE sync_source_observations SET seen_sequence = ?4
@@ -422,9 +508,94 @@ fn submit_page(tx: &Transaction<'_>, page: SourcePage) -> Result<Result<SourcePa
             )?;
         }
     }
+    let work = PendingPage {
+        revision: page.revision,
+        sequence,
+        next_cursor: page.next_cursor,
+        coverage: page.coverage,
+        sources: sources.into_iter().collect(),
+        next_source: 0,
+        routing: RoutingPosition::default(),
+        new_deliveries: 0,
+    };
+    tx.execute(
+        "INSERT INTO sync_pending_source_pages (owner, root, work) VALUES (?1, ?2, ?3)",
+        params![owner, page.root, serde_json::to_string(&work)?],
+    )?;
+    Ok(Ok(()))
+}
+
+enum PageTurn {
+    Pending,
+    Finished(Option<SourcePageResult>),
+}
+
+fn resume_page(
+    tx: &Transaction<'_>,
+    owner: &PolicyOwner,
+    owner_key: &str,
+    root: &str,
+) -> Result<PageTurn> {
+    let work: Option<String> = tx
+        .query_row(
+            "SELECT work FROM sync_pending_source_pages WHERE owner = ?1 AND root = ?2",
+            params![owner_key, root],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(work) = work else {
+        return Ok(PageTurn::Finished(None));
+    };
+    let mut work: PendingPage = serde_json::from_str(&work)?;
+    let policy = PolicyStore::load(tx, owner)?;
+    let cursor = load_cursor(tx, owner_key, root)?;
+    if policy.revision != work.revision {
+        // Uncommitted sightings cannot mark a source present in the next
+        // page at this cursor. Reevaluation can still use the saved facts.
+        tx.execute(
+            "UPDATE sync_source_observations SET seen_sequence = ?4
+             WHERE owner = ?1 AND source_scope = ?2 AND seen_sequence = ?3",
+            params![owner_key, root, work.sequence, cursor.sequence],
+        )?;
+        delete_pending_page(tx, owner_key, root)?;
+        return Ok(PageTurn::Finished(None));
+    }
+    let mut remaining = WORKSPACES_PER_TRANSACTION;
+    while remaining > 0
+        && let Some(source) = work.sources.get(work.next_source)
+    {
+        let encoded: Vec<u8> = tx.query_row(
+            "SELECT observation FROM sync_source_observations
+             WHERE owner = ?1 AND source_id = ?2 AND source_scope = ?3",
+            params![owner_key, source, root],
+            |row| row.get(0),
+        )?;
+        let read = serde_json::from_slice(&encoded)?;
+        let turn = route_observation(
+            tx,
+            owner_key,
+            &policy,
+            &read,
+            &mut work.routing,
+            &mut remaining,
+        )?;
+        work.new_deliveries += turn.added;
+        if turn.complete {
+            work.next_source += 1;
+            work.routing = RoutingPosition::default();
+        }
+    }
+    if work.next_source < work.sources.len() {
+        tx.execute(
+            "UPDATE sync_pending_source_pages SET work = ?3 WHERE owner = ?1 AND root = ?2",
+            params![owner_key, root, serde_json::to_string(&work)?],
+        )?;
+        return Ok(PageTurn::Pending);
+    }
+
     // A default cursor has no sweep. A partial sweep must never prove absence.
     let starts_sweep = cursor.sequence == 0 || !cursor.coverage.discovering;
-    let complete = page.coverage.is_complete();
+    let complete = work.coverage.is_complete();
     tx.execute(
         "INSERT INTO sync_source_cursors
              (owner, root, sequence, cursor, coverage, sweep_start, complete_start)
@@ -437,32 +608,37 @@ fn submit_page(tx: &Transaction<'_>, page: SourcePage) -> Result<Result<SourcePa
                  WHEN ?7 THEN max(complete_start, sweep_start)
                  ELSE complete_start END",
         params![
-            owner,
-            page.root,
-            sequence,
-            page.next_cursor,
-            serde_json::to_string(&page.coverage)?,
+            owner_key,
+            root,
+            work.sequence,
+            work.next_cursor,
+            serde_json::to_string(&work.coverage)?,
             starts_sweep,
             complete
         ],
     )?;
-    Ok(Ok(SourcePageResult {
+    delete_pending_page(tx, owner_key, root)?;
+    Ok(PageTurn::Finished(Some(SourcePageResult {
         cursor: SourceCursor {
-            sequence,
-            cursor: page.next_cursor,
-            coverage: page.coverage,
+            sequence: work.sequence,
+            cursor: work.next_cursor,
+            coverage: work.coverage,
         },
-        new_deliveries,
-    }))
+        new_deliveries: work.new_deliveries,
+    })))
+}
+
+fn delete_pending_page(tx: &Transaction<'_>, owner: &str, root: &str) -> Result<()> {
+    tx.execute(
+        "DELETE FROM sync_pending_source_pages WHERE owner = ?1 AND root = ?2",
+        params![owner, root],
+    )?;
+    Ok(())
 }
 
 /// Keep the original read time without keeping a decision made under stale
 /// folder choices. Ignore tokens superseded by a newer reader.
-fn discard_page(
-    tx: &Transaction<'_>,
-    page: SourcePage,
-    reason: PolicyError,
-) -> Result<Result<SourcePageResult>> {
+fn discard_page(tx: &Transaction<'_>, page: SourcePage, reason: PolicyError) -> Result<Result<()>> {
     for observation in page.observations {
         match make_observation(tx, &page.owner, &page.root, page.revision, observation) {
             Ok(_) | Err(PolicyError::StaleObservation) => {}
@@ -556,7 +732,9 @@ fn route_observation(
     owner: &str,
     policy: &PolicySnapshot,
     read: &SavedObservation,
-) -> Result<usize> {
+    position: &mut RoutingPosition,
+    remaining: &mut usize,
+) -> Result<RoutingTurn> {
     let (new_deliveries, gap) = match resolve(policy, &read.evidence) {
         Routing::Matched(destinations)
             if !destinations.is_empty() && read.source_version.is_empty() =>
@@ -565,7 +743,7 @@ fn route_observation(
         }
         Routing::Matched(destinations) => {
             let mut added = 0;
-            let mut gap = None;
+            let workspace_count = destinations.len();
             let folders_current = destinations.is_empty()
                 || !super::policy::unknown_reviewed_folders(
                     tx,
@@ -595,7 +773,13 @@ fn route_observation(
             let pi_origins = pi_origin
                 .map(|_| resolve_pi(|route| matches!(route, RouteEvidence::PiOrigin(..))))
                 .unwrap_or_default();
-            for (workspace, approvals) in destinations {
+            for (workspace, approvals) in destinations
+                .into_iter()
+                .skip(position.next_workspace)
+                .take(*remaining)
+            {
+                position.next_workspace += 1;
+                *remaining -= 1;
                 let mut cwd_grants: BTreeSet<_> = policy
                     .approvals
                     .iter()
@@ -643,10 +827,21 @@ fn route_observation(
                         DeliveryRoute::PiOrigin(cwd),
                     )?;
                 } else {
-                    gap = Some(CoverageGap::IncompleteEvidence);
+                    position.incomplete = true;
                 }
             }
-            (added, gap)
+            if position.next_workspace < workspace_count {
+                return Ok(RoutingTurn {
+                    added,
+                    complete: false,
+                });
+            }
+            (
+                added,
+                position
+                    .incomplete
+                    .then_some(CoverageGap::IncompleteEvidence),
+            )
         }
         Routing::UnknownActivity => (0, Some(CoverageGap::UnknownActivity)),
         Routing::IncompleteEvidence => (0, Some(CoverageGap::IncompleteEvidence)),
@@ -659,7 +854,10 @@ fn route_observation(
             gap.map(|gap| serde_json::to_string(&gap)).transpose()?
         ],
     )?;
-    Ok(new_deliveries)
+    Ok(RoutingTurn {
+        added: new_deliveries,
+        complete: true,
+    })
 }
 
 fn live_origin_grants(
@@ -863,34 +1061,51 @@ pub(super) fn schedule_reevaluation(
 ) -> Result<()> {
     tx.execute(
         "INSERT INTO sync_policy_reevaluation (owner, revision, after_source) VALUES (?1, ?2, '')
-         ON CONFLICT (owner) DO UPDATE SET revision = excluded.revision, after_source = ''",
+         ON CONFLICT (owner) DO UPDATE SET revision = excluded.revision, after_source = '', routing = NULL",
         params![serde_json::to_string(owner)?, revision],
     )?;
     Ok(())
 }
 
 fn reevaluate_page(tx: &Transaction<'_>) -> Result<bool> {
-    let work: Option<(String, i64, String)> = tx.query_row(
-        "SELECT owner, revision, after_source FROM sync_policy_reevaluation ORDER BY owner LIMIT 1",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    ).optional()?;
-    let Some((owner, revision, after_source)) = work else {
+    type SavedWork = (String, i64, String, Option<String>);
+    let work: Option<SavedWork> = tx
+        .query_row(
+            "SELECT owner, revision, after_source, routing
+         FROM sync_policy_reevaluation ORDER BY owner LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((owner, revision, after_source, routing)) = work else {
         return Ok(false);
     };
     let policy = require_revision(tx, &serde_json::from_str(&owner)?, revision)?;
     let mut statement = tx.prepare(
-        "SELECT source_id, observation FROM sync_source_observations o
-         WHERE owner = ?1 AND source_id > ?2 AND seen_sequence >= coalesce((
+        "SELECT source_id, observation, seen_sequence FROM sync_source_observations o
+         WHERE owner = ?1 AND source_id >= ?2 AND (source_id > ?2 OR ?4)
+           AND seen_sequence >= coalesce((
              SELECT complete_start FROM sync_source_cursors
              WHERE owner = o.owner AND root = o.source_scope
          ), 0)
          ORDER BY source_id LIMIT ?3",
     )?;
-    let mut rows = statement.query(params![owner, after_source, MAX_BATCH_DELIVERIES])?;
+    let mut rows = statement.query(params![
+        owner,
+        after_source,
+        MAX_BATCH_DELIVERIES,
+        routing.is_some()
+    ])?;
     let mut read_bytes = 0;
     let mut last = None;
-    while let Some(row) = rows.next()? {
+    let mut remaining = WORKSPACES_PER_TRANSACTION;
+    let continuation: Option<(i64, RoutingPosition)> = routing
+        .map(|value| serde_json::from_str(&value))
+        .transpose()?;
+    let mut next_routing = None;
+    while remaining > 0
+        && let Some(row) = rows.next()?
+    {
         let bytes: Vec<u8> = row.get(1)?;
         if bytes.len() > MAX_DELIVERY_BYTES {
             return Err(PolicyError::InvalidRecord);
@@ -900,13 +1115,27 @@ fn reevaluate_page(tx: &Transaction<'_>) -> Result<bool> {
             break;
         }
         let read = serde_json::from_slice(&bytes)?;
-        route_observation(tx, &owner, &policy, &read)?;
-        last = Some(row.get::<_, String>(0)?);
+        let source = row.get::<_, String>(0)?;
+        let sequence = row.get::<_, i64>(2)?;
+        let mut position = RoutingPosition::default();
+        if source == after_source
+            && let Some((saved_sequence, saved_position)) = &continuation
+            && *saved_sequence == sequence
+        {
+            position.next_workspace = saved_position.next_workspace;
+            position.incomplete = saved_position.incomplete;
+        }
+        let turn = route_observation(tx, &owner, &policy, &read, &mut position, &mut remaining)?;
+        last = Some(source);
+        if !turn.complete {
+            next_routing = Some(serde_json::to_string(&(sequence, position))?);
+            break;
+        }
     }
     if let Some(last) = last {
         tx.execute(
-            "UPDATE sync_policy_reevaluation SET after_source = ?2 WHERE owner = ?1",
-            params![owner, last],
+            "UPDATE sync_policy_reevaluation SET after_source = ?2, routing = ?3 WHERE owner = ?1",
+            params![owner, last, next_routing],
         )?;
     } else {
         tx.execute(
@@ -950,8 +1179,10 @@ pub(super) fn coverage(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<Cove
         result.gaps.insert(CoverageGap::StorageUnavailable);
     }
     result.discovering |= tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sync_policy_reevaluation WHERE owner = ?1)",
-        [&owner_key],
+        "SELECT EXISTS (SELECT 1 FROM sync_policy_reevaluation WHERE owner = ?1)
+             OR EXISTS (SELECT 1 FROM sync_pending_source_pages
+                        WHERE owner = ?1 AND json_extract(work, '$.revision') = ?2)",
+        params![owner_key, policy.revision],
         |row| row.get::<_, bool>(0),
     )?;
     let scopes = policy

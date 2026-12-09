@@ -52,14 +52,17 @@ editor supplies the current [folder policy](desktop-contract.md#destination-and-
 and binds each approval to exact provider source scopes in the verified inventory.
 
 The host submits exact source locators, owned activity in Unix milliseconds,
-and verified route evidence. The queue commits each source page with its cursor
-and first-read activity times. It resolves the page against the current dated
-approvals. Each new approval can select verified activity at or after 30 days
-before its approval time, including activity on that boundary. It can select
+and verified route evidence. The queue saves first-read times and observations
+before it selects deliveries. A page that matches many workspaces can take
+several transactions. The queue advances the provider cursor only after all
+decisions for the page commit. A restart resumes the saved page when the
+policy revision still matches. Each new approval can select verified activity
+at or after 30 days before its approval time, including that boundary. It can select
 saved observations without another store walk. The queue keeps one delivery
 per owned activity and destination.
-Before a source read, the queue saves when the read can start. If the process
-stops before saving the result, unseen activity for that source uses the
+Before a source read, the queue saves when the read can start. Desktop
+saves the activity proof before it measures an export or checks the folder
+route. If the process stops before saving that proof, unseen activity uses the
 earlier time. The queue cannot prove which fingerprint the interrupted read
 saw, so previously unseen activity dated after that time stays unverified.
 

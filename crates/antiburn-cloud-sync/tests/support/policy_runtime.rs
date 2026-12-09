@@ -435,7 +435,10 @@ async fn frozen_folder_delivery_can_keep_its_original_origin_grant() {
         .unwrap();
     let (capture_id, delivery) = selected(&tree);
     assert_eq!(delivery.approval_ids.len(), 2);
-    assert_eq!(delivery.live_origins, [proof.clone()]);
+    assert_eq!(
+        delivery.live_origins.as_slice(),
+        std::slice::from_ref(&proof)
+    );
     let gate = server.stall_first_put(&capture_id);
     let (stop, worker) = start(
         tree.open(queue.clone(), &server.service, providers(), true)
@@ -602,6 +605,74 @@ async fn pi_write_without_historical_directory_identity_stays_local() {
             .unwrap()
             .new_deliveries,
         0
+    );
+}
+
+#[tokio::test]
+async fn workspace_fanout_resumes_before_advancing_the_provider_cursor() {
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    let owner = policy_owner(&server);
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let source = tree.pi(&server.service, SCOPE, 1);
+    let choices: BTreeMap<_, _> = (0..10)
+        .map(|n| folder(&owner, &format!("folder-{n}"), &format!("workspace-{n}")))
+        .collect();
+    let revision = save(&queue, &owner, 0, choices.clone()).await;
+    let connection = rusqlite::Connection::open(tree.db_path()).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER stop_source_page BEFORE INSERT ON sync_deliveries
+         WHEN new.destination_id = 'workspace-8' BEGIN
+             SELECT RAISE(ABORT, 'synthetic interruption');
+         END;",
+        )
+        .unwrap();
+    let read = observe(
+        &queue,
+        &owner,
+        &source,
+        READ_AT,
+        choices.keys().map(|id| cwd(id)).collect(),
+    )
+    .await;
+    assert!(
+        queue
+            .submit_source_page(page(&owner, revision, 0, read))
+            .await
+            .is_err()
+    );
+    assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 8);
+    assert_eq!(
+        queue
+            .load_source_cursor(&owner, SCOPE)
+            .await
+            .unwrap()
+            .sequence,
+        0
+    );
+    drop(queue);
+    connection
+        .execute("DROP TRIGGER stop_source_page", [])
+        .unwrap();
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let resumed = queue
+        .resume_source_page(&owner, SCOPE)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.new_deliveries, 10);
+    assert_eq!(resumed.cursor.sequence, 1);
+    assert_eq!(
+        queue.policy_progress(&owner).await.unwrap().uploads_left,
+        10
+    );
+    assert!(
+        queue
+            .resume_source_page(&owner, SCOPE)
+            .await
+            .unwrap()
+            .is_none()
     );
 }
 
