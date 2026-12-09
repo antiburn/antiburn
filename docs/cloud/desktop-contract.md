@@ -532,7 +532,8 @@ Desktop sends capture requests to the configured resource origin. The
 [capture routes](capture.md#desktop-http-routes) define request and response
 bindings. Desktop sends saved gzip bodies only to validated, short-lived
 upload locations, without the API bearer or cookies. It keeps signed URLs
-out of saved state, renderer status, and diagnostics.
+out of saved state, renderer status, and diagnostics. A debug loopback API
+can sign an HTTP upload URL for a separate loopback storage service.
 
 The worker saves verified integrity acceptance and terminal state before
 releasing its spool bytes. HTTP 202, an operation ID, a successful PUT, and a

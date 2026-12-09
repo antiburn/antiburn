@@ -96,7 +96,9 @@ impl Authority for TestAuthority {
         origin: &str,
         path: &str,
     ) -> Result<(), TransportError> {
-        if origin != delivery.service.resource || !path.starts_with("/parts/") {
+        if !authority::upload_origin_allowed(&delivery.service.resource, origin)
+            || !path.starts_with("/parts/")
+        {
             return Err(TransportError::Unauthorized);
         }
         Ok(())
@@ -235,6 +237,8 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
     let project = root.join("empty-project");
     fs::create_dir(&project).unwrap();
     let server = loopback::Loopback::start().await;
+    server.state.lock().unwrap().part_origin =
+        Some(server.service.resource.replace("127.0.0.1", "localhost"));
     let owner = PolicyOwner {
         issuer: server.service.issuer.clone(),
         resource: server.service.resource.clone(),

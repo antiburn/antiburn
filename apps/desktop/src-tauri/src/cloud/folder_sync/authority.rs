@@ -2,6 +2,7 @@
 
 use super::super::{
     Controller,
+    auth::canonical_origin,
     engine::SharedEngine,
     folder_catalog::{verify_delivery_folders, verify_delivery_live_origins},
 };
@@ -235,14 +236,40 @@ impl Authority for DesktopAuthority {
     ) -> Result<(), TransportError> {
         // Only an authenticated response from the configured API can supply
         // this signed target. The transport checks the full request binding.
-        let https = origin.starts_with("https://");
-        let local = cfg!(debug_assertions) && origin == delivery.service.resource;
-        if path.starts_with('/') && (https || local) && upload_allowed(&self.0, delivery)? {
+        if path.starts_with('/')
+            && upload_origin_allowed(&delivery.service.resource, origin)
+            && upload_allowed(&self.0, delivery)?
+        {
             Ok(())
         } else {
             Err(TransportError::Unauthorized)
         }
     }
+}
+
+/// A debug loopback API can sign parts for a separate loopback storage service.
+/// Other API origins must use HTTPS for parts.
+pub(super) fn upload_origin_allowed(resource: &str, target: &str) -> bool {
+    canonical_origin(target).is_some_and(|target| {
+        target.scheme() == "https"
+            || canonical_origin(resource).is_some_and(|resource| resource.scheme() == "http")
+    })
+}
+
+#[test]
+fn signed_storage_can_use_a_separate_loopback_origin_in_debug() {
+    let api = "http://localhost:3000";
+    let storage = "http://127.0.0.1:9000";
+    assert_eq!(upload_origin_allowed(api, storage), cfg!(debug_assertions));
+    assert!(!upload_origin_allowed(
+        "https://cloud.example.test",
+        storage
+    ));
+    assert!(!upload_origin_allowed(
+        api,
+        "http://storage.example.test:9000"
+    ));
+    assert!(upload_origin_allowed(api, "https://storage.example.test"));
 }
 
 fn owner(delivery: &Delivery) -> PolicyOwner {

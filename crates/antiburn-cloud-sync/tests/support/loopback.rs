@@ -54,6 +54,7 @@ pub struct State {
     pub attempt_expires_at: Option<&'static str>,
     pub pending_first_finalization: bool,
     pub refuse_first_part_grant: bool,
+    pub part_origin: Option<String>,
     pub renewals: usize,
     pub manifests: usize,
     pub lose_first_manifest: bool,
@@ -450,6 +451,7 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
             }
             let key: ChunkKey = serde_json::from_value(body["key"].clone()).unwrap();
             let chunk = capture.manifest.as_ref().unwrap().chunk(&key).unwrap();
+            let origin = state.part_origin.as_deref().unwrap_or(origin);
             let url = format!(
                 "{origin}/parts/{id}/{}/{}?partNumber=1&uploadId=synthetic-upload",
                 key.stream_id, key.index,
