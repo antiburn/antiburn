@@ -346,6 +346,17 @@ pub fn local_absolute_path(text: &str) -> Option<PathBuf> {
 }
 
 fn checked_path(text: &str) -> Option<&Path> {
+    #[cfg(windows)]
+    let text = match text.strip_prefix(r"\\?\") {
+        Some(disk_path)
+            if disk_path.get(1..3) == Some(":\\")
+                && disk_path.as_bytes()[0].is_ascii_alphabetic() =>
+        {
+            disk_path
+        }
+        Some(_) => return None,
+        None => text,
+    };
     if text.is_empty()
         || text.len() > 4096
         || text.contains(['\0', '\n'])
