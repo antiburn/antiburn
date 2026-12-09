@@ -22,7 +22,7 @@ const MAX_PATH_COMPONENTS: usize = 128;
 
 pub(super) struct AccessPolicy {
     pub(super) home: Option<PathBuf>,
-    pub(super) granted_dirs: HashSet<String>,
+    granted_dirs: HashSet<String>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -101,6 +101,20 @@ pub(super) fn bounded_path(path: &Path) -> bool {
 }
 
 impl AccessPolicy {
+    /// Ignore stored grants on macOS because the OS can revoke access without
+    /// notifying the app. Use this policy for all automatic filesystem work.
+    pub(super) fn background(home: Option<PathBuf>, mut granted_dirs: HashSet<String>) -> Self {
+        if cfg!(target_os = "macos") {
+            granted_dirs.clear();
+        }
+        Self { home, granted_dirs }
+    }
+
+    /// Keep grants for a folder check that the user starts directly.
+    pub(super) fn selected(home: Option<PathBuf>, granted_dirs: HashSet<String>) -> Self {
+        Self { home, granted_dirs }
+    }
+
     /// Check policy before inspecting path components. In particular, do not
     /// open protected paths to find out whether the OS would display a prompt.
     fn check(&self, path: &Path) -> Result<(), FolderAccess> {
@@ -308,6 +322,8 @@ fn open_windows_directory_handle(path: &Path) -> Result<File, FolderAccess> {
     Ok(directory)
 }
 
+/// Bind a saved folder ID to its creation time and, on Windows, its full
+/// 128-bit file ID. SourceStat uses change time and a 64-bit Windows file ID.
 fn directory_identity(directory: &File) -> Result<DirectoryIdentity, FolderAccess> {
     let metadata = directory.metadata().map_err(access_error)?;
     if !metadata.is_dir() {
