@@ -416,8 +416,7 @@ export function CloudFolderSyncHost({
       status={uploadActionEnabled ? uploadStatus : undefined}
       targetPending={
         !upload.failed &&
-        (!uploadStatus ||
-          (!uploadStatus.hasApprovals && !needsDeviceAccess && !snapshot && !failed))
+        (!uploadStatus || (!uploadStatus.hasApprovals && !needsDeviceAccess && !snapshot))
       }
       saving={pausing}
       pause={(paused) => void setPaused(paused)}

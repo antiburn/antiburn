@@ -431,6 +431,27 @@ it("focuses the upload switch after a cold status read without changing its valu
   stop()
 })
 
+it("waits for the upload setup action if the first folder read fails", async () => {
+  const { port, folderSync, publish } = fixture()
+  folderSync.read.mockRejectedValueOnce(new Error("catalog is not ready"))
+  const container = document.createElement("div")
+  document.body.append(container)
+  render(<SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />, {
+    container,
+  })
+  const stop = new SettingsTargetFocus().attach(container, "sessions", "cloudUpload", 1)
+  await screen.findByText("Could not load Cloud folders.")
+  expect(container.querySelector('[data-settings-control="cloudUpload"]')).toHaveAttribute(
+    "data-settings-target-pending",
+    "true",
+  )
+  publish({})
+  const action = await screen.findByRole("button", { name: "Choose a folder" })
+  await waitFor(() => expect(action).toHaveFocus())
+  expect(folderSync.inspect).not.toHaveBeenCalled()
+  stop()
+})
+
 it("replaces the former account and upload status when a workspace refresh requires sign-in", async () => {
   const { port, folderSync, publishStatus, emit } = fixture()
   publishStatus({ hasApprovals: true, coverageComplete: true })
