@@ -56,6 +56,26 @@ pub enum RepositoryActionTarget {
         /// Call and result that prove the recorded invocation.
         tool: ToolRecordBinding,
     },
+    /// A `gh pr view` call whose result confirms the requested GitHub PR URL.
+    PullRequest {
+        /// Exact PR URL from both the call and its result.
+        url: String,
+        /// Call and result that prove the recorded lookup.
+        tool: ToolRecordBinding,
+    },
+}
+
+impl RepositoryActionTarget {
+    /// Return the repository endpoint or an HTTPS endpoint derived from the PR URL.
+    /// This endpoint is a routing target, not proof of the checkout's origin.
+    pub fn repository_url(&self) -> &str {
+        match self {
+            Self::GitFetch { url, .. } => url,
+            Self::PullRequest { url, .. } => {
+                url.rsplit_once("/pull/").map_or(url, |(repo, _)| repo)
+            }
+        }
+    }
 }
 
 /// Routing observations for one session and file generation.

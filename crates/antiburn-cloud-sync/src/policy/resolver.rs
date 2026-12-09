@@ -85,8 +85,8 @@ pub enum RouteEvidence {
     RepositoryActivity(RepositoryId),
     /// A bounded Pi call and result verified the same checkout and fetch URL.
     PiOrigin(FolderEvidence, RecordedGitOrigin),
-    /// A bounded Pi call and result proved the requested fetch target.
-    PiFetch(RepositoryId, RepositoryActionTarget),
+    /// A bounded Pi call and result proved the requested repository target.
+    PiRepositoryAction(RepositoryId, RepositoryActionTarget),
     /// A bounded Pi call and result proved the exact file target named by the tool.
     PiWrite(FolderEvidence, SuccessfulWrite),
 }
@@ -95,14 +95,14 @@ impl RouteEvidence {
     pub(crate) fn is_pinned_pi(&self) -> bool {
         matches!(
             self,
-            Self::PiOrigin(..) | Self::PiFetch(..) | Self::PiWrite(..)
+            Self::PiOrigin(..) | Self::PiRepositoryAction(..) | Self::PiWrite(..)
         )
     }
 
     pub(crate) fn matches_pi(&self, read: &RoutingEvidence) -> bool {
         match self {
             Self::PiOrigin(_, origin) => read.git_origin.as_ref() == Some(origin),
-            Self::PiFetch(_, fetch) => read.repository_actions.contains(fetch),
+            Self::PiRepositoryAction(_, action) => read.repository_actions.contains(action),
             Self::PiWrite(_, write) => read.successful_writes.contains(write),
             _ => false,
         }
@@ -187,7 +187,7 @@ pub fn resolve(policy: &PolicySnapshot, source: &SourceEvidence) -> Routing {
             }
             RouteEvidence::PullRequest(repo)
             | RouteEvidence::RepositoryActivity(repo)
-            | RouteEvidence::PiFetch(repo, _) => {
+            | RouteEvidence::PiRepositoryAction(repo, _) => {
                 rules.insert((ApprovalRule::Origin(repo.clone()), None));
             }
         }

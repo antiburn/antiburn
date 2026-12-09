@@ -248,6 +248,39 @@ fn explicit_fetch_is_a_repository_action_without_checkout_origin_proof() {
 }
 
 #[test]
+fn explicit_pull_request_requires_the_same_url_in_the_result() {
+    let mut journal = Journal::new();
+    let url = "https://github.com/pull/project/pull/42";
+    journal.calls(vec![
+        bash("match", &format!("gh pr view {url} --json url")),
+        bash("different", &format!("gh pr view {url} --json url")),
+        bash("query", &format!("gh pr view {url}?foo=bar --json url")),
+        bash("number", "gh pr view 42 --json url"),
+    ]);
+    let output = json!({"url": url}).to_string();
+    for id in ["match", "query", "number"] {
+        journal.result("bash", id, true, &output, Value::Null);
+    }
+    let different = json!({"url": "https://github.com/example/other/pull/42"}).to_string();
+    journal.result("bash", "different", true, &different, Value::Null);
+    let evidence = journal
+        .write()
+        .routing_evidence(&Limits::default())
+        .unwrap()
+        .unwrap();
+    assert_eq!(evidence.git_origin, None);
+    assert!(matches!(
+        evidence.repository_actions.as_slice(),
+        [RepositoryActionTarget::PullRequest { url: actual, tool }]
+            if actual == url && tool.call_id == "match"
+    ));
+    assert_eq!(
+        evidence.repository_actions[0].repository_url(),
+        "https://github.com/pull/project"
+    );
+}
+
+#[test]
 fn write_and_edit_require_an_exact_success_and_keep_consent_separate() {
     let mut journal = Journal::new();
     let other = journal.cwd.parent().unwrap().join("other");

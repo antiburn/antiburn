@@ -101,6 +101,7 @@ struct Text {
 
 enum Action {
     Git(GitAction),
+    PullRequest(String),
     Write { path: PathBuf, success: String },
 }
 
@@ -299,7 +300,7 @@ impl Journal {
                 .and_then(|args| parse_action(&self.cwd, &name, args));
             let action_bytes = match &action {
                 Some(Action::Write { path, success }) => path.as_os_str().len() + success.len(),
-                Some(Action::Git(GitAction::Fetch(url))) => url.len(),
+                Some(Action::Git(GitAction::Fetch(url)) | Action::PullRequest(url)) => url.len(),
                 _ => 0,
             };
             self.spend(entry_id.len() + name.len() + id.len() + action_bytes)?;
@@ -354,6 +355,16 @@ impl Journal {
                 self.repository_actions
                     .push(RepositoryActionTarget::GitFetch { url, tool });
             }
+            Action::PullRequest(url)
+                if core_bash_details(result.details)
+                    && text(result.content)
+                        .as_deref()
+                        .and_then(parse_object::<PullRequestResult>)
+                        .is_some_and(|result| result.url == url) =>
+            {
+                self.repository_actions
+                    .push(RepositoryActionTarget::PullRequest { url, tool });
+            }
             Action::Write { path, success }
                 if text(result.content).as_deref() == Some(&success) =>
             {
@@ -397,7 +408,9 @@ fn parse_action(cwd: &Path, name: &str, args: &RawValue) -> Option<Action> {
     match name {
         "bash" => {
             let args: BashInput = parse_object(args.get())?;
-            git::action(&args.command).map(Action::Git)
+            git::action(&args.command).map(Action::Git).or_else(|| {
+                pull_request_url(&args.command).map(|url| Action::PullRequest(url.into()))
+            })
         }
         "write" => {
             let args: WriteInput = parse_object(args.get())?;
@@ -430,6 +443,46 @@ fn parse_action(cwd: &Path, name: &str, args: &RawValue) -> Option<Action> {
         }
         _ => None,
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PullRequestResult {
+    url: String,
+}
+
+fn pull_request_url(command: &str) -> Option<&str> {
+    let url = command
+        .strip_prefix("gh pr view ")?
+        .strip_suffix(" --json url")?;
+    if url.len() > MAX_PATH_BYTES {
+        return None;
+    }
+    let path = url.strip_prefix("https://github.com/")?;
+    let mut components = path.split('/');
+    let owner = components.next()?;
+    let repository = components.next()?;
+    let kind = components.next()?;
+    let number = components.next()?;
+    if owner.is_empty()
+        || !owner
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        || repository.is_empty()
+        || matches!(repository, "." | "..")
+        || repository.ends_with(".git")
+        || !repository
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        || kind != "pull"
+        || number.starts_with('0')
+        || !number.bytes().all(|byte| byte.is_ascii_digit())
+        || number.parse::<u64>().ok()? == 0
+        || components.next().is_some()
+    {
+        return None;
+    }
+    Some(url)
 }
 
 fn text(body: Option<&RawValue>) -> Option<String> {
