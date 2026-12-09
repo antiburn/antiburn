@@ -183,6 +183,24 @@ impl Store {
         evidence_agents: &[&str],
         source_confirmed: bool,
     ) -> Result<SessionCommitOutcome> {
+        self.upsert_scanned_session_if_current(
+            guard,
+            record,
+            evidence_agents,
+            source_confirmed,
+            None,
+        )
+    }
+
+    /// Publish folder evidence in the same fenced transaction as its session.
+    pub(crate) fn upsert_scanned_session_if_current(
+        &self,
+        guard: &SessionWriteGuard,
+        record: &SessionRecord,
+        evidence_agents: &[&str],
+        source_confirmed: bool,
+        folder_evidence: Option<&folder_session_evidence::FolderSessionEvidence>,
+    ) -> Result<SessionCommitOutcome> {
         let mut connection = self.lock();
         if guard.key != record.key || guard.source_label != record.source_label {
             return Ok(SessionCommitOutcome::Rejected(
@@ -197,6 +215,7 @@ impl Store {
             std::slice::from_ref(record),
             evidence_agents,
             source_confirmed,
+            folder_evidence,
         )?;
         if let Some(physical_source) = &guard.physical_source {
             self.session_write_state

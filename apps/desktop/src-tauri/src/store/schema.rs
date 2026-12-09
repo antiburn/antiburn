@@ -117,7 +117,35 @@ pub const MIGRATIONS: &[&str] = &[
     V99,
     V100,
     V101,
+    V102,
 ];
+
+/// Store local folder evidence with the session that owns it.
+const V102: &str = r#"
+CREATE TABLE folder_session_evidence (
+    environment_key TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    source_version TEXT NOT NULL,
+    activity_epoch INTEGER,
+    directories TEXT NOT NULL,
+    complete INTEGER NOT NULL,
+    PRIMARY KEY (environment_key, agent, session_id),
+    FOREIGN KEY (environment_key, agent, session_id)
+        REFERENCES session (environment_key, agent, session_id) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+CREATE INDEX folder_session_evidence_activity ON folder_session_evidence(activity_epoch)
+    WHERE environment_key = 'native' AND activity_epoch IS NOT NULL;
+
+CREATE TABLE folder_session_revision (value INTEGER NOT NULL) STRICT;
+INSERT INTO folder_session_revision VALUES (0);
+CREATE TRIGGER folder_session_insert AFTER INSERT ON folder_session_evidence
+BEGIN UPDATE folder_session_revision SET value = value + 1; END;
+CREATE TRIGGER folder_session_update AFTER UPDATE ON folder_session_evidence
+BEGIN UPDATE folder_session_revision SET value = value + 1; END;
+CREATE TRIGGER folder_session_delete AFTER DELETE ON folder_session_evidence
+BEGIN UPDATE folder_session_revision SET value = value + 1; END;
+"#;
 
 /// Keep the source binding when an excluded session loses its index row.
 const V101: &str = r#"

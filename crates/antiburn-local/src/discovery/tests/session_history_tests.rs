@@ -1,0 +1,64 @@
+use super::*;
+use serde_json::json;
+
+#[test]
+fn codex_counts_only_completed_changes_joined_to_the_owned_turn() {
+    let root = tempfile::tempdir().unwrap();
+    let repository = root.path().join("dev/app");
+    let external = root.path().join("other/dest/file.rs");
+    let completed = json!({
+        "type": "event_msg", "timestamp": "2026-10-07T10:00:02Z",
+        "ordinal": 2, "payload": {
+            "type": "item_completed", "thread_id": "thread", "turn_id": "turn",
+            "item": {"type": "FileChange", "id": "completed", "status": "completed",
+                     "changes": {"old/file.rs": {"type": "update", "unified_diff": "",
+                                                 "move_path": external}}}
+        }
+    });
+    let mut duplicate = completed.clone();
+    duplicate["ordinal"] = json!(3);
+    let mut failed = completed.clone();
+    failed["ordinal"] = json!(4);
+    failed["payload"]["item"]["id"] = json!("failed");
+    failed["payload"]["item"]["status"] = json!("failed");
+    failed["payload"]["item"]["changes"] = json!({"failed/file.rs": {"type": "delete"}});
+    let mut child = completed.clone();
+    child["ordinal"] = json!(5);
+    child["payload"]["thread_id"] = json!("child");
+    child["payload"]["item"]["changes"] = json!({"child/file.rs": {"type": "delete"}});
+    let content = [
+        json!({"type":"session_meta","ordinal":0,"payload":{"id":"thread","cli_version":"0.160.1",
+            "thread_source":"user","history_mode":"paginated","cwd":repository}}),
+        json!({"type":"turn_context","ordinal":1,"payload":{"turn_id":"turn","cwd":repository}}),
+        completed, duplicate, failed, child,
+        json!({"type":"response_item","ordinal":6,"payload":{"type":"function_call","name":"apply_patch",
+            "arguments":"proposed/file.rs"}}),
+    ].iter().map(|record| format!("{record}\n")).collect::<String>();
+
+    let history = parse_history(content.as_bytes(), AgentKind::Codex, "thread").unwrap();
+    assert_eq!(
+        history.directories,
+        BTreeSet::from([
+            repository.join("old"),
+            repository,
+            external.parent().unwrap().into()
+        ])
+    );
+    assert_eq!(history.activity_epoch, Some(1_791_367_202));
+}
+
+#[test]
+fn pi_history_uses_an_owned_event_instead_of_a_transcript_or_header_date() {
+    let content = concat!(
+        r#"{"type":"session","id":"pi-session","timestamp":"2026-11-07T10:00:00Z"}"#,
+        "\n",
+        r#"{"type":"message","timestamp":"2026-10-07T10:00:02Z","message":{"role":"user"}}"#,
+        "\n",
+        r#"{"type":"session_info","timestamp":"2026-12-07T10:00:00Z"}"#,
+        "\n",
+    );
+    let history = parse_history(content.as_bytes(), AgentKind::Pi, "pi-session").unwrap();
+    assert_eq!(history.activity_epoch, Some(1_791_367_202));
+    let wrong_id = parse_history(content.as_bytes(), AgentKind::Pi, "other").unwrap();
+    assert!(wrong_id.activity_epoch.is_none());
+}

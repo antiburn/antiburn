@@ -269,6 +269,12 @@ async fn admit_record(
         gate.ignored += 1;
         return PreparationOutcome::Rejected(record.key);
     }
+    // The current checkout at this path can belong to another repository.
+    // An indexed source keeps its previously observed display group.
+    if historical_root.is_some() {
+        changed |= set_project_root(&mut record, historical_root);
+        return PreparationOutcome::Accepted { record, changed };
+    }
     let mut cwd = record.cwd.clone();
     if cwd.is_none() && record.source_kind == "file" && record.key.agent == AgentKind::Claude.slug()
     {
@@ -330,7 +336,7 @@ async fn admit_record(
         gate.ignored += 1;
         return PreparationOutcome::Rejected(record.key);
     }
-    changed |= set_project_root(&mut record, root.as_deref().or(historical_root));
+    changed |= set_project_root(&mut record, root.as_deref());
     PreparationOutcome::Accepted { record, changed }
 }
 
@@ -725,6 +731,68 @@ mod tests {
         )
         .await;
         assert!(matches!(cold.outcome, PreparationOutcome::OutsideWindow));
+    }
+
+    #[tokio::test]
+    async fn cold_pi_history_uses_owned_turns_and_applies_existing_exclusions() {
+        let fixture = Fixture::new();
+        let journal = fixture.home().join("synthetic_pi-thread.jsonl");
+        let log = SessionLog {
+            agent_type: AgentKind::Pi,
+            source: SessionSource::File(journal.clone()),
+            updated_at: Some(event_epoch() - 40 * 86_400),
+            environment: DiscoveryEnvironment::Native,
+        };
+        let header = json!({
+            "type":"session", "id":"pi-thread", "cwd":fixture.cwd, "version":3,
+            "timestamp":"2026-06-15T10:01:00Z"
+        });
+        let turn = |time| {
+            json!({
+                "type":"message", "id":"turn", "timestamp":time,
+                "message":{"role":"user", "content":"Inspect the synthetic project"}
+            })
+        };
+        std::fs::write(&journal, format!("{header}\n{}\n", turn(EVENT_TIME))).unwrap();
+        let fresh = prepare_description(
+            log.clone(),
+            fixture.home(),
+            HashSet::new(),
+            None,
+            Some(event_epoch()),
+        )
+        .await;
+        let (record, _) = accepted(fresh);
+        assert_eq!(record.key.session_id, "pi-thread");
+        assert_eq!(record.recorded_cwd.as_deref(), fixture.cwd.to_str());
+        assert_eq!(record.updated_at_epoch, Some(event_epoch()));
+        let excluded = prepare_description(
+            log.clone(),
+            fixture.home(),
+            HashSet::from([fixture.cwd.to_string_lossy().into_owned()]),
+            None,
+            Some(event_epoch()),
+        )
+        .await;
+        assert!(matches!(excluded.outcome, PreparationOutcome::Rejected(_)));
+
+        std::fs::write(
+            &journal,
+            format!("{header}\n{}\n", turn("2026-06-15T10:01:00Z")),
+        )
+        .unwrap();
+        let copied = prepare_description(
+            SessionLog {
+                updated_at: Some(event_epoch()),
+                ..log
+            },
+            fixture.home(),
+            HashSet::new(),
+            None,
+            Some(event_epoch()),
+        )
+        .await;
+        assert!(matches!(copied.outcome, PreparationOutcome::OutsideWindow));
     }
 
     #[tokio::test]

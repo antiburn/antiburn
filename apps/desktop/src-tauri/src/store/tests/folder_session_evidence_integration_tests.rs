@@ -1,0 +1,89 @@
+use super::*;
+
+#[test]
+fn a_snapshot_deduplicates_scoped_sessions_and_expires_at_the_inclusive_cutoff() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory(directory.path()).unwrap();
+    let now = 4_000_000;
+    let cutoff = now - crate::store::model::CURRENT_WINDOW_DAYS as i64 * 86_400;
+    let parent = directory.path().join("dev");
+    let app = parent.join("app");
+    let other = directory.path().join("devtools");
+    for (environment, id, activity_epoch, directories) in [
+        (
+            "native",
+            "store-one:a",
+            Some(cutoff),
+            vec![app.clone(), app.clone(), parent.clone(), parent.join("lib")],
+        ),
+        ("native", "store-two:a", Some(now), vec![app.join("src")]),
+        ("native", "c", Some(now), vec![parent.clone()]),
+        ("native", "old", Some(cutoff - 1), vec![parent.clone()]),
+        ("native", "copied-undated", None, vec![parent.clone()]),
+        ("native", "prefix-only", Some(now), vec![other]),
+        ("wsl:example", "remote", Some(now), vec![parent.clone()]),
+    ] {
+        let connection = store.lock();
+        connection.execute(
+            "INSERT INTO session(environment_key, agent, session_id, source_kind, source_label,
+              first_seen_at, last_seen_at, updated_at_epoch) VALUES(?1,'pi',?2,'file',?2,'now','now',?3)",
+            params![environment, id, now],
+        ).unwrap();
+        replace_in(
+            &connection,
+            &SessionKey::new(environment, "pi", id),
+            &FolderSessionEvidence {
+                source_version: "synthetic".into(),
+                activity_epoch,
+                directories,
+                complete: true,
+            },
+        )
+        .unwrap();
+    }
+    let paths = [parent.clone(), app.clone()];
+    let first = store
+        .folder_session_counts(&paths, now, None)
+        .unwrap()
+        .unwrap();
+    let parent_count = first.counts[&parent];
+    let app_count = first.counts[&app];
+    assert_eq!((parent_count.exact, parent_count.subtree), (2, 3));
+    assert_eq!((app_count.exact, app_count.subtree), (1, 2));
+    assert_eq!(first.expires_at, now + 1);
+    let key = Some((first.revision, first.expires_at));
+    assert!(
+        store
+            .folder_session_counts(&paths, now, key)
+            .unwrap()
+            .is_none()
+    );
+    let after_expiry = store
+        .folder_session_counts(&paths, now + 1, key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_expiry.counts[&parent].subtree, 2);
+
+    store
+        .delete_session(&SessionKey::new("native", "pi", "c"))
+        .unwrap();
+    let after_delete = store
+        .folder_session_counts(
+            &paths,
+            now + 1,
+            Some((after_expiry.revision, after_expiry.expires_at)),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_delete.counts[&parent].subtree, 1);
+    store.clear_local_session_data().unwrap();
+    let cleared = store
+        .folder_session_counts(
+            &paths,
+            now + 1,
+            Some((after_delete.revision, after_delete.expires_at)),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(cleared.counts[&parent].subtree, 0);
+}

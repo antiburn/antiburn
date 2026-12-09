@@ -40,6 +40,7 @@ pub(crate) mod memories;
 pub(crate) mod native_tool_results;
 pub use native_tool_results::{ToolResultBatch, ToolResultPublishOptions};
 pub(crate) mod burn_checks;
+pub(crate) mod folder_session_evidence;
 mod leftover_rows;
 mod maintenance;
 pub mod model;
@@ -1583,7 +1584,7 @@ impl Store {
         evidence_agents: &[&str],
     ) -> Result<SessionUpsertResult> {
         let mut connection = self.lock();
-        upsert_sessions_locked(&mut connection, records, evidence_agents, false)
+        upsert_sessions_locked(&mut connection, records, evidence_agents, false, None)
     }
 
     /// Sessions whose activity falls at or after `since_epoch`, newest first.
