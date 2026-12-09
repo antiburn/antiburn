@@ -83,7 +83,6 @@ impl RequestFence for AccountRequestFence {
                 service: service.clone(),
                 account_id: account_id.clone(),
                 capture_id: capture_id.clone(),
-                stage: super::status::UploadStage::Uploading,
             },
         )))
     }
@@ -91,24 +90,6 @@ impl RequestFence for AccountRequestFence {
 
 #[async_trait::async_trait]
 impl Authority for DesktopAuthority {
-    fn preparing(&self, delivery: &Delivery) -> Option<Box<dyn Send>> {
-        let generation = self
-            .0
-            .state::<Controller>()
-            .account_generation
-            .load(Ordering::Acquire);
-        Some(Box::new(super::status::UploadActivity::start(
-            &self.0,
-            super::status::ActiveUpload {
-                generation,
-                service: delivery.service.clone(),
-                account_id: delivery.identity.account_id.clone(),
-                capture_id: delivery.identity.capture_id.clone(),
-                stage: super::status::UploadStage::Preparing,
-            },
-        )))
-    }
-
     fn check_source(&self, delivery: &Delivery) -> Result<(), TransportError> {
         if !upload_allowed(&self.0, delivery)? || current_source(&self.0, delivery)?.is_none() {
             return Err(TransportError::Unauthorized);

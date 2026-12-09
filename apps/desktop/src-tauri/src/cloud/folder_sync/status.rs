@@ -278,16 +278,14 @@ pub(crate) struct UploadStatus {
     coverage_pending: bool,
     coverage_gaps: BTreeSet<CoverageGap>,
     discovering: bool,
-    preparing_sessions: usize,
-    uploading_sessions: usize,
+    uploading: usize,
     last_checked_at: Option<i64>,
     check: Option<Check>,
     sessions_left: usize,
     uploads_left: usize,
     awaiting_confirmation: u64,
-    retrying: u64,
-    bytes_left: Option<u64>,
-    minimum_bytes_left: Option<u64>,
+    measured_bytes_left: Option<u64>,
+    bytes_complete: bool,
     onboarding_complete: bool,
 }
 
@@ -331,7 +329,7 @@ pub(crate) async fn cloud_folder_sync_status(
                 issuer: owner.issuer.clone(),
                 resource: owner.resource.clone(),
             };
-            let active: Vec<_> = host
+            let active = host
                 .uploads
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
@@ -341,13 +339,12 @@ pub(crate) async fn cloud_folder_sync_status(
                         && upload.service == service
                         && upload.account_id == owner.account_id
                 })
-                .map(|upload| (upload.capture_id.clone(), upload.stage))
+                .map(|upload| upload.capture_id.clone())
                 .collect();
             let policy = PolicyStore::load(tx, owner)?;
             let progress = progress_with_access(tx, owner, &policy, editor_access.as_ref())?;
             let transfers = Queue::upload_progress_in(tx, &service, &owner.account_id)?;
-            let (preparing_sessions, uploading_sessions) =
-                active_session_counts(tx, owner, active)?;
+            let uploading = active_upload_count(tx, owner, active)?;
             let worker_ready = host.ready.load(Ordering::Acquire);
             let paused = Queue::paused_in(tx, owner)?;
             let routing = progress.routing_pending
@@ -365,12 +362,10 @@ pub(crate) async fn cloud_folder_sync_status(
                 && !scanning
                 && last_scan.is_some_and(|scan| scan.succeeded)
                 && progress.coverage.is_complete();
-            let (bytes_left, minimum_bytes_left) = match progress.bytes_left {
-                BytesLeft::Exact(bytes) if coverage_complete => (Some(bytes), None),
-                BytesLeft::Exact(bytes) | BytesLeft::Measured(bytes) if bytes > 0 => {
-                    (None, Some(bytes))
-                }
-                _ => (None, None),
+            let (measured_bytes_left, bytes_complete) = match progress.bytes_left {
+                BytesLeft::Exact(bytes) => (Some(bytes), coverage_complete && !discovering),
+                BytesLeft::Measured(bytes) => (Some(bytes), false),
+                BytesLeft::Unknown => (None, false),
             };
             Ok::<_, anyhow::Error>(UploadStatus {
                 sequence,
@@ -383,16 +378,14 @@ pub(crate) async fn cloud_folder_sync_status(
                 coverage_pending: progress.coverage.discovering,
                 coverage_gaps: progress.coverage.gaps,
                 discovering,
-                preparing_sessions,
-                uploading_sessions,
+                uploading,
                 last_checked_at: last_scan.map(|scan| scan.finished_at),
                 check,
                 sessions_left: progress.sessions_left,
                 uploads_left: progress.uploads_left,
                 awaiting_confirmation: transfers.awaiting_confirmation,
-                retrying: transfers.retrying,
-                bytes_left,
-                minimum_bytes_left,
+                measured_bytes_left,
+                bytes_complete,
                 onboarding_complete: account.grant.draft_screen(tx)? == super::Screen::Complete,
             })
         })
@@ -472,56 +465,42 @@ pub(crate) async fn cloud_folder_sync_now(
     Ok(id)
 }
 
-/// The worker reports preparation and body sending as separate actions.
-#[derive(Clone, Copy)]
-pub(super) enum UploadStage {
-    Preparing,
-    Uploading,
-}
-
-/// Count each source once per stage. Ignore activity for deliveries no longer owed.
-/// Uploading activity starts only when the transport starts a part body.
-fn active_session_counts(
+/// Count distinct owed deliveries whose transport has started sending a part body.
+fn active_upload_count(
     tx: &Transaction<'_>,
     owner: &PolicyOwner,
-    active: Vec<(String, UploadStage)>,
-) -> rusqlite::Result<(usize, usize)> {
+    active: BTreeSet<String>,
+) -> rusqlite::Result<usize> {
     if active.is_empty() {
-        return Ok((0, 0));
+        return Ok(0);
     }
-    let mut source = tx.prepare_cached(
-        "SELECT source_id FROM sync_deliveries
-         WHERE capture_id = ?1 AND issuer = ?2 AND resource = ?3 AND account_id = ?4
-           AND state IN ('selected', 'frozen')",
+    let mut owed = tx.prepare_cached(
+        "SELECT EXISTS (
+            SELECT 1 FROM sync_deliveries
+            WHERE capture_id = ?1 AND issuer = ?2 AND resource = ?3 AND account_id = ?4
+              AND state = 'frozen'
+        )",
     )?;
-    let mut preparing = BTreeSet::<String>::new();
-    let mut uploading = BTreeSet::<String>::new();
-    for (capture_id, stage) in active {
-        let source_id = source
-            .query_row(
-                params![capture_id, owner.issuer, owner.resource, owner.account_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(source_id) = source_id {
-            match stage {
-                UploadStage::Preparing => preparing.insert(source_id),
-                UploadStage::Uploading => uploading.insert(source_id),
-            };
-        }
+    let mut count = 0;
+    for capture_id in active {
+        let is_owed = owed.query_row(
+            params![capture_id, owner.issuer, owner.resource, owner.account_id],
+            |row| row.get::<_, bool>(0),
+        )?;
+        count += usize::from(is_owed);
     }
-    Ok((preparing.len(), uploading.len()))
+    Ok(count)
 }
 
+/// Identify one active PUT in the current account generation.
 pub(super) struct ActiveUpload {
     pub generation: u64,
     pub service: Service,
     pub account_id: String,
     pub capture_id: String,
-    pub stage: UploadStage,
 }
 
-/// Hold activity only while the worker prepares a capture or sends a PUT body.
+/// Hold activity from the start of a part body until its PUT finishes.
 pub(super) struct UploadActivity {
     app: AppHandle,
     key: u64,

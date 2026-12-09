@@ -760,7 +760,6 @@ async fn snapshot(
         state.catalog.merge_suggestions(&suggestions);
         suggestions.status
     };
-    let catalog_pending = status == CatalogStatus::More;
     if revision_changed {
         let checks = state.catalog.saved_checks();
         if !checks.is_empty() {
@@ -776,7 +775,7 @@ async fn snapshot(
     let mut checked = state.catalog.clone();
     let suggestion_ids = checked.suggestion_ids();
     drop(state);
-    let rows = checked.rows(app, status, inspected).await;
+    let (rows, grouping) = checked.rows(app, inspected.is_some()).await;
     {
         let mut state = host.catalog.lock().await;
         if state.matches(account) && state.counts_sequence < sequence {
@@ -810,7 +809,7 @@ async fn snapshot(
     Ok(Snapshot {
         sequence,
         revision: account.review_revision(saved.revision)?,
-        catalog_pending,
+        catalog_pending: status == CatalogStatus::More || grouping,
         inputs: Inputs {
             folders: rows,
             suggestion_ids,

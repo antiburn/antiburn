@@ -59,7 +59,7 @@ impl Fixture {
     }
 
     fn display(&self, folders: &[&Path]) -> BTreeMap<FolderId, CheckoutDisplay> {
-        super::display(
+        let scan = super::display(
             &self.policy,
             folders
                 .iter()
@@ -73,7 +73,9 @@ impl Fixture {
                 })
                 .collect(),
             Instant::now() + CHECK_TIME,
-        )
+        );
+        assert_eq!(scan.checked, folders.len());
+        scan.rows
     }
 }
 
@@ -337,6 +339,14 @@ fn copied_and_symlinked_metadata_cannot_supply_grouping_evidence() {
 #[test]
 fn unfinished_and_malformed_worktree_checks_are_not_zero() {
     let fixture = Fixture::new();
+    let candidate = CheckoutCandidate {
+        editor_id: fixture.main.id.clone(),
+        directory_id: fixture.main.id.clone(),
+        path: fixture.main.path.clone(),
+    };
+    let scan = super::display(&fixture.policy, vec![candidate], Instant::now());
+    assert_eq!(scan.checked, 0);
+    assert!(scan.rows.is_empty());
     assert_eq!(
         check(
             &fixture.policy,

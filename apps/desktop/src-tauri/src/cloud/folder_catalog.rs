@@ -366,9 +366,12 @@ impl FolderCatalog {
 pub(super) async fn checkout_display(
     home: Option<PathBuf>,
     candidates: Vec<CheckoutCandidate>,
-) -> Option<BTreeMap<FolderId, CheckoutDisplay>> {
+) -> Option<worktrees::CheckoutScan> {
     if candidates.is_empty() {
-        return Some(BTreeMap::new());
+        return Some(worktrees::CheckoutScan {
+            rows: BTreeMap::new(),
+            checked: 0,
+        });
     }
     let deadline = Instant::now() + worktrees::CHECK_TIME;
     let Ok(permit) = timeout_at(deadline, FILESYSTEM_SLOTS.acquire()).await else {
@@ -380,7 +383,6 @@ pub(super) async fn checkout_display(
         let access = access::AccessPolicy::new(home, HashSet::new());
         worktrees::display(&access, candidates, deadline.into_std())
     });
-    // A worker that reaches its deadline can still return the groups it proved.
     timeout_at(deadline + PAGE_TIME, task).await.ok()?.ok()
 }
 

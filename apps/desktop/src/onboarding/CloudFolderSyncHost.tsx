@@ -319,6 +319,7 @@ export function CloudFolderSyncHost({
     const revision = uploadStatus.savedRevision
     try {
       await port.setPaused(binding, revision, paused)
+      statusReader.applyPause(revision, paused)
     } catch {
       setPauseErrorRevision(revision)
     } finally {
@@ -357,20 +358,19 @@ export function CloudFolderSyncHost({
   const uploadActionEnabled =
     uploadStatus?.hasApprovals && uploadStatus.workerReady && uploadStatus.deviceAccess
   const message =
-    !uploadStatus || upload.failed
+    !uploadStatus || (upload.failed && !upload.recovering)
       ? {
-          phase: upload.failed ? "Retrying soon." : "Checking upload status…",
+          phase: uploadStatus?.paused
+            ? "Uploads paused."
+            : upload.failed
+              ? "Retrying soon."
+              : "Checking upload status…",
         }
-      : needsDeviceAccess && !uploadStatus.paused
+      : needsDeviceAccess && !uploadStatus.hasApprovals && !uploadStatus.paused
         ? { phase: "Update device access to sync." }
         : setupUnavailable
           ? { phase: unavailableMessage[setupUnavailable] }
-          : uploadStatus.hasApprovals &&
-              !uploadStatus.workerReady &&
-              !uploadStatus.paused &&
-              uploadStatus.deviceAccess
-            ? { phase: "Waiting for Cloud sync" }
-            : cloudUploadMessage(uploadStatus, requestAwaitingRead)
+          : cloudUploadMessage(uploadStatus, requestAwaitingRead, upload.measuredBytesLeft)
   const checkResult =
     uploadStatus &&
     uploadActionEnabled &&
@@ -388,6 +388,7 @@ export function CloudFolderSyncHost({
       <span className="min-w-0 flex-1">
         {message.phase}
         {message.detail && ` · ${message.detail}`}
+        {message.amount && ` (${message.amount})`}
       </span>
       <span className="sr-only" role="status">
         {message.announcement ?? message.phase}

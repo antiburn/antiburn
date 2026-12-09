@@ -607,7 +607,9 @@ export function CloudFolderSyncStep({
   const primaryByWorktree = getFolderSyncWorktreeDuplicates(
     rows,
     confirmation?.needsApprovalIds,
+    { useVisiblePeers: true },
   )
+  const needsApproval = new Set(confirmation?.needsApprovalIds)
   const readyIds = new Set(ready.map(({ folderId }) => folderId))
   const suggestedParents = new Set(suggestions.map(({ id }) => id))
   const representedCheckoutIds = new Set(readyIds)
@@ -616,6 +618,7 @@ export function CloudFolderSyncStep({
       folder.parentId &&
       suggestedParents.has(folder.parentId) &&
       folder.kind === "repository" &&
+      !folder.checkoutPending &&
       folderAccessState(folder) === "ready"
     )
       representedCheckoutIds.add(folder.id)
@@ -901,7 +904,16 @@ export function CloudFolderSyncStep({
     })
   }
   function renderRow(row: FolderSyncRow, depth: number, parent: FolderSyncRow | null) {
-    const children = row.children.filter((child) => !primaryByWorktree.has(child.folder.id))
+    const children = row.children.filter(
+      (child) =>
+        !primaryByWorktree.has(child.folder.id) &&
+        (!child.folder.checkoutPending ||
+          child.assignment === "explicit" ||
+          child.blockedBy ||
+          needsApproval.has(child.folder.id) ||
+          child.children.length > 0 ||
+          child.reviewableChildren.length > 0),
+    )
     const childCount = children.length + row.reviewableChildren.length
     return (
       <li key={row.folder.id}>
@@ -966,7 +978,7 @@ export function CloudFolderSyncStep({
                   disabled={busy || !canChooseWorkspace}
                   onChange={(id) => changeWorkspace(row, parent, id)}
                 />
-                {settings && confirmation?.needsApprovalIds.includes(row.folder.id) && (
+                {settings && needsApproval.has(row.folder.id) && (
                   <button
                     type="button"
                     disabled={

@@ -17,6 +17,8 @@ export type Folder = {
   primaryCheckoutId?: FolderId
   /** Both checkouts report the same unambiguous fetch origin. The worker verifies it again. */
   sameOriginAsPrimary?: boolean
+  /** The host has not resolved grouping for this checkout. Keep explicit choices available. */
+  checkoutPending?: boolean
   organizationLabel?: string
   counts?: { sessions?: number; clones?: number; worktrees?: number }
   sessionCount?: {
@@ -242,7 +244,8 @@ function includedChildren(index: Index, draft: FolderSyncDraft, folderId: Folder
   })
 }
 
-function reviewedPrimary(
+/** Keep an unreviewed clone out of the display when its origin is already represented. */
+function hasReviewedCheckout(
   index: Index,
   draft: FolderSyncDraft,
   folder: Folder,
@@ -251,12 +254,25 @@ function reviewedPrimary(
   if (!folder.primaryCheckoutId || !folder.sameOriginAsPrimary || index.children.has(folder.id))
     return false
   const primaryId = folder.primaryCheckoutId
-  const primary = membership(index, draft, primaryId)
-  return (
-    primary.covered &&
-    !primary.blockedBy &&
-    effective(index, draft, primaryId)?.workspaceId === workspaceId
-  )
+  const representsOrigin = (id: FolderId) => {
+    const member = membership(index, draft, id)
+    return (
+      member.covered &&
+      !member.blockedBy &&
+      effective(index, draft, id)?.workspaceId === workspaceId
+    )
+  }
+  if (representsOrigin(primaryId)) return true
+  for (const peer of index.byId.values()) {
+    if (
+      peer.id !== folder.id &&
+      peer.primaryCheckoutId === primaryId &&
+      peer.sameOriginAsPrimary &&
+      representsOrigin(peer.id)
+    )
+      return true
+  }
+  return false
 }
 
 /** Derive the list tree. Access hides a blocked branch's children. */
@@ -295,9 +311,10 @@ export function getFolderSyncRows(
             return (
               child.kind === "repository" &&
               folderAccessState(child) === "ready" &&
+              !child.checkoutPending &&
               !state.covered &&
               !state.excludedBy &&
-              !reviewedPrimary(index, draft, child, workspaceId)
+              !hasReviewedCheckout(index, draft, child, workspaceId)
             )
           }),
     }
@@ -315,6 +332,14 @@ export function getFolderSyncSuggestions(
   const index = indexFolders(inputs)
   return inputs.suggestionIds.flatMap((id) => {
     const folder = index.byId.get(id)
+    const checkouts = index.children
+      .get(id)
+      ?.filter((child) => child.kind === "repository" && folderAccessState(child) === "ready")
+    if (
+      folder?.checkoutPending ||
+      (checkouts?.length && checkouts.every((child) => child.checkoutPending))
+    )
+      return []
     return folder && !membership(index, draft, id).covered ? [folder] : []
   })
 }
@@ -330,16 +355,18 @@ export function getSuggestedCheckouts(
       folder.parentId === parentId &&
       folder.kind === "repository" &&
       folderAccessState(folder) === "ready" &&
+      !folder.checkoutPending &&
       (!folder.sameOriginAsPrimary ||
         !folder.primaryCheckoutId ||
         !representedCheckoutIds.has(folder.primaryCheckoutId)),
   )
 }
 
-/** Hide redundant inherited rows. Keep separately saved choices and review actions visible. */
+/** Hide redundant inherited rows. A visible peer can represent a group for display only. */
 export function getFolderSyncWorktreeDuplicates(
   roots: readonly FolderSyncRow[],
   keepVisibleIds: readonly FolderId[] = [],
+  { useVisiblePeers = false } = {},
 ) {
   const byId = new Map<FolderId, FolderSyncRow>()
   function visit(rows: readonly FolderSyncRow[]) {
@@ -351,15 +378,27 @@ export function getFolderSyncWorktreeDuplicates(
   visit(roots)
   const primaryByWorktree = new Map<FolderId, FolderId>()
   const keepVisible = new Set(keepVisibleIds)
+  const peersByPrimary = new Map<FolderId, FolderSyncRow[]>()
+  if (useVisiblePeers) {
+    for (const row of byId.values()) {
+      const { primaryCheckoutId, sameOriginAsPrimary } = row.folder
+      if (
+        !primaryCheckoutId ||
+        !sameOriginAsPrimary ||
+        row.blockedBy ||
+        row.folder.checkoutPending
+      )
+        continue
+      const peers = peersByPrimary.get(primaryCheckoutId)
+      if (peers) peers.push(row)
+      else peersByPrimary.set(primaryCheckoutId, [row])
+    }
+  }
   for (const [id, row] of byId) {
     const primaryId = row.folder.primaryCheckoutId
-    const primary = primaryId === undefined ? undefined : byId.get(primaryId)
     if (
-      !primary ||
+      !primaryId ||
       !row.folder.sameOriginAsPrimary ||
-      primary.folder.primaryCheckoutId !== undefined ||
-      primary.blockedBy ||
-      primary.workspaceId !== row.workspaceId ||
       row.assignment !== "inherited" ||
       row.blockedBy ||
       row.children.length ||
@@ -367,7 +406,17 @@ export function getFolderSyncWorktreeDuplicates(
       keepVisible.has(id)
     )
       continue
-    primaryByWorktree.set(id, primary.folder.id)
+    const primary = byId.get(primaryId)
+    const representative =
+      primary &&
+      !primary.folder.primaryCheckoutId &&
+      !primary.folder.checkoutPending &&
+      !primary.blockedBy &&
+      primary.workspaceId === row.workspaceId
+        ? primary
+        : peersByPrimary.get(primaryId)?.find((peer) => peer.workspaceId === row.workspaceId)
+    if (representative && representative.folder.id !== id)
+      primaryByWorktree.set(id, representative.folder.id)
   }
   return primaryByWorktree
 }
@@ -429,7 +478,9 @@ function reviewBranch(
   function visit(id: FolderId) {
     if (draft.excludedIds.includes(id)) return
     reviewed.add(id)
-    for (const child of index.children.get(id) ?? []) visit(child.id)
+    for (const child of index.children.get(id) ?? []) {
+      if (!child.checkoutPending || reviewed.has(child.id)) visit(child.id)
+    }
   }
   visit(folderId)
   return { ...draft, reviewedIds: [...reviewed] }

@@ -417,6 +417,8 @@ exactly matches the fetch repository name, then the oldest checkout when that
 age is known. The linked worktree count adds verified registrations once per
 Git common directory. A clone itself does not add to the count. A standalone
 choice or a checkout with a separate saved workspace keeps its own row.
+Onboarding and Settings keep displayed groups in place while Desktop checks
+new checkout suggestions.
 
 Approving the primary checkout adds its verified fetch `origin` to the
 approved repositories for that workspace. A hidden worktree needs no separate
@@ -560,7 +562,7 @@ Folder row counts do not contribute to these measurements.
 | --- | --- |
 | **Sessions left** | Distinct source sessions with at least one owed delivery. A child with its own source identity counts separately. |
 | **Uploads left** | Owed deliveries by source version and workspace. One session can owe two uploads to two workspaces. A retry of the same capture does not add another upload. |
-| **Preparing** and **Uploading** | Distinct sessions in each active stage. A session can appear in both stages when different versions or destinations advance at the same time. |
+| **Uploading** | Owed deliveries whose upload body has started sending. |
 | **Bytes left** | Required compressed bytes minus current, confirmed part bytes. An exact total requires a current plan for every owed delivery and complete discovery. Reused bytes and expired receipts do not count as confirmed transfer. |
 
 During discovery, a known upload count is a lower bound. Access, source, or
@@ -569,11 +571,14 @@ activity gaps cannot produce an exact total or **Up to date**. Settings shows
 current grant and saved folder choices, and the queue owes no deliveries.
 Desktop defers sessions it cannot check and continues automatic checks. A
 failed delivery backs off while other ready deliveries can proceed. Settings
-shows a deferred state when no uploads are ready and discovery has gaps.
+shows the number of uploads still owed during this work. Routine preparation
+and scheduled retries do not replace the count.
 **Sync now** reports the result of that check, separate from later queue
-progress. Settings shows a positive lower bound for bytes when it can measure
-only part of the work. A delivery can have zero bytes left while Cloud still
-verifies it.
+progress. The remaining data follows the upload count, for example
+`(at least 8 MB remaining)` when Desktop can measure only part of the work.
+Desktop waits briefly before showing a new byte count to avoid flashing
+short-lived measurements.
+A delivery can have zero bytes left while Cloud still verifies it.
 Accepted, canceled, excluded, and revoked deliveries are out of the owed
 counts, even if the worker keeps an old request to reconcile it. **Uploading**
 requires a part request that has started sending its body. Cloud confirmation

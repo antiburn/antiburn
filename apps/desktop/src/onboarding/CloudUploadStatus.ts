@@ -5,17 +5,33 @@ import type {
   CloudSyncCoverageGap,
 } from "../lib/cloudFolderSync"
 
+const byteAppearDelay = 500
+const readRecoveryDelay = 6_000
+
+type UploadSnapshot = {
+  status?: CloudFolderSyncStatus
+  failed: boolean
+  recovering?: boolean
+  measuredBytesLeft: number | null
+}
+
 /** Read only upload status while Settings is active. Poll slowly to recover missed events. */
 export class CloudUploadStatusReader {
-  private value: { status?: CloudFolderSyncStatus; failed: boolean } = { failed: false }
+  private value: UploadSnapshot = { failed: false, measuredBytesLeft: null }
   private listener: (() => void) | undefined
   private generation = 0
   private request: Promise<void> | undefined
   private refreshAgain = false
-  private readonly port: CloudFolderSyncPort
+  private byteTimer: ReturnType<typeof setTimeout> | undefined
+  private readRecoveryTimer: ReturnType<typeof setTimeout> | undefined
+  private lastReadAt: number | undefined
+  private readonly port: Pick<CloudFolderSyncPort, "readStatus" | "watchStatus">
   private readonly binding: CloudFolderSyncBinding
 
-  constructor(port: CloudFolderSyncPort, binding: CloudFolderSyncBinding) {
+  constructor(
+    port: Pick<CloudFolderSyncPort, "readStatus" | "watchStatus">,
+    binding: CloudFolderSyncBinding,
+  ) {
     this.port = port
     this.binding = binding
   }
@@ -29,30 +45,47 @@ export class CloudUploadStatusReader {
       return
     }
     const generation = this.generation
-    this.request = this.port
+    const isCurrent = () => generation === this.generation && request === this.request
+    const request: Promise<void> = this.port
       .readStatus(this.binding)
       .then((status) => {
-        if (
-          generation === this.generation &&
-          status.sequence >= (this.value.status?.sequence ?? -1)
-        ) {
-          this.value = { status, failed: false }
-          this.listener?.()
+        if (isCurrent() && status.sequence >= (this.value.status?.sequence ?? -1)) {
+          this.accept(status)
         }
       })
       .catch(() => {
-        if (generation !== this.generation) return
-        this.value = { ...this.value, failed: true }
-        this.listener?.()
+        if (isCurrent()) this.fail()
       })
       .finally(() => {
-        if (generation !== this.generation) return
+        if (!isCurrent()) return
         this.request = undefined
         if (this.refreshAgain) {
           this.refreshAgain = false
           this.refresh()
         }
       })
+    this.request = request
+  }
+
+  /** A saved pause decision takes precedence over reads already in flight. */
+  applyPause(revision: number, paused: boolean) {
+    const { status } = this.value
+    if (!this.listener || status?.savedRevision !== revision) return
+    this.request = undefined
+    this.refreshAgain = false
+    this.clearByteTimer()
+    this.value = {
+      ...this.value,
+      status: {
+        ...status,
+        paused,
+        uploading: 0,
+        measuredBytesLeft: null,
+        coverageComplete: paused && status.coverageComplete,
+      },
+      measuredBytesLeft: null,
+    }
+    this.listener()
   }
 
   subscribe = (listener: () => void) => {
@@ -86,33 +119,97 @@ export class CloudUploadStatusReader {
       this.listener = undefined
       this.request = undefined
       this.refreshAgain = false
+      this.clearByteTimer()
+      this.clearReadRecoveryTimer()
+      this.lastReadAt = undefined
+      this.value = { ...this.value, recovering: false, measuredBytesLeft: null }
       clearInterval(fallback)
       clearTimeout(timer)
       window.removeEventListener("focus", this.refresh)
       stop?.()
     }
   }
+
+  private accept(status: CloudFolderSyncStatus) {
+    this.clearReadRecoveryTimer()
+    this.lastReadAt = performance.now()
+    if (this.value.status?.savedRevision !== status.savedRevision) this.clearByteTimer()
+    const showingProgress =
+      status.hasApprovals &&
+      status.workerReady &&
+      status.deviceAccess &&
+      !status.paused &&
+      status.uploadsLeft > 0
+    let measuredBytesLeft = showingProgress ? status.measuredBytesLeft : null
+    if (measuredBytesLeft && !this.value.measuredBytesLeft) {
+      // Skip measurements that disappear between closely spaced status reads.
+      measuredBytesLeft = null
+      this.byteTimer ??= setTimeout(() => {
+        this.clearByteTimer()
+        const { status, failed } = this.value
+        if (!status || failed) return
+        this.value = { ...this.value, measuredBytesLeft: status.measuredBytesLeft }
+        this.listener?.()
+      }, byteAppearDelay)
+    } else {
+      this.clearByteTimer()
+    }
+    this.value = { status, failed: false, measuredBytesLeft }
+    this.listener?.()
+  }
+
+  private fail() {
+    // Keep a recent snapshot while reads recover. Failed reads cannot make it newer.
+    const { status } = this.value
+    const remaining = (this.lastReadAt ?? -Infinity) + readRecoveryDelay - performance.now()
+    const recovering = !!status && status.uploadsLeft > 0 && remaining > 0
+    this.value = { ...this.value, failed: true, recovering }
+    if (recovering) {
+      this.readRecoveryTimer ??= setTimeout(() => this.endRecovery(), remaining)
+      this.listener?.()
+    } else {
+      this.endRecovery()
+    }
+  }
+
+  private endRecovery() {
+    this.clearReadRecoveryTimer()
+    this.clearByteTimer()
+    this.value = { ...this.value, recovering: false, measuredBytesLeft: null }
+    this.listener?.()
+  }
+
+  private clearReadRecoveryTimer() {
+    clearTimeout(this.readRecoveryTimer)
+    this.readRecoveryTimer = undefined
+  }
+
+  private clearByteTimer() {
+    clearTimeout(this.byteTimer)
+    this.byteTimer = undefined
+  }
 }
 
 const numbers = new Intl.NumberFormat()
-const units = ["byte", "kilobyte", "megabyte", "gigabyte", "terabyte"] as const
+const byteNumbers = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 })
+const units = ["B", "kB", "MB", "GB", "TB"]
 
-function byteCount(bytes: number, lowerBound = false) {
+function byteCount(bytes: number) {
   const unit = Math.min(units.length - 1, Math.floor(Math.log10(bytes) / 3))
   const scaled = bytes / 1000 ** unit
-  return new Intl.NumberFormat(undefined, {
-    style: "unit",
-    unit: units[unit],
-    unitDisplay: "short",
-    maximumFractionDigits: 1,
-  }).format(lowerBound ? Math.floor(scaled * 10) / 10 : scaled)
+  return `${byteNumbers.format(Math.floor(scaled * 10) / 10)} ${units[unit]}`
 }
 
 function uploads(count: number) {
   return `${numbers.format(count)} ${count === 1 ? "upload" : "uploads"}`
 }
 
-type UploadMessage = { phase: string; detail?: string | undefined; announcement?: string }
+type UploadMessage = {
+  phase: string
+  detail?: string | undefined
+  amount?: string | undefined
+  announcement?: string
+}
 
 function coverageBlocker(gaps: readonly CloudSyncCoverageGap[]) {
   if (gaps.includes("WorkspaceAccess")) return "Some workspaces need access."
@@ -149,67 +246,52 @@ export function cloudSyncCheckMessage(status: CloudFolderSyncStatus, requestId: 
     : "No uploads left after the check."
 }
 
-/** Report current activity and show exact totals only after a complete check. */
+/** Keep known uploads visible during activity. Only complete coverage gives a total. */
 export function cloudUploadMessage(
   status: CloudFolderSyncStatus,
   requested: boolean,
+  measuredBytesLeft = status.measuredBytesLeft,
 ): UploadMessage {
-  const {
-    check,
-    uploadsLeft,
-    bytesLeft,
-    minimumBytesLeft,
-    lastCheckedAt,
-    preparingSessions,
-    uploadingSessions,
-    awaitingConfirmation,
-  } = status
-  if (!status.hasApprovals) return { phase: "Choose a folder to start syncing." }
-  if (status.paused) return { phase: "Uploads paused." }
-  if (!status.deviceAccess) return { phase: "Update device access to sync." }
-
+  const { check, uploadsLeft, lastCheckedAt, uploading, awaitingConfirmation } = status
   const complete = status.coverageComplete && !status.discovering
-  const blocker = coverageBlocker(status.coverageGaps)
-  const retrying =
-    status.retrying > 0 ? `${uploads(status.retrying)} waiting to retry` : undefined
-  const bytes =
-    complete && bytesLeft !== null && bytesLeft > 0
-      ? `${byteCount(bytesLeft)} left`
-      : minimumBytesLeft !== null && minimumBytesLeft > 0
-        ? `at least ${byteCount(minimumBytesLeft, true)} left`
-        : undefined
-  const detail = [bytes, blocker].filter(Boolean).join(" · ") || undefined
+  const total =
+    uploadsLeft > 0 ? `${complete ? "" : "At least "}${uploads(uploadsLeft)} left` : undefined
+  if (!status.hasApprovals) return { phase: "Choose a folder to start syncing." }
+  if (status.paused) return { phase: "Uploads paused.", detail: total }
+  if (!status.deviceAccess) return { phase: "Update device access to sync.", detail: total }
+  if (!status.workerReady) return { phase: "Waiting for Cloud sync", detail: total }
 
-  if (preparingSessions > 0 || uploadingSessions > 0) {
-    const activity = [
-      preparingSessions > 0 ? `${numbers.format(preparingSessions)} preparing` : undefined,
-      uploadingSessions > 0 ? `${numbers.format(uploadingSessions)} uploading` : undefined,
-      retrying,
-    ].filter(Boolean)
-    return { phase: activity.join(" · "), detail }
-  }
-  if (requested || check?.phase === "requested")
-    return { phase: "Check requested", detail: retrying }
-  if (check?.phase === "running" || status.discovering)
-    return { phase: "Checking for sessions…", detail: retrying }
-  const waiting = [
-    awaitingConfirmation > 0
-      ? `${uploads(awaitingConfirmation)} awaiting Cloud confirmation`
-      : undefined,
-    retrying,
-  ].filter(Boolean)
-  if (waiting.length > 0) return { phase: waiting.join(" · "), detail }
-  if (uploadsLeft > 0)
+  const blocker = coverageBlocker(status.coverageGaps)
+  const checkPhase =
+    requested || check?.phase === "requested"
+      ? "Check requested"
+      : check?.phase === "running"
+        ? "Checking for sessions…"
+        : undefined
+  if (total) {
+    const exactBytes = complete && status.bytesComplete && status.measuredBytesLeft !== null
+    const amount = measuredBytesLeft
+      ? `${exactBytes ? "" : "at least "}${byteCount(measuredBytesLeft)} remaining`
+      : undefined
+    const activity =
+      uploading > 0
+        ? `${numbers.format(uploading)} uploading`
+        : awaitingConfirmation > 0
+          ? `${uploads(awaitingConfirmation)} awaiting Cloud confirmation`
+          : checkPhase
     return {
-      phase: complete
-        ? `${uploads(uploadsLeft)} left`
-        : `At least ${uploads(uploadsLeft)} left`,
+      phase: total,
       announcement: blocker ?? "Uploads left",
-      detail,
+      detail: [blocker, activity].filter(Boolean).join(" · ") || undefined,
+      amount,
     }
-  if (complete) return { phase: "Up to date" }
+  }
   if (blocker) return { phase: blocker }
-  if (status.coverageGaps.length > 0) return { phase: "Retrying soon." }
+  if (checkPhase) return { phase: checkPhase }
+  if (status.discovering) return { phase: "Checking for sessions…" }
+  if (complete) return { phase: "Up to date" }
+  const deferred = deferredCoverage(status.coverageGaps, false)
+  if (deferred) return { phase: deferred }
   return {
     phase:
       status.coveragePending && lastCheckedAt !== null

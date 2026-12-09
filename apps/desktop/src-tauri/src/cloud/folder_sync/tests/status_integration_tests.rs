@@ -1,11 +1,11 @@
-use super::{UploadStage, active_session_counts};
+use super::active_upload_count;
 use antiburn_cloud_sync::{
     policy::PolicyOwner,
     queue::{Queue, Service},
 };
 
 #[tokio::test]
-async fn counts_active_sources_per_stage_and_retries_per_delivery() {
+async fn counts_active_uploads_by_delivery_and_keeps_scheduled_work_in_the_total() {
     let directory = tempfile::tempdir().unwrap();
     let queue = Queue::open(directory.path().join("queue.sqlite3"))
         .await
@@ -38,16 +38,17 @@ async fn counts_active_sources_per_stage_and_retries_per_delivery() {
                      'source-4', 'old', 1, X'7B7D', 'cancelled', 0, 0);",
             )?;
             let active = [
-                ("prepare", UploadStage::Preparing),
-                ("send-personal", UploadStage::Uploading),
-                ("send-personal", UploadStage::Uploading),
-                ("send-team", UploadStage::Uploading),
-                ("send-other", UploadStage::Uploading),
-                ("cancelled", UploadStage::Uploading),
+                "prepare",
+                "send-personal",
+                "send-personal",
+                "send-team",
+                "send-other",
+                "cancelled",
             ]
-            .map(|(id, stage)| (id.to_owned(), stage))
-            .to_vec();
-            assert_eq!(active_session_counts(tx, &owner, active)?, (1, 2));
+            .map(str::to_owned)
+            .into_iter()
+            .collect();
+            assert_eq!(active_upload_count(tx, &owner, active)?, 3);
 
             let service = Service {
                 issuer: owner.issuer,
@@ -56,6 +57,9 @@ async fn counts_active_sources_per_stage_and_retries_per_delivery() {
             let progress = Queue::upload_progress_in(tx, &service, &owner.account_id)?;
             assert_eq!(progress.retrying, 2);
             assert_eq!(progress.awaiting_confirmation, 0);
+            let total = Queue::outstanding_in(tx, &service, &owner.account_id)?;
+            assert_eq!(total.uploads, 6);
+            assert_eq!(total.sessions, 3);
             Ok::<_, anyhow::Error>(())
         })
         .await

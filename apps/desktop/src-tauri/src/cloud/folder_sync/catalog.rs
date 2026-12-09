@@ -37,6 +37,7 @@ pub(super) struct Suggestions {
     order: Vec<String>,
     parents: Vec<String>,
     rows: Rows,
+    settled: BTreeSet<String>,
     seen: BTreeSet<String>,
     seen_parents: BTreeSet<String>,
     pending: Vec<Folder>,
@@ -51,6 +52,7 @@ impl Default for Suggestions {
             order: Vec::new(),
             parents: Vec::new(),
             rows: Rows::new(),
+            settled: BTreeSet::new(),
             seen: BTreeSet::new(),
             seen_parents: BTreeSet::new(),
             pending: Vec::new(),
@@ -110,6 +112,15 @@ impl Suggestions {
         }
         if !page.checked_parents.is_empty() {
             let checked: BTreeSet<_> = page.checked_parents.into_iter().collect();
+            for (id, row) in &self.rows {
+                if row
+                    .path
+                    .parent()
+                    .is_some_and(|parent| checked.contains(parent))
+                {
+                    changed |= self.settled.insert(id.clone());
+                }
+            }
             let count = self.parents.len() + self.rows.len();
             self.parents.retain(|id| {
                 self.seen_parents.contains(id) || !checked.contains(&self.rows[id].path)
@@ -146,12 +157,14 @@ impl Suggestions {
             }
         }
         if self.status != CatalogStatus::More {
+            self.settled.extend(self.rows.keys().cloned());
             self.seen.clear();
             self.seen_parents.clear();
             self.pending.clear();
             self.pending_parents.clear();
         }
         if changed {
+            self.settled.retain(|id| self.rows.contains_key(id));
             self.revision += 1;
         }
         changed
@@ -179,6 +192,9 @@ pub(super) struct FolderRow {
     /// Both checkout rows have the same verified fetch origin.
     #[serde(skip_serializing_if = "Option::is_none")]
     same_origin_as_primary: Option<bool>,
+    /// Do not offer this checkout for automatic review before grouping finishes.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    checkout_pending: bool,
     name: String,
     display_path: String,
     kind: &'static str,
@@ -211,13 +227,94 @@ enum Count {
     },
 }
 
-/// Share one read across snapshots with the same checkout candidates.
-/// Keep display evidence during a recheck of those candidates.
+/// Share one read across snapshots with the same checkout candidates. Keep the
+/// last resolved candidates and grouping while another read is in progress.
 #[derive(Default)]
 struct CheckoutCache {
-    rows: Option<Arc<CheckoutRows>>,
+    snapshot: Option<Arc<CheckoutSnapshot>>,
     checked_at: Option<Instant>,
     pending: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct CheckoutSnapshot {
+    candidates: BTreeMap<FolderId, CheckoutCandidate>,
+    rows: CheckoutRows,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckoutRead {
+    CrawlPending,
+    BudgetReached,
+    Complete,
+}
+
+impl CheckoutSnapshot {
+    fn new(candidates: Vec<CheckoutCandidate>, rows: CheckoutRows) -> Self {
+        Self {
+            candidates: candidates
+                .into_iter()
+                .map(|candidate| (candidate.editor_id.clone(), candidate))
+                .collect(),
+            rows,
+        }
+    }
+}
+
+impl CheckoutCache {
+    /// An empty result settles the candidates too. A timeout does not replace the last result.
+    fn finish(
+        &mut self,
+        snapshot: Option<CheckoutSnapshot>,
+        read: CheckoutRead,
+        picked: &BTreeSet<String>,
+    ) -> bool {
+        let snapshot = snapshot.map(|checked| {
+            if read == CheckoutRead::Complete {
+                return checked;
+            }
+            let has_origin_groups = self
+                .snapshot
+                .as_ref()
+                .is_some_and(|previous| previous.rows.values().any(|row| row.verified_origin));
+            let allow_origin_groups = read == CheckoutRead::BudgetReached && !has_origin_groups;
+            // A later page can find a better primary for a fetch origin.
+            // A budget stop can publish the first proved groups, but cannot change existing ones.
+            let mut previous = self
+                .snapshot
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(|| CheckoutSnapshot::new(Vec::new(), CheckoutRows::new()));
+            for (id, candidate) in checked.candidates {
+                let row = checked.rows.get(&id);
+                if previous.candidates.get(&id) == Some(&candidate)
+                    || (!allow_origin_groups
+                        && !picked.contains(id.as_str())
+                        && row.is_none_or(|row| row.verified_origin))
+                {
+                    continue;
+                }
+                previous.candidates.insert(id.clone(), candidate);
+                if let Some(row) = row {
+                    previous.rows.insert(id, row.clone());
+                } else {
+                    previous.rows.remove(&id);
+                }
+            }
+            previous
+        });
+        let changed = if let Some(snapshot) =
+            snapshot.filter(|snapshot| self.snapshot.as_deref() != Some(snapshot))
+        {
+            self.snapshot = Some(Arc::new(snapshot));
+            true
+        } else {
+            false
+        };
+        self.checked_at = Some(Instant::now());
+        self.pending = false;
+        changed
+    }
 }
 
 /// One device-local crawl per editor host. A snapshot merges pages by ID.
@@ -228,9 +325,12 @@ pub(super) struct Catalog {
     order: Vec<String>,
     suggestions: Vec<String>,
     suggestions_revision: Option<u64>,
+    crawl_pending: bool,
     automatic: BTreeSet<String>,
+    unsettled: BTreeSet<String>,
     picked: BTreeSet<String>,
     saved: BTreeSet<String>,
+    saved_pending: BTreeSet<String>,
     directory_ids: BTreeMap<String, FolderId>,
     count_paths: Vec<PathBuf>,
     counts: Option<Arc<FolderSessionCounts>>,
@@ -253,6 +353,7 @@ impl Catalog {
             return;
         }
         self.saved = ids;
+        self.saved_pending.retain(|id| self.saved.contains(id));
         for (id, saved) in saved {
             if !self.rows.contains_key(id) {
                 self.order.push(id.clone());
@@ -266,6 +367,9 @@ impl Catalog {
                         has_git_marker: false,
                     },
                 );
+                if self.rows[id].access == FolderAccess::Unavailable {
+                    self.saved_pending.insert(id.clone());
+                }
             }
             if let Some(directory_id) = &saved.directory_id {
                 self.directory_ids
@@ -273,7 +377,7 @@ impl Catalog {
                     .or_insert_with(|| FolderId::from_saved(directory_id));
             }
         }
-        self.checkouts = Arc::default();
+        self.invalidate_checkouts();
         self.refresh_parents();
     }
 
@@ -293,6 +397,7 @@ impl Catalog {
         if !self.saved.contains(id) || self.picked.contains(id) {
             return false;
         }
+        let was_pending = self.saved_pending.remove(id);
         let previous = self.rows[id].access.clone();
         if !self.directory_ids.contains_key(id) && checked.access == FolderAccess::Ready {
             // Legacy choices need explicit review before adopting an identity.
@@ -300,7 +405,7 @@ impl Catalog {
         } else if self.recover_access(id, checked).is_err() {
             return false;
         }
-        self.rows[id].access != previous
+        was_pending || self.rows[id].access != previous
     }
 
     pub(super) fn copy_display_counts(&mut self, checked: Catalog) {
@@ -340,6 +445,9 @@ impl Catalog {
             return;
         }
         let previous_checkouts = self.checkout_candidates();
+        let crawl_pending = suggestions.status == CatalogStatus::More;
+        let crawl_changed = self.crawl_pending != crawl_pending;
+        self.crawl_pending = crawl_pending;
         self.suggestions_revision = Some(suggestions.revision);
         let mut editor_ids = BTreeMap::new();
         for id in &suggestions.order {
@@ -351,6 +459,11 @@ impl Catalog {
             editor_ids.insert(id, editor_id);
         }
         let automatic = editor_ids.values().cloned().collect::<BTreeSet<_>>();
+        self.unsettled = editor_ids
+            .iter()
+            .filter(|(id, _)| !suggestions.settled.contains(id.as_str()))
+            .map(|(_, editor_id)| editor_id.clone())
+            .collect();
         for id in &self.automatic {
             if !automatic.contains(id)
                 && !self.picked.contains(id)
@@ -378,8 +491,8 @@ impl Catalog {
             self.order.retain(|id| self.rows.contains_key(id));
         }
         self.refresh_parents();
-        if previous_checkouts != self.checkout_candidates() {
-            self.checkouts = Arc::default();
+        if crawl_changed || previous_checkouts != self.checkout_candidates() {
+            self.invalidate_checkouts();
         } else if suggestions.status != CatalogStatus::More {
             self.checkouts
                 .lock()
@@ -396,7 +509,7 @@ impl Catalog {
         self.picked.insert(id.clone());
         self.suggestions_revision = None;
         self.add_children(pick.children);
-        self.checkouts = Arc::default();
+        self.invalidate_checkouts();
         self.refresh_parents();
         Ok(id)
     }
@@ -415,11 +528,13 @@ impl Catalog {
     /// its earlier identity. A replacement needs a new explicit choice.
     pub(super) fn recover_access(&mut self, id: &str, checked: Folder) -> Result<(), String> {
         let old = self.rows.get_mut(id).ok_or("The folder list changed.")?;
+        self.saved_pending.remove(id);
         if checked.access != FolderAccess::Ready {
-            if old.access != checked.access {
-                self.checkouts = Arc::default();
-            }
+            let changed = old.access != checked.access;
             old.access = checked.access;
+            if changed {
+                self.invalidate_checkouts();
+            }
             return Ok(());
         }
         if self
@@ -427,8 +542,8 @@ impl Catalog {
             .get(id)
             .is_some_and(|expected| expected != &checked.id)
         {
-            self.checkouts = Arc::default();
             old.access = FolderAccess::Missing;
+            self.invalidate_checkouts();
             return Ok(());
         }
         self.directory_ids.insert(id.into(), checked.id.clone());
@@ -436,7 +551,7 @@ impl Catalog {
         checked.id = old.id.clone();
         checked.parent_id = old.parent_id.clone();
         self.rows.insert(id.into(), checked);
-        self.checkouts = Arc::default();
+        self.invalidate_checkouts();
         self.refresh_parents();
         Ok(())
     }
@@ -447,6 +562,7 @@ impl Catalog {
             self.picked.insert(id.to_owned());
             self.suggestions_revision = None;
             self.add_children(pick.children);
+            self.invalidate_checkouts();
             self.refresh_parents();
         }
         Ok(())
@@ -464,6 +580,7 @@ impl Catalog {
         let editor_id = existing.map_or_else(|| folder.id.clone(), |(_, row)| row.id.clone());
         let id = editor_id.as_str().to_owned();
         if verified {
+            self.saved_pending.remove(&id);
             self.directory_ids.insert(id.clone(), folder.id);
             for (key, row) in &mut self.rows {
                 if key != &id && row.path == folder.path {
@@ -521,9 +638,8 @@ impl Catalog {
     pub(super) async fn rows(
         &mut self,
         app: &AppHandle,
-        _status: CatalogStatus,
-        _inspected: Option<&str>,
-    ) -> Vec<FolderRow> {
+        inspected: bool,
+    ) -> (Vec<FolderRow>, bool) {
         let store = app.state::<Store>().inner().clone();
         let home = app.path().home_dir().ok();
         let mut paths: Vec<_> = self
@@ -545,72 +661,110 @@ impl Catalog {
         let now = super::super::now();
         let session_count =
             tokio::task::spawn_blocking(move || store.folder_session_counts(&paths, now, previous));
-        let (session_count, checkouts) =
-            tokio::join!(session_count, self.checkout_rows(app, home.clone()));
+        let candidates = self.checkout_candidates();
+        let (session_count, ()) = tokio::join!(
+            session_count,
+            self.checkout_rows(app, home.clone(), candidates, inspected)
+        );
         match session_count {
             Ok(Ok(Some(counts))) => self.counts = Some(Arc::new(counts)),
             Ok(Ok(None)) => {}
             _ => self.counts = None,
         }
-        self.display_rows(home.as_deref(), &checkouts)
+        let (checkouts, grouping) = {
+            let cache = self.checkouts.lock().expect("checkout cache lock");
+            (cache.snapshot.clone(), cache.pending)
+        };
+        (
+            self.display_rows(home.as_deref(), checkouts.as_deref()),
+            grouping,
+        )
     }
 
-    /// Reuse checkout evidence for session-count refreshes. A slow fresh read
-    /// can publish a later snapshot without delaying the first rows.
-    async fn checkout_rows(&self, app: &AppHandle, home: Option<PathBuf>) -> Arc<CheckoutRows> {
-        let (previous, task) = {
+    /// A changed candidate set starts a new read. An old worker can only
+    /// update its own snapshots.
+    fn invalidate_checkouts(&mut self) {
+        let snapshot = self
+            .checkouts
+            .lock()
+            .expect("checkout cache lock")
+            .snapshot
+            .clone();
+        self.checkouts = Arc::new(Mutex::new(CheckoutCache {
+            snapshot,
+            ..Default::default()
+        }));
+    }
+
+    /// Reuse the last grouping when the new read is slow. The renderer keeps
+    /// independent choices available while automatic rows wait for evidence.
+    async fn checkout_rows(
+        &self,
+        app: &AppHandle,
+        home: Option<PathBuf>,
+        candidates: Vec<CheckoutCandidate>,
+        inspected: bool,
+    ) {
+        if candidates.is_empty() {
+            return;
+        }
+        let (has_previous, task) = {
             let mut cache = self.checkouts.lock().expect("checkout cache lock");
-            let previous = cache.rows.clone();
+            let has_previous = cache
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| !snapshot.candidates.is_empty());
             let stale = cache
                 .checked_at
                 .is_none_or(|checked| checked.elapsed() >= CHECKOUT_RECHECK_TIME);
             let task = if stale && !cache.pending {
-                let candidates = self.checkout_candidates();
-                if candidates.is_empty() {
-                    return Arc::default();
-                }
                 cache.pending = true;
                 let cache = Arc::downgrade(&self.checkouts);
                 let app = app.clone();
+                let crawl_pending = self.crawl_pending;
+                let picked = self.picked.clone();
                 Some(tokio::spawn(async move {
-                    let rows = checkout_display(home, candidates).await.map(Arc::new);
+                    let scan = checkout_display(home, candidates.clone()).await;
+                    let read = if crawl_pending {
+                        CheckoutRead::CrawlPending
+                    } else if scan
+                        .as_ref()
+                        .is_some_and(|scan| scan.checked == candidates.len())
+                    {
+                        CheckoutRead::Complete
+                    } else {
+                        CheckoutRead::BudgetReached
+                    };
+                    let snapshot = scan.map(|scan| {
+                        CheckoutSnapshot::new(
+                            candidates.into_iter().take(scan.checked).collect(),
+                            scan.rows,
+                        )
+                    });
                     let Some(cache) = cache.upgrade() else {
-                        return rows.unwrap_or_default();
+                        return;
                     };
-                    let (changed, current) = {
-                        let mut cache = cache.lock().expect("checkout cache lock");
-                        let changed = rows.as_ref().is_some_and(|rows| {
-                            cache
-                                .rows
-                                .as_deref()
-                                .map_or(!rows.is_empty(), |previous| previous != rows.as_ref())
-                        });
-                        if let Some(rows) = rows {
-                            cache.rows = Some(rows);
-                        }
-                        cache.checked_at = Some(Instant::now());
-                        cache.pending = false;
-                        (changed, cache.rows.clone().unwrap_or_default())
-                    };
-                    if changed {
+                    let changed = cache
+                        .lock()
+                        .expect("checkout cache lock")
+                        .finish(snapshot, read, &picked);
+                    if changed || read == CheckoutRead::BudgetReached {
                         let _ = app.emit(super::EVENT_CHANGED, ());
                     }
-                    current
                 }))
             } else {
                 None
             };
-            (previous, task)
+            (has_previous, task)
         };
-        if let Some(previous) = previous {
-            return previous;
+        let Some(task) = task else {
+            return;
+        };
+        if inspected {
+            let _ = task.await;
+        } else if !has_previous {
+            let _ = timeout(CHECKOUT_RESPONSE_TIME, task).await;
         }
-        if let Some(task) = task
-            && let Ok(Ok(rows)) = timeout(CHECKOUT_RESPONSE_TIME, task).await
-        {
-            return rows;
-        }
-        Arc::default()
     }
 
     /// Review-only rows outside the current catalog cannot represent a checkout.
@@ -618,13 +772,13 @@ impl Catalog {
         self.order
             .iter()
             .filter(|id| {
-                self.automatic.contains(*id)
+                (self.automatic.contains(*id) && !self.unsettled.contains(*id))
                     || self.picked.contains(*id)
                     || self.saved.contains(*id)
             })
             .filter_map(|id| {
                 let folder = &self.rows[id];
-                if folder.access != FolderAccess::Ready {
+                if folder.access != FolderAccess::Ready || !folder.has_git_marker {
                     return None;
                 }
                 Some(CheckoutCandidate {
@@ -636,14 +790,57 @@ impl Catalog {
             .collect()
     }
 
-    fn display_rows(&self, home: Option<&Path>, checkouts: &CheckoutRows) -> Vec<FolderRow> {
+    fn display_rows(
+        &self,
+        home: Option<&Path>,
+        snapshot: Option<&CheckoutSnapshot>,
+    ) -> Vec<FolderRow> {
+        let candidates: BTreeMap<_, _> = self
+            .checkout_candidates()
+            .into_iter()
+            .map(|candidate| (candidate.editor_id.clone(), candidate))
+            .collect();
+        let matches_snapshot = |id: &FolderId| {
+            candidates.get(id).is_some_and(|candidate| {
+                snapshot.and_then(|snapshot| snapshot.candidates.get(id)) == Some(candidate)
+            })
+        };
+        // Keep one proved member visible if a refresh has removed its primary.
+        let mut surviving_primaries = BTreeMap::new();
+        if let Some(snapshot) = snapshot {
+            for id in &self.order {
+                let id = &self.rows[id].id;
+                if matches_snapshot(id)
+                    && let Some(primary) = snapshot
+                        .rows
+                        .get(id)
+                        .and_then(|checkout| checkout.primary_id.as_ref())
+                    && !matches_snapshot(primary)
+                {
+                    surviving_primaries.entry(primary).or_insert(id);
+                }
+            }
+        }
         self.order
             .iter()
             .filter_map(|id| self.rows.get(id))
             .map(|folder| {
                 let id = folder.id.as_str();
                 let access = folder.access == FolderAccess::Ready;
-                let checkout = checkouts.get(&folder.id);
+                let checkout = snapshot.and_then(|snapshot| snapshot.rows.get(&folder.id));
+                let checkout = checkout.filter(|_| matches_snapshot(&folder.id));
+                let previous_primary = checkout.and_then(|checkout| checkout.primary_id.as_ref());
+                let replacement = previous_primary.and_then(|id| surviving_primaries.get(id));
+                let primary = replacement
+                    .copied()
+                    .or_else(|| previous_primary.filter(|id| matches_snapshot(id)))
+                    .filter(|id| *id != &folder.id);
+                // The foreground picker already verified its immediate checkout children.
+                let checkout_pending = (access
+                    && folder.has_git_marker
+                    && !matches_snapshot(&folder.id)
+                    && !self.picked.contains(id))
+                    || self.saved_pending.contains(id);
                 let session_count = self
                     .counts
                     .as_ref()
@@ -664,12 +861,11 @@ impl Catalog {
                         .parent_id
                         .as_ref()
                         .map(|parent| parent.as_str().into()),
-                    primary_checkout_id: checkout
-                        .and_then(|checkout| checkout.primary_id.as_ref())
-                        .map(|id| id.as_str().into()),
+                    primary_checkout_id: primary.map(|id| id.as_str().into()),
                     same_origin_as_primary: checkout
-                        .filter(|checkout| checkout.same_origin_as_primary)
+                        .filter(|checkout| primary.is_some() && checkout.same_origin_as_primary)
                         .map(|_| true),
+                    checkout_pending,
                     name: path_name(&folder.path),
                     display_path: display_path(&folder.path, home),
                     kind: if folder.has_git_marker || checkout.is_some() {
@@ -687,7 +883,9 @@ impl Catalog {
                         FolderAccess::Unavailable => "unavailable",
                     },
                     counts: Counts {
-                        worktrees: checkout.and_then(|checkout| checkout.count),
+                        worktrees: checkout
+                            .filter(|_| replacement.is_none())
+                            .and_then(|checkout| checkout.count),
                     },
                     session_count,
                 }

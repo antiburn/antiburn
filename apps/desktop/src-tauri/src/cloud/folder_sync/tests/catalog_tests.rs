@@ -24,6 +24,36 @@ fn page(folders: Vec<Folder>, parents: &[&str], status: CatalogStatus) -> Folder
     }
 }
 
+fn checkout(id: &str, name: impl AsRef<Path>) -> Folder {
+    Folder {
+        has_git_marker: true,
+        ..folder(id, name)
+    }
+}
+
+fn grouped(primary: &Folder, other: &Folder) -> CheckoutRows {
+    CheckoutRows::from([
+        (
+            primary.id.clone(),
+            CheckoutDisplay {
+                primary_id: None,
+                same_origin_as_primary: false,
+                verified_origin: true,
+                count: Some(2),
+            },
+        ),
+        (
+            other.id.clone(),
+            CheckoutDisplay {
+                primary_id: Some(primary.id.clone()),
+                same_origin_as_primary: true,
+                verified_origin: true,
+                count: Some(2),
+            },
+        ),
+    ])
+}
+
 #[test]
 fn display_paths_are_home_relative_only_on_macos_and_linux() {
     let home = Path::new(if cfg!(windows) {
@@ -107,12 +137,27 @@ async fn preloaded_and_picked_catalogs_group_a_clone_and_its_worktree_under_the_
     picked
         .remember_pick(inspect_folder_pick(&parent, &roots).await)
         .unwrap();
+    picked.merge_suggestions(&Suggestions::default());
+    assert!(
+        picked
+            .display_rows(Some(&home), None)
+            .iter()
+            .all(|row| !row.checkout_pending)
+    );
 
-    for catalog in [preloaded, picked] {
-        let checkouts = checkout_display(Some(home.clone()), catalog.checkout_candidates())
+    for (catalog, read) in [
+        (preloaded, CheckoutRead::Complete),
+        (picked, CheckoutRead::CrawlPending),
+    ] {
+        let candidates = catalog.checkout_candidates();
+        let scan = checkout_display(Some(home.clone()), candidates.clone())
             .await
             .unwrap();
-        let rows = catalog.display_rows(Some(&home), &checkouts);
+        assert_eq!(scan.checked, candidates.len());
+        let snapshot = CheckoutSnapshot::new(candidates, scan.rows);
+        let mut cache = catalog.checkouts.lock().unwrap();
+        assert!(cache.finish(Some(snapshot), read, &catalog.picked));
+        let rows = catalog.display_rows(Some(&home), cache.snapshot.as_deref());
         let primary_row = rows.iter().find(|row| row.name == "docs").unwrap();
         assert_eq!(primary_row.counts.worktrees, Some(1));
         assert!(
@@ -144,22 +189,26 @@ async fn preloaded_and_picked_catalogs_group_a_clone_and_its_worktree_under_the_
 fn an_unchanged_crawl_keeps_checkout_evidence_during_recheck() {
     let mut suggestions = Suggestions::default();
     let mut catalog = Catalog::default();
-    let repo = folder("repo", "repo");
+    let repo = checkout("repo", "repo");
     let completed = || page(vec![repo.clone()], &["repo"], CatalogStatus::Complete);
     assert!(suggestions.merge(completed()));
     catalog.merge_suggestions(&suggestions);
     let previous = catalog.clone();
-    let evidence = Arc::new(CheckoutRows::from([(
-        repo.id.clone(),
-        CheckoutDisplay {
-            primary_id: None,
-            same_origin_as_primary: false,
-            count: Some(2),
-        },
-    )]));
+    let evidence = Arc::new(CheckoutSnapshot::new(
+        catalog.checkout_candidates(),
+        CheckoutRows::from([(
+            repo.id.clone(),
+            CheckoutDisplay {
+                primary_id: None,
+                same_origin_as_primary: false,
+                verified_origin: true,
+                count: Some(2),
+            },
+        )]),
+    ));
     {
         let mut cache = catalog.checkouts.lock().unwrap();
-        cache.rows = Some(Arc::clone(&evidence));
+        cache.snapshot = Some(Arc::clone(&evidence));
         cache.checked_at = Some(Instant::now());
     }
 
@@ -170,11 +219,11 @@ fn an_unchanged_crawl_keeps_checkout_evidence_during_recheck() {
     assert!(Arc::ptr_eq(&previous.checkouts, &catalog.checkouts));
     {
         let cache = catalog.checkouts.lock().unwrap();
-        assert!(Arc::ptr_eq(cache.rows.as_ref().unwrap(), &evidence));
+        assert!(Arc::ptr_eq(cache.snapshot.as_ref().unwrap(), &evidence));
         assert!(cache.checked_at.is_none());
     }
 
-    let replacement = folder("replacement", "repo");
+    let replacement = checkout("replacement", "repo");
     assert!(suggestions.merge(page(
         vec![replacement],
         &["replacement"],
@@ -182,7 +231,197 @@ fn an_unchanged_crawl_keeps_checkout_evidence_during_recheck() {
     )));
     catalog.merge_suggestions(&suggestions);
     assert!(!Arc::ptr_eq(&previous.checkouts, &catalog.checkouts));
-    assert!(catalog.checkouts.lock().unwrap().rows.is_none());
+    assert!(Arc::ptr_eq(
+        catalog.checkouts.lock().unwrap().snapshot.as_ref().unwrap(),
+        &evidence,
+    ));
+    let rows = catalog.display_rows(None, Some(&evidence));
+    let replacement = rows.iter().find(|row| row.id == "replacement").unwrap();
+    assert!(replacement.checkout_pending);
+    assert!(replacement.counts.worktrees.is_none());
+}
+
+#[test]
+fn only_settled_checkout_groups_replace_the_visible_rows() {
+    let primary = checkout("primary", "dev/repo");
+    let clone = checkout("clone", "dev/clone");
+    let survivor = checkout("survivor", "dev/survivor");
+    let independent = checkout("local", "dev/local");
+    let new_clone = checkout("new-clone", "dev/new-clone");
+    let parent = folder("parent", "dev");
+    let mut suggestions = Suggestions::default();
+    let mut catalog = Catalog::default();
+    suggestions.merge(page(
+        vec![parent.clone(), clone.clone()],
+        &["parent"],
+        CatalogStatus::More,
+    ));
+    catalog.merge_suggestions(&suggestions);
+    assert!(catalog.checkout_candidates().is_empty());
+    let rows = catalog.display_rows(None, None);
+    assert!(
+        rows.iter()
+            .find(|row| row.id == "clone")
+            .unwrap()
+            .checkout_pending
+    );
+
+    suggestions.merge(FolderPage {
+        checked_parents: vec![parent.path.clone()],
+        ..page(
+            vec![primary.clone(), independent.clone(), survivor.clone()],
+            &[],
+            CatalogStatus::More,
+        )
+    });
+    catalog.merge_suggestions(&suggestions);
+    let candidates = catalog.checkout_candidates();
+    let rows = catalog.display_rows(None, None);
+    assert!(
+        rows.iter()
+            .filter(|row| row.kind == "repository")
+            .all(|row| row.checkout_pending)
+    );
+    let mut groups = grouped(&primary, &clone);
+    groups.insert(survivor.id.clone(), groups[&clone.id].clone());
+    groups.insert(
+        independent.id.clone(),
+        CheckoutDisplay {
+            primary_id: None,
+            same_origin_as_primary: false,
+            verified_origin: false,
+            count: Some(0),
+        },
+    );
+    {
+        let mut cache = catalog.checkouts.lock().unwrap();
+        assert!(cache.finish(
+            Some(CheckoutSnapshot::new(candidates, groups.clone())),
+            CheckoutRead::CrawlPending,
+            &catalog.picked,
+        ));
+        let rows = catalog.display_rows(None, cache.snapshot.as_deref());
+        let visible: Vec<_> = rows
+            .iter()
+            .filter(|row| row.kind == "repository" && !row.checkout_pending)
+            .map(|row| row.id.as_str())
+            .collect();
+        assert_eq!(visible, ["local"]);
+    }
+
+    suggestions.merge(page(Vec::new(), &[], CatalogStatus::Complete));
+    catalog.merge_suggestions(&suggestions);
+    assert!(catalog.checkouts.lock().unwrap().finish(
+        Some(CheckoutSnapshot::new(catalog.checkout_candidates(), groups)),
+        CheckoutRead::Complete,
+        &catalog.picked,
+    ));
+
+    let old_read = catalog.clone();
+    suggestions.merge(page(
+        vec![parent, clone, survivor, new_clone],
+        &["parent"],
+        CatalogStatus::More,
+    ));
+    catalog.merge_suggestions(&suggestions);
+    let old_snapshot = old_read.checkouts.lock().unwrap().snapshot.clone().unwrap();
+    let rows = catalog.display_rows(None, Some(&old_snapshot));
+    let clone_row = rows.iter().find(|row| row.id == "clone").unwrap();
+    assert_eq!(clone_row.primary_checkout_id.as_deref(), Some("primary"));
+    assert!(
+        rows.iter()
+            .find(|row| row.id == "new-clone")
+            .unwrap()
+            .checkout_pending
+    );
+
+    let replacement = checkout("replacement", "dev/repo");
+    suggestions.merge(page(vec![replacement], &[], CatalogStatus::Complete));
+    catalog.merge_suggestions(&suggestions);
+    assert!(!Arc::ptr_eq(&old_read.checkouts, &catalog.checkouts));
+    // A late worker can only replace evidence in the catalog it read.
+    assert!(old_read.checkouts.lock().unwrap().finish(
+        Some(CheckoutSnapshot::new(
+            old_read.checkout_candidates(),
+            CheckoutRows::new(),
+        )),
+        CheckoutRead::Complete,
+        &old_read.picked,
+    ));
+    let snapshot = catalog.checkouts.lock().unwrap().snapshot.clone().unwrap();
+    assert!(Arc::ptr_eq(&snapshot, &old_snapshot));
+    let rows = catalog.display_rows(None, Some(&snapshot));
+    let clone_row = rows.iter().find(|row| row.id == "clone").unwrap();
+    assert!(!clone_row.checkout_pending);
+    assert!(clone_row.primary_checkout_id.is_none());
+    assert!(clone_row.counts.worktrees.is_none());
+    let survivor_row = rows.iter().find(|row| row.id == "survivor").unwrap();
+    assert!(!survivor_row.checkout_pending);
+    assert_eq!(survivor_row.primary_checkout_id.as_deref(), Some("clone"));
+    assert_eq!(survivor_row.same_origin_as_primary, Some(true));
+    assert!(survivor_row.counts.worktrees.is_none());
+
+    let mut cache = catalog.checkouts.lock().unwrap();
+    assert!(!cache.finish(None, CheckoutRead::BudgetReached, &catalog.picked));
+    assert!(Arc::ptr_eq(cache.snapshot.as_ref().unwrap(), &old_snapshot));
+    assert!(cache.finish(
+        Some(CheckoutSnapshot::new(
+            catalog.checkout_candidates(),
+            CheckoutRows::new(),
+        )),
+        CheckoutRead::Complete,
+        &catalog.picked,
+    ));
+    let rows = catalog.display_rows(None, cache.snapshot.as_deref());
+    assert!(rows.iter().all(|row| !row.checkout_pending));
+}
+
+#[test]
+fn a_budget_stop_publishes_checked_groups_without_exposing_unchecked_rows() {
+    let primary = checkout("primary", "dev/repo");
+    let clone = checkout("clone", "dev/clone");
+    let unchecked = checkout("unchecked", "dev/unchecked");
+    let mut suggestions = Suggestions::default();
+    suggestions.merge(page(
+        vec![
+            folder("parent", "dev"),
+            primary.clone(),
+            clone.clone(),
+            unchecked.clone(),
+        ],
+        &["parent"],
+        CatalogStatus::Complete,
+    ));
+    let mut catalog = Catalog::default();
+    catalog.merge_suggestions(&suggestions);
+    let mut cache = catalog.checkouts.lock().unwrap();
+    cache.pending = true;
+    let candidates = catalog.checkout_candidates();
+    assert!(cache.finish(
+        Some(CheckoutSnapshot::new(
+            candidates.iter().take(2).cloned().collect(),
+            grouped(&primary, &clone),
+        )),
+        CheckoutRead::BudgetReached,
+        &catalog.picked,
+    ));
+    assert!(!cache.pending);
+    let settled = cache.snapshot.clone().unwrap();
+    assert!(!cache.finish(
+        Some(CheckoutSnapshot::new(
+            candidates.into_iter().skip(1).collect(),
+            grouped(&unchecked, &clone),
+        )),
+        CheckoutRead::BudgetReached,
+        &catalog.picked,
+    ));
+    assert!(Arc::ptr_eq(cache.snapshot.as_ref().unwrap(), &settled));
+    let rows = catalog.display_rows(None, cache.snapshot.as_deref());
+    let clone = rows.iter().find(|row| row.id == "clone").unwrap();
+    assert_eq!(clone.primary_checkout_id.as_deref(), Some("primary"));
+    let unchecked = rows.iter().find(|row| row.id == "unchecked").unwrap();
+    assert!(unchecked.checkout_pending);
+    assert!(unchecked.primary_checkout_id.is_none());
 }
 
 #[test]
@@ -338,12 +577,13 @@ fn recovered_choice_and_suggestion_share_the_editor_id() {
         })
         .unwrap();
     let verified = folder("verified-id", "parent");
+    let child = checkout("child", "parent/repo");
     catalog
         .recover_pick(
             &id,
             FolderPick {
                 folder: verified.clone(),
-                children: Vec::new(),
+                children: vec![child],
             },
         )
         .unwrap();
@@ -357,6 +597,10 @@ fn recovered_choice_and_suggestion_share_the_editor_id() {
     assert_eq!(catalog.suggestion_ids(), std::slice::from_ref(&id));
     assert!(!catalog.folders().contains_key("verified-id"));
     assert_eq!(catalog.folders()[&id].access, FolderAccess::Ready);
+    let rows = catalog.display_rows(None, None);
+    let child = rows.iter().find(|row| row.id == "child").unwrap();
+    assert_eq!(child.parent_id.as_deref(), Some(id.as_str()));
+    assert!(!child.checkout_pending);
 }
 
 #[test]

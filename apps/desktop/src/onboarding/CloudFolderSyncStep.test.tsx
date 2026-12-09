@@ -181,6 +181,133 @@ it("groups inherited worktrees without changing their workspace or hiding an ove
   )
 })
 
+it("keeps separate saved choices and focus while Settings waits for grouping", () => {
+  const clone = {
+    id: "clone",
+    parentId: "studio",
+    name: "Brand clone",
+    displayPath: "~/Studio/brand-clone",
+    kind: "repository",
+    access: "ready",
+  } as const
+  const separate = { ...clone, id: "separate", name: "Separate workspace" }
+  const actions = callbacks()
+  const editor = (pending: boolean) => (
+    <CloudFolderSyncStep
+      settings
+      actions={actions}
+      inputs={{
+        ...inputs,
+        folders: [
+          ...inputs.folders.map((folder) =>
+            folder.id === "brand" ? { ...folder, checkoutPending: pending } : folder,
+          ),
+          ...[clone, separate].map((folder) =>
+            pending
+              ? { ...folder, checkoutPending: true }
+              : { ...folder, primaryCheckoutId: "brand", sameOriginAsPrimary: true },
+          ),
+        ],
+      }}
+      seed={{
+        roots: [{ folderId: "studio", workspaceId: "personal" }],
+        assignments: { separate: "team" },
+        reviewedIds: ["studio", "brand", "clone", "separate"],
+      }}
+    />
+  )
+  const view = render(editor(true))
+  const ownWorkspace = screen.getByRole("button", {
+    name: "Workspace for Separate workspace, Studio Team",
+  })
+  ownWorkspace.focus()
+  expect(screen.queryByRole("button", { name: /^Workspace for Brand,/ })).toBeNull()
+  expect(screen.queryByRole("button", { name: /^Workspace for Brand clone,/ })).toBeNull()
+
+  view.rerender(editor(false))
+  expect(screen.getByRole("button", { name: "Workspace for Brand, Personal" })).toBeVisible()
+  expect(screen.queryByRole("button", { name: /^Workspace for Brand clone,/ })).toBeNull()
+  expect(ownWorkspace).toHaveFocus()
+})
+
+it.each([
+  ["onboarding", false],
+  ["Settings", true],
+] as const)(
+  "keeps the current folder controls in place when %s receives grouped suggestions",
+  (_name, settings) => {
+    const actions = callbacks()
+    const seed = { roots: [{ folderId: "studio", workspaceId: "personal" }] }
+    const renderStep = (catalog: FolderSyncInputs) => (
+      <CloudFolderSyncStep inputs={catalog} actions={actions} seed={seed} settings={settings} />
+    )
+    const view = render(renderStep(inputs))
+    const workspace = screen.getByRole("button", { name: "Workspace for Studio, Personal" })
+    const viewport = view.container.querySelector(".folder-sync-viewport")
+    if (viewport) viewport.scrollTop = 80
+    workspace.focus()
+
+    view.rerender(
+      renderStep({
+        ...inputs,
+        suggestionIds: [...inputs.suggestionIds, "new"],
+        folders: [
+          ...inputs.folders,
+          {
+            id: "hotfix",
+            parentId: "studio",
+            primaryCheckoutId: "brand",
+            sameOriginAsPrimary: true,
+            name: "Hotfix",
+            displayPath: "~/Studio/Hotfix",
+            kind: "repository",
+            access: "ready",
+          },
+        ],
+      }),
+    )
+
+    expect(workspace).toHaveFocus()
+    expect(screen.getByRole("button", { name: "Workspace for Studio, Personal" })).toBe(
+      workspace,
+    )
+    expect(screen.getByRole("button", { name: "Add New project" })).toBeVisible()
+    expect(screen.queryByText("Hotfix", { exact: true })).toBeNull()
+    if (viewport) {
+      expect(view.container.querySelector(".folder-sync-viewport")).toBe(viewport)
+      expect(viewport.scrollTop).toBe(80)
+    }
+  },
+)
+
+it("keeps sync and access recovery available while inherited rows are grouped", () => {
+  const folders = inputs.folders.map((folder) => {
+    if (folder.id === "brand") return { ...folder, checkoutPending: true }
+    if (folder.id === "campaigns")
+      return { ...folder, checkoutPending: true, access: "requires-access" as const }
+    return folder
+  })
+  render(
+    <CloudFolderSyncStep
+      settings
+      inputs={{ ...inputs, folders }}
+      actions={callbacks()}
+      seed={{
+        roots: [{ folderId: "studio", workspaceId: "personal" }],
+        reviewedIds: ["studio", "brand", "campaigns"],
+      }}
+      confirmation={{
+        revision: "0:initial",
+        available: true,
+        needsApprovalIds: ["brand"],
+        save: vi.fn(),
+      }}
+    />,
+  )
+  expect(screen.getByRole("button", { name: "Review sync for Brand" })).toBeVisible()
+  expect(screen.getByRole("button", { name: "Resolve access for Campaigns" })).toBeVisible()
+})
+
 it("submits an immutable zero-session choice once and keeps local navigation separate", async () => {
   const startSync = vi.fn<(ready: readonly ReadyFolder[]) => void>()
   const actions = callbacks({

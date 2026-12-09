@@ -51,8 +51,8 @@ export type CloudFolderSyncStatus = CloudSyncCheckResult & {
   deviceAccess: boolean
   coverageComplete: boolean
   discovering: boolean
-  preparingSessions: number
-  uploadingSessions: number
+  /** Owed deliveries with an active upload body. */
+  uploading: number
   lastCheckedAt: number | null
   check: {
     id: number
@@ -64,10 +64,10 @@ export type CloudFolderSyncStatus = CloudSyncCheckResult & {
   } | null
   sessionsLeft: number
   awaitingConfirmation: number
-  retrying: number
-  bytesLeft: number | null
-  /** Positive bytes from measured deliveries when the full total is unknown. */
-  minimumBytesLeft: number | null
+  /** Remaining compressed bytes for deliveries with a known size. Null means no measurement. */
+  measuredBytesLeft: number | null
+  /** The measurement covers all owed deliveries and discovery is complete. */
+  bytesComplete: boolean
   onboardingComplete: boolean
 }
 

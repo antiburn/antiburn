@@ -66,16 +66,14 @@ function fixture() {
     coveragePending: false,
     coverageGaps: [],
     discovering: false,
-    preparingSessions: 0,
-    uploadingSessions: 0,
+    uploading: 0,
     lastCheckedAt: null,
     check: null,
     sessionsLeft: 0,
     uploadsLeft: 0,
     awaitingConfirmation: 0,
-    retrying: 0,
-    bytesLeft: null,
-    minimumBytesLeft: null,
+    measuredBytesLeft: null,
+    bytesComplete: false,
     onboardingComplete: false,
   }
   let onChange = () => {}
@@ -354,30 +352,36 @@ it("saves a Settings change only on confirmation and publishes one durable statu
   expect(screen.getByText("Choose folders to sync.")).toBeVisible()
   const catalogReads = folderSync.read.mock.calls.length
   publishStatus({
-    preparingSessions: 1,
-    uploadingSessions: 2,
+    uploading: 2,
     sessionsLeft: 3,
     uploadsLeft: 4,
-    retrying: 1,
+    measuredBytesLeft: 4_000_000,
   })
   expect(
-    await screen.findByText("1 preparing · 2 uploading · 1 upload waiting to retry", {
+    await screen.findByText("At least 4 uploads left · 2 uploading (at least 4 MB remaining)", {
       selector: "span:not(.sr-only)",
     }),
   ).toBeVisible()
   publishStatus({
-    preparingSessions: 0,
-    uploadingSessions: 0,
-    retrying: 0,
+    uploading: 0,
+    discovering: true,
+  })
+  expect(
+    await screen.findByText("At least 4 uploads left (at least 4 MB remaining)", {
+      selector: "span:not(.sr-only)",
+    }),
+  ).toBeVisible()
+  publishStatus({
+    discovering: false,
     coverageComplete: true,
-    bytesLeft: 0,
+    measuredBytesLeft: 0,
   })
   expect(
     await screen.findByText("4 uploads left", { selector: "span:not(.sr-only)" }),
   ).toBeVisible()
   publishStatus({ awaitingConfirmation: 1 })
   expect(
-    await screen.findByText("1 upload awaiting Cloud confirmation", {
+    await screen.findByText("4 uploads left · 1 upload awaiting Cloud confirmation", {
       selector: "span:not(.sr-only)",
     }),
   ).toBeVisible()
@@ -421,7 +425,6 @@ it("shows the result of Sync now while the queue continues in the background", a
   publishStatus({
     uploadsLeft: 1,
     sessionsLeft: 1,
-    retrying: 1,
     check: {
       id: 1,
       phase: "finished",
@@ -432,7 +435,7 @@ it("shows the result of Sync now while the queue continues in the background", a
     },
   })
   expect(
-    await screen.findByText("1 upload waiting to retry", { selector: "span:not(.sr-only)" }),
+    await screen.findByText("At least 1 upload left", { selector: "span:not(.sr-only)" }),
   ).toBeVisible()
   expect(
     screen.getByText("At least 1 upload left after the check. Retrying soon.", {
@@ -444,7 +447,7 @@ it("shows the result of Sync now while the queue continues in the background", a
 
 it("pauses during a requested check and keeps upload progress when workspace refresh fails", async () => {
   const { port, folderSync, publishStatus } = fixture()
-  publishStatus({ hasApprovals: true, uploadsLeft: 2, sessionsLeft: 1, uploadingSessions: 1 })
+  publishStatus({ hasApprovals: true, uploadsLeft: 2, sessionsLeft: 1, uploading: 1 })
   let acknowledge!: (id: number) => void
   folderSync.syncNow.mockImplementationOnce(
     () =>
@@ -460,15 +463,75 @@ it("pauses during a requested check and keeps upload progress when workspace ref
   fireEvent.click(sync)
   fireEvent.click(screen.getByRole("button", { name: "Refresh workspaces" }))
   expect(await screen.findByRole("alert")).toHaveTextContent("Could not refresh workspaces.")
-  expect(screen.getByText("1 uploading", { selector: "span:not(.sr-only)" })).toBeVisible()
+  expect(
+    screen.getByText("At least 2 uploads left · 1 uploading", {
+      selector: "span:not(.sr-only)",
+    }),
+  ).toBeVisible()
   fireEvent.click(pause)
   expect(folderSync.setPaused).toHaveBeenCalledExactlyOnceWith(binding, 0, true)
   expect(folderSync.syncNow).toHaveBeenCalledOnce()
   await act(async () => acknowledge(2))
   expect(
-    await screen.findByText("Uploads paused.", { selector: "span:not(.sr-only)" }),
+    await screen.findByText("Uploads paused. · At least 2 uploads left", {
+      selector: "span:not(.sr-only)",
+    }),
   ).toBeVisible()
   expect(screen.getByRole("button", { name: "Sync now" })).toBe(sync)
+})
+
+it("shows a saved pause when the next upload status read fails", async () => {
+  const { port, folderSync, publishStatus } = fixture()
+  publishStatus({ hasApprovals: true, uploadsLeft: 2, uploading: 1, measuredBytesLeft: 350 })
+  render(<SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />)
+  const toggle = await screen.findByRole("switch", {
+    name: "Upload sessions to Antiburn Cloud",
+  })
+  const visible = { selector: "span:not(.sr-only)" }
+  expect(
+    await screen.findByText(
+      "At least 2 uploads left · 1 uploading (at least 350 B remaining)",
+      visible,
+    ),
+  ).toBeVisible()
+
+  folderSync.readStatus.mockRejectedValue(new Error("status unavailable"))
+  fireEvent.click(toggle)
+  await waitFor(() => expect(toggle).not.toBeChecked())
+  expect(screen.getByText("Uploads paused. · At least 2 uploads left", visible)).toBeVisible()
+  expect(screen.queryByText(/350 B remaining/, visible)).not.toBeInTheDocument()
+})
+
+it("keeps recent progress on a read failure and drops it when saved choices change", async () => {
+  const { port, folderSync, publish, publishStatus } = fixture()
+  publishStatus({ hasApprovals: true, uploadsLeft: 2, measuredBytesLeft: 350 })
+  render(<SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />)
+  const progress = "At least 2 uploads left (at least 350 B remaining)"
+  const visible = { selector: "span:not(.sr-only)" }
+  expect(await screen.findByText(progress, visible)).toBeVisible()
+  const sync = screen.getByRole("button", { name: "Sync now" })
+  folderSync.readStatus.mockRejectedValueOnce(new Error("status unavailable"))
+  fireEvent.focus(window)
+  await waitFor(() => expect(sync).toHaveAttribute("aria-disabled", "true"))
+  expect(screen.getByText(progress, visible)).toBeVisible()
+  fireEvent.click(sync)
+  expect(folderSync.syncNow).not.toHaveBeenCalled()
+
+  publish({ revision: "1:changed" })
+  expect(await screen.findByText("Retrying soon.", visible)).toBeVisible()
+  expect(screen.queryByText(progress, visible)).not.toBeInTheDocument()
+
+  publishStatus({
+    savedRevision: 1,
+    uploadsLeft: 0,
+    measuredBytesLeft: null,
+    coverageComplete: true,
+  })
+  expect(await screen.findByText("Up to date", visible)).toBeVisible()
+  expect(screen.getByRole("button", { name: "Sync now" })).not.toHaveAttribute(
+    "aria-disabled",
+    "true",
+  )
 })
 
 it("focuses the upload switch after a cold status read without changing its value", async () => {

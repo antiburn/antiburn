@@ -62,7 +62,7 @@ enum CheckoutGroup<'a> {
 }
 
 /// A current editor row and its expected native directory identity.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(in crate::cloud) struct CheckoutCandidate {
     pub(in crate::cloud) editor_id: FolderId,
     pub(in crate::cloud) directory_id: FolderId,
@@ -72,11 +72,18 @@ pub(in crate::cloud) struct CheckoutCandidate {
 /// Display evidence for one verified checkout. The primary ID is another row
 /// in the same snapshot. Each row carries the same exact group count when
 /// available, so a separately selected secondary row can display it.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(in crate::cloud) struct CheckoutDisplay {
     pub(in crate::cloud) primary_id: Option<FolderId>,
     pub(in crate::cloud) same_origin_as_primary: bool,
+    pub(in crate::cloud) verified_origin: bool,
     pub(in crate::cloud) count: Option<u32>,
+}
+
+/// Display groups for the checked prefix. The remaining candidates are unknown.
+pub(in crate::cloud) struct CheckoutScan {
+    pub(in crate::cloud) rows: BTreeMap<FolderId, CheckoutDisplay>,
+    pub(in crate::cloud) checked: usize,
 }
 
 impl From<FolderAccess> for CheckoutError {
@@ -107,20 +114,24 @@ pub(super) fn count(policy: &AccessPolicy, folder: &Folder, deadline: Instant) -
 
 /// Group verified fetch origins across clones for display. A checkout with no
 /// verified origin can only group with other such checkouts in its common directory.
+/// The deadline can stop verification before all candidates have been checked.
 pub(super) fn display(
     policy: &AccessPolicy,
     candidates: Vec<CheckoutCandidate>,
     deadline: Instant,
-) -> BTreeMap<FolderId, CheckoutDisplay> {
+) -> CheckoutScan {
     let mut checkouts = Vec::new();
+    let mut checked = 0;
     for candidate in candidates {
         if Instant::now() >= deadline {
             break;
         }
-        if let Ok(Some(checkout)) =
-            verify_checkout(policy, &candidate.path, &candidate.directory_id)
-            && Instant::now() < deadline
-        {
+        let verified = verify_checkout(policy, &candidate.path, &candidate.directory_id);
+        if Instant::now() >= deadline {
+            break;
+        }
+        checked += 1;
+        if let Ok(Some(checkout)) = verified {
             checkouts.push((candidate, checkout));
         }
     }
@@ -164,18 +175,22 @@ pub(super) fn display(
                 sum.checked_add(count?)
             });
         for ((_, _, _, _, id), _) in members {
+            let verified_origin = matches!(group, CheckoutGroup::Origin(_));
             display.insert(
                 id.clone(),
                 CheckoutDisplay {
                     primary_id: (id != primary).then(|| primary.clone()),
-                    same_origin_as_primary: id != primary
-                        && matches!(group, CheckoutGroup::Origin(_)),
+                    same_origin_as_primary: id != primary && verified_origin,
+                    verified_origin,
                     count,
                 },
             );
         }
     }
-    display
+    CheckoutScan {
+        rows: display,
+        checked,
+    }
 }
 
 /// Verify a checkout for display without launching Git or looking for an

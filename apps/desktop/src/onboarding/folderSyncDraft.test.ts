@@ -146,6 +146,43 @@ it("does not create a separate folder approval for a worktree represented by its
   ).toEqual(["worktree"])
 })
 
+it("keeps pending checkouts out of a new review without changing saved approvals", () => {
+  const { inputs } = createFolderSyncFixture("empty")
+  const clone = {
+    id: "clone",
+    parentId: "projects",
+    name: "Antiburn clone",
+    displayPath: "~/Projects/Antiburn clone",
+    kind: "repository",
+    access: "ready",
+    checkoutPending: true,
+  } as const
+  const pending = { ...inputs, folders: [...inputs.folders, clone] }
+  expect(getSuggestedCheckouts(pending, "projects", new Set())).not.toContain(clone)
+  const draft = addFolderToDraft(pending, createFolderSyncDraft(pending), "projects")
+  expect(draft.reviewedIds).not.toContain(clone.id)
+  const saved = createFolderSyncDraft(pending, {
+    roots: draft.roots,
+    reviewedIds: [...(draft.reviewedIds ?? []), clone.id],
+  })
+  expect(ids(getReviewedFolderAssignments(pending, saved))).toContain(clone.id)
+
+  const grouped = {
+    ...inputs,
+    folders: [
+      ...inputs.folders,
+      {
+        ...clone,
+        checkoutPending: false,
+        primaryCheckoutId: "antiburn",
+        sameOriginAsPrimary: true,
+      },
+    ],
+  }
+  expect(ids(getReviewedFolderAssignments(grouped, draft))).not.toContain(clone.id)
+  expect(getFolderSyncRows(grouped, draft)[0]?.reviewableChildren).toEqual([])
+})
+
 it("groups automatic clones and worktrees without hiding separate folder choices", () => {
   const { inputs } = createFolderSyncFixture("empty")
   const clone = {
@@ -201,6 +238,37 @@ it("groups automatic clones and worktrees without hiding separate folder choices
   }
   const added = addFolderToDraft(inputs, createFolderSyncDraft(inputs), "projects")
   expect(getFolderSyncRows(laterCatalog, added)[0]?.reviewableChildren).toEqual([worktree])
+})
+
+it("keeps a selected checkout group together when the catalog finds a primary elsewhere", () => {
+  const { inputs } = createFolderSyncFixture("empty")
+  const original = inputs.folders.find(({ id }) => id === "antiburn")!
+  const primary = {
+    ...original,
+    id: "new-primary",
+    parentId: null,
+    displayPath: "~/Other/antiburn",
+  }
+  const member = { primaryCheckoutId: primary.id, sameOriginAsPrimary: true } as const
+  const clone = { ...original, ...member, id: "clone", displayPath: "~/Work/Projects/clone" }
+  const catalog = {
+    ...inputs,
+    folders: [
+      ...inputs.folders.map((folder) =>
+        folder.id === original.id ? { ...folder, ...member } : folder,
+      ),
+      clone,
+      primary,
+    ],
+  }
+  const draft = addFolderToDraft(inputs, createFolderSyncDraft(inputs), "projects")
+  expect(getFolderSyncRows(catalog, draft)[0]?.reviewableChildren).toEqual([])
+  const saved = { ...draft, reviewedIds: [...(draft.reviewedIds ?? []), clone.id] }
+  const rows = getFolderSyncRows(catalog, saved)
+  expect(getFolderSyncWorktreeDuplicates(rows, [], { useVisiblePeers: true })).toEqual(
+    new Map([[clone.id, original.id]]),
+  )
+  expect(omitRedundantWorktreeReviews(catalog, saved).reviewedIds).toContain(clone.id)
 })
 
 it("keeps a reviewed child visible when the catalog finds an intermediate folder", () => {
