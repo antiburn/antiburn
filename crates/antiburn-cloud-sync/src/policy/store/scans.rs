@@ -226,6 +226,23 @@ impl PolicyStore {
         })
     }
 
+    /// Mark the read as complete once its activity result is durable. A crash
+    /// during later routing must not make the next unseen event ambiguous.
+    pub(crate) fn mark_read_complete(tx: &Transaction<'_>, fence: &ObservationFence) -> Result<()> {
+        let changed = tx.execute(
+            "UPDATE cloud_policy_observation_timing SET started_at_ms = -1
+             WHERE source_key = ?1 AND EXISTS (
+                 SELECT 1 FROM cloud_policy_observation
+                 WHERE source_key = ?1 AND generation = ?2 AND active = 1
+             )",
+            params![fence.source_key, fence.generation],
+        )?;
+        if changed != 1 {
+            return Err(PolicyError::StaleObservation);
+        }
+        Ok(())
+    }
+
     /// Release the current source token after saving its observation or read
     /// failure. On `StaleObservation`, roll back any work saved for this read.
     pub fn finish_observation(tx: &Transaction<'_>, fence: &ObservationFence) -> Result<()> {
@@ -250,7 +267,7 @@ impl PolicyStore {
              SELECT o.source_key, coalesce(t.started_at_ms, 0),
                  min(coalesce(t.interrupted_before_ms, t.started_at_ms, 0), coalesce(t.started_at_ms, 0))
              FROM cloud_policy_observation o LEFT JOIN cloud_policy_observation_timing t USING (source_key)
-             WHERE o.active = 1
+             WHERE o.active = 1 AND coalesce(t.started_at_ms, 0) >= 0
              ON CONFLICT (source_key) DO UPDATE SET interrupted_before_ms = excluded.interrupted_before_ms",
             [],
         )?;

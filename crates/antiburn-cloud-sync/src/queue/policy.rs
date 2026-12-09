@@ -1,6 +1,6 @@
 //! Apply folder policy and dispatch fences to the durable delivery queue.
 
-use super::{Delivery, DeliveryState, FolderProof, Queue, QueueError, open};
+use super::{Delivery, DeliveryState, FolderProof, LiveOriginProof, Queue, QueueError, open};
 use crate::policy::{
     BytesLeft, FolderChoice, PolicyError, PolicyOwner, PolicySnapshot, PolicyStore,
     RetryPermission, RouteEvidence, SaveAuthority, SourceEvidence, SyncProgress, Workspace,
@@ -242,6 +242,32 @@ impl DispatchGuard {
 }
 
 impl Queue {
+    /// Check the original grants against the physical proofs the host could
+    /// reverify. Return the policy revision to fence request admission.
+    pub fn verified_routes_in(
+        tx: &Transaction<'_>,
+        delivery: &Delivery,
+        cwd_current: bool,
+        origins_current: &[LiveOriginProof],
+    ) -> Result<Option<i64>> {
+        let policy = PolicyStore::load(tx, &owner(delivery))?;
+        let evidence: Vec<u8> = tx.query_row(
+            "SELECT evidence FROM sync_delivery_policy WHERE capture_id = ?1",
+            [&delivery.identity.capture_id],
+            |row| row.get(0),
+        )?;
+        let mut evidence: SourceEvidence = serde_json::from_slice(&evidence)?;
+        evidence.routes.retain(|route| match route {
+            RouteEvidence::OwnedCwd(_) => cwd_current,
+            RouteEvidence::LiveCheckoutOrigin { proof, .. } => origins_current.contains(proof),
+            _ => true,
+        });
+        Ok(
+            (permission(tx, &policy, delivery, &evidence)? == RetryPermission::Send)
+                .then_some(policy.revision),
+        )
+    }
+
     /// Bind the editor's current folder locators to the same transaction as
     /// the policy. Call before saving choices so dispatch and revocation see
     /// the exact paths that restrict historical Pi origin fallback.
@@ -520,9 +546,10 @@ fn permission(
     let mut available = true;
     if !delivery.live_origins.is_empty() {
         evidence.routes.retain(|route| {
-            route
-                .live_origin(policy)
-                .is_some_and(|proof| delivery.live_origins.contains(proof))
+            matches!(route, RouteEvidence::OwnedCwd(_))
+                || route
+                    .live_origin(policy)
+                    .is_some_and(|(proof, _)| delivery.live_origins.contains(proof))
         });
     } else if !delivery.approved_folders.is_empty() {
         evidence

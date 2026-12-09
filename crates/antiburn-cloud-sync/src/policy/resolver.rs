@@ -147,16 +147,23 @@ pub enum RouteEvidence {
 }
 
 impl RouteEvidence {
-    /// A live origin can qualify a CWD only where no reviewed folder controls it.
-    pub(crate) fn live_origin(&self, policy: &PolicySnapshot) -> Option<&LiveOriginProof> {
-        match self {
-            Self::LiveCheckoutOrigin { folders, proof }
-                if folders.iter().all(|id| !policy.choices.contains_key(id)) =>
-            {
-                Some(proof)
-            }
-            _ => None,
-        }
+    /// A live origin can qualify within the controlling folder's workspace.
+    /// An exclusion or blocked folder prevents that origin match.
+    pub(crate) fn live_origin<'a>(
+        &self,
+        policy: &'a PolicySnapshot,
+    ) -> Option<(&LiveOriginProof, Option<&'a Workspace>)> {
+        let Self::LiveCheckoutOrigin { folders, proof } = self else {
+            return None;
+        };
+        let workspace = match folders.iter().find_map(|id| policy.choices.get(id)) {
+            Some(folder) => match &folder.decision {
+                FolderDecision::Approved { workspace, .. } => Some(workspace),
+                _ => return None,
+            },
+            None => None,
+        };
+        Some((proof, workspace))
     }
 
     pub(crate) fn matches_pi(&self, read: &RoutingEvidence) -> bool {
@@ -262,8 +269,8 @@ pub fn resolve(policy: &PolicySnapshot, source: &SourceEvidence) -> Routing {
                 }
             }
             RouteEvidence::LiveCheckoutOrigin { .. } => {
-                if let Some(proof) = evidence.live_origin(policy) {
-                    rules.insert((ApprovalRule::Origin(proof.repository.clone()), None));
+                if let Some((proof, workspace)) = evidence.live_origin(policy) {
+                    rules.insert((ApprovalRule::Origin(proof.repository.clone()), workspace));
                 }
             }
             RouteEvidence::PullRequest(repo)
