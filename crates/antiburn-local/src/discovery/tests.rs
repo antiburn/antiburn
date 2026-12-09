@@ -1239,7 +1239,7 @@ fn surface_label_normalizes_windows_separators() {
 
 #[test]
 fn surface_paths_each_agent_returns_expected_shape() {
-    let home = PathBuf::from("/home/tester");
+    let home = absolute_test_home();
 
     // Bi-modal agents — both surfaces populated.
     for ty in [
@@ -1389,13 +1389,17 @@ fn codex_session_roots_helper_adds_the_codex_home_override() {
     assert_eq!(deduped, vec![home.join(".codex").join("sessions")]);
 }
 
-#[test]
-fn pi_watch_roots_cover_the_sessions_root() {
-    let home = if cfg!(windows) {
+fn absolute_test_home() -> PathBuf {
+    if cfg!(windows) {
         PathBuf::from(r"C:\Users\tester")
     } else {
         PathBuf::from("/home/tester")
-    };
+    }
+}
+
+#[test]
+fn pi_watch_roots_cover_the_sessions_root() {
+    let home = absolute_test_home();
     let roots = Explorers::DISK.watch_roots_for(&AgentKind::Pi, &home);
     assert_eq!(roots.len(), 1);
     assert!(roots[0].recursive);
