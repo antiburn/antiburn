@@ -30,6 +30,7 @@ pub const MAX_BATCH_DELIVERIES: usize = 64;
 /// Bound the serialized locators and routing evidence in one submitted page.
 pub const MAX_BATCH_BYTES: usize = 1024 * 1024;
 const MAX_DELIVERY_BYTES: usize = 64 * 1024;
+const MALFORMED_WORK_RETRY: Duration = Duration::from_secs(300);
 
 #[cfg(test)]
 pub(crate) static DATABASE_OPENS: std::sync::atomic::AtomicUsize =
@@ -316,14 +317,14 @@ pub(crate) struct Schedule {
 
 impl Lane {
     /// Probe a bounded priority prefix for dense queues. Sparse queues and
-    /// priority misses use the deadline index. Load only the winner's payload.
-    fn next(
+    /// priority misses use the deadline index. The caller loads the winner's payload.
+    fn next_id(
         self,
         tx: &Transaction<'_>,
         now: i64,
         active: &[String; 3],
         spool_ids: Option<&str>,
-    ) -> Result<(Option<Work>, Option<i64>)> {
+    ) -> Result<(Option<String>, Option<i64>)> {
         const ORDER: &str =
             "activity_at_ms DESC, source_id, destination_id, issuer, resource, capture_id";
         const ELIGIBLE: &str = "capture_id NOT IN (?2, ?3, ?4)
@@ -409,7 +410,7 @@ impl Lane {
                 )?,
             }
         };
-        Ok((Some(Work::load(tx, &id)?), None))
+        Ok((Some(id), None))
     }
 }
 
@@ -439,8 +440,13 @@ impl Work {
         )?;
         let deserialize_evidence =
             |bytes: Vec<u8>| serde_json::from_slice(&bytes).map_err(|_| QueueError::InvalidState);
+        let delivery: Delivery =
+            serde_json::from_slice(&selection).map_err(|_| QueueError::InvalidState)?;
+        if delivery.identity.capture_id != id {
+            return Err(QueueError::InvalidState);
+        }
         Ok(Self {
-            delivery: serde_json::from_slice(&selection).map_err(|_| QueueError::InvalidState)?,
+            delivery,
             state: DeliveryState::parse(&state)?,
             export_started,
             failures,
@@ -817,6 +823,7 @@ impl Queue {
     /// Take the newest ready jobs in one snapshot. When all spool slots are
     /// used, only check existing spool IDs in the export lane.
     /// Include receipt deadlines that passed since the last notification.
+    /// Defer malformed selections or evidence without changing capture state.
     pub(crate) async fn schedule(
         &self,
         can_export: bool,
@@ -825,46 +832,83 @@ impl Queue {
         expiry_notified_through_ms: i64,
         owner: WorkerOwner,
     ) -> Result<Schedule> {
-        self.run(move |connection| {
-            owner.check()?;
-            let now = now_ms();
-            retire_expired_credit(connection, now)?;
-            let tx = connection.transaction()?;
-            let mut schedule = Schedule::default();
-            if can_export {
-                let ids = full_spool
-                    .as_ref()
-                    .map(serde_json::to_string)
-                    .transpose()
-                    .map_err(|_| QueueError::InvalidState)?;
-                let (work, deadline) = Lane::Export.next(&tx, now, &active, ids.as_deref())?;
-                if let Some(work) = &work {
-                    active[2].clone_from(&work.delivery.identity.capture_id);
+        let read_owner = owner.clone();
+        let (mut schedule, malformed) = self
+            .read::<_, QueueError>(move |tx| {
+                read_owner.check()?;
+                let now = now_ms();
+                let mut schedule = Schedule::default();
+                let mut malformed = Vec::new();
+                let mut load = |id: &str| match Work::load(tx, id) {
+                    Ok(work) => Ok(Some(work)),
+                    Err(QueueError::InvalidState) => {
+                        malformed.push(id.to_owned());
+                        Ok(None)
+                    }
+                    Err(error) => Err(error),
+                };
+                if can_export {
+                    let ids = full_spool
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()
+                        .map_err(|_| QueueError::InvalidState)?;
+                    let (id, deadline) = Lane::Export.next_id(tx, now, &active, ids.as_deref())?;
+                    if let Some(id) = id {
+                        schedule.export = load(&id)?;
+                        active[2] = id;
+                    }
+                    schedule.ready_at_ms = deadline;
                 }
-                schedule.export = work;
-                schedule.ready_at_ms = deadline;
-            }
-            for index in 0..2 {
-                if active[index].is_empty() {
-                    let (work, deadline) = Lane::Transfer.next(&tx, now, &active, None)?;
-                    let Some(work) = work else {
-                        schedule.ready_at_ms =
-                            schedule.ready_at_ms.into_iter().chain(deadline).min();
-                        break;
-                    };
-                    active[index].clone_from(&work.delivery.identity.capture_id);
-                    schedule.transfers.push(work);
+                for index in 0..2 {
+                    if active[index].is_empty() {
+                        let (id, deadline) = Lane::Transfer.next_id(tx, now, &active, None)?;
+                        let Some(id) = id else {
+                            schedule.ready_at_ms =
+                                schedule.ready_at_ms.into_iter().chain(deadline).min();
+                            break;
+                        };
+                        if let Some(work) = load(&id)? {
+                            schedule.transfers.push(work);
+                        }
+                        active[index] = id;
+                    }
                 }
-            }
-            schedule.expires_at_ms = tx.query_row(
-                "SELECT min(attempt_expires_at_ms) FROM sync_deliveries
+                schedule.expires_at_ms = tx.query_row(
+                    "SELECT min(attempt_expires_at_ms) FROM sync_deliveries
                  WHERE state = 'frozen' AND confirmed_bytes > 0 AND attempt_expires_at_ms > ?1",
-                [expiry_notified_through_ms.min(now)],
-                |row| row.get(0),
-            )?;
-            Ok(schedule)
-        })
-        .await
+                    [expiry_notified_through_ms.min(now)],
+                    |row| row.get(0),
+                )?;
+                Ok((schedule, malformed))
+            })
+            .await?;
+        if !malformed.is_empty() {
+            self.run(move |connection| {
+                let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                owner.check()?;
+                let retry_at_ms = due_at(MALFORMED_WORK_RETRY);
+                for id in malformed {
+                    // The discovery worker can repair selection or evidence after the read.
+                    match Work::load(&tx, &id) {
+                        Ok(_) => {}
+                        Err(QueueError::InvalidState) => {
+                            tx.execute(
+                                "UPDATE sync_deliveries SET ready_at_ms = max(ready_at_ms, ?2)
+                                 WHERE capture_id = ?1 AND spool_released = 0",
+                                params![id, retry_at_ms],
+                            )?;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await?;
+            schedule.ready_at_ms = Some(now_ms());
+        }
+        Ok(schedule)
     }
 
     /// Run directly on the export worker between spool publication and reserve.

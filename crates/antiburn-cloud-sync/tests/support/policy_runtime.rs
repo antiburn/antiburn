@@ -696,6 +696,55 @@ async fn pi_write_without_historical_directory_identity_stays_local() {
 }
 
 #[tokio::test]
+async fn a_failed_page_write_releases_read_tokens_without_a_restart() {
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    let owner = policy_owner(&server);
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let source = tree.pi(&server.service, SCOPE, 1);
+    let revision = save(
+        &queue,
+        &owner,
+        0,
+        [folder(&owner, "a", "synthetic-personal")].into(),
+    )
+    .await;
+    let connection = rusqlite::Connection::open(tree.db_path()).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_page BEFORE INSERT ON sync_pending_source_pages BEGIN
+                SELECT RAISE(ABORT, 'synthetic interruption');
+             END;",
+        )
+        .unwrap();
+    let first = observe(&queue, &owner, &source, READ_AT - 9_000, vec![cwd("a")]).await;
+    assert!(first.evidence.activity.as_ref().unwrap().unix_millis > READ_AT - 9_000);
+    queue
+        .record_observed_activity(
+            &first.fence,
+            first.evidence.activity.clone(),
+            READ_AT - 9_000,
+        )
+        .await
+        .unwrap();
+    assert!(
+        queue
+            .submit_source_page(page(&owner, revision, 0, first))
+            .await
+            .is_err()
+    );
+    connection.execute("DROP TRIGGER fail_page", []).unwrap();
+
+    let reread = observe(&queue, &owner, &source, READ_AT, vec![cwd("a")]).await;
+    let result = queue
+        .submit_source_page(page(&owner, revision, 0, reread))
+        .await
+        .unwrap();
+    assert_eq!(result.cursor.sequence, 1);
+    assert_eq!(result.new_deliveries, 0);
+}
+
+#[tokio::test]
 async fn workspace_fanout_resumes_before_advancing_the_provider_cursor() {
     check_interrupted_workspace_fanout(false).await;
 }

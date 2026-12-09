@@ -223,9 +223,9 @@ impl DispatchGuard {
         }
     }
 
-    /// Limit renewal and finalization for the saved attempt. After eight
-    /// finalization sends, allow at most one replay per five minutes. The
-    /// caller must check status before replaying. Restart preserves the wait.
+    /// Limit each recovery operation for the saved attempt. After eight
+    /// sends, allow at most one send per five minutes. The caller must check
+    /// status before replaying finalization. Restart preserves the wait.
     pub(crate) fn permit_recovery(
         &self,
         delivery: &Delivery,
@@ -242,10 +242,9 @@ impl DispatchGuard {
              VALUES (?1, ?2, ?3, 1, ?4)
              ON CONFLICT (capture_id, attempt, operation) DO UPDATE
              SET sent = min(sent + 1, 8), last_sent_at_ms = excluded.last_sent_at_ms
-             WHERE (operation = 'renew' AND sent < 8)
-                OR (operation = 'finalize' AND last_sent_at_ms + CASE
+             WHERE last_sent_at_ms + CASE
                        WHEN sent >= 8 THEN 300000 ELSE 2000 << (sent - 1)
-                   END <= ?4)",
+                   END <= ?4",
             params![delivery.identity.capture_id, attempt.unwrap_or("legacy"), operation, super::now_ms()],
         ).map_err(|_| TransportError::Offline)?;
         if changed == 0 {
@@ -483,13 +482,14 @@ fn fence_revoked(tx: &Transaction<'_>, owner: &PolicyOwner, policy: &PolicySnaps
             return Ok(());
         }
         for (id, selection, evidence) in page {
-            let delivery: Delivery = serde_json::from_slice(&selection)?;
-            let allowed = match evidence {
-                Some(evidence) => {
-                    let evidence = serde_json::from_slice(&evidence)?;
+            let delivery = serde_json::from_slice::<Delivery>(&selection);
+            let evidence = evidence.and_then(|bytes| serde_json::from_slice(&bytes).ok());
+            // An unreadable record cannot keep permission to send after a policy edit.
+            let allowed = match (delivery, evidence) {
+                (Ok(delivery), Some(evidence)) if delivery.identity.capture_id == id => {
                     permission(tx, policy, &delivery, &evidence)? != RetryPermission::Revoked
                 }
-                None => false,
+                _ => false,
             };
             if !allowed {
                 tx.execute(

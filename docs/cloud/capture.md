@@ -721,8 +721,9 @@ reports pending integrity, the host can call `Spool::replay_finalization` with
 bounded backoff. This uses the saved capture identity, reservation, manifest,
 and plan. A `202` confirms submission only.
 The worker checks status before replay, then backs off when status does not
-change. After eight finalization sends on one attempt, the worker allows at most
-one replay per five minutes on that attempt. Restart does not reset this limit.
+change. After eight sends for a renewal or finalization on one attempt, the
+worker allows at most one send of that request every five minutes. Restart
+does not reset this limit.
 HTTP 202, logout, auth loss, executor stop, or process exit never release bytes.
 Only status with exact bindings, all required upload receipts, and
 `integrity_accepted: true` proves acceptance. The spool saves the verified status

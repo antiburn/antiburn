@@ -246,10 +246,31 @@ impl Queue {
 
     /// Save observations, route them in bounded writes, then advance the cursor.
     /// A stale page only records first-read times and releases read tokens.
+    /// A failed stage releases its tokens without advancing the cursor.
     pub async fn submit_source_page(&self, page: SourcePage) -> Result<SourcePageResult> {
         let owner = page.owner.clone();
         let root = page.root.clone();
-        self.write(move |tx| stage_page(tx, page)).await??;
+        let fences: Vec<_> = page
+            .observations
+            .iter()
+            .map(|observation| observation.fence.clone())
+            .collect();
+        match self.write(move |tx| stage_page(tx, page)).await {
+            Ok(result) => result?,
+            Err(error) => {
+                self.write(move |tx| {
+                    for fence in fences {
+                        match PolicyStore::interrupt_observation(tx, &fence) {
+                            Ok(()) | Err(PolicyError::StaleObservation) => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    Ok(())
+                })
+                .await?;
+                return Err(error);
+            }
+        }
         self.resume_source_page(&owner, &root)
             .await?
             .ok_or(PolicyError::StaleCursor)
