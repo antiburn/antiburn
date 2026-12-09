@@ -116,10 +116,7 @@ impl Folder {
 /// Verify one absolute local path without prompting for protected access.
 /// Approval callers must match a current `Ready` ID to the reviewed ID.
 pub async fn inspect_folder(path: &Path, granted_dirs: &HashSet<String>) -> Folder {
-    let policy = access::AccessPolicy::new(
-        antiburn_local::paths::home_dir(),
-        background_grants(granted_dirs.clone()),
-    );
+    let policy = access::AccessPolicy::new(antiburn_local::paths::home_dir(), granted_dirs.clone());
     inspect(path, policy).await
 }
 
@@ -247,9 +244,10 @@ fn background_grants(mut granted_dirs: HashSet<String>) -> HashSet<String> {
 pub enum CatalogStatus {
     More,
     Complete,
-    /// The crawl stopped at its total size limit.
+    /// The crawl stopped at its total size limit and found no other gaps.
     Limited,
-    /// At least one location could not be checked. Start a new crawl to retry.
+    /// At least one location could not be checked, even if the crawl also
+    /// reached a size limit. Start a new crawl to retry.
     Incomplete,
 }
 
@@ -351,7 +349,8 @@ impl FolderCatalog {
 
     /// Check a folder's current linked worktree count without running Git.
     /// The main checkout and other clones do not count. An unresolved check
-    /// returns its failure state instead of a zero.
+    /// returns its failure state instead of a zero. The check uses background
+    /// access rules even if the user verified `folder` during a selection.
     pub fn linked_worktree_count(
         &self,
         folder: &Folder,

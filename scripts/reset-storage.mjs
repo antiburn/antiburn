@@ -161,7 +161,15 @@ export async function checkInterrupt(signal) {
   signal.throwIfAborted();
 }
 
-async function visitLinux({ path, location }, fd, mount, kind, remove, signal) {
+async function visitLinux(
+  { path, location },
+  fd,
+  mount,
+  kind,
+  remove,
+  signal,
+  shallow = false,
+) {
   if (remove) await checkInterrupt(signal);
   const entry = fs.fstatSync(fd, { bigint: true });
   if (kind && (kind === "directory" ? !entry.isDirectory() : !entry.isFile()))
@@ -170,6 +178,7 @@ async function visitLinux({ path, location }, fd, mount, kind, remove, signal) {
   if (!current || !mount) return "mount-check";
   // A bind mount can have the same st_dev as its parent, including single files.
   if (current !== mount) return "mounted";
+  if (shallow && !remove) return "present";
   // Compare the full location too. The parent descriptor can follow a move.
   if (
     remove &&
@@ -213,7 +222,7 @@ async function visitLinux({ path, location }, fd, mount, kind, remove, signal) {
   return "present";
 }
 
-async function walkLinux(target, remove, signal) {
+async function walkLinux(target, remove, signal, shallow) {
   const parts = target.path.slice(1).split("/");
   const name = parts.pop();
   // Ancestors need search access. Only the selected tree needs to be listed.
@@ -252,6 +261,7 @@ async function walkLinux(target, remove, signal) {
         target.kind,
         remove,
         signal,
+        shallow,
       );
     } finally {
       fs.closeSync(fd);
@@ -298,8 +308,13 @@ function checkStatus(status, target, remove) {
   }
 }
 
-/** Walk the selected paths in order. Wait for the macOS helper to exit after an interrupt. */
-export async function walkTargets(targets, remove, signal) {
+/** Walk paths in order. A shallow check skips children. Removal always walks them. */
+export async function walkTargets(
+  targets,
+  remove,
+  signal,
+  { shallow = false } = {},
+) {
   if (targets.length === 0) return [];
   if (process.platform === "darwin") {
     signal.throwIfAborted();
@@ -342,7 +357,9 @@ export async function walkTargets(targets, remove, signal) {
       child.once("close", (status) =>
         done(failed || status !== 0 ? null : stdout),
       );
-      child.stdin.end(`${source}\nwalkTargets(remove: ${remove})\n`);
+      child.stdin.end(
+        `${source}\nwalkTargets(remove: ${remove}, shallow: ${shallow})\n`,
+      );
     });
     await checkInterrupt(signal);
     if (output === null)
@@ -358,7 +375,7 @@ export async function walkTargets(targets, remove, signal) {
   for (const target of targets) {
     let status;
     try {
-      status = await walkLinux(target, remove, signal);
+      status = await walkLinux(target, remove, signal, shallow);
     } catch (error) {
       signal.throwIfAborted();
       status = error instanceof RangeError ? "depth" : `errno ${-error.errno}`;

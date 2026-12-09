@@ -22,7 +22,7 @@ const MAX_PATH_COMPONENTS: usize = 128;
 
 pub(in crate::cloud) struct AccessPolicy {
     pub(super) home: Option<PathBuf>,
-    pub(super) granted_dirs: HashSet<String>,
+    granted_dirs: HashSet<String>,
     pub(super) protected_roots: Vec<(&'static str, PathBuf)>,
     pub(super) selected: Option<PathBuf>,
 }
@@ -133,10 +133,12 @@ pub(super) fn bounded_path(path: &Path) -> bool {
 }
 
 impl AccessPolicy {
+    /// Start with background access. On macOS, only an explicit selection
+    /// can allow a protected location.
     pub(in crate::cloud) fn new(home: Option<PathBuf>, granted_dirs: HashSet<String>) -> Self {
         Self {
             home,
-            granted_dirs,
+            granted_dirs: super::background_grants(granted_dirs),
             protected_roots: super::roots::protected_locations().to_vec(),
             selected: None,
         }
@@ -448,6 +450,8 @@ fn open_windows_directory_handle(path: &Path) -> Result<File, FolderAccess> {
     Ok(directory)
 }
 
+/// Bind a saved folder ID to its creation time and, on Windows, its full
+/// 128-bit file ID. SourceStat uses change time and a 64-bit Windows file ID.
 fn directory_identity(directory: &File) -> Result<DirectoryIdentity, FolderAccess> {
     let metadata = directory.metadata().map_err(access_error)?;
     if !metadata.is_dir() {
