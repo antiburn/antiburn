@@ -925,6 +925,7 @@ async fn native_unreadable_stores_preserve_healthy_v1_and_legacy_sources_in_both
         discover_recent_batches_in(&roots, AgentKind::OpenCode, 1_700_000_010, 60, 1, sender).await;
         let mut batched = Vec::new();
         while let Some(batch) = receiver.recv().await {
+            assert!(!batch.complete, "{failure}");
             batched.extend(batch.candidates);
         }
         assert_eq!(format!("{logs:?}"), format!("{batched:?}"), "{failure}");

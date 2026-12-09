@@ -6,6 +6,7 @@
 //! - Desktop composer state split across `workspaceStorage/*` and `globalStorage/state.vscdb`
 
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -20,13 +21,15 @@ mod composer_tests;
 mod headers;
 mod json_encoding;
 
+#[cfg(test)]
+use self::composer_index::cursor_native_tool_fields;
 pub use self::composer_index::{
     ComposerCheckpoint, ComposerIndexPage, ComposerLocator, read_composer_index_page,
 };
 use self::composer_index::{
-    cursor_kv_text, cursor_workspace, desktop_composer_candidate,
-    fetch_composer_last_updated_at_ms, indexed_composer_workspace, parse_workspace_json_path,
-    query_indexed_composers,
+    DesktopComposer, cursor_composer_bubble_line, cursor_kv_text, cursor_workspace,
+    discover_cursor_batches, fetch_composer_last_updated_at_ms, indexed_composer_owner,
+    parse_workspace_json_path, query_indexed_composers,
 };
 use self::headers::read_cursor_header_chunks;
 use self::json_encoding::{decode_hex_jsonish, looks_like_jsonish};
@@ -129,10 +132,26 @@ impl AgentExplorer for CursorExplorer {
         access: ProjectAccessSnapshot,
         sender: tokio::sync::mpsc::Sender<DiscoveryBatch>,
     ) {
-        let mut logs = self
-            .discover_recent_with_project_access(now, since_secs, access)
+        let Some(home) = home_dir() else {
+            crate::discovery::send_discovery_batches(
+                agent,
+                &mut Vec::new(),
+                batch_size,
+                true,
+                &sender,
+            )
             .await;
-        crate::discovery::send_discovery_batches(agent, &mut logs, batch_size, true, &sender).await;
+            return;
+        };
+        discover_cursor_batches(
+            &home,
+            now,
+            since_secs,
+            access,
+            self.duplicate_fork_detector,
+            (agent, batch_size, sender),
+        )
+        .await;
     }
 
     /// Owns `~/.cursor/{projects,chats}/**` (CLI) and `<app-config>/Cursor/User/**`
@@ -222,8 +241,30 @@ async fn discover_recent_in_with_project_access(
     if !access.is_current() {
         return Vec::new();
     }
-    let mut discovered: HashMap<String, CursorDiscoveredSession> = HashMap::new();
+    let mut discovered = discover_cursor_cli_and_legacy(home, now, since_secs, access).await;
+    for candidate in discover_desktop_sessions(home, now, since_secs, duplicate_fork_detector).await
+    {
+        merge_cursor_session(&mut discovered, candidate);
+    }
+    let mut logs = discovered
+        .into_values()
+        .map(|candidate| candidate.log)
+        .collect::<Vec<_>>();
+    logs.sort_by(|a, b| {
+        a.updated_at
+            .cmp(&b.updated_at)
+            .then_with(|| a.source_label().cmp(&b.source_label()))
+    });
+    logs
+}
 
+async fn discover_cursor_cli_and_legacy(
+    home: &Path,
+    now: i64,
+    since_secs: i64,
+    access: &ProjectAccessSnapshot,
+) -> HashMap<String, CursorDiscoveredSession> {
+    let mut discovered = HashMap::new();
     let ws_root = app_config_dir_in("Cursor", home)
         .join("User")
         .join("workspaceStorage");
@@ -255,24 +296,7 @@ async fn discover_recent_in_with_project_access(
         merge_cursor_session(&mut discovered, candidate);
     }
 
-    let desktop_logs =
-        discover_desktop_sessions(home, now, since_secs, duplicate_fork_detector).await;
-    for candidate in desktop_logs {
-        merge_cursor_session(&mut discovered, candidate);
-    }
-
-    let mut logs = discovered
-        .into_values()
-        .map(|candidate| candidate.log)
-        .collect::<Vec<_>>();
-
-    logs.sort_by(|a, b| {
-        a.updated_at
-            .unwrap_or_default()
-            .cmp(&b.updated_at.unwrap_or_default())
-            .then_with(|| a.source_label().cmp(&b.source_label()))
-    });
-    logs
+    discovered
 }
 
 #[cfg(test)]
@@ -802,15 +826,30 @@ fn query_cursor_desktop_sessions(
     since_secs: i64,
     duplicate_fork_detector: Option<DuplicateForkDetector>,
 ) -> Vec<CursorDiscoveredSession> {
+    let mut logs = Vec::new();
+    let _ = visit_cursor_desktop_sessions(ws_root, global_db, now, since_secs, |composer| {
+        logs.extend(composer.render(duplicate_fork_detector));
+        ControlFlow::Continue(())
+    });
+    logs
+}
+
+fn visit_cursor_desktop_sessions(
+    ws_root: &Path,
+    global_db: &Path,
+    now: i64,
+    since_secs: i64,
+    mut visit: impl FnMut(DesktopComposer<'_>) -> ControlFlow<()>,
+) -> ControlFlow<()> {
     let cutoff_ms = now.saturating_sub(since_secs).saturating_mul(1000);
     let global = match open_sqlite_readonly(global_db) {
         Ok(conn) => conn,
-        Err(_) => return Vec::new(),
+        Err(_) => return ControlFlow::Continue(()),
     };
-    let mut logs = query_indexed_composers(&global, global_db, ws_root, cutoff_ms);
+    query_indexed_composers(&global, global_db, ws_root, cutoff_ms, &mut visit)?;
     let workspace_dirs = match crate::discovery::source_fs::read_dir(ws_root) {
         Ok(entries) => entries,
-        Err(_) => return logs,
+        Err(_) => return ControlFlow::Continue(()),
     };
 
     for workspace_entry in workspace_dirs.flatten() {
@@ -834,7 +873,7 @@ fn query_cursor_desktop_sessions(
         for mut composer in composers.iter().cloned() {
             // On newer builds the global index identifies the owner. Focused IDs
             // in the workspace blob also name composers from other workspaces.
-            if indexed_composer_workspace(&global, &composer.composer_id).is_some() {
+            if indexed_composer_owner(&global, &composer.composer_id).is_some() {
                 continue;
             }
             // Cursor's migrated workspace blob (`hasMigratedComposerData: true`)
@@ -849,21 +888,17 @@ fn query_cursor_desktop_sessions(
             if composer.last_updated_at < cutoff_ms {
                 continue;
             }
-            let fork_observation = duplicate_fork_detector.and_then(|detect| {
-                cursor_duplicate_observation(detect, &global, &composers, &composer)
-            });
-            logs.extend(desktop_composer_candidate(
-                &global,
-                &composer,
+            visit(DesktopComposer {
+                global: &global,
+                composer: &composer,
                 workspace_id,
-                cwd.as_deref(),
-                fork_observation.as_ref(),
-                false,
-            ));
+                cwd: cwd.as_deref(),
+                peers: Some(&composers),
+            })?;
         }
     }
 
-    logs
+    ControlFlow::Continue(())
 }
 
 fn open_sqlite_readonly(path: &Path) -> rusqlite::Result<Connection> {
@@ -1059,7 +1094,7 @@ fn build_desktop_cursor_session_content(
     composer_id: &str,
     cwd: Option<&str>,
     fork_observation: Option<&ForkObservation>,
-    workspace: Option<(&str, bool)>,
+    workspace: Option<(&str, bool, Option<bool>)>,
 ) -> Option<String> {
     let snapshot = global.unchecked_transaction().ok()?;
     let global = &*snapshot;
@@ -1069,16 +1104,15 @@ fn build_desktop_cursor_session_content(
         &format!("composerData:{composer_id}"),
     )?;
     let composer = serde_json::from_str::<Value>(&composer_raw).ok()?;
+    let indexed = workspace.is_some_and(|(_, indexed, _)| indexed);
+    let indexed_owner = indexed_composer_owner(global, composer_id);
     if composer
         .get("composerId")
         .and_then(Value::as_str)
         .is_some_and(|id| id != composer_id)
-        || workspace.is_some_and(|(workspace_id, indexed)| {
+        || workspace.is_some_and(|(workspace_id, indexed, _)| {
             (indexed
-                && indexed_composer_workspace(global, composer_id)
-                    .flatten()
-                    .as_deref()
-                    != Some(workspace_id))
+                && indexed_owner.as_ref().and_then(|(id, _)| id.as_deref()) != Some(workspace_id))
                 || [
                     composer.get("workspaceId"),
                     composer.pointer("/workspaceIdentifier/id"),
@@ -1090,12 +1124,31 @@ fn build_desktop_cursor_session_content(
     {
         return None;
     }
+    let indexed_flag = indexed_owner.and_then(|(_, is_subagent)| is_subagent);
+    let owner_flags = [
+        workspace.and_then(|(_, _, is_subagent)| is_subagent),
+        indexed_flag,
+        composer.get("isSubagent").and_then(|value| {
+            value
+                .as_bool()
+                .or_else(|| value.as_i64().map(|value| value != 0))
+        }),
+    ];
+    let is_subagent = if owner_flags.contains(&Some(true)) {
+        Some(true)
+    } else if indexed {
+        indexed_flag
+    } else {
+        owner_flags.into_iter().flatten().max()
+    };
     let model = composer
         .pointer("/modelConfig/modelName")
         .or_else(|| composer.pointer("/lastUsedModel/name"))
         .or_else(|| composer.pointer("/model/name"))
         .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty());
+        .filter(|value| {
+            !value.trim().is_empty() && value.len() <= crate::analysis::EVIDENCE_STRING_CAP
+        });
 
     let mut header_ids = composer
         .get("fullConversationHeadersOnly")
@@ -1133,7 +1186,7 @@ fn build_desktop_cursor_session_content(
         .get("headerLog")
         .is_some_and(|value| !value.is_null())
     {
-        if !header_ids.is_empty() || !no_legacy_order {
+        if !indexed || !header_ids.is_empty() || !no_legacy_order {
             return None;
         }
         for header in read_cursor_header_chunks(global, composer_id, &composer)? {
@@ -1171,9 +1224,7 @@ fn build_desktop_cursor_session_content(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let mut lines = Vec::new();
-    lines.push(
-        json!({
+    let mut output = json!({
             "sessionId": composer_id,
             "session_id": composer_id,
             "cwd": cwd,
@@ -1184,11 +1235,15 @@ fn build_desktop_cursor_session_content(
             "lastUpdatedAt": composer.get("lastUpdatedAt").and_then(Value::as_i64),
             "cursor_source": "desktop_state_vscdb",
             "cursor_scope_ordering": if scope_ordering_proven { "recorded_headers" } else { "unproven" },
+            "isSubagent": is_subagent,
             "workspaceId": composer.get("workspaceId").and_then(Value::as_str),
             FORK_OBSERVATION_KEY: fork_observation,
-        })
-        .to_string(),
-    );
+        }).to_string();
+    let header_len = output.len();
+    const LIMIT_MARKER: &str = "\n{\"type\":\"__composer_byte_limit__\"}";
+    if header_len + LIMIT_MARKER.len() > MAX_CURSOR_STORE_BYTES {
+        return None;
+    }
 
     let mut bytes = 0;
     for bubble_id in header_ids {
@@ -1199,83 +1254,24 @@ fn build_desktop_cursor_session_content(
         );
         bytes += bubble_raw.as_ref().map_or(0, String::len);
         if bytes > MAX_CURSOR_STORE_BYTES {
-            lines.push(json!({"type":"__missing_bubble__","bubbleId":bubble_id}).to_string());
+            output.push_str(LIMIT_MARKER);
             break;
         }
-        let Some(bubble) = bubble_raw.and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        else {
-            lines.push(json!({"type":"__missing_bubble__","bubbleId":bubble_id}).to_string());
+        let Some(line) = cursor_composer_bubble_line(
+            &bubble_id,
+            bubble_raw.as_deref(),
+            chunk_roles.get(&bubble_id).copied(),
+        ) else {
             continue;
         };
-        if let Some(role) = chunk_roles.get(&bubble_id)
-            && (bubble.get("bubbleId").and_then(Value::as_str) != Some(bubble_id.as_str())
-                || bubble.get("type").and_then(Value::as_u64) != Some(*role))
-        {
-            lines.push(json!({"type":"__missing_bubble__","bubbleId":bubble_id}).to_string());
-            continue;
+        if output.len() + 1 + line.len() + LIMIT_MARKER.len() > MAX_CURSOR_STORE_BYTES {
+            output.push_str(LIMIT_MARKER);
+            break;
         }
-        let Some(role) = cursor_role_for_value(&bubble) else {
-            lines.push(json!({"type":"__unknown_bubble_role__","bubbleId":bubble_id}).to_string());
-            continue;
-        };
-        if role == "assistant"
-            && bubble.get("toolFormerData").is_some()
-            && bubble.get("bubbleId").and_then(Value::as_str) != Some(bubble_id.as_str())
-        {
-            lines
-                .push(json!({"type":"__invalid_tool_identity__","bubbleId":bubble_id}).to_string());
-            continue;
-        }
-        let content = extract_cursor_bubble_text(&bubble);
-        if content.is_none() && (role == "user" || bubble.get("toolFormerData").is_none()) {
-            if role == "user" {
-                lines.push(
-                    json!({"type":"__unavailable_user_content__","bubbleId":bubble_id}).to_string(),
-                );
-            }
-            continue;
-        };
-        lines.push(
-            json!({
-                "role": role,
-                "content": content.unwrap_or_default(),
-                "cursor_tool_result": cursor_native_tool_fields(&bubble),
-                "timestamp": bubble.get("createdAt").and_then(Value::as_str),
-                "model": bubble.pointer("/modelInfo/modelName").and_then(Value::as_str).or(model),
-                "bubbleId": bubble_id,
-            })
-            .to_string(),
-        );
+        output.push('\n');
+        output.push_str(&line);
     }
-
-    if lines.len() == 1 {
-        None
-    } else {
-        Some(lines.join("\n"))
-    }
-}
-
-fn cursor_native_tool_fields(bubble: &Value) -> Value {
-    let Some(tool) = bubble.get("toolFormerData").and_then(Value::as_object) else {
-        return Value::Null;
-    };
-    let mut fields = serde_json::Map::new();
-    for key in ["name", "toolCallId", "status", "params", "result"] {
-        if let Some(value) = tool.get(key).and_then(Value::as_str)
-            && value.len() <= crate::analysis::MAX_CONTENT_PART_BYTES
-        {
-            fields.insert(key.into(), Value::String(value.into()));
-        }
-    }
-    if let Some(status) = tool
-        .get("additionalData")
-        .and_then(|value| value.get("status"))
-        .and_then(Value::as_str)
-        .filter(|status| matches!(*status, "success" | "error"))
-    {
-        fields.insert("native_status".into(), Value::String(status.into()));
-    }
-    Value::Object(fields)
+    (output.len() > header_len).then_some(output)
 }
 
 fn query_cursor_bubble_ids(global: &Connection, composer_id: &str) -> Option<Vec<String>> {
@@ -1588,6 +1584,7 @@ fn merge_cursor_candidate_metadata(
     selected: &mut CursorDiscoveredSession,
     other: &CursorDiscoveredSession,
 ) {
+    let bounded = selected.priority == CursorSourcePriority::DesktopComposer;
     let (
         SessionSource::Inline {
             content: selected_content,
@@ -1627,7 +1624,10 @@ fn merge_cursor_candidate_metadata(
             selected_metadata[key] = value.clone();
         }
     }
-    *selected_content = format!("{selected_metadata}\n{selected_rest}");
+    let metadata = selected_metadata.to_string();
+    if !bounded || metadata.len() + 1 + selected_rest.len() <= MAX_CURSOR_STORE_BYTES {
+        *selected_content = format!("{metadata}\n{selected_rest}");
+    }
 }
 
 fn cursor_discovered_key(candidate: &CursorDiscoveredSession) -> String {

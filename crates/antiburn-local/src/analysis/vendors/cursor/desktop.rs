@@ -47,6 +47,7 @@ impl<'a> DesktopEvidence<'a> {
         self.ordered =
             value.get("cursor_scope_ordering").and_then(Value::as_str) == Some("recorded_headers");
         self.root = self.input.fork_parent_session_id.is_none()
+            && value.get("isSubagent").and_then(Value::as_bool) == Some(false)
             && value
                 .get(crate::discovery::FORK_OBSERVATION_KEY)
                 .is_some_and(Value::is_null);
@@ -262,6 +263,7 @@ mod tests {
             source_format,
             json!({"output":"Parser failed", "exitCode":1,"notInterrupted":true,"rejected":false}),
             None,
+            Some(false),
         )
     }
 
@@ -272,9 +274,10 @@ mod tests {
         source_format: SourceFormat,
         result: Value,
         native_status: Option<&str>,
+        is_subagent: Option<bool>,
     ) -> CompositeSink {
         let values = [
-            json!({"session_id":"synthetic", "cursor_source":"desktop_state_vscdb", "cursor_scope_ordering":if ordered {"recorded_headers"} else {"unproven"}, "local_fork_observation":null}),
+            json!({"session_id":"synthetic", "cursor_source":"desktop_state_vscdb", "cursor_scope_ordering":if ordered {"recorded_headers"} else {"unproven"}, "local_fork_observation":null, "isSubagent":is_subagent}),
             json!({"role":"user", "bubbleId":"request", "timestamp":"2026-01-01T00:00:00Z", "content":"Fix the parser failure."}),
             json!({"role":"assistant", "bubbleId":"bubble/t:call\nresult", "model":"synthetic", "timestamp":"2026-01-01T00:00:01Z", "content":"", "cursor_tool_result":{
                 "toolCallId": if missing_call {Value::Null} else {json!("call\nresult")}, "name":"run_terminal_command_v2", "status":"completed", "params":json!({"command":"cargo test parser"}).to_string(), "result":result.to_string(), "native_status":native_status
@@ -323,6 +326,7 @@ mod tests {
                 SourceFormat::CursorIdeComposer,
                 json!({"output":"native result", "rejected":false,"notInterrupted":true}),
                 native,
+                Some(false),
             );
             let result = &sink.tool_result_observations()[0];
             assert_eq!(result.status, expected);
@@ -346,6 +350,7 @@ mod tests {
             SourceFormat::CursorIdeComposer,
             json!({"output":"native result", "exitCode":"invalid"}),
             Some("success"),
+            Some(false),
         );
         let result = &sink.tool_result_observations()[0];
         assert_eq!(result.status, ToolResultStatus::Unknown);
@@ -357,10 +362,30 @@ mod tests {
             SourceFormat::CursorIdeComposer,
             json!({"output":"native result", "exitCode":"invalid", "rejected":true}),
             Some("success"),
+            Some(false),
         );
         let result = &sink.tool_result_observations()[0];
         assert_eq!(result.status, ToolResultStatus::Interrupted);
         assert_eq!(result.completeness, ToolResultCompleteness::Incomplete);
+    }
+
+    #[test]
+    fn child_and_unknown_ownership_cannot_claim_root_evidence() {
+        for owner in [Some(true), None] {
+            let sink = read_result(
+                true,
+                false,
+                false,
+                SourceFormat::CursorIdeComposer,
+                json!({"output":"result", "exitCode":0}),
+                None,
+                owner,
+            );
+            assert_eq!(
+                sink.tool_result_observations()[0].completeness,
+                ToolResultCompleteness::UnsafeOwnership
+            );
+        }
     }
 
     #[test]
