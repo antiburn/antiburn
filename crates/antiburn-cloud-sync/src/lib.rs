@@ -2,6 +2,8 @@
 //! Enable the explicit `cloud` feature to use the runtime.
 
 #[cfg(feature = "cloud")]
+pub mod policy;
+#[cfg(feature = "cloud")]
 pub mod queue;
 #[cfg(feature = "cloud")]
 pub mod runtime;
