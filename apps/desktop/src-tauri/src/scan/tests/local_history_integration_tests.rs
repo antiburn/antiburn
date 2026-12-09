@@ -262,11 +262,26 @@ async fn pi_history_preserves_verified_grouping_after_worktree_removal_and_expir
     assert_eq!(saved_checkout.3, origin);
     assert!(saved_checkout.4 >= now);
 
+    let moved = worktree.with_file_name("moved-worktree");
+    git(
+        &main,
+        &[
+            "worktree",
+            "move",
+            worktree.to_str().unwrap(),
+            moved.to_str().unwrap(),
+        ],
+    );
+    assert!(!cwd.exists());
+    assert!(moved.join("src").is_dir());
+    index(&store, &home, discover_pi(now).await, now).await;
+    assert_eq!(store.session(&key(observed)).unwrap(), Some(row.clone()));
+    assert_eq!(observe(&store, observed), Some(saved_checkout.clone()));
     let cold_path = pi_session(&home, cold, &cwd, now, now);
     let cold_bytes = std::fs::read(&cold_path).unwrap();
     git(
         &main,
-        &["worktree", "remove", "--force", worktree.to_str().unwrap()],
+        &["worktree", "remove", "--force", moved.to_str().unwrap()],
     );
     assert!(!cwd.exists());
     let expired_path = pi_session(&home, expired, &cwd, boundary - 1, now);
