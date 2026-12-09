@@ -530,7 +530,10 @@ impl Queue {
                       DROP INDEX IF EXISTS sync_outstanding;
                       CREATE INDEX IF NOT EXISTS sync_outstanding_with_blocked
                      ON sync_deliveries (issuer, resource, account_id, source_id)
-                      WHERE state IN ('selected', 'frozen', 'blocked');
+                     WHERE state IN ('selected', 'frozen', 'blocked');
+                     CREATE INDEX IF NOT EXISTS sync_retry_status
+                     ON sync_deliveries (issuer, resource, account_id, ready_at_ms)
+                     WHERE state IN ('selected', 'frozen') AND failures > 0;
                      CREATE INDEX IF NOT EXISTS sync_accepted_activity
                      ON sync_deliveries (
                          issuer, resource, account_id, destination_id, source_id,
@@ -765,11 +768,17 @@ impl Queue {
         account_id: &str,
     ) -> Result<UploadProgress> {
         Ok(transaction.query_row(
-            "SELECT count(sync_pending_integrity.capture_id),
-                    count(CASE WHEN failures > 0 AND ready_at_ms > ?4 THEN 1 END)
-             FROM sync_deliveries LEFT JOIN sync_pending_integrity USING (capture_id)
-             WHERE issuer = ?1 AND resource = ?2 AND account_id = ?3
-               AND state IN ('selected', 'frozen')",
+            "SELECT (
+                 SELECT count(*)
+                 FROM sync_pending_integrity AS pending
+                 CROSS JOIN sync_deliveries AS job USING (capture_id)
+                 WHERE job.issuer = ?1 AND job.resource = ?2 AND job.account_id = ?3
+                   AND job.state IN ('selected', 'frozen')
+             ), (
+                 SELECT count(*) FROM sync_deliveries
+                 WHERE issuer = ?1 AND resource = ?2 AND account_id = ?3
+                   AND state IN ('selected', 'frozen') AND failures > 0 AND ready_at_ms > ?4
+             )",
             params![service.issuer, service.resource, account_id, now_ms()],
             |row| {
                 Ok(UploadProgress {
