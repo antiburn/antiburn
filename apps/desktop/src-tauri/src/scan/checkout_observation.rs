@@ -26,7 +26,20 @@ pub(super) async fn observe(
         .ok()
         .flatten()
         .filter(|dir| dir.file_name().is_some_and(|name| name == ".git"))
-        .filter(|dir| dir.parent() == Some(project_root))
+        .filter(|dir| {
+            let Some(parent) = dir.parent() else {
+                return false;
+            };
+            // Git may omit the verbatim prefix that Windows canonicalization adds.
+            #[cfg(windows)]
+            let matches = {
+                use antiburn_local::repositories::normalize_for_prefix;
+                normalize_for_prefix(parent) == normalize_for_prefix(project_root)
+            };
+            #[cfg(not(windows))]
+            let matches = parent == project_root;
+            matches
+        })
         .and_then(|_| project_root.to_str().map(str::to_owned));
     if !git_access(checkout_root).is_allowed()
         || checkout_identity(checkout_root).await.as_deref() != Some(&identity)
