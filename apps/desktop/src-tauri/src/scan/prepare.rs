@@ -683,12 +683,14 @@ mod tests {
         git_command(&fixture.cwd, &["init", "-q"]);
         let next_pass = NonRepositoryCwds::default();
         let root = resolve_session_checkout(&record, cwd, &allow, &allow, Some(&next_pass)).await;
+        let Ok(CheckoutResolution::Repository { root, direct: true }) = root else {
+            panic!("expected a direct checkout, got {root:?}");
+        };
         assert_eq!(
-            root,
-            Ok(CheckoutResolution::Repository {
-                root: fixture.cwd.clone(),
-                direct: true,
-            })
+            tokio::fs::canonicalize(root)
+                .await
+                .expect("canonical Git checkout"),
+            fixture.cwd
         );
         assert!(next_pass.lock().unwrap().is_empty());
     }
