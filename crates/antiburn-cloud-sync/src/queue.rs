@@ -11,7 +11,7 @@ use std::{
     fmt,
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
 use tokio::sync::{Notify, Semaphore};
@@ -217,6 +217,7 @@ pub struct Outstanding {
 pub struct Queue {
     path: Arc<PathBuf>,
     blocking: Arc<Semaphore>,
+    database: Arc<Mutex<()>>,
     pub(crate) wake: Arc<Notify>,
 }
 
@@ -240,6 +241,7 @@ impl Queue {
         let queue = Self {
             path: Arc::new(path),
             blocking: Arc::new(Semaphore::new(1)),
+            database: Arc::default(),
             wake: Arc::new(Notify::new()),
         };
         queue
@@ -253,6 +255,14 @@ impl Queue {
                       CREATE TABLE IF NOT EXISTS sync_finalization_replays (
                           capture_id TEXT PRIMARY KEY NOT NULL,
                           replays INTEGER NOT NULL
+                      ) STRICT;
+                      CREATE TABLE IF NOT EXISTS sync_destination_retries (
+                          issuer TEXT NOT NULL,
+                          resource TEXT NOT NULL,
+                          account_id TEXT NOT NULL,
+                          destination_id TEXT NOT NULL,
+                          ready_at_ms INTEGER NOT NULL,
+                          PRIMARY KEY (issuer, resource, account_id, destination_id)
                       ) STRICT;
                      CREATE TABLE IF NOT EXISTS sync_deliveries (
                          capture_id TEXT PRIMARY KEY NOT NULL,
@@ -484,9 +494,15 @@ impl Queue {
             };
             let query = format!(
                 "SELECT selection, state, export_started, failures
-                 FROM sync_deliveries
+                 FROM sync_deliveries AS delivery
                  WHERE state IN ({states}) AND ready_at_ms <= ?1
                    AND capture_id NOT IN (?2, ?3) AND spool_released = 0
+                   AND (state = 'accepted' OR NOT EXISTS (
+                       SELECT 1 FROM sync_destination_retries AS retry
+                       WHERE retry.issuer = delivery.issuer AND retry.resource = delivery.resource
+                         AND retry.account_id = delivery.account_id
+                         AND retry.destination_id = delivery.destination_id AND retry.ready_at_ms > ?1
+                   ))
                  ORDER BY activity_at_ms DESC, source_id, destination_id, issuer, resource, capture_id
                  LIMIT 1"
             );
@@ -510,20 +526,24 @@ impl Queue {
 
     /// Run directly on the export worker between spool publication and reserve.
     pub(crate) fn mark_reservation_intent(&self, capture_id: &str) -> Result<()> {
-        expect_one(open(&self.path)?.execute(
-            "UPDATE sync_deliveries SET export_started = 1 WHERE capture_id = ?1 AND state = 'selected'",
-            [capture_id],
-        )?)
+        self.run_blocking(|connection| {
+            expect_one(connection.execute(
+                "UPDATE sync_deliveries SET export_started = 1 WHERE capture_id = ?1 AND state = 'selected'",
+                [capture_id],
+            )?)
+        })
     }
 
     /// Charge a recovery turn before replay. A process restart cannot restore
     /// the budget after a request may have reached the service.
     pub(crate) fn claim_finalization_replay(&self, capture_id: &str, limit: u32) -> Result<bool> {
-        Ok(open(&self.path)?.execute(
-            "INSERT INTO sync_finalization_replays (capture_id, replays) VALUES (?1, 1)
-             ON CONFLICT (capture_id) DO UPDATE SET replays = replays + 1 WHERE replays < ?2",
-            params![capture_id, limit],
-        )? == 1)
+        self.run_blocking(|connection| {
+            Ok(connection.execute(
+                "INSERT INTO sync_finalization_replays (capture_id, replays) VALUES (?1, 1)
+                 ON CONFLICT (capture_id) DO UPDATE SET replays = replays + 1 WHERE replays < ?2",
+                params![capture_id, limit],
+            )? == 1)
+        })
     }
 
     pub(crate) async fn save_entry(
@@ -604,6 +624,28 @@ impl Queue {
         .await
     }
 
+    /// Hold future requests for the saved destination, including new selections.
+    /// Accepted spool entries can still release locally.
+    pub(crate) async fn defer_destination(&self, capture_id: &str, delay: Duration) -> Result<()> {
+        let capture_id = capture_id.to_owned();
+        self.write(move |transaction| {
+            transaction.execute(
+                "DELETE FROM sync_destination_retries WHERE ready_at_ms <= ?1",
+                [now_ms()],
+            )?;
+            expect_one(transaction.execute(
+                "INSERT INTO sync_destination_retries
+                     (issuer, resource, account_id, destination_id, ready_at_ms)
+                 SELECT issuer, resource, account_id, destination_id, ?2
+                 FROM sync_deliveries WHERE capture_id = ?1
+                 ON CONFLICT (issuer, resource, account_id, destination_id)
+                 DO UPDATE SET ready_at_ms = max(ready_at_ms, excluded.ready_at_ms)",
+                params![capture_id, due_at(delay)],
+            )?)
+        })
+        .await
+    }
+
     pub(crate) async fn release(&self, capture_id: &str) -> Result<()> {
         self.update(
             capture_id,
@@ -646,14 +688,24 @@ impl Queue {
             .acquire_owned()
             .await
             .map_err(|_| QueueError::Unavailable)?;
-        let path = self.path.clone();
+        let queue = self.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let mut connection = open(&path)?;
-            work(&mut connection)
+            queue.run_blocking(work)
         })
         .await
         .map_err(|_| QueueError::Unavailable)?
+    }
+
+    /// Share the queue lock with capture checkpoints already on blocking workers.
+    /// Take it only after the blocking task starts.
+    fn run_blocking<T, E: From<QueueError>>(
+        &self,
+        work: impl FnOnce(&mut Connection) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        let _lock = self.database.lock().map_err(|_| QueueError::Unavailable)?;
+        let mut connection = open(&self.path)?;
+        work(&mut connection)
     }
 }
 

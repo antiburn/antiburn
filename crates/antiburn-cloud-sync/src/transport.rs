@@ -3,7 +3,7 @@
 
 use crate::{
     queue::{Delivery, Service},
-    runtime::TransportFactory,
+    runtime::{RetryWait, TransportFactory},
 };
 use antiburn_cloud_capture::{
     CaptureIdentity, CaptureManifest, Chunk, ChunkKey, Error as CaptureError, ReservationRequest,
@@ -111,6 +111,7 @@ impl TransportFactory for HttpTransportFactory {
             known_attempt: None,
             latest_attempt: None,
             finalization_intent: false,
+            retry_wait: None,
         })
     }
 
@@ -143,6 +144,10 @@ impl TransportFactory for HttpTransportFactory {
         }
         Ok(capabilities.max_expanded_bytes.min(MAX_CAPTURE_BYTES))
     }
+
+    fn retry_wait(&self, transport: &HttpTransport) -> Option<RetryWait> {
+        transport.retry_wait
+    }
 }
 
 /// Bridge the capture library's synchronous checkpoint API to Tokio HTTP.
@@ -157,6 +162,7 @@ pub struct HttpTransport {
     known_attempt: Option<UploadAttempt>,
     latest_attempt: Option<UploadAttempt>,
     finalization_intent: bool,
+    retry_wait: Option<RetryWait>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -242,7 +248,7 @@ impl HttpTransport {
     }
 
     fn request<E: From<TransportError>>(
-        &self,
+        &mut self,
         route: Route<'_>,
         body: &impl Serialize,
         check_spool: &dyn Fn() -> Result<(), E>,
@@ -276,7 +282,9 @@ impl HttpTransport {
         check_spool()?;
         request = request.bearer_auth(self.bearer(route.operation())?);
         check_spool()?;
-        Ok(self.runtime.block_on(send_api(request, route))?)
+        Ok(self
+            .runtime
+            .block_on(send_api(request, route, &mut self.retry_wait))?)
     }
 
     fn decode<T: DeserializeOwned>(&mut self, response: ApiResponse) -> Result<T, TransportError> {
@@ -742,13 +750,27 @@ fn debug_loopback_http(url: &Url) -> bool {
 async fn send_api(
     request: RequestBuilder,
     route: Route<'_>,
+    retry_wait: &mut Option<RetryWait>,
 ) -> Result<ApiResponse, TransportError> {
     let mut response = request.send().await.map_err(|_| TransportError::Offline)?;
     let status = response.status().as_u16();
     match status {
         401 => return Err(TransportError::Unauthorized),
+        403 => {
+            let minimum = Duration::from_secs(60);
+            let delay = retry_after(response.headers())
+                .unwrap_or(minimum)
+                .max(minimum);
+            *retry_wait = Some(RetryWait::Destination(delay));
+            return Err(TransportError::Unauthorized);
+        }
         409 => return Err(TransportError::Conflict),
-        500..=599 => return Err(TransportError::Offline),
+        429 | 500..=599 => {
+            *retry_wait = retry_after(response.headers()).map(RetryWait::Delivery);
+            if status != 429 {
+                return Err(TransportError::Offline);
+            }
+        }
         _ => {}
     }
     let body = read_bounded(&mut response).await?;
@@ -778,6 +800,26 @@ async fn send_api(
         body,
         attempt,
     })
+}
+
+/// Accept one delay or HTTP date and bound the service-directed wait.
+fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let mut values = headers.get_all(reqwest::header::RETRY_AFTER).iter();
+    let value = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let seconds = value.parse::<u64>().ok().or_else(|| {
+        time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc2822)
+            .ok()
+            .map(|deadline| {
+                deadline
+                    .unix_timestamp()
+                    .saturating_sub(time::OffsetDateTime::now_utc().unix_timestamp())
+                    .max(1) as u64
+            })
+    })?;
+    Some(Duration::from_secs(seconds.clamp(1, 300)))
 }
 
 async fn read_bounded(response: &mut Response) -> Result<Vec<u8>, TransportError> {
