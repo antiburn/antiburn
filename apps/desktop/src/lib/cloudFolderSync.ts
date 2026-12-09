@@ -47,7 +47,7 @@ export type CloudFolderSyncSnapshot = {
 }
 
 /** All folder intent in one revision. UI paths and counts never cross this write boundary. */
-export type CloudFolderSyncConfirmation = {
+type CloudFolderSyncConfirmation = {
   expectedRevision: string
   mode: "onboarding" | "settings"
   selection: CloudFolderSyncSnapshot["saved"]
@@ -57,7 +57,7 @@ export type CloudFolderSyncConfirmation = {
 }
 
 /** Success means the desktop committed this exact request before replying. */
-export type CloudFolderSyncSaveResult =
+type CloudFolderSyncSaveResult =
   | { outcome: "saved"; revision: string; saved: CloudFolderSyncSnapshot["saved"] }
   | { outcome: "conflict" }
   | {

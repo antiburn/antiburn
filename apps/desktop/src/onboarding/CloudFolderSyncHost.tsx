@@ -128,7 +128,7 @@ function byteCount(bytes: number) {
 }
 
 /** Only complete coverage can produce exact counts or Up to date. */
-export function folderSyncStatusMessage(status: CloudFolderSyncStatus) {
+function folderSyncStatusMessage(status: CloudFolderSyncStatus) {
   switch (status.state) {
     case "idle":
       return "Sync has not started"
