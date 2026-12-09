@@ -6,9 +6,15 @@
 
 use crate::{Error, RECORD_BYTES, Result};
 use std::ffi::OsString;
+#[cfg(not(windows))]
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
+
+#[cfg(windows)]
+pub(crate) use crate::windows::directory::Directory;
+#[cfg(windows)]
+use crate::windows::directory::Entries;
 
 #[cfg(unix)]
 use std::ffi::{CStr, CString};
@@ -347,9 +353,9 @@ impl Entries {
 /// Keep the cursor between scan turns. It follows no symlink in the source path.
 /// An entry is a name and type hint, never permission to capture a file.
 pub struct SourceDirectoryEntries {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     directory: Directory,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     entries: Entries,
 }
 
@@ -364,14 +370,14 @@ pub struct SourceDirectoryEntry {
 impl SourceDirectoryEntries {
     /// Pin an authorized directory without reading its entries.
     pub fn open(path: &Path) -> Result<Self> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let directory = Directory::source(path)?;
             let entries = directory.entries()?;
             Ok(Self { directory, entries })
         }
 
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = path;
             Err(Error::UnsupportedPlatform)
@@ -380,11 +386,11 @@ impl SourceDirectoryEntries {
 
     /// Record the pinned directory's identity and change times before listing.
     pub fn generation(&self) -> Result<SourceDirectoryGeneration> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             SourceDirectoryGeneration::read(&self.directory)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             Err(Error::UnsupportedPlatform)
         }
@@ -404,7 +410,11 @@ impl SourceDirectoryEntries {
                 kind: self.directory.entry_kind(name),
             }))
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            self.entries.next_entry().map_err(Into::into)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             Err(Error::UnsupportedPlatform)
         }
@@ -430,6 +440,23 @@ impl SourceDirectoryGeneration {
             inode: meta.ino(),
             modified: (meta.mtime(), meta.mtime_nsec()),
             changed: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+
+    #[cfg(windows)]
+    fn read(directory: &Directory) -> Result<Self> {
+        let (device, file_id, modified, changed) = directory.generation()?;
+        let (low, high) = file_id.split_at(8);
+        // The opaque inventory key uses both halves of the Windows file ID.
+        // Store the high half in a slot that Unix uses for subsecond precision.
+        Ok(Self {
+            device,
+            inode: u64::from_le_bytes(low.try_into().map_err(|_| Error::InvalidSource)?),
+            modified: (modified, 0),
+            changed: (
+                changed,
+                i64::from_le_bytes(high.try_into().map_err(|_| Error::InvalidSource)?),
+            ),
         })
     }
 
@@ -461,11 +488,11 @@ impl SourceDirectoryGeneration {
     /// Reopen without following links. An inaccessible or changed directory
     /// cannot settle a native ID for this scan.
     pub fn matches_path(&self, path: &Path) -> Result<bool> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             Ok(*self == Self::read(&Directory::source(path)?)?)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = path;
             Err(Error::UnsupportedPlatform)
@@ -496,12 +523,12 @@ impl Drop for Entries {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 #[derive(Debug)]
 /// Reject native filesystem operations on unsupported platforms.
 pub(crate) struct Directory;
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl Directory {
     pub fn source(_: &Path) -> Result<Self> {
         Err(Error::UnsupportedPlatform)
@@ -567,7 +594,7 @@ pub enum EntryKind {
     File,
     /// Directory, without following a symbolic link.
     Directory,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     /// Symbolic link or a special file.
     Other,
 }
@@ -608,6 +635,7 @@ impl Directory {
         let mut file = self.file("record.next", true)?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        drop(file);
         self.rename("record.next", "record.json")
     }
 }

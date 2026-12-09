@@ -74,7 +74,7 @@ struct CaptureCheckpoint<'a, F> {
 /// state. This value owns the exclusive spool lock and all queue file changes.
 /// Drop it to stop execution; dropping it never cancels captures or deletes
 /// native bytes. Run its blocking methods on a bounded blocking worker, never on
-/// UI or async runtime threads. Other platforms return [`Error::UnsupportedPlatform`].
+/// UI or async runtime threads. Unsupported platforms return [`Error::UnsupportedPlatform`].
 pub struct Spool {
     root: Arc<Directory>,
     root_path: Arc<std::path::PathBuf>,
@@ -87,12 +87,13 @@ pub struct Spool {
 }
 
 impl Spool {
-    /// Create or reopen a private Unix spool and acquire its exclusive lock.
+    /// Create or reopen a private spool and acquire its exclusive lock.
     ///
     /// `root` must be an absolute path with no symlink components and an existing
-    /// parent. Directories must belong to the effective user with mode `0700`;
-    /// files require mode `0600` and one hard link. Another executor returns
-    /// [`Error::Busy`].
+    /// parent. On Unix, directories require mode `0700` and files require
+    /// mode `0600`. On Windows, the spool requires a fixed local drive and
+    /// protected current-user ACLs. Both require private ownership and one
+    /// hard link per file. Another executor returns [`Error::Busy`].
     ///
     /// Opening removes an unpublished directory only when it is empty or holds
     /// just its complete initial record. Conflicting names for one ID stay in

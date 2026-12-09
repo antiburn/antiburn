@@ -247,7 +247,7 @@ grant it belongs to.
 The loopback page reports approval, denial, or an invalid return link. When it
 receives a valid approval, it asks the user to return to Desktop. Desktop
 confirms sign-in only after it exchanges the approval code, verifies the
-connection, and saves the refresh credential in the OS keyring. Desktop uses
+connection, and saves the refresh credential in the OS credential store. Desktop uses
 the workspace list, not the browser return, to determine eligible destinations.
 
 ## Credential and logout safety
@@ -297,9 +297,10 @@ returned with `stale: true`.
 ### Device credentials
 
 Opaque access tokens expire after at most 15 minutes. The app and CLI keep
-them in memory. Only the OS keyring stores rotating refresh
-tokens. There is no plaintext or database fallback. The connection has a fixed
-one-year deadline. Refresh does not extend that deadline.
+them in memory. The OS keyring stores rotating refresh tokens on macOS and
+Linux. On Windows, Desktop stores a DPAPI-encrypted file bound to the current
+Windows user. There is no plaintext or database fallback. The connection has a
+fixed one-year deadline. Refresh does not extend that deadline.
 
 Desktop bounds synchronous Cloud work before it enters Tokio's blocking pool.
 Workspace and folder reads can run while a save or scan is in progress.
@@ -321,7 +322,10 @@ On macOS the directory is `~/Library/Application Support/ai.antiburn.desktop`.
 The profile lock `cloud/auth/owner.lock` has a stable name across versions.
 The state file contains `version`, `generation` and `state`. Missing state means
 signed out. Desktop rejects an unknown version and keeps its contents intact.
-Desktop binds the versioned OS keyring entry to the profile, issuer and resource.
+Desktop binds the versioned credential to the profile, issuer and resource.
+Windows checks the old Credential Manager entry only when the protected file
+is absent. On sign-out, Windows removes the old entry before deleting the
+protected file.
 Only the credential for the committed active generation can restore access.
 If Desktop stops after saving the first credential but before committing active
 state, restart closes that pending generation and cleans up its proof.

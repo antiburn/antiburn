@@ -301,6 +301,14 @@ impl Guard {
             file.write_all(&bytes)
                 .and_then(|()| file.sync_all())
                 .map_err(|_| Failure::CredentialFailed)?;
+            drop(file);
+            #[cfg(windows)]
+            antiburn_local::paths::state_files::replace_file_durable_blocking(
+                &temporary,
+                &self.directory.join("state.json"),
+            )
+            .map_err(|_| Failure::CredentialFailed)?;
+            #[cfg(not(windows))]
             fs::rename(&temporary, self.directory.join("state.json"))
                 .map_err(|_| Failure::CredentialFailed)?;
             sync_directory(&self.directory)

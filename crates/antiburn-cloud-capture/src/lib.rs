@@ -50,6 +50,8 @@ mod spool;
 mod sqlite_native;
 #[cfg(feature = "cloud")]
 mod stream;
+#[cfg(all(feature = "cloud", windows))]
+pub mod windows;
 
 #[cfg(feature = "cloud")]
 pub use codex::{CodexHeaderPolicy, reopen_codex, reopen_codex_with_policy};

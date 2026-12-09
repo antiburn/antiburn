@@ -165,6 +165,10 @@ impl Spool {
                 return Err(Error::Busy);
             }
         }
+        #[cfg(windows)]
+        if !crate::windows::same_file(&lock, &self._lock)? {
+            return Err(Error::Busy);
+        }
         drop(lock);
         Ok(())
     }

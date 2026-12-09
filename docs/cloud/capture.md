@@ -649,12 +649,14 @@ Unix spool directories use mode `0700`; files use `0600`, belong to the effectiv
 user, and have one hard link. The queue rejects shared modes and symlinks.
 Operations stay relative to admitted directory handles, including iteration,
 creation, record replacement, and deletion. An exclusive lock admits one
-executor across processes. The Windows library code requires a fixed local
-drive and protected current-user access. The Windows cross-check does not
-establish runtime capture or Desktop sync support.
+executor across processes. The Windows spool requires a fixed local drive and
+a protected ACL that grants access to the current user. It rejects reparse
+points and files with more than one hard link. Windows Desktop capture remains
+unavailable pending native tests.
 
 Chunks and queue records are synced before publication. Record updates use
-write, file sync, atomic rename, and directory sync. Before reserve, the spool
+write, file sync, and atomic rename. Unix also syncs the directory. Windows uses
+a write-through rename. Before reserve, the spool
 writes `.new-<id>/record.next`, renames the file to `record.json`, then renames
 the directory to `<id>`. On restart, it removes an unpublished directory if it
 is empty or contains only the complete initial record for that ID under either

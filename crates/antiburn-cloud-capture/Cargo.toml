@@ -11,7 +11,7 @@ publish = false
 
 [features]
 default = []
-cloud = ["dep:base64", "dep:errno", "dep:flate2", "dep:libc", "dep:md-5", "dep:rusqlite", "dep:serde", "dep:serde_json", "dep:sha2"]
+cloud = ["dep:base64", "dep:errno", "dep:flate2", "dep:libc", "dep:md-5", "dep:rusqlite", "dep:serde", "dep:serde_json", "dep:sha2", "dep:windows-sys"]
 
 [dependencies]
 flate2 = { version = "1", optional = true }
@@ -25,6 +25,17 @@ errno = { version = "0.3", optional = true }
 libc = { version = "0.2", optional = true }
 md-5 = { version = "0.11", optional = true }
 rusqlite = { version = "0.32.1", features = ["bundled", "blob", "hooks", "limits"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", optional = true, features = [
+  "Wdk_Foundation",
+  "Wdk_Storage_FileSystem",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+  "Win32_System_Threading",
+  "Win32_System_WindowsProgramming",
+] }
 
 [dev-dependencies]
 jsonschema = { version = "0.61.2", default-features = false }
