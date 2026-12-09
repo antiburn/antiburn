@@ -396,19 +396,17 @@ function Identity({
   folder,
   blocked = false,
   childCount = 0,
-  includeSubfolders = childCount > 0,
 }: {
   folder: Folder
   blocked?: boolean
   childCount?: number
-  includeSubfolders?: boolean
 }) {
   const Icon = blocked ? FolderLock : folder.kind === "repository" ? FolderGit2 : FolderIcon
   const counts = folder.counts
   const sessionCount = folder.sessionCount
   let sessionLabel: string | undefined
   if (sessionCount) {
-    const count = includeSubfolders ? sessionCount.subtree : sessionCount.exact
+    const count = childCount > 0 ? sessionCount.subtree : sessionCount.exact
     if (sessionCount.status !== "lower-bound" || count > 0) {
       sessionLabel = `${count} ${count === 1 ? "session" : "sessions"}`
       if (sessionCount.status === "last-checked") sessionLabel += " (last checked)"

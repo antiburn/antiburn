@@ -125,7 +125,7 @@ fn recovered_choice_and_suggestion_share_the_editor_id() {
         CatalogStatus::Complete,
     ));
     catalog.merge_suggestions(&suggestions);
-    assert_eq!(catalog.suggestion_ids(), [id.clone()]);
+    assert_eq!(catalog.suggestion_ids(), std::slice::from_ref(&id));
     assert!(!catalog.folders().contains_key("verified-id"));
     assert_eq!(catalog.folders()[&id].access, FolderAccess::Ready);
 }
