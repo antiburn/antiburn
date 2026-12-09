@@ -49,6 +49,7 @@ use antiburn_local::insights::{DetectorId, clean_facts_complete, eligible};
 
 use crate::agents::{supports_analysis, vendor_label};
 use crate::dto::{BillableTokens, OrchestrationStatus, SubagentMember};
+use crate::store::selected_source::{OPENCODE_DATABASE_CURSOR_PREFIX, OpenCodeDatabaseBinding};
 use crate::store::{
     AnalysisRecord, ProjectionRevisions, RelationKind, SessionKey, SourcePublishMode,
     SourcePublishOutcome, Store,
@@ -261,6 +262,7 @@ impl RecordSink for JournalProjectionSink<'_> {
 pub(crate) async fn read_opencode_journal_page(
     source: SessionSource,
     session: String,
+    binding: Option<OpenCodeDatabaseBinding>,
     cursor: Option<OpenCodeJournalCursor>,
     baseline: Option<u64>,
     requires_full_read: bool,
@@ -280,23 +282,32 @@ pub(crate) async fn read_opencode_journal_page(
         OpenCodeJournalReadError::SourceChanged
     );
     tokio::task::spawn_blocking(move || {
-        if !requires_full_read
+        let source_matches = || {
+            binding
+                .as_ref()
+                .is_none_or(|binding| binding.database_path == db_path && binding.matches_file())
+        };
+        anyhow::ensure!(source_matches(), OpenCodeJournalReadError::SourceChanged);
+        let page = if !requires_full_read
             && let Some(cursor) = &cursor
             && !antiburn_local::analysis::opencode_journal_has_new_events(
                 &db_path, &session, cursor,
-            )?
-        {
-            return Ok(None);
-        }
-        // Discovery changes require source validation, not historical replay.
-        antiburn_local::analysis::read_opencode_live_tool_result_page(
-            &db_path,
-            &session,
-            cursor.as_ref(),
-            baseline,
-            &|| signal.observe(),
-        )
-        .map(Some)
+            )? {
+            None
+        } else {
+            // Discovery changes require source validation before the next page.
+            Some(
+                antiburn_local::analysis::read_opencode_live_tool_result_page(
+                    &db_path,
+                    &session,
+                    cursor.as_ref(),
+                    baseline,
+                    &|| signal.observe(),
+                )?,
+            )
+        };
+        anyhow::ensure!(source_matches(), OpenCodeJournalReadError::SourceChanged);
+        Ok(page)
     })
     .await?
 }
@@ -861,6 +872,64 @@ pub async fn locate(
     Explorers::DISK
         .locate_session_source_in_environment(&agent, session_id, wsl_distro)
         .await
+}
+
+/// Resolve the source of an indexed session. Native OpenCode rows keep their
+/// database binding when the provider ID also exists in another store.
+pub(crate) async fn locate_indexed_session_source(
+    agent: AgentKind,
+    record: &crate::store::SessionRecord,
+) -> Option<SessionSource> {
+    if record.wsl_distro.is_none()
+        && let Some(format) = crate::store::native_opencode_sqlite_format(
+            &record.key,
+            &record.source_kind,
+            &record.source_label,
+        )
+    {
+        return locate_opencode_database(&record.key.session_id, format, &record.activity_cursor)
+            .await;
+    }
+    locate(agent, &record.key.session_id, record.wsl_distro.as_deref()).await
+}
+
+/// Resolve a native OpenCode session in the admitted database. A missing or
+/// replaced database must not redirect a read to another profile with the same ID.
+/// Rows without a database binding retain the legacy lookup.
+pub(crate) async fn locate_opencode_database(
+    session_id: &str,
+    format: SourceFormat,
+    activity_cursor: &str,
+) -> Option<SessionSource> {
+    if !activity_cursor.starts_with(OPENCODE_DATABASE_CURSOR_PREFIX) {
+        return locate(AgentKind::OpenCode, session_id, None).await;
+    }
+    let binding = OpenCodeDatabaseBinding::from_activity_cursor(activity_cursor, session_id)?;
+    let session_id = session_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        use antiburn_local::discovery::agents::opencode::db_session_source_format_connection;
+        use antiburn_local::discovery::open_native_companion_database;
+
+        if !binding.matches_file() {
+            return None;
+        }
+        let connection = open_native_companion_database(&binding.database_path).ok()?;
+        let snapshot = connection.unchecked_transaction().ok()?;
+        if db_session_source_format_connection(&snapshot, &session_id) != Some(format)
+            || !binding.matches_file()
+        {
+            return None;
+        }
+        Some(SessionSource::ProviderDb {
+            agent: AgentKind::OpenCode,
+            db_path: binding.database_path,
+            session_id,
+            source_format: Some(format),
+        })
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Shape a located source into the raw payload the analysis layer reads.

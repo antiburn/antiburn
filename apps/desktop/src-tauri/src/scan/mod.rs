@@ -1702,7 +1702,7 @@ async fn source_is_available(source: &SessionSource, record: &SessionRecord) -> 
     } = source
     {
         return matches!(
-            crate::analysis::locate(*agent, session_id, record.wsl_distro.as_deref()).await,
+            crate::analysis::locate_indexed_session_source(*agent, record).await,
             Some(SessionSource::ProviderDb { db_path: current, session_id: current_id, .. })
                 if current == *db_path && current_id == *session_id
         );
