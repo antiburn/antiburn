@@ -246,7 +246,7 @@ it("keeps a selected checkout group together when the catalog finds a primary el
   const primary = {
     ...original,
     id: "new-primary",
-    parentId: null,
+    parentId: "other-projects",
     displayPath: "~/Other/antiburn",
   }
   const member = { primaryCheckoutId: primary.id, sameOriginAsPrimary: true } as const
@@ -259,6 +259,14 @@ it("keeps a selected checkout group together when the catalog finds a primary el
       ),
       clone,
       primary,
+      {
+        ...original,
+        id: "other-projects",
+        name: "Other",
+        kind: "folder",
+        parentId: null,
+        displayPath: "~/Other",
+      },
     ],
   }
   const draft = addFolderToDraft(inputs, createFolderSyncDraft(inputs), "projects")
@@ -269,6 +277,14 @@ it("keeps a selected checkout group together when the catalog finds a primary el
     new Map([[clone.id, original.id]]),
   )
   expect(omitRedundantWorktreeReviews(catalog, saved).reviewedIds).toContain(clone.id)
+
+  const extraRoot = addFolderToDraft(catalog, saved, "other-projects", personalWorkspaceId)
+  const collapsed = setFolderExpanded(extraRoot, "other-projects", false)
+  expect(
+    getFolderSyncWorktreeDuplicates(getFolderSyncRows(catalog, collapsed), [], {
+      useVisiblePeers: true,
+    }),
+  ).toEqual(new Map([[clone.id, original.id]]))
 })
 
 it("keeps a reviewed child visible when the catalog finds an intermediate folder", () => {

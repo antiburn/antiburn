@@ -684,12 +684,35 @@ impl Catalog {
     /// A changed candidate set starts a new read. An old worker can only
     /// update its own snapshots.
     fn invalidate_checkouts(&mut self) {
-        let snapshot = self
+        let mut snapshot = self
             .checkouts
             .lock()
             .expect("checkout cache lock")
             .snapshot
             .clone();
+        if let Some(previous) = &mut snapshot {
+            let candidates: BTreeMap<_, _> = self
+                .checkout_candidates()
+                .into_iter()
+                .map(|candidate| (candidate.editor_id.clone(), candidate))
+                .collect();
+            let is_current = |id: &FolderId, candidate: &CheckoutCandidate| {
+                candidates.get(id) == Some(candidate)
+            };
+            if previous
+                .candidates
+                .iter()
+                .any(|(id, candidate)| !is_current(id, candidate))
+            {
+                let previous = Arc::make_mut(previous);
+                previous
+                    .candidates
+                    .retain(|id, candidate| is_current(id, candidate));
+                previous
+                    .rows
+                    .retain(|id, _| previous.candidates.contains_key(id));
+            }
+        }
         self.checkouts = Arc::new(Mutex::new(CheckoutCache {
             snapshot,
             ..Default::default()

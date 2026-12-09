@@ -283,12 +283,13 @@ const countScope = "Local sessions from the last 30 days. Collapsed folders incl
 type FolderListProps = {
   catalog: FolderSyncInputs
   primaryByWorktree: ReadonlyMap<string, string>
+  addFolderControl: () => HTMLButtonElement | null
   children: ReactNode
 }
 type ScrollAnchor = {
   viewport: Element
   rows: readonly { element: HTMLElement; top: number }[]
-  focused?: { element: Element; folderId: string } | undefined
+  focused?: { element: Element; folderId: string; parentId: string | null } | undefined
 }
 
 function rowId(id: string) {
@@ -389,7 +390,15 @@ class FolderList extends Component<FolderListProps, object, ScrollAnchor | null>
     const folderId = focused?.getAttribute("data-folder-id")
     return {
       viewport: scroller,
-      focused: control && folderId ? { element: control, folderId } : undefined,
+      focused:
+        control && folderId
+          ? {
+              element: control,
+              folderId,
+              parentId:
+                previous.catalog.folders.find(({ id }) => id === folderId)?.parentId ?? null,
+            }
+          : undefined,
       rows: [
         ...rows.filter((row) => row === focused),
         ...rows.filter((row) => row !== focused),
@@ -404,11 +413,16 @@ class FolderList extends Component<FolderListProps, object, ScrollAnchor | null>
     const focused = anchor.focused
     if (focused && !focused.element.isConnected && document.activeElement === document.body) {
       const primaryId = this.props.primaryByWorktree.get(focused.folderId)
-      if (primaryId) {
-        const replacement = document.getElementById(rowId(primaryId))
-        const target = closedFolderControl(replacement) ?? replacement
-        target?.focus({ preventScroll: true })
-      }
+      const replacement = primaryId ? document.getElementById(rowId(primaryId)) : null
+      const parent = focused.parentId ? document.getElementById(rowId(focused.parentId)) : null
+      const target =
+        closedFolderControl(replacement) ??
+        replacement ??
+        closedFolderControl(parent) ??
+        parent?.querySelector<HTMLButtonElement>(".folder-sync-disclosure") ??
+        parent ??
+        this.props.addFolderControl()
+      target?.focus({ preventScroll: true })
     }
   }
 
@@ -1135,7 +1149,11 @@ export function CloudFolderSyncStep({
   }
   const Root = settings ? "div" : "main"
   const list = (
-    <FolderList catalog={inputs} primaryByWorktree={primaryByWorktree}>
+    <FolderList
+      catalog={inputs}
+      primaryByWorktree={primaryByWorktree}
+      addFolderControl={() => addButton.current}
+    >
       <section aria-label="Added folders">
         {rows.length ? (
           <ul className="folder-sync-panel">{rows.map((row) => renderRow(row, 0, null))}</ul>

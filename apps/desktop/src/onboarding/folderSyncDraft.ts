@@ -369,13 +369,15 @@ export function getFolderSyncWorktreeDuplicates(
   { useVisiblePeers = false } = {},
 ) {
   const byId = new Map<FolderId, FolderSyncRow>()
-  function visit(rows: readonly FolderSyncRow[]) {
+  const visibleIds = new Set<FolderId>()
+  function visit(rows: readonly FolderSyncRow[], visible: boolean) {
     for (const row of rows) {
       byId.set(row.folder.id, row)
-      visit(row.children)
+      if (visible) visibleIds.add(row.folder.id)
+      visit(row.children, visible && row.expanded)
     }
   }
-  visit(roots)
+  visit(roots, true)
   const primaryByWorktree = new Map<FolderId, FolderId>()
   const keepVisible = new Set(keepVisibleIds)
   const peersByPrimary = new Map<FolderId, FolderSyncRow[]>()
@@ -407,14 +409,22 @@ export function getFolderSyncWorktreeDuplicates(
     )
       continue
     const primary = byId.get(primaryId)
+    const needsVisiblePeer = useVisiblePeers && visibleIds.has(id)
     const representative =
       primary &&
       !primary.folder.primaryCheckoutId &&
       !primary.folder.checkoutPending &&
       !primary.blockedBy &&
-      primary.workspaceId === row.workspaceId
+      primary.workspaceId === row.workspaceId &&
+      (!needsVisiblePeer || visibleIds.has(primaryId))
         ? primary
-        : peersByPrimary.get(primaryId)?.find((peer) => peer.workspaceId === row.workspaceId)
+        : peersByPrimary
+            .get(primaryId)
+            ?.find(
+              (peer) =>
+                peer.workspaceId === row.workspaceId &&
+                (!needsVisiblePeer || visibleIds.has(peer.folder.id)),
+            )
     if (representative && representative.folder.id !== id)
       primaryByWorktree.set(id, representative.folder.id)
   }

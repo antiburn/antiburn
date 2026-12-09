@@ -349,7 +349,11 @@ fn only_settled_checkout_groups_replace_the_visible_rows() {
         &old_read.picked,
     ));
     let snapshot = catalog.checkouts.lock().unwrap().snapshot.clone().unwrap();
-    assert!(Arc::ptr_eq(&snapshot, &old_snapshot));
+    assert!(
+        !snapshot
+            .candidates
+            .contains_key(&FolderId::from_saved("primary"))
+    );
     let rows = catalog.display_rows(None, Some(&snapshot));
     let clone_row = rows.iter().find(|row| row.id == "clone").unwrap();
     assert!(!clone_row.checkout_pending);
@@ -363,7 +367,7 @@ fn only_settled_checkout_groups_replace_the_visible_rows() {
 
     let mut cache = catalog.checkouts.lock().unwrap();
     assert!(!cache.finish(None, CheckoutRead::BudgetReached, &catalog.picked));
-    assert!(Arc::ptr_eq(cache.snapshot.as_ref().unwrap(), &old_snapshot));
+    assert!(Arc::ptr_eq(cache.snapshot.as_ref().unwrap(), &snapshot));
     assert!(cache.finish(
         Some(CheckoutSnapshot::new(
             catalog.checkout_candidates(),
@@ -422,6 +426,52 @@ fn a_budget_stop_publishes_checked_groups_without_exposing_unchecked_rows() {
     let unchecked = rows.iter().find(|row| row.id == "unchecked").unwrap();
     assert!(unchecked.checkout_pending);
     assert!(unchecked.primary_checkout_id.is_none());
+}
+
+#[test]
+fn a_budget_stop_can_publish_a_clone_after_its_only_cached_peer_is_retired() {
+    let parent = folder("parent", "dev");
+    let primary = checkout("primary", "dev/repo");
+    let clone = checkout("clone", "dev/clone");
+    let mut suggestions = Suggestions::default();
+    suggestions.merge(page(
+        vec![parent.clone(), primary.clone(), clone.clone()],
+        &["parent"],
+        CatalogStatus::Complete,
+    ));
+    let mut catalog = Catalog::default();
+    catalog.merge_suggestions(&suggestions);
+    let mut group = grouped(&primary, &clone);
+    group.remove(&clone.id);
+    let checked_primary = catalog
+        .checkout_candidates()
+        .into_iter()
+        .filter(|candidate| candidate.editor_id == primary.id)
+        .collect();
+    assert!(catalog.checkouts.lock().unwrap().finish(
+        Some(CheckoutSnapshot::new(checked_primary, group)),
+        CheckoutRead::BudgetReached,
+        &catalog.picked,
+    ));
+
+    suggestions.merge(page(
+        vec![parent, clone.clone()],
+        &["parent"],
+        CatalogStatus::Complete,
+    ));
+    catalog.merge_suggestions(&suggestions);
+    let mut group = grouped(&clone, &primary);
+    group.remove(&primary.id);
+    let mut cache = catalog.checkouts.lock().unwrap();
+    assert!(cache.finish(
+        Some(CheckoutSnapshot::new(catalog.checkout_candidates(), group)),
+        CheckoutRead::BudgetReached,
+        &catalog.picked,
+    ));
+    let rows = catalog.display_rows(None, cache.snapshot.as_deref());
+    let clone = rows.iter().find(|row| row.id == "clone").unwrap();
+    assert!(!clone.checkout_pending);
+    assert!(clone.primary_checkout_id.is_none());
 }
 
 #[test]
