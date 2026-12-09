@@ -1081,8 +1081,10 @@ target. Transcript-supported findings can remain available. A clean result
 still needs the project evidence its check requires. A session in an accessible
 non-repository folder has limited resource inventory and no repository
 remediation target. A remembered repository group does not prove current
-project access. A recorded grant is application policy and does not prove
-current operating-system permission.
+project access. Without a working directory, a session finding can still offer
+a prompt. A saved global config target cannot authorize Auto Fix because
+the editor cannot check for workspace overrides. A recorded grant is
+application policy and does not prove current operating-system permission.
 
 No current session reader proves a full historical resource inventory. The
 legacy per-session M/B/K rules deny `Clean`, even when a nested observed-resource

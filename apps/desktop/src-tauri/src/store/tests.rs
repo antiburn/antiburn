@@ -2465,14 +2465,14 @@ fn a_disabled_session_folder_is_retained_as_a_choice_after_purge() {
     item.cwd = Some(path.clone());
     store.upsert_sessions(&[item], &[]).unwrap();
     assert_eq!(
-        store.indexed_session_folders().unwrap(),
+        store.indexed_session_folders(&HashSet::new()).unwrap(),
         vec![(path.clone(), 1, true)]
     );
 
     store.set_session_folder_enabled(&path, false, &[]).unwrap();
     assert_eq!(store.purge_ignored_sessions().unwrap(), 1);
     assert_eq!(
-        store.indexed_session_folders().unwrap(),
+        store.indexed_session_folders(&HashSet::new()).unwrap(),
         vec![(path.clone(), 0, false)]
     );
     assert!(
@@ -2484,7 +2484,12 @@ fn a_disabled_session_folder_is_retained_as_a_choice_after_purge() {
     );
 
     store.set_session_folder_enabled(&path, true, &[]).unwrap();
-    assert!(store.indexed_session_folders().unwrap().is_empty());
+    assert!(
+        store
+            .indexed_session_folders(&HashSet::new())
+            .unwrap()
+            .is_empty()
+    );
     assert!(
         !store
             .repository_policy_snapshot()
@@ -2509,7 +2514,7 @@ fn a_session_folder_can_be_excluded_when_its_sessions_use_both_path_spellings() 
     store.set_session_folder_enabled(&path, false, &[]).unwrap();
     assert_eq!(store.purge_ignored_sessions().unwrap(), 2);
     assert_eq!(
-        store.indexed_session_folders().unwrap(),
+        store.indexed_session_folders(&HashSet::new()).unwrap(),
         vec![(path, 0, false)]
     );
 }

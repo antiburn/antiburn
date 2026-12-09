@@ -326,7 +326,7 @@ fn desktop_session_trees_in(home: &Path) -> Vec<PathBuf> {
 /// Whether `path` is a Claude Desktop audit log (`audit.jsonl`,
 /// `audit1.jsonl`, ...). An audit log repeats the `message.usage` objects of
 /// the transcript, so discovery must never read it as a session.
-pub(super) fn is_audit_log(path: &Path) -> bool {
+pub fn is_audit_log(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .map(str::to_ascii_lowercase)

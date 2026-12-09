@@ -2,6 +2,7 @@ use super::*;
 use serde_json::json;
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, UNIX_EPOCH};
 
 fn git(path: &Path, args: &[&str]) {
     let output = Command::new("git")
@@ -12,11 +13,11 @@ fn git(path: &Path, args: &[&str]) {
     assert!(output.status.success(), "{output:?}");
 }
 
-fn pi_session(home: &Path, id: &str, cwd: &Path, now: i64) -> SessionLog {
+fn pi_session(home: &Path, id: &str, cwd: &Path, event_at: i64, modified_at: i64) -> PathBuf {
     let folder = home.join(".pi/agent/sessions/--fixture--");
     std::fs::create_dir_all(&folder).unwrap();
     let source = folder.join(format!("2026-01-01T00-00-00-000Z_{id}.jsonl"));
-    let timestamp = time::OffsetDateTime::from_unix_timestamp(now)
+    let timestamp = time::OffsetDateTime::from_unix_timestamp(event_at)
         .unwrap()
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap();
@@ -27,17 +28,41 @@ fn pi_session(home: &Path, id: &str, cwd: &Path, now: i64) -> SessionLog {
             json!({"type": "session", "version": 3, "id": id, "cwd": cwd, "timestamp": timestamp}),
             json!({
                 "type": "message", "id": "message", "parentId": null, "timestamp": timestamp,
-                "message": {"role": "user", "content": "Inspect the fixture", "timestamp": now * 1000},
+                "message": {"role": "user", "content": "Inspect the fixture", "timestamp": event_at * 1000},
             })
         ),
     )
     .unwrap();
-    SessionLog {
-        agent_type: AgentKind::Pi,
-        source: SessionSource::File(source),
-        updated_at: Some(now),
-        environment: DiscoveryEnvironment::Native,
+    let modified = UNIX_EPOCH + Duration::from_secs(modified_at.try_into().unwrap());
+    std::fs::File::options()
+        .write(true)
+        .open(&source)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(modified))
+        .unwrap();
+    source
+}
+
+async fn discover_pi(now: i64) -> Vec<SessionLog> {
+    let (sender, mut receiver) = mpsc::channel(2);
+    let discovery = tokio::spawn(async move {
+        Explorers::DISK
+            .discover_recent_batches_for_agents(
+                &[AgentKind::Pi],
+                now,
+                CURRENT_WINDOW_SECS,
+                BATCH_SIZE,
+                sender,
+            )
+            .await;
+    });
+    let mut logs = Vec::new();
+    while let Some(batch) = receiver.recv().await {
+        assert_eq!(batch.agent, AgentKind::Pi);
+        logs.extend(batch.candidates);
     }
+    discovery.await.unwrap();
+    logs
 }
 
 async fn index(store: &Store, home: &Path, logs: Vec<SessionLog>, now: i64) {
@@ -61,8 +86,32 @@ async fn index(store: &Store, home: &Path, logs: Vec<SessionLog>, now: i64) {
 
 #[tokio::test]
 async fn pi_history_preserves_verified_grouping_after_worktree_removal_and_expires() {
-    let temp = tempfile::tempdir().unwrap();
-    let home = temp.path().canonicalize().unwrap();
+    const FIXTURE_HOME: &str = "ANTIBURN_TEST_PI_HISTORY_HOME";
+    let Some(home) = std::env::var_os(FIXTURE_HOME).map(PathBuf::from) else {
+        let temp = tempfile::Builder::new()
+            .prefix("pi-history-")
+            .tempdir()
+            .unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "scan::owner::tests::local_history::pi_history_preserves_verified_grouping_after_worktree_removal_and_expires",
+            ])
+            .env(FIXTURE_HOME, &home)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env_remove("PI_AGENT_DIR")
+            .env_remove("PI_CODING_AGENT_DIR")
+            .env_remove("PI_CONFIG_DIR")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    };
     let main = home.join("main");
     let worktree = home.join("worktree");
     let cwd = worktree.join("src");
@@ -88,21 +137,28 @@ async fn pi_history_preserves_verified_grouping_after_worktree_removal_and_expir
     );
     std::fs::create_dir(&cwd).unwrap();
 
-    let store = Store::open_in_memory(&home).unwrap();
+    let data_dir = home.join("store");
+    let store = Store::open(&data_dir).unwrap();
     let now = unix_now();
     let boundary = current_window_cutoff(now);
-    let observed = "019e61cd-aaaa-bbbb-cccc-dddddddddddd";
-    let cold = "019e61cd-aaaa-bbbb-cccc-ddddddddddde";
-    let expired = "019e61cd-aaaa-bbbb-cccc-dddddddddddf";
+    let observed = "019e61cd-aaaa-7bbb-8ccc-dddddddddddd";
+    let cold = "019e61cd-aaaa-7bbb-8ccc-ddddddddddde";
+    let expired = "019e61cd-aaaa-7bbb-8ccc-dddddddddddf";
+    let excluded = "019e61cd-aaaa-7bbb-8ccc-dddddddddddc";
     let key = |id| SessionKey::new("native", AgentKind::Pi.slug(), id);
-    let observed_log = pi_session(&home, observed, &cwd, boundary);
-    index(&store, &home, vec![observed_log.clone()], now).await;
+    pi_session(&home, observed, &cwd, boundary, now);
+    let excluded_path = pi_session(&home, excluded, &cwd, now, now);
+    let discovered = discover_pi(now).await;
+    assert_eq!(discovered.len(), 2);
+    assert!(discovered.iter().all(|log| log.updated_at == Some(now)));
+    index(&store, &home, discovered, now).await;
 
     let row = store.session(&key(observed)).unwrap().unwrap();
     assert_eq!(row.cwd.as_deref(), cwd.to_str());
     assert_eq!(row.recorded_cwd.as_deref(), cwd.to_str());
     assert_eq!(row.project_root.as_deref(), main.to_str());
     assert_eq!(row.updated_at_epoch, Some(boundary));
+    assert_eq!(row.activity_source, "event");
     assert_eq!(store.apply_session_retention(now).unwrap().0, 0);
 
     git(
@@ -110,24 +166,67 @@ async fn pi_history_preserves_verified_grouping_after_worktree_removal_and_expir
         &["worktree", "remove", "--force", worktree.to_str().unwrap()],
     );
     assert!(!cwd.exists());
-    index(
-        &store,
-        &home,
-        vec![
-            observed_log,
-            pi_session(&home, cold, &cwd, now),
-            pi_session(&home, expired, &cwd, boundary - 1),
-        ],
-        now,
-    )
-    .await;
+    pi_session(&home, cold, &cwd, now, now);
+    let expired_path = pi_session(&home, expired, &cwd, boundary - 1, now);
+    let discovered = discover_pi(now).await;
+    assert_eq!(discovered.len(), 4);
+    assert!(discovered.iter().any(|log| {
+        matches!(&log.source, SessionSource::File(path) if path == &expired_path)
+            && log.updated_at == Some(now)
+    }));
+    index(&store, &home, discovered, now).await;
     assert_eq!(store.session(&key(observed)).unwrap(), Some(row));
     let row = store.session(&key(cold)).unwrap().unwrap();
     assert_eq!(row.cwd.as_deref(), cwd.to_str());
     assert!(row.project_root.is_none());
     assert!(store.session(&key(expired)).unwrap().is_none());
 
+    store
+        .replace_repositories(&[crate::store::RepositoryRecord {
+            key: "main".into(),
+            repo_name: "main".into(),
+            full_name: "main".into(),
+            status: "accessible".into(),
+            repo_root: Some(main.to_string_lossy().into_owned()),
+            suspected_path: None,
+            worktree_count: 1,
+            session_count: 0,
+            wsl_distro: None,
+            enabled: true,
+        }])
+        .unwrap();
+    repositories::refresh_session_counts(&store).unwrap();
+    let rows = repositories::list_session_folders(&store).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|row| {
+        row.is_repository && row.repo_root.as_deref() == main.to_str() && row.session_count == 2
+    }));
+    assert!(rows.iter().any(|row| {
+        !row.is_repository && row.repo_root.as_deref() == cwd.to_str() && row.session_count == 1
+    }));
+
     assert_eq!(store.apply_session_retention(now + 1).unwrap().0, 1);
     assert!(store.session(&key(observed)).unwrap().is_none());
+    assert!(store.session(&key(cold)).unwrap().is_some());
+
+    antiburn_local::paths::ignored_paths::ignore_path(
+        store.state_dir(),
+        IGNORE_SCOPE,
+        main.to_str().unwrap(),
+    )
+    .await
+    .unwrap();
+    drop(store);
+    let store = crate::retention::open_store(data_dir).await.unwrap();
+    assert!(store.session(&key(excluded)).unwrap().is_none());
+    assert!(excluded_path.is_file());
+    let discovered = discover_pi(now + 1).await;
+    assert!(
+        discovered
+            .iter()
+            .any(|log| matches!(&log.source, SessionSource::File(path) if path == &excluded_path))
+    );
+    index(&store, &home, discovered, now + 1).await;
+    assert!(store.session(&key(excluded)).unwrap().is_none());
     assert!(store.session(&key(cold)).unwrap().is_some());
 }

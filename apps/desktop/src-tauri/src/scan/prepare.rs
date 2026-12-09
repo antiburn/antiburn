@@ -251,7 +251,17 @@ async fn admit_record(
     let historical_root = previous
         .filter(|previous| previous.cwd == record.cwd)
         .and_then(|previous| previous.project_root.as_deref());
-    if [record.cwd.as_deref(), historical_root]
+    let excluded_root = policy
+        .repository
+        .excluded_session_groups
+        .get(&record.key)
+        .filter(|group| {
+            group.source_kind == record.source_kind
+                && group.source_label == record.source_label
+                && group.cwd == record.cwd
+        })
+        .map(|group| group.project_root.as_str());
+    if [record.cwd.as_deref(), historical_root, excluded_root]
         .into_iter()
         .flatten()
         .any(|path| repositories::project_path_is_ignored(ignored, path))

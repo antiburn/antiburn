@@ -751,6 +751,10 @@ pub(crate) fn apply_session_retention_in(
     now_epoch: i64,
 ) -> Result<usize> {
     let cutoff = now_epoch.saturating_sub(i64::from(retention_days).saturating_mul(86_400));
+    connection.execute(
+        "DELETE FROM excluded_session_group WHERE last_activity_epoch < ?1",
+        [cutoff],
+    )?;
     let mut statement = connection.prepare(
         "SELECT environment_key, agent, session_id
            FROM session
