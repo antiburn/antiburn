@@ -9,7 +9,7 @@ use super::source_scan::matching_store;
 use antiburn_cloud_capture::{CaptureSourceKind, TransportError};
 use antiburn_cloud_sync::{
     policy::{PolicyOwner, PolicyStore},
-    queue::{Delivery, LiveOriginProof, Queue},
+    queue::{Delivery, LiveOriginProof, Queue, Service},
     transport::{Authority, Operation, RequestAuthorization, RequestFence},
 };
 use std::{
@@ -27,6 +27,7 @@ struct AccountRequestFence {
     generation: u64,
     verified_policy: Option<(PolicyOwner, i64)>,
     admitted: AtomicBool,
+    upload: Option<(Service, String, String)>,
 }
 
 impl RequestFence for AccountRequestFence {
@@ -58,10 +59,42 @@ impl RequestFence for AccountRequestFence {
         start();
         Ok(())
     }
+
+    fn part_body_started(&self) -> Option<Box<dyn Send>> {
+        let (service, account_id, capture_id) = self.upload.as_ref()?;
+        Some(Box::new(super::status::UploadActivity::start(
+            &self.app,
+            super::status::ActiveUpload {
+                generation: self.generation,
+                service: service.clone(),
+                account_id: account_id.clone(),
+                capture_id: capture_id.clone(),
+                stage: super::status::UploadStage::Uploading,
+            },
+        )))
+    }
 }
 
 #[async_trait::async_trait]
 impl Authority for DesktopAuthority {
+    fn preparing(&self, delivery: &Delivery) -> Option<Box<dyn Send>> {
+        let generation = self
+            .0
+            .state::<Controller>()
+            .account_generation
+            .load(Ordering::Acquire);
+        Some(Box::new(super::status::UploadActivity::start(
+            &self.0,
+            super::status::ActiveUpload {
+                generation,
+                service: delivery.service.clone(),
+                account_id: delivery.identity.account_id.clone(),
+                capture_id: delivery.identity.capture_id.clone(),
+                stage: super::status::UploadStage::Preparing,
+            },
+        )))
+    }
+
     fn check_source(&self, delivery: &Delivery) -> Result<(), TransportError> {
         if !upload_allowed(&self.0, delivery)? || current_source(&self.0, delivery)?.is_none() {
             return Err(TransportError::Unauthorized);
@@ -150,6 +183,13 @@ impl Authority for DesktopAuthority {
             generation,
             verified_policy,
             admitted: AtomicBool::new(false),
+            upload: (operation == Operation::Put).then(|| {
+                (
+                    delivery.service.clone(),
+                    delivery.identity.account_id.clone(),
+                    delivery.identity.capture_id.clone(),
+                )
+            }),
         };
         Ok(RequestAuthorization::new(bearer, fence))
     }

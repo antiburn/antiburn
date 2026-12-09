@@ -12,6 +12,36 @@ for (const theme of ["light", "dark"] as const) {
     await page.getByRole("button", { name: "Done" }).click()
     await expect(page.locator("body")).toHaveAttribute("data-completed", "true")
   })
+  test(`Settings places upload status below the switch at 200% in ${theme}`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 680, height: 620 })
+    await page.emulateMedia({ colorScheme: theme, reducedMotion: "reduce" })
+    await page.goto(
+      `/tests/visual/?surface=settings&onboardingCloud=enabled&cloudSettings=ready&theme=${theme}&scale=200`,
+    )
+    await page.getByRole("button", { name: "Open Settings navigation" }).click()
+    await page.getByRole("tab", { name: "Sessions", exact: true }).click()
+    await expect(page.getByText("Signed in as alex")).toBeVisible()
+    await expect(page.getByText("2 workspaces")).toBeVisible()
+    const upload = page.locator('[data-settings-control="cloudUpload"]')
+    const folders = page.locator('[data-settings-control="cloudFolders"]')
+    await expect(upload.getByRole("switch")).toBeChecked()
+    await expect(upload.getByRole("button", { name: "Sync now" })).toBeVisible()
+    await expect(
+      upload.getByText("Uploading · 2 uploads for 1 session · 8 MB left"),
+    ).toBeVisible()
+    await expect(folders.getByRole("heading", { name: "Cloud folders" })).toBeVisible()
+    await expect(folders.getByText("Choose folders to sync.")).toBeVisible()
+    await expect(folders.getByRole("button", { name: "Add folder" })).toBeEnabled()
+    expect(
+      await upload.evaluate((row) => {
+        const control = row.querySelector('[role="switch"]')!.getBoundingClientRect()
+        const action = row.querySelector(".ui-push-button")!.getBoundingClientRect()
+        return control.bottom <= action.top && row.scrollWidth <= row.clientWidth
+      }),
+    ).toBe(true)
+  })
 }
 
 test("Cloud Dev walkthrough signs in and saves folders with the editor", async ({ page }) => {

@@ -8,13 +8,14 @@ import {
 import { PushButton } from "../components/ui/PushButton"
 import {
   chooseCloudFolder,
+  savedFolderRevision,
   type CloudFolderSyncBinding,
   type CloudFolderSyncPort,
   type CloudFolderSyncSnapshot,
   type CloudFolderSyncStatus,
 } from "../lib/cloudFolderSync"
-import { openFolderAccessSettings } from "../lib/ipc"
 import { CloudFolderSyncStep } from "./CloudFolderSyncStep"
+import { CloudUploadStatusReader, cloudUploadMessage } from "./CloudUploadStatus"
 import {
   createFolderSyncDraft,
   getFolderSyncReady,
@@ -26,7 +27,6 @@ class FolderSyncReader {
   private value: {
     snapshot?: CloudFolderSyncSnapshot
     failed: boolean
-    waitingForStatus?: boolean
   } = { failed: false }
   private generation = 0
   private readId = 0
@@ -48,19 +48,24 @@ class FolderSyncReader {
   }
 
   accept(snapshot: CloudFolderSyncSnapshot) {
-    if (!this.value.snapshot || snapshot.sequence >= this.value.snapshot.sequence)
+    const previous = this.value.snapshot
+    if (
+      !previous ||
+      (snapshot.sequence >= previous.sequence &&
+        savedFolderRevision(snapshot.revision) >= savedFolderRevision(previous.revision))
+    )
       this.publish({ snapshot, failed: false })
   }
 
   /** Keep the committed choices even if a new status read fails. */
   commit(revision: string, saved: CloudFolderSyncSnapshot["saved"]) {
     const { snapshot } = this.value
-    if (!snapshot) return
+    if (!snapshot || savedFolderRevision(revision) < savedFolderRevision(snapshot.revision))
+      return
     ++this.saveRevision
     this.publish({
       snapshot: { ...snapshot, revision, saved },
       failed: false,
-      waitingForStatus: true,
     })
     void this.refresh()
   }
@@ -118,43 +123,6 @@ class FolderSyncReader {
   }
 }
 
-const countFormat = new Intl.NumberFormat()
-const byteFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 })
-
-function byteCount(bytes: number) {
-  const units = ["B", "KB", "MB", "GB", "TB"]
-  const unit = bytes === 0 ? 0 : Math.min(units.length - 1, Math.floor(Math.log10(bytes) / 3))
-  return `${byteFormat.format(bytes / 1000 ** unit)} ${units[unit]}`
-}
-
-/** Only complete coverage can produce exact counts or Up to date. */
-function folderSyncStatusMessage(status: CloudFolderSyncStatus) {
-  switch (status.state) {
-    case "idle":
-      return "Sync has not started"
-    case "paused":
-      return "Uploads are paused on this device"
-    case "discovering":
-      return `Discovering sessions · ${countFormat.format(status.uploadsLeft)} known ${status.uploadsLeft === 1 ? "upload" : "uploads"} left`
-    case "current": {
-      const { sessionsLeft, uploadsLeft, bytesLeft } = status
-      if (uploadsLeft === 0 && sessionsLeft === 0) return "Up to date"
-      const sessions = `${countFormat.format(sessionsLeft)} ${sessionsLeft === 1 ? "session" : "sessions"} left`
-      const uploads = `${countFormat.format(uploadsLeft)} ${uploadsLeft === 1 ? "upload" : "uploads"} left`
-      return [sessions, uploads, bytesLeft === null ? null : `${byteCount(bytesLeft)} left`]
-        .filter(Boolean)
-        .join(" · ")
-    }
-    case "incomplete":
-      return {
-        "folder-access": "Some folders need access",
-        "workspace-access": "Some workspaces need access",
-        activity: "Could not verify activity dates for some sessions",
-        source: "Could not check all session sources",
-      }[status.reason]
-  }
-}
-
 const unavailableMessage = {
   "device-access": "Update device access to sync folders.",
   "workspace-access": "Check workspace access before syncing folders.",
@@ -167,9 +135,18 @@ const subscribeWhileHidden = () => () => {
 
 /** Settings owns its searchable pause control, while this host owns the IPC action. */
 export type FolderSyncSettingsControls = {
-  snapshot: CloudFolderSyncSnapshot
+  status: CloudFolderSyncStatus | undefined
   saving: boolean
   pause: (paused: boolean) => void
+  statusLine: ReactNode
+  setupAction: ReactNode
+}
+
+/** Account actions remain usable while the folder catalog or worker is busy. */
+export type FolderSyncSettingsAccount = {
+  workspaceCount: number | null
+  refresh: () => Promise<void>
+  showDeviceRecovery: boolean
 }
 
 /** Use a new host key when the account or grant changes. Back only hides the onboarding draft. */
@@ -182,6 +159,8 @@ export function CloudFolderSyncHost({
   onStart,
   onStarted,
   settingsControls: SettingsControls,
+  renderAccount,
+  deviceRecovery,
   wrapEditor,
 }: {
   port: CloudFolderSyncPort
@@ -192,19 +171,46 @@ export function CloudFolderSyncHost({
   onStart?: () => void
   onStarted?: () => void
   settingsControls?: ComponentType<FolderSyncSettingsControls>
+  renderAccount?: (controls: FolderSyncSettingsAccount) => ReactNode
+  deviceRecovery?: ReactNode
   wrapEditor?: (editor: ReactNode, loading?: boolean) => ReactNode
 }) {
   const [reader] = useState(() => new FolderSyncReader(port, binding))
-  const { snapshot, failed, waitingForStatus } = useSyncExternalStore(
+  const { snapshot, failed } = useSyncExternalStore(
     active ? reader.subscribe : subscribeWhileHidden,
     reader.getSnapshot,
   )
-  const [syncAction, setSyncAction] = useState<"sync" | "pause" | null>(null)
   const [refreshing, setRefreshing] = useState(false)
-  const [actionError, setActionError] = useState<string | null>(null)
-  const writing = useRef(false)
   const checking = useRef(false)
+  const addFolderButton = useRef<HTMLButtonElement>(null)
   const settings = !!SettingsControls
+
+  const [statusReader] = useState(() => new CloudUploadStatusReader(port, binding))
+  const upload = useSyncExternalStore(
+    active && settings ? statusReader.subscribe : subscribeWhileHidden,
+    statusReader.getSnapshot,
+  )
+  const [request, setRequest] = useState<{ revision: number; id: number } | null>(null)
+  const [syncing, setSyncing] = useState(false)
+  const [pausing, setPausing] = useState(false)
+  const [syncErrorRevision, setSyncErrorRevision] = useState<number>()
+  const [pauseErrorRevision, setPauseErrorRevision] = useState<number>()
+  const sendingRequest = useRef(false)
+  const savingPause = useRef(false)
+  const uploadStatus =
+    upload.status &&
+    (!snapshot || upload.status.savedRevision >= savedFolderRevision(snapshot.revision))
+      ? upload.status
+      : undefined
+  const requestAwaitingRead =
+    request !== null &&
+    request.revision === uploadStatus?.savedRevision &&
+    request.id > (uploadStatus?.check?.id ?? 0)
+  const syncPending =
+    syncing ||
+    requestAwaitingRead ||
+    uploadStatus?.check?.phase === "requested" ||
+    uploadStatus?.check?.phase === "running"
 
   async function checkAgain() {
     if (checking.current) return
@@ -218,27 +224,141 @@ export function CloudFolderSyncHost({
     }
   }
 
-  async function runSyncAction(action: "sync" | "pause", paused?: boolean) {
-    if (writing.current) return
-    writing.current = true
-    setSyncAction(action)
-    setActionError(null)
+  async function syncNow() {
+    if (!uploadStatus || uploadStatus.paused || syncPending || sendingRequest.current) return
+    sendingRequest.current = true
+    setSyncing(true)
+    setSyncErrorRevision(undefined)
+    const revision = uploadStatus.savedRevision
     try {
-      reader.accept(
-        await (action === "sync" ? port.syncNow(binding) : port.setPaused(binding, !!paused)),
-      )
+      const id = await port.syncNow(binding, revision)
+      setRequest({ revision, id })
     } catch {
-      setActionError(
-        action === "sync"
-          ? "Could not start sync. Try Sync now again."
-          : "Could not change the upload setting. Try again.",
-      )
+      setSyncErrorRevision(revision)
     } finally {
-      writing.current = false
-      setSyncAction(null)
+      sendingRequest.current = false
+      setSyncing(false)
+      statusReader.refresh()
     }
   }
 
+  async function setPaused(paused: boolean) {
+    if (!uploadStatus || savingPause.current) return
+    savingPause.current = true
+    setPausing(true)
+    setPauseErrorRevision(undefined)
+    const revision = uploadStatus.savedRevision
+    try {
+      await port.setPaused(binding, revision, paused)
+    } catch {
+      setPauseErrorRevision(revision)
+    } finally {
+      savingPause.current = false
+      setPausing(false)
+      statusReader.refresh()
+    }
+  }
+
+  const setupUnavailable =
+    !uploadStatus?.hasApprovals && snapshot?.availability !== "ready"
+      ? snapshot?.availability
+      : undefined
+  const needsDeviceAccess =
+    uploadStatus?.deviceAccess === false || setupUnavailable === "device-access"
+  const account = renderAccount?.({
+    workspaceCount: snapshot?.workspaceCount ?? null,
+    refresh: async () => {
+      await port.refreshWorkspaces(binding)
+      await reader.refresh()
+    },
+    showDeviceRecovery: !needsDeviceAccess || !deviceRecovery,
+  })
+  const retryFolders = (
+    <button
+      type="button"
+      className="ui-push-button aria-disabled:opacity-50"
+      aria-busy={refreshing || undefined}
+      aria-disabled={refreshing || undefined}
+      onClick={() => void checkAgain()}
+    >
+      Try again
+    </button>
+  )
+
+  const uploadActionEnabled =
+    uploadStatus?.hasApprovals && uploadStatus.workerReady && uploadStatus.deviceAccess
+  const message = upload.failed
+    ? { phase: "Could not check upload status." }
+    : !uploadStatus
+      ? { phase: "Checking upload status…" }
+      : needsDeviceAccess && !uploadStatus.paused
+        ? { phase: "Update device access to upload sessions." }
+        : setupUnavailable
+          ? { phase: unavailableMessage[setupUnavailable] }
+          : uploadStatus.hasApprovals &&
+              !uploadStatus.workerReady &&
+              !uploadStatus.paused &&
+              uploadStatus.deviceAccess
+            ? { phase: "Could not start Cloud sync." }
+            : cloudUploadMessage(uploadStatus, requestAwaitingRead)
+  const syncFailed =
+    uploadStatus &&
+    (syncErrorRevision === uploadStatus.savedRevision || uploadStatus.check?.phase === "failed")
+  const statusLine = (
+    <div className="mt-2 flex flex-wrap items-center gap-2 type-footnote text-label-secondary">
+      {uploadActionEnabled && (
+        <button
+          type="button"
+          className="ui-push-button shrink-0 aria-disabled:opacity-50"
+          aria-busy={syncPending || undefined}
+          aria-disabled={uploadStatus.paused || syncPending || upload.failed || undefined}
+          onClick={() => {
+            if (!upload.failed) void syncNow()
+          }}
+        >
+          Sync now
+        </button>
+      )}
+      <span>
+        {message.phase}
+        {message.detail && `${message.phase === "Last checked" ? " " : " · "}${message.detail}`}
+      </span>
+      <span className="sr-only" role="status">
+        {message.announcement ?? message.phase}
+      </span>
+      {(upload.failed || (uploadStatus?.hasApprovals && !uploadStatus.workerReady)) && (
+        <PushButton onClick={statusReader.refresh}>Try again</PushButton>
+      )}
+      {uploadActionEnabled && syncFailed && !syncPending && (
+        <PushButton disabled={uploadStatus.paused} onClick={() => void syncNow()}>
+          Try again
+        </PushButton>
+      )}
+      {uploadStatus && pauseErrorRevision === uploadStatus.savedRevision && (
+        <span role="alert">Could not change the upload setting. Try again.</span>
+      )}
+    </div>
+  )
+  const setupAction = needsDeviceAccess ? (
+    deviceRecovery
+  ) : setupUnavailable ? (
+    <PushButton onClick={() => void checkAgain()}>Try again</PushButton>
+  ) : (
+    uploadStatus &&
+    !uploadStatus.hasApprovals &&
+    snapshot?.availability === "ready" && (
+      <PushButton onClick={() => addFolderButton.current?.click()}>Choose a folder</PushButton>
+    )
+  )
+  const uploadControls = SettingsControls && (
+    <SettingsControls
+      status={uploadActionEnabled ? uploadStatus : undefined}
+      saving={pausing}
+      pause={(paused) => void setPaused(paused)}
+      statusLine={statusLine}
+      setupAction={setupAction}
+    />
+  )
   if (!snapshot) {
     const loading = (
       <div hidden={!active} className={settings ? "px-4 py-3" : "folder-sync-body"}>
@@ -246,17 +366,7 @@ export function CloudFolderSyncHost({
           {failed ? "Could not load Cloud folders." : "Checking Cloud folders…"}
         </p>
         <div className="flex flex-wrap items-center gap-2">
-          {failed && (
-            <button
-              type="button"
-              className="ui-push-button aria-disabled:opacity-50"
-              aria-busy={refreshing || undefined}
-              aria-disabled={refreshing || undefined}
-              onClick={() => void checkAgain()}
-            >
-              Try again
-            </button>
-          )}
+          {failed && retryFolders}
           {onBack && <PushButton onClick={onBack}>Back</PushButton>}
           {onContinueLocally && (
             <PushButton onClick={onContinueLocally}>Continue locally</PushButton>
@@ -264,31 +374,19 @@ export function CloudFolderSyncHost({
         </div>
       </div>
     )
-    return wrapEditor ? wrapEditor(loading, !failed) : loading
+    return (
+      <>
+        {account}
+        {uploadControls}
+        {wrapEditor ? wrapEditor(loading, !failed) : loading}
+      </>
+    )
   }
   const reason =
     snapshot.availability === "ready" ? null : unavailableMessage[snapshot.availability]
-  const status = snapshot.status
-  const workspaceCount = snapshot.inputs.workspaces.filter(
-    (workspace) => !workspace.unavailableReason,
-  ).length
-  const notice = (reason || failed || settings) && (
+  const notice = (reason || failed) && (
     <div className="flex flex-wrap items-center gap-2 type-footnote text-label-secondary">
-      {settings && workspaceCount > 0 && snapshot.availability !== "workspace-access" && (
-        <span aria-live="polite">
-          {workspaceCount} {workspaceCount === 1 ? "workspace" : "workspaces"}
-        </span>
-      )}
-      {settings && (
-        <span role="status">
-          {failed
-            ? "Could not check sync status."
-            : waitingForStatus
-              ? "Checking sync status…"
-              : folderSyncStatusMessage(status)}
-        </span>
-      )}
-      {!settings && failed && <span role="status">Could not check Cloud folders.</span>}
+      {failed && <span role="status">Could not check Cloud folders.</span>}
       {reason && (
         <span role="status">
           {!settings && snapshot.availability === "device-access"
@@ -296,51 +394,17 @@ export function CloudFolderSyncHost({
             : reason}
         </span>
       )}
-      {(settings || failed || (reason && snapshot.availability !== "device-access")) && (
-        <button
-          type="button"
-          className="ui-push-button aria-disabled:opacity-50"
-          aria-busy={refreshing || undefined}
-          aria-disabled={refreshing || undefined}
-          onClick={() => void checkAgain()}
-        >
-          {failed || snapshot.availability === "capture-unavailable"
-            ? "Try again"
-            : "Refresh workspaces"}
-        </button>
-      )}
-      {settings && snapshot.hasApprovals && snapshot.deviceUploadEnabled && !reason && (
-        <button
-          type="button"
-          className="ui-push-button aria-disabled:opacity-50"
-          aria-busy={syncAction === "sync" || undefined}
-          aria-disabled={!!syncAction || undefined}
-          onClick={() => void runSyncAction("sync")}
-        >
-          Sync now
-        </button>
-      )}
-      {status.state === "incomplete" && status.reason === "folder-access" && (
-        <PushButton
-          onClick={() =>
-            void openFolderAccessSettings().catch(() =>
-              setActionError("Could not open folder access settings. Try again."),
-            )
-          }
-        >
-          Open folder access settings
-        </PushButton>
-      )}
-      {actionError && <span role="alert">{actionError}</span>}
+      {(failed || (reason && snapshot.availability !== "device-access")) && retryFolders}
     </div>
   )
   const editor = (
     <CloudFolderSyncStep
       active={active}
       settings={settings}
+      addFolderButton={addFolderButton}
       inputs={snapshot.inputs}
       seed={snapshot.saved}
-      notice={settings ? undefined : notice}
+      notice={settings && !failed ? undefined : notice}
       confirmation={{
         revision: snapshot.revision,
         available: snapshot.availability === "ready",
@@ -362,13 +426,30 @@ export function CloudFolderSyncHost({
             )
             .map(({ folderId }) => folderId)
           onStart?.()
-          const result = await port.save(binding, {
+          const pendingSave = port.save(binding, {
             expectedRevision,
             mode: settings ? "settings" : "onboarding",
             selection: { roots, assignments, excludedIds, reviewedIds },
             assignments: getReviewedFolderAssignments(snapshot.inputs, draft),
             approveFolderIds,
           })
+          const recoverStart = async () => {
+            if (settings) return false
+            const durable = await port.readStatus(binding).catch(() => null)
+            if (
+              !durable?.onboardingComplete ||
+              durable.savedRevision <= savedFolderRevision(expectedRevision)
+            )
+              return false
+            onStarted?.()
+            return true
+          }
+          const result = await pendingSave.catch(async (error: unknown) => {
+            if (await recoverStart()) return null
+            throw error
+          })
+          if (result === null || (result.outcome === "conflict" && (await recoverStart())))
+            return { revision: expectedRevision, saved: snapshot.saved }
           if (result.outcome === "conflict") {
             await reader.refresh()
             return {
@@ -381,6 +462,7 @@ export function CloudFolderSyncHost({
             return { message: unavailableMessage[result.reason] }
           }
           reader.commit(result.revision, result.saved)
+          statusReader.refresh()
           onStarted?.()
           return { revision: result.revision, saved: result.saved }
         },
@@ -408,14 +490,8 @@ export function CloudFolderSyncHost({
   )
   return (
     <>
-      {settings && <div className="border-t border-separator px-4 py-2">{notice}</div>}
-      {SettingsControls && (
-        <SettingsControls
-          snapshot={snapshot}
-          saving={syncAction === "pause"}
-          pause={(paused) => void runSyncAction("pause", paused)}
-        />
-      )}
+      {account}
+      {uploadControls}
       {wrapEditor ? wrapEditor(editor) : editor}
     </>
   )

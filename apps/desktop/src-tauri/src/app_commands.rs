@@ -22,15 +22,19 @@ macro_rules! with_app_commands {
             #[cfg(feature = "cloud")]
             cloud::folder_sync::cloud_folder_sync_read => "cloud_folder_sync_read",
             #[cfg(feature = "cloud")]
+            cloud::folder_sync::cloud_folder_sync_refresh_workspaces => "cloud_folder_sync_refresh_workspaces",
+            #[cfg(feature = "cloud")]
+            cloud::folder_sync::status::cloud_folder_sync_status => "cloud_folder_sync_status",
+            #[cfg(feature = "cloud")]
             cloud::folder_sync::cloud_folder_sync_inspect => "cloud_folder_sync_inspect",
             #[cfg(feature = "cloud")]
             cloud::folder_sync::cloud_folder_sync_request_access => "cloud_folder_sync_request_access",
             #[cfg(feature = "cloud")]
             cloud::folder_sync::cloud_folder_sync_save => "cloud_folder_sync_save",
             #[cfg(feature = "cloud")]
-            cloud::folder_sync::cloud_folder_sync_set_paused => "cloud_folder_sync_set_paused",
+            cloud::folder_sync::status::cloud_folder_sync_set_paused => "cloud_folder_sync_set_paused",
             #[cfg(feature = "cloud")]
-            cloud::folder_sync::cloud_folder_sync_now => "cloud_folder_sync_now",
+            cloud::folder_sync::status::cloud_folder_sync_now => "cloud_folder_sync_now",
 
             cli_install::get_cli_install_state => "get_cli_install_state",
             cli_install::test_cli_installation => "test_cli_installation",

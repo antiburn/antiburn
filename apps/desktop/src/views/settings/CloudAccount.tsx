@@ -1,10 +1,11 @@
 import { ArrowUpRight } from "lucide-react"
-import { useState } from "react"
+import { useRef, useState } from "react"
 import { CloudAccountAvatar } from "../../components/CloudAccountAvatar"
 import { PushButton } from "../../components/ui/PushButton"
 import { cloudFolderSyncBinding } from "../../lib/cloudFolderSync"
 import {
   CloudFolderSyncHost,
+  type FolderSyncSettingsAccount,
   type FolderSyncSettingsControls,
 } from "../../onboarding/CloudFolderSyncHost"
 import {
@@ -45,17 +46,86 @@ function CloudDashboardShortcut({ open }: { open: () => Promise<void> }) {
   )
 }
 
-function CloudFolderPauseControl({ snapshot, saving, pause }: FolderSyncSettingsControls) {
-  const checked = snapshot.deviceUploadEnabled
-  if (!snapshot.hasApprovals || (!checked && snapshot.availability !== "ready")) return null
+function CloudAccountActions({
+  busy,
+  refresh,
+  signOut,
+}: {
+  busy: boolean
+  refresh: (() => Promise<void>) | undefined
+  signOut: () => Promise<unknown>
+}) {
+  const refreshing = useRef(false)
+  const [pending, setPending] = useState(false)
+  const [failed, setFailed] = useState(false)
+
+  async function refreshWorkspaces() {
+    if (busy || refreshing.current || !refresh) return
+    refreshing.current = true
+    setPending(true)
+    setFailed(false)
+    try {
+      await refresh()
+    } catch {
+      setFailed(true)
+    } finally {
+      refreshing.current = false
+      setPending(false)
+    }
+  }
+
+  return (
+    <div className="flex max-w-full flex-wrap items-center gap-2">
+      {refresh && (
+        <button
+          className="ui-push-button aria-disabled:opacity-50"
+          type="button"
+          aria-busy={pending || undefined}
+          aria-disabled={pending || busy || undefined}
+          onClick={() => void refreshWorkspaces()}
+        >
+          Refresh workspaces
+        </button>
+      )}
+      <PushButton disabled={busy} onClick={() => void signOut()}>
+        Sign out
+      </PushButton>
+      {failed && (
+        <p className="basis-full type-footnote text-system-red-text" role="alert">
+          Could not refresh workspaces. Try again.
+        </p>
+      )}
+    </div>
+  )
+}
+
+function CloudFolderPauseControl({
+  status,
+  saving,
+  pause,
+  statusLine,
+  setupAction,
+}: FolderSyncSettingsControls) {
+  if (!status)
+    return (
+      <SettingsRow
+        searchId="cloudUpload"
+        className="border-t border-separator"
+        trailing={setupAction}
+      >
+        {statusLine}
+      </SettingsRow>
+    )
   return (
     <SettingsToggleRow
       searchId="cloudUpload"
-      checked={checked}
+      className="border-t border-separator"
+      checked={!status.paused}
       aria-busy={saving || undefined}
-      disabled={saving}
       onChange={(enabled) => pause(!enabled)}
-    />
+    >
+      {statusLine}
+    </SettingsToggleRow>
   )
 }
 
@@ -96,9 +166,9 @@ export function CloudAccount({
       </div>
     )
 
-  return (
+  const renderAccount = (workspaces?: FolderSyncSettingsAccount) => (
     <>
-      <div className="flex items-start justify-between gap-3 px-4 py-3">
+      <div className="flex flex-wrap items-start justify-between gap-3 px-4 py-3">
         {cloud.identity && (
           <CloudAccountAvatar variant="settings" avatarUrl={cloud.identity.avatarUrl} />
         )}
@@ -117,6 +187,12 @@ export function CloudAccount({
                     ? "Not signed in"
                     : "Antiburn Cloud is coming soon"}
           </p>
+          {workspaces?.workspaceCount != null && (
+            <p className="type-footnote text-label-secondary" aria-live="polite">
+              {new Intl.NumberFormat().format(workspaces.workspaceCount)}{" "}
+              {workspaces.workspaceCount === 1 ? "workspace" : "workspaces"}
+            </p>
+          )}
           {signedIn && cloud.identity && cloud.dashboardAvailable && (
             <div className="mt-1 flex flex-wrap items-center gap-x-3 type-footnote text-label-secondary">
               <CloudDashboardShortcut key={cloud.identity.id} open={session.openDashboard} />
@@ -167,16 +243,15 @@ export function CloudAccount({
             </button>
           )}
         {needsSignOut && (
-          <PushButton
-            className="shrink-0"
-            disabled={accountBusy}
-            onClick={() => void session.signOut()}
-          >
-            Sign out
-          </PushButton>
+          <CloudAccountActions
+            key={JSON.stringify(binding)}
+            busy={accountBusy}
+            refresh={workspaces?.refresh}
+            signOut={session.signOut}
+          />
         )}
       </div>
-      {(signedIn || accessUpdateWaiting) && (
+      {(signedIn || accessUpdateWaiting) && (workspaces?.showDeviceRecovery ?? true) && (
         <DeviceAccessUpdate
           value={cloud}
           busy={accountBusy}
@@ -184,14 +259,32 @@ export function CloudAccount({
           cancel={session.cancel}
         />
       )}
+    </>
+  )
+  return (
+    <>
       {binding && folderSync ? (
         <CloudFolderSyncHost
           key={JSON.stringify(binding)}
           port={folderSync}
           binding={binding}
+          renderAccount={renderAccount}
+          deviceRecovery={
+            (accessUpdateWaiting || cloud.accessUpdateAvailable) && (
+              <PushButton
+                disabled={accountBusy}
+                onClick={() =>
+                  void (accessUpdateWaiting ? session.cancel() : session.begin("required"))
+                }
+              >
+                {accessUpdateWaiting ? "Cancel access update" : "Update device access"}
+              </PushButton>
+            )
+          }
           wrapEditor={(editor, loading) => (
             <SettingsRow
               searchId="cloudFolders"
+              label={loading === undefined ? <span aria-hidden /> : undefined}
               aria-busy={loading}
               className="border-t border-separator"
             >
@@ -201,27 +294,30 @@ export function CloudAccount({
           settingsControls={CloudFolderPauseControl}
         />
       ) : (
-        <SettingsRow
-          searchId="cloudFolders"
-          className="border-t border-separator"
-          description={
-            signedIn
-              ? accountLoading
-                ? "Checking Cloud workspace access…"
-                : binding
-                  ? "Cloud folder setup is unavailable."
-                  : "Could not verify your Cloud workspaces."
-              : cloud.authEnabled
-                ? "Sign in to manage Cloud folders."
-                : "Uploads are unavailable on this device."
-          }
-        >
-          {signedIn && !readFailed && (
-            <PushButton disabled={accountLoading} onClick={() => void session.load()}>
-              Check again
-            </PushButton>
-          )}
-        </SettingsRow>
+        <>
+          {renderAccount()}
+          <SettingsRow
+            searchId="cloudFolders"
+            className="border-t border-separator"
+            description={
+              signedIn
+                ? accountLoading
+                  ? "Checking Cloud workspace access…"
+                  : binding
+                    ? "Cloud folder setup is unavailable."
+                    : "Could not verify your Cloud workspaces."
+                : cloud.authEnabled
+                  ? "Sign in to manage Cloud folders."
+                  : "Uploads are unavailable on this device."
+            }
+          >
+            {signedIn && !readFailed && (
+              <PushButton disabled={accountLoading} onClick={() => void session.load()}>
+                Check again
+              </PushButton>
+            )}
+          </SettingsRow>
+        </>
       )}
     </>
   )

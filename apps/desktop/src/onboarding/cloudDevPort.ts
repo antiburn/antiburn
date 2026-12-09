@@ -6,7 +6,7 @@ import {
   type CloudSnapshot,
   type CloudStatus,
 } from "../lib/cloud"
-import type { CloudFolderSyncSnapshot } from "../lib/cloudFolderSync"
+import type { CloudFolderSyncSnapshot, CloudFolderSyncStatus } from "../lib/cloudFolderSync"
 import { createFolderSyncFixture, personalWorkspaceId } from "./folderSyncFixtures"
 import { inspectPreviewFolder } from "./folderSyncPicker"
 
@@ -72,7 +72,7 @@ export function createCloudDevPort(scenario: CloudDevScenario): CloudPort {
   const fixture = createFolderSyncFixture("empty")
   let folders: CloudFolderSyncSnapshot = {
     sequence: 0,
-    revision: "preview-0",
+    revision: "0:preview",
     inputs:
       scenario === "empty"
         ? { ...fixture.inputs, folders: [], suggestionIds: [] }
@@ -80,17 +80,40 @@ export function createCloudDevPort(scenario: CloudDevScenario): CloudPort {
     saved: { ...fixture.seed, reviewedIds: [] },
     needsApprovalIds: [],
     availability: scenario === "unavailable" ? "capture-unavailable" : "ready",
-    deviceUploadEnabled: true,
+    workspaceCount: fixture.inputs.workspaces.length,
+  }
+  let status: CloudFolderSyncStatus = {
+    sequence: 0,
+    savedRevision: 0,
+    paused: false,
     hasApprovals: false,
-    status: { state: "idle" },
+    workerReady: scenario !== "unavailable",
+    deviceAccess: true,
+    coverageComplete: false,
+    discovering: false,
+    uploading: false,
+    preparing: false,
+    lastCheckedAt: null,
+    check: null,
+    sessionsLeft: 0,
+    uploadsLeft: 0,
+    awaitingConfirmation: 0,
+    retrying: 0,
+    bytesLeft: null,
+    onboardingComplete: completion,
   }
   const accountListeners = new Set<(snapshot: CloudSnapshot) => void>()
   const folderListeners = new Set<() => void>()
+  const statusListeners = new Set<() => void>()
   let approval: ReturnType<typeof setTimeout> | undefined
   const updateFolders = (patch: Partial<CloudFolderSyncSnapshot>) => {
     folders = { ...folders, ...patch, sequence: folders.sequence + 1 }
     folderListeners.forEach((listener) => listener())
     return folders
+  }
+  const updateStatus = (patch: Partial<CloudFolderSyncStatus>) => {
+    status = { ...status, ...patch, sequence: status.sequence + 1 }
+    statusListeners.forEach((listener) => listener())
   }
 
   return {
@@ -104,6 +127,14 @@ export function createCloudDevPort(scenario: CloudDevScenario): CloudPort {
         folderListeners.add(listener)
         return () => {
           folderListeners.delete(listener)
+        }
+      },
+      refreshWorkspaces: async () => {},
+      readStatus: async () => status,
+      watchStatus: async (listener) => {
+        statusListeners.add(listener)
+        return () => {
+          statusListeners.delete(listener)
         }
       },
       inspect: async (_binding, path) => {
@@ -126,22 +157,31 @@ export function createCloudDevPort(scenario: CloudDevScenario): CloudPort {
         if (folders.availability !== "ready")
           return { outcome: "blocked", reason: folders.availability }
         const { mode, selection } = confirmation
-        const revision = `preview-${folders.sequence + 1}`
+        const savedRevision = status.savedRevision + 1
+        const revision = `${savedRevision}:preview`
         if (mode === "onboarding") value = { ...value, draft: { screen: "complete" } }
         updateFolders({
           revision,
           saved: selection,
+        })
+        updateStatus({
+          savedRevision,
           hasApprovals: selection.roots.length > 0,
-          status: { state: "discovering", uploadsLeft: 0 },
+          onboardingComplete: value.draft.screen === "complete",
         })
         return { outcome: "saved", revision, saved: selection }
       },
-      setPaused: async (_binding, paused) =>
-        updateFolders({
-          deviceUploadEnabled: !paused,
-          status: { state: paused ? "paused" : "idle" },
-        }),
-      syncNow: async () => updateFolders({ status: { state: "discovering", uploadsLeft: 0 } }),
+      setPaused: async (_binding, _revision, paused) => updateStatus({ paused }),
+      syncNow: async () => {
+        const id = (status.check?.id ?? 0) + 1
+        const now = Math.floor(Date.now() / 1000)
+        updateStatus({
+          check: { id, phase: "finished", acceptedAt: now, startedAt: now, finishedAt: now },
+          lastCheckedAt: now,
+          coverageComplete: true,
+        })
+        return id
+      },
     },
     read: async () => value,
     watch: async (listener) => {

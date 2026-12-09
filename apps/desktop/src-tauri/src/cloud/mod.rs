@@ -127,11 +127,45 @@ impl DestinationBinding {
 }
 
 /// Expected device grant for an internal onboarding draft write.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DraftGrantBinding {
     grant_id: String,
     grant_expires_at: i64,
+}
+
+/// Keep a completion bound to its grant. Older drafts have no grant binding.
+#[derive(Default, Deserialize, Serialize)]
+struct SavedDraft {
+    screen: Screen,
+    #[serde(default)]
+    grant: Option<DraftGrantBinding>,
+}
+
+impl SavedDraft {
+    fn decode(value: Option<String>) -> anyhow::Result<Self> {
+        Ok(value
+            .map(|value| serde_json::from_str(&value))
+            .transpose()?
+            .unwrap_or_default())
+    }
+
+    fn screen_for(&self, grant: &DraftGrantBinding) -> Screen {
+        if self.grant.as_ref().is_none_or(|saved| saved == grant) {
+            self.screen
+        } else {
+            Screen::Identity
+        }
+    }
+}
+
+impl DraftGrantBinding {
+    fn for_session(session: &auth::Session) -> Self {
+        Self {
+            grant_id: session.grant_id.clone(),
+            grant_expires_at: session.expires_at,
+        }
+    }
 }
 
 /// Reject a result from a replaced grant before any draft or policy write.
@@ -213,11 +247,11 @@ fn draft(app: &tauri::AppHandle, session: Option<&auth::Session>) -> Result<Draf
     ensure_cloud_setup(&app.state::<Controller>().setup_ready, &store)?;
     let saved = store
         .cloud_draft(&session.user.id, &session.workspace.id)
-        .map_err(|_| "Could not read Cloud setup.")?
-        .map(|value| serde_json::from_str::<Draft>(&value))
-        .transpose()
+        .and_then(SavedDraft::decode)
         .map_err(|_| "Could not read Cloud setup.")?;
-    Ok(saved.unwrap_or_default())
+    Ok(Draft {
+        screen: saved.screen_for(&DraftGrantBinding::for_session(session)),
+    })
 }
 
 /// Build safe view state in a blocking worker. Account generations hide stale
@@ -806,6 +840,9 @@ pub async fn cloud_save_draft(
     binding: DestinationBinding,
     expected_grant: Option<DraftGrantBinding>,
 ) -> Result<Snapshot, String> {
+    if value.screen == Screen::Complete {
+        return Err("Start syncing to complete Cloud setup.".into());
+    }
     let folder_step = expected_grant.is_some() && value.screen == Screen::Folders;
     let started = std::time::Instant::now();
     let controller = app.state::<Controller>();
@@ -827,15 +864,25 @@ pub async fn cloud_save_draft(
             return Err("Cloud account changed. Choose folders again.".to_owned());
         }
         let store = app.state::<crate::store::Store>();
+        ensure_cloud_setup(&controller.setup_ready, &store)?;
         let previous = draft(&app, Some(session))?;
         validate_draft_grant(
             session,
             expected_grant.as_ref(),
             value.screen == Screen::Folders && previous.screen != Screen::Folders,
         )?;
-        let encoded = serde_json::to_string(&value).map_err(|_| "Could not save Cloud setup.")?;
+        let grant = DraftGrantBinding::for_session(session);
         store
-            .save_cloud_draft(&session.user.id, &session.workspace.id, &encoded)
+            .update_cloud_draft(&session.user.id, &session.workspace.id, |stored| {
+                let previous = SavedDraft::decode(stored)?;
+                if previous.screen_for(&grant) == Screen::Complete {
+                    return Ok(None);
+                }
+                Ok(Some(serde_json::to_string(&SavedDraft {
+                    screen: value.screen,
+                    grant: Some(grant),
+                })?))
+            })
             .map_err(|_| "Could not save Cloud setup.")?;
         Ok(publish(&app, &engine))
     });
@@ -859,9 +906,18 @@ pub(crate) async fn onboarding_requires_cancel(
         return Ok(false);
     }
     let work = app.state::<Controller>().reads.clone();
-    let store = app.state::<crate::store::Store>().inner().clone();
     work.run(move || {
-        store
+        let controller = app.state::<Controller>();
+        let pending = controller.engine.try_lock().is_ok_and(|engine| {
+            engine.attempt.as_ref().is_some_and(|attempt| {
+                attempt.upgrade.is_none()
+                    && attempt.generation == controller.attempt_generation.load(Ordering::Acquire)
+            })
+        });
+        if !pending {
+            return Ok(false);
+        }
+        app.state::<crate::store::Store>()
             .onboarding_state()
             .map(|state| state == crate::store::OnboardingState::CloudUnavailable)
             .map_err(|_| "Could not read onboarding progress.".to_owned())

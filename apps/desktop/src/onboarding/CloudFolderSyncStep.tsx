@@ -22,6 +22,7 @@ import {
   useState,
   type CSSProperties,
   type ReactNode,
+  type RefObject,
 } from "react"
 import { siGithub } from "simple-icons"
 import { Tooltip, TooltipPortalContext } from "../components/presentation/Tooltip"
@@ -398,6 +399,7 @@ export function CloudFolderSyncStep({
   settings = false,
   confirmation,
   notice,
+  addFolderButton,
 }: {
   inputs: FolderSyncInputs
   seed?: FolderSyncSeed
@@ -406,6 +408,7 @@ export function CloudFolderSyncStep({
   settings?: boolean
   confirmation?: FolderSyncEditorConfirmation
   notice?: ReactNode
+  addFolderButton?: RefObject<HTMLButtonElement | null>
 }) {
   const [pickedCatalog, setPickedCatalog] = useState<readonly Folder[] | null>(null)
   const inputs = pickedCatalog ? { ...hostInputs, folders: pickedCatalog } : hostInputs
@@ -424,7 +427,8 @@ export function CloudFolderSyncStep({
   const generation = useRef(0)
   const root = useRef<HTMLElement | null>(null)
   const viewport = useRef<HTMLDivElement | null>(null)
-  const addButton = useRef<HTMLButtonElement | null>(null)
+  const internalAddButton = useRef<HTMLButtonElement | null>(null)
+  const addButton = addFolderButton ?? internalAddButton
   const opener = useRef<HTMLElement | null>(null)
   const [focusRequest, setFocusRequest] = useState<FocusRequest | null>(null)
   const [motionId, setMotionId] = useState<string | null>(null)
@@ -468,7 +472,7 @@ export function CloudFolderSyncStep({
         generation.current += 1
       }
     },
-    [active, settings],
+    [active, addButton, settings],
   )
   function announce(message: string) {
     setAnnouncement(message)
@@ -933,17 +937,18 @@ export function CloudFolderSyncStep({
             </h1>
           )}
           <div className="folder-sync-byline">
-            <p
-              className={
-                settings
-                  ? "type-footnote text-label-secondary"
-                  : "type-onboarding-body text-onboarding-muted"
-              }
-            >
-              {confirmation
-                ? "Sync full sessions from approved folders and matching Git checkouts, starting with the last 30 days."
-                : "Choose folders and subfolders to include when you start syncing."}
-            </p>
+            {settings ? (
+              <div>
+                <h2 className="type-body text-label">Cloud folders</h2>
+                <p className="type-footnote text-label-secondary">Choose folders to sync.</p>
+              </div>
+            ) : (
+              <p className="type-onboarding-body text-onboarding-muted">
+                {confirmation
+                  ? "Sync full sessions from approved folders and matching Git checkouts, starting with the last 30 days."
+                  : "Choose folders and subfolders to include when you start syncing."}
+              </p>
+            )}
             <button
               ref={addButton}
               type="button"

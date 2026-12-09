@@ -358,8 +358,10 @@ to choose a project directory, or **Add** next to a suggestion. Choose Personal
 or an eligible Team. A suggestion, a workspace badge, or an operating system
 access grant gives no upload permission.
 
-In onboarding, **Start syncing** confirms the reviewed selections. **Continue
-locally** leaves the draft unapproved. In Settings, confirm each addition,
+In onboarding, **Start syncing** saves the reviewed selections, dated approvals,
+and account-bound confirmation in one transaction. A lost reply can restore
+that confirmation without another approval. **Continue locally** leaves the
+draft unapproved. In Settings, confirm each addition,
 workspace change, removal, or renewed approval in its dialog. The editor stays
 open after a save. If saved choices changed in another window, use **Reload
 saved folders** before trying again.
@@ -502,8 +504,10 @@ advertised limit. Missing support blocks new capture and keeps saved bytes intac
 
 **Start syncing** finishes the folder step after Desktop saves the selection.
 It does not wait for discovery, transfer, or Cloud acceptance. **Done** is
-available while sync continues. **Sync now** in Settings requests discovery
-for the current approvals. It does not approve folders or clear a device pause.
+available while sync continues. Onboarding waits for Sessions to open before
+closing its window. **Sync now** in Settings requests a new check for the current
+approvals. Desktop tracks that check separately from an older discovery pass.
+The request does not approve folders or clear a device pause.
 
 **Upload sessions to Antiburn Cloud** pauses or resumes new upload work for the
 signed-in account's destinations on this device. It is available after folder
@@ -534,8 +538,9 @@ is lost.
 
 ### Sync progress
 
-Settings reads progress from the current queue and discovery scope. Folder
-row counts do not contribute to these measurements.
+Settings reads progress below the upload switch. The status read uses the
+current queue and worker. It does not read folders or refresh workspaces.
+Folder row counts do not contribute to these measurements.
 
 | Measurement | Meaning |
 | --- | --- |
@@ -549,7 +554,10 @@ activity gaps cannot produce an exact total or **Up to date**. Settings shows
 queue owes no deliveries. It omits a byte total if only some deliveries have
 plans. A delivery can have zero bytes left while Cloud still verifies it.
 Accepted, canceled, excluded, and revoked deliveries are out of the owed
-counts, even if the worker keeps an old request to reconcile it.
+counts, even if the worker keeps an old request to reconcile it. **Uploading**
+requires a part request that has started sending its body. **Waiting for Cloud
+to confirm** requires a successful finalization reply. Zero bytes alone does
+not prove either state.
 
 ### Local tools status
 

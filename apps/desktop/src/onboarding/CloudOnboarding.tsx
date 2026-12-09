@@ -324,7 +324,11 @@ export function CloudOnboarding({
                   disabled={complete ? busy : disabled}
                   onClick={() => void finish()}
                 >
-                  {complete || !cloud.authEnabled ? "Done" : "Continue locally"}
+                  {busy && complete
+                    ? "Opening Sessions…"
+                    : complete || !cloud.authEnabled
+                      ? "Done"
+                      : "Continue locally"}
                 </button>
                 {screen === "identity" && canContinue && (
                   <button

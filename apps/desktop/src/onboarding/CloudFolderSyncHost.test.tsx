@@ -1,7 +1,11 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { useSyncExternalStore } from "react"
 import { beforeAll, expect, it, vi, type Mocked } from "vitest"
-import type { CloudFolderSyncPort, CloudFolderSyncSnapshot } from "../lib/cloudFolderSync"
+import type {
+  CloudFolderSyncPort,
+  CloudFolderSyncSnapshot,
+  CloudFolderSyncStatus,
+} from "../lib/cloudFolderSync"
 import { CloudAccount } from "../views/settings/CloudAccount"
 import { SettingsTargetFocus } from "../views/settings/SettingsTargetFocus"
 import { CloudOnboarding } from "./CloudOnboarding"
@@ -40,7 +44,7 @@ const binding = {
 function fixture() {
   let snapshot: CloudFolderSyncSnapshot = {
     sequence: 1,
-    revision: "initial",
+    revision: "0:initial",
     inputs: {
       folders: [],
       suggestionIds: [],
@@ -52,19 +56,48 @@ function fixture() {
     saved: { roots: [], reviewedIds: [] },
     needsApprovalIds: [],
     availability: "ready",
-    deviceUploadEnabled: true,
+    workspaceCount: 2,
+  }
+  let status: CloudFolderSyncStatus = {
+    sequence: 1,
+    savedRevision: 0,
+    paused: false,
     hasApprovals: false,
-    status: { state: "idle" },
+    workerReady: true,
+    deviceAccess: true,
+    coverageComplete: false,
+    discovering: false,
+    uploading: false,
+    preparing: false,
+    lastCheckedAt: null,
+    check: null,
+    sessionsLeft: 0,
+    uploadsLeft: 0,
+    awaitingConfirmation: 0,
+    retrying: 0,
+    bytesLeft: null,
+    onboardingComplete: false,
   }
   let onChange = () => {}
+  let onStatusChange = () => {}
   function set(patch: Partial<CloudFolderSyncSnapshot>) {
     snapshot = { ...snapshot, ...patch, sequence: snapshot.sequence + 1 }
     return snapshot
+  }
+  function setStatus(patch: Partial<CloudFolderSyncStatus>) {
+    status = { ...status, ...patch, sequence: status.sequence + 1 }
+    onStatusChange()
   }
   const folderSync: Mocked<CloudFolderSyncPort> = {
     read: vi.fn(async () => snapshot),
     watch: vi.fn(async (listener) => {
       onChange = listener
+      return () => {}
+    }),
+    refreshWorkspaces: vi.fn(async () => {}),
+    readStatus: vi.fn(async () => status),
+    watchStatus: vi.fn(async (listener) => {
+      onStatusChange = listener
       return () => {}
     }),
     inspect: vi.fn(async () => ({
@@ -74,15 +107,18 @@ function fixture() {
     requestAccess: vi.fn(async () => snapshot),
     save: vi.fn(async (_binding, confirmation) => {
       const { revision, saved } = set({
-        revision: "saved",
+        revision: "1:saved",
         saved: confirmation.selection,
+      })
+      setStatus({
+        savedRevision: 1,
         hasApprovals: confirmation.approveFolderIds.length > 0,
-        status: { state: "discovering", uploadsLeft: 0 },
+        onboardingComplete: confirmation.mode === "onboarding",
       })
       return { outcome: "saved", revision, saved }
     }),
-    setPaused: vi.fn(async (_binding, paused) => set({ deviceUploadEnabled: !paused })),
-    syncNow: vi.fn(async () => snapshot),
+    setPaused: vi.fn(async (_binding, _revision, paused) => setStatus({ paused })),
+    syncNow: vi.fn(async () => 1),
   }
   const account = cloudAccountFixture()
   account.port.folderSync = folderSync
@@ -92,6 +128,9 @@ function fixture() {
     publish(patch: Partial<CloudFolderSyncSnapshot>) {
       set(patch)
       act(() => onChange())
+    },
+    publishStatus(patch: Partial<CloudFolderSyncStatus>) {
+      act(() => setStatus(patch))
     },
   }
 }
@@ -134,7 +173,7 @@ it("keeps an onboarding draft through Back and save failure, then completes afte
   expect(folderSync.save).toHaveBeenCalledTimes(2)
   expect(folderSync.save.mock.calls[0]).toEqual(folderSync.save.mock.calls[1])
   expect(folderSync.save).toHaveBeenLastCalledWith(binding, {
-    expectedRevision: "initial",
+    expectedRevision: "0:initial",
     mode: "onboarding",
     selection: {
       roots: [{ folderId: "empty", workspaceId: "synthetic-personal" }],
@@ -154,8 +193,34 @@ it("keeps an onboarding draft through Back and save failure, then completes afte
   })
 })
 
+it("restores confirmation after a lost Start reply and ignores stale folders under that grant", async () => {
+  const { port, folderSync, emit } = fixture()
+  const commit = folderSync.save.getMockImplementation()!
+  const done = vi.fn()
+  pick.mockResolvedValue(emptyFolder.displayPath)
+  folderSync.save.mockImplementationOnce(async (...args) => {
+    await commit(...args)
+    throw new Error("reply lost after commit")
+  })
+  render(<CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={done} />)
+  fireEvent.click(await screen.findByRole("button", { name: "Add folder" }))
+  await screen.findByText("Empty folder")
+  fireEvent.click(screen.getByRole("button", { name: "Start syncing" }))
+  const confirmation = await screen.findByRole("heading", {
+    name: "Your folder choices are saved",
+  })
+  act(() => emit({ draft: { screen: "folders" } }))
+  expect(confirmation).toBeVisible()
+  fireEvent.click(screen.getByRole("button", { name: "Done" }))
+  expect(done).toHaveBeenCalledOnce()
+  expect(folderSync.save).toHaveBeenCalledOnce()
+  expect(port.cancel).not.toHaveBeenCalled()
+  act(() => emit({ grantId: "new-synthetic-grant", draft: { screen: "identity" } }))
+  expect(screen.queryByRole("heading", { name: "Your folder choices are saved" })).toBeNull()
+})
+
 it("saves a Settings change only on confirmation and publishes one durable status line", async () => {
-  const { port, folderSync, publish } = fixture()
+  const { port, folderSync, publishStatus } = fixture()
   pick.mockResolvedValue(emptyFolder.displayPath)
   folderSync.save.mockRejectedValueOnce(new Error("database failed"))
   const session = new CloudSession(port, cloudSettingsSessionOptions)
@@ -183,22 +248,35 @@ it("saves a Settings change only on confirmation and publishes one durable statu
   )
   expect(screen.getByText("No folders added yet")).toBeVisible()
   fireEvent.click(confirm)
-  expect(await screen.findByText("Discovering sessions · 0 known uploads left")).toBeVisible()
+  expect(
+    await screen.findByText("Waiting to check for sessions", {
+      selector: "span:not(.sr-only)",
+    }),
+  ).toBeVisible()
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
   expect(screen.getByRole("button", { name: "Workspace for Empty folder, Team" })).toBeVisible()
   expect(folderSync.save).toHaveBeenLastCalledWith(
     binding,
     expect.objectContaining({
-      expectedRevision: "initial",
+      expectedRevision: "0:initial",
       mode: "settings",
       approveFolderIds: ["empty"],
     }),
   )
 
-  publish({ status: { state: "current", sessionsLeft: 1, uploadsLeft: 3, bytesLeft: null } })
-  expect(await screen.findByText("1 session left · 3 uploads left")).toBeVisible()
-  publish({ status: { state: "current", sessionsLeft: 0, uploadsLeft: 0, bytesLeft: 0 } })
-  expect(await screen.findByText("Up to date")).toBeVisible()
+  const upload = screen.getByRole("switch", { name: "Upload sessions to Antiburn Cloud" })
+  new SettingsTargetFocus().attach(container, "sessions", "cloudUpload", 2)()
+  expect(upload).toHaveFocus()
+  expect(upload).toBeChecked()
+  expect(screen.getByText("Choose folders to sync.")).toBeVisible()
+  const catalogReads = folderSync.read.mock.calls.length
+  publishStatus({ uploading: true, sessionsLeft: 1, uploadsLeft: 3 })
+  expect(await screen.findByText("Uploading · at least 3 uploads left")).toBeVisible()
+  publishStatus({ uploading: false, coverageComplete: true, sessionsLeft: 0, uploadsLeft: 0 })
+  expect(
+    await screen.findByText("Up to date", { selector: "span:not(.sr-only)" }),
+  ).toBeVisible()
+  expect(folderSync.read).toHaveBeenCalledTimes(catalogReads)
   expect(screen.queryByText("Cloud upload progress")).not.toBeInTheDocument()
 
   fireEvent.click(screen.getByRole("button", { name: "Remove Empty folder" }))
@@ -206,6 +284,35 @@ it("saves a Settings change only on confirmation and publishes one durable statu
     within(await screen.findByRole("dialog")).getByRole("button", { name: "Cancel" }),
   )
   expect(folderSync.save).toHaveBeenCalledTimes(2)
+})
+
+it("pauses during a requested check and keeps upload progress when workspace refresh fails", async () => {
+  const { port, folderSync, publishStatus } = fixture()
+  publishStatus({ hasApprovals: true, uploadsLeft: 2, sessionsLeft: 1, uploading: true })
+  let acknowledge!: (id: number) => void
+  folderSync.syncNow.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        acknowledge = resolve
+      }),
+  )
+  folderSync.refreshWorkspaces.mockRejectedValueOnce(new Error("workspace service unavailable"))
+  render(<SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />)
+  const sync = await screen.findByRole("button", { name: "Sync now" })
+  const pause = screen.getByRole("switch", { name: "Upload sessions to Antiburn Cloud" })
+  fireEvent.click(sync)
+  fireEvent.click(sync)
+  fireEvent.click(screen.getByRole("button", { name: "Refresh workspaces" }))
+  expect(await screen.findByRole("alert")).toHaveTextContent("Could not refresh workspaces.")
+  expect(screen.getByText("Uploading · at least 2 uploads left")).toBeVisible()
+  fireEvent.click(pause)
+  expect(folderSync.setPaused).toHaveBeenCalledExactlyOnceWith(binding, 0, true)
+  expect(folderSync.syncNow).toHaveBeenCalledOnce()
+  await act(async () => acknowledge(2))
+  expect(
+    await screen.findByText("New uploads are paused.", { selector: "span:not(.sr-only)" }),
+  ).toBeVisible()
+  expect(screen.getByRole("button", { name: "Sync now" })).toBe(sync)
 })
 
 it("allows capture recovery with the same draft and never grants consent on local completion", async () => {
@@ -253,15 +360,19 @@ it("keeps committed folder choices if the status refresh fails and an older read
     .mockRejectedValueOnce(new Error("Could not read status"))
   publish({})
   fireEvent.click(within(dialog).getByRole("button", { name: "Add Empty folder" }))
-  expect(await screen.findByText("Could not check sync status.")).toBeVisible()
+  expect(await screen.findByText("Could not check Cloud folders.")).toBeVisible()
   expect(dialog).not.toBeInTheDocument()
   await act(async () => finishOldRead(oldSnapshot))
   expect(
     screen.getByRole("button", { name: "Workspace for Empty folder, Personal" }),
   ).toBeVisible()
-  expect(screen.getByText("Could not check sync status.")).toBeVisible()
+  expect(screen.getByText("Could not check Cloud folders.")).toBeVisible()
   fireEvent.click(screen.getByRole("button", { name: "Try again" }))
-  expect(await screen.findByText("Discovering sessions · 0 known uploads left")).toBeVisible()
+  expect(
+    await screen.findByText("Waiting to check for sessions", {
+      selector: "span:not(.sr-only)",
+    }),
+  ).toBeVisible()
   expect(folderSync.save).toHaveBeenCalledOnce()
 })
 
@@ -270,6 +381,7 @@ it("refreshes workspace access without changing saved folders or losing focus", 
   const initial = await folderSync.read(binding)
   folderSync.read.mockResolvedValueOnce({
     ...initial,
+    workspaceCount: 1,
     inputs: { ...initial.inputs, workspaces: initial.inputs.workspaces.slice(0, 1) },
   })
   render(<SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />)
@@ -279,7 +391,8 @@ it("refreshes workspace access without changing saved folders or losing focus", 
   fireEvent.click(refresh)
   expect(await screen.findByText("2 workspaces")).toBeVisible()
   expect(refresh).toHaveFocus()
-  expect(folderSync.read).toHaveBeenLastCalledWith(binding, true)
+  expect(folderSync.refreshWorkspaces).toHaveBeenCalledExactlyOnceWith(binding)
+  expect(folderSync.read).toHaveBeenLastCalledWith(binding, false)
   expect(folderSync.save).not.toHaveBeenCalled()
   expect(port.begin).not.toHaveBeenCalled()
 })
@@ -300,7 +413,7 @@ it("requires review after a stale Settings revision and reloads the confirmed ch
   )
   fireEvent.click(await screen.findByRole("menuitemradio", { name: "Team" }))
   publish({
-    revision: "other-window",
+    revision: "1:other-window",
     saved: {
       roots: [{ folderId: "empty", workspaceId: binding.destinationId }],
       reviewedIds: ["empty"],
@@ -314,7 +427,7 @@ it("requires review after a stale Settings revision and reloads the confirmed ch
   expect(confirm).toBeDisabled()
   expect(folderSync.save).toHaveBeenCalledExactlyOnceWith(
     binding,
-    expect.objectContaining({ expectedRevision: "initial" }),
+    expect.objectContaining({ expectedRevision: "0:initial" }),
   )
   fireEvent.click(within(dialog).getByRole("button", { name: "Reload saved folders" }))
   expect(

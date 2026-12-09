@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cloud-folder-sync-refresh-workspaces"
+description = "Enables the cloud_folder_sync_refresh_workspaces command without any pre-configured scope."
+commands.allow = ["cloud_folder_sync_refresh_workspaces"]
+
+[[permission]]
+identifier = "deny-cloud-folder-sync-refresh-workspaces"
+description = "Denies the cloud_folder_sync_refresh_workspaces command without any pre-configured scope."
+commands.deny = ["cloud_folder_sync_refresh_workspaces"]

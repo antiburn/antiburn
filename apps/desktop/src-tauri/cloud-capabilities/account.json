@@ -14,8 +14,10 @@
     "allow-cloud-folder-sync-inspect",
     "allow-cloud-folder-sync-now",
     "allow-cloud-folder-sync-read",
+    "allow-cloud-folder-sync-refresh-workspaces",
     "allow-cloud-folder-sync-request-access",
     "allow-cloud-folder-sync-save",
-    "allow-cloud-folder-sync-set-paused"
+    "allow-cloud-folder-sync-set-paused",
+    "allow-cloud-folder-sync-status"
   ]
 }

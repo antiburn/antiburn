@@ -40,8 +40,10 @@ destinations. Desktop needs folder approval before it can sync.
    You can leave that folder out and sync other folders.
 4. Select **Start syncing** to approve your reviewed choices. Select **Back**
    to return to account setup or **Continue locally** to finish without
-   approving the draft. If a save reports a conflict, select **Reload saved
-   folders** and review your choices before trying again.
+   approving the draft. Desktop saves the choices and the confirmation together.
+   If you close onboarding before **Done**, it opens on the confirmation again.
+   If a save reports a conflict, select **Reload saved folders** and review your
+   choices before trying again.
 
 The count beside a folder describes local sessions in the last 30 days.
 Approval starts sync with verified activity from the previous 30 days,
@@ -56,7 +58,9 @@ folders again if you still want to sync them.
 ## Finish setup and manage sync
 
 Select **Done** after you save your choices. You do not need to wait for
-discovery, uploads, Cloud acceptance, or the CLI check. A green **Ready to
+discovery, uploads, Cloud acceptance, or the CLI check. Onboarding stays open
+until Desktop shows Sessions. If the window does not open, select **Open
+Sessions** to retry without approving folders again. A green **Ready to
 continue** means you can finish. If Desktop reports a CLI problem, use
 **Repair** in **Settings > CLI**. The worker can sync while Desktop runs
 with onboarding and Settings closed.
@@ -66,4 +70,5 @@ editor. Confirm each change in its dialog. If a saved row needs fresh
 approval, use **Sync folder**. **Sync now** checks for work under the current
 approvals. **Upload sessions to Antiburn Cloud** pauses or resumes the device.
 The [sync status](desktop-contract.md#sync-progress) reports remaining
-sessions, uploads, and bytes when it can verify them.
+sessions, uploads, and bytes when it can verify them. It appears below the
+upload switch. **Refresh workspaces** only checks which destinations you can use.

@@ -6,7 +6,9 @@ fn cloud_draft_is_account_and_workspace_bound_and_survives_restart() {
     let store = Store::open(directory.path()).unwrap();
     store.initialize_cloud_setup().unwrap();
     store
-        .save_cloud_draft("account-a", "personal-a", r#"{"screen":"folders"}"#)
+        .update_cloud_draft("account-a", "personal-a", |_| {
+            Ok(Some(r#"{"screen":"folders"}"#.into()))
+        })
         .unwrap();
     assert_eq!(store.cloud_draft("account-b", "personal-a").unwrap(), None);
     assert_eq!(store.cloud_draft("account-a", "personal-b").unwrap(), None);
@@ -30,7 +32,9 @@ fn cloud_draft_reports_storage_errors_and_keeps_the_last_preference() {
     assert!(store.cloud_draft("account", "personal").is_err());
     store.initialize_cloud_setup().unwrap();
     store
-        .save_cloud_draft("account", "personal", r#"{"screen":"folders"}"#)
+        .update_cloud_draft("account", "personal", |_| {
+            Ok(Some(r#"{"screen":"folders"}"#.into()))
+        })
         .unwrap();
     store
         .lock()
@@ -41,7 +45,9 @@ fn cloud_draft_reports_storage_errors_and_keeps_the_last_preference() {
         .unwrap();
     assert!(
         store
-            .save_cloud_draft("account", "personal", r#"{"screen":"handoff"}"#)
+            .update_cloud_draft("account", "personal", |_| {
+                Ok(Some(r#"{"screen":"handoff"}"#.into()))
+            })
             .is_err()
     );
     assert_eq!(
@@ -84,7 +90,9 @@ fn cloud_draft_does_not_read_or_change_legacy_setup() {
     store.initialize_cloud_setup().unwrap();
     assert_eq!(store.cloud_draft("account", "personal").unwrap(), None);
     store
-        .save_cloud_draft("account", "personal", r#"{"screen":"handoff"}"#)
+        .update_cloud_draft("account", "personal", |_| {
+            Ok(Some(r#"{"screen":"handoff"}"#.into()))
+        })
         .unwrap();
 
     let connection = store.lock();

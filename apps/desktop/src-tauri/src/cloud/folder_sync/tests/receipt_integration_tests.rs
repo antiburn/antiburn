@@ -1,7 +1,7 @@
 //! Check receipts after Desktop saves a folder and reads provider evidence.
 
 use super::*;
-use crate::cloud::folder_catalog::verify_delivery_folders;
+use crate::cloud::folder_catalog::{FolderAccess, inspect_folder, verify_delivery_folders};
 use crate::cloud::work::BlockingWork;
 use crate::store::cloud_capture::RootScope;
 use antiburn_cloud_capture::{CaptureSourceKind, Limits, TransportError};
@@ -11,7 +11,7 @@ use antiburn_cloud_sync::{
     runtime::Runtime,
     transport::{Authority, HttpTransportFactory, Operation, RequestAuthorization, RequestFence},
 };
-use std::{fs, sync::Arc, time::Duration};
+use std::{collections::HashSet, fs, sync::Arc, time::Duration};
 use tokio::sync::watch;
 
 #[path = "../../../../../../../fixtures/cloud/six-routes/materialize.rs"]
@@ -144,7 +144,7 @@ async fn scan_sources(
     owner: &PolicyOwner,
     sources: Vec<RootScope>,
 ) -> BTreeMap<String, (String, Option<String>)> {
-    let (policy, saved, _, _) = load(queue, owner).await.unwrap();
+    let (policy, saved) = load(queue, owner).await.unwrap();
     let limits = Limits::default();
     let reads = BlockingWork::default();
     let mut found = BTreeMap::new();
@@ -243,10 +243,10 @@ async fn reviewed_desktop_folder_reaches_eight_provider_receipts() {
     fs::write(&old_chunk, b"synthetic prerelease spool").unwrap();
     seed_legacy_data(&database);
     let queue = open_queue(database.clone()).await.unwrap();
-    let (policy, saved, progress, _) = load(&queue, &owner).await.unwrap();
+    let (policy, saved) = load(&queue, &owner).await.unwrap();
     assert!(policy.approvals.is_empty());
     assert!(saved.selection.roots.is_empty());
-    assert_eq!(progress.uploads_left, 0);
+    assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 0);
     drop(queue);
     let queue = open_queue(database.clone()).await.unwrap();
     let sources = materialize_sources(&root, &project, &owner);
@@ -298,6 +298,7 @@ async fn reviewed_desktop_folder_reaches_eight_provider_receipts() {
                 .collect(),
             ..SaveAuthority::default()
         },
+        onboarding: None,
     };
     let account = owner.clone();
     queue

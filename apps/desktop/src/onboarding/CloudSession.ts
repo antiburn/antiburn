@@ -133,16 +133,14 @@ export class CloudSession {
 
   /** Keep setup on the current step until the folder editor confirms its save. */
   completeFolderSync = (binding: CloudFolderSyncBinding) => {
-    if (
-      this.active &&
-      this.snapshot.screen === "folders" &&
-      matchesGrant(this.snapshot.cloud, binding)
-    )
+    if (this.active && matchesGrant(this.snapshot.cloud, binding)) {
+      this.revision++
       this.publish({
         cloud: { ...this.snapshot.cloud, draft: { screen: "complete" } },
         screen: "complete",
         error: null,
       })
+    }
   }
 
   /** Observe snapshots without starting reads. The caller owns the active subscription. */
@@ -235,6 +233,8 @@ export class CloudSession {
     const binding = cloudFolderSyncBinding(this.snapshot.cloud)
     const sameGrant = binding !== null && matchesGrant(value, binding)
     if (!sameGrant) this.workspaceRead?.abort()
+    if (sameGrant && this.snapshot.screen === "complete")
+      value = { ...value, draft: { screen: "complete" } }
     const screen =
       value.status !== "signed_in" || !value.identity
         ? "handoff"

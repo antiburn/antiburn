@@ -37,6 +37,7 @@ pub(in crate::cloud) fn start(app: AppHandle, config: Option<Config>) {
             let _ = run(&app, host, &config).await;
             host.ready.store(false, Ordering::Release);
             let _ = app.emit(super::EVENT_CHANGED, ());
+            super::status::reset(host, &app);
             tokio::select! {
                 _ = host.wake.notified() => {},
                 _ = tokio::time::sleep(TURN_DELAY) => {},
@@ -64,10 +65,17 @@ async fn run(app: &AppHandle, host: &Host, config: &Config) -> anyhow::Result<()
     .await?;
     host.ready.store(true, Ordering::Release);
     let _ = app.emit(super::EVENT_CHANGED, ());
+    super::status::notify(app);
     let (_stop, stop) = watch::channel(false);
+    let mut changes = queue.subscribe_changes();
     tokio::select! {
         result = runtime.run(stop) => Ok(result?),
         () = discovery_loop(app, host, queue) => Ok(()),
+        () = async {
+            while changes.changed().await.is_ok() {
+                super::status::notify(app);
+            }
+        } => Ok(()),
     }
 }
 
@@ -99,7 +107,6 @@ async fn discovery_loop(app: &AppHandle, host: &Host, queue: &Queue) {
         if let Ok(Some(account)) = connected_account(app).await {
             let _ = scan(app, queue, &account).await;
         }
-        let _ = app.emit(super::EVENT_CHANGED, ());
         tokio::select! {
             _ = host.wake.notified() => {},
             _ = tokio::time::sleep(TURN_DELAY) => {},
@@ -165,6 +172,20 @@ async fn scan(app: &AppHandle, queue: &Queue, account: &Access) -> Result<(), St
     if paused || policy.approvals.is_empty() {
         return Ok(());
     }
+    let host = &app.state::<Controller>().folder_sync;
+    let request = super::status::start(host, app, account, saved.revision);
+    let result = scan_approved(app, queue, account, &policy, &saved).await;
+    super::status::finish(host, app, account, saved.revision, request, result.is_ok());
+    result
+}
+
+async fn scan_approved(
+    app: &AppHandle,
+    queue: &Queue,
+    account: &Access,
+    policy: &antiburn_cloud_sync::policy::PolicySnapshot,
+    saved: &super::SavedEditor,
+) -> Result<(), String> {
     let reads = &app.state::<Controller>().sync_work;
     let scopes: BTreeSet<_> = policy
         .approvals
@@ -182,9 +203,8 @@ async fn scan(app: &AppHandle, queue: &Queue, account: &Access) -> Result<(), St
     let inventory = source_scan::inventory(app, account, reads).await;
     match inventory {
         Ok(inventory) => {
-            coverage =
-                source_scan::scan_roots(app, queue, account, &saved, &policy, &inventory, scopes)
-                    .await;
+            coverage = source_scan::scan_roots(app, queue, account, saved, policy, &inventory, scopes)
+                .await;
         }
         Err(_) => {
             coverage.discovering = false;

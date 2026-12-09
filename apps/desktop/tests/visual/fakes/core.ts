@@ -1,4 +1,8 @@
 import { emptyCloudSnapshot } from "../../../src/lib/cloud"
+import type {
+  CloudFolderSyncSnapshot,
+  CloudFolderSyncStatus,
+} from "../../../src/lib/cloudFolderSync"
 import { AGENT_SLUGS, agentDisplayName } from "../../../src/lib/presentation/agents"
 import type { AllowanceUsageSummaryPayload } from "../../../src/lib/providerUsageIpc"
 import { emitFixtureEvent } from "./event"
@@ -401,11 +405,60 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
     case "hud_island_available":
       return new URLSearchParams(window.location.search).get("hud") !== "floating"
     case "cloud_status":
+      if (new URLSearchParams(window.location.search).get("cloudSettings") === "ready") {
+        return {
+          authEnabled: true,
+          status: "signed_in",
+          identity: { id: "fixture-cloud-account", login: "alex" },
+          destination: { id: "personal", name: "Personal", kind: "personal" },
+          grantId: "fixture-cloud-grant",
+          grantExpiresAt: 10_000,
+          draft: { screen: "complete" },
+        }
+      }
       return {
         ...emptyCloudSnapshot,
         authEnabled:
           new URLSearchParams(window.location.search).get("onboardingCloud") === "enabled",
       }
+    case "cloud_folder_sync_read":
+      return {
+        sequence: 1,
+        revision: "1:fixture",
+        inputs: {
+          folders: [],
+          suggestionIds: [],
+          workspaces: [
+            { id: "personal", label: "Personal", kind: "personal" },
+            { id: "studio", label: "Studio", kind: "team" },
+          ],
+        },
+        saved: { roots: [], reviewedIds: [] },
+        needsApprovalIds: [],
+        availability: "ready",
+        workspaceCount: 2,
+      } satisfies CloudFolderSyncSnapshot
+    case "cloud_folder_sync_status":
+      return {
+        sequence: 1,
+        savedRevision: 1,
+        hasApprovals: true,
+        paused: false,
+        workerReady: true,
+        deviceAccess: true,
+        coverageComplete: true,
+        discovering: false,
+        uploading: true,
+        preparing: false,
+        lastCheckedAt: 200,
+        check: null,
+        sessionsLeft: 1,
+        uploadsLeft: 2,
+        awaitingConfirmation: 0,
+        retrying: 0,
+        bytesLeft: 8_000_000,
+        onboardingComplete: true,
+      } satisfies CloudFolderSyncStatus
     case "cloud_begin":
       return emptyCloudSnapshot
     case "plugin:opener|open_url":

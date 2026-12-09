@@ -6,7 +6,14 @@ async fn editor_revision_and_folder_approval_commit_together() {
     let directory = tempfile::tempdir().unwrap();
     let folder = directory.path().join("empty");
     tokio::fs::create_dir(&folder).await.unwrap();
-    let database = directory.path().join("sessions.sqlite");
+    let database = crate::store::database_path(directory.path());
+    let store = crate::store::Store::open(directory.path()).unwrap();
+    store.initialize_cloud_setup().unwrap();
+    store
+        .update_cloud_draft("account", "personal", |_| {
+            Ok(Some(r#"{"screen":"folders"}"#.into()))
+        })
+        .unwrap();
     let queue = open_queue(database.clone()).await.unwrap();
     let owner = PolicyOwner {
         issuer: "https://auth.example.test".into(),
@@ -17,6 +24,12 @@ async fn editor_revision_and_folder_approval_commit_together() {
         owner: owner.clone(),
         id: "personal".into(),
         membership_generation: None,
+    };
+    let binding = Binding {
+        account_id: owner.account_id.clone(),
+        destination_id: workspace.id.clone(),
+        grant_id: "grant-1".into(),
+        grant_expires_at: 123,
     };
     let review = |path| {
         let id = "folder".to_owned();
@@ -59,6 +72,7 @@ async fn editor_revision_and_folder_approval_commit_together() {
                 folder_scopes: [(id, scope)].into(),
                 ..SaveAuthority::default()
             },
+            onboarding: Some(binding.clone()),
         }
     };
     let approved_at = 1_800_000_000_000;
@@ -71,9 +85,43 @@ async fn editor_revision_and_folder_approval_commit_together() {
             .await
             .is_err()
     );
-    let (policy, saved, _, _) = load(&queue, &owner).await.unwrap();
+    let (policy, saved) = load(&queue, &owner).await.unwrap();
     assert_eq!(saved.revision, 0);
     assert!(policy.approvals.is_empty());
+    assert_eq!(
+        store.cloud_draft("account", "personal").unwrap().as_deref(),
+        Some(r#"{"screen":"folders"}"#)
+    );
+
+    // A failed completion write rolls back the earlier selection and approval.
+    let account = owner.clone();
+    let first = review(folder.clone());
+    queue
+        .write(move |tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER reject_completion BEFORE UPDATE ON cloud_onboarding_draft
+             BEGIN SELECT RAISE(ABORT, 'synthetic completion failure'); END;",
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    assert!(
+        queue
+            .write(move |tx| first.commit(tx, &account, approved_at))
+            .await
+            .is_err()
+    );
+    let (policy, saved) = load(&queue, &owner).await.unwrap();
+    assert_eq!(saved.revision, 0);
+    assert!(policy.approvals.is_empty());
+    queue
+        .write(move |tx| {
+            tx.execute_batch("DROP TRIGGER reject_completion")?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
 
     let first = review(folder.clone());
     let account = owner.clone();
@@ -84,6 +132,13 @@ async fn editor_revision_and_folder_approval_commit_together() {
         .unwrap();
     assert_eq!(receipt.revision, 1);
     assert_eq!(receipt.selection.roots[0].folder_id, "folder");
+    let complete = SavedDraft::decode(store.cloud_draft("account", "personal").unwrap()).unwrap();
+    assert!(complete.screen_for(&binding.draft_grant()) == Screen::Complete);
+    let replacement = DraftGrantBinding {
+        grant_id: "grant-2".into(),
+        grant_expires_at: 123,
+    };
+    assert!(complete.screen_for(&replacement) == Screen::Identity);
 
     let queue = open_queue(database).await.unwrap();
     let stale = review(folder);
@@ -95,7 +150,7 @@ async fn editor_revision_and_folder_approval_commit_together() {
             .unwrap()
             .is_none()
     );
-    let (policy, saved, _, _) = load(&queue, &owner).await.unwrap();
+    let (policy, saved) = load(&queue, &owner).await.unwrap();
     assert_eq!(saved.revision, receipt.revision);
     assert!(!policy.approvals.is_empty());
     assert!(

@@ -2,7 +2,7 @@
 
 use super::Store;
 use anyhow::{Result, ensure};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 impl Store {
     /// Initialize onboarding storage before reading or saving the draft.
@@ -22,8 +22,33 @@ impl Store {
     /// Read the draft for this account and workspace on a blocking worker.
     /// Return `None` only if there is no saved preference.
     pub(crate) fn cloud_draft(&self, account: &str, workspace: &str) -> Result<Option<String>> {
-        Ok(self
-            .lock()
+        Self::cloud_draft_in(&self.lock(), account, workspace)
+    }
+
+    /// Read and update the draft under one writer lock. Return `None` from the
+    /// update to preserve a draft that a concurrent Start has already completed.
+    pub(crate) fn update_cloud_draft(
+        &self,
+        account: &str,
+        workspace: &str,
+        update: impl FnOnce(Option<String>) -> Result<Option<String>>,
+    ) -> Result<()> {
+        let mut connection = self.lock();
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(draft) = update(Self::cloud_draft_in(&tx, account, workspace)?)? {
+            Self::write_cloud_draft_in(&tx, account, workspace, &draft)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Read the current screen beside a folder policy change.
+    pub(crate) fn cloud_draft_in(
+        connection: &Connection,
+        account: &str,
+        workspace: &str,
+    ) -> Result<Option<String>> {
+        Ok(connection
             .query_row(
                 "SELECT draft_json FROM cloud_onboarding_draft
                  WHERE account_id = ?1 AND workspace_id = ?2",
@@ -33,10 +58,9 @@ impl Store {
             .optional()?)
     }
 
-    /// Save the bounded onboarding preference in one SQLite statement.
-    /// The caller checks current account authority and runs this on a blocking worker.
-    pub(crate) fn save_cloud_draft(
-        &self,
+    /// Write the new screen in the caller's transaction.
+    pub(crate) fn write_cloud_draft_in(
+        connection: &Connection,
         account: &str,
         workspace: &str,
         draft: &str,
@@ -46,7 +70,7 @@ impl Store {
             "Cloud account is required"
         );
         ensure!(draft.len() <= 524_288, "Cloud setup exceeds its size limit");
-        self.lock().execute(
+        connection.execute(
             "INSERT INTO cloud_onboarding_draft (account_id, workspace_id, draft_json)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(account_id, workspace_id) DO UPDATE SET draft_json = excluded.draft_json",

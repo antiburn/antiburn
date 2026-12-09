@@ -110,30 +110,41 @@ it("uses the exact folder commands and passes the grant binding to every operati
   }
   const confirmation = {
     mode: "settings",
-    expectedRevision: "reviewed",
+    expectedRevision: "1:reviewed",
     selection: { roots: [], reviewedIds: [] },
     assignments: [],
     approveFolderIds: [],
   } as const
   const folderSync = desktopCloudPort.folderSync!
   await folderSync.watch(vi.fn())
+  await folderSync.watchStatus(vi.fn())
   await folderSync.read(binding, true)
+  await folderSync.refreshWorkspaces(binding)
+  await folderSync.readStatus(binding)
   await folderSync.inspect(binding, "/Example/Studio")
   await folderSync.requestAccess(binding, "studio")
   await folderSync.save(binding, confirmation)
-  await folderSync.setPaused(binding, true)
-  await folderSync.syncNow(binding)
-  expect(mocks.listen).toHaveBeenCalledExactlyOnceWith(
+  await folderSync.setPaused(binding, 1, true)
+  await folderSync.syncNow(binding, 1)
+  expect(mocks.listen).toHaveBeenNthCalledWith(
+    1,
     "cloud:folder-sync-changed",
+    expect.any(Function),
+  )
+  expect(mocks.listen).toHaveBeenNthCalledWith(
+    2,
+    "cloud:folder-sync-status-changed",
     expect.any(Function),
   )
   expect(mocks.invoke.mock.calls).toEqual([
     ["cloud_folder_sync_read", { binding, refresh: true }],
+    ["cloud_folder_sync_refresh_workspaces", { binding }],
+    ["cloud_folder_sync_status", { binding }],
     ["cloud_folder_sync_inspect", { binding, path: "/Example/Studio" }],
     ["cloud_folder_sync_request_access", { binding, folderId: "studio" }],
     ["cloud_folder_sync_save", { binding, confirmation }],
-    ["cloud_folder_sync_set_paused", { binding, paused: true }],
-    ["cloud_folder_sync_now", { binding }],
+    ["cloud_folder_sync_set_paused", { binding, revision: 1, paused: true }],
+    ["cloud_folder_sync_now", { binding, revision: 1 }],
   ])
 })
 

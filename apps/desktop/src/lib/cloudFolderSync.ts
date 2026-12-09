@@ -22,15 +22,38 @@ export function cloudFolderSyncBinding(cloud: CloudSnapshot): CloudFolderSyncBin
     : null
 }
 
-/** Current worker status. Known counts are lower bounds until discovery completes. */
-export type CloudFolderSyncStatus =
-  | { state: "idle" | "paused" }
-  | { state: "discovering"; uploadsLeft: number }
-  | { state: "current"; sessionsLeft: number; uploadsLeft: number; bytesLeft: number | null }
-  | {
-      state: "incomplete"
-      reason: "folder-access" | "workspace-access" | "activity" | "source"
-    }
+/** Queue work and worker activity for the current grant and saved revision. */
+export type CloudFolderSyncStatus = {
+  sequence: number
+  savedRevision: number
+  hasApprovals: boolean
+  paused: boolean
+  workerReady: boolean
+  deviceAccess: boolean
+  coverageComplete: boolean
+  discovering: boolean
+  uploading: boolean
+  preparing: boolean
+  lastCheckedAt: number | null
+  check: {
+    id: number
+    phase: "requested" | "running" | "finished" | "failed"
+    acceptedAt: number
+    startedAt: number | null
+    finishedAt: number | null
+  } | null
+  sessionsLeft: number
+  uploadsLeft: number
+  awaitingConfirmation: number
+  retrying: number
+  bytesLeft: number | null
+  onboardingComplete: boolean
+}
+
+/** The prefix is the durable selection revision. The suffix binds membership and grant. */
+export function savedFolderRevision(revision: string) {
+  return Number(revision.split(":", 1)[0])
+}
 
 /** An account-bound read from the exact folder sync runtime. Counts never set eligibility. */
 export type CloudFolderSyncSnapshot = {
@@ -41,9 +64,7 @@ export type CloudFolderSyncSnapshot = {
   /** Saved choices without current consent. */
   needsApprovalIds: readonly string[]
   availability: "ready" | "device-access" | "workspace-access" | "capture-unavailable"
-  deviceUploadEnabled: boolean
-  hasApprovals: boolean
-  status: CloudFolderSyncStatus
+  workspaceCount: number | null
 }
 
 /** All folder intent in one revision. UI paths and counts never cross this write boundary. */
@@ -73,6 +94,9 @@ type CloudFolderSyncSaveResult =
 export interface CloudFolderSyncPort {
   read(binding: CloudFolderSyncBinding, refresh?: boolean): Promise<CloudFolderSyncSnapshot>
   watch(onChange: () => void): Promise<() => void>
+  refreshWorkspaces(binding: CloudFolderSyncBinding): Promise<void>
+  readStatus(binding: CloudFolderSyncBinding): Promise<CloudFolderSyncStatus>
+  watchStatus(onChange: () => void): Promise<() => void>
   inspect(
     binding: CloudFolderSyncBinding,
     path: string,
@@ -85,8 +109,8 @@ export interface CloudFolderSyncPort {
     binding: CloudFolderSyncBinding,
     confirmation: CloudFolderSyncConfirmation,
   ): Promise<CloudFolderSyncSaveResult>
-  setPaused(binding: CloudFolderSyncBinding, paused: boolean): Promise<CloudFolderSyncSnapshot>
-  syncNow(binding: CloudFolderSyncBinding): Promise<CloudFolderSyncSnapshot>
+  setPaused(binding: CloudFolderSyncBinding, revision: number, paused: boolean): Promise<void>
+  syncNow(binding: CloudFolderSyncBinding, revision: number): Promise<number>
 }
 
 /** Only the raw OS picker result goes to the desktop for canonical identity and access checks. */

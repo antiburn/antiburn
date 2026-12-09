@@ -352,6 +352,10 @@ fn close_after_main_presentation(
     if Instant::now() >= deadline || !crate::main_window::has_presented_target(app, revision) {
         return Ok(false);
     }
+    let sessions = app
+        .get_webview_window(crate::main_window::LABEL)
+        .ok_or(PRESENTATION_ERROR)?;
+    sessions.set_focus().map_err(|error| error.to_string())?;
     if let Some(window) = app.get_webview_window(LABEL) {
         emit_visibility(&window, false);
         window.destroy().map_err(|error| error.to_string())?;

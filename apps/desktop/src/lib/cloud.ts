@@ -126,15 +126,23 @@ export const desktopCloudPort: CloudPort = {
       folderSyncCommand("cloud_folder_sync_read", { binding, refresh }),
     watch: async (onChange) =>
       (await cloudBuildEnabled()) ? listen("cloud:folder-sync-changed", onChange) : () => {},
+    refreshWorkspaces: (binding) =>
+      folderSyncCommand("cloud_folder_sync_refresh_workspaces", { binding }),
+    readStatus: (binding) => folderSyncCommand("cloud_folder_sync_status", { binding }),
+    watchStatus: async (onChange) =>
+      (await cloudBuildEnabled())
+        ? listen("cloud:folder-sync-status-changed", onChange)
+        : () => {},
     inspect: (binding, path) =>
       folderSyncCommand("cloud_folder_sync_inspect", { binding, path }),
     requestAccess: (binding, folderId) =>
       folderSyncCommand("cloud_folder_sync_request_access", { binding, folderId }),
     save: (binding, confirmation) =>
       folderSyncCommand("cloud_folder_sync_save", { binding, confirmation }),
-    setPaused: (binding, paused) =>
-      folderSyncCommand("cloud_folder_sync_set_paused", { binding, paused }),
-    syncNow: (binding) => folderSyncCommand("cloud_folder_sync_now", { binding }),
+    setPaused: (binding, revision, paused) =>
+      folderSyncCommand("cloud_folder_sync_set_paused", { binding, revision, paused }),
+    syncNow: (binding, revision) =>
+      folderSyncCommand("cloud_folder_sync_now", { binding, revision }),
   },
   openDashboard: async () => {
     if (!(await cloudBuildEnabled())) throw new Error("Cloud is unavailable.")

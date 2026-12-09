@@ -6,12 +6,13 @@ mod observe;
 mod selection;
 mod source_scan;
 mod sources;
+pub(crate) mod status;
 mod worker;
 
 pub(super) use worker::start;
 
 use super::{
-    Controller, DestinationBinding,
+    Controller, DestinationBinding, DraftGrantBinding, SavedDraft, Screen,
     auth::{DeviceAction, EligibleWorkspace, Session, WorkspaceKind},
     engine::{RequestAuthority, SharedEngine},
     folder_catalog::{
@@ -21,8 +22,8 @@ use super::{
 };
 use antiburn_cloud_sync::{
     policy::{
-        BytesLeft, FolderChoice, FolderDecision, PolicyOwner, PolicySnapshot, PolicyStore,
-        RepositoryId, SaveAuthority, SyncProgress, Workspace,
+        FolderChoice, FolderDecision, PolicyOwner, PolicySnapshot, PolicyStore, RepositoryId,
+        SaveAuthority, Workspace,
     },
     queue::Queue,
 };
@@ -41,7 +42,6 @@ use tauri::{AppHandle, Emitter, Listener, Manager};
 use tokio::sync::{Mutex, Notify, OnceCell};
 
 const EVENT_CHANGED: &str = "cloud:folder-sync-changed";
-const ACCESS_CACHE_TIME: Duration = Duration::from_secs(30);
 
 /// Hold one account-bound editor catalog and one connection to the shared
 /// queue. The durable approval revision belongs to SQLite.
@@ -52,10 +52,13 @@ pub(super) struct Host {
     catalog: Mutex<CatalogState>,
     roots: OnceCell<FolderRoots>,
     suggestions: Mutex<Suggestions>,
-    read_access: Mutex<Option<(tokio::time::Instant, Access)>>,
     catalog_started: AtomicBool,
     local_scan_changed: Notify,
+    editor_access: Mutex<Option<Access>>,
     sequence: AtomicU64,
+    status_sequence: AtomicU64,
+    checks: std::sync::Mutex<status::Checks>,
+    uploads: std::sync::Mutex<BTreeMap<u64, status::ActiveUpload>>,
     wake: Notify,
 }
 
@@ -103,10 +106,13 @@ impl Host {
             catalog: Mutex::default(),
             roots: OnceCell::new(),
             suggestions: Mutex::default(),
-            read_access: Mutex::default(),
             catalog_started: AtomicBool::new(false),
             local_scan_changed: Notify::new(),
+            editor_access: Mutex::default(),
             sequence: AtomicU64::new(0),
+            status_sequence: AtomicU64::new(0),
+            checks: std::sync::Mutex::default(),
+            uploads: std::sync::Mutex::default(),
             wake: Notify::new(),
         }
     }
@@ -124,6 +130,7 @@ impl Host {
     fn changed(&self, app: &AppHandle) {
         self.wake.notify_one();
         let _ = app.emit(EVENT_CHANGED, ());
+        status::notify(app);
     }
 
     async fn roots(&self, app: &AppHandle) -> &FolderRoots {
@@ -228,7 +235,7 @@ async fn open_queue(path: PathBuf) -> anyhow::Result<Queue> {
 }
 
 /// Verify the Personal anchor and the exact grant from the account snapshot.
-#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Binding {
     account_id: String,
@@ -243,6 +250,22 @@ impl Binding {
             && self.destination_id == session.workspace.id
             && session.workspace.kind == WorkspaceKind::Personal
             && session.matches_grant_identity(&self.grant_id, self.grant_expires_at)
+    }
+
+    fn draft_grant(&self) -> DraftGrantBinding {
+        DraftGrantBinding {
+            grant_id: self.grant_id.clone(),
+            grant_expires_at: self.grant_expires_at,
+        }
+    }
+
+    fn draft_screen(&self, transaction: &rusqlite::Transaction<'_>) -> anyhow::Result<Screen> {
+        let saved = crate::store::Store::cloud_draft_in(
+            transaction,
+            &self.account_id,
+            &self.destination_id,
+        )?;
+        Ok(SavedDraft::decode(saved)?.screen_for(&self.draft_grant()))
     }
 }
 
@@ -298,6 +321,87 @@ impl Availability {
     }
 }
 
+/// Verify the signed-in grant without asking Cloud or reading any folders.
+async fn account_access(app: &AppHandle, binding: Binding) -> Result<Access, String> {
+    let app = app.clone();
+    let reads = app.state::<Controller>().reads.clone();
+    reads
+        .run(move || {
+            let controller = app.state::<Controller>();
+            let generation = controller.account_generation.load(Ordering::Acquire);
+            let engine = controller
+                .engine
+                .lock()
+                .map_err(|_| "Cloud is unavailable.")?;
+            let session = engine
+                .session()
+                .filter(|session| engine.generation == generation && binding.matches(session))
+                .ok_or("Sign in to Cloud again.")?;
+            Ok(Access {
+                owner: PolicyOwner {
+                    resource: session.resource.clone(),
+                    issuer: session.iss.clone(),
+                    account_id: session.user.id.clone(),
+                },
+                generation,
+                grant: binding,
+                availability: if session.allows(DeviceAction::CaptureWrite) {
+                    Availability::Ready
+                } else {
+                    Availability::DeviceAccess
+                },
+                workspaces: Vec::new(),
+            })
+        })
+        .await
+}
+
+/// Use the last checked workspaces for catalog reads. A save uses fresh authority.
+async fn editor_access(app: &AppHandle, binding: Binding) -> Result<Access, String> {
+    let account = account_access(app, binding.clone()).await?;
+    let controller = app.state::<Controller>();
+    let saved = controller.folder_sync.editor_access.lock().await;
+    if let Some(cached) = saved.as_ref()
+        && cached.generation == account.generation
+        && cached.grant == account.grant
+    {
+        return Ok(cached.clone());
+    }
+    drop(saved);
+    refresh_editor_access(app, binding).await
+}
+
+async fn refresh_editor_access(app: &AppHandle, binding: Binding) -> Result<Access, String> {
+    let access = access(app, binding).await?;
+    let controller = app.state::<Controller>();
+    let mut saved = controller.folder_sync.editor_access.lock().await;
+    if access.generation != controller.account_generation.load(Ordering::Acquire) {
+        return Err("Cloud account changed.".into());
+    }
+    if access.availability != Availability::WorkspaceAccess
+        || saved.as_ref().is_none_or(|previous| {
+            previous.generation != access.generation || previous.grant != access.grant
+        })
+    {
+        *saved = Some(access.clone());
+    }
+    Ok(access)
+}
+
+/// Refresh workspace membership independently of the folder crawl.
+#[tauri::command]
+pub(crate) async fn cloud_folder_sync_refresh_workspaces(
+    app: AppHandle,
+    binding: Binding,
+) -> Result<(), String> {
+    let access = refresh_editor_access(&app, binding).await?;
+    if access.availability == Availability::WorkspaceAccess {
+        return Err("Could not refresh workspaces.".into());
+    }
+    let _ = app.emit(EVENT_CHANGED, ());
+    Ok(())
+}
+
 /// Never use a renderer workspace ID as proof of Team authority.
 async fn access(app: &AppHandle, binding: Binding) -> Result<Access, String> {
     let app = app.clone();
@@ -326,8 +430,6 @@ async fn access(app: &AppHandle, binding: Binding) -> Result<Access, String> {
             let mut workspaces = Vec::new();
             let availability = if !session.allows(DeviceAction::CaptureWrite) {
                 Availability::DeviceAccess
-            } else if !controller.folder_sync.ready.load(Ordering::Acquire) {
-                Availability::CaptureUnavailable
             } else {
                 let destination = DestinationBinding {
                     account_id: binding.account_id.clone(),
@@ -390,6 +492,7 @@ struct FolderReview {
     folders: BTreeMap<String, SavedFolder>,
     choices: BTreeMap<String, FolderChoice>,
     authority: SaveAuthority,
+    onboarding: Option<Binding>,
 }
 
 impl FolderReview {
@@ -403,6 +506,11 @@ impl FolderReview {
     ) -> anyhow::Result<Option<SavedEditor>> {
         let mut saved = read_saved(transaction, owner)?;
         if saved.revision != self.expected_revision {
+            return Ok(None);
+        }
+        if let Some(binding) = &self.onboarding
+            && binding.draft_screen(transaction)? != Screen::Folders
+        {
             return Ok(None);
         }
         let paths = self
@@ -426,22 +534,28 @@ impl FolderReview {
         saved.selection = self.selection;
         saved.folders = self.folders;
         write_saved(transaction, owner, &saved)?;
+        if let Some(binding) = self.onboarding {
+            crate::store::Store::write_cloud_draft_in(
+                transaction,
+                &binding.account_id,
+                &binding.destination_id,
+                &serde_json::to_string(&SavedDraft {
+                    screen: Screen::Complete,
+                    grant: Some(binding.draft_grant()),
+                })?,
+            )?;
+        }
         Ok(Some(saved))
     }
 }
 
-async fn load(
-    queue: &Queue,
-    owner: &PolicyOwner,
-) -> Result<(PolicySnapshot, SavedEditor, SyncProgress, bool), String> {
+async fn load(queue: &Queue, owner: &PolicyOwner) -> Result<(PolicySnapshot, SavedEditor), String> {
     let owner = owner.clone();
     queue
         .read(move |transaction| {
             let policy = PolicyStore::load(transaction, &owner)?;
             let saved = read_saved(transaction, &owner)?;
-            let progress = Queue::policy_progress_in(transaction, &owner)?;
-            let paused = Queue::paused_in(transaction, &owner)?;
-            Ok::<_, anyhow::Error>((policy, saved, progress, paused))
+            Ok::<_, anyhow::Error>((policy, saved))
         })
         .await
         .map_err(|_| "Could not read folder sync status.".into())
@@ -502,28 +616,6 @@ struct WorkspaceRow {
     unavailable_reason: Option<&'static str>,
 }
 
-#[derive(Serialize)]
-#[serde(
-    tag = "state",
-    rename_all = "kebab-case",
-    rename_all_fields = "camelCase"
-)]
-enum Status {
-    Idle,
-    Paused,
-    Discovering {
-        uploads_left: usize,
-    },
-    Current {
-        sessions_left: usize,
-        uploads_left: usize,
-        bytes_left: Option<u64>,
-    },
-    Incomplete {
-        reason: &'static str,
-    },
-}
-
 /// A display snapshot has no upload authority. Only saved policy changes its
 /// revision; the sequence orders count and status refreshes.
 #[derive(Serialize)]
@@ -536,9 +628,7 @@ pub(crate) struct Snapshot {
     saved: Selection,
     needs_approval_ids: Vec<String>,
     availability: Availability,
-    device_upload_enabled: bool,
-    has_approvals: bool,
-    status: Status,
+    workspace_count: Option<usize>,
 }
 
 /// Reload the catalog and the saved decision under the same account grant.
@@ -548,21 +638,11 @@ pub(crate) async fn cloud_folder_sync_read(
     binding: Binding,
     refresh: bool,
 ) -> Result<Snapshot, String> {
-    let controller = app.state::<Controller>();
-    let mut cached = controller.folder_sync.read_access.lock().await;
-    let account = if !refresh
-        && let Some((checked, account)) = cached.as_ref()
-        && checked.elapsed() < ACCESS_CACHE_TIME
-        && account.grant == binding
-        && ensure_current(&controller, account).is_ok()
-    {
-        account.clone()
+    let account = if refresh {
+        refresh_editor_access(&app, binding).await?
     } else {
-        let account = access(&app, binding).await?;
-        *cached = Some((tokio::time::Instant::now(), account.clone()));
-        account
+        editor_access(&app, binding).await?
     };
-    drop(cached);
     snapshot(&app, &account, refresh, None).await
 }
 
@@ -576,7 +656,7 @@ async fn snapshot(
     let host = &controller.folder_sync;
     ensure_current(&controller, account)?;
     let queue = host.queue().await?;
-    let (policy, saved, progress, paused) = load(queue, &account.owner).await?;
+    let (policy, saved) = load(queue, &account.owner).await?;
     let mut state = host.catalog.lock().await;
     ensure_current(&controller, account)?;
     state.bind_account(account);
@@ -626,55 +706,12 @@ async fn snapshot(
     }
     let workspaces = workspace_rows(account, &policy);
     ensure_current(&controller, account)?;
-    let has_approvals = !policy.approvals.is_empty();
-    let status = if !has_approvals {
-        Status::Idle
-    } else if paused {
-        Status::Paused
-    } else if account.availability != Availability::Ready
-        || policy.approvals.iter().any(|approval| {
-            !account.workspaces.iter().any(|entry| {
-                entry.workspace.id == approval.workspace.id
-                    && entry.membership_generation == approval.workspace.membership_generation
-            })
-        })
-    {
-        Status::Incomplete {
-            reason: "workspace-access",
-        }
-    } else if !progress.coverage.gaps.is_empty() {
-        use antiburn_cloud_sync::policy::CoverageGap;
-        let reason = if progress
-            .coverage
-            .gaps
-            .contains(&CoverageGap::WorkspaceAccess)
-        {
-            "workspace-access"
-        } else if progress
-            .coverage
-            .gaps
-            .contains(&CoverageGap::UnknownActivity)
-        {
-            "activity"
+    let availability =
+        if account.availability == Availability::Ready && !host.ready.load(Ordering::Acquire) {
+            Availability::CaptureUnavailable
         } else {
-            "source"
+            account.availability
         };
-        Status::Incomplete { reason }
-    } else if progress.coverage.is_complete() {
-        Status::Current {
-            sessions_left: progress.sessions_left,
-            uploads_left: progress.uploads_left,
-            bytes_left: match progress.bytes_left {
-                BytesLeft::Exact(bytes) => Some(bytes),
-                _ => None,
-            },
-        }
-    } else {
-        // A complete catalog is not proof that the provider stores were checked.
-        Status::Discovering {
-            uploads_left: progress.uploads_left,
-        }
-    };
     let needs_approval_ids = policy
         .choices
         .values()
@@ -699,10 +736,8 @@ async fn snapshot(
         },
         saved: saved.selection,
         needs_approval_ids,
-        availability: account.availability,
-        device_upload_enabled: !paused,
-        has_approvals,
-        status,
+        availability,
+        workspace_count: (!account.workspaces.is_empty()).then_some(account.workspaces.len()),
     })
 }
 
@@ -749,7 +784,7 @@ pub(crate) async fn cloud_folder_sync_inspect(
     binding: Binding,
     path: PathBuf,
 ) -> Result<PickedFolder, String> {
-    let account = access(&app, binding).await?;
+    let account = editor_access(&app, binding).await?;
     let controller = app.state::<Controller>();
     let request = begin_folder_access(&controller, &account, caller.label()).await?;
     let folder = foreground_folder_pick(&app, &caller, &path).await?;
@@ -773,7 +808,7 @@ pub(crate) async fn cloud_folder_sync_request_access(
     binding: Binding,
     folder_id: String,
 ) -> Result<Snapshot, String> {
-    let account = access(&app, binding).await?;
+    let account = editor_access(&app, binding).await?;
     let controller = app.state::<Controller>();
     let request = begin_folder_access(&controller, &account, caller.label()).await?;
     let path = {
@@ -853,6 +888,11 @@ pub(crate) async fn cloud_folder_sync_save(
     binding: Binding,
     confirmation: selection::Confirmation,
 ) -> Result<SaveResult, String> {
+    if matches!(confirmation.mode, selection::Mode::Onboarding)
+        && caller.label() != crate::onboarding_window::LABEL
+    {
+        return Err("This window cannot finish Cloud setup.".into());
+    }
     let account = access(&app, binding).await?;
     save_confirmed(&app, &caller, &account, confirmation).await
 }
@@ -876,7 +916,7 @@ async fn save_confirmed(
     let host = &controller.folder_sync;
     let queue = host.queue().await?;
     let roots = host.roots(app).await;
-    let (policy, saved, _, _) = load(queue, &account.owner).await?;
+    let (policy, saved) = load(queue, &account.owner).await?;
     if saved.revision != expected {
         return Ok(SaveResult::Conflict);
     }
@@ -888,6 +928,15 @@ async fn save_confirmed(
         state.catalog.clone()
     };
     let approve = selection::verify(catalog.folders(), &confirmation)?;
+    let onboarding = matches!(confirmation.mode, selection::Mode::Onboarding);
+    if onboarding && approve.is_empty() {
+        return Err("Choose a folder to start syncing.".into());
+    }
+    if !approve.is_empty() && !host.ready.load(Ordering::Acquire) {
+        return Ok(SaveResult::Blocked {
+            reason: "capture-unavailable",
+        });
+    }
     if !approve.is_empty()
         && let Some(reason) = account.availability.blocked_reason()
     {
@@ -996,6 +1045,7 @@ async fn save_confirmed(
         folders,
         choices,
         authority,
+        onboarding: onboarding.then(|| account.grant.clone()),
     };
     let admission = lock_reviewed_account(app, account).await?;
     let owner = account.owner.clone();
@@ -1017,42 +1067,6 @@ async fn save_confirmed(
         revision: account.review_revision(saved.revision)?,
         saved: saved.selection,
     })
-}
-
-/// Pause this device without changing the review decisions or their dates.
-#[tauri::command]
-pub(crate) async fn cloud_folder_sync_set_paused(
-    app: AppHandle,
-    binding: Binding,
-    paused: bool,
-) -> Result<Snapshot, String> {
-    let account = access(&app, binding).await?;
-    let controller = app.state::<Controller>();
-    let host = &controller.folder_sync;
-    let queue = host.queue().await?;
-    let owner = account.owner.clone();
-    let admission = lock_reviewed_account(&app, &account).await?;
-    let admission = queue
-        .write(move |transaction| {
-            Queue::set_paused_in(transaction, &owner, paused)?;
-            Ok::<_, anyhow::Error>(admission)
-        })
-        .await
-        .map_err(|_| "Could not save the device upload setting.")?;
-    drop(admission);
-    host.changed(&app);
-    snapshot(&app, &account, false, None).await
-}
-
-/// Ask the current worker to reconcile saved approvals without renewing them.
-#[tauri::command]
-pub(crate) async fn cloud_folder_sync_now(
-    app: AppHandle,
-    binding: Binding,
-) -> Result<Snapshot, String> {
-    let account = access(&app, binding).await?;
-    app.state::<Controller>().folder_sync.changed(&app);
-    snapshot(&app, &account, false, None).await
 }
 
 /// Keep an unavailable workspace visible while its saved folder choice exists.
