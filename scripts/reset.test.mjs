@@ -45,6 +45,14 @@ const identifiers = Object.fromEntries(
 );
 const logNames = { dev: "antiburn-debug", release: "antiburn" };
 
+function folderAccessCommands(profile) {
+  return ["Documents", "Desktop", "Downloads"].map((folder) => [
+    "reset",
+    `SystemPolicy${folder}Folder`,
+    identifiers[profile],
+  ]);
+}
+
 test("reset fixtures match the Desktop storage names and CLI defaults", () => {
   const cliConfig = readFileSync(
     join(import.meta.dirname, "../apps/cli/src/config.rs"),
@@ -113,6 +121,8 @@ function setup(t, os) {
   mkdirSync(bin);
   const credentials = join(root, "credentials.log");
   writeFileSync(credentials, "");
+  const tccLog = join(root, "tccutil.log");
+  writeFileSync(tccLog, "");
   // Only these real programs can run. Host credential and database tools stay off PATH.
   symlinkSync(process.execPath, join(bin, "node"));
   for (const name of ["dirname", "ln", "mv", "readlink"]) {
@@ -194,9 +204,18 @@ fi`,
     join(root, "layout.mjs"),
     `import os from "node:os";
 import fs from "node:fs";
+import childProcess from "node:child_process";
 import {syncBuiltinESMExports} from "node:module";
 import {basename, dirname, join} from "node:path";
 os.type = () => process.env.TEST_OS;
+const spawn = childProcess.spawnSync;
+childProcess.spawnSync = (command, args, options) => {
+  if (basename(command) !== "tccutil") return spawn(command, args, options);
+  fs.appendFileSync(process.env.TEST_TCC_LOG, JSON.stringify(args) + "\\n");
+  const status = command !== "/usr/bin/tccutil" ||
+    args[1] === process.env.TEST_TCC_FAILURE ? 1 : 0;
+  return { status, stdout: "", stderr: "" };
+};
 const open = fs.openSync;
 fs.openSync = (path, ...args) => {
   const env = process.env;
@@ -374,6 +393,7 @@ else if (method === "org.freedesktop.Secret.Service.SearchItems") {
         TEST_OS: os,
         TEST_RESET_MODULE: join(import.meta.dirname, "reset.mjs"),
         TEST_CREDENTIALS: credentials,
+        TEST_TCC_LOG: tccLog,
         ...env,
       },
       encoding: "utf8",
@@ -402,6 +422,11 @@ else if (method === "org.freedesktop.Secret.Service.SearchItems") {
     preferences: join(root, "preferences-cleared"),
     preserved,
     run,
+    folderAccessCalls: () =>
+      readFileSync(tccLog, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line)),
   };
 }
 
@@ -531,6 +556,7 @@ for (const os of ["Linux", "Darwin"]) {
         preferences,
         preserved,
         run,
+        folderAccessCalls,
       } = setup(t, os);
       const other = profile === "dev" ? "release" : "dev";
       const result = run(args);
@@ -545,9 +571,11 @@ for (const os of ["Linux", "Darwin"]) {
         assert.deepEqual(cleared, [id, id, `${id}.typesafe`, `${id}.typesafe`]);
         assert.equal(credentialFiles(profile).some(existsSync), false);
         preserved(credentialFiles(other));
+        assert.deepEqual(folderAccessCalls(), []);
       } else {
         assert.deepEqual(cleared, [id, `${id}.typesafe`]);
         assert.equal(existsSync(preferences), true);
+        assert.deepEqual(folderAccessCalls(), folderAccessCommands(profile));
       }
     });
   }
@@ -1093,7 +1121,7 @@ for (const [when, variable] of [
 }
 
 test("macOS reset can clean up a profile whose database is already absent", (t) => {
-  const { files, preserved, run } = setup(t, "Darwin");
+  const { files, preserved, run, folderAccessCalls } = setup(t, "Darwin");
   const database = files.dev[0];
   const sidecar = seed(`${database}-wal`);
   rmSync(database);
@@ -1105,7 +1133,41 @@ test("macOS reset can clean up a profile whose database is already absent", (t) 
     /Verified that .* and its SQLite sidecars are absent/,
   );
   assert.equal([sidecar, ...files.dev].some(existsSync), false);
+  assert.deepEqual(folderAccessCalls(), folderAccessCommands("dev"));
   preserved(files.release);
+});
+
+test("macOS reset leaves folder permissions alone on cancellation or while Desktop is open", (t) => {
+  const { files, preserved, run, folderAccessCalls } = setup(t, "Darwin");
+  assert.equal(run(["release"], "no").status, 0);
+  assert.equal(
+    run(["release"], "reset release", { TEST_ANTIBURN_RUNNING: "1" }).status,
+    1,
+  );
+  assert.deepEqual(folderAccessCalls(), []);
+  preserved([...files.dev, ...files.release]);
+});
+
+test("macOS reset reports a failed folder service and can retry without the database", (t) => {
+  const { files, preserved, run, folderAccessCalls } = setup(t, "Darwin");
+  const expected = folderAccessCommands("release");
+  const failed = run(["release"], "reset release", {
+    TEST_TCC_FAILURE: "SystemPolicyDesktopFolder",
+  });
+  assert.equal(failed.status, 1, failed.output);
+  assert.match(
+    failed.output,
+    /Could not reset macOS folder access for ai\.antiburn\.desktop: SystemPolicyDesktopFolder/,
+  );
+  assert.match(failed.output, /rerun scripts\/reset.sh release/);
+  assert.doesNotMatch(failed.output, /Start the release app/);
+  assert.deepEqual(folderAccessCalls(), expected);
+  assert.equal(files.release.some(existsSync), false);
+  const retried = run(["release"]);
+  assert.equal(retried.status, 0, retried.output);
+  assert.match(retried.output, /database is already absent/);
+  assert.deepEqual(folderAccessCalls(), [...expected, ...expected]);
+  preserved(files.dev);
 });
 
 test("macOS protects a release data directory that links into debug storage", (t) => {

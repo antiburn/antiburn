@@ -17,6 +17,11 @@ const profiles = {
   dev: ["ai.antiburn.desktop.debug", "antiburn-debug"],
   release: ["ai.antiburn.desktop", "antiburn"],
 };
+const macosFolderServices = [
+  "SystemPolicyDocumentsFolder",
+  "SystemPolicyDesktopFolder",
+  "SystemPolicyDownloadsFolder",
+];
 const xdgDefaults = {
   XDG_DATA_HOME: ".local/share",
   XDG_CONFIG_HOME: ".config",
@@ -371,6 +376,27 @@ function checkAppClosed() {
   checkClosed("pgrep", ["-x", "antiburn"], "the antiburn process");
 }
 
+/** Reset only the selected app's Files and Folders decisions after data removal. */
+async function resetMacosFolderAccess(id, signal) {
+  const failed = [];
+  for (const service of macosFolderServices) {
+    await checkInterrupt(signal);
+    checkAppClosed();
+    const result = spawnSync("/usr/bin/tccutil", ["reset", service, id], {
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    if (result.status !== 0) {
+      const reason = result.error?.code ?? result.signal ?? `exit ${result.status}`;
+      failed.push(`${service} (${reason})`);
+    }
+  }
+  await checkInterrupt(signal);
+  if (failed.length)
+    stop(`Could not reset macOS folder access for ${id}: ${failed.join(", ")}.`);
+  console.log(`Reset macOS Files and Folders permissions for ${id}.`);
+}
+
 function checkReaders(target, macos) {
   checkClosed(
     "lsof",
@@ -577,6 +603,8 @@ async function reset(profile, signal) {
   console.log(
     `This permanently deletes the ${profile} Desktop data, logs, and credentials.`,
   );
+  if (macos)
+    console.log(`This also resets macOS Files and Folders permissions for ${id}.`);
   console.log(`Database: ${database}`);
   console.log(
     "Match its folder with Settings > About > Data folder in Desktop.",
@@ -663,6 +691,7 @@ async function reset(profile, signal) {
         `Desktop storage still exists after removal: ${remaining.label}. Keep Desktop closed and stop any process that can recreate this storage.`,
       );
     }
+    if (macos) await resetMacosFolderAccess(id, signal);
     if (states.includes("protected")) {
       console.error(
         `macOS denied access to ~/Library/Cookies/${id}.binarycookies. This legacy cookie may remain. Check that exact file from a terminal with access.`,
