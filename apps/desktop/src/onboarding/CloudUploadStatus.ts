@@ -97,14 +97,15 @@ export class CloudUploadStatusReader {
 const numbers = new Intl.NumberFormat()
 const units = ["byte", "kilobyte", "megabyte", "gigabyte", "terabyte"] as const
 
-function byteCount(bytes: number) {
-  const unit = bytes === 0 ? 0 : Math.min(units.length - 1, Math.floor(Math.log10(bytes) / 3))
+function byteCount(bytes: number, lowerBound = false) {
+  const unit = Math.min(units.length - 1, Math.floor(Math.log10(bytes) / 3))
+  const scaled = bytes / 1000 ** unit
   return new Intl.NumberFormat(undefined, {
     style: "unit",
     unit: units[unit],
     unitDisplay: "short",
     maximumFractionDigits: 1,
-  }).format(bytes / 1000 ** unit)
+  }).format(lowerBound ? Math.floor(scaled * 10) / 10 : scaled)
 }
 
 function uploads(count: number) {
@@ -114,8 +115,7 @@ function uploads(count: number) {
 type UploadMessage = { phase: string; detail?: string | undefined; announcement?: string }
 
 function coverageBlocker(gaps: readonly CloudSyncCoverageGap[]) {
-  if (gaps.includes("WorkspaceAccess"))
-    return "Some workspaces need access before uploads can sync."
+  if (gaps.includes("WorkspaceAccess")) return "Some workspaces need access."
 }
 
 function deferredCoverage(gaps: readonly CloudSyncCoverageGap[], pending: boolean) {
@@ -154,53 +154,58 @@ export function cloudUploadMessage(
   status: CloudFolderSyncStatus,
   requested: boolean,
 ): UploadMessage {
-  const { check, uploadsLeft, sessionsLeft, bytesLeft, lastCheckedAt } = status
+  const {
+    check,
+    uploadsLeft,
+    bytesLeft,
+    minimumBytesLeft,
+    lastCheckedAt,
+    preparingSessions,
+    uploadingSessions,
+    awaitingConfirmation,
+  } = status
+  if (!status.hasApprovals) return { phase: "Choose a folder to start syncing." }
+  if (status.paused) return { phase: "Uploads paused." }
+  if (!status.deviceAccess) return { phase: "Update device access to sync." }
+
   const complete = status.coverageComplete && !status.discovering
-  const remaining = complete
-    ? sessionsLeft === uploadsLeft
-      ? `${uploads(uploadsLeft)} left`
-      : `${uploads(uploadsLeft)} for ${numbers.format(sessionsLeft)} ${sessionsLeft === 1 ? "session" : "sessions"}`
-    : `at least ${uploads(uploadsLeft)} left`
-  if (!status.hasApprovals) return { phase: "Add a folder to start uploading." }
-  if (status.paused) return { phase: "New uploads are paused." }
-  if (!status.deviceAccess) return { phase: "Update device access to upload sessions." }
-  if (status.uploading && uploadsLeft > 0)
-    return {
-      phase: "Uploading",
-      detail: [
-        remaining,
-        complete && bytesLeft !== null ? `${byteCount(bytesLeft)} left` : null,
-      ]
-        .filter(Boolean)
-        .join(" · "),
-    }
-  if (status.preparing && uploadsLeft > 0)
-    return { phase: "Preparing an upload", detail: remaining }
-  if (requested || check?.phase === "requested") return { phase: "Sync requested" }
-  if (check?.phase === "running" || status.discovering)
-    return uploadsLeft > 0
-      ? { phase: "Checking for sessions", detail: `at least ${uploads(uploadsLeft)} left` }
-      : { phase: "Checking for sessions…" }
-  if (status.awaitingConfirmation > 0)
-    return {
-      phase: `Waiting for Cloud to confirm ${uploads(status.awaitingConfirmation)}`,
-      announcement: "Waiting for Cloud to confirm uploads",
-      ...(status.awaitingConfirmation === uploadsLeft ? {} : { detail: remaining }),
-    }
   const blocker = coverageBlocker(status.coverageGaps)
-  if (status.retrying > 0 && status.retrying === uploadsLeft)
-    return {
-      phase: `${uploads(status.retrying)} waiting to retry`,
-      announcement: blocker ?? "Waiting to retry",
-      detail: blocker,
-    }
+  const retrying =
+    status.retrying > 0 ? `${uploads(status.retrying)} waiting to retry` : undefined
+  const bytes =
+    complete && bytesLeft !== null && bytesLeft > 0
+      ? `${byteCount(bytesLeft)} left`
+      : minimumBytesLeft !== null && minimumBytesLeft > 0
+        ? `at least ${byteCount(minimumBytesLeft, true)} left`
+        : undefined
+  const detail = [bytes, blocker].filter(Boolean).join(" · ") || undefined
+
+  if (preparingSessions > 0 || uploadingSessions > 0) {
+    const activity = [
+      preparingSessions > 0 ? `${numbers.format(preparingSessions)} preparing` : undefined,
+      uploadingSessions > 0 ? `${numbers.format(uploadingSessions)} uploading` : undefined,
+      retrying,
+    ].filter(Boolean)
+    return { phase: activity.join(" · "), detail }
+  }
+  if (requested || check?.phase === "requested")
+    return { phase: "Check requested", detail: retrying }
+  if (check?.phase === "running" || status.discovering)
+    return { phase: "Checking for sessions…", detail: retrying }
+  const waiting = [
+    awaitingConfirmation > 0
+      ? `${uploads(awaitingConfirmation)} awaiting Cloud confirmation`
+      : undefined,
+    retrying,
+  ].filter(Boolean)
+  if (waiting.length > 0) return { phase: waiting.join(" · "), detail }
   if (uploadsLeft > 0)
     return {
       phase: complete
         ? `${uploads(uploadsLeft)} left`
         : `At least ${uploads(uploadsLeft)} left`,
       announcement: blocker ?? "Uploads left",
-      detail: blocker,
+      detail,
     }
   if (complete) return { phase: "Up to date" }
   if (blocker) return { phase: blocker }
@@ -208,7 +213,7 @@ export function cloudUploadMessage(
   return {
     phase:
       status.coveragePending && lastCheckedAt !== null
-        ? "More sessions will be checked automatically."
+        ? "More sessions to check"
         : "Waiting to check for sessions",
   }
 }

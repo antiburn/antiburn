@@ -191,10 +191,10 @@ class FolderSyncReader {
 }
 
 const unavailableMessage = {
-  "device-access": "Update device access to sync folders.",
-  "workspace-access": "Check workspace access before syncing folders.",
-  "capture-unavailable": "Could not check whether this device can upload sessions.",
-  "folder-access": "Check folder access before saving these choices.",
+  "device-access": "Update device access to sync.",
+  "workspace-access": "Check workspace access.",
+  "capture-unavailable": "Sync unavailable on this device.",
+  "folder-access": "Check folder access before saving.",
 }
 const subscribeWhileHidden = () => () => {
   // A hidden editor keeps its last snapshot without a desktop subscription.
@@ -359,19 +359,17 @@ export function CloudFolderSyncHost({
   const message =
     !uploadStatus || upload.failed
       ? {
-          phase: upload.failed
-            ? "Waiting for upload status. Will retry."
-            : "Checking upload status…",
+          phase: upload.failed ? "Retrying soon." : "Checking upload status…",
         }
       : needsDeviceAccess && !uploadStatus.paused
-        ? { phase: "Update device access to upload sessions." }
+        ? { phase: "Update device access to sync." }
         : setupUnavailable
           ? { phase: unavailableMessage[setupUnavailable] }
           : uploadStatus.hasApprovals &&
               !uploadStatus.workerReady &&
               !uploadStatus.paused &&
               uploadStatus.deviceAccess
-            ? { phase: "Waiting for Cloud sync to start." }
+            ? { phase: "Waiting for Cloud sync" }
             : cloudUploadMessage(uploadStatus, requestAwaitingRead)
   const checkResult =
     uploadStatus &&
@@ -380,7 +378,7 @@ export function CloudFolderSyncHost({
     !syncPending &&
     !upload.failed
       ? syncErrorRevision === uploadStatus.savedRevision
-        ? "Could not start this check. Automatic checks will continue."
+        ? "Could not start the check."
         : request?.revision === uploadStatus.savedRevision
           ? cloudSyncCheckMessage(uploadStatus, request.id)
           : undefined
@@ -414,7 +412,7 @@ export function CloudFolderSyncHost({
       )}
       {uploadStatus && pauseErrorRevision === uploadStatus.savedRevision && (
         <span className="basis-full" role="alert">
-          Could not change the upload setting. Try again.
+          Could not change the upload setting.
         </span>
       )}
     </div>

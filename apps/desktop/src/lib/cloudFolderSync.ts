@@ -51,8 +51,8 @@ export type CloudFolderSyncStatus = CloudSyncCheckResult & {
   deviceAccess: boolean
   coverageComplete: boolean
   discovering: boolean
-  uploading: boolean
-  preparing: boolean
+  preparingSessions: number
+  uploadingSessions: number
   lastCheckedAt: number | null
   check: {
     id: number
@@ -66,6 +66,8 @@ export type CloudFolderSyncStatus = CloudSyncCheckResult & {
   awaitingConfirmation: number
   retrying: number
   bytesLeft: number | null
+  /** Positive bytes from measured deliveries when the full total is unknown. */
+  minimumBytesLeft: number | null
   onboardingComplete: boolean
 }
 

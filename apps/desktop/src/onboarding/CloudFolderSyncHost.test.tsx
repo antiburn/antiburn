@@ -66,8 +66,8 @@ function fixture() {
     coveragePending: false,
     coverageGaps: [],
     discovering: false,
-    uploading: false,
-    preparing: false,
+    preparingSessions: 0,
+    uploadingSessions: 0,
     lastCheckedAt: null,
     check: null,
     sessionsLeft: 0,
@@ -75,6 +75,7 @@ function fixture() {
     awaitingConfirmation: 0,
     retrying: 0,
     bytesLeft: null,
+    minimumBytesLeft: null,
     onboardingComplete: false,
   }
   let onChange = () => {}
@@ -352,15 +353,33 @@ it("saves a Settings change only on confirmation and publishes one durable statu
   expect(upload).toBeChecked()
   expect(screen.getByText("Choose folders to sync.")).toBeVisible()
   const catalogReads = folderSync.read.mock.calls.length
-  publishStatus({ uploading: true, sessionsLeft: 1, uploadsLeft: 3 })
-  expect(await screen.findByText("Uploading · at least 3 uploads left")).toBeVisible()
-  publishStatus({ uploading: false, coverageComplete: true, bytesLeft: 0 })
+  publishStatus({
+    preparingSessions: 1,
+    uploadingSessions: 2,
+    sessionsLeft: 3,
+    uploadsLeft: 4,
+    retrying: 1,
+  })
   expect(
-    await screen.findByText("3 uploads left", { selector: "span:not(.sr-only)" }),
+    await screen.findByText("1 preparing · 2 uploading · 1 upload waiting to retry", {
+      selector: "span:not(.sr-only)",
+    }),
+  ).toBeVisible()
+  publishStatus({
+    preparingSessions: 0,
+    uploadingSessions: 0,
+    retrying: 0,
+    coverageComplete: true,
+    bytesLeft: 0,
+  })
+  expect(
+    await screen.findByText("4 uploads left", { selector: "span:not(.sr-only)" }),
   ).toBeVisible()
   publishStatus({ awaitingConfirmation: 1 })
   expect(
-    await screen.findByText("Waiting for Cloud to confirm 1 upload · 3 uploads for 1 session"),
+    await screen.findByText("1 upload awaiting Cloud confirmation", {
+      selector: "span:not(.sr-only)",
+    }),
   ).toBeVisible()
   publishStatus({
     sessionsLeft: 0,
@@ -397,7 +416,7 @@ it("shows the result of Sync now while the queue continues in the background", a
   fireEvent.click(sync)
   expect(folderSync.syncNow).toHaveBeenCalledExactlyOnceWith(binding, 0)
   expect(
-    await screen.findByText("Sync requested", { selector: "span:not(.sr-only)" }),
+    await screen.findByText("Check requested", { selector: "span:not(.sr-only)" }),
   ).toBeVisible()
   publishStatus({
     uploadsLeft: 1,
@@ -412,7 +431,9 @@ it("shows the result of Sync now while the queue continues in the background", a
       result: { coverageGaps: ["SourceAccess"], coveragePending: false, uploadsLeft: 1 },
     },
   })
-  expect(await screen.findByText("1 upload waiting to retry")).toBeVisible()
+  expect(
+    await screen.findByText("1 upload waiting to retry", { selector: "span:not(.sr-only)" }),
+  ).toBeVisible()
   expect(
     screen.getByText("At least 1 upload left after the check. Retrying soon.", {
       selector: "span:not(.sr-only)",
@@ -423,7 +444,7 @@ it("shows the result of Sync now while the queue continues in the background", a
 
 it("pauses during a requested check and keeps upload progress when workspace refresh fails", async () => {
   const { port, folderSync, publishStatus } = fixture()
-  publishStatus({ hasApprovals: true, uploadsLeft: 2, sessionsLeft: 1, uploading: true })
+  publishStatus({ hasApprovals: true, uploadsLeft: 2, sessionsLeft: 1, uploadingSessions: 1 })
   let acknowledge!: (id: number) => void
   folderSync.syncNow.mockImplementationOnce(
     () =>
@@ -439,13 +460,13 @@ it("pauses during a requested check and keeps upload progress when workspace ref
   fireEvent.click(sync)
   fireEvent.click(screen.getByRole("button", { name: "Refresh workspaces" }))
   expect(await screen.findByRole("alert")).toHaveTextContent("Could not refresh workspaces.")
-  expect(screen.getByText("Uploading · at least 2 uploads left")).toBeVisible()
+  expect(screen.getByText("1 uploading", { selector: "span:not(.sr-only)" })).toBeVisible()
   fireEvent.click(pause)
   expect(folderSync.setPaused).toHaveBeenCalledExactlyOnceWith(binding, 0, true)
   expect(folderSync.syncNow).toHaveBeenCalledOnce()
   await act(async () => acknowledge(2))
   expect(
-    await screen.findByText("New uploads are paused.", { selector: "span:not(.sr-only)" }),
+    await screen.findByText("Uploads paused.", { selector: "span:not(.sr-only)" }),
   ).toBeVisible()
   expect(screen.getByRole("button", { name: "Sync now" })).toBe(sync)
 })

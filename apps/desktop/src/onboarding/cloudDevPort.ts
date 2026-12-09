@@ -97,8 +97,8 @@ export function createCloudDevPort(
     coveragePending: false,
     coverageGaps: [],
     discovering: false,
-    uploading: false,
-    preparing: false,
+    preparingSessions: 0,
+    uploadingSessions: 0,
     lastCheckedAt: null,
     check: null,
     sessionsLeft: 0,
@@ -106,6 +106,7 @@ export function createCloudDevPort(
     awaitingConfirmation: 0,
     retrying: 0,
     bytesLeft: null,
+    minimumBytesLeft: null,
     onboardingComplete: completion,
   }
   const accountListeners = new Set<(snapshot: CloudSnapshot) => void>()

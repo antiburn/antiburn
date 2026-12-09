@@ -28,7 +28,7 @@ for (const theme of ["light", "dark"] as const) {
     const folders = page.locator('[data-settings-control="cloudFolders"]')
     await expect(upload.getByRole("switch")).toBeChecked()
     const sync = upload.getByRole("button", { name: "Sync now" })
-    const status = upload.getByText("Uploading · 2 uploads for 1 session · 8 MB left")
+    const status = upload.getByText("1 preparing · 2 uploading · 8 MB left")
     await expect(sync).toBeVisible()
     await expect(status).toBeVisible()
     await expect(folders.getByRole("heading", { name: "Cloud folders" })).toBeVisible()

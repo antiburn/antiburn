@@ -13,8 +13,8 @@ const initial: CloudFolderSyncStatus = {
   coveragePending: false,
   coverageGaps: [],
   discovering: false,
-  uploading: false,
-  preparing: false,
+  preparingSessions: 0,
+  uploadingSessions: 0,
   lastCheckedAt: null,
   check: null,
   sessionsLeft: 0,
@@ -22,15 +22,14 @@ const initial: CloudFolderSyncStatus = {
   awaitingConfirmation: 0,
   retrying: 0,
   bytesLeft: null,
+  minimumBytesLeft: null,
   onboardingComplete: true,
 }
 
 it("distinguishes more work to check from a verified empty upload list", () => {
   const checked = { ...initial, lastCheckedAt: 100, coveragePending: true }
   expect(cloudUploadMessage(initial, false).phase).toBe("Waiting to check for sessions")
-  expect(cloudUploadMessage(checked, false).phase).toBe(
-    "More sessions will be checked automatically.",
-  )
+  expect(cloudUploadMessage(checked, false).phase).toBe("More sessions to check")
   expect(
     cloudUploadMessage({ ...checked, coverageComplete: true, coveragePending: false }, false)
       .phase,
@@ -42,7 +41,7 @@ it.each([
   ["UnsupportedSource", "Retrying soon."],
   ["IncompleteEvidence", "Retrying soon."],
   ["UnknownActivity", "Retrying soon."],
-  ["WorkspaceAccess", "Some workspaces need access before uploads can sync."],
+  ["WorkspaceAccess", "Some workspaces need access."],
   ["StorageUnavailable", "Retrying soon."],
 ] as const)("explains the %s gap without claiming the queue is complete", (gap, phase) => {
   expect(
@@ -65,11 +64,9 @@ it("keeps checking after the source scan while routing is active", () => {
     discovering: true,
   }
   expect(cloudUploadMessage(status, false).phase).toBe("Checking for sessions…")
-  expect(cloudUploadMessage({ ...status, paused: true }, false).phase).toBe(
-    "New uploads are paused.",
-  )
+  expect(cloudUploadMessage({ ...status, paused: true }, false).phase).toBe("Uploads paused.")
   expect(cloudUploadMessage({ ...status, deviceAccess: false }, false).phase).toBe(
-    "Update device access to upload sessions.",
+    "Update device access to sync.",
   )
 })
 
@@ -131,9 +128,49 @@ it("states when an upload count is only a lower bound", () => {
   expect(cloudUploadMessage({ ...status, coverageComplete: true }, false).phase).toBe(
     "3 uploads left",
   )
-  expect(cloudUploadMessage({ ...status, discovering: true }, false)).toEqual({
-    phase: "Checking for sessions",
-    detail: "at least 3 uploads left",
+  expect(cloudUploadMessage({ ...status, discovering: true }, false).phase).toBe(
+    "Checking for sessions…",
+  )
+})
+
+it("shows both active stages and labels a positive byte lower bound", () => {
+  const active = {
+    ...initial,
+    preparingSessions: 1,
+    uploadingSessions: 2,
+    uploadsLeft: 4,
+    bytesLeft: 5_000_000,
+  }
+  expect(cloudUploadMessage({ ...active, coverageComplete: true }, false)).toEqual({
+    phase: "1 preparing · 2 uploading",
+    detail: "5 MB left",
+  })
+  expect(cloudUploadMessage(active, false).detail).toBeUndefined()
+  expect(
+    cloudUploadMessage({ ...active, bytesLeft: null, minimumBytesLeft: 5_099_999 }, false)
+      .detail,
+  ).toBe("at least 5 MB left")
+  expect(
+    cloudUploadMessage(
+      { ...active, coverageComplete: true, bytesLeft: 0, minimumBytesLeft: 0 },
+      false,
+    ).detail,
+  ).toBeUndefined()
+})
+
+it("shows a retry backlog when other uploads are preparing or waiting", () => {
+  const status = { ...initial, preparingSessions: 1, uploadsLeft: 181, retrying: 180 }
+  expect(cloudUploadMessage(status, false).phase).toBe(
+    "1 preparing · 180 uploads waiting to retry",
+  )
+  expect(cloudUploadMessage({ ...status, preparingSessions: 0 }, false).phase).toBe(
+    "180 uploads waiting to retry",
+  )
+  expect(
+    cloudUploadMessage({ ...status, preparingSessions: 0, discovering: true }, false),
+  ).toEqual({
+    phase: "Checking for sessions…",
+    detail: "180 uploads waiting to retry",
   })
 })
 
@@ -144,7 +181,7 @@ it("distinguishes waiting to retry and waiting for Cloud confirmation", () => {
   )
   expect(
     cloudUploadMessage({ ...status, bytesLeft: 0, awaitingConfirmation: 1 }, false).phase,
-  ).toBe("Waiting for Cloud to confirm 1 upload")
+  ).toBe("1 upload awaiting Cloud confirmation")
 })
 
 it("keeps a confirmed workspace blocker visible beside the upload count", () => {
@@ -155,7 +192,7 @@ it("keeps a confirmed workspace blocker visible beside the upload count", () => 
     ),
   ).toMatchObject({
     phase: "At least 1 upload left",
-    detail: "Some workspaces need access before uploads can sync.",
-    announcement: "Some workspaces need access before uploads can sync.",
+    detail: "Some workspaces need access.",
+    announcement: "Some workspaces need access.",
   })
 })
