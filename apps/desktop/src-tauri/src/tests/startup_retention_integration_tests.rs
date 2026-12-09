@@ -119,6 +119,11 @@ async fn startup_expires_legacy_forever_sessions_and_leaves_transcripts_on_disk(
         .lock()
         .execute_batch(
             "DROP TRIGGER IF EXISTS temp.activity_session_update;
+             DROP TRIGGER session_checkout_source_changed;
+             DROP TRIGGER folder_session_source_changed;
+             DROP TABLE session_checkout_observation;
+             DROP TABLE folder_session_evidence;
+             DROP TABLE folder_session_revision;
              DROP TABLE opencode_legacy_database_key;
              DROP INDEX opencode_v2_selection_native_id;
              DROP TABLE excluded_session_group;
