@@ -51,9 +51,10 @@ does not expand local parsing, normalized evidence, or Burn Check support below.
 Native Pi discovery checks the default store and distinct absolute stores named
 by `PI_AGENT_DIR` and `PI_CODING_AGENT_DIR`. Oh My Pi keeps ownership of stores
 under its configuration root. Codex discovery checks the default store and
-`CODEX_HOME`. An older Codex date folder can contain a recently resumed thread,
-so folder dates do not end a scan. Both readers send bounded locator batches to
-the local scanner without collecting all matching files first. Native Claude
+`CODEX_HOME`. An old folder or file date does not rule out recent activity.
+Both readers send bounded locator batches to the local scanner without
+collecting all matching files first. File dates help order the reads.
+A failed store or entry read leaves enumeration incomplete. Native Claude
 Code also pages parent transcripts and checks each parent's child activity.
 
 OpenCode's native SQLite batch reader pages by activity and native ID within

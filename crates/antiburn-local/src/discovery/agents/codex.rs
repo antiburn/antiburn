@@ -43,20 +43,20 @@ pub struct CodexExplorer;
 
 #[async_trait]
 impl AgentExplorer for CodexExplorer {
-    async fn discover_recent(&self, now: i64, since_secs: i64) -> Vec<SessionLog> {
-        let (pages, matches) = native_session_pages(native_store_roots(), now, since_secs).await;
+    async fn discover_recent(&self, _now: i64, _since_secs: i64) -> Vec<SessionLog> {
+        let (pages, matches) = native_session_pages(native_store_roots()).await;
         pages.collect(AgentKind::Codex, matches).await
     }
 
     async fn discover_recent_batches(
         &self,
         agent: AgentKind,
-        now: i64,
-        since_secs: i64,
+        _now: i64,
+        _since_secs: i64,
         batch_size: usize,
         sender: tokio::sync::mpsc::Sender<DiscoveryBatch>,
     ) {
-        let (pages, matches) = native_session_pages(native_store_roots(), now, since_secs).await;
+        let (pages, matches) = native_session_pages(native_store_roots()).await;
         pages.send(agent, batch_size, matches, sender).await;
     }
 
@@ -209,8 +209,6 @@ fn native_store_roots() -> Vec<PathBuf> {
 
 async fn native_session_pages(
     roots: Vec<PathBuf>,
-    now: i64,
-    since_secs: i64,
 ) -> (FilePages, impl Fn(&Path) -> bool + Send + Sync + 'static) {
     let mut exclusions = Vec::new();
     for root in &roots {
@@ -225,12 +223,8 @@ async fn native_session_pages(
                 .iter()
                 .any(|(root, ids)| path.starts_with(root) && is_excluded_subagent(path, ids))
     };
-    // Date folders describe when a thread started. A resumed thread can have
-    // recent activity in an older folder.
-    (
-        FilePages::new(roots, 0, 16, now.saturating_sub(since_secs)),
-        matches,
-    )
+    // A resumed thread can have recent activity in an old folder or file.
+    (FilePages::new(roots, 0, 16), matches)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1456,10 +1450,13 @@ mod tests {
         crate::discovery::set_file_mtime(&resumed, cutoff);
         crate::discovery::set_file_mtime(&idle, cutoff - 1);
 
-        let (pages, matches) = native_session_pages(roots, now, since_secs).await;
+        let (pages, matches) = native_session_pages(roots).await;
         let logs = pages.collect(AgentKind::Codex, matches).await;
-        assert_eq!(logs.len(), 1);
-        assert!(matches!(&logs[0].source, SessionSource::File(path) if path == &resumed));
+        assert_eq!(logs.len(), 2);
+        assert!(logs.iter().any(|log| {
+            matches!(&log.source, SessionSource::File(path) if path == &idle)
+                && log.updated_at == Some(cutoff - 1)
+        }));
     }
 
     #[test]
