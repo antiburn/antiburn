@@ -61,7 +61,9 @@ impl HeaderLog {
             let key = format!("composerConvHeaders:{composer}:{index:06}");
             let row = exact_row(db, "cursorDiskKV", locator, &key)?;
             let bytes = proof_bytes(db, "cursorDiskKV", locator, row, remaining)?;
-            remaining -= bytes.len() as u64;
+            remaining = remaining
+                .checked_sub(bytes.len() as u64)
+                .ok_or(Error::Limit)?;
             let chunk: Vec<Header> =
                 serde_json::from_slice(&bytes).map_err(|_| Error::UnsupportedSource)?;
             if chunk.len() > self.chunk_size || bubbles.len() + chunk.len() > self.count {
@@ -79,7 +81,9 @@ impl HeaderLog {
                 let key = format!("bubbleId:{composer}:{}", header.bubble_id);
                 let row = exact_row(db, "cursorDiskKV", locator, &key)?;
                 let bytes = proof_bytes(db, "cursorDiskKV", locator, row, remaining)?;
-                remaining -= bytes.len() as u64;
+                remaining = remaining
+                    .checked_sub(bytes.len() as u64)
+                    .ok_or(Error::Limit)?;
                 let bubble: Header =
                     serde_json::from_slice(&bytes).map_err(|_| Error::UnsupportedSource)?;
                 if bubble.bubble_id != header.bubble_id || bubble.role != header.role {

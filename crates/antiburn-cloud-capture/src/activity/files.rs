@@ -252,7 +252,7 @@ pub(crate) fn scan_file(
             return Err(Error::Limit);
         }
         if record.last() != Some(&b'\n') {
-            return Err(Error::InvalidSource);
+            break;
         }
         inspect(first, &record)?;
         first = false;
@@ -261,6 +261,9 @@ pub(crate) fn scan_file(
     if !same_source(&before, &file.metadata()?) || !same_source(&before, &open()?.metadata()?) {
         return Err(Error::SourceChanged);
     }
+    if remaining > 0 {
+        return Err(Error::InvalidSource);
+    }
     check_deadline(deadline)
 }
 
@@ -268,7 +271,8 @@ pub(crate) fn scan_file(
 mod tests {
     use super::scan_file;
     use crate::{Error, Limits};
-    use std::fs::{self, File};
+    use std::fs::{self, File, OpenOptions};
+    use std::io::Write;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -283,6 +287,25 @@ mod tests {
             &Limits::default(),
             Instant::now() + Duration::from_secs(1),
             |_, _| Ok(fs::rename(&next, &path)?),
+        );
+        assert!(matches!(result, Err(Error::SourceChanged)));
+    }
+
+    #[test]
+    fn reports_a_partial_record_as_changed_if_the_file_grows_during_the_scan() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("activity.jsonl");
+        fs::write(&path, b"{}\n{").unwrap();
+        let result = scan_file(
+            || Ok(File::open(&path)?),
+            &Limits::default(),
+            Instant::now() + Duration::from_secs(1),
+            |_, _| {
+                Ok(OpenOptions::new()
+                    .append(true)
+                    .open(&path)?
+                    .write_all(b"}\n")?)
+            },
         );
         assert!(matches!(result, Err(Error::SourceChanged)));
     }

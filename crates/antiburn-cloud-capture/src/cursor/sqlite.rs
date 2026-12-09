@@ -127,8 +127,8 @@ pub(super) fn exact_row(db: &Connection, table: &str, rowid: &str, key: &str) ->
     Ok(result)
 }
 
-/// Read only a bounded native JSON proof value. SQLite cells keep their raw
-/// storage type and bytes when the writer exports them.
+/// Bound both the native cell and the UTF-8 proof bytes returned by SQLite.
+/// SQLite cells keep their raw storage type and bytes when the writer exports them.
 pub(super) fn proof_bytes(
     db: &Connection,
     table: &str,
@@ -136,27 +136,30 @@ pub(super) fn proof_bytes(
     row: i64,
     maximum: u64,
 ) -> Result<Vec<u8>> {
-    let (valid_kind, oversized, result) = db
-        .query_row(
-            &format!(
-                "SELECT typeof(value) IN ('text','blob'), coalesce(octet_length(value) > ?2, 0),
+    let maximum = maximum.min(PROOF_BYTES);
+    db.query_row(
+        &format!(
+            "SELECT typeof(value) IN ('text','blob'), coalesce(octet_length(value) > ?2, 0),
                     CASE WHEN typeof(value) IN ('text','blob')
                     AND octet_length(value) <= ?2 THEN value END
                  FROM main.{table} WHERE {rowid} = ?1"
-            ),
-            params![row, maximum.min(PROOF_BYTES)],
-            |row| {
-                let bytes = match row.get_ref(2)? {
-                    rusqlite::types::ValueRef::Text(bytes)
-                    | rusqlite::types::ValueRef::Blob(bytes) => Some(bytes.to_vec()),
-                    _ => None,
-                };
-                Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?, bytes))
-            },
-        )
-        .map_err(sql_error)?;
-    if valid_kind && oversized {
-        return Err(Error::Limit);
-    }
-    result.ok_or(Error::UnsupportedSource)
+        ),
+        params![row, maximum],
+        |row| {
+            let result = match row.get_ref(2)? {
+                rusqlite::types::ValueRef::Text(bytes) | rusqlite::types::ValueRef::Blob(bytes)
+                    if bytes.len() as u64 <= maximum =>
+                {
+                    Ok(bytes.to_vec())
+                }
+                rusqlite::types::ValueRef::Text(_) | rusqlite::types::ValueRef::Blob(_) => {
+                    Err(Error::Limit)
+                }
+                _ if row.get::<_, bool>(0)? && row.get::<_, bool>(1)? => Err(Error::Limit),
+                _ => Err(Error::UnsupportedSource),
+            };
+            Ok(result)
+        },
+    )
+    .map_err(sql_error)?
 }
