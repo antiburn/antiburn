@@ -37,8 +37,13 @@ pub(super) fn is_cli_session_id(session_id: &str) -> bool {
 /// Create one index for each scan. Do not keep an index across scans, because
 /// it does not see transcripts that appear after it lists the directories.
 pub(super) struct TranscriptIndex {
-    project_dirs: Vec<PathBuf>,
+    projects: ProjectDirectories,
     by_id: OnceCell<HashMap<String, Vec<PathBuf>>>,
+}
+
+enum ProjectDirectories {
+    Known(Vec<PathBuf>),
+    Roots(Vec<PathBuf>),
 }
 
 impl TranscriptIndex {
@@ -46,7 +51,15 @@ impl TranscriptIndex {
     /// transcript wins when two directories hold the same id: the first one.
     pub(super) fn new(project_dirs: &[PathBuf]) -> Self {
         Self {
-            project_dirs: project_dirs.to_vec(),
+            projects: ProjectDirectories::Known(project_dirs.to_vec()),
+            by_id: OnceCell::new(),
+        }
+    }
+
+    /// Find the project directories only if a companion needs to resolve an id.
+    pub(super) fn for_roots(roots: &[PathBuf]) -> Self {
+        Self {
+            projects: ProjectDirectories::Roots(roots.to_vec()),
             by_id: OnceCell::new(),
         }
     }
@@ -65,13 +78,16 @@ impl TranscriptIndex {
         }
         let by_id = self
             .by_id
-            .get_or_init(|| {
-                let project_dirs = self.project_dirs.clone();
-                async move {
-                    tokio::task::spawn_blocking(move || index_blocking(&project_dirs))
-                        .await
-                        .unwrap_or_default()
-                }
+            .get_or_init(|| async {
+                let project_dirs = match &self.projects {
+                    ProjectDirectories::Known(dirs) => dirs.clone(),
+                    ProjectDirectories::Roots(roots) => {
+                        super::claude::project_dirs_in_roots(roots.clone()).await
+                    }
+                };
+                tokio::task::spawn_blocking(move || index_blocking(&project_dirs))
+                    .await
+                    .unwrap_or_default()
             })
             .await;
         let mut candidates = by_id.get(&index_key(session_id))?.clone();
