@@ -306,6 +306,9 @@ fn identity(log: &SessionLog) -> String {
 }
 
 fn enqueue(queue: &mut ScanQueue<SessionLog>, log: SessionLog, origin: WorkOrigin) {
+    let keep_newest_activity = origin == WorkOrigin::Pass
+        && log.agent_type == AgentKind::OpenCode
+        && matches!(log.source, SessionSource::ProviderDb { .. });
     queue.enqueue(QueueInput {
         key: identity(&log),
         activity: log.updated_at,
@@ -314,6 +317,7 @@ fn enqueue(queue: &mut ScanQueue<SessionLog>, log: SessionLog, origin: WorkOrigi
         observed_at: Instant::now(),
         origin,
         live: origin == WorkOrigin::Live,
+        keep_newest_activity,
     });
 }
 
