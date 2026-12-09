@@ -361,7 +361,10 @@ async fn live_checkout_origin_persists_the_exact_checkout_and_captures_the_owned
         1
     );
     let (capture_id, delivery) = selected(&tree);
-    assert_eq!(delivery.approved_folders, [tree.project.clone()]);
+    assert_eq!(
+        delivery.approved_folders.as_slice(),
+        std::slice::from_ref(&tree.project)
+    );
     assert_eq!(delivery.live_origins, [proof]);
     let (stop, worker) = start(
         tree.open(queue.clone(), &server.service, providers(), true)
