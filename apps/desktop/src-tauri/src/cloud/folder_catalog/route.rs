@@ -73,10 +73,10 @@ pub(in crate::cloud) fn verify_delivery_folders(
     delivery: &Delivery,
     granted_dirs: &HashSet<String>,
 ) -> bool {
-    let access = AccessPolicy {
-        home: antiburn_local::paths::home_dir(),
-        granted_dirs: background_grants(granted_dirs.clone()),
-    };
+    let access = AccessPolicy::new(
+        antiburn_local::paths::home_dir(),
+        background_grants(granted_dirs.clone()),
+    );
     if let Some(path) = &delivery.pi_origin_cwd {
         return folder_is_missing(&access, path);
     }
@@ -116,10 +116,7 @@ pub(in crate::cloud) async fn verify_delivery_live_origins(delivery: &Delivery) 
 }
 
 fn background_access() -> AccessPolicy {
-    AccessPolicy {
-        home: antiburn_local::paths::home_dir(),
-        granted_dirs: HashSet::new(),
-    }
+    AccessPolicy::new(antiburn_local::paths::home_dir(), HashSet::new())
 }
 
 fn inspect_proof(access: &AccessPolicy, path: &Path) -> Option<FolderProof> {

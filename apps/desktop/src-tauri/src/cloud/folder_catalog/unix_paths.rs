@@ -16,11 +16,11 @@ const DIR_SEARCH: libc::c_int = libc::O_PATH | libc::O_DIRECTORY;
 #[cfg(target_os = "macos")]
 const DIR_SEARCH: libc::c_int = libc::O_SEARCH;
 
-pub(super) fn open_directory(path: &Path) -> io::Result<File> {
+pub(in crate::cloud) fn open_directory(path: &Path) -> io::Result<File> {
     open_path(path, libc::O_RDONLY | libc::O_DIRECTORY)
 }
 
-pub(super) fn open_file(path: &Path) -> io::Result<File> {
+pub(in crate::cloud) fn open_file(path: &Path) -> io::Result<File> {
     open_path(path, libc::O_RDONLY)
 }
 
@@ -83,12 +83,12 @@ fn c_name(name: &OsStr) -> io::Result<CString> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn opened_path(file: &File) -> io::Result<PathBuf> {
+pub(in crate::cloud) fn opened_path(file: &File) -> io::Result<PathBuf> {
     fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn opened_path(file: &File) -> io::Result<PathBuf> {
+pub(in crate::cloud) fn opened_path(file: &File) -> io::Result<PathBuf> {
     let mut path = [0; libc::MAXPATHLEN as usize];
     // SAFETY: F_GETPATH writes at most MAXPATHLEN bytes to this buffer.
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) } != 0 {
@@ -135,7 +135,7 @@ impl DirectoryStream {
         Ok(Self(stream))
     }
 
-    pub(super) fn next(&mut self) -> io::Result<Option<(PathBuf, libc::mode_t)>> {
+    pub(super) fn next(&mut self) -> io::Result<Option<(PathBuf, u8)>> {
         loop {
             // SAFETY: The thread owns errno and this directory stream.
             unsafe { *errno() = 0 };
@@ -157,25 +157,9 @@ impl DirectoryStream {
             if matches!(name.to_bytes(), b"." | b"..") {
                 continue;
             }
-            let kind = match entry.d_type {
-                libc::DT_DIR => libc::S_IFDIR,
-                libc::DT_REG => libc::S_IFREG,
-                libc::DT_LNK => libc::S_IFLNK,
-                libc::DT_UNKNOWN => {
-                    // SAFETY: The stream owns an open directory descriptor.
-                    let fd = unsafe { libc::dirfd(self.0.as_ptr()) };
-                    match stat_entry(fd, name) {
-                        Ok(mode) => mode,
-                        // Count this visit, but ignore an entry that disappeared.
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
-                        Err(error) => return Err(error),
-                    }
-                }
-                _ => 0,
-            };
             return Ok(Some((
                 PathBuf::from(OsStr::from_bytes(name.to_bytes())),
-                kind,
+                entry.d_type,
             )));
         }
     }

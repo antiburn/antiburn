@@ -32,10 +32,7 @@ impl Fixture {
                 "first commit",
             ],
         );
-        let policy = AccessPolicy {
-            home: Some(home.clone()),
-            granted_dirs: Default::default(),
-        };
+        let policy = AccessPolicy::new(Some(home.clone()), Default::default());
         let main = folder(&policy, &main);
         Self {
             _temp: temp,

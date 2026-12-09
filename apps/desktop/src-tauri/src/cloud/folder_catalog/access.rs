@@ -10,7 +10,7 @@ use antiburn_local::paths::protected::{ProjectAccessDecision, project_access_dec
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::ffi::OsStr;
 #[cfg(windows)]
-use {antiburn_local::paths::protected::project_path_access_in, std::fs};
+use std::fs;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::unix_paths;
@@ -20,9 +20,11 @@ use super::{Folder, FolderAccess, FolderId};
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_PATH_COMPONENTS: usize = 128;
 
-pub(super) struct AccessPolicy {
+pub(in crate::cloud) struct AccessPolicy {
     pub(super) home: Option<PathBuf>,
     pub(super) granted_dirs: HashSet<String>,
+    pub(super) protected_roots: Vec<(&'static str, PathBuf)>,
+    pub(super) selected: Option<PathBuf>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -33,14 +35,28 @@ pub(super) struct DirectoryIdentity {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum EntryKind {
+pub(in crate::cloud) enum EntryKind {
     Directory,
     File,
     Link,
     Other,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Unknown,
+}
+
+impl EntryKind {
+    pub(super) fn verified(self, policy: &AccessPolicy, path: &Path) -> Result<Self, FolderAccess> {
+        policy.check(path)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self == Self::Unknown {
+            return Ok(policy.kind(path)?.unwrap_or(Self::Other));
+        }
+        Ok(self)
+    }
 }
 
 pub(super) struct DirectoryEntries {
+    first: Option<(PathBuf, EntryKind)>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     path: PathBuf,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -53,11 +69,16 @@ impl Iterator for DirectoryEntries {
     type Item = io::Result<(PathBuf, EntryKind)>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if let Some(entry) = self.first.take() {
+            return Some(Ok(entry));
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             self.entries
                 .next()
-                .map(|entry| entry.map(|(name, mode)| (self.path.join(name), kind_from_mode(mode))))
+                .map(|entry| {
+                    entry.map(|(name, kind)| (self.path.join(name), kind_from_dirent(kind)))
+                })
                 .transpose()
         }
         #[cfg(windows)]
@@ -66,6 +87,17 @@ impl Iterator for DirectoryEntries {
                 entry.and_then(|entry| Ok((entry.path(), kind_from_type(entry.file_type()?))))
             })
         }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn kind_from_dirent(kind: u8) -> EntryKind {
+    match kind {
+        libc::DT_DIR => EntryKind::Directory,
+        libc::DT_REG => EntryKind::File,
+        libc::DT_LNK => EntryKind::Link,
+        libc::DT_UNKNOWN => EntryKind::Unknown,
+        _ => EntryKind::Other,
     }
 }
 
@@ -101,23 +133,52 @@ pub(super) fn bounded_path(path: &Path) -> bool {
 }
 
 impl AccessPolicy {
+    pub(in crate::cloud) fn new(home: Option<PathBuf>, granted_dirs: HashSet<String>) -> Self {
+        Self {
+            home,
+            granted_dirs,
+            protected_roots: Vec::new(),
+            selected: None,
+        }
+    }
+
+    fn protected_root(&self, path: &Path) -> Option<&'static str> {
+        self.protected_roots
+            .iter()
+            .find(|(_, root)| mac_path_starts_with(path, root))
+            .map(|(name, _)| *name)
+    }
+
     /// Check policy before inspecting path components. In particular, do not
     /// open protected paths to find out whether the OS would display a prompt.
     pub(super) fn check(&self, path: &Path) -> Result<(), FolderAccess> {
+        self.lexical_check(path)?;
+        #[cfg(windows)]
+        check_windows_components(path)?;
+        Ok(())
+    }
+
+    pub(in crate::cloud) fn lexical_check(&self, path: &Path) -> Result<(), FolderAccess> {
         if !bounded_path(path) {
             return Err(FolderAccess::Unsupported);
         }
         let home = self.home.as_deref();
+        let selected = self
+            .selected
+            .as_ref()
+            .is_some_and(|root| mac_path_starts_with(path, root));
+        if let Some(name) = self.protected_root(path)
+            && !selected
+        {
+            return Err(FolderAccess::RequiresGrant(name.to_owned()));
+        }
         match project_access_decision_in(home, path, &self.granted_dirs) {
             ProjectAccessDecision::Allowed => {}
+            ProjectAccessDecision::DeferredProtected(_) if selected => {}
             ProjectAccessDecision::DeferredProtected(name) => {
                 return Err(FolderAccess::RequiresGrant(name));
             }
             ProjectAccessDecision::DeferredUncertain => return Err(FolderAccess::Unsupported),
-        }
-        #[cfg(windows)]
-        if !project_path_access_in(home, path, &self.granted_dirs).is_allowed() {
-            return Err(FolderAccess::Unavailable);
         }
         Ok(())
     }
@@ -157,6 +218,7 @@ impl AccessPolicy {
     ) -> Result<DirectoryEntries, FolderAccess> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         return Ok(DirectoryEntries {
+            first: None,
             path: path.to_owned(),
             entries: unix_paths::DirectoryStream::open(opened).map_err(access_error)?,
         });
@@ -165,6 +227,7 @@ impl AccessPolicy {
             let _opened = opened;
             self.check(path)?;
             Ok(DirectoryEntries {
+                first: None,
                 entries: fs::read_dir(path).map_err(access_error)?,
             })
         }
@@ -176,24 +239,6 @@ impl AccessPolicy {
         &self,
         path: &Path,
     ) -> Result<(Folder, DirectoryEntries), FolderAccess> {
-        self.inspect_with_handle(path, |path, opened| self.directory_entries(path, opened))
-    }
-
-    /// Check folder access and identity without keeping a directory iterator.
-    pub(super) fn inspect_folder(&self, path: &Path) -> Result<Folder, FolderAccess> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let (folder, _) = self.inspect_with_handle(path, |_, opened| Ok(opened))?;
-        #[cfg(windows)]
-        let (folder, _) = self.inspect_directory(path)?;
-        Ok(folder)
-    }
-
-    /// Prepare the handle or iterator before rechecking the directory name.
-    fn inspect_with_handle<T>(
-        &self,
-        path: &Path,
-        prepare: impl FnOnce(&Path, File) -> Result<T, FolderAccess>,
-    ) -> Result<(Folder, T), FolderAccess> {
         let (path, opened) = self.open_handle(path)?;
         let identity = directory_identity(&opened)?;
         let marker = path.join(".git");
@@ -205,7 +250,8 @@ impl AccessPolicy {
         let has_git_marker = self
             .kind(&marker)
             .is_ok_and(|kind| matches!(kind, Some(EntryKind::Directory | EntryKind::File)));
-        let prepared = prepare(&path, opened)?;
+        let mut entries = self.directory_entries(&path, opened)?;
+        entries.first = entries.next().transpose().map_err(access_error)?;
         if self.directory_identity(&path)? != identity {
             return Err(FolderAccess::Unavailable);
         }
@@ -217,8 +263,13 @@ impl AccessPolicy {
                 parent_id: None,
                 has_git_marker,
             },
-            prepared,
+            entries,
         ))
+    }
+
+    /// Check list access and identity, then release the directory iterator.
+    pub(super) fn inspect_folder(&self, path: &Path) -> Result<Folder, FolderAccess> {
+        self.inspect_directory(path).map(|(folder, _)| folder)
     }
 
     pub(super) fn directory_identity(
@@ -229,7 +280,7 @@ impl AccessPolicy {
         directory_identity(&directory)
     }
 
-    pub(super) fn kind(&self, path: &Path) -> Result<Option<EntryKind>, FolderAccess> {
+    pub(in crate::cloud) fn kind(&self, path: &Path) -> Result<Option<EntryKind>, FolderAccess> {
         self.check(path)?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let kind = {
@@ -276,6 +327,14 @@ impl AccessPolicy {
                 .map_err(access_error)?
         };
         let metadata = file.metadata().map_err(access_error)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(FolderAccess::Unsupported);
+            }
+        }
         if !metadata.is_file() || metadata.len() > limit as u64 {
             return Err(FolderAccess::Unavailable);
         }
@@ -288,6 +347,61 @@ impl AccessPolicy {
         }
         Ok(Some(bytes))
     }
+}
+
+fn mac_path_starts_with(path: &Path, root: &Path) -> bool {
+    if !cfg!(target_os = "macos") {
+        return path.starts_with(root);
+    }
+    let key = |path: &Path| {
+        let mut text = path.to_string_lossy().to_lowercase();
+        if ["/var", "/tmp", "/etc"].iter().any(|alias| {
+            text == *alias
+                || text
+                    .strip_prefix(alias)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        }) {
+            text.insert_str(0, "/private");
+        }
+        PathBuf::from(text)
+    };
+    key(path).starts_with(key(root))
+}
+
+#[cfg(windows)]
+fn check_windows_components(path: &Path) -> Result<(), FolderAccess> {
+    use std::os::windows::fs::MetadataExt;
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::{
+        Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, GetDriveTypeW},
+        System::WindowsProgramming::DRIVE_FIXED,
+    };
+
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return Err(FolderAccess::Unsupported);
+    };
+    let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else {
+        return Err(FolderAccess::Unsupported);
+    };
+    let root = [u16::from(drive), b':' as u16, b'\\' as u16, 0];
+    // SAFETY: The drive root is a null-terminated UTF-16 string.
+    if unsafe { GetDriveTypeW(root.as_ptr()) } != DRIVE_FIXED {
+        return Err(FolderAccess::Unsupported);
+    }
+    let mut current = PathBuf::new();
+    for part in path.components() {
+        current.push(part.as_os_str());
+        if !current.has_root() {
+            continue;
+        }
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 => {}
+            Ok(_) => return Err(FolderAccess::Unsupported),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(error) => return Err(access_error(error)),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -375,6 +489,7 @@ pub(super) fn access_error(error: io::Error) -> FolderAccess {
     match error.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => FolderAccess::Missing,
         io::ErrorKind::PermissionDenied => FolderAccess::Denied,
+        io::ErrorKind::InvalidInput => FolderAccess::Unsupported,
         _ => FolderAccess::Unavailable,
     }
 }

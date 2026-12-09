@@ -1,0 +1,139 @@
+use super::*;
+
+fn folder(id: &str, name: impl AsRef<Path>) -> Folder {
+    Folder {
+        id: FolderId::from_saved(id),
+        path: Path::new(if cfg!(windows) {
+            r"C:\example"
+        } else {
+            "/example"
+        })
+        .join(name),
+        parent_id: None,
+        access: FolderAccess::Ready,
+        has_git_marker: false,
+    }
+}
+
+fn page(folders: Vec<Folder>, parents: &[&str], status: CatalogStatus) -> FolderPage {
+    FolderPage {
+        folders,
+        suggestion_ids: parents.iter().map(|id| FolderId::from_saved(id)).collect(),
+        status,
+    }
+}
+
+#[test]
+fn catalog_appends_parents_and_only_withdraws_them_after_a_complete_recheck() {
+    let mut suggestions = Suggestions::default();
+    let mut catalog = Catalog::default();
+    let b = folder("b", "b");
+    let d = folder("d", "d");
+    let a = folder("a", "a");
+    suggestions.merge(page(
+        vec![b.clone(), d.clone()],
+        &["b", "d"],
+        CatalogStatus::More,
+    ));
+    suggestions.merge(page(vec![a.clone()], &["a"], CatalogStatus::Complete));
+    catalog.merge_suggestions(&suggestions);
+    assert_eq!(catalog.suggestion_ids(), ["b", "d", "a"]);
+
+    suggestions.merge(page(vec![d.clone()], &["d"], CatalogStatus::Incomplete));
+    catalog.merge_suggestions(&suggestions);
+    assert_eq!(catalog.suggestion_ids(), ["b", "d", "a"]);
+
+    catalog
+        .remember_pick(FolderPick {
+            folder: b,
+            children: Vec::new(),
+        })
+        .unwrap();
+    suggestions.merge(page(vec![d, a], &["d", "a"], CatalogStatus::Complete));
+    catalog.merge_suggestions(&suggestions);
+    assert_eq!(catalog.suggestion_ids(), ["d", "a"]);
+    assert_eq!(catalog.folders()["b"].access, FolderAccess::Ready);
+}
+
+#[test]
+fn catalog_accepts_a_manual_choice_when_automatic_rows_fill_their_budget() {
+    let mut suggestions = Suggestions::default();
+    let mut catalog = Catalog::default();
+    let folders = (0..MAX_AUTOMATIC_ROWS)
+        .map(|index| {
+            let name = format!("folder-{index}");
+            folder(&name, &name)
+        })
+        .collect();
+    suggestions.merge(page(folders, &[], CatalogStatus::Limited));
+    catalog.merge_suggestions(&suggestions);
+    let id = catalog
+        .remember_pick(FolderPick {
+            folder: folder("manual", "manual"),
+            children: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(catalog.folders()[&id].access, FolderAccess::Ready);
+    assert!(!catalog.suggestion_ids().contains(&id));
+}
+
+#[test]
+fn a_replaced_manual_folder_needs_a_new_choice() {
+    let mut catalog = Catalog::default();
+    let first = catalog
+        .remember_pick(FolderPick {
+            folder: folder("first", "repo"),
+            children: Vec::new(),
+        })
+        .unwrap();
+    catalog
+        .recover_pick(
+            &first,
+            FolderPick {
+                folder: folder("replacement", "repo"),
+                children: Vec::new(),
+            },
+        )
+        .unwrap();
+    assert_eq!(catalog.folders()[&first].access, FolderAccess::Missing);
+    assert!(!catalog.folders().contains_key("replacement"));
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn catalog_manual_pick_reads_only_the_explicit_protected_selection() {
+    use crate::cloud::folder_catalog::inspect_folder_pick;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    // SAFETY: geteuid reads the current process identity only.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let selected = home.join("Documents/work");
+    let sibling = home.join("Documents/sibling");
+    fs::create_dir_all(&selected).unwrap();
+    fs::create_dir(&sibling).unwrap();
+    let roots = FolderRoots {
+        home: Some(home),
+        ..Default::default()
+    };
+
+    let background = inspect_saved_folder(&selected, &roots).await;
+    assert!(matches!(background.access, FolderAccess::RequiresGrant(_)));
+    let picked = inspect_folder_pick(&selected, &roots).await;
+    assert_eq!(picked.folder.access, FolderAccess::Ready);
+    assert!(picked.children.is_empty());
+    fs::set_permissions(&selected, fs::Permissions::from_mode(0o100)).unwrap();
+    assert_eq!(
+        inspect_folder_pick(&selected, &roots).await.folder.access,
+        FolderAccess::Denied
+    );
+    fs::set_permissions(&selected, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_dir(&selected).unwrap();
+    assert_eq!(
+        inspect_folder_pick(&selected, &roots).await.folder.access,
+        FolderAccess::Missing
+    );
+}

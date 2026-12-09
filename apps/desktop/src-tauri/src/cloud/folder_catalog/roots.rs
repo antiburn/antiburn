@@ -1,42 +1,45 @@
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
-use antiburn_local::platform::process::{
-    BoundedOutputOptions, BoundedOutputPolicy, bounded_headless_output_with_stdin_and_policy,
-};
 use tauri::{AppHandle, Manager, Runtime};
 
-use super::{FILESYSTEM_SLOTS, STALL_TIME, access::AccessPolicy, background_grants};
+use super::{FILESYSTEM_SLOTS, STALL_TIME, access::AccessPolicy};
 
 const MAX_CONFIG_BYTES: usize = 64 * 1024;
 const MAX_GHQ_ROOTS: usize = 32;
 
-/// Local root hints. The catalog checks permissions before visiting each path.
-#[derive(Default)]
+/// Local hints. A catalog still checks every path before it uses a hint.
+#[derive(Clone, Default)]
 pub struct FolderRoots {
     pub home: Option<PathBuf>,
     pub documents: Option<PathBuf>,
+    pub projects: Option<PathBuf>,
     pub ghq_roots: Vec<PathBuf>,
-    /// At least one configured root could not be checked or read.
     pub ghq_incomplete: bool,
+    pub protected: Vec<(&'static str, PathBuf)>,
 }
 
 impl FolderRoots {
-    /// Resolve the OS home and Documents folders, including XDG user dirs on
-    /// Linux. Use `GHQ_ROOT` if set. Otherwise read roots from the user's
-    /// local Git config. Skip Git includes and symlinked configs. Report an
-    /// incomplete scan because those files can contain more roots.
+    pub(in crate::cloud) fn saved_access(&self, path: &Path) -> super::FolderAccess {
+        let mut policy = AccessPolicy::new(self.home.clone(), HashSet::new());
+        policy.protected_roots.clone_from(&self.protected);
+        // This runs while rendering a snapshot. The Windows component check
+        // needs a blocking worker, as does any attempt to open the folder.
+        policy
+            .lexical_check(path)
+            .err()
+            .unwrap_or(super::FolderAccess::Unavailable)
+    }
+
+    /// Resolve OS locations and bounded local configuration without running
+    /// Git or opening the directories named in configuration.
+    /// Skip Git includes and symlinked configs, and report an incomplete scan.
     pub async fn from_desktop<R: Runtime>(
         app: &AppHandle<R>,
-        granted_dirs: &HashSet<String>,
     ) -> Result<Self, tokio::task::JoinError> {
         let app = app.clone();
-        let granted_dirs = background_grants(granted_dirs.clone());
-        let ghq_override = std::env::var_os("GHQ_ROOT").filter(|value| !value.is_empty());
-        let read_config = ghq_override.is_none();
         let deadline = tokio::time::Instant::now() + STALL_TIME;
         let Ok(permit) = tokio::time::timeout_at(deadline, FILESYSTEM_SLOTS.acquire()).await else {
             return Ok(Self::incomplete());
@@ -44,62 +47,29 @@ impl FolderRoots {
         let permit = permit.expect("catalog slots stay open");
         let task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let roots = Self {
-                home: app.path().home_dir().ok(),
-                documents: app.path().document_dir().ok(),
+            let path = app.path();
+            let mut roots = Self {
+                home: path.home_dir().ok(),
+                documents: path.document_dir().ok(),
                 ..Self::default()
             };
-            let configs = if read_config {
-                roots.read_ghq_configs(granted_dirs)
-            } else {
-                (Vec::new(), false)
-            };
-            (roots, configs)
-        });
-        let Ok(roots) = tokio::time::timeout_at(deadline, task).await else {
-            return Ok(Self::incomplete());
-        };
-        let (mut roots, (configs, mut incomplete)) = roots?;
-        let mut candidates = Vec::new();
-        if let Some(paths) = ghq_override {
-            let mut paths = std::env::split_paths(&paths);
-            candidates.extend(paths.by_ref().take(MAX_GHQ_ROOTS));
-            incomplete |= paths.next().is_some();
-        } else if let Some(drive_root) = roots
-            .home
-            .as_deref()
-            .and_then(|home| home.ancestors().last())
-        {
-            for config in configs {
-                match configured_ghq_roots(&config, drive_root).await {
-                    Some((paths, skipped_includes)) => {
-                        candidates.extend(paths);
-                        incomplete |= skipped_includes;
-                    }
-                    None => incomplete = true,
-                }
+            if cfg!(target_os = "macos") {
+                roots.protected = [
+                    ("Documents", roots.documents.clone()),
+                    ("Desktop", path.desktop_dir().ok()),
+                    ("Downloads", path.download_dir().ok()),
+                ]
+                .into_iter()
+                .filter_map(|(name, path)| Some((name, path?)))
+                .collect();
             }
+            roots.load_config();
+            roots
+        });
+        match tokio::time::timeout_at(deadline, task).await {
+            Ok(roots) => roots,
+            Err(_) => Ok(Self::incomplete()),
         }
-        let mut seen = HashSet::new();
-        roots.ghq_roots = candidates
-            .into_iter()
-            .map(
-                |path| match path.strip_prefix("~").ok().zip(roots.home.as_ref()) {
-                    Some((suffix, home)) => home.join(suffix),
-                    None => path,
-                },
-            )
-            .filter(|path| {
-                let valid = super::access::bounded_path(path);
-                incomplete |= !valid;
-                valid && seen.insert(path.clone())
-            })
-            .take(MAX_GHQ_ROOTS + 1)
-            .collect();
-        incomplete |= roots.ghq_roots.len() > MAX_GHQ_ROOTS;
-        roots.ghq_roots.truncate(MAX_GHQ_ROOTS);
-        roots.ghq_incomplete = incomplete;
-        Ok(roots)
     }
 
     fn incomplete() -> Self {
@@ -109,87 +79,141 @@ impl FolderRoots {
         }
     }
 
-    fn read_ghq_configs(&self, granted_dirs: HashSet<String>) -> (Vec<Vec<u8>>, bool) {
+    fn load_config(&mut self) {
         let Some(home) = &self.home else {
-            return (Vec::new(), true);
+            return;
         };
-        let policy = AccessPolicy {
-            home: Some(home.clone()),
-            granted_dirs,
-        };
+        let mut policy = AccessPolicy::new(Some(home.clone()), HashSet::new());
+        policy.protected_roots.clone_from(&self.protected);
         let xdg = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
             .unwrap_or_else(|| home.join(".config"));
-        let global_override = std::env::var_os("GIT_CONFIG_GLOBAL").map(PathBuf::from);
-        let paths = global_override.map_or_else(
-            || vec![xdg.join("git/config"), home.join(".gitconfig")],
-            |path| vec![path],
-        );
-        let mut configs = Vec::new();
+        if cfg!(target_os = "linux") {
+            let contents = policy
+                .read_regular(&xdg.join("user-dirs.dirs"), MAX_CONFIG_BYTES)
+                .ok()
+                .flatten();
+            self.projects = projects_path(home, contents.as_deref());
+        }
+
+        let mut configured = Vec::new();
         let mut incomplete = false;
-        for path in paths {
-            match policy.read_regular(&path, MAX_CONFIG_BYTES) {
-                Ok(Some(bytes)) => configs.push(bytes),
-                Ok(None) => {}
-                Err(_) => incomplete = true,
+        if let Some(paths) = std::env::var_os("GHQ_ROOT").filter(|value| !value.is_empty()) {
+            let mut paths = std::env::split_paths(&paths);
+            configured.extend(paths.by_ref().take(MAX_GHQ_ROOTS));
+            incomplete |= paths.next().is_some();
+        } else {
+            let paths = std::env::var_os("GIT_CONFIG_GLOBAL").map_or_else(
+                || vec![xdg.join("git/config"), home.join(".gitconfig")],
+                |path| vec![PathBuf::from(path)],
+            );
+            for path in paths {
+                match policy.read_regular(&path, MAX_CONFIG_BYTES) {
+                    Ok(Some(bytes)) => {
+                        let (paths, skipped) = configured_ghq_roots(&bytes);
+                        configured.extend(paths);
+                        incomplete |= skipped;
+                    }
+                    Ok(None) => {}
+                    Err(_) => incomplete = true,
+                }
+            }
+            if configured.is_empty() {
+                configured.push(home.join("ghq"));
             }
         }
-        (configs, incomplete)
+        let mut seen = HashSet::new();
+        self.ghq_roots = configured
+            .into_iter()
+            .map(|path| match path.strip_prefix("~") {
+                Ok(suffix) => home.join(suffix),
+                Err(_) => path,
+            })
+            .filter(|path| super::access::bounded_path(path) && seen.insert(path.clone()))
+            .take(MAX_GHQ_ROOTS + 1)
+            .collect();
+        self.ghq_incomplete = incomplete || self.ghq_roots.len() > MAX_GHQ_ROOTS;
+        self.ghq_roots.truncate(MAX_GHQ_ROOTS);
     }
 }
 
-/// Parse bounded bytes through Git without letting it open another config or
-/// run a repository command. Exit 1 means the key is absent.
-async fn configured_ghq_roots(config: &[u8], drive_root: &Path) -> Option<(Vec<PathBuf>, bool)> {
-    let output = bounded_headless_output_with_stdin_and_policy(
-        "git",
-        &[
-            "config",
-            "--file",
-            "-",
-            "--no-includes",
-            "--null",
-            "--get-regexp",
-            r"^ghq\.(.*\.)?root$|^include\.path$|^includeif\..*\.path$",
-        ],
-        Some(config),
-        BoundedOutputOptions {
-            timeout: Duration::from_millis(500),
-            max_stdout_bytes: MAX_CONFIG_BYTES,
-            max_stderr_bytes: 4096,
-            env: &[("LC_ALL", "C"), ("GIT_CONFIG_NOSYSTEM", "1")],
-            env_remove: &[],
-            current_dir: Some(drive_root),
-        },
-        BoundedOutputPolicy {
-            clear_env: true,
-            fail_on_stdout_limit: true,
-            kill_descendants_on_exit: true,
-        },
-    )
-    .await;
-    let output = output.ok()?;
-    if output.status.code() == Some(1) && output.stdout.is_empty() && !output.truncated {
-        return Some((Vec::new(), false));
-    }
-    if !output.status.success() || output.truncated {
-        return None;
-    }
-    let mut incomplete = false;
-    let mut roots = Vec::new();
-    for bytes in output.stdout.strip_suffix(&[0])?.split(|byte| *byte == 0) {
-        match std::str::from_utf8(bytes)
-            .ok()
-            .and_then(|entry| entry.split_once('\n'))
-        {
-            Some((key, path)) if key.starts_with("ghq.") && roots.len() < MAX_GHQ_ROOTS => {
-                roots.push(PathBuf::from(path));
+fn projects_path(home: &Path, config: Option<&[u8]>) -> Option<PathBuf> {
+    let configured = config
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(|text| {
+            text.lines()
+                .filter_map(|line| line.trim_start().strip_prefix("XDG_PROJECTS_DIR="))
+                .last()
+        });
+    let path = match configured {
+        Some(value) => {
+            let value = value.trim().strip_prefix('"')?.strip_suffix('"')?;
+            if value.contains(['\\', '"', '`']) {
+                return None;
             }
-            _ => incomplete = true,
+            if value == "$HOME" {
+                return None;
+            }
+            if let Some(suffix) = value.strip_prefix("$HOME/") {
+                home.join(suffix)
+            } else {
+                PathBuf::from(value)
+            }
+        }
+        None => home.join("Projects"),
+    };
+    (path.is_absolute() && path != home).then_some(path)
+}
+
+/// Read only direct ghq roots from a bounded config. Ignore Git includes.
+fn configured_ghq_roots(config: &[u8]) -> (Vec<PathBuf>, bool) {
+    let Ok(config) = std::str::from_utf8(config) else {
+        return (Vec::new(), true);
+    };
+    let mut ghq = false;
+    let mut skipped = false;
+    let mut roots = Vec::new();
+    for line in config.trim_start_matches('\u{feff}').lines() {
+        let mut line = line.trim();
+        if let Some(section) = line.strip_prefix('[') {
+            let Some((section, rest)) = section.rsplit_once(']') else {
+                return (roots, true);
+            };
+            let section = section
+                .split([' ', '\t', '.'])
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            skipped |= matches!(section.as_str(), "include" | "includeif");
+            ghq = section == "ghq";
+            line = rest.trim_start();
+        }
+        if !ghq {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("root") {
+            continue;
+        }
+        let value = value.trim();
+        let value = if let Some(value) = value.strip_prefix('"') {
+            value.strip_suffix('"')
+        } else {
+            value.split(['#', ';']).next().map(str::trim_end)
+        };
+        match value {
+            Some(value)
+                if !value.is_empty() && !value.ends_with('\\') && roots.len() < MAX_GHQ_ROOTS =>
+            {
+                roots.push(PathBuf::from(value));
+            }
+            _ => skipped = true,
         }
     }
-    Some((roots, incomplete))
+    (roots, skipped)
 }
 
 #[cfg(test)]

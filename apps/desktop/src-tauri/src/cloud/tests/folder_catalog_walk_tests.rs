@@ -1,47 +1,39 @@
 use super::*;
 use std::fs;
 
-fn fixture() -> (tempfile::TempDir, AccessPolicy) {
-    let temp = tempfile::tempdir().unwrap();
-    let home = Some(temp.path().canonicalize().unwrap());
-    let access = AccessPolicy {
-        home,
-        granted_dirs: Default::default(),
-    };
-    (temp, access)
-}
-
 #[test]
-fn one_visit_pages_resume_a_directory_without_reopening_at_its_first_entry() {
-    let (_temp, policy) = fixture();
-    let home = policy.home.as_ref().unwrap();
+fn pages_keep_direct_child_rows_and_discovery_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let policy = AccessPolicy::new(Some(home.clone()), Default::default());
     let work = home.join("dev");
-    let paths: BTreeSet<_> = (0..20)
-        .map(|index| {
-            let dir = work.join(format!("project-{index}"));
-            fs::create_dir_all(&dir).unwrap();
-            dir
-        })
-        .collect();
+    for index in 0..20 {
+        let git = work.join(format!("project-{index}/.git"));
+        fs::create_dir_all(git.join("refs")).unwrap();
+        fs::create_dir(git.join("objects")).unwrap();
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    }
     let mut walk = Walk::new(
         FolderRoots {
-            home: Some(home.clone()),
-            ..FolderRoots::default()
+            home: Some(home),
+            ..Default::default()
         },
-        [],
         [],
     );
     let no_time = walk.advance(&policy, 4, Duration::ZERO);
     assert_eq!(no_time.status, CatalogStatus::More);
-    assert!(no_time.folders.is_empty());
     assert_eq!(walk.visits, 0);
-
-    let mut visited = BTreeSet::new();
+    let mut visited = HashSet::new();
+    let mut suggested = Vec::new();
     let mut status = CatalogStatus::More;
     for _ in 0..64 {
         let page = walk.advance(&policy, 1, Duration::from_secs(1));
-        assert!(walk.directories.len() <= MAX_DEPTH);
+        assert!(walk.directories.len() <= GHQ_DEPTH);
+        suggested.extend(page.suggestion_ids);
         for row in page.folders {
+            if row.path != work {
+                assert_eq!(row.parent_id.as_ref(), suggested.first());
+            }
             assert!(visited.insert(row.path));
         }
         status = page.status;
@@ -50,53 +42,25 @@ fn one_visit_pages_resume_a_directory_without_reopening_at_its_first_entry() {
         }
     }
     assert_eq!(status, CatalogStatus::Complete);
-    assert!(visited.remove(&work));
-    assert_eq!(visited, paths);
-}
-
-#[test]
-fn later_pages_return_a_changed_child_with_its_new_parent() {
-    let (_temp, policy) = fixture();
-    let parent = policy.home.as_ref().unwrap().join("app");
-    let child = parent.join("src/project");
-    fs::create_dir_all(&child).unwrap();
-    let mut walk = Walk::new(FolderRoots::default(), [child.clone(), parent.clone()], []);
-    let first = walk.advance(&policy, 1, Duration::from_secs(1));
-    assert_eq!(first.folders[0].path, child);
-    assert_eq!(first.folders[0].parent_id, None);
-    let second = walk.advance(&policy, 1, Duration::from_secs(1));
-    assert_eq!(second.folders[0].path, parent);
-    assert_eq!(second.folders[1].id, first.folders[0].id);
-    assert_eq!(
-        second.folders[1].parent_id,
-        Some(second.folders[0].id.clone())
-    );
-}
-
-#[test]
-fn replacement_between_turns_retires_the_original_ready_row() {
-    let (_temp, policy) = fixture();
-    let home = policy.home.as_ref().unwrap();
-    let selected = home.join("work");
-    fs::create_dir(&selected).unwrap();
-    let mut walk = Walk::new(FolderRoots::default(), [selected.clone()], []);
-    let first = walk.advance(&policy, 1, Duration::from_secs(1));
-    assert_eq!(first.folders[0].access, FolderAccess::Ready);
-
-    fs::rename(&selected, home.join("previous")).unwrap();
-    fs::create_dir(&selected).unwrap();
-    let second = walk.advance(&policy, 1, Duration::from_secs(1));
-    assert_eq!(second.status, CatalogStatus::Incomplete);
-    assert_eq!(second.removed_ids, [first.folders[0].id.clone()]);
-    assert_eq!(second.folders[0].access, FolderAccess::Unavailable);
+    assert!(visited.contains(&work));
+    assert_eq!(visited.len(), 21);
+    assert_eq!(suggested.len(), 1);
 }
 
 #[test]
 fn exhausted_visit_limit_releases_directory_handles_and_stays_limited() {
-    let (_temp, policy) = fixture();
-    let home = policy.home.as_ref().unwrap();
-    let mut walk = Walk::new(FolderRoots::default(), [home.clone()], []);
-    walk.advance(&policy, 2, Duration::from_secs(1));
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let policy = AccessPolicy::new(Some(home.clone()), Default::default());
+    fs::create_dir(home.join("dev")).unwrap();
+    let mut walk = Walk::new(
+        FolderRoots {
+            home: Some(home),
+            ..Default::default()
+        },
+        [],
+    );
+    walk.advance(&policy, 1, Duration::from_secs(1));
     assert_eq!(walk.directories.len(), 1);
     walk.visits = MAX_VISITS;
     let limited = walk.advance(&policy, 1, Duration::from_secs(1));
@@ -112,7 +76,7 @@ fn exhausted_visit_limit_releases_directory_handles_and_stays_limited() {
 async fn a_stalled_worker_ends_the_continuation() {
     use super::super::FolderCatalog;
 
-    let mut catalog = FolderCatalog::new(FolderRoots::default(), [], [], Default::default());
+    let mut catalog = FolderCatalog::new(FolderRoots::default(), []);
     catalog.walk.take();
     catalog.pending = Some(tokio::spawn(std::future::pending()));
     assert_eq!(
@@ -131,16 +95,22 @@ async fn a_stalled_worker_ends_the_continuation() {
 async fn a_finished_page_survives_a_late_poll() {
     use super::super::{FolderCatalog, STALL_TIME};
 
-    let (_temp, policy) = fixture();
-    let selected = policy.home.clone().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let parent = home.join("dev");
+    let git = parent.join("project/.git");
+    fs::create_dir_all(git.join("refs")).unwrap();
+    fs::create_dir(git.join("objects")).unwrap();
+    fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
     let mut catalog = FolderCatalog::new(
-        FolderRoots::default(),
-        [selected.clone()],
+        FolderRoots {
+            home: Some(home),
+            ..Default::default()
+        },
         [],
-        Default::default(),
     );
     let mut walk = catalog.walk.take().unwrap();
-    let page = walk.advance(&policy, 1, Duration::from_secs(1));
+    let page = walk.advance(&catalog.access, 2, Duration::from_secs(1));
     let (done, finished) = tokio::sync::oneshot::channel();
     catalog.pending = Some(tokio::spawn(async move {
         done.send(()).unwrap();
@@ -152,6 +122,6 @@ async fn a_finished_page_survives_a_late_poll() {
 
     let page = catalog.next_page().await.unwrap();
     assert_eq!(page.status, CatalogStatus::More);
-    assert_eq!(page.folders[0].path, selected);
+    assert_eq!(page.folders[0].path, parent);
     assert!(catalog.progress_deadline.is_none());
 }

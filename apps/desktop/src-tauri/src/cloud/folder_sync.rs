@@ -14,7 +14,10 @@ use super::{
     Controller, DestinationBinding,
     auth::{DeviceAction, EligibleWorkspace, Session, WorkspaceKind},
     engine::{RequestAuthority, SharedEngine},
-    folder_catalog::{CatalogStatus, FolderAccess, inspect_folder, inspect_selected_folder},
+    folder_catalog::{
+        CatalogStatus, FolderCatalog, FolderPage, FolderRoots, inspect_folder_pick,
+        inspect_saved_folder,
+    },
 };
 use antiburn_cloud_sync::{
     policy::{
@@ -24,19 +27,21 @@ use antiburn_cloud_sync::{
     queue::Queue,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use catalog::{Catalog, FolderRow, SavedFolder};
+use catalog::{Catalog, FolderRow, SavedFolder, Suggestions};
 use selection::Selection;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    time::Duration,
 };
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Listener, Manager};
 use tokio::sync::{Mutex, Notify, OnceCell};
 
 const EVENT_CHANGED: &str = "cloud:folder-sync-changed";
+const ACCESS_CACHE_TIME: Duration = Duration::from_secs(30);
 
 /// Hold one account-bound editor catalog and one connection to the shared
 /// queue. The durable approval revision belongs to SQLite.
@@ -45,6 +50,11 @@ pub(super) struct Host {
     queue: OnceCell<Queue>,
     ready: AtomicBool,
     catalog: Mutex<CatalogState>,
+    roots: OnceCell<FolderRoots>,
+    suggestions: Mutex<Suggestions>,
+    read_access: Mutex<Option<(tokio::time::Instant, Access)>>,
+    catalog_started: AtomicBool,
+    local_scan_changed: Notify,
     sequence: AtomicU64,
     wake: Notify,
 }
@@ -52,14 +62,34 @@ pub(super) struct Host {
 #[derive(Default)]
 struct CatalogState {
     owner: Option<PolicyOwner>,
+    account_generation: Option<u64>,
+    grant: Option<(String, i64)>,
+    saved_revision: Option<i64>,
+    access_requests: BTreeMap<String, u64>,
+    counts_sequence: u64,
     catalog: Catalog,
 }
 
 impl CatalogState {
-    fn bind_owner(&mut self, owner: &PolicyOwner) {
-        if self.owner.as_ref() != Some(owner) {
-            self.owner = Some(owner.clone());
-            self.catalog = Catalog::default();
+    fn matches(&self, account: &Access) -> bool {
+        self.owner.as_ref() == Some(&account.owner)
+            && self.account_generation == Some(account.generation)
+            && self.grant.as_ref().is_some_and(|(id, expires)| {
+                id == &account.grant.grant_id && *expires == account.grant.grant_expires_at
+            })
+    }
+
+    fn bind_account(&mut self, account: &Access) {
+        if !self.matches(account) {
+            *self = Self {
+                owner: Some(account.owner.clone()),
+                account_generation: Some(account.generation),
+                grant: Some((
+                    account.grant.grant_id.clone(),
+                    account.grant.grant_expires_at,
+                )),
+                ..Self::default()
+            };
         }
     }
 }
@@ -71,6 +101,11 @@ impl Host {
             queue: OnceCell::new(),
             ready: AtomicBool::new(false),
             catalog: Mutex::default(),
+            roots: OnceCell::new(),
+            suggestions: Mutex::default(),
+            read_access: Mutex::default(),
+            catalog_started: AtomicBool::new(false),
+            local_scan_changed: Notify::new(),
             sequence: AtomicU64::new(0),
             wake: Notify::new(),
         }
@@ -89,6 +124,85 @@ impl Host {
     fn changed(&self, app: &AppHandle) {
         self.wake.notify_one();
         let _ = app.emit(EVENT_CHANGED, ());
+    }
+
+    async fn roots(&self, app: &AppHandle) -> &FolderRoots {
+        self.roots
+            .get_or_init(|| async { FolderRoots::from_desktop(app).await.unwrap_or_default() })
+            .await
+    }
+}
+
+/// Start the one device-local suggestion task after Desktop registers the
+/// local scanner. This path never opens the Cloud queue or checks an account.
+pub(crate) fn preload(app: &AppHandle) {
+    let controller = app.state::<Controller>();
+    if controller
+        .folder_sync
+        .catalog_started
+        .swap(true, Ordering::AcqRel)
+    {
+        return;
+    }
+    let handle = app.clone();
+    app.listen(crate::scan::EVENT_FINISHED, move |_| {
+        handle
+            .state::<Controller>()
+            .folder_sync
+            .local_scan_changed
+            .notify_one();
+    });
+    tauri::async_runtime::spawn(crawl_folders(app.clone()));
+}
+
+async fn crawl_folders(app: AppHandle) {
+    let controller = app.state::<Controller>();
+    let host = &controller.folder_sync;
+    let roots = host.roots(&app).await;
+    let mut previous = None;
+    loop {
+        let store = app.state::<crate::store::Store>().inner().clone();
+        let hints = tokio::task::spawn_blocking(move || store.cloud_recent_worktree_cwds())
+            .await
+            .ok()
+            .and_then(Result::ok);
+        if previous.is_none()
+            || hints
+                .as_ref()
+                .is_some_and(|hints| previous.as_ref() != Some(hints))
+        {
+            let mut walk =
+                FolderCatalog::new(roots.clone(), hints.iter().flatten().map(PathBuf::from));
+            if hints.is_some() {
+                previous = hints;
+            }
+            loop {
+                let mut page = walk.next_page().await.unwrap_or_else(|_| FolderPage {
+                    folders: Vec::new(),
+                    suggestion_ids: Vec::new(),
+                    status: CatalogStatus::Incomplete,
+                });
+                if previous.is_none() && page.status == CatalogStatus::Complete {
+                    page.status = CatalogStatus::Incomplete;
+                }
+                let done = page.status != CatalogStatus::More;
+                if host.suggestions.lock().await.merge(page) {
+                    let _ = app.emit(EVENT_CHANGED, ());
+                }
+                if done {
+                    break;
+                }
+            }
+        }
+        if tokio::time::timeout(Duration::from_secs(120), host.local_scan_changed.notified())
+            .await
+            .is_err()
+        {
+            previous = None;
+        } else {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = app.emit(EVENT_CHANGED, ());
+        }
     }
 }
 
@@ -113,7 +227,7 @@ async fn open_queue(path: PathBuf) -> anyhow::Result<Queue> {
 }
 
 /// Verify the Personal anchor and the exact grant from the account snapshot.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Binding {
     account_id: String,
@@ -131,6 +245,7 @@ impl Binding {
     }
 }
 
+#[derive(Clone)]
 struct Access {
     owner: PolicyOwner,
     generation: u64,
@@ -415,6 +530,7 @@ enum Status {
 pub(crate) struct Snapshot {
     sequence: u64,
     revision: String,
+    catalog_pending: bool,
     inputs: Inputs,
     saved: Selection,
     needs_approval_ids: Vec<String>,
@@ -431,38 +547,84 @@ pub(crate) async fn cloud_folder_sync_read(
     binding: Binding,
     refresh: bool,
 ) -> Result<Snapshot, String> {
-    let account = access(&app, binding).await?;
+    let controller = app.state::<Controller>();
+    let mut cached = controller.folder_sync.read_access.lock().await;
+    let account = if !refresh
+        && let Some((checked, account)) = cached.as_ref()
+        && checked.elapsed() < ACCESS_CACHE_TIME
+        && account.grant == binding
+        && ensure_current(&controller, account).is_ok()
+    {
+        account.clone()
+    } else {
+        let account = access(&app, binding).await?;
+        *cached = Some((tokio::time::Instant::now(), account.clone()));
+        account
+    };
+    drop(cached);
     snapshot(&app, &account, refresh, None).await
 }
 
 async fn snapshot(
     app: &AppHandle,
     account: &Access,
-    refresh: bool,
+    _refresh: bool,
     inspected: Option<&str>,
 ) -> Result<Snapshot, String> {
     let controller = app.state::<Controller>();
     let host = &controller.folder_sync;
-    let mut state = host.catalog.lock().await;
     ensure_current(&controller, account)?;
-    state.bind_owner(&account.owner);
     let queue = host.queue().await?;
     let (policy, saved, progress, paused) = load(queue, &account.owner).await?;
-    state.catalog.restore(&saved.folders);
-    let status = state
+    let mut state = host.catalog.lock().await;
+    ensure_current(&controller, account)?;
+    state.bind_account(account);
+    if state
+        .saved_revision
+        .is_some_and(|revision| revision > saved.revision)
+    {
+        return Err("The folder list changed.".into());
+    }
+    let revision_changed = state.saved_revision != Some(saved.revision);
+    state.saved_revision = Some(saved.revision);
+    let default_roots = FolderRoots {
+        home: antiburn_local::paths::home_dir(),
+        ..FolderRoots::default()
+    };
+    state
         .catalog
-        .next(
-            app,
-            saved.folders.values().map(|folder| folder.path.clone()),
-            refresh,
-        )
-        .await?;
-    let rows = state.catalog.rows(app, status, inspected).await;
+        .restore(&saved.folders, host.roots.get().unwrap_or(&default_roots));
+    let status = {
+        let suggestions = host.suggestions.lock().await;
+        state.catalog.merge_suggestions(&suggestions);
+        suggestions.status
+    };
+    let catalog_pending = status == CatalogStatus::More;
+    if revision_changed {
+        let checks = state.catalog.saved_checks();
+        if !checks.is_empty() {
+            tauri::async_runtime::spawn(check_saved_folders(
+                app.clone(),
+                account.clone(),
+                saved.revision,
+                checks,
+            ));
+        }
+    }
+    let sequence = host.sequence.fetch_add(1, Ordering::AcqRel) + 1;
+    let mut checked = state.catalog.clone();
+    let suggestion_ids = checked.suggestion_ids();
+    drop(state);
+    let rows = checked.rows(app, status, inspected).await;
+    {
+        let mut state = host.catalog.lock().await;
+        if state.matches(account) && state.counts_sequence < sequence {
+            state.catalog.copy_display_counts(checked);
+            state.counts_sequence = sequence;
+        }
+    }
     let workspaces = workspace_rows(account, &policy);
     ensure_current(&controller, account)?;
-    if status == CatalogStatus::More {
-        let _ = app.emit(EVENT_CHANGED, ());
-    }
     let has_approvals = !policy.approvals.is_empty();
     let status = if !has_approvals {
         Status::Idle
@@ -512,7 +674,6 @@ async fn snapshot(
             uploads_left: progress.uploads_left,
         }
     };
-    let suggestion_ids = state.catalog.suggestion_ids();
     let needs_approval_ids = policy
         .choices
         .values()
@@ -527,8 +688,9 @@ async fn snapshot(
         .map(|choice| choice.id.clone())
         .collect();
     Ok(Snapshot {
-        sequence: host.sequence.fetch_add(1, Ordering::AcqRel) + 1,
+        sequence,
         revision: account.review_revision(saved.revision)?,
+        catalog_pending,
         inputs: Inputs {
             folders: rows,
             suggestion_ids,
@@ -543,6 +705,34 @@ async fn snapshot(
     })
 }
 
+async fn check_saved_folders(
+    app: AppHandle,
+    account: Access,
+    revision: i64,
+    checks: Vec<(String, PathBuf)>,
+) {
+    let controller = app.state::<Controller>();
+    let host = &controller.folder_sync;
+    let roots = host.roots(&app).await;
+    for chunk in checks.chunks(16) {
+        let mut changed = false;
+        for (id, path) in chunk {
+            if ensure_current(&controller, &account).is_err() {
+                return;
+            }
+            let checked = inspect_saved_folder(path, roots).await;
+            let mut state = host.catalog.lock().await;
+            if !state.matches(&account) || state.saved_revision != Some(revision) {
+                return;
+            }
+            changed |= state.catalog.refresh_saved_access(id, checked);
+        }
+        if changed {
+            let _ = app.emit(EVENT_CHANGED, ());
+        }
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PickedFolder {
@@ -554,22 +744,16 @@ pub(crate) struct PickedFolder {
 #[tauri::command]
 pub(crate) async fn cloud_folder_sync_inspect(
     app: AppHandle,
+    caller: tauri::WebviewWindow,
     binding: Binding,
     path: PathBuf,
 ) -> Result<PickedFolder, String> {
     let account = access(&app, binding).await?;
-    let grants = folder_grants(&app).await?;
-    let folder = inspect_selected_folder(&path, &grants).await;
-    if matches!(
-        folder.access,
-        FolderAccess::Missing | FolderAccess::Unsupported
-    ) {
-        return Err("Choose an available local folder.".into());
-    }
     let controller = app.state::<Controller>();
+    let request = begin_folder_access(&controller, &account, caller.label()).await?;
+    let folder = foreground_folder_pick(&app, &caller, &path).await?;
     let mut state = controller.folder_sync.catalog.lock().await;
-    ensure_current(&controller, &account)?;
-    state.bind_owner(&account.owner);
+    check_folder_access(&controller, &account, &state, caller.label(), request)?;
     let id = state.catalog.remember_pick(folder)?;
     drop(state);
     let snapshot = snapshot(&app, &account, false, Some(&id)).await?;
@@ -579,8 +763,8 @@ pub(crate) async fn cloud_folder_sync_inspect(
     })
 }
 
-/// Recheck access for the exact catalog row. This operation changes no upload
-/// choice. If the OS requires access, use the same prompt as local analysis.
+/// Recheck access for the exact saved or picked row. The caller stays in
+/// front while the OS can request permission. This changes no upload choice.
 #[tauri::command]
 pub(crate) async fn cloud_folder_sync_request_access(
     app: AppHandle,
@@ -590,11 +774,10 @@ pub(crate) async fn cloud_folder_sync_request_access(
 ) -> Result<Snapshot, String> {
     let account = access(&app, binding).await?;
     let controller = app.state::<Controller>();
+    let request = begin_folder_access(&controller, &account, caller.label()).await?;
     let path = {
         let state = controller.folder_sync.catalog.lock().await;
-        if state.owner.as_ref() != Some(&account.owner) {
-            return Err("The folder list changed.".into());
-        }
+        check_folder_access(&controller, &account, &state, caller.label(), request)?;
         state
             .catalog
             .folders()
@@ -603,33 +786,54 @@ pub(crate) async fn cloud_folder_sync_request_access(
             .path
             .clone()
     };
-    let mut grants = folder_grants(&app).await?;
-    if let FolderAccess::RequiresGrant(dir) = inspect_folder(&path, &grants).await.access {
-        crate::commands::request_folder_access(app.clone(), caller, dir).await?;
-        grants = folder_grants(&app).await?;
-    }
-    let checked = inspect_selected_folder(&path, &grants).await;
+    let checked = foreground_folder_pick(&app, &caller, &path).await?;
     {
         let mut state = controller.folder_sync.catalog.lock().await;
-        ensure_current(&controller, &account)?;
-        if state.owner.as_ref() != Some(&account.owner) {
-            return Err("The folder list changed.".into());
-        }
-        state.catalog.recover_access(&folder_id, checked)?;
+        check_folder_access(&controller, &account, &state, caller.label(), request)?;
+        state.catalog.recover_pick(&folder_id, checked)?;
     }
     snapshot(&app, &account, false, Some(&folder_id)).await
 }
 
-async fn folder_grants(app: &AppHandle) -> Result<HashSet<String>, String> {
-    let store = app.state::<crate::store::Store>().inner().clone();
-    app.state::<Controller>()
-        .reads
-        .run(move || {
-            store
-                .granted_dirs()
-                .map_err(|_| "Could not read local folder access.".into())
-        })
-        .await
+async fn foreground_folder_pick(
+    app: &AppHandle,
+    caller: &tauri::WebviewWindow,
+    path: &Path,
+) -> Result<super::folder_catalog::FolderPick, String> {
+    let controller = app.state::<Controller>();
+    let roots = controller.folder_sync.roots(app).await;
+    caller
+        .set_focus()
+        .map_err(|_| "Could not focus the folder editor.")?;
+    Ok(inspect_folder_pick(path, roots).await)
+}
+
+async fn begin_folder_access(
+    controller: &Controller,
+    account: &Access,
+    window: &str,
+) -> Result<(u64, Option<i64>), String> {
+    let host = &controller.folder_sync;
+    let mut state = host.catalog.lock().await;
+    ensure_current(controller, account)?;
+    state.bind_account(account);
+    let request = host.sequence.fetch_add(1, Ordering::AcqRel);
+    state.access_requests.insert(window.to_owned(), request);
+    Ok((request, state.saved_revision))
+}
+
+fn check_folder_access(
+    controller: &Controller,
+    account: &Access,
+    state: &CatalogState,
+    window: &str,
+    (request, revision): (u64, Option<i64>),
+) -> Result<(), String> {
+    ensure_current(controller, account)?;
+    if state.access_requests.get(window) != Some(&request) || state.saved_revision != revision {
+        return Err("The folder list changed.".into());
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -644,15 +848,17 @@ pub(crate) enum SaveResult {
 #[tauri::command]
 pub(crate) async fn cloud_folder_sync_save(
     app: AppHandle,
+    caller: tauri::WebviewWindow,
     binding: Binding,
     confirmation: selection::Confirmation,
 ) -> Result<SaveResult, String> {
     let account = access(&app, binding).await?;
-    save_confirmed(&app, &account, confirmation).await
+    save_confirmed(&app, &caller, &account, confirmation).await
 }
 
 async fn save_confirmed(
     app: &AppHandle,
+    caller: &tauri::WebviewWindow,
     account: &Access,
     confirmation: selection::Confirmation,
 ) -> Result<SaveResult, String> {
@@ -668,16 +874,19 @@ async fn save_confirmed(
     let controller = app.state::<Controller>();
     let host = &controller.folder_sync;
     let queue = host.queue().await?;
-    let grants = folder_grants(app).await?;
-    let mut state = host.catalog.lock().await;
-    if state.owner.as_ref() != Some(&account.owner) {
-        return Ok(SaveResult::Conflict);
-    }
+    let roots = host.roots(app).await;
     let (policy, saved, _, _) = load(queue, &account.owner).await?;
     if saved.revision != expected {
         return Ok(SaveResult::Conflict);
     }
-    let approve = selection::verify(state.catalog.folders(), &confirmation)?;
+    let catalog = {
+        let state = host.catalog.lock().await;
+        if !state.matches(account) || state.saved_revision != Some(expected) {
+            return Ok(SaveResult::Conflict);
+        }
+        state.catalog.clone()
+    };
+    let approve = selection::verify(catalog.folders(), &confirmation)?;
     if !approve.is_empty()
         && let Some(reason) = account.availability.blocked_reason()
     {
@@ -704,10 +913,13 @@ async fn save_confirmed(
     let origins = tokio::time::timeout_at(deadline, async {
         let mut origins = BTreeMap::new();
         for id in &approve {
-            if !state.catalog.verify_folder(id, &grants).await {
+            if !catalog
+                .verify_folder(id, roots, caller.is_focused().unwrap_or(false))
+                .await
+            {
                 return None;
             }
-            let folder = &state.catalog.folders()[id];
+            let folder = &catalog.folders()[id];
             if folder.has_git_marker
                 && let CheckoutOrigin::Verified {
                     checkout,
@@ -715,7 +927,10 @@ async fn save_confirmed(
                 } = lookup_checkout_origin(&folder.path).await
                 && checkout == folder.path
             {
-                if !state.catalog.verify_folder(id, &grants).await {
+                if !catalog
+                    .verify_folder(id, roots, caller.is_focused().unwrap_or(false))
+                    .await
+                {
                     return None;
                 }
                 origins.insert(id.clone(), RepositoryId(origin.as_label().to_owned()));
@@ -743,6 +958,21 @@ async fn save_confirmed(
             (workspace.id.clone(), workspace)
         })
         .collect();
+    let mut state = host.catalog.lock().await;
+    if !state.matches(account)
+        || state.saved_revision != Some(expected)
+        || selection::verify(state.catalog.folders(), &confirmation)
+            .ok()
+            .as_ref()
+            != Some(&approve)
+        || confirmation
+            .selection
+            .reviewed_ids
+            .iter()
+            .any(|id| catalog.saved_folder(id) != state.catalog.saved_folder(id))
+    {
+        return Ok(SaveResult::Conflict);
+    }
     let (choices, authority) = selection::bind(
         &confirmation,
         state.catalog.folders(),
@@ -776,10 +1006,11 @@ async fn save_confirmed(
         .await
         .map_err(|_| "Could not save the folder choices.".to_owned())?;
     drop(admission);
-    drop(state);
     let Some(saved) = saved else {
         return Ok(SaveResult::Conflict);
     };
+    state.saved_revision = Some(saved.revision);
+    drop(state);
     host.changed(app);
     Ok(SaveResult::Saved {
         revision: account.review_revision(saved.revision)?,

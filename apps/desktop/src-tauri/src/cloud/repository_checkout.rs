@@ -84,15 +84,20 @@ pub(super) async fn lookup_checkout_origin(cwd: &Path) -> CheckoutOrigin {
 #[cfg(unix)]
 mod unix {
     use super::*;
+    use crate::cloud::folder_catalog::{
+        FolderAccess,
+        access::{AccessPolicy, EntryKind},
+        unix_paths,
+    };
     use antiburn_local::platform::process::{
         BoundedOutputOptions, BoundedOutputPolicy, bounded_headless_output_with_stdin_and_policy,
     };
     use sha2::{Digest, Sha256};
     use std::{
         ffi::OsStr,
-        fs::{self, Metadata, OpenOptions},
+        fs::Metadata,
         io::{self, Read},
-        os::unix::fs::{MetadataExt, OpenOptionsExt},
+        os::unix::fs::MetadataExt,
         path::Component,
         time::Duration,
     };
@@ -249,10 +254,9 @@ mod unix {
         canonical_directory(cwd, deadline)?;
         for root in cwd.ancestors() {
             check_deadline(deadline)?;
-            match fs::symlink_metadata(root.join(".git")) {
-                Ok(marker) => return verify_checkout(root, marker, deadline).map(Some),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
+            match guarded_kind(&root.join(".git"))? {
+                Some(marker) => return verify_checkout(root, marker, deadline).map(Some),
+                None => {}
             }
         }
         Ok(None)
@@ -260,17 +264,14 @@ mod unix {
 
     fn verify_checkout(
         root: &Path,
-        marker_metadata: Metadata,
+        marker_kind: EntryKind,
         deadline: Instant,
     ) -> io::Result<Checkout> {
         let marker = root.join(".git");
-        let (git_path, common_path) = if marker_metadata.is_dir() {
+        let (git_path, common_path) = if marker_kind == EntryKind::Directory {
             (marker.clone(), marker)
-        } else if marker_metadata.is_file() {
+        } else if marker_kind == EntryKind::File {
             let pointer = read_file(&marker, MAX_POINTER_BYTES, deadline)?;
-            if FileGeneration::from(marker_metadata) != pointer.generation {
-                return Err(invalid_checkout());
-            }
             let git_path = pointer_path(root, &pointer.bytes, b"gitdir: ")?;
             canonical_directory(&git_path, deadline)?;
             let registrations = git_path.parent().ok_or_else(invalid_checkout)?;
@@ -297,11 +298,11 @@ mod unix {
         ];
         verify_head(&git_path, deadline)?;
         check_deadline(deadline)?;
-        if !fs::symlink_metadata(common_path.join("objects"))?.is_dir() {
+        if guarded_kind(&common_path.join("objects"))? != Some(EntryKind::Directory) {
             return Err(invalid_checkout());
         }
         check_deadline(deadline)?;
-        if !fs::symlink_metadata(common_path.join("refs"))?.is_dir() {
+        if guarded_kind(&common_path.join("refs"))? != Some(EntryKind::Directory) {
             return Err(invalid_checkout());
         }
         let config = read_optional_config(&common_path.join("config"), MAX_CONFIG_BYTES, deadline)?;
@@ -379,51 +380,41 @@ mod unix {
             || text.len() > MAX_PATH_BYTES
             || text.chars().any(char::is_control)
             || components.as_os_str() != path.as_os_str()
+            || path.components().count() > MAX_DIRECTORY_DEPTH + 1
         {
             return Err(invalid_checkout());
         }
-        let mut directory = PathBuf::from("/");
         check_deadline(deadline)?;
-        let mut metadata = fs::symlink_metadata(&directory)?;
-        for (index, component) in path.components().skip(1).enumerate() {
-            let Component::Normal(name) = component else {
-                return Err(invalid_checkout());
-            };
-            if index == MAX_DIRECTORY_DEPTH {
-                return Err(invalid_checkout());
-            }
-            check_deadline(deadline)?;
-            directory.push(name);
-            metadata = fs::symlink_metadata(&directory)?;
-            if !metadata.is_dir() {
-                return Err(invalid_checkout());
-            }
-        }
+        no_prompt_access()
+            .lexical_check(path)
+            .map_err(|_| invalid_checkout())?;
+        let directory = unix_paths::open_directory(path)?;
         check_deadline(deadline)?;
-        if fs::canonicalize(path)?.as_os_str() != path.as_os_str() {
+        if unix_paths::opened_path(&directory)?.as_os_str() != path.as_os_str() {
             return Err(invalid_checkout());
         }
+        let metadata = directory.metadata()?;
         Ok((metadata.dev(), metadata.ino()))
     }
 
     /// Use the opened file's generation and length, not a path-only preflight.
     fn read_file(path: &Path, max_bytes: usize, deadline: Instant) -> io::Result<LocalFile> {
         check_deadline(deadline)?;
-        let named = fs::symlink_metadata(path)?;
-        if !named.is_file() || named.len() > max_bytes as u64 {
+        match guarded_kind(path)? {
+            Some(EntryKind::File) => {}
+            None => return Err(io::ErrorKind::NotFound.into()),
+            Some(_) => return Err(invalid_checkout()),
+        }
+        let mut file = unix_paths::open_file(path)?;
+        if unix_paths::opened_path(&file)?.as_os_str() != path.as_os_str() {
             return Err(invalid_checkout());
         }
-        check_deadline(deadline)?;
-        let mut file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)?;
         check_deadline(deadline)?;
         let metadata = file.metadata()?;
-        let generation = FileGeneration::from(named);
-        if !metadata.is_file() || FileGeneration::from(metadata) != generation {
+        if !metadata.is_file() || metadata.len() > max_bytes as u64 {
             return Err(invalid_checkout());
         }
+        let generation = FileGeneration::from(metadata);
         check_deadline(deadline)?;
         let mut bytes = Vec::new();
         (&mut file)
@@ -436,10 +427,23 @@ mod unix {
             return Err(invalid_checkout());
         }
         check_deadline(deadline)?;
-        if FileGeneration::from(fs::symlink_metadata(path)?) != generation {
+        if FileGeneration::from(unix_paths::open_file(path)?.metadata()?) != generation {
             return Err(invalid_checkout());
         }
         Ok(LocalFile { generation, bytes })
+    }
+
+    fn no_prompt_access() -> AccessPolicy {
+        AccessPolicy::new(antiburn_local::paths::home_dir(), Default::default())
+    }
+
+    fn guarded_kind(path: &Path) -> io::Result<Option<EntryKind>> {
+        no_prompt_access()
+            .kind(path)
+            .map_err(|access| match access {
+                FolderAccess::Missing => io::ErrorKind::NotFound.into(),
+                _ => invalid_checkout(),
+            })
     }
 
     fn check_deadline(deadline: Instant) -> io::Result<()> {

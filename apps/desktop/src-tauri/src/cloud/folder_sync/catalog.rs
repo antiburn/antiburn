@@ -1,25 +1,132 @@
 //! Keep native folder locators separate from renderer labels.
 
 use super::super::folder_catalog::{
-    CatalogStatus, Folder, FolderAccess, FolderCatalog, FolderId, FolderRoots, WorktreeCount,
-    inspect_selected_folder,
+    CatalogStatus, Folder, FolderAccess, FolderId, FolderPage, FolderPick, FolderRoots,
+    MAX_AUTOMATIC_ROWS, WorktreeCount, inspect_folder_review, inspect_saved_folder,
+    linked_worktree_count,
 };
 use crate::store::{Store, folder_session_evidence::FolderSessionCounts};
 use antiburn_local::discovery::session_history::local_absolute_path;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 use tauri::{AppHandle, Manager};
 
 const MAX_ROWS: usize = 512;
+const MAX_RETIRED_ROWS: usize = 384;
 
 type Rows = BTreeMap<String, Folder>;
 
+#[cfg(test)]
+#[path = "tests/catalog_tests.rs"]
+mod tests;
+
+/// Collect the device-local crawl separately from account-bound choices.
+/// Failed or limited rechecks do not prove that an unseen row is gone.
+pub(super) struct Suggestions {
+    pub(super) status: CatalogStatus,
+    revision: u64,
+    order: Vec<String>,
+    parents: Vec<String>,
+    rows: Rows,
+    seen: BTreeSet<String>,
+    seen_parents: BTreeSet<String>,
+    pending: Vec<Folder>,
+    pending_parents: Vec<String>,
+}
+
+impl Default for Suggestions {
+    fn default() -> Self {
+        Self {
+            status: CatalogStatus::More,
+            revision: 0,
+            order: Vec::new(),
+            parents: Vec::new(),
+            rows: Rows::new(),
+            seen: BTreeSet::new(),
+            seen_parents: BTreeSet::new(),
+            pending: Vec::new(),
+            pending_parents: Vec::new(),
+        }
+    }
+}
+
+impl Suggestions {
+    /// Merge a page in first-seen order. A new identity replaces an old
+    /// automatic row at the same path and requires its own review.
+    pub(super) fn merge(&mut self, page: FolderPage) -> bool {
+        let mut changed = self.status != page.status;
+        self.status = page.status;
+        for folder in page.folders {
+            let id = folder.id.as_str().to_owned();
+            self.seen.insert(id.clone());
+            if self.rows.get(&id) == Some(&folder) {
+                continue;
+            }
+            if !self.rows.contains_key(&id) {
+                if let Some(old) = self.rows.values().find(|row| row.path == folder.path) {
+                    let old = old.id.as_str().to_owned();
+                    self.rows.remove(&old);
+                    self.order.retain(|id| id != &old);
+                    self.parents.retain(|id| id != &old);
+                }
+                if self.rows.len() >= MAX_AUTOMATIC_ROWS {
+                    self.pending.push(folder);
+                    continue;
+                }
+                self.order.push(id.clone());
+            }
+            self.rows.insert(id, folder);
+            changed = true;
+        }
+        for id in page.suggestion_ids {
+            let id = id.as_str().to_owned();
+            self.seen_parents.insert(id.clone());
+            if self.rows.contains_key(&id) && !self.parents.contains(&id) {
+                self.parents.push(id);
+                changed = true;
+            } else if !self.rows.contains_key(&id) {
+                self.pending_parents.push(id);
+            }
+        }
+        if self.status == CatalogStatus::Complete {
+            let previous = (self.rows.len(), self.parents.len());
+            self.rows.retain(|id, _| self.seen.contains(id));
+            self.order.retain(|id| self.rows.contains_key(id));
+            self.parents.retain(|id| self.seen_parents.contains(id));
+            changed |= previous != (self.rows.len(), self.parents.len());
+            for folder in self.pending.drain(..) {
+                let id = folder.id.as_str().to_owned();
+                if !self.rows.contains_key(&id) {
+                    self.order.push(id.clone());
+                }
+                self.rows.insert(id, folder);
+                changed = true;
+            }
+            for id in self.pending_parents.drain(..) {
+                if self.rows.contains_key(&id) {
+                    self.parents.push(id);
+                }
+            }
+        }
+        if self.status != CatalogStatus::More {
+            self.seen.clear();
+            self.seen_parents.clear();
+            self.pending.clear();
+            self.pending_parents.clear();
+        }
+        if changed {
+            self.revision += 1;
+        }
+        changed
+    }
+}
+
 /// Keep the editor ID and directory identity separate. Access recovery can
 /// change the latter from unknown to verified without dropping a draft row.
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub(super) struct SavedFolder {
     pub(super) path: PathBuf,
     pub(super) directory_id: Option<String>,
@@ -55,13 +162,15 @@ enum Count {
 
 /// One device-local crawl per editor host. A snapshot merges pages by ID.
 /// Confirmed folder paths are saved separately with the policy.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Catalog {
-    walk: Option<FolderCatalog>,
-    finished: Option<CatalogStatus>,
     rows: Rows,
-    picked: BTreeSet<PathBuf>,
-    retired: BTreeSet<String>,
+    order: Vec<String>,
+    suggestions: Vec<String>,
+    suggestions_revision: Option<u64>,
+    automatic: BTreeSet<String>,
+    picked: BTreeSet<String>,
+    saved: BTreeSet<String>,
     directory_ids: BTreeMap<String, FolderId>,
     count_paths: Vec<PathBuf>,
     counts: Option<FolderSessionCounts>,
@@ -74,23 +183,30 @@ impl Catalog {
     }
 
     pub(super) fn suggestion_ids(&self) -> Vec<String> {
-        self.rows
-            .keys()
-            .filter(|id| !self.retired.contains(*id))
-            .cloned()
-            .collect()
+        self.suggestions.clone()
     }
 
     /// Keep saved choices visible even when the current crawl cannot open them.
-    pub(super) fn restore(&mut self, saved: &BTreeMap<String, SavedFolder>) {
+    pub(super) fn restore(&mut self, saved: &BTreeMap<String, SavedFolder>, roots: &FolderRoots) {
+        let ids = saved.keys().cloned().collect();
+        if self.saved == ids {
+            return;
+        }
+        self.saved = ids;
         for (id, saved) in saved {
-            self.rows.entry(id.clone()).or_insert_with(|| Folder {
-                id: FolderId::from_saved(id),
-                path: saved.path.clone(),
-                parent_id: None,
-                access: FolderAccess::Unavailable,
-                has_git_marker: false,
-            });
+            if !self.rows.contains_key(id) {
+                self.order.push(id.clone());
+                self.rows.insert(
+                    id.clone(),
+                    Folder {
+                        id: FolderId::from_saved(id),
+                        path: saved.path.clone(),
+                        parent_id: None,
+                        access: roots.saved_access(&saved.path),
+                        has_git_marker: false,
+                    },
+                );
+            }
             if let Some(directory_id) = &saved.directory_id {
                 self.directory_ids
                     .entry(id.clone())
@@ -100,6 +216,37 @@ impl Catalog {
         self.refresh_parents();
     }
 
+    /// Return saved rows whose current directory still needs a no-prompt check.
+    pub(super) fn saved_checks(&self) -> Vec<(String, PathBuf)> {
+        self.saved
+            .iter()
+            .filter_map(|id| {
+                let row = &self.rows[id];
+                (!self.picked.contains(id) && row.access != FolderAccess::Ready)
+                    .then(|| (id.clone(), row.path.clone()))
+            })
+            .collect()
+    }
+
+    pub(super) fn refresh_saved_access(&mut self, id: &str, checked: Folder) -> bool {
+        if !self.saved.contains(id) || self.picked.contains(id) {
+            return false;
+        }
+        let previous = self.rows[id].access.clone();
+        if self.directory_ids.get(id).is_none() && checked.access == FolderAccess::Ready {
+            // Legacy choices need explicit review before adopting an identity.
+            self.rows.get_mut(id).expect("saved row exists").access = FolderAccess::Missing;
+        } else if self.recover_access(id, checked).is_err() {
+            return false;
+        }
+        self.rows[id].access != previous
+    }
+
+    pub(super) fn copy_display_counts(&mut self, checked: Catalog) {
+        self.counts = checked.counts;
+        self.worktrees = checked.worktrees;
+    }
+
     pub(super) fn saved_folder(&self, id: &str) -> SavedFolder {
         SavedFolder {
             path: self.rows[id].path.clone(),
@@ -107,82 +254,81 @@ impl Catalog {
         }
     }
 
-    pub(super) async fn verify_folder(&mut self, id: &str, grants: &HashSet<String>) -> bool {
+    pub(super) async fn verify_folder(
+        &self,
+        id: &str,
+        roots: &FolderRoots,
+        foreground: bool,
+    ) -> bool {
         let Some(expected) = self.directory_ids.get(id) else {
             return false;
         };
-        let folder = inspect_selected_folder(&self.rows[id].path, grants).await;
+        let path = &self.rows[id].path;
+        let folder = if foreground && self.picked.contains(id) {
+            inspect_folder_review(path, roots).await
+        } else {
+            inspect_saved_folder(path, roots).await
+        };
         folder.access == FolderAccess::Ready && &folder.id == expected
     }
 
-    /// Advance at most one bounded page. Cached local paths only seed the
-    /// filesystem crawl. They do not grant source or upload access.
-    pub(super) async fn next(
-        &mut self,
-        app: &AppHandle,
-        saved: impl IntoIterator<Item = PathBuf>,
-        refresh: bool,
-    ) -> Result<CatalogStatus, String> {
-        if refresh {
-            self.walk = None;
-            self.finished = None;
-            self.worktrees.clear();
+    /// Keep old automatic rows available to current drafts while removing
+    /// them from the suggestions list after a completed recheck.
+    pub(super) fn merge_suggestions(&mut self, suggestions: &Suggestions) {
+        if self.suggestions_revision == Some(suggestions.revision) {
+            return;
         }
-        if let Some(status) = self.finished {
-            return Ok(status);
-        }
-        if self.walk.is_none() {
-            let store = app.state::<Store>().inner().clone();
-            let (grants, recorded) = tokio::task::spawn_blocking(move || {
-                let grants = store.repository_policy_snapshot()?.granted_dirs;
-                let recorded = store.cloud_recent_worktree_cwds()?;
-                Ok::<_, anyhow::Error>((grants, recorded))
-            })
-            .await
-            .map_err(|_| "Could not read local folder access.")?
-            .map_err(|_| "Could not read local folder access.")?;
-            let roots = FolderRoots::from_desktop(app, &grants)
-                .await
-                .map_err(|_| "Could not find work folders.")?;
-            let seeds: BTreeSet<_> = saved
-                .into_iter()
-                .chain(self.picked.iter().cloned())
-                .collect();
-            self.walk = Some(FolderCatalog::new(
-                roots,
-                seeds,
-                recorded.into_iter().map(PathBuf::from),
-                grants,
-            ));
-        }
-        let page = self
-            .walk
-            .as_mut()
-            .expect("a catalog was opened")
-            .next_page()
-            .await
-            .map_err(|_| "Could not check work folders.")?;
-        for id in page.removed_ids {
-            if let Some(row) = self.rows.get_mut(id.as_str())
-                && !self.directory_ids.contains_key(id.as_str())
+        self.suggestions_revision = Some(suggestions.revision);
+        for id in &self.automatic {
+            if !suggestions.rows.contains_key(id)
+                && !self.picked.contains(id)
+                && !self.saved.contains(id)
+                && let Some(row) = self.rows.get_mut(id)
             {
-                self.retired.insert(id.as_str().into());
                 row.access = FolderAccess::Unavailable;
             }
         }
-        for folder in page.folders {
-            self.insert(folder)?;
+        self.automatic = suggestions.rows.keys().cloned().collect();
+        for id in &suggestions.order {
+            let folder = &suggestions.rows[id];
+            if !self.picked.contains(id) {
+                self.insert(folder.clone());
+            }
+        }
+        self.suggestions.clone_from(&suggestions.parents);
+        let mut retired = self.order.iter().rev().filter(|id| {
+            !self.automatic.contains(*id) && !self.picked.contains(*id) && !self.saved.contains(*id)
+        });
+        let expired: Vec<_> = retired.by_ref().skip(MAX_RETIRED_ROWS).cloned().collect();
+        if !expired.is_empty() {
+            for id in expired {
+                self.rows.remove(&id);
+                self.directory_ids.remove(&id);
+            }
+            self.order.retain(|id| self.rows.contains_key(id));
         }
         self.refresh_parents();
-        self.finished = (page.status != CatalogStatus::More).then_some(page.status);
-        Ok(page.status)
     }
 
-    pub(super) fn remember_pick(&mut self, folder: Folder) -> Result<String, String> {
-        let id = self.insert(folder.clone())?;
-        self.picked.insert(folder.path);
+    pub(super) fn remember_pick(&mut self, pick: FolderPick) -> Result<String, String> {
+        if self.picked.len() >= MAX_ROWS {
+            return Err("The added folder list reached its limit.".into());
+        }
+        let id = self.insert(pick.folder);
+        self.picked.insert(id.clone());
+        self.add_children(pick.children);
         self.refresh_parents();
         Ok(id)
+    }
+
+    fn add_children(&mut self, children: Vec<Folder>) {
+        for child in children {
+            if self.picked.len() == MAX_ROWS {
+                break;
+            }
+            let id = self.insert(child);
+            self.picked.insert(id);
+        }
     }
 
     /// Upgrade the same editor row only if the opened directory agrees with
@@ -198,22 +344,29 @@ impl Catalog {
             .get(id)
             .is_some_and(|expected| expected != &checked.id)
         {
-            old.access = FolderAccess::Unavailable;
-            return Err("The folder changed. Choose it again.".into());
+            old.access = FolderAccess::Missing;
+            return Ok(());
         }
         self.directory_ids.insert(id.into(), checked.id.clone());
         let mut checked = checked;
         checked.id = old.id.clone();
         checked.parent_id = old.parent_id.clone();
         self.rows.insert(id.into(), checked);
-        self.retired.remove(id);
-        self.walk = None;
-        self.finished = None;
         self.refresh_parents();
         Ok(())
     }
 
-    fn insert(&mut self, mut folder: Folder) -> Result<String, String> {
+    pub(super) fn recover_pick(&mut self, id: &str, pick: FolderPick) -> Result<(), String> {
+        self.recover_access(id, pick.folder)?;
+        if self.rows[id].access == FolderAccess::Ready {
+            self.picked.insert(id.to_owned());
+            self.add_children(pick.children);
+            self.refresh_parents();
+        }
+        Ok(())
+    }
+
+    fn insert(&mut self, mut folder: Folder) -> String {
         let verified = folder.access == FolderAccess::Ready;
         let existing = self.rows.iter().find(|(id, row)| {
             row.path == folder.path
@@ -224,49 +377,49 @@ impl Catalog {
         });
         let editor_id = existing.map_or_else(|| folder.id.clone(), |(_, row)| row.id.clone());
         let id = editor_id.as_str().to_owned();
-        if self.rows.len() == MAX_ROWS && !self.rows.contains_key(&id) {
-            return Err("The work folder list reached its limit.".into());
-        }
-        if matches!(folder.access, FolderAccess::RequiresGrant(_))
-            && self
-                .rows
-                .get(&id)
-                .is_some_and(|row| row.access == FolderAccess::Ready)
-        {
-            // A background probe defers protected paths even after access.
-            return Ok(id);
-        }
         if verified {
             self.directory_ids.insert(id.clone(), folder.id);
             for (key, row) in &mut self.rows {
                 if key != &id && row.path == folder.path {
-                    row.access = FolderAccess::Unavailable;
-                    self.retired.insert(key.clone());
+                    row.access = FolderAccess::Missing;
                 }
             }
         }
-        self.retired.remove(&id);
+        if !self.rows.contains_key(&id) {
+            self.order.push(id.clone());
+        }
         folder.id = editor_id;
         self.rows.insert(id.clone(), folder);
-        Ok(id)
+        id
     }
 
     fn refresh_parents(&mut self) {
+        let candidates: BTreeMap<_, _> = self
+            .rows
+            .values()
+            .filter(|row| row.access == FolderAccess::Ready)
+            .map(|row| {
+                let id = row.id.as_str();
+                (
+                    row.path.as_path(),
+                    (&row.id, self.picked.contains(id) || self.saved.contains(id)),
+                )
+            })
+            .collect();
         let parents: BTreeMap<_, _> = self
             .rows
             .iter()
             .map(|(id, folder)| {
-                let parent = self
-                    .rows
-                    .values()
-                    .filter(|row| row.path != folder.path && folder.path.starts_with(&row.path))
-                    .max_by_key(|row| {
-                        (
-                            row.path.components().count(),
-                            row.access == FolderAccess::Ready,
-                        )
-                    })
-                    .map(|row| row.id.clone());
+                let parent =
+                    folder
+                        .path
+                        .ancestors()
+                        .skip(1)
+                        .enumerate()
+                        .find_map(|(depth, path)| {
+                            let (parent, explicit) = candidates.get(path)?;
+                            (depth == 0 || *explicit).then(|| (*parent).clone())
+                        });
                 (id.clone(), parent)
             })
             .collect();
@@ -313,16 +466,16 @@ impl Catalog {
             _ => self.counts = None,
         }
         let worktree_check = inspected
-            .and_then(|id| self.walk.as_ref().zip(self.rows.get(id)))
-            .filter(|(_, folder)| folder.has_git_marker)
-            .map(|(walk, folder)| {
+            .and_then(|id| self.rows.get(id))
+            .filter(|folder| folder.has_git_marker)
+            .map(|folder| {
                 let mut inspected = folder.clone();
                 if let Some(id) = self.directory_ids.get(folder.id.as_str()) {
                     inspected.id = id.clone();
                 }
                 (
                     folder.id.as_str().to_owned(),
-                    walk.linked_worktree_count(&inspected),
+                    linked_worktree_count(&inspected),
                 )
             });
         if let Some((id, check)) = worktree_check {
@@ -332,8 +485,9 @@ impl Catalog {
                 self.worktrees.remove(&id);
             }
         }
-        self.rows
-            .values()
+        self.order
+            .iter()
+            .filter_map(|id| self.rows.get(id))
             .map(|folder| {
                 let id = folder.id.as_str();
                 let access = folder.access == FolderAccess::Ready;
@@ -363,7 +517,14 @@ impl Catalog {
                     } else {
                         "folder"
                     },
-                    access: if access { "ready" } else { "requires-access" },
+                    access: match folder.access {
+                        FolderAccess::Ready => "ready",
+                        FolderAccess::RequiresGrant(_) => "requires-access",
+                        FolderAccess::Denied => "denied",
+                        FolderAccess::Missing => "missing",
+                        FolderAccess::Unsupported => "unsupported",
+                        FolderAccess::Unavailable => "unavailable",
+                    },
                     counts: Counts {
                         worktrees: self.worktrees.get(id).copied(),
                     },

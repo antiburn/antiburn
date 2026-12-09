@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -7,109 +7,101 @@ use std::{
 use super::{
     CatalogStatus, Folder, FolderAccess, FolderId, FolderPage, FolderRoots,
     access::{AccessPolicy, DirectoryEntries, EntryKind, bounded_path},
+    worktrees::is_checkout,
 };
 
 const MAX_SEEDS: usize = 512;
-const MAX_FOLDERS: usize = 1024;
+use super::MAX_AUTOMATIC_ROWS;
 const MAX_VISITS: usize = 16_384;
-// Depth-first traversal retains at most this many iterators between visits.
-const MAX_DEPTH: usize = 4;
+const MAX_HINT_ANCESTORS: usize = 16;
+const GHQ_DEPTH: usize = 3;
+pub(super) const MAX_REVIEW_CHILDREN: usize = 64;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SeedKind {
-    Selected,
-    Recorded,
-    Container,
-    Ghq,
-}
-
-struct Seed {
-    path: PathBuf,
-    kind: SeedKind,
+enum Seed {
+    Container(PathBuf),
+    Ghq(PathBuf),
+    Recorded(PathBuf, usize),
 }
 
 struct Directory {
+    folder: Folder,
     entries: DirectoryEntries,
-    remaining_depth: usize,
-    suggest_children: bool,
+    depth: usize,
 }
 
-/// Own open directory iterators across turns. Do not collect or sort a
-/// directory's entries to make a continuation.
+/// Own one bounded walk. Retain open directory iterators only along the
+/// ghq host and owner layout. Ordinary candidates get one directory level.
+#[derive(Default)]
 pub(super) struct Walk {
     seeds: VecDeque<Seed>,
-    roots: VecDeque<(Folder, bool)>,
     directories: Vec<Directory>,
-    visited: BTreeMap<PathBuf, usize>,
-    folders: BTreeMap<PathBuf, Folder>,
-    removed_ids: BTreeSet<FolderId>,
+    visited: HashMap<PathBuf, usize>,
+    recorded: HashSet<PathBuf>,
+    folders: HashMap<PathBuf, FolderId>,
+    parents: HashMap<FolderId, usize>,
+    parent_links: HashSet<FolderId>,
     visits: usize,
     limited: bool,
     gaps: bool,
 }
 
 impl Walk {
-    pub(super) fn new(
-        roots: FolderRoots,
-        selected: impl IntoIterator<Item = PathBuf>,
-        recorded: impl IntoIterator<Item = PathBuf>,
-    ) -> Self {
-        let hints = roots
-            .documents
-            .map(|documents| documents.join("GitHub"))
-            .into_iter()
-            .chain(roots.home.as_ref().into_iter().flat_map(|home| {
-                ["source/repos", "dev", "code"]
-                    .into_iter()
-                    .filter(|name| cfg!(windows) || *name != "source/repos")
-                    .map(|name| home.join(name))
-            }));
-        let mut seeds = selected
-            .into_iter()
-            .map(|path| (path, SeedKind::Selected))
-            .chain(hints.map(|path| (path, SeedKind::Container)))
-            .chain(
-                roots
-                    .ghq_roots
-                    .into_iter()
-                    .map(|path| (path, SeedKind::Ghq)),
-            )
-            .chain(recorded.into_iter().map(|path| (path, SeedKind::Recorded)));
-        let mut walk = Self::empty();
+    pub(super) fn new(roots: FolderRoots, recorded: impl IntoIterator<Item = PathBuf>) -> Self {
+        let mut walk = Self::default();
         walk.gaps = roots.ghq_incomplete;
-        for (path, kind) in seeds.by_ref().take(MAX_SEEDS) {
-            if bounded_path(&path) {
-                walk.seeds.push_back(Seed { path, kind });
-            } else if kind == SeedKind::Selected {
-                walk.gaps = true;
+        if let Some(home) = roots.home.as_ref() {
+            for name in ["dev", "code", "IdeaProjects"] {
+                walk.seeds.push_back(Seed::Container(home.join(name)));
+            }
+            if cfg!(target_os = "macos") {
+                walk.seeds
+                    .push_back(Seed::Container(home.join("Developer")));
+            }
+            if cfg!(windows) {
+                walk.seeds
+                    .push_back(Seed::Container(home.join("source").join("repos")));
             }
         }
-        walk.limited = seeds.next().is_some();
+        if cfg!(windows)
+            && let Some(documents) = roots.documents
+        {
+            walk.seeds
+                .push_back(Seed::Container(documents.join("GitHub")));
+        }
+        if let Some(projects) = roots.projects {
+            walk.seeds.push_back(Seed::Container(projects));
+        }
+        for path in roots.ghq_roots.into_iter().take(MAX_SEEDS) {
+            walk.seeds.push_back(Seed::Ghq(path));
+        }
+        walk.add_recorded(recorded);
         walk
     }
 
+    pub(super) fn add_recorded(&mut self, recorded: impl IntoIterator<Item = PathBuf>) {
+        for path in recorded {
+            if !bounded_path(&path) || self.recorded.contains(&path) {
+                continue;
+            }
+            if self.recorded.len() == MAX_SEEDS {
+                self.limited = true;
+                break;
+            }
+            self.recorded.insert(path.clone());
+            self.seeds
+                .push_back(Seed::Recorded(path, MAX_HINT_ANCESTORS));
+        }
+    }
+
     pub(super) fn failed() -> Self {
-        let mut walk = Self::empty();
-        walk.gaps = true;
-        walk
+        Self {
+            gaps: true,
+            ..Self::default()
+        }
     }
 
     pub(super) fn visits(&self) -> usize {
         self.visits
-    }
-
-    fn empty() -> Self {
-        Self {
-            seeds: VecDeque::new(),
-            roots: VecDeque::new(),
-            directories: Vec::new(),
-            visited: BTreeMap::new(),
-            folders: BTreeMap::new(),
-            removed_ids: BTreeSet::new(),
-            visits: 0,
-            limited: false,
-            gaps: false,
-        }
     }
 
     pub(super) fn advance(
@@ -119,22 +111,25 @@ impl Walk {
         page_time: Duration,
     ) -> FolderPage {
         let deadline = Instant::now() + page_time;
-        let mut changed = BTreeSet::new();
+        let mut page = FolderPage {
+            folders: Vec::new(),
+            suggestion_ids: Vec::new(),
+            status: CatalogStatus::More,
+        };
         for _ in 0..page_visits {
             if !self.has_work() || Instant::now() >= deadline {
                 break;
             }
-            if self.visits == MAX_VISITS || self.folders.len() == MAX_FOLDERS {
+            if self.visits == MAX_VISITS || self.folders.len() == MAX_AUTOMATIC_ROWS {
                 self.limited = true;
                 self.seeds.clear();
-                self.roots.clear();
                 self.directories.clear();
                 break;
             }
             self.visits += 1;
-            self.visit(policy, &mut changed);
+            self.visit(policy, &mut page, deadline);
         }
-        let status = if self.has_work() {
+        page.status = if self.has_work() {
             CatalogStatus::More
         } else if self.limited {
             CatalogStatus::Limited
@@ -143,153 +138,190 @@ impl Walk {
         } else {
             CatalogStatus::Complete
         };
-        FolderPage {
-            folders: self.parent_updates(changed),
-            removed_ids: std::mem::take(&mut self.removed_ids).into_iter().collect(),
-            status,
-        }
+        page
     }
 
     fn has_work(&self) -> bool {
-        !self.seeds.is_empty() || !self.roots.is_empty() || !self.directories.is_empty()
+        !self.seeds.is_empty() || !self.directories.is_empty()
     }
 
-    fn visit(&mut self, policy: &AccessPolicy, changed: &mut BTreeSet<PathBuf>) {
-        if let Some(seed) = self.seeds.pop_front() {
-            self.visit_seed(policy, seed, changed);
-        } else if let Some(directory) = self.directories.last_mut() {
-            let remaining_depth = directory.remaining_depth - 1;
-            let suggest = directory.suggest_children;
-            let Some(entry) = directory.entries.next() else {
+    fn visit(&mut self, policy: &AccessPolicy, page: &mut FolderPage, deadline: Instant) {
+        if let Some(dir) = self.directories.last_mut() {
+            let Some(entry) = dir.entries.next() else {
                 self.directories.pop();
                 return;
             };
-            match entry {
-                Ok((candidate, EntryKind::Directory)) => {
-                    if skip_child(&candidate, policy.home.as_deref()) {
-                        return;
-                    }
-                    match policy.inspect_directory(&candidate) {
-                        Ok((folder, entries)) => {
-                            let path = folder.path.clone();
-                            if suggest || folder.has_git_marker {
-                                self.add(folder, changed);
-                            }
-                            self.descend(path, entries, remaining_depth, false);
-                        }
-                        Err(FolderAccess::Missing) => {}
-                        Err(access) => {
-                            self.gaps = true;
-                            if suggest {
-                                self.add(Folder::blocked(candidate, access), changed);
-                            }
-                        }
-                    }
-                }
-                Err(_) => self.gaps = true,
-                Ok(_) => {}
-            }
-        } else if let Some((root, suggest_children)) = self.roots.pop_front() {
-            match policy.inspect_directory(&root.path) {
-                Ok((folder, entries)) if root.id == folder.id => {
-                    self.descend(folder.path, entries, MAX_DEPTH, suggest_children);
-                }
-                result => {
-                    self.gaps = true;
-                    if self.folders.contains_key(&root.path) {
-                        let access = result.err().unwrap_or(FolderAccess::Unavailable);
-                        self.add(Folder::blocked(root.path, access), changed);
-                    }
-                }
-            }
-        }
-    }
-
-    fn visit_seed(&mut self, policy: &AccessPolicy, seed: Seed, changed: &mut BTreeSet<PathBuf>) {
-        match policy.inspect_folder(&seed.path) {
-            Ok(folder) => {
-                if seed.kind != SeedKind::Ghq || folder.has_git_marker {
-                    self.add(folder.clone(), changed);
-                }
-                self.roots
-                    .push_back((folder, seed.kind == SeedKind::Container));
-            }
-            Err(FolderAccess::Missing) if seed.kind != SeedKind::Selected => {}
-            Err(access) => {
+            let parent = dir.folder.clone();
+            let depth = dir.depth;
+            let Ok((path, kind)) = entry else {
                 self.gaps = true;
-                if seed.kind != SeedKind::Ghq {
-                    self.add(Folder::blocked(seed.path, access), changed);
-                }
-            }
-        }
-    }
-
-    fn descend(
-        &mut self,
-        path: PathBuf,
-        entries: DirectoryEntries,
-        remaining_depth: usize,
-        suggest_children: bool,
-    ) {
-        if remaining_depth == 0 {
-            return;
-        }
-        let visited = self.visited.entry(path.clone()).or_default();
-        if *visited > remaining_depth || (*visited == remaining_depth && !suggest_children) {
-            return;
-        }
-        *visited = remaining_depth;
-        self.directories.push(Directory {
-            entries,
-            remaining_depth,
-            suggest_children,
-        });
-    }
-
-    fn add(&mut self, mut folder: Folder, changed: &mut BTreeSet<PathBuf>) {
-        if let Some(previous) = self.folders.get(&folder.path) {
-            folder.parent_id = previous.parent_id.clone();
-            if *previous == folder {
+                return;
+            };
+            if skip_child(&path, policy.home.as_deref()) {
                 return;
             }
-            if previous.id != folder.id {
-                self.removed_ids.insert(previous.id.clone());
+            match kind.verified(policy, &path) {
+                Ok(EntryKind::Directory) => {}
+                Err(FolderAccess::Denied | FolderAccess::Unavailable) => {
+                    self.gaps = true;
+                    return;
+                }
+                _ => return,
+            }
+            let Some((child, entries)) = self.inspect(policy, &path, false) else {
+                return;
+            };
+            if is_checkout(policy, &child) && Instant::now() < deadline {
+                self.publish(policy, parent, child.clone(), page, deadline);
+            }
+            if depth > 1 {
+                self.descend(child, entries, depth - 1);
+            }
+        } else if let Some(seed) = self.seeds.pop_front() {
+            let (path, depth, protected_is_gap) = match seed {
+                Seed::Container(path) => (path, 1, false),
+                Seed::Ghq(path) => (path, GHQ_DEPTH, true),
+                Seed::Recorded(path, remaining) => {
+                    self.visit_recorded(policy, &path, remaining, page, deadline);
+                    return;
+                }
+            };
+            if is_candidate(&path, policy.home.as_deref())
+                && let Some((folder, entries)) = self.inspect(policy, &path, protected_is_gap)
+            {
+                self.descend(folder, entries, depth);
             }
         }
-        changed.insert(folder.path.clone());
-        self.folders.insert(folder.path.clone(), folder);
     }
 
-    /// Component order puts each parent before its descendants. Report a
-    /// changed child if a later page adds its nearest known parent.
-    fn parent_updates(&mut self, changed: BTreeSet<PathBuf>) -> Vec<Folder> {
-        let mut ancestors: Vec<(&Path, &FolderId)> = Vec::new();
-        let mut updates = Vec::new();
-        for row in self.folders.values_mut() {
-            while ancestors
-                .last()
-                .is_some_and(|(path, _)| !row.path.starts_with(path))
+    fn visit_recorded(
+        &mut self,
+        policy: &AccessPolicy,
+        path: &Path,
+        remaining: usize,
+        page: &mut FolderPage,
+        deadline: Instant,
+    ) {
+        if !is_candidate(path, policy.home.as_deref()) {
+            return;
+        }
+        let Some((folder, _)) = self.inspect(policy, path, false) else {
+            return;
+        };
+        let Some(parent) = folder.path.parent() else {
+            return;
+        };
+        if folder.has_git_marker {
+            if is_candidate(parent, policy.home.as_deref())
+                && is_checkout(policy, &folder)
+                && let Some((parent, entries)) = self.inspect(policy, parent, false)
+                && Instant::now() < deadline
             {
-                ancestors.pop();
+                self.publish(policy, parent.clone(), folder, page, deadline);
+                self.descend(parent, entries, 1);
             }
-            let parent = if row.access == FolderAccess::Ready {
-                ancestors.last().map(|(_, id)| (*id).clone())
-            } else {
+        } else if remaining > 1 {
+            self.seeds
+                .push_front(Seed::Recorded(parent.to_owned(), remaining - 1));
+        }
+    }
+
+    fn inspect(
+        &mut self,
+        policy: &AccessPolicy,
+        path: &Path,
+        protected_is_gap: bool,
+    ) -> Option<(Folder, DirectoryEntries)> {
+        match policy.inspect_directory(path) {
+            Ok(result) => Some(result),
+            Err(access) => {
+                self.gaps |= matches!(access, FolderAccess::Denied | FolderAccess::Unavailable)
+                    || (protected_is_gap && matches!(access, FolderAccess::RequiresGrant(_)));
                 None
-            };
-            if row.parent_id != parent || changed.contains(&row.path) {
-                row.parent_id = parent;
-                updates.push(row.clone());
-            }
-            if row.access == FolderAccess::Ready {
-                ancestors.push((&row.path, &row.id));
             }
         }
-        updates
+    }
+
+    fn descend(&mut self, folder: Folder, entries: DirectoryEntries, depth: usize) {
+        let checked = self.visited.entry(folder.path.clone()).or_default();
+        if *checked < depth {
+            *checked = depth;
+            self.directories.push(Directory {
+                folder,
+                entries,
+                depth,
+            });
+        }
+    }
+
+    fn publish(
+        &mut self,
+        policy: &AccessPolicy,
+        parent: Folder,
+        mut child: Folder,
+        page: &mut FolderPage,
+        deadline: Instant,
+    ) {
+        if !is_candidate(&parent.path, policy.home.as_deref())
+            || !policy
+                .inspect_folder(&parent.path)
+                .is_ok_and(|checked| checked.id == parent.id)
+        {
+            self.gaps = true;
+            return;
+        }
+        if Instant::now() >= deadline {
+            self.gaps = true;
+            return;
+        }
+        let new_parent = !self.folders.contains_key(&parent.path);
+        let new_child = !self.folders.contains_key(&child.path);
+        let new_link = !self.parent_links.contains(&child.id);
+        if self.folders.len() + usize::from(new_parent) + usize::from(new_child)
+            > MAX_AUTOMATIC_ROWS
+            || (new_link && self.parents.get(&parent.id) == Some(&MAX_REVIEW_CHILDREN))
+        {
+            self.limited = true;
+            return;
+        }
+        if [&parent, &child].iter().any(|folder| {
+            self.folders
+                .get(&folder.path)
+                .is_some_and(|id| id != &folder.id)
+        }) {
+            self.gaps = true;
+            return;
+        }
+        if !self.parents.contains_key(&parent.id) {
+            self.parents.insert(parent.id.clone(), 0);
+            page.suggestion_ids.push(parent.id.clone());
+        }
+        if new_parent {
+            self.folders.insert(parent.path.clone(), parent.id.clone());
+            page.folders.push(parent.clone());
+        }
+        child.parent_id = Some(parent.id.clone());
+        if new_link {
+            *self.parents.get_mut(&parent.id).expect("parent was added") += 1;
+            self.parent_links.insert(child.id.clone());
+            self.folders.insert(child.path.clone(), child.id.clone());
+            // An existing suggestion can later gain its own parent.
+            page.folders.push(child);
+        }
     }
 }
 
-fn skip_child(path: &Path, home: Option<&Path>) -> bool {
+fn is_candidate(path: &Path, home: Option<&Path>) -> bool {
+    path.file_name().is_some()
+        && Some(path) != home
+        && !path
+            .ancestors()
+            .take_while(|path| Some(*path) != home)
+            .filter(|path| path.file_name().is_some())
+            .any(|path| skip_child(path, home))
+}
+
+pub(super) fn skip_child(path: &Path, home: Option<&Path>) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return true;
     };

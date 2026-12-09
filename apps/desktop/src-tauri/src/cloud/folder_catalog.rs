@@ -1,10 +1,10 @@
 //! Find local work folders without consulting the session index or changing consent.
 
-mod access;
+pub(super) mod access;
 mod roots;
 mod route;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-mod unix_paths;
+pub(super) mod unix_paths;
 mod walk;
 mod worktrees;
 
@@ -34,8 +34,10 @@ use walk::Walk;
 const PAGE_VISITS: usize = 128;
 const PAGE_TIME: Duration = Duration::from_millis(100);
 const INSPECT_TIME: Duration = Duration::from_secs(2);
+const PICK_TIME: Duration = Duration::from_secs(120);
 const STALL_TIME: Duration = Duration::from_secs(2);
 static FILESYSTEM_SLOTS: Semaphore = Semaphore::const_new(2);
+pub(super) const MAX_AUTOMATIC_ROWS: usize = 384;
 
 /// A device-local folder ID. A ready ID binds the canonical path and opened
 /// directory. A blocked ID identifies a display row and grants no authority.
@@ -113,17 +115,21 @@ impl Folder {
 /// Verify one absolute local path without prompting for protected access.
 /// Approval callers must match a current `Ready` ID to the reviewed ID.
 pub async fn inspect_folder(path: &Path, granted_dirs: &HashSet<String>) -> Folder {
-    inspect(path, background_grants(granted_dirs.clone())).await
+    let policy = access::AccessPolicy::new(
+        antiburn_local::paths::home_dir(),
+        background_grants(granted_dirs.clone()),
+    );
+    inspect(path, policy).await
 }
 
-/// Verify a path during a current user action. The OS can ask for access
-/// again even if the app previously saved a grant. Do not call on startup
-/// or from a background refresh.
-pub async fn inspect_selected_folder(path: &Path, granted_dirs: &HashSet<String>) -> Folder {
-    inspect(path, granted_dirs.clone()).await
+/// Verify a saved row without opening an OS-protected location.
+pub(super) async fn inspect_saved_folder(path: &Path, roots: &FolderRoots) -> Folder {
+    let mut policy = access::AccessPolicy::new(roots.home.clone(), HashSet::new());
+    policy.protected_roots.clone_from(&roots.protected);
+    inspect(path, policy).await
 }
 
-async fn inspect(path: &Path, granted_dirs: HashSet<String>) -> Folder {
+async fn inspect(path: &Path, policy: access::AccessPolicy) -> Folder {
     let deadline = Instant::now() + INSPECT_TIME;
     let Ok(permit) = timeout_at(deadline, FILESYSTEM_SLOTS.acquire()).await else {
         return Folder::blocked(path.to_owned(), FolderAccess::Unavailable);
@@ -135,10 +141,6 @@ async fn inspect(path: &Path, granted_dirs: HashSet<String>) -> Folder {
         if Instant::now() >= deadline {
             return Folder::blocked(owned_path, FolderAccess::Unavailable);
         }
-        let policy = access::AccessPolicy {
-            home: antiburn_local::paths::home_dir(),
-            granted_dirs,
-        };
         match policy.inspect_folder(&owned_path) {
             Ok(folder) => folder,
             Err(access) => Folder::blocked(owned_path, access),
@@ -147,6 +149,87 @@ async fn inspect(path: &Path, granted_dirs: HashSet<String>) -> Folder {
     match timeout_at(deadline, task).await {
         Ok(Ok(folder)) if Instant::now() < deadline => folder,
         _ => Folder::blocked(path.to_owned(), FolderAccess::Unavailable),
+    }
+}
+
+/// Results for the folder the user picked and its verified immediate
+/// checkouts. The latter are review rows and give no upload authority.
+pub(super) struct FolderPick {
+    pub folder: Folder,
+    pub children: Vec<Folder>,
+}
+
+/// Inspect exactly the path chosen by the user. The caller keeps the
+/// initiating window in front while macOS can ask for access. Do not call
+/// from a background read or use a cached OS decision as permission.
+pub(super) async fn inspect_folder_pick(path: &Path, roots: &FolderRoots) -> FolderPick {
+    inspect_pick(path, roots, PICK_TIME, true).await
+}
+
+/// Recheck a manual choice during its foreground confirmation. Do not
+/// enumerate children or use this to restore saved permissions in the worker.
+pub(super) async fn inspect_folder_review(path: &Path, roots: &FolderRoots) -> Folder {
+    inspect_pick(path, roots, INSPECT_TIME, false).await.folder
+}
+
+async fn inspect_pick(
+    path: &Path,
+    roots: &FolderRoots,
+    timeout: Duration,
+    review_children: bool,
+) -> FolderPick {
+    let unavailable = || FolderPick {
+        folder: Folder::blocked(path.to_owned(), FolderAccess::Unavailable),
+        children: Vec::new(),
+    };
+    let deadline = Instant::now() + timeout;
+    let Ok(Ok(permit)) =
+        timeout_at(Instant::now() + INSPECT_TIME, FILESYSTEM_SLOTS.acquire()).await
+    else {
+        return unavailable();
+    };
+    let mut policy = access::AccessPolicy::new(roots.home.clone(), HashSet::new());
+    policy.protected_roots.clone_from(&roots.protected);
+    policy.selected = Some(path.to_owned());
+    let path_to_open = path.to_owned();
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let (folder, entries) = match policy.inspect_directory(&path_to_open) {
+            Ok(result) => result,
+            Err(access) => {
+                return FolderPick {
+                    folder: Folder::blocked(path_to_open, access),
+                    children: Vec::new(),
+                };
+            }
+        };
+        let end = (Instant::now() + INSPECT_TIME).min(deadline);
+        let mut children = Vec::new();
+        for entry in entries.take(if review_children { PAGE_VISITS } else { 0 }) {
+            if children.len() == walk::MAX_REVIEW_CHILDREN || Instant::now() >= end {
+                break;
+            }
+            let Ok((path, kind)) = entry else {
+                continue;
+            };
+            if !walk::skip_child(&path, policy.home.as_deref())
+                && matches!(
+                    kind.verified(&policy, &path),
+                    Ok(access::EntryKind::Directory)
+                )
+                && let Ok(mut child) = policy.inspect_folder(&path)
+                && worktrees::is_checkout(&policy, &child)
+                && Instant::now() < end
+            {
+                child.parent_id = Some(folder.id.clone());
+                children.push(child);
+            }
+        }
+        FolderPick { folder, children }
+    });
+    match timeout_at(deadline, task).await {
+        Ok(Ok(pick)) => pick,
+        _ => unavailable(),
     }
 }
 
@@ -169,12 +252,12 @@ pub enum CatalogStatus {
     Incomplete,
 }
 
-/// Changes to the caller's current folder list. Remove retired IDs, then
-/// merge rows by ID. A later page can report a closer parent.
+/// Display rows and newly proved parent IDs in discovery order. A later
+/// page can add a direct parent to an existing checkout row.
 #[derive(Debug)]
 pub struct FolderPage {
     pub folders: Vec<Folder>,
-    pub removed_ids: Vec<FolderId>,
+    pub suggestion_ids: Vec<FolderId>,
     pub status: CatalogStatus,
 }
 
@@ -188,22 +271,14 @@ pub struct FolderCatalog {
 }
 
 impl FolderCatalog {
-    /// Start a read-only crawl. Pass only device-local selections and recorded
-    /// paths. `granted_dirs` contains current protected-folder grants, using
-    /// the names from `antiburn_local::paths::protected`.
-    pub fn new(
-        roots: FolderRoots,
-        selected: impl IntoIterator<Item = PathBuf>,
-        recorded: impl IntoIterator<Item = PathBuf>,
-        granted_dirs: HashSet<String>,
-    ) -> Self {
-        let access = Arc::new(access::AccessPolicy {
-            home: roots.home.clone(),
-            granted_dirs: background_grants(granted_dirs),
-        });
+    /// Start a read-only crawl with device-local recorded working folders.
+    /// This excludes protected roots, even if the OS allowed access earlier.
+    pub fn new(roots: FolderRoots, recorded: impl IntoIterator<Item = PathBuf>) -> Self {
+        let mut access = access::AccessPolicy::new(roots.home.clone(), HashSet::new());
+        access.protected_roots.clone_from(&roots.protected);
         Self {
-            access,
-            walk: Some(Walk::new(roots, selected, recorded)),
+            access: Arc::new(access),
+            walk: Some(Walk::new(roots, recorded)),
             pending: None,
             progress_deadline: None,
         }
@@ -270,22 +345,36 @@ impl FolderCatalog {
         &self,
         folder: &Folder,
     ) -> impl Future<Output = WorktreeCount> + Send + use<> {
-        let access = Arc::clone(&self.access);
-        let folder = folder.clone();
-        async move {
-            let deadline = Instant::now() + worktrees::CHECK_TIME;
-            let Ok(permit) = timeout_at(deadline, FILESYSTEM_SLOTS.acquire()).await else {
-                return WorktreeCount::Incomplete;
-            };
-            let permit = permit.expect("catalog slots stay open");
-            let task = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                worktrees::count(&access, &folder, deadline.into_std())
-            });
-            match timeout_at(deadline, task).await {
-                Ok(result) => result.unwrap_or(WorktreeCount::Unavailable),
-                Err(_) => WorktreeCount::Incomplete,
-            }
+        count_linked_worktrees(Arc::clone(&self.access), folder)
+    }
+}
+
+/// Check the worktree count under the same no-prompt rules as the crawl.
+pub(super) fn linked_worktree_count(
+    folder: &Folder,
+) -> impl Future<Output = WorktreeCount> + Send + use<> {
+    let access = access::AccessPolicy::new(antiburn_local::paths::home_dir(), HashSet::new());
+    count_linked_worktrees(Arc::new(access), folder)
+}
+
+fn count_linked_worktrees(
+    access: Arc<access::AccessPolicy>,
+    folder: &Folder,
+) -> impl Future<Output = WorktreeCount> + Send + use<> {
+    let folder = folder.clone();
+    async move {
+        let deadline = Instant::now() + worktrees::CHECK_TIME;
+        let Ok(permit) = timeout_at(deadline, FILESYSTEM_SLOTS.acquire()).await else {
+            return WorktreeCount::Incomplete;
+        };
+        let permit = permit.expect("catalog slots stay open");
+        let task = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            worktrees::count(&access, &folder, deadline.into_std())
+        });
+        match timeout_at(deadline, task).await {
+            Ok(result) => result.unwrap_or(WorktreeCount::Unavailable),
+            Err(_) => WorktreeCount::Incomplete,
         }
     }
 }
@@ -301,7 +390,7 @@ impl Drop for FolderCatalog {
 fn empty_page(status: CatalogStatus) -> FolderPage {
     FolderPage {
         folders: Vec::new(),
-        removed_ids: Vec::new(),
+        suggestion_ids: Vec::new(),
         status,
     }
 }

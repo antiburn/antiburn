@@ -11,6 +11,7 @@ use super::{
 
 const MAX_REGISTRATIONS: usize = 512;
 const MAX_POINTER_BYTES: usize = 8192;
+const MAX_CONFIG_BYTES: usize = 64 * 1024;
 pub(super) const CHECK_TIME: Duration = Duration::from_secs(2);
 
 /// Result of checking live linked worktrees for a local checkout.
@@ -35,6 +36,86 @@ pub(super) fn count(policy: &AccessPolicy, folder: &Folder, deadline: Instant) -
     }
 }
 
+/// Verify a checkout for display without launching Git or looking for an
+/// ancestor checkout. All metadata reads use the caller's folder access rules.
+pub(super) fn is_checkout(policy: &AccessPolicy, folder: &Folder) -> bool {
+    let check = || -> Result<bool, WorktreeCount> {
+        if !folder.has_git_marker {
+            return Ok(false);
+        }
+        let Some((git, common)) = checkout_metadata(policy, &folder.path)? else {
+            return Ok(false);
+        };
+        for (path, allow_bare) in [
+            (common.join("config"), git != common),
+            (git.join("config.worktree"), false),
+        ] {
+            let config = policy
+                .read_regular(&path, MAX_CONFIG_BYTES)
+                .map_err(|_| WorktreeCount::Unavailable)?;
+            if config.is_some_and(|bytes| !config_allows_checkout(&bytes, allow_bare)) {
+                return Ok(false);
+            }
+        }
+        Ok(policy
+            .inspect_folder(&folder.path)
+            .is_ok_and(|current| current.id == folder.id))
+    };
+    check().unwrap_or(false)
+}
+
+/// Accept local config that cannot redirect the worktree. Skip includes and
+/// continued lines because this check must not read another config file.
+fn config_allows_checkout(bytes: &[u8], allow_bare: bool) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let mut core = false;
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let mut line = line.trim();
+        if line.is_empty() || line.starts_with(['#', ';']) {
+            continue;
+        }
+        if line.ends_with('\\') || line.contains('\0') {
+            return false;
+        }
+        if let Some(section) = line.strip_prefix('[') {
+            let Some((section, rest)) = section.split_once(']') else {
+                return false;
+            };
+            let name = section
+                .split([' ', '\t', '.'])
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if matches!(name.as_str(), "include" | "includeif") {
+                return false;
+            }
+            core = name == "core";
+            line = rest.trim_start();
+        }
+        if !core {
+            continue;
+        }
+        let key = line.split([' ', '\t', '=']).next().unwrap_or_default();
+        if key.eq_ignore_ascii_case("worktree") {
+            return false;
+        }
+        if !allow_bare && key.eq_ignore_ascii_case("bare") {
+            let value = line[key.len()..]
+                .trim_start()
+                .strip_prefix('=')
+                .and_then(|value| value.split(['#', ';']).next())
+                .unwrap_or_default()
+                .trim();
+            if !value.eq_ignore_ascii_case("false") && !matches!(value, "0" | "no" | "off") {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Read Git's registration and checkout pointers directly. A Git process
 /// could follow configuration or worktree paths outside the access policy.
 fn check(
@@ -50,9 +131,9 @@ fn check(
     if checked.id != folder.id {
         return Err(WorktreeCount::Unavailable);
     }
-    let common = common_directory(policy, &checked.path)?;
+    let common = checkout_metadata(policy, &checked.path)?;
     require_time(deadline)?;
-    let Some(common) = common else {
+    let Some((_, common)) = common else {
         return Ok(None);
     };
     let common_id = policy
@@ -86,6 +167,9 @@ fn check(
             return Err(WorktreeCount::Incomplete);
         }
         let (path, kind) = entry.map_err(|_| WorktreeCount::Unavailable)?;
+        let kind = kind
+            .verified(policy, &path)
+            .map_err(|_| WorktreeCount::Unavailable)?;
         if kind == EntryKind::Link {
             return Err(WorktreeCount::Unavailable);
         }
@@ -106,20 +190,20 @@ fn recheck_common(
     }
 }
 
-fn common_directory(
+fn checkout_metadata(
     policy: &AccessPolicy,
     checkout: &Path,
-) -> Result<Option<PathBuf>, WorktreeCount> {
+) -> Result<Option<(PathBuf, PathBuf)>, WorktreeCount> {
     let marker = checkout.join(".git");
     let Some(kind) = marker_kind(policy, &marker)? else {
         return Ok(None);
     };
-    let common = if kind == EntryKind::Directory {
+    let (git, common) = if kind == EntryKind::Directory {
         if marker_kind(policy, &marker.join("commondir"))?.is_some() {
             return Err(WorktreeCount::Unavailable);
         }
         verify_head(policy, &marker)?;
-        marker
+        (marker.clone(), marker)
     } else if kind == EntryKind::File {
         let git_dir = checkout_reference(policy, checkout, &marker)?;
         let (git_dir, _) = policy
@@ -133,7 +217,8 @@ fn common_directory(
         if live_checkout(policy, common, &git_dir)?.as_deref() != Some(checkout) {
             return Err(WorktreeCount::Unavailable);
         }
-        common.to_path_buf()
+        let common = common.to_path_buf();
+        (git_dir, common)
     } else {
         return Err(WorktreeCount::Unavailable);
     };
@@ -142,7 +227,7 @@ fn common_directory(
             .open_directory(&common.join(name))
             .map_err(|_| WorktreeCount::Unavailable)?;
     }
-    Ok(Some(common))
+    Ok(Some((git, common)))
 }
 
 /// A live registration needs a readable checkout with the exact reverse
