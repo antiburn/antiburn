@@ -404,9 +404,9 @@ pub async fn set_onboarding_state(
     onboarding.check_renderer(generation).map_err(fail)?;
     let store = app.state::<Store>().inner().clone();
     #[cfg(feature = "cloud")]
-    if let Ok(true) = crate::cloud::onboarding_requires_cancel(app.clone(), state).await {
+    if let Ok(Some(attempt)) = crate::cloud::onboarding_requires_cancel(app.clone(), state).await {
         onboarding.check_renderer(generation).map_err(fail)?;
-        let _ = crate::cloud::cloud_cancel(app.clone()).await;
+        crate::cloud::cancel_onboarding_browser(app.clone(), attempt);
     }
     let record_app = app.clone();
     let (saved, completion) = run_blocking(move || {

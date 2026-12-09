@@ -329,10 +329,12 @@ it("finishes locally when cancelling a pending browser approval fails", async ()
 
 it("waits for sign-in verification after the browser returns", async () => {
   const { port } = fixture({ status: "returned", identity: null, destination: null })
-  render(
-    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
-  )
+  vi.mocked(port.cancel).mockImplementationOnce(() => new Promise(() => {}))
+  const done = vi.fn()
+  render(<CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={done} />)
   expect(await screen.findByText("Approval received. Checking your sign-in…")).toBeVisible()
   expect(screen.queryByRole("button", { name: "Sign in with GitHub" })).not.toBeInTheDocument()
-  expect(screen.getByRole("button", { name: "Continue locally" })).toBeEnabled()
+  fireEvent.click(screen.getByRole("button", { name: "Continue locally" }))
+  expect(port.cancel).toHaveBeenCalledOnce()
+  expect(done).toHaveBeenCalledOnce()
 })

@@ -216,6 +216,7 @@ pub(crate) struct Controller {
     engine: Mutex<Engine>,
     folder_sync: folder_sync::Host,
     attempt_generation: AtomicU64,
+    sign_in_generation: AtomicU64,
     account_generation: AtomicU64,
     account_admission: Arc<tokio::sync::Mutex<()>>,
     recorded_status: Mutex<AuthStatus>,
@@ -382,6 +383,7 @@ pub fn initialize(
             state::StateStore::new(directory),
         )),
         attempt_generation: AtomicU64::new(0),
+        sign_in_generation: AtomicU64::new(0),
         account_generation: AtomicU64::new(0),
         account_admission: Arc::default(),
         recorded_status: Mutex::new(AuthStatus::Idle),
@@ -579,6 +581,9 @@ pub async fn cloud_begin(
         }
         if attempt.upgrade.is_none() {
             engine.status = AuthStatus::Waiting;
+            controller
+                .sign_in_generation
+                .store(generation, Ordering::Release);
         }
         let config = engine.config.clone().ok_or("Cloud is unavailable.")?;
         let result = publish(&app, &engine);
@@ -630,6 +635,12 @@ pub async fn cloud_begin(
                         }
                         false
                     };
+                    let _ = controller.sign_in_generation.compare_exchange(
+                        generation,
+                        0,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
                     if (replaced
                         && advance_account_generation(&controller, &mut engine, account_generation))
                         || (!replaced && current())
@@ -776,6 +787,13 @@ pub async fn cloud_cancel(app: tauri::AppHandle) -> Result<Snapshot, String> {
         .attempt_generation
         .fetch_add(1, Ordering::AcqRel)
         + 1;
+    cancel_browser_attempt(app, generation).await
+}
+
+async fn cancel_browser_attempt(
+    app: tauri::AppHandle,
+    generation: u64,
+) -> Result<Snapshot, String> {
     let work = app.state::<Controller>().auth_changes.clone();
     work.run(move || {
         let controller = app.state::<Controller>();
@@ -897,30 +915,47 @@ pub async fn cloud_save_draft(
     result
 }
 
-/// Read whether leaving onboarding must cancel its browser attempt.
+/// Read the exact pending sign-in generation while leaving Cloud onboarding.
+/// The token exchange can hold the engine lock, so this read uses the generation
+/// that native sign-in published when it opened the browser.
 pub(crate) async fn onboarding_requires_cancel(
     app: tauri::AppHandle,
     requested: crate::store::OnboardingState,
-) -> Result<bool, String> {
+) -> Result<Option<u64>, String> {
     if requested == crate::store::OnboardingState::CloudUnavailable {
-        return Ok(false);
+        return Ok(None);
     }
     let work = app.state::<Controller>().reads.clone();
     work.run(move || {
         let controller = app.state::<Controller>();
-        let pending = controller.engine.try_lock().is_ok_and(|engine| {
-            engine.attempt.as_ref().is_some_and(|attempt| {
-                attempt.upgrade.is_none()
-                    && attempt.generation == controller.attempt_generation.load(Ordering::Acquire)
-            })
-        });
-        if !pending {
-            return Ok(false);
+        let generation = controller.sign_in_generation.load(Ordering::Acquire);
+        if generation == 0 || generation != controller.attempt_generation.load(Ordering::Acquire) {
+            return Ok(None);
         }
         app.state::<crate::store::Store>()
             .onboarding_state()
-            .map(|state| state == crate::store::OnboardingState::CloudUnavailable)
+            .map(|state| {
+                (state == crate::store::OnboardingState::CloudUnavailable).then_some(generation)
+            })
             .map_err(|_| "Could not read onboarding progress.".to_owned())
     })
     .await
+}
+
+/// Invalidate this handoff before local completion. Browser cleanup can wait
+/// for the token exchange without holding up the Sessions window.
+pub(crate) fn cancel_onboarding_browser(app: tauri::AppHandle, generation: u64) {
+    let controller = app.state::<Controller>();
+    if controller
+        .attempt_generation
+        .compare_exchange(
+            generation,
+            generation + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
+    {
+        tauri::async_runtime::spawn(cancel_browser_attempt(app, generation + 1));
+    }
 }

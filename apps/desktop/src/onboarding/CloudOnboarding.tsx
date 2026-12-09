@@ -156,11 +156,11 @@ export function CloudOnboarding({
     ].includes(cloud.status)
   const footerError = error ?? (!complete ? value.error : null)
 
-  async function finish() {
+  function finish() {
     if (busy || (!complete && value.accountBusy)) return
     if (analytics)
       noteCloudAction(screen, complete || !cloud.authEnabled ? "done" : "use_locally")
-    if (waiting) await session.cancelSilently()
+    if (waiting || checkingSignIn) void session.cancelSilently()
     onComplete()
   }
 
@@ -182,7 +182,7 @@ export function CloudOnboarding({
           binding={binding}
           active={visible && showFolders}
           onBack={() => void back()}
-          onContinueLocally={() => void finish()}
+          onContinueLocally={finish}
           onStart={() => {
             if (analytics) noteCloudAction("folders", "start_sync")
           }}
@@ -322,7 +322,7 @@ export function CloudOnboarding({
                       : "onboarding-secondary"
                   }
                   disabled={complete ? busy : disabled}
-                  onClick={() => void finish()}
+                  onClick={finish}
                 >
                   {busy && complete
                     ? "Opening Sessions…"

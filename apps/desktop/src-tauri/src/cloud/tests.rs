@@ -68,8 +68,10 @@ fn cloud_startup_and_onboarding_prereads_use_the_worker_boundary() {
         .unwrap()
         .0;
     assert!(onboarding.contains(
-        "if let Ok(true) = crate::cloud::onboarding_requires_cancel(app.clone(), state).await"
+        "if let Ok(Some(attempt)) = crate::cloud::onboarding_requires_cancel(app.clone(), state).await"
     ));
+    assert!(onboarding.contains("crate::cloud::cancel_onboarding_browser(app.clone(), attempt)"));
+    assert!(!preread.contains("engine.try_lock()"));
     assert!(!onboarding.contains("onboarding_requires_cancel(app.clone(), state).await?"));
     assert!(!onboarding.contains(".onboarding_state()"));
 }
