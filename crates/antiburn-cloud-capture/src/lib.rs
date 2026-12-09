@@ -15,6 +15,8 @@
 //! `Spool::acknowledge_accepted`. Stopping an executor never cancels its entries.
 
 #[cfg(feature = "cloud")]
+pub mod activity;
+#[cfg(feature = "cloud")]
 mod codex;
 #[cfg(feature = "cloud")]
 mod contract;

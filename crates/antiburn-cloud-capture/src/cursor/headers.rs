@@ -32,6 +32,7 @@ struct Header {
 
 impl HeaderLog {
     /// Append exact chunk rows, then their resolved bubble rows, from one snapshot.
+    /// Return the index of the first bubble row in the combined list.
     pub(super) fn select_rows(
         &self,
         db: &Connection,
@@ -40,7 +41,7 @@ impl HeaderLog {
         limits: &Limits,
         deadline: Instant,
         rows: &mut Vec<i64>,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         if self.chunk_count > MAX_CHUNKS || self.count > MAX_BUBBLES {
             return Err(Error::Limit);
         }
@@ -54,11 +55,13 @@ impl HeaderLog {
         }
         let mut seen = BTreeSet::new();
         let mut bubbles = Vec::with_capacity(self.count);
+        let mut remaining = limits.source_bytes;
         for index in 0..self.chunk_count {
             check_deadline(deadline)?;
             let key = format!("composerConvHeaders:{composer}:{index:06}");
             let row = exact_row(db, "cursorDiskKV", locator, &key)?;
-            let bytes = proof_bytes(db, "cursorDiskKV", locator, row, limits.source_bytes)?;
+            let bytes = proof_bytes(db, "cursorDiskKV", locator, row, remaining)?;
+            remaining -= bytes.len() as u64;
             let chunk: Vec<Header> =
                 serde_json::from_slice(&bytes).map_err(|_| Error::UnsupportedSource)?;
             if chunk.len() > self.chunk_size || bubbles.len() + chunk.len() > self.count {
@@ -75,7 +78,8 @@ impl HeaderLog {
                 }
                 let key = format!("bubbleId:{composer}:{}", header.bubble_id);
                 let row = exact_row(db, "cursorDiskKV", locator, &key)?;
-                let bytes = proof_bytes(db, "cursorDiskKV", locator, row, limits.source_bytes)?;
+                let bytes = proof_bytes(db, "cursorDiskKV", locator, row, remaining)?;
+                remaining -= bytes.len() as u64;
                 let bubble: Header =
                     serde_json::from_slice(&bytes).map_err(|_| Error::UnsupportedSource)?;
                 if bubble.bubble_id != header.bubble_id || bubble.role != header.role {
@@ -87,7 +91,8 @@ impl HeaderLog {
         if bubbles.len() != self.count {
             return Err(Error::UnsupportedSource);
         }
+        let bubbles_start = rows.len();
         rows.extend(bubbles);
-        Ok(())
+        Ok(bubbles_start)
     }
 }
