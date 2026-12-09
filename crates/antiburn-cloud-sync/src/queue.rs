@@ -260,6 +260,12 @@ pub struct Outstanding {
     pub measured_bytes: u64,
 }
 
+/// Owed deliveries backed by a finalization reply or scheduled retry.
+pub struct UploadProgress {
+    pub awaiting_confirmation: u64,
+    pub retrying: u64,
+}
+
 /// Access the Cloud database through one bounded blocking lane. Only the worker
 /// with the spool owner lock changes delivery state. Readers and selection
 /// producers can use clones while uploads are in progress.
@@ -480,6 +486,9 @@ impl Queue {
                      CREATE TABLE IF NOT EXISTS sync_manifest_dispatch (
                          capture_id TEXT PRIMARY KEY NOT NULL,
                          started INTEGER NOT NULL
+                     ) STRICT;
+                     CREATE TABLE IF NOT EXISTS sync_pending_integrity (
+                         capture_id TEXT PRIMARY KEY NOT NULL
                      ) STRICT;
                      DROP INDEX IF EXISTS sync_delivery_ready;
                      DROP INDEX IF EXISTS sync_delivery_unreleased;
@@ -733,6 +742,30 @@ impl Queue {
         )?)
     }
 
+    /// Read owed deliveries with verified finalization or a retry deadline.
+    /// Use the same snapshot as the outstanding counters.
+    pub fn upload_progress_in(
+        transaction: &Transaction<'_>,
+        service: &Service,
+        account_id: &str,
+    ) -> Result<UploadProgress> {
+        Ok(transaction.query_row(
+            "SELECT count(CASE WHEN attempt_expires_at_ms IS NULL OR attempt_expires_at_ms > ?4
+                               THEN sync_pending_integrity.capture_id END),
+                    count(CASE WHEN failures > 0 AND ready_at_ms > ?4 THEN 1 END)
+             FROM sync_deliveries LEFT JOIN sync_pending_integrity USING (capture_id)
+             WHERE issuer = ?1 AND resource = ?2 AND account_id = ?3
+               AND state IN ('selected', 'frozen')",
+            params![service.issuer, service.resource, account_id, now_ms()],
+            |row| {
+                Ok(UploadProgress {
+                    awaiting_confirmation: row.get(0)?,
+                    retrying: row.get(1)?,
+                })
+            },
+        )?)
+    }
+
     /// Read saved state without acquiring the spool or waiting for network I/O.
     pub async fn status(&self, capture_id: &str) -> Result<Option<DeliveryStatus>> {
         let capture_id = capture_id.to_owned();
@@ -887,6 +920,8 @@ impl Queue {
                 deadline
             }
         });
+        let awaiting_confirmation =
+            entry.state == CaptureState::AwaitingIntegrity && entry.completion_submitted;
         let queue = self.clone();
         self.run(move |connection| {
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -931,6 +966,14 @@ impl Queue {
                 ],
             )?;
             expect_one(updated)?;
+            if awaiting_confirmation {
+                tx.execute(
+                    "INSERT OR IGNORE INTO sync_pending_integrity (capture_id) VALUES (?1)",
+                    [id],
+                )?;
+            } else {
+                tx.execute("DELETE FROM sync_pending_integrity WHERE capture_id = ?1", [id])?;
+            }
             if state == DeliveryState::Accepted {
                 // A later approval may have selected this activity while this
                 // original ID was still reconciling. Keep the old receipt and

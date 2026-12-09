@@ -64,6 +64,12 @@ pub enum Operation {
 pub trait RequestFence: Send + Sync {
     /// Admit one poll against the account access that issued this authorization.
     fn admit(&self, start: &mut dyn FnMut()) -> Result<(), TransportError>;
+
+    /// Observe a signed PUT only after its body supplies bytes to HTTP.
+    /// The adapter drops the guard when the body ends or the request stops.
+    fn part_body_started(&self) -> Option<Box<dyn Send>> {
+        None
+    }
 }
 
 /// A bearer and the host fence for the same account access and operation.
@@ -107,6 +113,11 @@ pub trait Authority: Send + Sync {
         origin: &str,
         path: &str,
     ) -> Result<(), TransportError>;
+
+    /// Report a running export for the exact saved delivery.
+    fn preparing(&self, _delivery: &Delivery) -> Option<Box<dyn Send>> {
+        None
+    }
 }
 
 /// Connect the scheduler's saved requests to one explicit service binding.
@@ -145,6 +156,10 @@ impl HttpTransportFactory {
 
 impl TransportFactory for HttpTransportFactory {
     type Adapter = HttpTransport;
+
+    fn preparing(&self, delivery: &Delivery) -> Option<Box<dyn Send>> {
+        self.authority.preparing(delivery)
+    }
 
     fn check_source(&self, delivery: &Delivery) -> Result<(), TransportError> {
         if self.service != delivery.service {
@@ -594,6 +609,7 @@ impl HttpTransport {
                 reader,
                 fence: fence.clone(),
                 progress,
+                body_activity: None,
             },
             64 * 1024,
         );
@@ -897,6 +913,7 @@ struct FencedReader<R> {
     reader: R,
     fence: Arc<dyn RequestFence>,
     progress: watch::Sender<Instant>,
+    body_activity: Option<Box<dyn Send>>,
 }
 
 impl<R: AsyncRead + Unpin> AsyncRead for FencedReader<R> {
@@ -909,17 +926,20 @@ impl<R: AsyncRead + Unpin> AsyncRead for FencedReader<R> {
             reader,
             fence,
             progress,
+            body_activity,
         } = self.get_mut();
         let previous = buffer.filled().len();
         match poll_admitted(fence.as_ref(), || {
             Pin::new(reader).poll_read(context, buffer)
         }) {
-            Ok(read) => {
-                if buffer.filled().len() > previous {
-                    progress.send_replace(Instant::now());
+            Ok(Poll::Ready(Ok(()))) if buffer.filled().len() > previous => {
+                progress.send_replace(Instant::now());
+                if body_activity.is_none() {
+                    *body_activity = fence.part_body_started();
                 }
-                read
+                Poll::Ready(Ok(()))
             }
+            Ok(read) => read,
             Err(_) => Poll::Ready(Err(io::ErrorKind::PermissionDenied.into())),
         }
     }
@@ -1144,6 +1164,7 @@ mod tests {
             reader,
             fence: fence.clone(),
             progress: watch::channel(Instant::now()).0,
+            body_activity: None,
         };
         let mut byte = [0];
         writer.write_all(&[1]).await.unwrap();

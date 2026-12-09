@@ -60,6 +60,12 @@ pub trait TransportFactory: Send + Sync + 'static {
         delivery: &Delivery,
         transport: &mut Self::Adapter,
     ) -> Result<u64, TransportError>;
+
+    /// Observe preparation of a capture after the worker checks its saved consent.
+    /// The guard ends with preparation, including when export fails.
+    fn preparing(&self, _delivery: &Delivery) -> Option<Box<dyn Send>> {
+        None
+    }
 }
 
 /// Worker startup or durable state failure. Per-delivery failures keep the
@@ -440,6 +446,7 @@ impl<T: TransportFactory> Worker<T> {
             saved = None;
         }
         let mut transport = self.transport.connect(delivery, guard.clone())?;
+        let _preparing = self.transport.preparing(delivery);
         let candidate =
             match self.prepare(delivery, &mut claim, &mut transport, check_activity, &guard) {
                 Ok(candidate) => candidate,
