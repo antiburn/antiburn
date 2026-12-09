@@ -83,7 +83,11 @@ impl Walk {
 
     pub(super) fn add_recorded(&mut self, recorded: impl IntoIterator<Item = PathBuf>) {
         for path in recorded {
-            if !bounded_path(&path) || self.recorded.contains(&path) {
+            if !bounded_path(&path) {
+                self.gaps = true;
+                continue;
+            }
+            if self.recorded.contains(&path) {
                 continue;
             }
             if self.recorded.len() == MAX_SEEDS {
@@ -144,10 +148,10 @@ impl Walk {
         }
         page.status = if self.has_work() {
             CatalogStatus::More
-        } else if self.limited {
-            CatalogStatus::Limited
         } else if self.gaps {
             CatalogStatus::Incomplete
+        } else if self.limited {
+            CatalogStatus::Limited
         } else {
             CatalogStatus::Complete
         };
@@ -171,7 +175,7 @@ impl Walk {
             let depth = dir.depth;
             let Ok((path, kind)) = entry else {
                 self.gaps = true;
-                dir.complete = false;
+                self.directories.pop();
                 return;
             };
             if skip_child(&path, policy.home.as_deref()) {
