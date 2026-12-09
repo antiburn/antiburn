@@ -1,6 +1,17 @@
 use super::*;
 use serde_json::json;
 
+#[cfg(windows)]
+#[test]
+fn normalizes_a_windows_disk_prefix_without_mapping_network_paths() {
+    assert_eq!(
+        local_absolute_path(r"\\?\C:\dev\app"),
+        local_absolute_path(r"C:\dev\app"),
+    );
+    assert!(local_absolute_path(r"\\?\UNC\host\share\app").is_none());
+    assert!(local_absolute_path(r"\\wsl.localhost\Linux\home\app").is_none());
+}
+
 #[test]
 fn codex_counts_only_completed_changes_joined_to_the_owned_turn() {
     let root = tempfile::tempdir().unwrap();
