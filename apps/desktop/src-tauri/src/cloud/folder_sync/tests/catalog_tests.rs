@@ -97,6 +97,74 @@ fn completed_parent_check_withdraws_only_that_suggestion_during_other_gaps() {
     assert_eq!(catalog.suggestion_ids(), ["b"]);
 }
 
+#[tokio::test]
+async fn unverifiable_git_config_does_not_retire_a_suggestion() {
+    use crate::cloud::folder_catalog::FolderCatalog;
+    use std::fs;
+
+    async fn recheck(
+        roots: &FolderRoots,
+        parent: &Path,
+        suggestions: &mut Suggestions,
+    ) -> CatalogStatus {
+        let mut walk = FolderCatalog::new(roots.clone(), []);
+        walk.recheck_parents(vec![parent.to_owned()]);
+        loop {
+            let page = walk.next_page().await.unwrap();
+            let status = page.status;
+            suggestions.merge(page);
+            if status != CatalogStatus::More {
+                return status;
+            }
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let parent = home.join("dev");
+    let git = parent.join("repo/.git");
+    fs::create_dir_all(git.join("refs")).unwrap();
+    fs::create_dir(git.join("objects")).unwrap();
+    let head = git.join("HEAD");
+    fs::write(&head, "ref: refs/heads/main\n").unwrap();
+    let roots = FolderRoots {
+        home: Some(home),
+        ..Default::default()
+    };
+    let mut suggestions = Suggestions::default();
+    let mut catalog = Catalog::default();
+    assert_eq!(
+        recheck(&roots, &parent, &mut suggestions).await,
+        CatalogStatus::Complete
+    );
+    catalog.merge_suggestions(&suggestions);
+    let previous = catalog.suggestion_ids();
+    assert_eq!(previous.len(), 1);
+
+    // The config exceeds the read limit. This works without changing OS permissions.
+    fs::write(git.join("config"), vec![b'x'; 70 * 1024]).unwrap();
+    assert_eq!(
+        recheck(&roots, &parent, &mut suggestions).await,
+        CatalogStatus::Incomplete
+    );
+    catalog.merge_suggestions(&suggestions);
+    assert_eq!(catalog.suggestion_ids(), previous);
+    let child = catalog
+        .folders()
+        .values()
+        .find(|row| row.path == parent.join("repo"))
+        .unwrap();
+    assert_eq!(child.access, FolderAccess::Ready);
+
+    fs::remove_file(&head).unwrap();
+    assert_eq!(
+        recheck(&roots, &parent, &mut suggestions).await,
+        CatalogStatus::Complete
+    );
+    catalog.merge_suggestions(&suggestions);
+    assert!(catalog.suggestion_ids().is_empty());
+}
+
 #[test]
 fn recovered_choice_and_suggestion_share_the_editor_id() {
     let mut catalog = Catalog::default();

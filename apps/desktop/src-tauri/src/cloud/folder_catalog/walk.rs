@@ -7,7 +7,7 @@ use std::{
 use super::{
     CatalogStatus, Folder, FolderAccess, FolderId, FolderPage, FolderRoots,
     access::{AccessPolicy, DirectoryEntries, EntryKind, bounded_path, same_directory_name},
-    worktrees::is_checkout,
+    worktrees::{CheckoutCheck, check_checkout},
 };
 
 const MAX_SEEDS: usize = 512;
@@ -195,13 +195,19 @@ impl Walk {
                 }
                 Err(_) => return,
             };
-            let checkout = is_checkout(policy, &child);
+            let checkout = check_checkout(policy, &child);
             if Instant::now() >= deadline {
                 self.gaps = true;
                 dir.complete = false;
                 return;
             }
-            if checkout && !self.publish(policy, parent, child.clone(), page, deadline) {
+            if checkout == CheckoutCheck::Incomplete {
+                self.gaps = true;
+                dir.complete = false;
+            }
+            if checkout == CheckoutCheck::Verified
+                && !self.publish(policy, parent, child.clone(), page, deadline)
+            {
                 self.directories
                     .last_mut()
                     .expect("current directory")
@@ -252,18 +258,22 @@ impl Walk {
         let Some(parent) = folder.path.parent() else {
             return;
         };
-        if folder.has_git_marker {
-            if is_candidate(parent, policy.home.as_deref())
-                && is_checkout(policy, &folder)
-                && let Ok((parent, entries)) = self.inspect(policy, parent)
-                && Instant::now() < deadline
-            {
-                self.publish(policy, parent.clone(), folder, page, deadline);
-                self.descend(parent, entries, 1);
+        match check_checkout(policy, &folder) {
+            CheckoutCheck::Verified => {
+                if is_candidate(parent, policy.home.as_deref())
+                    && let Ok((parent, entries)) = self.inspect(policy, parent)
+                    && Instant::now() < deadline
+                {
+                    self.publish(policy, parent.clone(), folder, page, deadline);
+                    self.descend(parent, entries, 1);
+                }
             }
-        } else if remaining > 1 {
-            self.seeds
-                .push_front(Seed::Recorded(parent.to_owned(), remaining - 1));
+            CheckoutCheck::NotCheckout if !folder.has_git_marker && remaining > 1 => {
+                self.seeds
+                    .push_front(Seed::Recorded(parent.to_owned(), remaining - 1));
+            }
+            CheckoutCheck::Incomplete => self.gaps = true,
+            CheckoutCheck::Excluded | CheckoutCheck::NotCheckout => {}
         }
     }
 

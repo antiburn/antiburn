@@ -218,7 +218,7 @@ async fn inspect_pick(
                     Ok(access::EntryKind::Directory)
                 )
                 && let Ok(mut child) = policy.inspect_folder(&path)
-                && worktrees::is_checkout(&policy, &child)
+                && worktrees::check_checkout(&policy, &child) == worktrees::CheckoutCheck::Verified
                 && Instant::now() < end
             {
                 child.parent_id = Some(folder.id.clone());

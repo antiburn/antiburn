@@ -25,6 +25,37 @@ pub enum WorktreeCount {
     Unavailable,
 }
 
+/// An incomplete check cannot retire an existing suggestion. An excluded
+/// checkout points into a protected location and must stay out of suggestions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CheckoutCheck {
+    Verified,
+    NotCheckout,
+    Excluded,
+    Incomplete,
+}
+
+enum CheckoutError {
+    Invalid,
+    Protected,
+    Unavailable,
+}
+
+impl From<FolderAccess> for CheckoutError {
+    fn from(access: FolderAccess) -> Self {
+        match access {
+            FolderAccess::RequiresGrant(_) => Self::Protected,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+impl From<CheckoutError> for WorktreeCount {
+    fn from(_: CheckoutError) -> Self {
+        Self::Unavailable
+    }
+}
+
 pub(super) fn count(policy: &AccessPolicy, folder: &Folder, deadline: Instant) -> WorktreeCount {
     if folder.access != FolderAccess::Ready {
         return WorktreeCount::Unavailable;
@@ -38,30 +69,31 @@ pub(super) fn count(policy: &AccessPolicy, folder: &Folder, deadline: Instant) -
 
 /// Verify a checkout for display without launching Git or looking for an
 /// ancestor checkout. All metadata reads use the caller's folder access rules.
-pub(super) fn is_checkout(policy: &AccessPolicy, folder: &Folder) -> bool {
-    let check = || -> Result<bool, WorktreeCount> {
-        if !folder.has_git_marker {
-            return Ok(false);
-        }
+pub(super) fn check_checkout(policy: &AccessPolicy, folder: &Folder) -> CheckoutCheck {
+    let check = || -> Result<(), CheckoutError> {
         let Some((git, common)) = checkout_metadata(policy, &folder.path)? else {
-            return Ok(false);
+            return Err(CheckoutError::Invalid);
         };
         for (path, allow_bare) in [
             (common.join("config"), git != common),
             (git.join("config.worktree"), false),
         ] {
-            let config = policy
-                .read_regular(&path, MAX_CONFIG_BYTES)
-                .map_err(|_| WorktreeCount::Unavailable)?;
+            let config = policy.read_regular(&path, MAX_CONFIG_BYTES)?;
             if config.is_some_and(|bytes| !config_allows_checkout(&bytes, allow_bare)) {
-                return Ok(false);
+                return Err(CheckoutError::Unavailable);
             }
         }
-        Ok(policy
-            .inspect_folder(&folder.path)
-            .is_ok_and(|current| current.id == folder.id))
+        if policy.inspect_folder(&folder.path)?.id != folder.id {
+            return Err(CheckoutError::Unavailable);
+        }
+        Ok(())
     };
-    check().unwrap_or(false)
+    match check() {
+        Ok(()) => CheckoutCheck::Verified,
+        Err(CheckoutError::Invalid) => CheckoutCheck::NotCheckout,
+        Err(CheckoutError::Protected) => CheckoutCheck::Excluded,
+        Err(CheckoutError::Unavailable) => CheckoutCheck::Incomplete,
+    }
 }
 
 /// Accept local config that cannot redirect the worktree. Skip includes and
@@ -193,39 +225,39 @@ fn recheck_common(
 fn checkout_metadata(
     policy: &AccessPolicy,
     checkout: &Path,
-) -> Result<Option<(PathBuf, PathBuf)>, WorktreeCount> {
+) -> Result<Option<(PathBuf, PathBuf)>, CheckoutError> {
     let marker = checkout.join(".git");
     let Some(kind) = marker_kind(policy, &marker)? else {
         return Ok(None);
     };
     let (git, common) = if kind == EntryKind::Directory {
         if marker_kind(policy, &marker.join("commondir"))?.is_some() {
-            return Err(WorktreeCount::Unavailable);
+            return Err(CheckoutError::Unavailable);
         }
         verify_head(policy, &marker)?;
         (marker.clone(), marker)
     } else if kind == EntryKind::File {
         let git_dir = checkout_reference(policy, checkout, &marker)?;
-        let (git_dir, _) = policy
-            .open_directory(&git_dir)
-            .map_err(|_| WorktreeCount::Unavailable)?;
-        let registrations = git_dir.parent().ok_or(WorktreeCount::Unavailable)?;
+        let (git_dir, _) = policy.open_directory(&git_dir)?;
+        let registrations = git_dir.parent().ok_or(CheckoutError::Unavailable)?;
         if registrations.file_name() != Some(OsStr::new("worktrees")) {
-            return Err(WorktreeCount::Unavailable);
+            return Err(CheckoutError::Unavailable);
         }
-        let common = registrations.parent().ok_or(WorktreeCount::Unavailable)?;
+        let common = registrations.parent().ok_or(CheckoutError::Unavailable)?;
         if live_checkout(policy, common, &git_dir)?.as_deref() != Some(checkout) {
-            return Err(WorktreeCount::Unavailable);
+            return Err(CheckoutError::Unavailable);
         }
         let common = common.to_path_buf();
         (git_dir, common)
     } else {
-        return Err(WorktreeCount::Unavailable);
+        return Err(CheckoutError::Invalid);
     };
     for name in ["objects", "refs"] {
-        policy
-            .open_directory(&common.join(name))
-            .map_err(|_| WorktreeCount::Unavailable)?;
+        let path = common.join(name);
+        if marker_kind(policy, &path)?.is_none() {
+            return Err(CheckoutError::Invalid);
+        }
+        policy.open_directory(&path)?;
     }
     Ok(Some((git, common)))
 }
@@ -236,66 +268,63 @@ fn live_checkout(
     policy: &AccessPolicy,
     common: &Path,
     registration: &Path,
-) -> Result<Option<PathBuf>, WorktreeCount> {
+) -> Result<Option<PathBuf>, CheckoutError> {
     let bytes = read_required(policy, &registration.join("gitdir"))?;
     let marker = pointer(registration, &bytes, b"")?;
     if marker.file_name() != Some(OsStr::new(".git")) {
-        return Err(WorktreeCount::Unavailable);
+        return Err(CheckoutError::Unavailable);
     }
-    let checkout = marker.parent().ok_or(WorktreeCount::Unavailable)?;
+    let checkout = marker.parent().ok_or(CheckoutError::Unavailable)?;
     let (checkout, _) = match policy.open_directory(checkout) {
         Ok(directory) => directory,
         Err(FolderAccess::Missing) => return Ok(None),
-        Err(_) => return Err(WorktreeCount::Unavailable),
+        Err(access) => return Err(access.into()),
     };
     let marker = checkout.join(".git");
     match marker_kind(policy, &marker)? {
         Some(EntryKind::File) => {}
         None | Some(EntryKind::Directory) => return Ok(None),
-        Some(_) => return Err(WorktreeCount::Unavailable),
+        Some(_) => return Err(CheckoutError::Unavailable),
     }
     let reference = checkout_reference(policy, &checkout, &marker)?;
     let (reference, _) = match policy.open_directory(&reference) {
         Ok(directory) => directory,
         Err(FolderAccess::Missing) => return Ok(None),
-        Err(_) => return Err(WorktreeCount::Unavailable),
+        Err(access) => return Err(access.into()),
     };
     if reference != registration {
         return Ok(None);
     }
     let bytes = read_required(policy, &registration.join("commondir"))?;
     let declared_common = pointer(registration, &bytes, b"")?;
-    let (declared_common, _) = policy
-        .open_directory(&declared_common)
-        .map_err(|_| WorktreeCount::Unavailable)?;
+    let (declared_common, _) = policy.open_directory(&declared_common)?;
     if declared_common != common {
-        return Err(WorktreeCount::Unavailable);
+        return Err(CheckoutError::Unavailable);
     }
     verify_head(policy, registration)?;
     Ok(Some(checkout))
 }
 
-fn marker_kind(policy: &AccessPolicy, marker: &Path) -> Result<Option<EntryKind>, WorktreeCount> {
-    policy.kind(marker).map_err(|_| WorktreeCount::Unavailable)
+fn marker_kind(policy: &AccessPolicy, marker: &Path) -> Result<Option<EntryKind>, CheckoutError> {
+    policy.kind(marker).map_err(CheckoutError::from)
 }
 
 fn checkout_reference(
     policy: &AccessPolicy,
     checkout: &Path,
     marker: &Path,
-) -> Result<PathBuf, WorktreeCount> {
+) -> Result<PathBuf, CheckoutError> {
     let bytes = read_required(policy, marker)?;
     pointer(checkout, &bytes, b"gitdir: ")
 }
 
-fn read_required(policy: &AccessPolicy, path: &Path) -> Result<Vec<u8>, WorktreeCount> {
+fn read_required(policy: &AccessPolicy, path: &Path) -> Result<Vec<u8>, CheckoutError> {
     policy
-        .read_regular(path, MAX_POINTER_BYTES)
-        .map_err(|_| WorktreeCount::Unavailable)?
-        .ok_or(WorktreeCount::Unavailable)
+        .read_regular(path, MAX_POINTER_BYTES)?
+        .ok_or(CheckoutError::Invalid)
 }
 
-fn verify_head(policy: &AccessPolicy, git_dir: &Path) -> Result<(), WorktreeCount> {
+fn verify_head(policy: &AccessPolicy, git_dir: &Path) -> Result<(), CheckoutError> {
     let bytes = read_required(policy, &git_dir.join("HEAD"))?;
     let head = line(&bytes)?;
     if head
@@ -305,16 +334,14 @@ fn verify_head(policy: &AccessPolicy, git_dir: &Path) -> Result<(), WorktreeCoun
     {
         Ok(())
     } else {
-        Err(WorktreeCount::Unavailable)
+        Err(CheckoutError::Invalid)
     }
 }
 
 /// Allow leading `..` in Git's relative pointers. Do not collapse `name/..`:
 /// following it could pass through a symlink.
-fn pointer(base: &Path, bytes: &[u8], prefix: &[u8]) -> Result<PathBuf, WorktreeCount> {
-    let value = bytes
-        .strip_prefix(prefix)
-        .ok_or(WorktreeCount::Unavailable)?;
+fn pointer(base: &Path, bytes: &[u8], prefix: &[u8]) -> Result<PathBuf, CheckoutError> {
+    let value = bytes.strip_prefix(prefix).ok_or(CheckoutError::Invalid)?;
     let path = Path::new(line(value)?);
     let mut resolved = if path.is_absolute() {
         PathBuf::new()
@@ -333,24 +360,24 @@ fn pointer(base: &Path, bytes: &[u8], prefix: &[u8]) -> Result<PathBuf, Worktree
                 started = true;
                 resolved.push(name);
             }
-            _ => return Err(WorktreeCount::Unavailable),
+            _ => return Err(CheckoutError::Unavailable),
         }
     }
     if bounded_path(&resolved) {
         Ok(resolved)
     } else {
-        Err(WorktreeCount::Unavailable)
+        Err(CheckoutError::Unavailable)
     }
 }
 
-fn line(bytes: &[u8]) -> Result<&str, WorktreeCount> {
+fn line(bytes: &[u8]) -> Result<&str, CheckoutError> {
     let bytes = bytes
         .strip_suffix(b"\r\n")
         .or_else(|| bytes.strip_suffix(b"\n"))
         .unwrap_or(bytes);
-    let text = std::str::from_utf8(bytes).map_err(|_| WorktreeCount::Unavailable)?;
+    let text = std::str::from_utf8(bytes).map_err(|_| CheckoutError::Unavailable)?;
     if text.is_empty() || text.chars().any(char::is_control) {
-        return Err(WorktreeCount::Unavailable);
+        return Err(CheckoutError::Invalid);
     }
     Ok(text)
 }
