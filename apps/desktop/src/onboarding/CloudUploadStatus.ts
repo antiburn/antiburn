@@ -94,7 +94,6 @@ export class CloudUploadStatusReader {
 }
 
 const numbers = new Intl.NumberFormat()
-const time = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "numeric" })
 const units = ["byte", "kilobyte", "megabyte", "gigabyte", "terabyte"] as const
 
 function byteCount(bytes: number) {
@@ -113,14 +112,13 @@ function uploads(count: number) {
 
 type UploadMessage = { phase: string; detail?: string; announcement?: string }
 
-/** Use worker evidence for action labels and queue evidence for owed counts. */
+/** Report current activity and show exact totals only after a complete check. */
 export function cloudUploadMessage(
   status: CloudFolderSyncStatus,
   requested: boolean,
 ): UploadMessage {
   const { check, uploadsLeft, sessionsLeft, bytesLeft, lastCheckedAt } = status
   const complete = status.coverageComplete && !status.discovering
-  const lastCheck = lastCheckedAt === null ? null : time.format(lastCheckedAt * 1000)
   const remaining = complete
     ? sessionsLeft === uploadsLeft
       ? `${uploads(uploadsLeft)} left`
@@ -142,13 +140,10 @@ export function cloudUploadMessage(
   if (status.preparing && uploadsLeft > 0)
     return { phase: "Preparing an upload", detail: remaining }
   if (requested || check?.phase === "requested") return { phase: "Sync requested" }
-  if (check?.phase === "running" || status.discovering) {
-    if (uploadsLeft > 0)
-      return { phase: "Checking for sessions", detail: `at least ${uploads(uploadsLeft)} left` }
-    if (check?.phase === "running" || lastCheck === null)
-      return { phase: "Checking for sessions…" }
-    return { phase: "Last checked", detail: `at ${lastCheck}` }
-  }
+  if (check?.phase === "running" || status.discovering)
+    return uploadsLeft > 0
+      ? { phase: "Checking for sessions", detail: `at least ${uploads(uploadsLeft)} left` }
+      : { phase: "Checking for sessions…" }
   if (status.awaitingConfirmation > 0)
     return {
       phase: `Waiting for Cloud to confirm ${uploads(status.awaitingConfirmation)}`,
@@ -163,11 +158,12 @@ export function cloudUploadMessage(
   if (uploadsLeft > 0)
     return {
       phase: complete
-        ? `${uploads(uploadsLeft)} queued`
-        : `At least ${uploads(uploadsLeft)} pending`,
-      announcement: "Uploads queued",
+        ? `${uploads(uploadsLeft)} left`
+        : `At least ${uploads(uploadsLeft)} left`,
+      announcement: "Uploads left",
     }
   if (complete) return { phase: "Up to date" }
-  if (lastCheckedAt !== null) return { phase: "No uploads queued at last check" }
+  if (lastCheckedAt !== null || check?.phase === "failed")
+    return { phase: "Could not check all sessions for upload." }
   return { phase: "Waiting to check for sessions" }
 }

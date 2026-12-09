@@ -715,6 +715,10 @@ async fn check_interrupted_workspace_fanout(change_policy: bool) {
         .map(|n| folder(&owner, &format!("folder-{n}"), &format!("workspace-{n}")))
         .collect();
     let revision = save(&queue, &owner, 0, choices.clone()).await;
+    while queue.reevaluate_saved_page().await.unwrap() {}
+    let progress = queue.policy_progress(&owner).await.unwrap();
+    assert!(progress.coverage.discovering);
+    assert!(!progress.routing_pending);
     let connection = rusqlite::Connection::open(tree.db_path()).unwrap();
     connection
         .execute_batch(
@@ -738,7 +742,9 @@ async fn check_interrupted_workspace_fanout(change_policy: bool) {
             .await
             .is_err()
     );
-    assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 8);
+    let progress = queue.policy_progress(&owner).await.unwrap();
+    assert_eq!(progress.uploads_left, 8);
+    assert!(progress.routing_pending);
     assert_eq!(
         queue
             .load_source_cursor(&owner, SCOPE)
@@ -804,10 +810,9 @@ async fn check_interrupted_workspace_fanout(change_policy: bool) {
         .unwrap();
     assert_eq!(resumed.new_deliveries, 10);
     assert_eq!(resumed.cursor.sequence, 1);
-    assert_eq!(
-        queue.policy_progress(&owner).await.unwrap().uploads_left,
-        10
-    );
+    let progress = queue.policy_progress(&owner).await.unwrap();
+    assert_eq!(progress.uploads_left, 10);
+    assert!(!progress.routing_pending);
     assert!(
         queue
             .resume_source_page(&owner, SCOPE)
@@ -916,19 +921,15 @@ async fn new_workspace_reevaluates_saved_pages_without_advancing_the_source() {
 
     let next = save(&queue, &owner, revision, [personal, team].into()).await;
     assert!(next > revision);
-    assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 1);
-    assert!(
-        queue
-            .policy_progress(&owner)
-            .await
-            .unwrap()
-            .coverage
-            .discovering
-    );
+    let progress = queue.policy_progress(&owner).await.unwrap();
+    assert_eq!(progress.uploads_left, 1);
+    assert!(progress.coverage.discovering);
+    assert!(progress.routing_pending);
     while queue.reevaluate_saved_page().await.unwrap() {}
     let progress = queue.policy_progress(&owner).await.unwrap();
     assert_eq!((progress.sessions_left, progress.uploads_left), (1, 2));
     assert!(progress.coverage.is_complete());
+    assert!(!progress.routing_pending);
     assert_eq!(
         queue.load_source_cursor(&owner, SCOPE).await.unwrap(),
         first.cursor

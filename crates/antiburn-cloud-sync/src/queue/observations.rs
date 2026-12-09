@@ -1190,13 +1190,17 @@ fn reevaluate_page(tx: &Transaction<'_>) -> Result<bool> {
     Ok(true)
 }
 
-pub(super) fn coverage(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<Coverage> {
+/// Read durable coverage and report whether saved work still needs routing.
+pub(super) fn coverage(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<(Coverage, bool)> {
     let policy = PolicyStore::load(tx, owner)?;
     if policy.approvals.is_empty() {
-        return Ok(Coverage {
-            discovering: false,
-            gaps: Default::default(),
-        });
+        return Ok((
+            Coverage {
+                discovering: false,
+                gaps: Default::default(),
+            },
+            false,
+        ));
     }
     let owner_key = serde_json::to_string(owner)?;
     let inventory: Option<String> = tx
@@ -1222,13 +1226,14 @@ pub(super) fn coverage(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<Cove
     if recovery {
         result.gaps.insert(CoverageGap::StorageUnavailable);
     }
-    result.discovering |= tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sync_policy_reevaluation WHERE owner = ?1)
+    let routing_pending: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sync_policy_reevaluation WHERE owner = ?1 AND revision = ?2)
              OR EXISTS (SELECT 1 FROM sync_pending_source_pages
                         WHERE owner = ?1 AND json_extract(work, '$.revision') = ?2)",
         params![owner_key, policy.revision],
         |row| row.get::<_, bool>(0),
     )?;
+    result.discovering |= routing_pending;
     let scopes = policy
         .approvals
         .iter()
@@ -1251,5 +1256,5 @@ pub(super) fn coverage(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<Cove
             result.gaps.insert(serde_json::from_str(&gap)?);
         }
     }
-    Ok(result)
+    Ok((result, routing_pending))
 }

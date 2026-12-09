@@ -424,7 +424,7 @@ impl Queue {
     /// Read coverage and owed work beside the host's saved selection. Use the
     /// same read transaction so a reply never mixes different policy revisions.
     pub fn policy_progress_in(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<SyncProgress> {
-        let coverage = super::observations::coverage(tx, owner)?;
+        let (coverage, routing_pending) = super::observations::coverage(tx, owner)?;
         let counts = Self::outstanding_in(
             tx,
             &super::Service {
@@ -442,6 +442,7 @@ impl Queue {
         };
         Ok(SyncProgress {
             coverage,
+            routing_pending,
             sessions_left: usize::try_from(counts.sessions)
                 .map_err(|_| PolicyError::InvalidRecord)?,
             uploads_left: usize::try_from(counts.uploads)

@@ -80,6 +80,8 @@ pub enum BytesLeft {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SyncProgress {
     pub coverage: Coverage,
+    /// Saved source pages or policy changes still need routing decisions.
+    pub routing_pending: bool,
     pub sessions_left: usize,
     pub uploads_left: usize,
     pub bytes_left: BytesLeft,
@@ -119,6 +121,7 @@ impl SyncProgress {
         };
         Self {
             coverage,
+            routing_pending: false,
             sessions_left,
             uploads_left,
             bytes_left,
