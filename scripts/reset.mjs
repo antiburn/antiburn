@@ -379,6 +379,7 @@ function checkAppClosed() {
 /** Reset only the selected app's Files and Folders decisions after data removal. */
 async function resetMacosFolderAccess(id, signal) {
   const failed = [];
+  let unknownBundle = false;
   for (const service of macosFolderServices) {
     await checkInterrupt(signal);
     checkAppClosed();
@@ -387,13 +388,18 @@ async function resetMacosFolderAccess(id, signal) {
       timeout: 10_000,
     });
     if (result.status !== 0) {
+      unknownBundle ||= /no such bundle identifier/i.test(result.stderr ?? "");
       const reason = result.error?.code ?? result.signal ?? `exit ${result.status}`;
       failed.push(`${service} (${reason})`);
     }
   }
   await checkInterrupt(signal);
-  if (failed.length)
-    stop(`Could not reset macOS folder access for ${id}: ${failed.join(", ")}.`);
+  if (failed.length) {
+    const recovery = unknownBundle
+      ? " macOS did not find this bundle ID. Open the matching bundled app once, then quit it before retrying."
+      : "";
+    stop(`Could not reset macOS folder access for ${id}: ${failed.join(", ")}.${recovery}`);
+  }
   console.log(`Reset macOS Files and Folders permissions for ${id}.`);
 }
 
@@ -597,6 +603,29 @@ async function reset(profile, signal) {
     return existing;
   }
 
+  async function verifyRemoval() {
+    const otherTargets = targets.slice(1);
+    const states = await walkTargets(otherTargets, false, signal);
+    // Desktop can reopen the database while the other checks or the data walk run.
+    checkAppClosed();
+    const [dataState] = await walkTargets([dataDirectory], false, signal);
+    checkAppClosed();
+    await checkInterrupt(signal);
+    let remaining = otherTargets[states.indexOf("present")];
+    // A process can recreate the database and exit during the last process check.
+    if (
+      !remaining &&
+      (dataState === "present" ||
+        fs.lstatSync(dataDirectory.path, { throwIfNoEntry: false }))
+    )
+      remaining = dataDirectory;
+    if (remaining)
+      stop(
+        `Desktop storage still exists after removal: ${remaining.label}. Keep Desktop closed and stop any process that can recreate this storage.`,
+      );
+    return states.includes("protected");
+  }
+
   console.log(
     "Quit both Desktop profiles and stop any running antiburn CLI commands.",
   );
@@ -671,28 +700,12 @@ async function reset(profile, signal) {
           `The macOS preferences cleanup did not finish. Swift helper exited with status ${status}.`,
         );
     }
-    const otherTargets = targets.slice(1);
-    const states = await walkTargets(otherTargets, false, signal);
-    // Desktop can reopen the database while the other checks or the data walk run.
-    checkAppClosed();
-    const [dataState] = await walkTargets([dataDirectory], false, signal);
-    checkAppClosed();
-    await checkInterrupt(signal);
-    let remaining = otherTargets[states.indexOf("present")];
-    // A process can recreate the database and exit during the last process check.
-    if (
-      !remaining &&
-      (dataState === "present" ||
-        fs.lstatSync(dataDirectory.path, { throwIfNoEntry: false }))
-    )
-      remaining = dataDirectory;
-    if (remaining) {
-      stop(
-        `Desktop storage still exists after removal: ${remaining.label}. Keep Desktop closed and stop any process that can recreate this storage.`,
-      );
+    let protectedCookies = await verifyRemoval();
+    if (macos) {
+      await resetMacosFolderAccess(id, signal);
+      protectedCookies = await verifyRemoval();
     }
-    if (macos) await resetMacosFolderAccess(id, signal);
-    if (states.includes("protected")) {
+    if (protectedCookies) {
       console.error(
         `macOS denied access to ~/Library/Cookies/${id}.binarycookies. This legacy cookie may remain. Check that exact file from a terminal with access.`,
       );

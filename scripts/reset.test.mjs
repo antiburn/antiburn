@@ -212,9 +212,14 @@ const spawn = childProcess.spawnSync;
 childProcess.spawnSync = (command, args, options) => {
   if (basename(command) !== "tccutil") return spawn(command, args, options);
   fs.appendFileSync(process.env.TEST_TCC_LOG, JSON.stringify(args) + "\\n");
+  if (args[1] === "SystemPolicyDownloadsFolder" && process.env.TEST_RESTORE_DURING_TCC_RESET)
+    fs.renameSync(process.env.TEST_RESTORE_DURING_TCC_RESET, process.env.TEST_DATA_DIRECTORY);
   const status = command !== "/usr/bin/tccutil" ||
-    args[1] === process.env.TEST_TCC_FAILURE ? 1 : 0;
-  return { status, stdout: "", stderr: "" };
+    args[1] === process.env.TEST_TCC_FAILURE || process.env.TEST_TCC_UNKNOWN_BUNDLE ? 1 : 0;
+  return {
+    status, stdout: "",
+    stderr: process.env.TEST_TCC_UNKNOWN_BUNDLE ? "No such bundle identifier" : "",
+  };
 };
 const open = fs.openSync;
 fs.openSync = (path, ...args) => {
@@ -1098,6 +1103,7 @@ for (const [when, variable] of [
   ["when the Swift helper exits", "TEST_RESTORE_ON_SWIFT_EXIT"],
   ["during cache verification", "TEST_RESTORE_DURING_VERIFY"],
   ["during the final process check", "TEST_RESTORE_ON_FINAL_PROCESS_CHECK"],
+  ["during the permission reset", "TEST_RESTORE_DURING_TCC_RESET"],
 ]) {
   test(`macOS debug reset fails if the onboarding database returns ${when}`, (t) => {
     const { files, home, preserved, run } = setup(t, "Darwin");
@@ -1168,6 +1174,15 @@ test("macOS reset reports a failed folder service and can retry without the data
   assert.match(retried.output, /database is already absent/);
   assert.deepEqual(folderAccessCalls(), [...expected, ...expected]);
   preserved(files.dev);
+});
+
+test("macOS reset explains how to retry for an unregistered bundle", (t) => {
+  const { files, preserved, run } = setup(t, "Darwin");
+  const result = run(["dev"], "reset dev", { TEST_TCC_UNKNOWN_BUNDLE: "1" });
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, /Open the matching bundled app once/);
+  assert.doesNotMatch(result.output, /Start the dev app/);
+  preserved(files.release);
 });
 
 test("macOS protects a release data directory that links into debug storage", (t) => {
