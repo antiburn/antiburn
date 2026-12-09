@@ -347,25 +347,29 @@ pub(crate) async fn cloud_folder_sync_now(
     if account.availability == Availability::DeviceAccess || !host.ready.load(Ordering::Acquire) {
         return Err("Cloud sync is unavailable.".into());
     }
-    let admission = lock_reviewed_account(&app, &account).await?;
-    let owner = account.owner.clone();
-    let current = host
+    let handle = app.clone();
+    let id = host
         .queue()
         .await?
         .read(move |tx| {
+            let controller = handle.state::<super::Controller>();
+            // The queue has already admitted this read. Do not hold account
+            // admission while waiting behind another queue operation.
+            let _admission = controller.account_admission.try_lock()?;
+            anyhow::ensure!(
+                controller.account_generation.load(Ordering::Acquire) == account.generation
+            );
+            anyhow::ensure!(
+                saved_revision(tx, &account.owner)? == revision
+                    && !Queue::paused_in(tx, &account.owner)?
+                    && !PolicyStore::load(tx, &account.owner)?.approvals.is_empty()
+            );
             Ok::<_, anyhow::Error>(
-                saved_revision(tx, &owner)? == revision
-                    && !Queue::paused_in(tx, &owner)?
-                    && !PolicyStore::load(tx, &owner)?.approvals.is_empty(),
+                checks(&controller.folder_sync).request(Scope::new(&account, revision)),
             )
         })
         .await
-        .map_err(|_| "Could not read saved folder choices.")?;
-    if !current {
-        return Err("These folder choices cannot sync right now.".into());
-    }
-    let id = checks(host).request(Scope::new(&account, revision));
-    drop(admission);
+        .map_err(|_| "Could not start a sync check. Try again.")?;
     host.wake.notify_one();
     notify(&app);
     Ok(id)
