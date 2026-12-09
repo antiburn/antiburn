@@ -29,6 +29,7 @@ import { siGithub } from "simple-icons"
 import { Tooltip, TooltipPortalContext } from "../components/presentation/Tooltip"
 import { ScrollPane } from "../components/ui/ScrollPane"
 import { folderSyncUploadScope } from "../lib/cloudFolderSync"
+import { mergePickedFolders } from "./folderSyncCatalog"
 import {
   addFolderToDraft,
   confirmFolderOverlap,
@@ -51,6 +52,7 @@ import {
   setFolderExpanded,
   setFolderWorkspace,
   type Folder,
+  type FolderPickerChanges,
   type FolderSyncActions,
   type FolderSyncDraft,
   type FolderSyncInputs,
@@ -58,11 +60,6 @@ import {
   type FolderSyncSeed,
   type Workspace,
 } from "./folderSyncDraft"
-import {
-  mergePickedFolders,
-  recordPickedFolders,
-  type PickedFolders,
-} from "./folderSyncCatalog"
 import "./onboarding.css"
 import "./folder-sync-step.css"
 
@@ -107,7 +104,9 @@ function WorkspacePicker({
   const selected = workspaces.find((workspace) => workspace.id === value)
   const selectedLabel = selected
     ? `${workspaceLabel(selected)}${selected.unavailableReason ? " (access needed)" : ""}`
-    : "Choose workspace"
+    : value === null
+      ? "Choose workspace"
+      : "Workspace unavailable"
   const attachMenu = useCallback((node: HTMLDivElement | null) => {
     if (!node) return
     let attached = true
@@ -622,7 +621,7 @@ export function CloudFolderSyncStep({
   notice?: ReactNode
   addFolderButton?: RefObject<HTMLButtonElement | null>
 }) {
-  const [pickedFolders, setPickedFolders] = useState<PickedFolders | null>(null)
+  const [pickedFolders, setPickedFolders] = useState<FolderPickerChanges | null>(null)
   const latestHostInputs = useRef(hostInputs)
   const inputs =
     !confirmation && pickedFolders
@@ -915,12 +914,14 @@ export function CloudFolderSyncStep({
             outcome.folders ? { ...inputs, folders: outcome.folders } : inputs,
           )
         } else {
-          const nextPicked = outcome.folders
-            ? recordPickedFolders(
-                pickedFolders ?? { additions: new Map(), parents: new Map() },
-                inputs.folders,
-                outcome.folders,
-              )
+          const nextPicked = outcome.changes
+            ? {
+                additions: [...(pickedFolders?.additions ?? []), ...outcome.changes.additions],
+                parentChanges: [
+                  ...(pickedFolders?.parentChanges ?? []),
+                  ...outcome.changes.parentChanges,
+                ],
+              }
             : pickedFolders
           const host = latestHostInputs.current
           setPickedFolders(nextPicked)

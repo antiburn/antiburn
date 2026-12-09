@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { cloudFolderSyncBinding } from "../lib/cloudFolderSync"
 import { cloudDevScenarios, createCloudDevPort } from "./cloudDevPort"
+
+vi.mock("@tauri-apps/api/path", () => ({ homeDir: async () => "/Users/fixture" }))
+
 describe("Cloud Dev simulation", () => {
   afterEach(() => vi.useRealTimers())
   it("loads every menu scenario without selecting local folders", async () => {

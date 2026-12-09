@@ -49,9 +49,24 @@ export type FolderSyncSeed = {
   /** Once set, only the reviewed folder IDs can inherit an assignment. */
   reviewedIds?: readonly FolderId[]
 }
-/** A picker selects a folder and can update the catalog with its path and hierarchy. */
+/** Catalog changes based on the folder list passed to the picker. */
+export type FolderPickerChanges = {
+  additions: readonly Folder[]
+  parentChanges: readonly {
+    folderId: FolderId
+    before: FolderId | null
+    after: FolderId | null
+  }[]
+}
+/** A picker selects a folder and can return changes to the catalog. */
 export type PickerOutcome =
-  { kind: "picked"; folderId: FolderId; folders?: readonly Folder[] } | { kind: "cancelled" }
+  | {
+      kind: "picked"
+      folderId: FolderId
+      folders?: readonly Folder[]
+      changes?: FolderPickerChanges
+    }
+  | { kind: "cancelled" }
 export type AccessOutcome =
   | FolderAccessState
   | "granted"
@@ -113,6 +128,9 @@ export type FolderSyncRemoval = {
 }
 
 type Index = { byId: Map<FolderId, Folder>; children: Map<FolderId, Folder[]> }
+function hasWorkspace(inputs: FolderSyncInputs, workspaceId: WorkspaceId): boolean {
+  return inputs.workspaces.some((workspace) => workspace.id === workspaceId)
+}
 function indexFolders(inputs: FolderSyncInputs): Index {
   const byId = new Map(inputs.folders.map((folder) => [folder.id, folder]))
   const children = new Map<FolderId, Folder[]>()
@@ -470,7 +488,9 @@ export function getFolderSyncOverlap(
   })
   const firstRoot = affectedRoots[0]
   const sharedWorkspaceId =
-    firstRoot && affectedRoots.every((root) => root.workspaceId === firstRoot.workspaceId)
+    firstRoot &&
+    affectedRoots.every((root) => root.workspaceId === firstRoot.workspaceId) &&
+    hasWorkspace(inputs, firstRoot.workspaceId)
       ? firstRoot.workspaceId
       : null
   return { affectedRoots, sharedWorkspaceId }
@@ -514,7 +534,7 @@ export function addFolderToDraft(
   if (state.covered) return reveal(index, draft, state.blockedBy ?? folderId)
   if (getFolderSyncOverlap(inputs, draft, folderId).affectedRoots.length) return draft
   if (state.excludedBy === folderId) return restoreFolderInDraft(inputs, draft, folderId)
-  if (!workspaceId) return draft
+  if (!workspaceId || !hasWorkspace(inputs, workspaceId)) return draft
   return reviewBranch(
     index,
     {
@@ -557,7 +577,7 @@ export function confirmFolderOverlap(
 ): FolderSyncDraft {
   const index = indexFolders(inputs)
   const overlap = getFolderSyncOverlap(inputs, draft, folderId)
-  if (!overlap.affectedRoots.length) return draft
+  if (!overlap.affectedRoots.length || !hasWorkspace(inputs, workspaceId)) return draft
   const affected = new Set(overlap.affectedRoots.map((root) => root.folderId))
   const first = draft.roots.findIndex((root) => affected.has(root.folderId))
   const roots = draft.roots.filter((root) => !affected.has(root.folderId))
@@ -584,7 +604,7 @@ export function setFolderWorkspace(
 ): FolderSyncDraft {
   const index = indexFolders(inputs)
   const state = membership(index, draft, folderId)
-  if (!state.covered || !inputs.workspaces.some((item) => item.id === workspaceId)) return draft
+  if (!state.covered || !hasWorkspace(inputs, workspaceId)) return draft
   if (state.rootId === folderId)
     return {
       ...draft,
@@ -672,6 +692,7 @@ export function removeFolderFromDraft(
   else if (inserted.length) roots.splice(at + 1, 0, ...inserted)
   const assignments = { ...draft.assignments }
   const reviewed = draft.reviewedIds && new Set(draft.reviewedIds)
+  const previewScopes = draft.retainedExclusionScopes
   const parentRoot = membership(index, { ...draft, roots }, folderId).rootId
   const needsExclusion = !isRoot || parentRoot !== null
   if (isRoot) {
@@ -689,28 +710,44 @@ export function removeFolderFromDraft(
       delete assignments[folder.id]
       reviewed?.delete(folder.id)
       const excludedAt = excludedIds.indexOf(folder.id)
-      if (excludedAt >= 0) excludedIds.splice(excludedAt, 1)
+      if (excludedAt >= 0 && !previewScopes?.[folder.id]) excludedIds.splice(excludedAt, 1)
     }
   for (const child of retained) delete assignments[child.folderId]
-  const previewScopes = draft.retainedExclusionScopes
   const retainedExclusionScopes: Record<FolderId, FolderId> = {}
   if (previewScopes) {
     const remainingBranches = new Set(roots.flatMap((root) => ancestry(index, root.folderId)))
     const rootIds = new Set(roots.map((root) => root.folderId))
+    const discardedBranches = new Set<FolderId>()
+    if (isRoot && retained.length === 0) discardedBranches.add(folderId)
     excludedIds = excludedIds.filter((id) => {
       const chain = ancestry(index, id)
-      if (chain.some((ancestor) => rootIds.has(ancestor))) return true
+      const priorScope = previewScopes[id]
+      if (chain.some((ancestor) => rootIds.has(ancestor))) {
+        if (priorScope) retainedExclusionScopes[id] = priorScope
+        return true
+      }
       const scope =
-        isRoot && retained.length && chain.includes(folderId) ? folderId : previewScopes[id]
+        isRoot && retained.length && chain.includes(folderId) ? folderId : priorScope
       if (!scope) return true
       if (remainingBranches.has(scope)) {
         retainedExclusionScopes[id] = scope
         return true
       }
-      delete assignments[id]
+      discardedBranches.add(id)
       reviewed?.delete(id)
       return false
     })
+    if (discardedBranches.size) {
+      for (const id of Object.keys(assignments)) {
+        const chain = ancestry(index, id)
+        if (chain.some((ancestor) => rootIds.has(ancestor))) continue
+        if (
+          discardedBranches.has(id) ||
+          chain.some((ancestor) => discardedBranches.has(ancestor))
+        )
+          delete assignments[id]
+      }
+    }
   }
   const reviewedIds = reviewed && [...reviewed]
   return {
