@@ -60,7 +60,7 @@ test("shows only the primary checkout with a worktree count in narrow Settings",
   const toggle = page.getByRole("switch", { name: "Upload sessions to Antiburn Cloud" })
   const sync = page.getByRole("button", { name: "Sync now" })
   const statusText = "At least 12,345 sessions left · 2 uploading (at least 8 MB remaining)"
-  const status = page.getByText(statusText)
+  const status = page.getByTitle(statusText)
   await expect(status).toHaveCSS("white-space", "nowrap")
   await expect(status).toHaveAttribute("title", statusText)
   expect(await status.evaluate((line) => line.scrollWidth > line.clientWidth)).toBe(true)
