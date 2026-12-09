@@ -146,13 +146,19 @@ fn common_directory(
 }
 
 /// A live registration needs a readable checkout with the exact reverse
-/// pointer. A removed checkout or a new clone in its place does not count.
+/// pointer. A registration with no `gitdir`, a removed checkout, or a new
+/// clone in its place does not count.
 fn live_checkout(
     policy: &AccessPolicy,
     common: &Path,
     registration: &Path,
 ) -> Result<Option<PathBuf>, WorktreeCount> {
-    let bytes = read_required(policy, &registration.join("gitdir"))?;
+    let Some(bytes) = policy
+        .read_regular(&registration.join("gitdir"), MAX_POINTER_BYTES)
+        .map_err(|_| WorktreeCount::Unavailable)?
+    else {
+        return Ok(None);
+    };
     let marker = pointer(registration, &bytes, b"")?;
     if marker.file_name() != Some(OsStr::new(".git")) {
         return Err(WorktreeCount::Unavailable);
