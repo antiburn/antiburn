@@ -333,12 +333,14 @@ impl Lane {
                 WHERE (paused.issuer, paused.resource, paused.account_id) =
                       (jobs.issuer, jobs.resource, jobs.account_id)
             ))";
-        const DESTINATION_READY_AT: &str =
-            "CASE WHEN state IN ('accepted', 'cancelled') THEN 0 ELSE coalesce((
-                SELECT retry.ready_at_ms FROM sync_destination_retries AS retry
-                WHERE (retry.issuer, retry.resource, retry.account_id, retry.destination_id) =
-                      (jobs.issuer, jobs.resource, jobs.account_id, jobs.destination_id)
-            ), 0) END";
+        const SERVICE_READY_AT: &str = "CASE WHEN state IN ('accepted', 'cancelled') THEN 0
+            ELSE max(
+                coalesce((SELECT ready_at_ms FROM sync_delivery_retries
+                          WHERE capture_id = jobs.capture_id), 0),
+                coalesce((SELECT retry.ready_at_ms FROM sync_destination_retries AS retry
+                          WHERE (retry.issuer, retry.resource, retry.account_id, retry.destination_id) =
+                                (jobs.issuer, jobs.resource, jobs.account_id, jobs.destination_id)), 0)
+            ) END";
         let (states, ready, priority) = match self {
             Self::Export => (
                 "state = 'selected'",
@@ -365,7 +367,7 @@ impl Lane {
         // priority index can find the newest without reading all ready rows.
         let mut sample = tx.prepare(&format!(
             "SELECT capture_id FROM {candidates} WHERE {filter} {spool_filter}
-                 AND ready_at_ms <= ?1 AND {ELIGIBLE} AND ({DESTINATION_READY_AT}) <= ?1 LIMIT 2"
+                 AND ready_at_ms <= ?1 AND {ELIGIBLE} AND ({SERVICE_READY_AT}) <= ?1 LIMIT 2"
         ))?;
         let mut rows = sample.query(args)?;
         let Some(first) = rows
@@ -375,9 +377,9 @@ impl Lane {
         else {
             let deadline = tx.query_row(
                 &format!(
-                    "SELECT min(max(jobs.ready_at_ms, ({DESTINATION_READY_AT})))
+                    "SELECT min(max(jobs.ready_at_ms, ({SERVICE_READY_AT})))
                      FROM {candidates} WHERE {filter} {spool_filter}
-                     AND {ELIGIBLE} AND (jobs.ready_at_ms > ?1 OR ({DESTINATION_READY_AT}) > ?1)"
+                     AND {ELIGIBLE} AND (jobs.ready_at_ms > ?1 OR ({SERVICE_READY_AT}) > ?1)"
                 ),
                 args,
                 |row| row.get(0),
@@ -396,7 +398,7 @@ impl Lane {
                             FROM sync_deliveries INDEXED BY {priority}
                             WHERE {filter} ORDER BY {ORDER} LIMIT 16
                          ) AS jobs WHERE ready_at_ms <= ?1 AND {ELIGIBLE}
-                         AND ({DESTINATION_READY_AT}) <= ?1
+                         AND ({SERVICE_READY_AT}) <= ?1
                          ORDER BY {ORDER} LIMIT 1"
                     ),
                     params![now, active[0], active[1], active[2]],
@@ -412,7 +414,7 @@ impl Lane {
                     &format!(
                         "SELECT capture_id FROM {candidates} WHERE {filter} {spool_filter}
                          AND ready_at_ms <= ?1 AND {ELIGIBLE}
-                         AND ({DESTINATION_READY_AT}) <= ?1 ORDER BY {ORDER} LIMIT 1"
+                         AND ({SERVICE_READY_AT}) <= ?1 ORDER BY {ORDER} LIMIT 1"
                     ),
                     args,
                     |row| row.get(0),
@@ -495,6 +497,12 @@ impl Queue {
                          ready_at_ms INTEGER NOT NULL,
                          PRIMARY KEY (issuer, resource, account_id, destination_id)
                      ) STRICT;
+                     CREATE TABLE IF NOT EXISTS sync_delivery_retries (
+                         capture_id TEXT PRIMARY KEY NOT NULL,
+                         ready_at_ms INTEGER NOT NULL
+                     ) STRICT;
+                     CREATE INDEX IF NOT EXISTS sync_delivery_retry_deadline
+                     ON sync_delivery_retries (ready_at_ms);
                      CREATE TABLE IF NOT EXISTS sync_deliveries (
                          capture_id TEXT PRIMARY KEY NOT NULL,
                          issuer TEXT NOT NULL,
@@ -799,9 +807,17 @@ impl Queue {
                  WHERE job.issuer = ?1 AND job.resource = ?2 AND job.account_id = ?3
                    AND job.state IN ('selected', 'frozen')
              ), (
-                 SELECT count(*) FROM sync_deliveries
-                 WHERE issuer = ?1 AND resource = ?2 AND account_id = ?3
-                   AND state IN ('selected', 'frozen') AND failures > 0 AND ready_at_ms > ?4
+                 SELECT count(*) FROM (
+                     SELECT capture_id FROM sync_deliveries
+                     WHERE issuer = ?1 AND resource = ?2 AND account_id = ?3
+                       AND state IN ('selected', 'frozen') AND failures > 0 AND ready_at_ms > ?4
+                     UNION
+                     SELECT job.capture_id FROM sync_delivery_retries AS retry
+                     CROSS JOIN sync_deliveries AS job USING (capture_id)
+                     WHERE retry.ready_at_ms > ?4
+                       AND job.issuer = ?1 AND job.resource = ?2 AND job.account_id = ?3
+                       AND job.state IN ('selected', 'frozen')
+                 )
              )",
             params![service.issuer, service.resource, account_id, now_ms()],
             |row| {
@@ -1035,13 +1051,13 @@ impl Queue {
                         .then_some(progress.required_transfer_bytes),
                     progress.confirmed_upload_bytes,
                     progress.reused_bytes,
-                    clamp_to_expiry(due_at(delay), attempt_deadline)
-                        .max(service_wait.map_or(0, due_at)),
+                    clamp_to_expiry(due_at(delay), attempt_deadline),
                     attempt_deadline,
                     backoff,
                 ],
             )?;
             expect_one(updated)?;
+            record_delivery_retry(&tx, id, service_wait)?;
             if awaiting_confirmation {
                 tx.execute(
                     "INSERT OR IGNORE INTO sync_pending_integrity (capture_id) VALUES (?1)",
@@ -1112,8 +1128,8 @@ impl Queue {
             .map_err(Into::into)
     }
 
-    /// Defer a failed claim only while its state still matches. A policy
-    /// change can make the original capture immediately ready to reconcile.
+    /// Apply local backoff only while the claim's state matches. Keep any
+    /// service wait for the original capture even after a policy change.
     pub(crate) async fn defer(
         &self,
         capture_id: &str,
@@ -1129,20 +1145,15 @@ impl Queue {
             owner.check()?;
             let updated = tx.execute(
                 "UPDATE sync_deliveries
-                 SET ready_at_ms = max(?5, CASE WHEN attempt_expires_at_ms > ?3
-                                        THEN min(?2, attempt_expires_at_ms) ELSE ?2 END),
+                 SET ready_at_ms = CASE WHEN attempt_expires_at_ms > ?3
+                                        THEN min(?2, attempt_expires_at_ms) ELSE ?2 END,
                      failures = min(failures + 1, 20)
                  WHERE capture_id = ?1 AND state = ?4 AND spool_released = 0",
-                params![
-                    capture_id,
-                    due_at(delay),
-                    now_ms(),
-                    claimed_state.as_str(),
-                    service_wait.map_or(0, due_at),
-                ],
+                params![capture_id, due_at(delay), now_ms(), claimed_state.as_str(),],
             )?;
+            let retry_saved = record_delivery_retry(&tx, &capture_id, service_wait)?;
             tx.commit()?;
-            if updated != 0 {
+            if updated != 0 || retry_saved {
                 queue.publish_change();
             }
             Ok(())
@@ -1341,6 +1352,29 @@ fn open(path: &Path) -> Result<QueueConnection> {
         _access: access,
     };
     Ok(connection)
+}
+
+/// Keep server waits separate from local readiness, which a selection or
+/// policy update can reset without changing the capture ID.
+fn record_delivery_retry(
+    tx: &Transaction<'_>,
+    capture_id: &str,
+    delay: Option<Duration>,
+) -> rusqlite::Result<bool> {
+    let Some(delay) = delay else {
+        return Ok(false);
+    };
+    tx.execute(
+        "DELETE FROM sync_delivery_retries WHERE ready_at_ms <= ?1",
+        [now_ms()],
+    )?;
+    Ok(tx.execute(
+        "INSERT INTO sync_delivery_retries (capture_id, ready_at_ms) VALUES (?1, ?2)
+         ON CONFLICT (capture_id)
+         DO UPDATE SET ready_at_ms = excluded.ready_at_ms
+         WHERE excluded.ready_at_ms > sync_delivery_retries.ready_at_ms",
+        params![capture_id, due_at(delay)],
+    )? > 0)
 }
 
 fn next_receipt_expiry_in(tx: &Transaction<'_>, after_ms: i64) -> rusqlite::Result<Option<i64>> {

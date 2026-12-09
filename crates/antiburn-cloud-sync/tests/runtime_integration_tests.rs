@@ -806,7 +806,7 @@ async fn retry_hints_hold_the_delivery_or_its_destination_after_restart() {
                     "SELECT retry.ready_at_ms - unixepoch('subsec') * 1000,
                             delivery.ready_at_ms - unixepoch('subsec') * 1000
                      FROM sync_destination_retries AS retry
-                     CROSS JOIN sync_deliveries AS delivery
+                     CROSS JOIN sync_delivery_retries AS delivery
                      WHERE retry.destination_id = 'synthetic-team'
                        AND delivery.capture_id = 'rate-limited'",
                     [],
