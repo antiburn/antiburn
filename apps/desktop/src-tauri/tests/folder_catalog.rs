@@ -8,6 +8,7 @@ use std::{
 
 use antiburn_desktop::folder_catalog::{
     CatalogStatus, Folder, FolderAccess, FolderCatalog, FolderId, FolderRoots, WorktreeCount,
+    inspect_folder,
 };
 
 fn temporary_home() -> (tempfile::TempDir, PathBuf) {
@@ -27,6 +28,9 @@ async fn finish(catalog: &mut FolderCatalog) -> (BTreeMap<FolderId, Folder>, Cat
     let mut folders = BTreeMap::new();
     for _ in 0..2048 {
         let page = catalog.next_page().await.unwrap();
+        for id in page.removed_ids {
+            folders.remove(&id);
+        }
         folders.extend(page.folders.into_iter().map(|row| (row.id.clone(), row)));
         if page.status != CatalogStatus::More {
             return (folders, page.status);
@@ -109,7 +113,7 @@ async fn discovers_known_roots_without_session_paths() {
 }
 
 #[tokio::test]
-async fn selected_missing_folder_can_recover_without_changing_its_id() {
+async fn missing_folder_uses_a_display_id_until_it_can_be_verified() {
     let (_temp, home) = temporary_home();
     let selected = home.join("later");
     let mut catalog = FolderCatalog::new(roots(&home), [selected.clone()], [], HashSet::new());
@@ -126,7 +130,9 @@ async fn selected_missing_folder_can_recover_without_changing_its_id() {
     let mut rescan = FolderCatalog::new(roots(&home), [selected], [], HashSet::new());
     let (ready, status) = finish(&mut rescan).await;
     assert_eq!(status, CatalogStatus::Complete);
-    assert_eq!(ready[&row.id].access, FolderAccess::Ready);
+    let verified = ready.values().next().unwrap();
+    assert_eq!(verified.access, FolderAccess::Ready);
+    assert_ne!(verified.id, row.id);
 }
 
 #[cfg(target_os = "macos")]
@@ -177,9 +183,14 @@ async fn protected_root_waits_for_a_recorded_grant() {
     let mut granted = FolderCatalog::new(roots(), [], [], HashSet::from(["Documents".to_owned()]));
     let (folders, status) = finish(&mut granted).await;
     assert_eq!(status, CatalogStatus::Complete);
-    assert_eq!(folders[&blocked.id].access, FolderAccess::Ready);
+    let parent = folders
+        .values()
+        .find(|row| row.path == blocked.path)
+        .unwrap();
+    assert_eq!(parent.access, FolderAccess::Ready);
+    assert_ne!(parent.id, blocked.id);
     let child = folders.values().find(|row| row.path == checkout).unwrap();
-    assert_eq!(child.parent_id, Some(blocked.id.clone()));
+    assert_eq!(child.parent_id, Some(parent.id.clone()));
 }
 
 #[cfg(unix)]
@@ -206,5 +217,57 @@ async fn read_dir_distinguishes_denied_access_from_an_empty_directory() {
     let mut recovered = FolderCatalog::new(roots(&home), [selected], [], HashSet::new());
     let (folders, status) = finish(&mut recovered).await;
     assert_eq!(status, CatalogStatus::Complete);
-    assert_eq!(folders[&row.id].access, FolderAccess::Ready);
+    let ready = folders.values().next().unwrap();
+    assert_eq!(ready.access, FolderAccess::Ready);
+    assert_ne!(ready.id, row.id);
+}
+
+#[tokio::test]
+async fn replacement_at_the_approved_path_cannot_match_the_saved_id() {
+    let (_temp, home) = temporary_home();
+    let checked = home.join("approved");
+    fs::create_dir(&checked).unwrap();
+    let grants = HashSet::new();
+    let original = inspect_folder(&checked, Some(&home), &grants).await;
+    assert_eq!(original.access, FolderAccess::Ready);
+    let old_id = original.id.as_str().to_owned();
+    fs::write(checked.join("not-a-rename"), "").unwrap();
+    let unchanged = inspect_folder(&checked, Some(&home), &grants).await;
+    assert_eq!(unchanged.id.as_str(), old_id);
+
+    fs::rename(&checked, home.join("moved")).unwrap();
+    let missing = inspect_folder(&checked, Some(&home), &grants).await;
+    assert_eq!(missing.access, FolderAccess::Missing);
+    assert_ne!(missing.id.as_str(), old_id);
+    fs::create_dir(&checked).unwrap();
+    let replacement = inspect_folder(&checked, Some(&home), &grants).await;
+    assert_eq!(replacement.access, FolderAccess::Ready);
+    assert_eq!(replacement.path, original.path);
+    assert_ne!(replacement.id.as_str(), old_id);
+    fs::remove_dir(&checked).unwrap();
+    fs::create_dir(&checked).unwrap();
+    let recreated = inspect_folder(&checked, Some(&home), &grants).await;
+    assert_eq!(recreated.access, FolderAccess::Ready);
+    assert_ne!(recreated.id, replacement.id);
+
+    let catalog = FolderCatalog::new(roots(&home), [], [], grants);
+    assert_eq!(
+        catalog.linked_worktree_count(&original).await,
+        WorktreeCount::Unavailable
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn inspect_folder_does_not_follow_user_supplied_symlinks() {
+    let (_temp, home) = temporary_home();
+    let project = home.join("project");
+    let alias = home.join("alias");
+    fs::create_dir(&project).unwrap();
+    std::os::unix::fs::symlink(&project, &alias).unwrap();
+    let grants = HashSet::new();
+    let folder = inspect_folder(&alias, Some(&home), &grants).await;
+    let verified = inspect_folder(&project, Some(&home), &grants).await;
+    assert_ne!(folder.access, FolderAccess::Ready);
+    assert_ne!(folder.id, verified.id);
 }

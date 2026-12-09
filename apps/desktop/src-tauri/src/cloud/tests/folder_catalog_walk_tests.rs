@@ -1,4 +1,5 @@
 use super::*;
+use std::fs;
 
 fn fixture() -> (tempfile::TempDir, AccessPolicy) {
     let temp = tempfile::tempdir().unwrap();
@@ -70,6 +71,24 @@ fn later_pages_return_a_changed_child_with_its_new_parent() {
         second.folders[1].parent_id,
         Some(second.folders[0].id.clone())
     );
+}
+
+#[test]
+fn replacement_between_turns_retires_the_original_ready_row() {
+    let (_temp, policy) = fixture();
+    let home = policy.home.as_ref().unwrap();
+    let selected = home.join("work");
+    fs::create_dir(&selected).unwrap();
+    let mut walk = Walk::new(FolderRoots::default(), [selected.clone()], []);
+    let first = walk.advance(&policy, 1, Duration::from_secs(1));
+    assert_eq!(first.folders[0].access, FolderAccess::Ready);
+
+    fs::rename(&selected, home.join("previous")).unwrap();
+    fs::create_dir(&selected).unwrap();
+    let second = walk.advance(&policy, 1, Duration::from_secs(1));
+    assert_eq!(second.status, CatalogStatus::Incomplete);
+    assert_eq!(second.removed_ids, [first.folders[0].id.clone()]);
+    assert_eq!(second.folders[0].access, FolderAccess::Unavailable);
 }
 
 #[test]

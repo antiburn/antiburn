@@ -6,7 +6,7 @@ use std::{
 };
 
 use super::{
-    Folder, FolderAccess, FolderId,
+    Folder, FolderAccess,
     access::{AccessPolicy, bounded_path},
 };
 
@@ -29,7 +29,7 @@ pub(super) fn count(policy: &AccessPolicy, folder: &Folder, deadline: Instant) -
     if folder.access != FolderAccess::Ready {
         return WorktreeCount::Unavailable;
     }
-    match check(policy, folder, deadline) {
+    match check(policy, folder, deadline, MAX_REGISTRATIONS) {
         Ok(Some(count)) => WorktreeCount::Exact(count),
         Ok(None) => WorktreeCount::NotRepository,
         Err(failure) => failure,
@@ -42,15 +42,16 @@ fn check(
     policy: &AccessPolicy,
     folder: &Folder,
     deadline: Instant,
+    registration_limit: usize,
 ) -> Result<Option<u32>, WorktreeCount> {
     require_time(deadline)?;
-    let (checkout, _) = policy
-        .open_directory(&folder.path)
+    let (checked, _) = policy
+        .inspect_directory(&folder.path)
         .map_err(|_| WorktreeCount::Unavailable)?;
-    if FolderId::for_path(&checkout) != folder.id {
+    if checked.id != folder.id {
         return Err(WorktreeCount::Unavailable);
     }
-    let common = common_directory(policy, &checkout)?;
+    let common = common_directory(policy, &checked.path)?;
     require_time(deadline)?;
     let Some(common) = common else {
         return Ok(None);
@@ -73,7 +74,7 @@ fn check(
         let Some((index, entry)) = entries.next() else {
             return Ok(Some(count));
         };
-        if index == MAX_REGISTRATIONS {
+        if index == registration_limit {
             return Err(WorktreeCount::Incomplete);
         }
         let entry = entry.map_err(|_| WorktreeCount::Unavailable)?;
