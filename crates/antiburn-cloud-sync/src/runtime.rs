@@ -6,11 +6,18 @@ use antiburn_cloud_capture::{
     Error as CaptureError, FinalizationReplay, Limits, ProjectSelection, QueueEntry, Spool,
     SpoolClaim, Transport, TransportError,
 };
-use std::{collections::BTreeMap, fmt, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 use tokio::{sync::watch, task::JoinSet};
 
 const TRANSFER_SLOTS: usize = 2;
 const QUEUE_POLL: Duration = Duration::from_secs(2);
+const FINALIZATION_REPLAY_LIMIT: u32 = 3;
 
 /// Register a provider for each supported source format. An optional
 /// replacement adapter still has to prove the native identity and source scope.
@@ -84,6 +91,9 @@ enum Outcome {
         failed: bool,
     },
     Released,
+    Stale,
+    Blocked,
+    QueueFailed(QueueError),
     Retry,
 }
 
@@ -117,37 +127,44 @@ impl<T: TransportFactory> Runtime<T> {
     }
 
     /// Dispatch while the stop signal is false. Closing or setting the signal
-    /// stops new claims and waits for current claims to checkpoint. A failed
-    /// request keeps its original capture and gets a durable retry deadline.
+    /// stops new claims. Wait for current claims and try each checkpoint even
+    /// if an earlier checkpoint fails. Return the first scheduler error.
     pub async fn run(self, mut stop: watch::Receiver<bool>) -> Result<(), RuntimeError> {
         let mut exports = JoinSet::new();
         let mut transfers = JoinSet::new();
         let mut transfer_ids = Vec::with_capacity(TRANSFER_SLOTS);
-        while !*stop.borrow() && stop.has_changed().is_ok() {
-            self.fill_lanes(&mut exports, &mut transfers, &mut transfer_ids)
-                .await?;
-            tokio::select! {
-                biased;
-                _ = stop.changed() => {}
-                Some(result) = exports.join_next() => {
-                    self.checkpoint(result.map_err(|_| RuntimeError::WorkerStopped)?).await?;
-                }
-                Some(result) = transfers.join_next() => {
-                    let result = result.map_err(|_| RuntimeError::WorkerStopped)?;
-                    transfer_ids.retain(|id| id != &result.0);
-                    self.checkpoint(result).await?;
-                }
-                _ = self.queue.wake.notified() => {}
-                _ = tokio::time::sleep(QUEUE_POLL) => {}
-            }
-        }
-        for lane in [&mut exports, &mut transfers] {
-            while let Some(result) = lane.join_next().await {
-                self.checkpoint(result.map_err(|_| RuntimeError::WorkerStopped)?)
+        let mut result = async {
+            while !stopped(&stop) {
+                self.fill_lanes(&mut exports, &mut transfers, &mut transfer_ids, &stop)
                     .await?;
+                tokio::select! {
+                    biased;
+                    _ = stop.changed() => {}
+                    Some(result) = exports.join_next() => {
+                        self.checkpoint(result.map_err(|_| RuntimeError::WorkerStopped)?).await?;
+                    }
+                    Some(result) = transfers.join_next() => {
+                        let result = result.map_err(|_| RuntimeError::WorkerStopped)?;
+                        transfer_ids.retain(|id| id != &result.0);
+                        self.checkpoint(result).await?;
+                    }
+                    _ = self.queue.wake.notified() => {}
+                    _ = tokio::time::sleep(QUEUE_POLL) => {}
+                }
+            }
+            Ok(())
+        }
+        .await;
+        for lane in [&mut exports, &mut transfers] {
+            while let Some(joined) = lane.join_next().await {
+                let checkpoint = match joined {
+                    Ok(outcome) => self.checkpoint(outcome).await,
+                    Err(_) => Err(RuntimeError::WorkerStopped),
+                };
+                result = result.and(checkpoint);
             }
         }
-        Ok(())
+        result
     }
 
     async fn fill_lanes(
@@ -155,19 +172,41 @@ impl<T: TransportFactory> Runtime<T> {
         exports: &mut JoinSet<(String, Outcome, u32)>,
         transfers: &mut JoinSet<(String, Outcome, u32)>,
         transfer_ids: &mut Vec<String>,
+        stop: &watch::Receiver<bool>,
     ) -> Result<(), RuntimeError> {
-        if exports.is_empty()
+        let now = SystemTime::now();
+        if self
+            .worker
+            .spool
+            .attempt_retirement_due(now)
+            .map_err(RuntimeError::Spool)?
+        {
+            if !exports.is_empty() || !transfers.is_empty() {
+                return Ok(());
+            }
+            let worker = self.worker.clone();
+            tokio::task::spawn_blocking(move || worker.spool.retire_expired_attempts(now))
+                .await
+                .map_err(|_| RuntimeError::WorkerStopped)?
+                .map_err(RuntimeError::Spool)?;
+        }
+        if !stopped(stop)
+            && exports.is_empty()
             && let Some(work) = self.queue.next(Lane::Export, Default::default()).await?
+            && !stopped(stop)
         {
             let worker = self.worker.clone();
             exports.spawn_blocking(move || worker.step(work));
         }
-        while transfers.len() < TRANSFER_SLOTS {
+        while !stopped(stop) && transfers.len() < TRANSFER_SLOTS {
             let active =
                 std::array::from_fn(|index| transfer_ids.get(index).cloned().unwrap_or_default());
             let Some(work) = self.queue.next(Lane::Transfer, active).await? else {
                 break;
             };
+            if stopped(stop) {
+                break;
+            }
             transfer_ids.push(work.delivery.identity.capture_id.clone());
             let worker = self.worker.clone();
             transfers.spawn_blocking(move || worker.step(work));
@@ -189,6 +228,9 @@ impl<T: TransportFactory> Runtime<T> {
                 self.queue.save_entry(*entry, delay, failed).await?;
             }
             Outcome::Released => self.queue.release(&id).await?,
+            Outcome::Stale => self.queue.mark_stale(&id).await?,
+            Outcome::Blocked => self.queue.mark_blocked(&id).await?,
+            Outcome::QueueFailed(error) => return Err(error.into()),
             Outcome::Retry => self.queue.defer(&id, retry_delay(failures)).await?,
         }
         Ok(())
@@ -201,12 +243,20 @@ impl<T: TransportFactory> Worker<T> {
             DeliveryState::Selected => self.capture(&work.delivery, work.export_started),
             DeliveryState::Frozen => self.transfer(&work.delivery),
             DeliveryState::Accepted => self.release(&work.delivery),
+            DeliveryState::Stale | DeliveryState::Blocked => {
+                unreachable!("queue returned an inactive delivery")
+            }
         };
-        (
-            work.delivery.identity.capture_id,
-            result.unwrap_or(Outcome::Retry),
-            work.failures,
-        )
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(CaptureError::InterruptedCapture | CaptureError::CorruptSpool)
+                if work.state != DeliveryState::Accepted =>
+            {
+                Outcome::Blocked
+            }
+            Err(_) => Outcome::Retry,
+        };
+        (work.delivery.identity.capture_id, outcome, work.failures)
     }
 
     /// Reuse a complete spool record after a crash between spool and SQLite
@@ -229,6 +279,12 @@ impl<T: TransportFactory> Worker<T> {
                     self.mark_reservation_intent(delivery)?;
                     claim.replay_reservation(&mut transport)?;
                 }
+                if matches!(error, CaptureError::SourceChanged)
+                    && !export_started
+                    && claim.is_absent()?
+                {
+                    return Ok(Outcome::Stale);
+                }
                 return Err(error);
             }
         };
@@ -242,7 +298,16 @@ impl<T: TransportFactory> Worker<T> {
             Default::default(),
             &mut transport,
             || self.mark_reservation_intent(delivery),
-        )?;
+        );
+        if matches!(
+            entry,
+            Err(CaptureError::SourceChanged | CaptureError::FileGenerationChanged)
+        ) && !export_started
+            && claim.is_absent()?
+        {
+            return Ok(Outcome::Stale);
+        }
+        let entry = entry?;
         Ok(saved_outcome(entry, Duration::ZERO))
     }
 
@@ -294,14 +359,35 @@ impl<T: TransportFactory> Worker<T> {
             return Ok(saved_outcome(saved, Duration::ZERO));
         }
         let mut transport = self.transport.connect(delivery)?;
-        let result = match claim.resume_step(&mut transport) {
+        let mut result = claim.resume_step_without_finalization_replay(&mut transport);
+        let replay = match &result {
             Err(CaptureError::Transport(TransportError::Conflict))
                 if saved.state == CaptureState::AwaitingIntegrity =>
             {
-                claim.replay_finalization(FinalizationReplay::AfterConflict, &mut transport)
+                Some(FinalizationReplay::AfterConflict)
             }
-            result => result,
+            Ok(step)
+                if saved.state == CaptureState::AwaitingIntegrity
+                    && step.entry.state == CaptureState::AwaitingIntegrity
+                    && step.entry.upload_attempt == saved.upload_attempt
+                    && step.uploaded_chunk.is_none() =>
+            {
+                Some(FinalizationReplay::Pending)
+            }
+            _ => None,
         };
+        if let Some(reason) = replay {
+            match self
+                .queue
+                .claim_finalization_replay(&delivery.identity.capture_id, FINALIZATION_REPLAY_LIMIT)
+            {
+                Ok(true) => {
+                    result = claim.replay_finalization(reason, &mut transport);
+                }
+                Ok(false) => {}
+                Err(error) => return Ok(Outcome::QueueFailed(error)),
+            }
+        }
         let step = match result {
             Ok(step) => step,
             Err(_) => {
@@ -320,7 +406,11 @@ impl<T: TransportFactory> Worker<T> {
         } else {
             QUEUE_POLL
         };
-        Ok(saved_outcome(step.entry, delay))
+        Ok(Outcome::Saved {
+            entry: Box::new(step.entry),
+            delay,
+            failed: replay.is_some(),
+        })
     }
 
     /// The scheduler reaches this lane only after the receipt and byte counts
@@ -339,6 +429,10 @@ fn saved_outcome(entry: QueueEntry, delay: Duration) -> Outcome {
         delay,
         failed: false,
     }
+}
+
+fn stopped(stop: &watch::Receiver<bool>) -> bool {
+    *stop.borrow() || stop.has_changed().is_err()
 }
 
 fn retry_delay(failures: u32) -> Duration {
