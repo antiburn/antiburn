@@ -32,6 +32,24 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke, isTauri: () => true }))
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }))
 vi.mock("@tauri-apps/plugin-dialog", () => ({ confirm: vi.fn(), open: vi.fn() }))
 
+it("explains the Personal workspace requirement to a signed-in Team user", async () => {
+  mockCloud(false, false)
+  const { port, emit } = cloudProjectFixture()
+  emit({ destination: { id: "synthetic-team", name: "Team", kind: "team" } })
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(() => {})
+  const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
+  try {
+    expect(
+      await screen.findByText("Folder sync choices require a Personal workspace."),
+    ).toBeVisible()
+    expect(screen.queryByText("Connect to Antiburn Cloud to sync sessions.")).toBeNull()
+  } finally {
+    unmount()
+    stop()
+  }
+})
+
 function deferred<T>() {
   let resolve!: (value: T) => void
   const promise = new Promise<T>((finish) => {
