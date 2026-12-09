@@ -571,7 +571,7 @@ async fn run_capture_epoch_inner(
 
     let session_ids: Vec<_> = records
         .iter()
-        .map(|record| record.key.session_id.clone())
+        .map(|record| record.key.provider_session_id().to_owned())
         .collect();
     let mut capture =
         OpenCodeV2CaptureEpoch::new(session_ids.clone()).map_err(capture_gap_error)?;
@@ -625,7 +625,7 @@ async fn run_capture_epoch_inner(
     if !invalid_scopes.is_empty() {
         let invalid_records = records
             .iter()
-            .filter(|record| invalid_scopes.contains(&record.key.session_id))
+            .filter(|record| invalid_scopes.contains(record.key.provider_session_id()))
             .cloned()
             .collect::<Vec<_>>();
         for session_id in &invalid_scopes {
@@ -651,9 +651,10 @@ async fn run_capture_epoch_inner(
             &invalid_records,
             OpenCodeV2SourceStatus::SourceMismatch,
         )?;
-        records.retain(|record| !invalid_scopes.contains(&record.key.session_id));
+        records.retain(|record| !invalid_scopes.contains(record.key.provider_session_id()));
         for (_, scoped_records) in &mut groups {
-            scoped_records.retain(|record| !invalid_scopes.contains(&record.key.session_id));
+            scoped_records
+                .retain(|record| !invalid_scopes.contains(record.key.provider_session_id()));
         }
         groups.retain(|(_, scoped_records)| !scoped_records.is_empty());
         if records.is_empty() {
@@ -715,14 +716,14 @@ async fn run_capture_epoch_inner(
     let claims_by_session = lease
         .claims
         .iter()
-        .map(|claim| (claim.key.session_id.clone(), claim.clone()))
+        .map(|claim| (claim.key.provider_session_id().to_owned(), claim.clone()))
         .collect::<HashMap<_, _>>();
     let joiners: HashMap<String, OpenCodeV2EventJoiner> = lease
         .claims
         .iter()
         .map(|claim| {
             (
-                claim.key.session_id.clone(),
+                claim.key.provider_session_id().to_owned(),
                 live_joiner(claim.baseline_sequence),
             )
         })
@@ -800,11 +801,11 @@ async fn run_capture_epoch_inner(
                 database_identity.verify_records(&current_bound_records)?;
                 let mut changed_sessions = changed_scope_sessions(&records, &current_bound_records);
                 changed_sessions.extend(active.gapped_sessions.iter().filter(|session_id| {
-                    !current_bound_records.iter().any(|record| record.key.session_id == **session_id)
+                     !current_bound_records.iter().any(|record| record.key.provider_session_id() == session_id.as_str())
                 }).cloned());
                 for session_id in &changed_sessions {
-                    let previous = records.iter().find(|record| record.key.session_id == *session_id);
-                    let current = store.session(&SessionKey::new("native", "opencode", session_id))?;
+                     let previous = records.iter().find(|record| record.key.provider_session_id() == session_id);
+                     let current = previous.map(|record| store.session(&record.key)).transpose()?.flatten();
                     if previous.zip(current.as_ref()).is_some_and(|(previous, current)| same_source_scope(previous, current)) {
                         active.retire_inactive_session(session_id)?;
                     } else {
@@ -812,7 +813,7 @@ async fn run_capture_epoch_inner(
                     }
                     pump.exclude_session(session_id)?;
                 }
-                records.retain(|record| !changed_sessions.contains(&record.key.session_id));
+                 records.retain(|record| !changed_sessions.contains(record.key.provider_session_id()));
                 verify_bound_databases(&registration_path, &current_groups, &registration, timing.connect_timeout, &cancelled).await?;
                 database_identity.verify()?;
                 drain_scope_retirements(host, &database_identity, &mut pump, &mut active).await?;
@@ -837,15 +838,15 @@ async fn run_capture_epoch_inner(
                     }
                 }
                 for record in &current_bound_records {
-                    if !active.claims_by_session.contains_key(&record.key.session_id) {
-                        active.gapped_sessions.insert(record.key.session_id.clone());
+                     if !active.claims_by_session.contains_key(record.key.provider_session_id()) {
+                         active.gapped_sessions.insert(record.key.provider_session_id().to_owned());
                     }
                 }
                 if !active.gapped_sessions.is_empty() {
                     recover_gapped_sessions(host, store, &current_groups, &database_identity, &mut pump, &mut active, trace).await?;
                     drain_scope_retirements(host, &database_identity, &mut pump, &mut active).await?;
                     for record in &current_bound_records {
-                        if active.claims_by_session.contains_key(&record.key.session_id)
+                         if active.claims_by_session.contains_key(record.key.provider_session_id())
                             && !records.iter().any(|previous| previous.key == record.key)
                         {
                             records.push(record.clone());
@@ -853,7 +854,7 @@ async fn run_capture_epoch_inner(
                     }
                 }
                 let attached_records = current_bound_records.into_iter().filter(|record| {
-                    active.claims_by_session.contains_key(&record.key.session_id)
+                     active.claims_by_session.contains_key(record.key.provider_session_id())
                 }).collect::<Vec<_>>();
                 pump.replace_sessions(&attached_records)?;
             }
@@ -1144,17 +1145,18 @@ impl ActiveCaptures<'_> {
             )? {
                 continue;
             }
-            let attached = identity.verify_session(store, &claim.key.session_id)?
+            let session_id = claim.key.provider_session_id();
+            let attached = identity.verify_session(store, session_id)?
                 && store.session(&claim.key)?.is_some_and(|record| {
                     record.source_label == claim.source_label
                         && record.cwd.as_deref() == Some(claim.cwd.as_str())
                 });
             if attached {
-                self.gap_session(&claim.key.session_id, "capture-lease-lost")?;
+                self.gap_session(session_id, "capture-lease-lost")?;
             } else {
-                self.retire_session(&claim.key.session_id, "source-scope-changed")?;
+                self.retire_session(session_id, "source-scope-changed")?;
             }
-            pump.exclude_session(&claim.key.session_id)?;
+            pump.exclude_session(session_id)?;
         }
         Ok(())
     }
@@ -1176,7 +1178,7 @@ impl ActiveCaptures<'_> {
                 !included.contains(&claim.key)
                     && self
                         .joiners
-                        .get(&claim.key.session_id)
+                        .get(claim.key.provider_session_id())
                         .is_some_and(OpenCodeV2EventJoiner::has_pending_work)
             })
             .map(|claim| claim.key.clone())
@@ -1211,7 +1213,7 @@ impl ActiveCaptures<'_> {
     fn retain_sessions(&mut self, records: &[crate::store::SessionRecord]) {
         let retained: HashSet<_> = records
             .iter()
-            .map(|record| record.key.session_id.clone())
+            .map(|record| record.key.provider_session_id().to_owned())
             .collect();
         self.capture.retain_sessions(&retained);
         self.gapped_sessions
@@ -1315,7 +1317,7 @@ fn retire_scope_changed(
     records: &[crate::store::SessionRecord],
 ) -> anyhow::Result<()> {
     for record in records {
-        let session = &record.key.session_id;
+        let session = record.key.provider_session_id();
         active.retire_session(session, "source-scope-changed")?;
         pump.exclude_session(session)?;
     }
@@ -1337,7 +1339,11 @@ async fn recover_gapped_sessions(
         .filter_map(|(path, records)| {
             let records: Vec<_> = records
                 .iter()
-                .filter(|record| active.gapped_sessions.contains(&record.key.session_id))
+                .filter(|record| {
+                    active
+                        .gapped_sessions
+                        .contains(record.key.provider_session_id())
+                })
                 .cloned()
                 .collect();
             (!records.is_empty()).then(|| (path.clone(), records))
@@ -1353,7 +1359,7 @@ async fn recover_gapped_sessions(
     let mut recovery = OpenCodeV2CaptureEpoch::new(
         records
             .iter()
-            .map(|record| record.key.session_id.clone())
+            .map(|record| record.key.provider_session_id().to_owned())
             .collect(),
     )
     .map_err(capture_gap_error)?;
@@ -1432,13 +1438,17 @@ async fn recover_gapped_sessions(
         }) {
             snapshot
                 .invalid_scopes
-                .insert(record.key.session_id.clone());
+                .insert(record.key.provider_session_id().to_owned());
         }
     }
     if !snapshot.invalid_scopes.is_empty() {
         let invalid_records = records
             .iter()
-            .filter(|record| snapshot.invalid_scopes.contains(&record.key.session_id))
+            .filter(|record| {
+                snapshot
+                    .invalid_scopes
+                    .contains(record.key.provider_session_id())
+            })
             .cloned()
             .collect::<Vec<_>>();
         retire_scope_changed(&**host, active, pump, &invalid_records)?;
@@ -1450,25 +1460,32 @@ async fn recover_gapped_sessions(
     let gapped_records = records
         .iter()
         .filter(|record| {
-            gapped_sessions.contains(&record.key.session_id)
-                && !snapshot.invalid_scopes.contains(&record.key.session_id)
+            gapped_sessions.contains(record.key.provider_session_id())
+                && !snapshot
+                    .invalid_scopes
+                    .contains(record.key.provider_session_id())
         })
         .cloned()
         .collect::<Vec<_>>();
     for record in &gapped_records {
-        active.gap_session(&record.key.session_id, "session-event-sequence-gap")?;
+        active.gap_session(
+            record.key.provider_session_id(),
+            "session-event-sequence-gap",
+        )?;
     }
     report_source_status(&**host, &gapped_records, OpenCodeV2SourceStatus::CaptureGap)?;
     records.retain(|record| {
-        !snapshot.invalid_scopes.contains(&record.key.session_id)
-            && !gapped_sessions.contains(&record.key.session_id)
+        !snapshot
+            .invalid_scopes
+            .contains(record.key.provider_session_id())
+            && !gapped_sessions.contains(record.key.provider_session_id())
     });
     if records.is_empty() {
         return Ok(());
     }
     let retained = records
         .iter()
-        .map(|record| record.key.session_id.clone())
+        .map(|record| record.key.provider_session_id().to_owned())
         .collect::<HashSet<_>>();
     recovery.retain_sessions(&retained);
     snapshot
@@ -1520,16 +1537,20 @@ async fn recover_gapped_sessions(
         return Ok(());
     }
     for claim in &claims {
-        active.gapped_sessions.remove(&claim.key.session_id);
-        active.gapped_claims.remove(&claim.key.session_id);
-        active.retirement_reasons.remove(&claim.key.session_id);
+        active
+            .gapped_sessions
+            .remove(claim.key.provider_session_id());
+        active.gapped_claims.remove(claim.key.provider_session_id());
+        active
+            .retirement_reasons
+            .remove(claim.key.provider_session_id());
         active.joiners.insert(
-            claim.key.session_id.clone(),
+            claim.key.provider_session_id().to_owned(),
             live_joiner(claim.baseline_sequence),
         );
         active
             .claims_by_session
-            .insert(claim.key.session_id.clone(), claim.clone());
+            .insert(claim.key.provider_session_id().to_owned(), claim.clone());
     }
     let recovered_claims = claims.len();
     let buffered_events = buffered.len();
@@ -1731,11 +1752,15 @@ fn admitted_source(record: &crate::store::SessionRecord) -> Option<OpenCodeV2Adm
     {
         return None;
     }
-    OpenCodeV2AdmittedSource::from_activity_cursor(&record.activity_cursor, &record.key.session_id)
+    OpenCodeV2AdmittedSource::from_activity_cursor(
+        &record.activity_cursor,
+        record.key.provider_session_id(),
+    )
 }
 
 struct DatabaseIdentity {
     path: PathBuf,
+    source_path: PathBuf,
     file: std::fs::File,
     identity: String,
 }
@@ -1745,7 +1770,10 @@ impl DatabaseIdentity {
         path: &std::path::Path,
         records: &[crate::store::SessionRecord],
     ) -> anyhow::Result<Self> {
-        let identity = Self::read(path)?;
+        let mut identity = Self::read(path)?;
+        if let Some(binding) = records.first().and_then(admitted_source) {
+            identity.source_path = binding.database_path;
+        }
         identity.verify_records(records)?;
         Ok(identity)
     }
@@ -1758,6 +1786,7 @@ impl DatabaseIdentity {
             .context("OpenCode V2 database identity is unavailable")?;
         Ok(Self {
             path: path.to_path_buf(),
+            source_path: path.to_path_buf(),
             file,
             identity,
         })
@@ -1791,8 +1820,12 @@ impl DatabaseIdentity {
     }
 
     fn verify_session(&self, store: &Store, session_id: &str) -> anyhow::Result<bool> {
-        let Some(record) = store.session(&SessionKey::new("native", "opencode", session_id))?
-        else {
+        let binding = OpenCodeV2AdmittedSource {
+            database_path: self.source_path.clone(),
+            file_identity: self.identity.clone(),
+        };
+        let key = store.opencode_database_session_key(&binding, session_id)?;
+        let Some(record) = store.session(&key)? else {
             return Ok(false);
         };
         Ok(self.matches_record(&record))
@@ -1934,7 +1967,7 @@ fn read_baselines(
             .iter()
             .map(|record| {
                 Ok((
-                    record.key.session_id.clone(),
+                    record.key.provider_session_id().to_owned(),
                     record
                         .cwd
                         .clone()
@@ -1997,12 +2030,12 @@ fn capture_starts(
                 .optional()?
                 .ok_or(CaptureFailure(OpenCodeV2SourceStatus::SourceMismatch))?;
             let baseline_sequence = baseline
-                .get(&record.key.session_id)
+                .get(record.key.provider_session_id())
                 .copied()
                 .with_context(|| "OpenCode V2 baseline omitted an admitted session")?;
             let admitted_source = OpenCodeV2AdmittedSource::from_activity_cursor(
                 &record.activity_cursor,
-                &record.key.session_id,
+                record.key.provider_session_id(),
             )
             .ok_or(CaptureFailure(OpenCodeV2SourceStatus::SourceMismatch))?;
             Ok(OpenCodeV2CaptureStart {
@@ -2141,7 +2174,7 @@ fn changed_scope_sessions(
                 .find(|candidate| candidate.key == record.key)
                 .is_none_or(|candidate| !same_source_scope(record, candidate))
         })
-        .map(|record| record.key.session_id.clone())
+        .map(|record| record.key.provider_session_id().to_owned())
         .collect()
 }
 
@@ -2184,7 +2217,7 @@ impl<'a> CaptureLease<'a> {
         let claim = if let Some(index) = self
             .claims
             .iter()
-            .position(|claim| claim.key.session_id == session_id)
+            .position(|claim| claim.key.provider_session_id() == session_id)
         {
             let claim = self.claims[index].clone();
             self.store.mark_opencode_v2_capture_gap(
@@ -2312,7 +2345,11 @@ impl FeedPump {
         let included = admitted
             .iter()
             .cloned()
-            .chain(records.iter().map(|record| record.key.session_id.clone()))
+            .chain(
+                records
+                    .iter()
+                    .map(|record| record.key.provider_session_id().to_owned()),
+            )
             .collect::<HashSet<_>>();
         if included.len() > CAPTURE_SESSION_LIMIT {
             return Err(source_limit_error(
@@ -2339,7 +2376,7 @@ impl FeedPump {
             .map_err(|_| anyhow::anyhow!("OpenCode V2 admitted-session lock is poisoned"))? =
             records
                 .iter()
-                .map(|record| record.key.session_id.clone())
+                .map(|record| record.key.provider_session_id().to_owned())
                 .collect();
         Ok(())
     }

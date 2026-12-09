@@ -667,6 +667,17 @@ pub fn native_file_receipt_compatible_sql(parser: usize) -> String {
     )
 }
 
+/// Read the raw OpenCode ID from a trusted SQL column name.
+/// Old rows store the raw ID directly. New desktop keys prefix it with a store hash.
+pub fn opencode_native_session_id_sql(column: &str) -> String {
+    format!(
+        "CASE WHEN substr({column}, 1, 12) = 'opencode-db:'
+           AND substr({column}, 77, 1) = ':' AND length({column}) > 77
+           AND substr({column}, 13, 64) NOT GLOB '*[^0-9a-fA-F]*'
+         THEN substr({column}, 78) ELSE {column} END"
+    )
+}
+
 /// Check a V1 journal receipt's supported live layout and public identity fields.
 ///
 /// Use delivery alias `d` and session alias `s`, joined by environment, agent,
@@ -681,11 +692,12 @@ pub fn native_file_receipt_compatible_sql(parser: usize) -> String {
 /// The reader still validates the full cursor, owner, sequences, and samples.
 /// Main at `143d4b05` needs its named converter before a live-5 page can commit.
 pub fn opencode_journal_receipt_compatible_sql(parser: usize) -> String {
+    let native_id = opencode_native_session_id_sql("s.session_id");
     format!(
         "CASE WHEN d.cursor_json IS NULL THEN
            d.parser_revision IS NULL OR d.parser_revision IN (?{parser}, 62, 63, 64, 65, 66)
          ELSE COALESCE(
-           json_extract(d.cursor_json, '$.session_id') = s.session_id
+            json_extract(d.cursor_json, '$.session_id') = ({native_id})
            AND json_extract(d.cursor_json, '$.parser_revision') = d.parser_revision
            AND ((d.parser_revision = 62 AND json_extract(d.cursor_json, '$.live.revision') = 4)
              OR (d.parser_revision = 64 AND json_extract(d.cursor_json, '$.live.revision') = 2

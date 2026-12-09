@@ -610,8 +610,9 @@ fn current_generation(
     ).optional()?;
     // An append can advance the generation while the claim reads. A change
     // of database cannot: its events do not belong to this claim.
-    let binding =
-        |cursor: &str| OpenCodeDatabaseBinding::from_activity_cursor(cursor, &claim.key.session_id);
+    let binding = |cursor: &str| {
+        OpenCodeDatabaseBinding::from_activity_cursor(cursor, claim.key.provider_session_id())
+    };
     Ok(source.and_then(|(generation, cursor)| {
         if cursor == claim.activity_cursor
             || (!cursor.starts_with(OPENCODE_DATABASE_CURSOR_PREFIX)

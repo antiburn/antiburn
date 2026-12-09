@@ -328,6 +328,7 @@ impl Store {
             "SELECT environment_key, agent, session_id, source_label, incarnation, source_kind
                FROM session
               WHERE environment_key = 'native' AND agent = ?1
+                AND NOT (agent = 'opencode' AND source_kind = 'providerDb')
               ORDER BY session_id",
         )?;
         let rows = statement.query_map(params![agent], |row| {

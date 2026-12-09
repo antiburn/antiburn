@@ -57,8 +57,10 @@ the local scanner without collecting all matching files first. Native Claude
 Code also pages parent transcripts and checks each parent's child activity.
 
 OpenCode's native SQLite batch reader pages by activity and native ID within
-each database. A database path scopes discovery identity. The same native ID
-in a second database is a separate discovery result. Cursor's local composer
+each database. Desktop keeps separate rows for the same native ID in different
+databases. A read uses the database path and file identity recorded at
+discovery. Selecting V2 hides the V1 copy of the same session in that database.
+Cursor's local composer
 reader recognizes inline headers and the characterized v18 chunked headers
 used by Cursor IDE and Desktop. Cursor CLI uses separate transcript and store
 readers.

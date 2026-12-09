@@ -320,7 +320,7 @@ pub(crate) fn reconcile_borrowed_with_policy(
     let mut changed = std::collections::BTreeSet::new();
     for result in batch.results {
         ensure!(
-            result.session_id == session.session_id,
+            result.session_id == session.provider_session_id(),
             "batch contains a different native session"
         );
         let source_format = serde_json::to_string(&result.source_format)?;

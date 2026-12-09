@@ -608,7 +608,7 @@ fn published_context(
         && context.main_session
         && context.user_messages.iter().all(|message| {
             message.is_bounded()
-                && message.session_id == session.session_id
+                && message.session_id == session.provider_session_id()
                 && message.change == UserMessageChange::Present
                 && message.completeness == UserMessageCompleteness::Complete
         });

@@ -72,11 +72,11 @@ fn hash_barrier(
     )
 }
 
-async fn wait_for_title(store: &Store, id: &str, title: &str) {
+async fn wait_for_title(store: &Store, key: &SessionKey, title: &str) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if store
-                .session(&SessionKey::new("native", "opencode", id))
+                .session(key)
                 .unwrap()
                 .is_some_and(|record| record.title.as_deref() == Some(title))
             {
@@ -101,6 +101,10 @@ async fn changing_revisions_do_not_repeat_hashes_or_hold_the_next_scan() {
         .iter()
         .map(|(_, log)| log.clone())
         .collect::<Vec<_>>();
+    let keys = [
+        opencode_database_test_key(&fixtures[0].0.path, "native-session"),
+        opencode_database_test_key(&fixtures[1].0.path, "other-session"),
+    ];
     let (hooks, mut arrivals) = hash_barrier(&logs, PreparationStage::FingerprintCommit);
     let policy = policy(&store, home.path(), Some(hooks.clone()));
     let mut admission = writer(&store);
@@ -137,8 +141,8 @@ async fn changing_revisions_do_not_repeat_hashes_or_hold_the_next_scan() {
                     .unwrap();
             }
             live_sender.send(batch(logs.clone())).await.unwrap();
-            for id in ["native-session", "other-session"] {
-                wait_for_title(&store, id, &title).await;
+            for key in &keys {
+                wait_for_title(&store, key, &title).await;
             }
         }
         hooks.release.add_permits(1);
@@ -146,9 +150,6 @@ async fn changing_revisions_do_not_repeat_hashes_or_hold_the_next_scan() {
             .iter()
             .position(|log| log.source_label() == first)
             .unwrap();
-        let SessionSource::ProviderDb { session_id, .. } = &logs[first_index].source else {
-            unreachable!()
-        };
         clock.store(1002, Ordering::Release);
         fixtures[first_index]
             .0
@@ -159,7 +160,7 @@ async fn changing_revisions_do_not_repeat_hashes_or_hold_the_next_scan() {
             .send(batch(vec![logs[first_index].clone()]))
             .await
             .unwrap();
-        wait_for_title(&store, session_id, "Still changing").await;
+        wait_for_title(&store, &keys[first_index], "Still changing").await;
         assert!(
             arrivals.try_recv().is_err(),
             "an expired retry does not start a second hash in this pass"
@@ -181,12 +182,12 @@ async fn changing_revisions_do_not_repeat_hashes_or_hold_the_next_scan() {
         Some(0),
         "a changed admission revision becomes eligible without the old retry delay"
     );
-    for id in ["native-session", "other-session"] {
+    for key in &keys {
         let retries: i64 = store
             .lock()
             .query_row(
                 "SELECT fingerprint_retry_count FROM session WHERE session_id = ?1",
-                [id],
+                [&key.session_id],
                 |row| row.get(0),
             )
             .unwrap();
@@ -218,13 +219,8 @@ async fn changing_revisions_do_not_repeat_hashes_or_hold_the_next_scan() {
     );
     assert_eq!(store.next_source_fingerprint_attempt().unwrap(), Some(1302));
     recover_at(&store, home.path(), 1302).await;
-    for id in ["native-session", "other-session"] {
-        assert!(
-            store
-                .pending_source_fingerprint(&SessionKey::new("native", "opencode", id))
-                .unwrap()
-                .is_none()
-        );
+    for key in &keys {
+        assert!(store.pending_source_fingerprint(key).unwrap().is_none());
     }
 }
 
@@ -484,7 +480,7 @@ async fn three_post_baseline_results_write_a_mocked_status_while_fingerprint_is_
             )
             .unwrap();
         assert_eq!(status, "failure");
-        let key = SessionKey::new("native", "opencode", "native-session");
+        let key = opencode_database_test_key(&source.path, "native-session");
         assert!(store.pending_source_fingerprint(&key).unwrap().is_some());
         assert!(
             store

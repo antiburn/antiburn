@@ -7,12 +7,11 @@ use anyhow::{Result, ensure};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
-const OPENCODE_HINTS: &str = "SELECT session_id FROM session
-    WHERE environment_key='native' AND wsl_distro IS NULL
+const OPENCODE_HINT_FILTER: &str = "WHERE environment_key='native' AND wsl_distro IS NULL
       AND agent='opencode' AND source_kind='providerDb'
       AND source_format='\"open_code_v2_sqlite\"'
       AND source_label='opencode:' || session_id || ':open_code_v2_sqlite'
-      AND length(CAST(session_id AS BLOB)) BETWEEN 1 AND 128
+      AND length(CAST(native_id AS BLOB)) BETWEEN 1 AND 128
       AND cwd=?1
     ORDER BY session_id COLLATE BINARY LIMIT ?2";
 const SUGGESTION_PAGE: &str =
@@ -108,7 +107,10 @@ impl Store {
             "Choose bounded cached project metadata"
         );
         let connection = self.lock();
-        let mut statement = connection.prepare(OPENCODE_HINTS)?;
+        let native_id = antiburn_checks_store::opencode_native_session_id_sql("session_id");
+        let mut statement = connection.prepare(&format!(
+            "SELECT ({native_id}) AS native_id FROM session {OPENCODE_HINT_FILTER}"
+        ))?;
         let mut ids = Vec::new();
         for (index, cwd) in cwds.iter().enumerate() {
             let remaining = limit - ids.len();

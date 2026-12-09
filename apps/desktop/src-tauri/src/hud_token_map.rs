@@ -422,7 +422,7 @@ pub async fn get_hud_token_map(
             Some(source) => {
                 analysis::fingerprint_with_subagents(
                     kind,
-                    &record.key.session_id,
+                    record.key.provider_session_id(),
                     wsl_distro,
                     source,
                 )
@@ -440,7 +440,7 @@ pub async fn get_hud_token_map(
             };
             let Some((_, entry)) = parse_samples(
                 kind,
-                &record.key.session_id,
+                record.key.provider_session_id(),
                 wsl_distro,
                 source,
                 fingerprint,

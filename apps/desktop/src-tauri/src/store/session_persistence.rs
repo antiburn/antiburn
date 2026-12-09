@@ -312,14 +312,15 @@ fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<
                 .activity_cursor
                 .starts_with(selected_source::OPENCODE_DATABASE_CURSOR_PREFIX)))
     .then_some(record.activity_cursor.as_str());
-    let source_path = admission_revision
-        .and_then(|revision| {
-            selected_source::OpenCodeDatabaseBinding::from_activity_cursor(
-                revision,
-                &record.key.session_id,
-            )
-        })
-        .and_then(|binding| binding.database_path.into_os_string().into_string().ok());
+    let database_binding = admission_revision.and_then(|revision| {
+        selected_source::OpenCodeDatabaseBinding::from_activity_cursor(
+            revision,
+            record.key.provider_session_id(),
+        )
+    });
+    let source_path = database_binding
+        .as_ref()
+        .and_then(|binding| binding.database_path.to_str());
     let previous_state = connection
         .query_row(
             "SELECT source_generation, activity_cursor, incarnation FROM session
@@ -509,7 +510,29 @@ fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<
     // Absence is not evidence. Some adapters resolve lineage only when a
     // session opens. A later scan must not erase that relation.
     if let Some(parent) = &record.fork_parent_session_id {
-        insert_fork_parent_in(connection, &record.key, parent)?;
+        let scoped_parent = database_binding
+            .as_ref()
+            .map(|binding| {
+                selected_source::opencode_database_session_key_in(connection, binding, parent)
+            })
+            .transpose()?;
+        let parent_key = scoped_parent
+            .as_ref()
+            .map_or(parent.as_str(), |key| key.session_id.as_str());
+        if parent_key != parent {
+            connection.execute(
+                "DELETE FROM session_relation
+                  WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3
+                    AND kind = 'forkParent' AND related_id = ?4",
+                params![
+                    record.key.environment_key,
+                    record.key.agent,
+                    record.key.session_id,
+                    parent
+                ],
+            )?;
+        }
+        insert_fork_parent_in(connection, &record.key, parent_key)?;
     }
     // Read the row back inside the same transaction: the values are exact
     // and the incarnation is the one the row holds, whichever branch ran.
@@ -537,6 +560,26 @@ pub(super) fn replace_relations_in(
     kind: RelationKind,
     relations: &[RelationRecord],
 ) -> Result<()> {
+    let database_binding =
+        if key.environment_key == "native" && key.agent == "opencode" && !relations.is_empty() {
+            let cursor: Option<String> = connection
+                .query_row(
+                    "SELECT activity_cursor FROM session
+              WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3
+                AND source_kind = 'providerDb'",
+                    params![key.environment_key, key.agent, key.session_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            cursor.and_then(|cursor| {
+                selected_source::OpenCodeDatabaseBinding::from_activity_cursor(
+                    &cursor,
+                    key.provider_session_id(),
+                )
+            })
+        } else {
+            None
+        };
     connection.execute(
         "DELETE FROM session_relation
           WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3 AND kind = ?4",
@@ -548,6 +591,20 @@ pub(super) fn replace_relations_in(
         ],
     )?;
     for relation in relations {
+        let related_key = database_binding
+            .as_ref()
+            .filter(|_| !relation.related_id.contains(':'))
+            .map(|binding| {
+                selected_source::opencode_database_session_key_in(
+                    connection,
+                    binding,
+                    &relation.related_id,
+                )
+            })
+            .transpose()?;
+        let related_id = related_key
+            .as_ref()
+            .map_or(relation.related_id.as_str(), |key| key.session_id.as_str());
         connection.execute(
             "INSERT INTO session_relation
                  (environment_key, agent, session_id, kind, related_id, label)
@@ -558,7 +615,7 @@ pub(super) fn replace_relations_in(
                 key.agent,
                 key.session_id,
                 relation.kind.as_str(),
-                relation.related_id,
+                related_id,
                 relation.label,
             ],
         )?;
