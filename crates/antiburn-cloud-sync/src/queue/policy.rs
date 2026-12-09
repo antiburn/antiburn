@@ -154,20 +154,49 @@ impl Queue {
     ) -> Result<PolicySnapshot> {
         let owner = owner.clone();
         self.write(move |tx| {
-            let previous = PolicyStore::load(tx, &owner)?;
-            let policy = PolicyStore::save(tx, &owner, expected_revision, choices, &authority, approved_at_ms)?;
-            if policy.revision != expected_revision {
-                fence_revoked(tx, &owner, &policy)?;
-                super::observations::schedule_reevaluation(tx, &owner, policy.revision)?;
-                if approval_scopes(&previous) == approval_scopes(&policy) {
-                    tx.execute(
-                        "UPDATE sync_source_inventory SET revision = ?2 WHERE owner = ?1 AND revision = ?3",
-                        params![serde_json::to_string(&owner)?, policy.revision, previous.revision],
-                    )?;
-                }
+            Self::save_policy_in(
+                tx,
+                &owner,
+                expected_revision,
+                choices,
+                &authority,
+                approved_at_ms,
+            )
+        })
+        .await
+    }
+
+    /// Save policy and update the dispatch fences in the caller's write
+    /// transaction. The host can commit its editor selection in the same write.
+    /// Roll back the transaction if any part of the write fails.
+    pub fn save_policy_in(
+        tx: &Transaction<'_>,
+        owner: &PolicyOwner,
+        expected_revision: i64,
+        choices: BTreeMap<String, FolderChoice>,
+        authority: &SaveAuthority,
+        approved_at_ms: i64,
+    ) -> Result<PolicySnapshot> {
+        let previous = PolicyStore::load(tx, owner)?;
+        let policy = PolicyStore::save(
+            tx,
+            owner,
+            expected_revision,
+            choices,
+            authority,
+            approved_at_ms,
+        )?;
+        if policy.revision != expected_revision {
+            fence_revoked(tx, owner, &policy)?;
+            super::observations::schedule_reevaluation(tx, owner, policy.revision)?;
+            if approval_scopes(&previous) == approval_scopes(&policy) {
+                tx.execute(
+                    "UPDATE sync_source_inventory SET revision = ?2 WHERE owner = ?1 AND revision = ?3",
+                    params![serde_json::to_string(owner)?, policy.revision, previous.revision],
+                )?;
             }
-            Ok(policy)
-        }).await
+        }
+        Ok(policy)
     }
 
     /// Migrate one account's reviewed choices without inferring new approvals.
@@ -207,34 +236,37 @@ impl Queue {
     /// Revoked jobs kept for reconciliation do not contribute to any count.
     pub async fn policy_progress(&self, owner: &PolicyOwner) -> Result<SyncProgress> {
         let owner = owner.clone();
-        self.read(move |tx| {
-            let coverage = super::observations::coverage(tx, &owner)?;
-            let counts = Self::outstanding_in(
-                tx,
-                &super::Service {
-                    issuer: owner.issuer,
-                    resource: owner.resource,
-                },
-                &owner.account_id,
-            )?;
-            let bytes_left = if coverage.is_complete() && counts.measured_uploads == counts.uploads
-            {
-                BytesLeft::Exact(counts.measured_bytes)
-            } else if counts.measured_uploads > 0 {
-                BytesLeft::Measured(counts.measured_bytes)
-            } else {
-                BytesLeft::Unknown
-            };
-            Ok(SyncProgress {
-                coverage,
-                sessions_left: usize::try_from(counts.sessions)
-                    .map_err(|_| PolicyError::InvalidRecord)?,
-                uploads_left: usize::try_from(counts.uploads)
-                    .map_err(|_| PolicyError::InvalidRecord)?,
-                bytes_left,
-            })
+        self.read(move |tx| Self::policy_progress_in(tx, &owner))
+            .await
+    }
+
+    /// Read coverage and owed work beside the host's saved selection. Use the
+    /// same read transaction so a reply never mixes different policy revisions.
+    pub fn policy_progress_in(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<SyncProgress> {
+        let coverage = super::observations::coverage(tx, owner)?;
+        let counts = Self::outstanding_in(
+            tx,
+            &super::Service {
+                issuer: owner.issuer.clone(),
+                resource: owner.resource.clone(),
+            },
+            &owner.account_id,
+        )?;
+        let bytes_left = if coverage.is_complete() && counts.measured_uploads == counts.uploads {
+            BytesLeft::Exact(counts.measured_bytes)
+        } else if counts.measured_uploads > 0 {
+            BytesLeft::Measured(counts.measured_bytes)
+        } else {
+            BytesLeft::Unknown
+        };
+        Ok(SyncProgress {
+            coverage,
+            sessions_left: usize::try_from(counts.sessions)
+                .map_err(|_| PolicyError::InvalidRecord)?,
+            uploads_left: usize::try_from(counts.uploads)
+                .map_err(|_| PolicyError::InvalidRecord)?,
+            bytes_left,
         })
-        .await
     }
 }
 
