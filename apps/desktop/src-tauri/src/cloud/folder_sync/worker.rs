@@ -203,8 +203,9 @@ async fn scan_approved(
     let inventory = source_scan::inventory(app, account, reads).await;
     match inventory {
         Ok(inventory) => {
-            coverage = source_scan::scan_roots(app, queue, account, saved, policy, &inventory, scopes)
-                .await;
+            coverage =
+                source_scan::scan_roots(app, queue, account, saved, policy, &inventory, scopes)
+                    .await;
         }
         Err(_) => {
             coverage.discovering = false;

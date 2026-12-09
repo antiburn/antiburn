@@ -3,7 +3,7 @@
 use super::*;
 use crate::cloud::folder_catalog::{FolderAccess, inspect_folder, verify_delivery_folders};
 use crate::cloud::work::BlockingWork;
-use crate::store::cloud_capture::RootScope;
+use crate::store::cloud_capture::{RootScope, SourceKind};
 use antiburn_cloud_capture::{CaptureSourceKind, Limits, TransportError};
 use antiburn_cloud_sync::{
     policy::{Coverage, FolderRoutes},
