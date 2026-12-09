@@ -429,7 +429,7 @@ impl HttpTransport {
         if response.status != 200 {
             return Err(TransportError::Rejected.into());
         }
-        if response.attempt.is_some() && response.attempt != self.known_attempt {
+        if response.attempt != self.known_attempt {
             return Err(TransportError::Offline.into());
         }
         let part = serde_json::from_slice(&response.body).map_err(|_| TransportError::Rejected)?;
