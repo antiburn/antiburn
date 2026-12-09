@@ -28,7 +28,11 @@ pub(super) fn replace_in(
            source_version = excluded.source_version,
            activity_epoch = excluded.activity_epoch,
            directories = excluded.directories,
-           complete = excluded.complete",
+           complete = excluded.complete
+         WHERE source_version IS NOT excluded.source_version
+            OR activity_epoch IS NOT excluded.activity_epoch
+            OR directories IS NOT excluded.directories
+            OR complete IS NOT excluded.complete",
         params![
             key.environment_key,
             key.agent,

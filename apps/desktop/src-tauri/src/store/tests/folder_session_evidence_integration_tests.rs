@@ -76,7 +76,34 @@ fn a_snapshot_deduplicates_scoped_sessions_and_expires_at_the_inclusive_cutoff()
         .unwrap()
         .unwrap();
     assert_eq!(after_delete.counts[&parent].subtree, 1);
+    let retained = store
+        .session(&SessionKey::new("native", "pi", "store-two:a"))
+        .unwrap()
+        .unwrap();
+    let old_write = store
+        .begin_session_write(&retained.key, &retained.source_label)
+        .unwrap();
     store.clear_local_session_data().unwrap();
+    let stale = store
+        .upsert_scanned_session_if_current(
+            &old_write,
+            &retained,
+            &[],
+            false,
+            Some(&FolderSessionEvidence {
+                source_version: "stale".into(),
+                activity_epoch: Some(now),
+                directories: vec![parent.clone()],
+                complete: true,
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        stale,
+        crate::store::SessionCommitOutcome::Rejected(
+            crate::store::SessionCommitRejection::GlobalFenceChanged,
+        )
+    );
     let cleared = store
         .folder_session_counts(
             &paths,

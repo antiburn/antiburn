@@ -145,6 +145,13 @@ CREATE TRIGGER folder_session_update AFTER UPDATE ON folder_session_evidence
 BEGIN UPDATE folder_session_revision SET value = value + 1; END;
 CREATE TRIGGER folder_session_delete AFTER DELETE ON folder_session_evidence
 BEGIN UPDATE folder_session_revision SET value = value + 1; END;
+CREATE TRIGGER folder_session_source_changed AFTER UPDATE OF source_kind, source_label ON session
+WHEN OLD.source_kind IS NOT NEW.source_kind OR OLD.source_label IS NOT NEW.source_label
+BEGIN
+    DELETE FROM folder_session_evidence
+        WHERE environment_key = OLD.environment_key AND agent = OLD.agent
+          AND session_id = OLD.session_id;
+END;
 "#;
 
 /// Keep the source binding when an excluded session loses its index row.
