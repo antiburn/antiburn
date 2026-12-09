@@ -37,6 +37,9 @@ async fn startup_expires_legacy_forever_sessions_and_leaves_transcripts_on_disk(
     let store = Store::open(&data_dir).unwrap();
     {
         let connection = store.lock();
+        connection
+            .execute_batch("DROP TABLE opencode_legacy_database_key; DROP INDEX opencode_v2_selection_native_id;")
+            .unwrap();
         connection.pragma_update(None, "user_version", 97).unwrap();
         connection
             .execute(
