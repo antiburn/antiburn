@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     fmt,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime},
@@ -120,11 +121,24 @@ impl Delivery {
         {
             return Err(QueueError::InvalidDelivery);
         }
-        let bytes = serde_json::to_vec(self).map_err(|_| QueueError::InvalidDelivery)?;
-        if bytes.len() > MAX_DELIVERY_BYTES {
-            return Err(QueueError::InvalidDelivery);
+        let mut bytes = DeliveryBuffer(Vec::new());
+        serde_json::to_writer(&mut bytes, self).map_err(|_| QueueError::InvalidDelivery)?;
+        Ok(bytes.0)
+    }
+}
+
+struct DeliveryBuffer(Vec<u8>);
+
+impl Write for DeliveryBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_DELIVERY_BYTES - self.0.len() {
+            return Err(io::ErrorKind::InvalidData.into());
         }
-        Ok(bytes)
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -137,6 +151,11 @@ pub enum DeliveryState {
     Frozen,
     /// SQLite holds the verified integrity receipt and terminal byte counts.
     Accepted,
+    /// The source changed before any preparation or reservation could survive.
+    /// A fresh selection for this activity can replace this row.
+    Stale,
+    /// Export or transfer was interrupted and the saved state cannot resume.
+    Blocked,
 }
 
 impl DeliveryState {
@@ -145,6 +164,8 @@ impl DeliveryState {
             Self::Selected => "selected",
             Self::Frozen => "frozen",
             Self::Accepted => "accepted",
+            Self::Stale => "stale",
+            Self::Blocked => "blocked",
         }
     }
 
@@ -153,6 +174,8 @@ impl DeliveryState {
             "selected" => Ok(Self::Selected),
             "frozen" => Ok(Self::Frozen),
             "accepted" => Ok(Self::Accepted),
+            "stale" => Ok(Self::Stale),
+            "blocked" => Ok(Self::Blocked),
             _ => Err(QueueError::InvalidState),
         }
     }
@@ -223,10 +246,14 @@ impl Queue {
             .run::<_, QueueError>(|connection| {
                 connection.execute_batch(
                     "PRAGMA journal_mode = WAL;
-                     CREATE TABLE IF NOT EXISTS sync_spool (
+                      CREATE TABLE IF NOT EXISTS sync_spool (
                          id INTEGER PRIMARY KEY CHECK (id = 1),
                          path TEXT NOT NULL
-                     ) STRICT;
+                      ) STRICT;
+                      CREATE TABLE IF NOT EXISTS sync_finalization_replays (
+                          capture_id TEXT PRIMARY KEY NOT NULL,
+                          replays INTEGER NOT NULL
+                      ) STRICT;
                      CREATE TABLE IF NOT EXISTS sync_deliveries (
                          capture_id TEXT PRIMARY KEY NOT NULL,
                          issuer TEXT NOT NULL,
@@ -249,10 +276,14 @@ impl Queue {
                          spool_released INTEGER NOT NULL DEFAULT 0,
                          UNIQUE (issuer, resource, account_id, destination_id, source_id, activity_key)
                      ) STRICT;
-                     CREATE INDEX IF NOT EXISTS sync_delivery_ready
-                     ON sync_deliveries (
-                         state, activity_at_ms DESC, source_id, destination_id, issuer, resource, capture_id
-                     );",
+                      CREATE INDEX IF NOT EXISTS sync_delivery_unreleased
+                      ON sync_deliveries (
+                          state, activity_at_ms DESC, source_id, destination_id, issuer, resource, capture_id
+                      ) WHERE spool_released = 0;
+                      CREATE INDEX IF NOT EXISTS sync_delivery_credit_expiry
+                      ON sync_deliveries (attempt_expires_at_ms)
+                      WHERE state = 'frozen' AND confirmed_bytes > 0;
+                      DROP INDEX IF EXISTS sync_delivery_ready;",
                 )?;
                 Ok(())
             })
@@ -281,8 +312,9 @@ impl Queue {
     }
 
     /// Commit one bounded page of selected deliveries. Repeating the same
-    /// activity at a destination creates no second delivery. Existing
-    /// reservations and frozen bytes are never modified by selection.
+    /// activity at a destination creates no second delivery. A different source
+    /// version can replace a stale selection with a fresh capture ID. Existing
+    /// preparations, reservations, and frozen bytes are never modified.
     pub async fn enqueue(&self, deliveries: Vec<Delivery>) -> Result<usize> {
         self.write(move |transaction| Self::enqueue_in(transaction, deliveries))
             .await
@@ -321,9 +353,15 @@ impl Queue {
                     "INSERT INTO sync_deliveries (
                          capture_id, issuer, resource, account_id, destination_id, source_id,
                          activity_key, activity_at_ms, selection
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                     ON CONFLICT (issuer, resource, account_id, destination_id, source_id, activity_key)
-                     DO NOTHING",
+                      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                      ON CONFLICT (issuer, resource, account_id, destination_id, source_id, activity_key)
+                      DO UPDATE SET capture_id = excluded.capture_id,
+                          activity_at_ms = excluded.activity_at_ms,
+                          selection = excluded.selection,
+                          state = 'selected', ready_at_ms = 0, failures = 0
+                      WHERE sync_deliveries.state = 'stale'
+                        AND sync_deliveries.export_started = 0
+                        AND json_extract(CAST(sync_deliveries.selection AS TEXT), '$.source_version') <> ?10",
                     params![
                         identity.capture_id,
                         delivery.service.issuer,
@@ -333,7 +371,8 @@ impl Queue {
                         identity.source_id,
                         delivery.activity_key,
                         delivery.activity_at_ms,
-                        selection,
+                         selection,
+                         delivery.source_version,
                     ],
                 )?;
         }
@@ -375,15 +414,16 @@ impl Queue {
         E: From<QueueError> + Send + 'static,
     {
         self.run::<_, E>(move |connection| {
+            retire_expired_credit(connection, now_ms()).map_err(QueueError::from)?;
             let transaction = connection.transaction().map_err(QueueError::from)?;
             work(&transaction)
         })
         .await
     }
 
-    /// Count owed activities by destination and provider-scoped session. Use
-    /// the same transaction to read approval coverage. Expired attempts lose
-    /// provisional byte credit even if the device is offline.
+    /// Count owed activities across an account's destinations. Count each
+    /// provider-scoped session once. Use the same transaction to read approval
+    /// coverage. [`Self::read`] retires due credit before opening the snapshot.
     pub fn outstanding_in(
         transaction: &Transaction<'_>,
         service: &Service,
@@ -391,12 +431,11 @@ impl Queue {
     ) -> Result<Outstanding> {
         Ok(transaction.query_row(
             "SELECT count(DISTINCT source_id), count(*), count(required_bytes),
-                    coalesce(sum(required_bytes -
-                      CASE WHEN attempt_expires_at_ms <= ?4 THEN 0 ELSE confirmed_bytes END), 0)
+                    coalesce(sum(required_bytes - confirmed_bytes), 0)
              FROM sync_deliveries
              WHERE issuer = ?1 AND resource = ?2 AND account_id = ?3
-               AND state IN ('selected', 'frozen')",
-            params![service.issuer, service.resource, account_id, now_ms()],
+               AND state IN ('selected', 'frozen', 'blocked')",
+            params![service.issuer, service.resource, account_id],
             |row| {
                 Ok(Outstanding {
                     sessions: row.get(0)?,
@@ -437,6 +476,8 @@ impl Queue {
     /// excludes its current claims and holds one spool owner lock.
     pub(crate) async fn next(&self, lane: Lane, active: [String; 2]) -> Result<Option<Work>> {
         self.run(move |connection| {
+            let now = now_ms();
+            retire_expired_credit(connection, now)?;
             let states = match lane {
                 Lane::Export => "'selected'",
                 Lane::Transfer => "'accepted', 'frozen'",
@@ -450,7 +491,7 @@ impl Queue {
                  LIMIT 1"
             );
             let row: Option<(Vec<u8>, String, bool, u32)> = connection
-                .query_row(&query, params![now_ms(), active[0], active[1]], |row| {
+                .query_row(&query, params![now, active[0], active[1]], |row| {
                     Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
                 })
                 .optional()?;
@@ -473,6 +514,16 @@ impl Queue {
             "UPDATE sync_deliveries SET export_started = 1 WHERE capture_id = ?1 AND state = 'selected'",
             [capture_id],
         )?)
+    }
+
+    /// Charge a recovery turn before replay. A process restart cannot restore
+    /// the budget after a request may have reached the service.
+    pub(crate) fn claim_finalization_replay(&self, capture_id: &str, limit: u32) -> Result<bool> {
+        Ok(open(&self.path)?.execute(
+            "INSERT INTO sync_finalization_replays (capture_id, replays) VALUES (?1, 1)
+             ON CONFLICT (capture_id) DO UPDATE SET replays = replays + 1 WHERE replays < ?2",
+            params![capture_id, limit],
+        )? == 1)
     }
 
     pub(crate) async fn save_entry(
@@ -501,14 +552,25 @@ impl Queue {
             }
             _ => return Err(QueueError::InvalidState),
         };
-        let attempt_deadline = entry
-            .upload_attempt
-            .map(|attempt| unix_ms(attempt.expires_at));
+        let attempt_deadline = entry.upload_attempt.map(|attempt| {
+            let deadline = unix_ms(attempt.expires_at);
+            if state != DeliveryState::Accepted && (entry.attempt_retired || deadline <= now_ms()) {
+                -deadline - 1
+            } else {
+                deadline
+            }
+        });
         self.run(move |connection| {
             let updated = connection.execute(
                 "UPDATE sync_deliveries
-                 SET state = ?2, receipt = ?3, required_bytes = ?4, confirmed_bytes = ?5,
-                     reused_bytes = ?6, ready_at_ms = ?7, attempt_expires_at_ms = ?8,
+                  SET state = ?2, receipt = ?3, required_bytes = ?4,
+                      confirmed_bytes = CASE
+                          WHEN ?2 = 'frozen' AND (?8 < 0 OR attempt_expires_at_ms = -1 - ?8)
+                          THEN 0 ELSE ?5 END,
+                      reused_bytes = ?6, ready_at_ms = ?7,
+                      attempt_expires_at_ms = CASE
+                          WHEN ?2 = 'frozen' AND ?8 >= 0 AND attempt_expires_at_ms = -1 - ?8
+                          THEN -1 - ?8 ELSE ?8 END,
                      failures = CASE WHEN ?9 THEN min(failures + 1, 20) ELSE 0 END
                  WHERE capture_id = ?1 AND state IN ('selected', 'frozen')",
                 params![
@@ -550,6 +612,24 @@ impl Queue {
         .await
     }
 
+    pub(crate) async fn mark_stale(&self, capture_id: &str) -> Result<()> {
+        self.update(
+            capture_id,
+            "UPDATE sync_deliveries SET state = 'stale'
+             WHERE capture_id = ?1 AND state = 'selected' AND export_started = 0",
+        )
+        .await
+    }
+
+    pub(crate) async fn mark_blocked(&self, capture_id: &str) -> Result<()> {
+        self.update(
+            capture_id,
+            "UPDATE sync_deliveries SET state = 'blocked', confirmed_bytes = 0
+             WHERE capture_id = ?1 AND state IN ('selected', 'frozen')",
+        )
+        .await
+    }
+
     async fn update(&self, capture_id: &str, statement: &'static str) -> Result<()> {
         let capture_id = capture_id.to_owned();
         self.run(move |connection| expect_one(connection.execute(statement, [capture_id])?))
@@ -583,6 +663,29 @@ fn open(path: &Path) -> Result<Connection> {
     connection.pragma_update(None, "synchronous", "FULL")?;
     connection.pragma_update(None, "cache_size", -512)?;
     Ok(connection)
+}
+
+/// Keep a retired deadline as `-deadline - 1`. An older checkpoint for the
+/// same attempt cannot restore its provisional credit after a clock change.
+fn retire_expired_credit(connection: &Connection, now: i64) -> rusqlite::Result<()> {
+    const DUE: &str = "state = 'frozen' AND confirmed_bytes > 0
+                       AND attempt_expires_at_ms BETWEEN 0 AND ?1";
+    let due: bool = connection.query_row(
+        &format!("SELECT EXISTS (SELECT 1 FROM sync_deliveries WHERE {DUE})"),
+        [now],
+        |row| row.get(0),
+    )?;
+    if due {
+        connection.execute(
+            &format!(
+                "UPDATE sync_deliveries
+                 SET confirmed_bytes = 0, attempt_expires_at_ms = -attempt_expires_at_ms - 1
+                 WHERE {DUE}"
+            ),
+            [now],
+        )?;
+    }
+    Ok(())
 }
 
 fn expect_one(rows: usize) -> Result<()> {
