@@ -1,7 +1,7 @@
 use super::*;
 use crate::policy::{
-    CoverageGap, FolderEvidence, RepositoryId, RetryPermission, RouteEvidence, Routing,
-    SourceEvidence, resolve, retry_permission,
+    Activity, ApprovalId, Coverage, CoverageGap, FolderEvidence, RepositoryId, RetryPermission,
+    RouteEvidence, Routing, SourceEvidence, resolve, retry_permission,
 };
 
 const DAY: i64 = 86_400 * 1_000;
@@ -246,28 +246,32 @@ fn origin_support_survives_removal_until_the_last_contributor_is_revoked() {
     );
     assert_eq!(matches(&removed_b, &source)[&team], [origin.id].into());
     assert_eq!(
-        retry_permission(&removed_b, &team, SCOPE, grants, true),
+        retry_permission(&removed_b, &team, &source, grants, true),
         RetryPermission::Send
     );
     assert_eq!(
-        retry_permission(&removed_b, &team, SCOPE, grants, false),
+        retry_permission(&removed_b, &team, &source, grants, false),
         RetryPermission::Paused
     );
+    let other_source = SourceEvidence {
+        source_scope: "other-source".into(),
+        ..source.clone()
+    };
     assert_eq!(
-        retry_permission(&removed_b, &team, "other-source", grants, true),
+        retry_permission(&removed_b, &team, &other_source, grants, true),
         RetryPermission::Revoked
     );
     let mut other_membership = team.clone();
     other_membership.membership_generation = Some("membership-2".into());
     assert_eq!(
-        retry_permission(&removed_b, &other_membership, SCOPE, grants, true),
+        retry_permission(&removed_b, &other_membership, &source, grants, true),
         RetryPermission::Revoked
     );
 
     let none = save(&mut db, removed_b.revision, choices([]), START + 3 * DAY);
     let reapproved = save(&mut db, none.revision, choices([a]), START + 4 * DAY);
     assert_eq!(
-        retry_permission(&reapproved, &team, SCOPE, grants, true),
+        retry_permission(&reapproved, &team, &source, grants, true),
         RetryPermission::Revoked
     );
     let new_grants = &matches(&reapproved, &source)[&team];
@@ -277,6 +281,67 @@ fn origin_support_survives_removal_until_the_last_contributor_is_revoked() {
             .approvals
             .iter()
             .all(|grant| grant.approved_at_ms == START + 4 * DAY)
+    );
+}
+
+#[test]
+fn child_assignment_blocks_the_enclosing_origin_only_for_the_same_path() {
+    let mut db = database();
+    let repo = "https://git.example.test/personal/monorepo";
+    let root = folder("root", "personal", Some(repo));
+    let mut child = folder("child", "team", None);
+    child.parent = Some(root.id.clone());
+    let policy = save(&mut db, 0, choices([root, child]), START);
+    let mut source = read(
+        START,
+        START,
+        vec![RouteEvidence::SuccessfulWrite(path(
+            &["child", "root"],
+            Some(repo),
+        ))],
+    );
+    assert_eq!(
+        matches(&policy, &source).into_keys().collect::<Vec<_>>(),
+        [workspace("team")]
+    );
+    source
+        .routes
+        .push(RouteEvidence::PullRequest(RepositoryId(repo.into())));
+    assert_eq!(matches(&policy, &source).len(), 2);
+}
+
+#[test]
+fn saved_retry_respects_a_new_child_exclusion_even_with_surviving_grants() {
+    let mut db = database();
+    let repo = "https://git.example.test/team/monorepo";
+    let root = folder("root", "team", Some(repo));
+    let initial = save(&mut db, 0, choices([root.clone()]), START);
+    let team = workspace("team");
+    let source = read(
+        START,
+        START,
+        vec![RouteEvidence::OwnedCwd(path(
+            &["child", "root"],
+            Some(repo),
+        ))],
+    );
+    let saved = &matches(&initial, &source)[&team];
+    assert_eq!(saved.len(), 2);
+    let excluded = FolderChoice {
+        id: "child".into(),
+        parent: Some(root.id.clone()),
+        decision: FolderDecision::Excluded,
+    };
+    let updated = save(
+        &mut db,
+        initial.revision,
+        choices([root, excluded]),
+        START + 1,
+    );
+    assert_eq!(updated.approvals, initial.approvals);
+    assert_eq!(
+        retry_permission(&updated, &team, &source, saved, true),
+        RetryPermission::Revoked
     );
 }
 
@@ -380,6 +445,113 @@ fn migration_replays_without_redating_or_widening_legacy_consent() {
 }
 
 #[test]
+fn conflicting_legacy_destinations_keep_only_proved_original_retries() {
+    let mut db = database();
+    let team = workspace("team");
+    let personal = workspace("personal");
+    let tx = db.transaction().unwrap();
+    let migrated = PolicyStore::import_legacy(
+        &tx,
+        &team.owner,
+        [
+            LegacyChoice {
+                choice: folder("shared", "team", None),
+                proved_cwd_approvals: [(SCOPE.into(), START)].into(),
+            },
+            LegacyChoice {
+                choice: folder("shared", "personal", None),
+                proved_cwd_approvals: [(SCOPE.into(), START + DAY)].into(),
+            },
+            LegacyChoice {
+                choice: folder("unrelated", "personal", None),
+                proved_cwd_approvals: [(SCOPE.into(), START)].into(),
+            },
+        ],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    let FolderDecision::LegacyConflict {
+        assignments,
+        was_excluded: false,
+    } = &migrated.choices["shared"].decision
+    else {
+        panic!("expected conflicting choices to stay visible");
+    };
+    assert_eq!(
+        assignments
+            .iter()
+            .map(|entry| entry.workspace.clone())
+            .collect::<Vec<_>>(),
+        [personal.clone(), team.clone()]
+    );
+    let mut source = read(
+        START - 30 * DAY,
+        START,
+        vec![RouteEvidence::OwnedCwd(path(&["shared"], None))],
+    );
+    assert!(matches(&migrated, &source).is_empty());
+    let mut original = BTreeMap::new();
+    for approval in &migrated.approvals {
+        if approval.rule == ApprovalRule::OwnedCwd("shared".into()) {
+            original.insert(approval.workspace.clone(), approval.id);
+        }
+    }
+    assert_eq!(original.len(), 2);
+    let team_grant = [original[&team]].into();
+    let personal_grant = [original[&personal]].into();
+    assert_eq!(
+        retry_permission(&migrated, &team, &source, &team_grant, true),
+        RetryPermission::Send
+    );
+    assert_eq!(
+        retry_permission(&migrated, &personal, &source, &personal_grant, true),
+        RetryPermission::Revoked
+    );
+    source.activity.as_mut().unwrap().unix_millis = START;
+    assert_eq!(
+        retry_permission(&migrated, &personal, &source, &team_grant, true),
+        RetryPermission::Revoked
+    );
+    assert_eq!(
+        retry_permission(&migrated, &personal, &source, &personal_grant, true),
+        RetryPermission::Send
+    );
+    source.routes = vec![RouteEvidence::SuccessfulWrite(path(&["shared"], None))];
+    assert_eq!(
+        retry_permission(&migrated, &team, &source, &team_grant, true),
+        RetryPermission::Revoked
+    );
+
+    let mut reviewed = migrated.choices.clone();
+    reviewed.insert("new".into(), folder("new", "personal", None));
+    let updated = save(&mut db, migrated.revision, reviewed, START + DAY);
+    source.routes = vec![RouteEvidence::OwnedCwd(path(&["shared"], None))];
+    assert_eq!(
+        retry_permission(&updated, &team, &source, &team_grant, true),
+        RetryPermission::Send
+    );
+    assert!(matches(&updated, &source).is_empty());
+    source.routes = vec![RouteEvidence::OwnedCwd(path(&["unrelated"], None))];
+    assert!(matches(&updated, &source).contains_key(&personal));
+
+    let mut reviewed = updated.choices.clone();
+    reviewed.insert("shared".into(), folder("shared", "team", None));
+    let confirmed = save(&mut db, updated.revision, reviewed, START + 2 * DAY);
+    source.routes = vec![RouteEvidence::OwnedCwd(path(&["shared"], None))];
+    let destinations = matches(&confirmed, &source);
+    assert_eq!(destinations.len(), 1);
+    assert!(destinations.contains_key(&team));
+    assert_eq!(
+        retry_permission(&confirmed, &team, &source, &team_grant, true),
+        RetryPermission::Send
+    );
+    assert_eq!(
+        retry_permission(&confirmed, &personal, &source, &personal_grant, true),
+        RetryPermission::Revoked
+    );
+}
+
+#[test]
 fn future_activity_stays_unknown_until_the_adapter_proves_new_evidence() {
     let mut db = database();
     let policy = save(&mut db, 0, choices([folder("a", "team", None)]), START);
@@ -389,23 +561,26 @@ fn future_activity_stays_unknown_until_the_adapter_proves_new_evidence() {
         vec![RouteEvidence::OwnedCwd(path(&["a"], None))],
     );
     let key = "device/pi/profile-a/session";
+    let first = begin_observation(&mut db, key);
     let tx = db.transaction().unwrap();
     source.activity =
-        Some(PolicyStore::record_activity(&tx, key, "event-1", START + 1, START).unwrap());
+        Some(PolicyStore::record_activity(&tx, &first, "event-1", START + 1, START).unwrap());
     assert_eq!(resolve(&policy, &source), Routing::UnknownActivity);
+    PolicyStore::finish_observation(&tx, &first).unwrap();
     tx.commit().unwrap();
 
+    let reread = begin_observation(&mut db, key);
     let tx = db.transaction().unwrap();
     source.read_at_ms = START + 2;
     source.activity =
-        Some(PolicyStore::record_activity(&tx, key, "event-1", START + 1, START + 2).unwrap());
+        Some(PolicyStore::record_activity(&tx, &reread, "event-1", START + 1, START + 2).unwrap());
     assert_eq!(resolve(&policy, &source), Routing::UnknownActivity);
     assert!(matches!(
-        PolicyStore::record_activity(&tx, key, "event-1", START, START + 2),
+        PolicyStore::record_activity(&tx, &reread, "event-1", START, START + 2),
         Err(PolicyError::InvalidActivity)
     ));
     source.activity =
-        Some(PolicyStore::record_activity(&tx, key, "event-2", START + 1, START + 2).unwrap());
+        Some(PolicyStore::record_activity(&tx, &reread, "event-2", START + 1, START + 2).unwrap());
     assert_eq!(matches(&policy, &source).len(), 1);
     source.routes_complete = false;
     assert_eq!(resolve(&policy, &source), Routing::IncompleteEvidence);
@@ -413,9 +588,67 @@ fn future_activity_stays_unknown_until_the_adapter_proves_new_evidence() {
     assert!(matches(&policy, &source).is_empty());
 }
 
+fn begin_observation(db: &mut Connection, key: &str) -> ObservationFence {
+    let tx = db.transaction().unwrap();
+    let fence = PolicyStore::begin_observation(&tx, key).unwrap().unwrap();
+    tx.commit().unwrap();
+    fence
+}
+
+#[test]
+fn observation_token_serializes_readers_and_fences_interrupted_results() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("runtime.sqlite");
+    let mut first_db = Connection::open(&file).unwrap();
+    PolicyStore::migrate(&mut first_db).unwrap();
+    let mut second_db = Connection::open(&file).unwrap();
+    let key = "device/pi/profile-a/session";
+    let first = begin_observation(&mut first_db, key);
+    let tx = second_db.transaction().unwrap();
+    assert!(PolicyStore::begin_observation(&tx, key).unwrap().is_none());
+    tx.commit().unwrap();
+
+    let tx = first_db.transaction().unwrap();
+    let future = PolicyStore::record_activity(&tx, &first, "event", START + 1, START).unwrap();
+    assert!(!future.verified_at(START));
+    PolicyStore::finish_observation(&tx, &first).unwrap();
+    tx.commit().unwrap();
+
+    let interrupted = begin_observation(&mut second_db, key);
+    drop(second_db);
+    let tx = first_db.transaction().unwrap();
+    PolicyStore::recover_observations(&tx).unwrap();
+    tx.commit().unwrap();
+
+    let current = begin_observation(&mut first_db, key);
+    let tx = first_db.transaction().unwrap();
+    assert_eq!(
+        PolicyStore::finish_observation(&tx, &interrupted),
+        Err(PolicyError::StaleObservation)
+    );
+    assert!(matches!(
+        PolicyStore::record_activity(&tx, &interrupted, "event", START + 1, START + 2),
+        Err(PolicyError::StaleObservation)
+    ));
+    let reread =
+        PolicyStore::record_activity(&tx, &current, "event", START + 1, START + 2).unwrap();
+    assert_eq!(reread, future);
+    assert!(!reread.verified_at(START + 2));
+}
+
 #[test]
 fn coverage_requires_current_results_for_each_approval() {
-    let mut db = database();
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE cloud_policy_coverage (
+             approval_id INTEGER PRIMARY KEY NOT NULL,
+             revision INTEGER NOT NULL,
+             coverage TEXT NOT NULL
+         );",
+    )
+    .unwrap();
+    PolicyStore::migrate(&mut db).unwrap();
+    PolicyStore::migrate(&mut db).unwrap();
     let owner = &workspace("team").owner;
     let initial = save(&mut db, 0, choices([folder("a", "team", None)]), START);
     let complete = Coverage {
@@ -428,29 +661,50 @@ fn coverage_requires_current_results_for_each_approval() {
     };
 
     let tx = db.transaction().unwrap();
+    for approval in &initial.approvals {
+        tx.execute(
+            "INSERT INTO cloud_policy_coverage (approval_id, revision, coverage) VALUES (?1, ?2, ?3)",
+            params![approval.id, initial.revision, encode(&complete).unwrap()],
+        )
+        .unwrap();
+    }
     assert!(
         PolicyStore::coverage(&tx, owner, complete.clone())
             .unwrap()
             .discovering
     );
-    for approval in &initial.approvals {
-        assert!(
-            PolicyStore::record_coverage(&tx, owner, initial.revision, approval.id, &gap).unwrap()
-        );
+    let scans: Vec<_> = initial
+        .approvals
+        .iter()
+        .map(|approval| {
+            PolicyStore::begin_coverage_scan(&tx, owner, initial.revision, approval.id)
+                .unwrap()
+                .unwrap()
+        })
+        .collect();
+    for scan in &scans {
+        assert!(PolicyStore::record_coverage(&tx, scan, &gap).unwrap());
     }
     assert_eq!(
         PolicyStore::coverage(&tx, owner, complete.clone()).unwrap(),
         gap
     );
-    for approval in &initial.approvals {
-        assert!(
-            PolicyStore::record_coverage(&tx, owner, initial.revision, approval.id, &complete)
-                .unwrap()
-        );
+    for scan in &scans {
+        assert!(PolicyStore::record_coverage(&tx, scan, &complete).unwrap());
     }
     assert_eq!(
         PolicyStore::coverage(&tx, owner, complete.clone()).unwrap(),
         complete
+    );
+    let newer =
+        PolicyStore::begin_coverage_scan(&tx, owner, initial.revision, initial.approvals[0].id)
+            .unwrap()
+            .unwrap();
+    assert!(PolicyStore::record_coverage(&tx, &newer, &gap).unwrap());
+    assert!(!PolicyStore::record_coverage(&tx, &scans[0], &complete).unwrap());
+    assert_eq!(
+        PolicyStore::coverage(&tx, owner, complete.clone()).unwrap(),
+        gap
     );
     tx.commit().unwrap();
 
@@ -462,16 +716,7 @@ fn coverage_requires_current_results_for_each_approval() {
     );
     let tx = db.transaction().unwrap();
     assert_ne!(added.revision, initial.revision);
-    assert!(
-        !PolicyStore::record_coverage(
-            &tx,
-            owner,
-            initial.revision,
-            initial.approvals[0].id,
-            &complete
-        )
-        .unwrap()
-    );
+    assert!(!PolicyStore::record_coverage(&tx, &newer, &complete).unwrap());
     assert!(
         PolicyStore::coverage(&tx, owner, complete)
             .unwrap()

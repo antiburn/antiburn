@@ -15,7 +15,10 @@ pub use resolver::{
     Activity, Approval, ApprovalId, ApprovalRule, FolderEvidence, RetryPermission, RouteEvidence,
     Routing, SourceEvidence, resolve, retry_permission,
 };
-pub use store::{LegacyChoice, PolicyError, PolicySnapshot, PolicyStore, SaveAuthority};
+pub use store::{
+    CoverageScan, LegacyChoice, ObservationFence, PolicyError, PolicySnapshot, PolicyStore,
+    SaveAuthority,
+};
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -69,6 +72,20 @@ pub enum FolderDecision {
     Blocked { workspace: Workspace },
     /// An older choice whose date or exact scope could not be verified.
     NeedsReview { workspace: Workspace },
+    /// The old policy saved more than one choice for this folder.
+    ///
+    /// Only independently proved CWD grants can remain active for saved retries.
+    LegacyConflict {
+        assignments: Vec<LegacyAssignment>,
+        was_excluded: bool,
+    },
+}
+
+/// One of the original choices shown when a legacy folder needs review.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct LegacyAssignment {
+    pub workspace: Workspace,
+    pub source_scopes: BTreeSet<String>,
 }
 
 /// The evidence a folder assignment can authorize.

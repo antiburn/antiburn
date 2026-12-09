@@ -58,7 +58,9 @@ impl Activity {
 /// The adapter orders proved folder identities nearest first. It stops at a
 /// checkout or project boundary, even if that folder was not reviewed. It must
 /// not use a path prefix alone, follow an alias, or bind a path to its replacement
-/// folder. For a relative write, it first resolves the target against the CWD
+/// folder. Include proved identities even if they are not reviewed yet, so a
+/// saved delivery can respect a later exclusion or child assignment.
+/// For a relative write, first resolve the target against the CWD
 /// recorded for that write.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct FolderEvidence {
@@ -107,6 +109,14 @@ pub enum Routing {
 /// sources return an empty map. The caller rechecks pinned evidence before
 /// export and saves the qualifying grant IDs before dispatch.
 pub fn resolve(policy: &PolicySnapshot, source: &SourceEvidence) -> Routing {
+    resolve_routes(policy, source, None)
+}
+
+fn resolve_routes(
+    policy: &PolicySnapshot,
+    source: &SourceEvidence,
+    retry_workspace: Option<&Workspace>,
+) -> Routing {
     let mut destinations: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
     let mut approvals = policy
         .approvals
@@ -126,32 +136,56 @@ pub fn resolve(policy: &PolicySnapshot, source: &SourceEvidence) -> Routing {
             | RouteEvidence::SuccessfulWrite(path)
             | RouteEvidence::VerifiedCheckoutOrigin(path) => {
                 let reviewed = path.folders.iter().find_map(|id| policy.choices.get(id));
-                if let Some(folder) = reviewed {
-                    if !matches!(folder.decision, FolderDecision::Approved { .. }) {
-                        continue;
-                    }
-                    match evidence {
-                        RouteEvidence::OwnedCwd(_) => {
-                            rules.insert(ApprovalRule::OwnedCwd(folder.id.clone()));
+                let workspace = match reviewed {
+                    Some(folder) => match &folder.decision {
+                        FolderDecision::Approved { workspace, .. } => {
+                            match evidence {
+                                RouteEvidence::OwnedCwd(_) => {
+                                    rules.insert((
+                                        ApprovalRule::OwnedCwd(folder.id.clone()),
+                                        Some(workspace),
+                                    ));
+                                }
+                                RouteEvidence::SuccessfulWrite(_) => {
+                                    rules.insert((
+                                        ApprovalRule::SuccessfulWrite(folder.id.clone()),
+                                        Some(workspace),
+                                    ));
+                                }
+                                _ => {}
+                            }
+                            Some(workspace)
                         }
-                        RouteEvidence::SuccessfulWrite(_) => {
-                            rules.insert(ApprovalRule::SuccessfulWrite(folder.id.clone()));
+                        FolderDecision::LegacyConflict {
+                            was_excluded: false,
+                            ..
+                        } if matches!(evidence, RouteEvidence::OwnedCwd(_))
+                            && retry_workspace.is_some() =>
+                        {
+                            rules.insert((
+                                ApprovalRule::OwnedCwd(folder.id.clone()),
+                                retry_workspace,
+                            ));
+                            continue;
                         }
-                        _ => {}
-                    }
-                }
+                        _ => continue,
+                    },
+                    None => None,
+                };
                 if let Some(origin) = &path.checkout_origin {
-                    rules.insert(ApprovalRule::Origin(origin.clone()));
+                    rules.insert((ApprovalRule::Origin(origin.clone()), workspace));
                 }
             }
             RouteEvidence::PullRequest(repo) | RouteEvidence::RepositoryActivity(repo) => {
-                rules.insert(ApprovalRule::Origin(repo.clone()));
+                rules.insert((ApprovalRule::Origin(repo.clone()), None));
             }
         }
     }
 
     for approval in approvals {
-        if !rules.contains(&approval.rule) {
+        if !rules.contains(&(approval.rule.clone(), None))
+            && !rules.contains(&(approval.rule.clone(), Some(&approval.workspace)))
+        {
             continue;
         }
         let Some(activity) = source
@@ -181,7 +215,8 @@ pub enum RetryPermission {
     Revoked,
 }
 
-/// Reuse only a surviving saved grant for the exact scope and destination.
+/// Reuse only a surviving saved grant whose saved evidence still matches current
+/// folder precedence for the exact scope and destination.
 ///
 /// `access_available` means the host has current access for this exact workspace
 /// and provider scope and device uploads are enabled. If membership changes or
@@ -190,15 +225,17 @@ pub enum RetryPermission {
 pub fn retry_permission(
     policy: &PolicySnapshot,
     workspace: &Workspace,
-    source_scope: &str,
+    evidence: &SourceEvidence,
     saved: &BTreeSet<ApprovalId>,
     access_available: bool,
 ) -> RetryPermission {
-    if !policy.approvals.iter().any(|approval| {
-        &approval.workspace == workspace
-            && approval.source_scope == source_scope
-            && saved.contains(&approval.id)
-    }) {
+    let Routing::Matched(current) = resolve_routes(policy, evidence, Some(workspace)) else {
+        return RetryPermission::Revoked;
+    };
+    if !current
+        .get(workspace)
+        .is_some_and(|ids| !saved.is_disjoint(ids))
+    {
         return RetryPermission::Revoked;
     }
     if access_available {

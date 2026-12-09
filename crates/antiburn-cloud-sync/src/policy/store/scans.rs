@@ -1,0 +1,222 @@
+//! SQLite tokens for source reads and per-approval coverage scans.
+
+use super::{PolicyError, PolicyStore, Result, decode, encode};
+use crate::policy::{Activity, ApprovalId, Coverage, PolicyOwner};
+use rusqlite::{OptionalExtension, Transaction, params};
+
+/// The current writer for one approval's coverage at one policy revision.
+#[derive(Debug)]
+pub struct CoverageScan {
+    approval: ApprovalId,
+    revision: i64,
+    generation: i64,
+}
+
+/// Exclusive permission to read and publish one Cloud source observation.
+#[derive(Debug)]
+pub struct ObservationFence {
+    source_key: String,
+    generation: i64,
+}
+
+impl PolicyStore {
+    /// Start a coverage scan before reading its sources or evaluating saved
+    /// observations. Commit the token before work starts. This replaces any
+    /// earlier scan of the same approval, even at the same policy revision.
+    /// Return `None` for an approval or policy revision that is no longer current.
+    pub fn begin_coverage_scan(
+        tx: &Transaction<'_>,
+        owner: &PolicyOwner,
+        revision: i64,
+        approval: ApprovalId,
+    ) -> Result<Option<CoverageScan>> {
+        let generation = tx
+            .query_row(
+                "INSERT INTO cloud_policy_coverage
+                     (approval_id, revision, scan_generation, coverage)
+                 SELECT ?2, ?3, 1, ?4
+                 FROM cloud_policy_account
+                 JOIN cloud_policy_approval USING (owner)
+                 WHERE owner = ?1 AND id = ?2 AND revision = ?3
+                 ON CONFLICT (approval_id) DO UPDATE
+                 SET revision = excluded.revision,
+                     scan_generation = scan_generation + 1,
+                     coverage = excluded.coverage
+                 RETURNING scan_generation",
+                params![
+                    encode(owner)?,
+                    approval,
+                    revision,
+                    encode(&Coverage::default())?
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(generation.map(|generation| CoverageScan {
+            approval,
+            revision,
+            generation,
+        }))
+    }
+
+    /// Commit coverage with its cursor and observations. Return `false` if a
+    /// newer revision or scan replaced this token. Discard the stale scan's
+    /// cursor and coverage if this returns `false`.
+    ///
+    /// Publish pages in cursor order within each scan. Mark complete only
+    /// after evaluating saved observations and sources still to read.
+    pub fn record_coverage(
+        tx: &Transaction<'_>,
+        scan: &CoverageScan,
+        coverage: &Coverage,
+    ) -> Result<bool> {
+        let saved = tx.execute(
+            "UPDATE cloud_policy_coverage SET coverage = ?4
+             WHERE approval_id = ?1 AND revision = ?2 AND scan_generation = ?3
+               AND EXISTS (
+                   SELECT 1 FROM cloud_policy_approval a
+                   JOIN cloud_policy_account p USING (owner)
+                   WHERE a.id = ?1 AND p.revision = ?2
+               )",
+            params![
+                scan.approval,
+                scan.revision,
+                scan.generation,
+                encode(coverage)?
+            ],
+        )?;
+        Ok(saved == 1)
+    }
+
+    /// Combine per-approval coverage with current provider inventory coverage.
+    ///
+    /// Read this in the same transaction as the outstanding delivery rows.
+    /// Missing or stale approval coverage makes the result incomplete.
+    pub fn coverage(
+        tx: &Transaction<'_>,
+        owner: &PolicyOwner,
+        mut inventory: Coverage,
+    ) -> Result<Coverage> {
+        let mut select = tx.prepare(
+            "SELECT c.coverage
+             FROM cloud_policy_approval a
+             JOIN cloud_policy_account p USING (owner)
+             LEFT JOIN cloud_policy_coverage c
+                 ON c.approval_id = a.id AND c.revision = p.revision AND c.scan_generation > 0
+             WHERE a.owner = ?1",
+        )?;
+        let mut rows = select.query([encode(owner)?])?;
+        while let Some(row) = rows.next()? {
+            let Some(saved): Option<String> = row.get(0)? else {
+                inventory.discovering = true;
+                continue;
+            };
+            let approval: Coverage = decode(saved)?;
+            inventory.discovering |= approval.discovering;
+            inventory.gaps.extend(approval.gaps);
+        }
+        Ok(inventory)
+    }
+
+    /// Acquire and commit this token before reading activity evidence for a
+    /// source. `source_key` includes environment, provider, store, and the full
+    /// native key. Return `None` if another reader still owns the token.
+    ///
+    /// Apply this to all Cloud observation reads, including export rechecks.
+    /// When busy, defer the read. A source read without a token cannot establish
+    /// the first-read boundary or authorize a new dispatch.
+    pub fn begin_observation(
+        tx: &Transaction<'_>,
+        source_key: &str,
+    ) -> Result<Option<ObservationFence>> {
+        if source_key.is_empty() {
+            return Err(PolicyError::InvalidActivity);
+        }
+        let generation = tx
+            .query_row(
+                "INSERT INTO cloud_policy_observation (source_key, generation, active)
+                 VALUES (?1, 1, 1)
+                 ON CONFLICT (source_key) DO UPDATE
+                 SET generation = generation + 1, active = 1
+                 WHERE active = 0
+                 RETURNING generation",
+                [source_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(generation.map(|generation| ObservationFence {
+            source_key: source_key.to_owned(),
+            generation,
+        }))
+    }
+
+    /// Save the first-read boundary for an immutable activity evidence ID.
+    ///
+    /// Commit this with the source observation, any new selection, and cursor
+    /// before dispatch. Use `finish_observation` in the same transaction to
+    /// release the read. The same evidence ID must keep its original timestamp.
+    pub fn record_activity(
+        tx: &Transaction<'_>,
+        fence: &ObservationFence,
+        id: &str,
+        unix_millis: i64,
+        read_at_ms: i64,
+    ) -> Result<Activity> {
+        let active = tx.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM cloud_policy_observation
+                 WHERE source_key = ?1 AND generation = ?2 AND active = 1
+             )",
+            params![fence.source_key, fence.generation],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !active {
+            return Err(PolicyError::StaleObservation);
+        }
+        if id.is_empty() {
+            return Err(PolicyError::InvalidActivity);
+        }
+        let first_read_at_ms = tx
+            .query_row(
+                "INSERT INTO cloud_policy_activity (source_key, activity_id, activity_at_ms, first_read_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (source_key, activity_id) DO UPDATE
+                 SET first_read_at_ms = first_read_at_ms
+                 WHERE activity_at_ms = excluded.activity_at_ms
+                 RETURNING first_read_at_ms",
+                params![fence.source_key, id, unix_millis, read_at_ms],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(PolicyError::InvalidActivity)?;
+        Ok(Activity {
+            id: id.to_owned(),
+            unix_millis,
+            first_read_at_ms,
+        })
+    }
+
+    /// Release the current source token after saving its observation or read
+    /// failure. On `StaleObservation`, roll back any work saved for this read.
+    pub fn finish_observation(tx: &Transaction<'_>, fence: &ObservationFence) -> Result<()> {
+        let changed = tx.execute(
+            "UPDATE cloud_policy_observation SET active = 0
+             WHERE source_key = ?1 AND generation = ?2 AND active = 1",
+            params![fence.source_key, fence.generation],
+        )?;
+        if changed != 1 {
+            return Err(PolicyError::StaleObservation);
+        }
+        Ok(())
+    }
+
+    /// Release interrupted tokens at restart. Call only after taking exclusive
+    /// ownership of the database and before starting any source readers.
+    pub fn recover_observations(tx: &Transaction<'_>) -> Result<()> {
+        tx.execute(
+            "UPDATE cloud_policy_observation SET active = 0 WHERE active = 1",
+            [],
+        )?;
+        Ok(())
+    }
+}
