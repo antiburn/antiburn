@@ -401,6 +401,51 @@ it("pauses during a requested check and keeps upload progress when workspace ref
   expect(screen.getByRole("button", { name: "Sync now" })).toBe(sync)
 })
 
+it("focuses the upload switch after a cold status read without changing its value", async () => {
+  const { port, folderSync, publishStatus } = fixture()
+  publishStatus({ hasApprovals: true })
+  const status = await folderSync.readStatus(binding)
+  let deliver!: (status: CloudFolderSyncStatus) => void
+  folderSync.readStatus.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        deliver = resolve
+      }),
+  )
+  const container = document.createElement("div")
+  document.body.append(container)
+  render(<SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />, {
+    container,
+  })
+  const stop = new SettingsTargetFocus().attach(container, "sessions", "cloudUpload", 1)
+  await screen.findByText("Checking upload status…", { selector: "span:not(.sr-only)" })
+  const row = container.querySelector('[data-settings-control="cloudUpload"]')
+  expect(row).toHaveAttribute("data-settings-target-pending", "true")
+  await act(async () => deliver(status))
+  const toggle = await screen.findByRole("switch", {
+    name: "Upload sessions to Antiburn Cloud",
+  })
+  await waitFor(() => expect(toggle).toHaveFocus())
+  expect(toggle).toBeChecked()
+  expect(folderSync.setPaused).not.toHaveBeenCalled()
+  stop()
+})
+
+it("replaces the former account and upload status when a workspace refresh requires sign-in", async () => {
+  const { port, folderSync, publishStatus, emit } = fixture()
+  publishStatus({ hasApprovals: true, coverageComplete: true })
+  folderSync.refreshWorkspaces.mockImplementationOnce(async () => {
+    emit({ status: "reauth_required", identity: null, destination: null })
+    throw new Error("Cloud workspace sign-in required.")
+  })
+  render(<SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />)
+  await screen.findByRole("switch", { name: "Upload sessions to Antiburn Cloud" })
+  fireEvent.click(screen.getByRole("button", { name: "Refresh workspaces" }))
+  expect(await screen.findByRole("button", { name: "Sign in with GitHub" })).toBeVisible()
+  expect(screen.queryByText("Signed in as Example")).toBeNull()
+  expect(screen.queryByText("Up to date")).toBeNull()
+})
+
 it("allows capture recovery with the same draft and never grants consent on local completion", async () => {
   const { port, folderSync, publish } = fixture()
   const done = vi.fn()

@@ -12,7 +12,7 @@ mod worker;
 pub(super) use worker::start;
 
 use super::{
-    Controller, DestinationBinding, DraftGrantBinding, SavedDraft, Screen,
+    AuthStatus, Controller, DestinationBinding, DraftGrantBinding, SavedDraft, Screen,
     auth::{DeviceAction, EligibleWorkspace, Session, WorkspaceKind},
     engine::{RequestAuthority, SharedEngine},
     folder_catalog::{
@@ -55,7 +55,7 @@ pub(super) struct Host {
     suggestions: Mutex<Suggestions>,
     catalog_started: AtomicBool,
     local_scan_changed: Notify,
-    editor_access: Mutex<Option<Access>>,
+    editor_access: std::sync::Mutex<EditorAccess>,
     sequence: AtomicU64,
     status_sequence: AtomicU64,
     checks: std::sync::Mutex<status::Checks>,
@@ -109,7 +109,7 @@ impl Host {
             suggestions: Mutex::default(),
             catalog_started: AtomicBool::new(false),
             local_scan_changed: Notify::new(),
-            editor_access: Mutex::default(),
+            editor_access: std::sync::Mutex::default(),
             sequence: AtomicU64::new(0),
             status_sequence: AtomicU64::new(0),
             checks: std::sync::Mutex::default(),
@@ -288,6 +288,21 @@ struct Access {
 }
 
 impl Access {
+    fn same_connection(&self, other: &Self) -> bool {
+        self.generation == other.generation && self.grant == other.grant
+    }
+
+    /// A checked list can rule out an approval. An unknown list cannot.
+    fn has_destination_gap<'a>(&self, approved: impl IntoIterator<Item = &'a Workspace>) -> bool {
+        !self.workspaces.is_empty()
+            && approved.into_iter().any(|destination| {
+                !self.workspaces.iter().any(|entry| {
+                    entry.workspace.id == destination.id
+                        && entry.membership_generation == destination.membership_generation
+                })
+            })
+    }
+
     /// Pin the grant and exact eligible membership list to the editor revision.
     /// A count or status refresh alone does not change this value.
     fn review_revision(&self, saved_revision: i64) -> Result<String, String> {
@@ -307,6 +322,49 @@ impl Access {
             "{saved_revision}:{}",
             URL_SAFE_NO_PAD.encode(Sha256::digest(json))
         ))
+    }
+}
+
+/// Keep the last checked workspaces and reject replies after a newer check starts.
+#[derive(Default)]
+struct EditorAccess {
+    latest_check: u64,
+    saved: Option<Access>,
+}
+
+impl EditorAccess {
+    fn start(&mut self) -> u64 {
+        self.latest_check += 1;
+        self.latest_check
+    }
+
+    fn cached(&self, account: &Access) -> Option<Access> {
+        self.saved
+            .as_ref()
+            .filter(|saved| saved.same_connection(account))
+            .cloned()
+    }
+
+    fn finish(&mut self, check: u64, access: &Access) -> bool {
+        if check != self.latest_check
+            || (access.availability == Availability::WorkspaceAccess
+                && self
+                    .saved
+                    .as_ref()
+                    .is_some_and(|saved| saved.same_connection(access)))
+        {
+            return false;
+        }
+        self.saved = Some(access.clone());
+        true
+    }
+}
+
+impl Host {
+    fn editor_access(&self) -> std::sync::MutexGuard<'_, EditorAccess> {
+        self.editor_access
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
     }
 }
 
@@ -369,32 +427,11 @@ async fn account_access(app: &AppHandle, binding: Binding) -> Result<Access, Str
 async fn editor_access(app: &AppHandle, binding: Binding) -> Result<Access, String> {
     let account = account_access(app, binding.clone()).await?;
     let controller = app.state::<Controller>();
-    let saved = controller.folder_sync.editor_access.lock().await;
-    if let Some(cached) = saved.as_ref()
-        && cached.generation == account.generation
-        && cached.grant == account.grant
-    {
-        return Ok(cached.clone());
+    let cached = controller.folder_sync.editor_access().cached(&account);
+    if let Some(cached) = cached {
+        return Ok(cached);
     }
-    drop(saved);
-    refresh_editor_access(app, binding).await
-}
-
-async fn refresh_editor_access(app: &AppHandle, binding: Binding) -> Result<Access, String> {
-    let access = access(app, binding).await?;
-    let controller = app.state::<Controller>();
-    let mut saved = controller.folder_sync.editor_access.lock().await;
-    if access.generation != controller.account_generation.load(Ordering::Acquire) {
-        return Err("Cloud account changed.".into());
-    }
-    if access.availability != Availability::WorkspaceAccess
-        || saved.as_ref().is_none_or(|previous| {
-            previous.generation != access.generation || previous.grant != access.grant
-        })
-    {
-        *saved = Some(access.clone());
-    }
-    Ok(access)
+    access(app, binding, true).await
 }
 
 /// Refresh workspace membership independently of the folder crawl.
@@ -403,34 +440,49 @@ pub(crate) async fn cloud_folder_sync_refresh_workspaces(
     app: AppHandle,
     binding: Binding,
 ) -> Result<(), String> {
-    let access = refresh_editor_access(&app, binding).await?;
+    let access = access(&app, binding, true).await?;
     if access.availability == Availability::WorkspaceAccess {
         return Err("Could not refresh workspaces.".into());
     }
-    let _ = app.emit(EVENT_CHANGED, ());
     Ok(())
 }
 
 /// Never use a renderer workspace ID as proof of Team authority.
-async fn access(app: &AppHandle, binding: Binding) -> Result<Access, String> {
+async fn access(app: &AppHandle, binding: Binding, refresh_editor: bool) -> Result<Access, String> {
     let app = app.clone();
     let reads = app.state::<Controller>().reads.clone();
     reads
         .run(move || {
             let controller = app.state::<Controller>();
             let generation = controller.account_generation.load(Ordering::Acquire);
-            let current = || controller.account_generation.load(Ordering::Acquire) == generation;
+            let account_current =
+                || controller.account_generation.load(Ordering::Acquire) == generation;
+            let host = &controller.folder_sync;
             let mut engine = SharedEngine::new(&controller.engine, generation);
-            let session = engine
+            let (session, check) = engine
                 .with_engine(|engine| {
                     engine
                         .session()
-                        .filter(|session| current() && binding.matches(session))
-                        .cloned()
+                        .filter(|session| {
+                            account_current()
+                                && engine.generation == generation
+                                && binding.matches(session)
+                        })
+                        .map(|session| {
+                            // Start under the same engine lock that applies workspace 401s.
+                            (
+                                session.clone(),
+                                refresh_editor.then(|| host.editor_access().start()),
+                            )
+                        })
                 })
                 .ok()
                 .flatten()
                 .ok_or("Sign in to Cloud again.")?;
+            let current = || {
+                account_current()
+                    && check.is_none_or(|check| host.editor_access().latest_check == check)
+            };
             let owner = PolicyOwner {
                 resource: session.resource.clone(),
                 issuer: session.iss.clone(),
@@ -464,24 +516,49 @@ async fn access(app: &AppHandle, binding: Binding) -> Result<Access, String> {
                     Err(_) => Availability::WorkspaceAccess,
                 }
             };
-            if !engine
+            engine
                 .with_engine(|engine| {
-                    current()
-                        && engine
-                            .session()
-                            .is_some_and(|session| binding.matches(session))
+                    if !account_current() || engine.generation != generation {
+                        return Err("Cloud account changed.");
+                    }
+                    // Reauthentication still needs to reach the account observer if another
+                    // check started after this request's 401 cleared the session.
+                    if engine.status == AuthStatus::ReauthRequired {
+                        super::emit_snapshot(&app, super::snapshot(&app, engine));
+                        return Err("Cloud workspace sign-in required.");
+                    }
+                    if engine
+                        .session()
+                        .is_some_and(|session| binding.matches(session))
+                    {
+                        Ok(())
+                    } else {
+                        Err("Cloud account changed.")
+                    }
                 })
-                .unwrap_or_default()
-            {
-                return Err("Cloud account changed.".into());
-            }
-            Ok(Access {
+                .map_err(|_| "Cloud is unavailable.")??;
+            let access = Access {
                 owner,
                 generation,
                 grant: binding,
                 availability,
                 workspaces,
-            })
+            };
+            if let Some(check) = check {
+                let mut editor = host.editor_access();
+                if check != editor.latest_check {
+                    return editor
+                        .cached(&access)
+                        .ok_or_else(|| "A newer workspace check is in progress.".into());
+                }
+                let changed = account_current() && editor.finish(check, &access);
+                drop(editor);
+                if changed {
+                    let _ = app.emit(EVENT_CHANGED, ());
+                    status::notify(&app);
+                }
+            }
+            Ok(access)
         })
         .await
 }
@@ -648,7 +725,7 @@ pub(crate) async fn cloud_folder_sync_read(
     refresh: bool,
 ) -> Result<Snapshot, String> {
     let account = if refresh {
-        refresh_editor_access(&app, binding).await?
+        access(&app, binding, true).await?
     } else {
         editor_access(&app, binding).await?
     };
@@ -713,6 +790,8 @@ async fn snapshot(
             state.counts_sequence = sequence;
         }
     }
+    let latest_access = host.editor_access().cached(account);
+    let account = latest_access.as_ref().unwrap_or(account);
     let workspaces = workspace_rows(account, &policy);
     ensure_current(&controller, account)?;
     let availability =
@@ -930,7 +1009,7 @@ pub(crate) async fn cloud_folder_sync_save(
     {
         return Err("This window cannot finish Cloud setup.".into());
     }
-    let account = access(&app, binding).await?;
+    let account = access(&app, binding, false).await?;
     save_confirmed(&app, &caller, &account, confirmation).await
 }
 

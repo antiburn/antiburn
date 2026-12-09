@@ -204,6 +204,7 @@ pub(crate) async fn cloud_folder_sync_status(
     let host = &controller.folder_sync;
     let sequence = host.status_sequence.fetch_add(1, Ordering::AcqRel) + 1;
     let account = account_access(&app, binding).await?;
+    let editor_access = host.editor_access().cached(&account);
     let owner = account.owner.clone();
     let grant = account.grant.clone();
     let service = Service {
@@ -228,6 +229,7 @@ pub(crate) async fn cloud_folder_sync_status(
         paused,
         progress,
         transfers,
+        destination_gap,
         onboarding_complete,
         uploading,
         preparing,
@@ -237,6 +239,9 @@ pub(crate) async fn cloud_folder_sync_status(
         .read(move |tx| {
             let revision = saved_revision(tx, &owner)?;
             let policy = PolicyStore::load(tx, &owner)?;
+            let destination_gap = editor_access.as_ref().is_some_and(|access| {
+                access.has_destination_gap(policy.approvals.iter().map(|entry| &entry.workspace))
+            });
             let progress = Queue::policy_progress_in(tx, &owner)?;
             let transfers = Queue::upload_progress_in(tx, &service, &owner.account_id)?;
             let mut uploading = false;
@@ -262,6 +267,7 @@ pub(crate) async fn cloud_folder_sync_status(
                 Queue::paused_in(tx, &owner)?,
                 progress,
                 transfers,
+                destination_gap,
                 grant.draft_screen(tx)? == super::Screen::Complete,
                 uploading,
                 preparing,
@@ -281,7 +287,7 @@ pub(crate) async fn cloud_folder_sync_status(
         paused,
         worker_ready: host.ready.load(Ordering::Acquire),
         device_access: account.availability != Availability::DeviceAccess,
-        coverage_complete: progress.coverage.is_complete(),
+        coverage_complete: progress.coverage.is_complete() && !destination_gap,
         discovering: worker.scanning.as_ref() == Some(&scope),
         uploading,
         preparing,
@@ -300,7 +306,7 @@ pub(crate) async fn cloud_folder_sync_status(
         awaiting_confirmation: transfers.awaiting_confirmation,
         retrying: transfers.retrying,
         bytes_left: match progress.bytes_left {
-            BytesLeft::Exact(bytes) => Some(bytes),
+            BytesLeft::Exact(bytes) if !destination_gap => Some(bytes),
             _ => None,
         },
         onboarding_complete,

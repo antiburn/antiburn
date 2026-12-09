@@ -196,6 +196,7 @@ const subscribeWhileHidden = () => () => {
 /** Settings owns its searchable pause control, while this host owns the IPC action. */
 export type FolderSyncSettingsControls = {
   status: CloudFolderSyncStatus | undefined
+  targetPending: boolean
   saving: boolean
   pause: (paused: boolean) => void
   statusLine: ReactNode
@@ -413,6 +414,11 @@ export function CloudFolderSyncHost({
   const uploadControls = SettingsControls && (
     <SettingsControls
       status={uploadActionEnabled ? uploadStatus : undefined}
+      targetPending={
+        !upload.failed &&
+        (!uploadStatus ||
+          (!uploadStatus.hasApprovals && !needsDeviceAccess && !snapshot && !failed))
+      }
       saving={pausing}
       pause={(paused) => void setPaused(paused)}
       statusLine={statusLine}

@@ -101,6 +101,7 @@ function CloudAccountActions({
 
 function CloudFolderPauseControl({
   status,
+  targetPending,
   saving,
   pause,
   statusLine,
@@ -110,6 +111,7 @@ function CloudFolderPauseControl({
     return (
       <SettingsRow
         searchId="cloudUpload"
+        data-settings-target-pending={targetPending || undefined}
         className="border-t border-separator"
         trailing={setupAction}
       >

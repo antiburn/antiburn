@@ -1,6 +1,80 @@
 use super::*;
 use antiburn_cloud_sync::policy::FolderRoutes;
 
+#[test]
+fn workspace_checks_keep_the_latest_verified_membership() {
+    let owner = PolicyOwner {
+        issuer: "https://auth.example.test".into(),
+        resource: "https://api.example.test".into(),
+        account_id: "account".into(),
+    };
+    let team = Workspace {
+        owner: owner.clone(),
+        id: "team".into(),
+        membership_generation: Some("old-membership".into()),
+    };
+    let mut account = Access {
+        owner,
+        generation: 1,
+        grant: Binding {
+            account_id: "account".into(),
+            destination_id: "personal".into(),
+            grant_id: "grant".into(),
+            grant_expires_at: 100,
+        },
+        availability: Availability::Ready,
+        workspaces: vec![
+            EligibleWorkspace {
+                workspace: crate::cloud::auth::Workspace {
+                    id: "personal".into(),
+                    name: "Personal".into(),
+                    kind: WorkspaceKind::Personal,
+                },
+                membership_generation: None,
+                github_organization: None,
+            },
+            EligibleWorkspace {
+                workspace: crate::cloud::auth::Workspace {
+                    id: team.id.clone(),
+                    name: "Team".into(),
+                    kind: WorkspaceKind::Team,
+                },
+                membership_generation: team.membership_generation.clone(),
+                github_organization: None,
+            },
+        ],
+    };
+
+    let mut editor = EditorAccess::default();
+    let older = editor.start();
+    let newer = editor.start();
+    let previous_membership = account.clone();
+    assert!(!previous_membership.has_destination_gap([&team]));
+    account.workspaces[1].membership_generation = Some("new-membership".into());
+    assert!(editor.finish(newer, &account));
+    assert!(!editor.finish(older, &previous_membership));
+    assert!(
+        editor
+            .cached(&account)
+            .unwrap()
+            .has_destination_gap([&team])
+    );
+
+    let failed = editor.start();
+    account.availability = Availability::WorkspaceAccess;
+    account.workspaces.clear();
+    assert!(!account.has_destination_gap([&team]));
+    assert!(!editor.finish(failed, &account));
+    assert!(
+        editor
+            .cached(&account)
+            .unwrap()
+            .has_destination_gap([&team])
+    );
+    account.grant.grant_id = "replacement".into();
+    assert!(editor.cached(&account).is_none());
+}
+
 #[tokio::test]
 async fn editor_revision_and_folder_approval_commit_together() {
     let directory = tempfile::tempdir().unwrap();
