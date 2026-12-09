@@ -80,7 +80,7 @@ Each section has the same required envelope:
 | `producer` | Required `name` and `version`. These identify the section producer, not the native runtime. |
 | `observation` | `source_position` with a stream ID and expanded offset, or `observed_at` with positive Unix milliseconds. |
 | `evidence` | One through eight typed `native_stream` or `local_observation` items. |
-| `data` | Any JSON value: object, array, scalar, or null. |
+| `data` | A JSON object, array, scalar, or null, subject to the decoder rule below. |
 
 Identifiers use ASCII letters, digits, `_`, and `-`; dotted identifiers also use
 `.` between nonempty parts. Each identifier is at most 128 bytes. A section key
@@ -92,6 +92,9 @@ apply to all of them. Extension maps must not collide with declared fields,
 including an enum's `kind`. This rule also applies to values constructed
 directly in Rust. Extra fields are not a way to replace required fields or bypass
 their types.
+
+The Rust decoder rejects the `serde_json` private `RawValue` key in section
+data or extensions. The JSON Schema does not check this restriction.
 
 A `source_position` offset is a zero-based byte position strictly inside a native
 stream. It requires `native_stream` evidence for that exact stream and its full
