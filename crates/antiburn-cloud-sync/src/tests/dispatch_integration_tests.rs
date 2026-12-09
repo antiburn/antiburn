@@ -1,9 +1,10 @@
 use super::*;
 use crate::queue::{Service, WorkerOwner, now_ms};
 use antiburn_cloud_capture::{
-    CaptureIdentity, CaptureSourceKind, ConcurrentSpool, Limits, SourceLocator,
+    CaptureIdentity, CaptureSourceKind, CaptureState, ConcurrentSpool, Limits, QueueEntry,
+    SourceLocator,
 };
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 fn test_delivery(directory: &Path) -> Delivery {
     Delivery {
@@ -138,6 +139,113 @@ async fn renewal_recovers_after_eight_sends_and_restart() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn delivery_wait_survives_selection_refresh_and_revocation() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().canonicalize().unwrap();
+    let path = directory.join("cloud.sqlite");
+    let queue = Queue::open(path.clone()).await.unwrap();
+    let selected = test_delivery(&directory);
+    let mut revoked = selected.clone();
+    revoked.identity.capture_id = "revoked".into();
+    revoked.activity_key = "revoked".into();
+    queue
+        .enqueue(vec![selected.clone(), revoked.clone()])
+        .await
+        .unwrap();
+    let owner_queue = queue.clone();
+    let owner = tokio::task::spawn_blocking(move || WorkerOwner {
+        database: Arc::new(owner_queue.acquire_owner().unwrap()),
+        spool: Arc::new(
+            ConcurrentSpool::open(&directory.join("spool"), Limits::default()).unwrap(),
+        ),
+    })
+    .await
+    .unwrap();
+
+    let wait = Some(Duration::from_secs(120));
+    queue
+        .defer(
+            &selected.identity.capture_id,
+            DeliveryState::Selected,
+            Duration::ZERO,
+            wait,
+            owner.clone(),
+        )
+        .await
+        .unwrap();
+    let mut refreshed = selected.clone();
+    refreshed.source_version = "refreshed".into();
+    let selection = refreshed.encode().unwrap();
+    queue
+        .write::<_, QueueError>(move |tx| {
+            // Refresh an unsent selection and revoke a transfer before its checkpoint.
+            tx.execute(
+                "UPDATE sync_deliveries SET selection = ?1, ready_at_ms = 0
+                 WHERE capture_id = 'test-capture'",
+                [selection],
+            )?;
+            tx.execute(
+                "UPDATE sync_deliveries SET state = 'revoked', ready_at_ms = 0
+                 WHERE capture_id = 'revoked'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    queue
+        .save_entry(
+            QueueEntry {
+                identity: revoked.identity,
+                state: CaptureState::Queued,
+                reservation_id: Some("saved-reservation".into()),
+                reservation_request: None,
+                upload_attempt: None,
+                attempt_retired: false,
+                manifest: None,
+                upload_plan: None,
+                server_status: None,
+                completion_submitted: false,
+            },
+            Duration::ZERO,
+            wait,
+            true,
+            owner.clone(),
+        )
+        .await
+        .unwrap();
+    drop(queue);
+
+    let queue = Queue::open(path).await.unwrap();
+    let schedule = queue
+        .schedule(true, None, Default::default(), now_ms(), owner.clone())
+        .await
+        .unwrap();
+    assert!(schedule.export.is_none());
+    assert!(schedule.transfers.is_empty());
+    assert!(schedule.ready_at_ms.unwrap() > now_ms() + 60_000);
+    let progress = queue
+        .read::<_, QueueError>(move |tx| {
+            Queue::upload_progress_in(tx, &selected.service, &selected.identity.account_id)
+        })
+        .await
+        .unwrap();
+    assert_eq!(progress.retrying, 1);
+
+    queue
+        .confirm_cancelled("revoked", owner.clone())
+        .await
+        .unwrap();
+    let schedule = queue
+        .schedule(true, None, Default::default(), now_ms(), owner)
+        .await
+        .unwrap();
+    assert!(schedule.export.is_none());
+    assert_eq!(schedule.transfers.len(), 1);
+    assert_eq!(schedule.transfers[0].state, DeliveryState::Cancelled);
 }
 
 #[tokio::test]
