@@ -80,7 +80,7 @@ impl Walk {
         for (path, kind) in seeds.by_ref().take(MAX_SEEDS) {
             if bounded_path(&path) {
                 walk.seeds.push_back(Seed { path, kind });
-            } else if kind == SeedKind::Selected {
+            } else {
                 walk.gaps = true;
             }
         }
@@ -136,10 +136,10 @@ impl Walk {
         }
         let status = if self.has_work() {
             CatalogStatus::More
-        } else if self.limited {
-            CatalogStatus::Limited
         } else if self.gaps {
             CatalogStatus::Incomplete
+        } else if self.limited {
+            CatalogStatus::Limited
         } else {
             CatalogStatus::Complete
         };
@@ -186,7 +186,10 @@ impl Walk {
                         }
                     }
                 }
-                Err(_) => self.gaps = true,
+                Err(_) => {
+                    self.gaps = true;
+                    self.directories.pop();
+                }
                 Ok(_) => {}
             }
         } else if let Some((root, suggest_children)) = self.roots.pop_front() {
@@ -206,6 +209,7 @@ impl Walk {
     }
 
     fn visit_seed(&mut self, policy: &AccessPolicy, seed: Seed, changed: &mut BTreeSet<PathBuf>) {
+        let has_row = self.folders.contains_key(&seed.path);
         match policy.inspect_folder(&seed.path) {
             Ok(folder) => {
                 if seed.kind != SeedKind::Ghq || folder.has_git_marker {
@@ -214,10 +218,10 @@ impl Walk {
                 self.roots
                     .push_back((folder, seed.kind == SeedKind::Container));
             }
-            Err(FolderAccess::Missing) if seed.kind != SeedKind::Selected => {}
+            Err(FolderAccess::Missing) if seed.kind != SeedKind::Selected && !has_row => {}
             Err(access) => {
                 self.gaps = true;
-                if seed.kind != SeedKind::Ghq {
+                if seed.kind != SeedKind::Ghq || has_row {
                     self.add(Folder::blocked(seed.path, access), changed);
                 }
             }

@@ -4,10 +4,7 @@ use std::fs;
 fn fixture() -> (tempfile::TempDir, AccessPolicy) {
     let temp = tempfile::tempdir().unwrap();
     let home = Some(temp.path().canonicalize().unwrap());
-    let access = AccessPolicy {
-        home,
-        granted_dirs: Default::default(),
-    };
+    let access = AccessPolicy::background(home, Default::default());
     (temp, access)
 }
 
@@ -89,6 +86,51 @@ fn replacement_between_turns_retires_the_original_ready_row() {
     assert_eq!(second.status, CatalogStatus::Incomplete);
     assert_eq!(second.removed_ids, [first.folders[0].id.clone()]);
     assert_eq!(second.folders[0].access, FolderAccess::Unavailable);
+}
+
+#[test]
+fn missing_recorded_seed_retires_the_ready_row_from_an_earlier_page() {
+    let (_temp, policy) = fixture();
+    let home = policy.home.as_ref().unwrap();
+    let path = home.join("work");
+    fs::create_dir(&path).unwrap();
+    let mut walk = Walk::new(FolderRoots::default(), [path.clone()], [path.clone()]);
+    let first = walk.advance(&policy, 1, Duration::from_secs(1));
+    assert_eq!(first.folders[0].access, FolderAccess::Ready);
+
+    fs::rename(&path, home.join("previous")).unwrap();
+    let second = walk.advance(&policy, 1, Duration::from_secs(1));
+    assert_eq!(second.removed_ids, [first.folders[0].id.clone()]);
+    assert_eq!(second.folders[0].access, FolderAccess::Missing);
+    assert_eq!(
+        walk.advance(&policy, 1, Duration::from_secs(1)).status,
+        CatalogStatus::Incomplete
+    );
+}
+
+#[test]
+fn invalid_recorded_seed_makes_the_crawl_incomplete() {
+    let (_temp, policy) = fixture();
+    let mut walk = Walk::new(FolderRoots::default(), [], [PathBuf::from("relative")]);
+    let page = walk.advance(&policy, 1, Duration::from_secs(1));
+    assert_eq!(page.status, CatalogStatus::Incomplete);
+    assert!(page.folders.is_empty());
+}
+
+#[test]
+fn visit_limit_does_not_hide_a_gap() {
+    let (_temp, policy) = fixture();
+    let home = policy.home.as_ref().unwrap();
+    let mut walk = Walk::new(
+        FolderRoots::default(),
+        [home.join("missing"), home.clone()],
+        [],
+    );
+    walk.visits = MAX_VISITS - 1;
+    let page = walk.advance(&policy, 2, Duration::from_secs(1));
+    assert_eq!(page.status, CatalogStatus::Incomplete);
+    assert_eq!(page.folders[0].access, FolderAccess::Missing);
+    assert!(!walk.has_work());
 }
 
 #[test]

@@ -296,6 +296,66 @@ describe("removal and restoration", () => {
     )
   })
 
+  it("keeps a retained exclusion when an unrelated removal occurs under a temporary root", () => {
+    const { inputs } = createFolderSyncFixture("empty")
+    const app = inputs.folders.find((folder) => folder.id === "app")!
+    const catalog = {
+      ...inputs,
+      folders: [
+        ...inputs.folders,
+        {
+          ...app,
+          id: "app-child",
+          parentId: app.id,
+          name: "Child",
+          displayPath: `${app.displayPath}/Child`,
+        },
+      ],
+    }
+    let draft = addFolderToDraft(catalog, createFolderSyncDraft(catalog), "projects")
+    draft = removeFolderFromDraft(catalog, draft, "app-child")
+    draft = removeFolderFromDraft(catalog, draft, "antiburn")
+    draft = removeFolderFromDraft(catalog, draft, "projects", "keep")
+    draft = addFolderToDraft(catalog, draft, "app")
+
+    const withoutOtherRemoval = removeFolderFromDraft(catalog, draft, "app")
+    const withoutExperiments = removeFolderFromDraft(catalog, draft, "experiments")
+    const after = removeFolderFromDraft(catalog, withoutExperiments, "app")
+    expect(ids(after.roots)).toEqual(["website"])
+    expect(after.excludedIds).toEqual(withoutOtherRemoval.excludedIds)
+    expect(after.excludedIds).toContain("app-child")
+
+    const restored = confirmFolderOverlap(catalog, after, "projects", personalWorkspaceId)
+    const restoredParent = restoreFolderInDraft(catalog, restored, "antiburn")
+    expect(ids(getFolderSyncReady(catalog, restoredParent))).toContain("app")
+    expect(ids(getFolderSyncReady(catalog, restoredParent))).not.toContain("app-child")
+  })
+
+  it.each(["all", "keep"] as const)(
+    "clears excluded descendant overrides when %s leaves no retained root",
+    (choice) => {
+      const { inputs } = createFolderSyncFixture("empty")
+      let draft = addFolderToDraft(inputs, createFolderSyncDraft(inputs), "projects")
+      draft = setFolderWorkspace(inputs, draft, "app", teamWorkspaceId)
+      draft = removeFolderFromDraft(inputs, draft, "antiburn")
+      draft = removeFolderFromDraft(inputs, draft, "projects", choice)
+      if (choice === "keep") {
+        draft = removeFolderFromDraft(inputs, draft, "website")
+        expect(draft.assignments.app).toBe(teamWorkspaceId)
+        draft = removeFolderFromDraft(inputs, draft, "experiments")
+      }
+
+      expect(draft.excludedIds).not.toContain("antiburn")
+      expect(draft.assignments.app).toBeUndefined()
+      const restored = addFolderToDraft(inputs, draft, "work")
+      expect(getFolderSyncWorkspace(inputs, restored, "app")).toEqual({
+        folderId: "app",
+        workspaceId: personalWorkspaceId,
+        assignment: "inherited",
+      })
+    },
+  )
+
   it("includes a previously excluded sibling after the last retained root is removed", () => {
     const { inputs } = createFolderSyncFixture("empty")
     let draft = addFolderToDraft(inputs, createFolderSyncDraft(inputs), "projects")

@@ -17,6 +17,7 @@ use std::{
     time::Duration,
 };
 
+use access::AccessPolicy;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -103,17 +104,19 @@ impl Folder {
 /// Verify one absolute local path without prompting for protected access.
 /// Approval callers must match a current `Ready` ID to the reviewed ID.
 pub async fn inspect_folder(path: &Path, granted_dirs: &HashSet<String>) -> Folder {
-    inspect(path, background_grants(granted_dirs.clone())).await
+    let policy = AccessPolicy::background(antiburn_local::paths::home_dir(), granted_dirs.clone());
+    inspect(path, policy).await
 }
 
 /// Verify a path during a current user action. The OS can ask for access
 /// again even if the app previously saved a grant. Do not call on startup
 /// or from a background refresh.
 pub async fn inspect_selected_folder(path: &Path, granted_dirs: &HashSet<String>) -> Folder {
-    inspect(path, granted_dirs.clone()).await
+    let policy = AccessPolicy::selected(antiburn_local::paths::home_dir(), granted_dirs.clone());
+    inspect(path, policy).await
 }
 
-async fn inspect(path: &Path, granted_dirs: HashSet<String>) -> Folder {
+async fn inspect(path: &Path, policy: AccessPolicy) -> Folder {
     let deadline = Instant::now() + INSPECT_TIME;
     let Ok(permit) = timeout_at(deadline, FILESYSTEM_SLOTS.acquire()).await else {
         return Folder::blocked(path.to_owned(), FolderAccess::Unavailable);
@@ -125,10 +128,6 @@ async fn inspect(path: &Path, granted_dirs: HashSet<String>) -> Folder {
         if Instant::now() >= deadline {
             return Folder::blocked(owned_path, FolderAccess::Unavailable);
         }
-        let policy = access::AccessPolicy {
-            home: antiburn_local::paths::home_dir(),
-            granted_dirs,
-        };
         match policy.inspect_folder(&owned_path) {
             Ok(folder) => folder,
             Err(access) => Folder::blocked(owned_path, access),
@@ -140,22 +139,15 @@ async fn inspect(path: &Path, granted_dirs: HashSet<String>) -> Folder {
     }
 }
 
-fn background_grants(mut granted_dirs: HashSet<String>) -> HashSet<String> {
-    // macOS can reset Files and Folders access without notifying the app.
-    if cfg!(target_os = "macos") {
-        granted_dirs.clear();
-    }
-    granted_dirs
-}
-
 /// Whether another page can advance the crawl under the same access policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CatalogStatus {
     More,
     Complete,
-    /// The crawl stopped at its total size limit.
+    /// The crawl stopped at its total size limit and found no other gaps.
     Limited,
-    /// At least one location could not be checked. Start a new crawl to retry.
+    /// At least one location could not be checked, even if the crawl also
+    /// reached a size limit. Start a new crawl to retry.
     Incomplete,
 }
 
@@ -171,7 +163,7 @@ pub struct FolderPage {
 /// An in-memory continuation. Drop it to release directory handles after
 /// any active page returns. Start a new catalog after access or seed changes.
 pub struct FolderCatalog {
-    access: Arc<access::AccessPolicy>,
+    access: Arc<AccessPolicy>,
     walk: Option<Walk>,
     pending: Option<JoinHandle<(Walk, FolderPage, bool)>>,
     progress_deadline: Option<Instant>,
@@ -179,18 +171,14 @@ pub struct FolderCatalog {
 
 impl FolderCatalog {
     /// Start a read-only crawl. Pass only device-local selections and recorded
-    /// paths. `granted_dirs` contains current protected-folder grants, using
-    /// the names from `antiburn_local::paths::protected`.
+    /// paths. On macOS, the background crawl ignores `granted_dirs`.
     pub fn new(
         roots: FolderRoots,
         selected: impl IntoIterator<Item = PathBuf>,
         recorded: impl IntoIterator<Item = PathBuf>,
         granted_dirs: HashSet<String>,
     ) -> Self {
-        let access = Arc::new(access::AccessPolicy {
-            home: roots.home.clone(),
-            granted_dirs: background_grants(granted_dirs),
-        });
+        let access = Arc::new(AccessPolicy::background(roots.home.clone(), granted_dirs));
         Self {
             access,
             walk: Some(Walk::new(roots, selected, recorded)),
@@ -255,7 +243,8 @@ impl FolderCatalog {
 
     /// Check a folder's current linked worktree count without running Git.
     /// The main checkout and other clones do not count. An unresolved check
-    /// returns its failure state instead of a zero.
+    /// returns its failure state instead of a zero. The check uses background
+    /// access rules even if the user verified `folder` during a selection.
     pub async fn linked_worktree_count(&self, folder: &Folder) -> WorktreeCount {
         let deadline = Instant::now() + worktrees::CHECK_TIME;
         let Ok(permit) = timeout_at(deadline, FILESYSTEM_SLOTS.acquire()).await else {

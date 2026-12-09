@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, UNIX_EPOCH};
@@ -82,6 +83,55 @@ async fn index(store: &Store, home: &Path, logs: Vec<SessionLog>, now: i64) {
     policy.cutoff = Some(current_window_cutoff(now));
     run(finite, live, None, &policy, &mut writer).await;
     writer.finish().unwrap();
+}
+
+async fn index_watched_pi_append(store: &Store, home: &Path, path: &Path, now: i64) {
+    let (burst_tx, mut bursts) = mpsc::channel(8);
+    let watcher = crate::scan::watch::spawn_watcher_over(home.into(), move |burst| {
+        let _ = burst_tx.try_send(burst);
+    })
+    .await;
+    assert!(watcher.borrow().is_healthy());
+
+    let timestamp = time::OffsetDateTime::from_unix_timestamp(now)
+        .unwrap()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    writeln!(
+        file,
+        "{}",
+        json!({
+            "type": "message", "id": "second-message", "parentId": "message",
+            "timestamp": timestamp,
+            "message": {"role": "user", "content": "Continue the fixture", "timestamp": now * 1000},
+        })
+    )
+    .unwrap();
+    drop(file);
+
+    let log = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let burst = bursts.recv().await.expect("watcher stays connected");
+            let work = crate::scan::scoped::classify_store_burst(store, home.into(), burst.paths)
+                .await
+                .unwrap();
+            if let Some(session) = work
+                .sessions
+                .iter()
+                .find(|session| Path::new(&session.source_label) == path)
+            {
+                return crate::scan::scoped::live_file_log(
+                    AgentKind::Pi,
+                    PathBuf::from(&session.source_label),
+                )
+                .unwrap();
+            }
+        }
+    })
+    .await
+    .expect("appending to the Pi journal should produce scoped work");
+    index(store, home, vec![log], now).await;
 }
 
 fn indexed_pi_ids(store: &Store) -> Vec<String> {
@@ -206,7 +256,7 @@ async fn pi_history_preserves_verified_grouping_after_worktree_removal_and_expir
     let key = |id| SessionKey::new("native", AgentKind::Pi.slug(), id);
     let observed_path = pi_session(&home, observed, &cwd, boundary, now);
     let observed_bytes = std::fs::read(&observed_path).unwrap();
-    let excluded_path = pi_session(&home, excluded, &cwd, now, now);
+    let excluded_path = pi_session(&home, excluded, &cwd, now - 1, now);
     let discovered = discover_pi(now).await;
     assert_eq!(discovered.len(), 2);
     assert!(discovered.iter().all(|log| log.updated_at == Some(now)));
@@ -262,11 +312,40 @@ async fn pi_history_preserves_verified_grouping_after_worktree_removal_and_expir
     assert_eq!(saved_checkout.3, origin);
     assert!(saved_checkout.4 >= now);
 
+    assert_eq!(
+        store
+            .session(&key(excluded))
+            .unwrap()
+            .unwrap()
+            .updated_at_epoch,
+        Some(now - 1)
+    );
+    index_watched_pi_append(&store, &home, &excluded_path, now).await;
+    let appended = store.session(&key(excluded)).unwrap().unwrap();
+    assert_eq!(appended.updated_at_epoch, Some(now));
+    assert_eq!(appended.recorded_cwd.as_deref(), cwd.to_str());
+    assert_eq!(appended.project_root.as_deref(), main.to_str());
+
+    let moved = worktree.with_file_name("moved-worktree");
+    git(
+        &main,
+        &[
+            "worktree",
+            "move",
+            worktree.to_str().unwrap(),
+            moved.to_str().unwrap(),
+        ],
+    );
+    assert!(!cwd.exists());
+    assert!(moved.join("src").is_dir());
+    index(&store, &home, discover_pi(now).await, now).await;
+    assert_eq!(store.session(&key(observed)).unwrap(), Some(row.clone()));
+    assert_eq!(observe(&store, observed), Some(saved_checkout.clone()));
     let cold_path = pi_session(&home, cold, &cwd, now, now);
     let cold_bytes = std::fs::read(&cold_path).unwrap();
     git(
         &main,
-        &["worktree", "remove", "--force", worktree.to_str().unwrap()],
+        &["worktree", "remove", "--force", moved.to_str().unwrap()],
     );
     assert!(!cwd.exists());
     let expired_path = pi_session(&home, expired, &cwd, boundary - 1, now);

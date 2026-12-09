@@ -2051,7 +2051,7 @@ fn the_registry_never_publishes_resync() {
 #[test]
 fn sync_report_callers_are_the_pinned_list() {
     let sync_callers = [
-        ("commands.rs", include_str!("../commands/mod.rs"), 3),
+        ("commands.rs", include_str!("../commands/mod.rs"), 5),
         (
             "insights_worker.rs",
             include_str!("../insights_worker.rs"),
