@@ -119,7 +119,32 @@ pub const MIGRATIONS: &[&str] = &[
     V101,
     V102,
     V103,
+    V104,
 ];
+
+/// Keep the first observed local checkout with the exact indexed session.
+const V104: &str = r#"
+CREATE TABLE session_checkout_observation (
+    environment_key TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    checkout_root TEXT NOT NULL,
+    checkout_identity TEXT NOT NULL,
+    main_root TEXT,
+    fetch_origin TEXT,
+    observed_at_epoch INTEGER NOT NULL,
+    PRIMARY KEY (environment_key, agent, session_id),
+    FOREIGN KEY (environment_key, agent, session_id)
+        REFERENCES session(environment_key, agent, session_id) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER session_checkout_source_changed AFTER UPDATE OF source_kind, source_label ON session
+WHEN OLD.source_kind IS NOT NEW.source_kind OR OLD.source_label IS NOT NEW.source_label
+BEGIN
+    DELETE FROM session_checkout_observation
+        WHERE environment_key = OLD.environment_key AND agent = OLD.agent
+          AND session_id = OLD.session_id;
+END;
+"#;
 
 /// Rebuild file count evidence with the owned-turn and activity date rules.
 const V103: &str = r#"

@@ -117,6 +117,7 @@ use crate::store::{
     SessionActivityKey, SessionCommitOutcome, SessionKey, SessionRecord, SessionWriteGuard, Store,
 };
 
+mod checkout_observation;
 mod cold_pi;
 mod file_session_key;
 mod fingerprint;
@@ -1818,7 +1819,7 @@ impl IncrementalAdmission<'_> {
         record: &SessionRecord,
         changed: bool,
     ) -> bool {
-        self.commit_with_incarnation(guard, record, changed, None)
+        self.commit_with_incarnation(guard, record, changed, None, None)
             .await
             .is_some()
     }
@@ -1829,6 +1830,7 @@ impl IncrementalAdmission<'_> {
         record: &SessionRecord,
         changed: bool,
         source: Option<&SessionSource>,
+        checkout: Option<crate::store::model::CheckoutObservation>,
     ) -> Option<crate::store::Incarnation> {
         self.outcomes
             .insert(record.key.clone(), AttemptOutcome::Failed);
@@ -1874,7 +1876,7 @@ impl IncrementalAdmission<'_> {
         }
         let write_guard = Arc::clone(guard);
         let io = self.io.clone();
-        if !changed && !source_confirmed && folder_evidence.is_none() {
+        if !changed && !source_confirmed && folder_evidence.is_none() && checkout.is_none() {
             let accepted = store_task(self.store, move |store| {
                 if io.cancelled() {
                     return Ok(false);
@@ -1910,13 +1912,14 @@ impl IncrementalAdmission<'_> {
             if io.cancelled() {
                 return Ok(None);
             }
-            let outcome = if let Some(evidence) = &folder_evidence {
+            let outcome = if folder_evidence.is_some() || checkout.is_some() {
                 store.upsert_scanned_session_if_current(
                     &write_guard,
                     &write_record,
                     &evidence_agents,
                     source_confirmed,
-                    Some(evidence),
+                    folder_evidence.as_ref(),
+                    checkout.as_ref(),
                 )
             } else if source_confirmed {
                 store.upsert_discovered_session_if_current(

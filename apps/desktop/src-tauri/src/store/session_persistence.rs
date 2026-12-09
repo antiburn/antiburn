@@ -278,6 +278,7 @@ pub(super) fn upsert_sessions_locked(
     evidence_agents: &[&str],
     source_confirmed: bool,
     folder_evidence: Option<&folder_session_evidence::FolderSessionEvidence>,
+    checkout: Option<&model::CheckoutObservation>,
 ) -> Result<SessionUpsertResult> {
     let tx = connection.transaction()?;
     let mut incarnations = Vec::with_capacity(records.len());
@@ -286,6 +287,26 @@ pub(super) fn upsert_sessions_locked(
         let upserted = upsert_session_in(&tx, record)?;
         if let Some(evidence) = folder_evidence {
             folder_session_evidence::replace_in(&tx, &record.key, evidence)?;
+        }
+        if upserted.previous_generation.is_none()
+            && let Some(checkout) = checkout
+        {
+            tx.execute(
+                "INSERT INTO session_checkout_observation
+                   (environment_key, agent, session_id, checkout_root, checkout_identity,
+                    main_root, fetch_origin, observed_at_epoch)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    record.key.environment_key,
+                    record.key.agent,
+                    record.key.session_id,
+                    checkout.checkout_root,
+                    checkout.checkout_identity,
+                    checkout.main_root,
+                    checkout.fetch_origin,
+                    checkout.observed_at_epoch,
+                ],
+            )?;
         }
         let generation_increased = upserted
             .previous_generation

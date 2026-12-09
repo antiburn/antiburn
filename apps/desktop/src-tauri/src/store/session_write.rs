@@ -219,10 +219,11 @@ impl Store {
             evidence_agents,
             source_confirmed,
             None,
+            None,
         )
     }
 
-    /// Publish folder evidence in the same fenced transaction as its session.
+    /// Write local count and checkout evidence in the session's fenced transaction.
     pub(crate) fn upsert_scanned_session_if_current(
         &self,
         guard: &SessionWriteGuard,
@@ -230,6 +231,7 @@ impl Store {
         evidence_agents: &[&str],
         source_confirmed: bool,
         folder_evidence: Option<&folder_session_evidence::FolderSessionEvidence>,
+        checkout: Option<&model::CheckoutObservation>,
     ) -> Result<SessionCommitOutcome> {
         let mut connection = self.lock();
         if guard.key != record.key || guard.source_label != record.source_label {
@@ -246,6 +248,7 @@ impl Store {
             evidence_agents,
             source_confirmed,
             folder_evidence,
+            checkout,
         )?;
         if let Some(physical_source) = &guard.physical_source {
             self.session_write_state

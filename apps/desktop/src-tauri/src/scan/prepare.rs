@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use super::*;
 use crate::consent::{git_project_access, guarded_main_repo_root, project_path_access};
-use crate::store::RepositoryPolicySnapshot;
+use crate::store::{RepositoryPolicySnapshot, model::CheckoutObservation};
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +65,7 @@ pub(super) enum PreparationOutcome {
     Accepted {
         record: Box<SessionRecord>,
         changed: bool,
+        checkout: Option<CheckoutObservation>,
     },
     ProjectDeferred {
         record: Box<SessionRecord>,
@@ -283,9 +284,23 @@ async fn admit_record(
     }
     // The current checkout at this path can belong to another repository.
     // An indexed source keeps its previously observed display group.
-    if historical_root.is_some() {
+    let checked_pi_cwd = record.key.agent == AgentKind::Pi.slug()
+        && record.key.environment_key == "native"
+        && record.source_kind == "file"
+        && previous.is_some_and(|previous| {
+            previous.recorded_cwd == record.recorded_cwd
+                && previous
+                    .recorded_cwd
+                    .as_deref()
+                    .is_some_and(|cwd| !cwd.is_empty())
+        });
+    if historical_root.is_some() || checked_pi_cwd {
         changed |= set_project_root(&mut record, historical_root);
-        return PreparationOutcome::Accepted { record, changed };
+        return PreparationOutcome::Accepted {
+            record,
+            changed,
+            checkout: None,
+        };
     }
     let mut cwd = record.cwd.clone();
     if cwd.is_none() && record.source_kind == "file" && record.key.agent == AgentKind::Claude.slug()
@@ -306,7 +321,11 @@ async fn admit_record(
     }
     let Some(cwd) = cwd else {
         changed |= set_project_root(&mut record, historical_root);
-        return PreparationOutcome::Accepted { record, changed };
+        return PreparationOutcome::Accepted {
+            record,
+            changed,
+            checkout: None,
+        };
     };
     if repositories::project_path_is_ignored(ignored, &cwd) {
         gate.ignored += 1;
@@ -322,15 +341,25 @@ async fn admit_record(
             .filter(|_| record.key.environment_key == "native"),
     )
     .await;
+    let mut observation = None;
     let root = match project {
         Ok(Some(checkout)) => {
             if repositories::project_path_is_ignored(ignored, &checkout.to_string_lossy()) {
                 gate.ignored += 1;
                 return PreparationOutcome::Rejected(record.key);
             }
-            guarded_main_repo_root(&checkout, &git_access, &path_access)
-                .await
-                .map(Some)
+            let root = guarded_main_repo_root(&checkout, &git_access, &path_access).await;
+            if let Ok(root) = &root
+                && previous.is_none()
+                && record.key.environment_key == "native"
+                && record.key.agent == AgentKind::Pi.slug()
+                && record.recorded_cwd.as_deref() == Some(cwd.as_str())
+                && std::path::Path::new(&cwd).starts_with(&checkout)
+                && !repositories::project_path_is_ignored(ignored, &root.to_string_lossy())
+            {
+                observation = checkout_observation::observe(&checkout, root, &git_access).await;
+            }
+            root.map(Some)
         }
         result => result,
     };
@@ -349,7 +378,11 @@ async fn admit_record(
         return PreparationOutcome::Rejected(record.key);
     }
     changed |= set_project_root(&mut record, root.as_deref());
-    PreparationOutcome::Accepted { record, changed }
+    PreparationOutcome::Accepted {
+        record,
+        changed,
+        checkout: observation,
+    }
 }
 
 /// A verified native OpenCode key stays bound to one database across a format
@@ -516,7 +549,9 @@ mod tests {
 
     fn accepted(prepared: PreparedDescription) -> (Box<SessionRecord>, bool) {
         match prepared.outcome {
-            PreparationOutcome::Accepted { record, changed } => (record, changed),
+            PreparationOutcome::Accepted {
+                record, changed, ..
+            } => (record, changed),
             outcome => panic!("expected an accepted session, got {outcome:?}"),
         }
     }
@@ -701,6 +736,7 @@ mod tests {
         let PreparationOutcome::Accepted {
             record: recovered,
             changed: true,
+            ..
         } = allowed
         else {
             panic!("expected a recovered cwd after the grant, got {allowed:?}");

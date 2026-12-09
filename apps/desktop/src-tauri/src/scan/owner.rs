@@ -939,7 +939,7 @@ async fn run_with_titles(
                         }
                         let (outcome, deferral) = match prepared.outcome {
                             PreparationOutcome::ProjectDeferred { record, changed, path, access } => (
-                                PreparationOutcome::Accepted { record, changed },
+                                PreparationOutcome::Accepted { record, changed, checkout: None },
                                 repositories::reportable_project_deferral(&path, access).map(Some),
                             ),
                             outcome @ PreparationOutcome::Accepted { .. } => (outcome, Some(None)),
@@ -958,10 +958,12 @@ async fn run_with_titles(
                                 gate.subagent += prepared.gate.subagent;
                             }
                             match outcome {
-                                PreparationOutcome::Accepted { record, changed } => {
+                                PreparationOutcome::Accepted { record, changed, checkout } => {
                                     writer.evidence_agents = agents::evidence_cohort().iter().copied().filter(|agent| *agent == record.key.agent).collect();
                                     let started = Instant::now();
-                                    let committed = writer.commit_with_incarnation(&guard, &record, changed, Some(&prepared.log.source)).await;
+                                    let committed = writer.commit_with_incarnation(
+                                        &guard, &record, changed, Some(&prepared.log.source), checkout,
+                                    ).await;
                                     if let (Some(incarnation), Some(deferral)) = (committed, deferral)
                                         && record.key.environment_key == "native"
                                     {
