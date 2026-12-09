@@ -278,8 +278,14 @@ fn cursor_cli_uses_the_bound_sidecar_date_and_conversation_fingerprint() {
         content.replace("\"updatedAtMs\":1767225601000", "\"updatedAtMs\":null"),
     )
     .unwrap();
+    let limits = Limits::default();
+    assert!(matches!(
+        cli.activity_evidence(&limits),
+        Err(antiburn_cloud_capture::Error::SourceChanged)
+    ));
+    let updated = reopen_cursor_cli(&root, id, &limits).unwrap();
     assert_eq!(
-        cli.activity_evidence(&Limits::default()).unwrap(),
+        updated.activity_evidence(&limits).unwrap(),
         ActivityEvidence::Unknown
     );
 }

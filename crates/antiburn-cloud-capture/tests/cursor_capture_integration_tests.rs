@@ -520,6 +520,41 @@ fn cli_rechecks_exact_sidecar_after_reservation_and_rejects_duplicate_owners() {
 }
 
 #[test]
+fn cli_rejects_activity_date_changed_after_reservation() {
+    let (_temporary, root, project) = test_root();
+    let (transcripts, sidecar) = cli(&root, &project);
+    let limits = Limits::default();
+    let mut metadata: Value = serde_json::from_slice(&fs::read(&sidecar).unwrap()).unwrap();
+    metadata["updatedAtMs"] = serde_json::json!(1_767_225_600_000_i64);
+    fs::write(&sidecar, metadata.to_string()).unwrap();
+    let candidate = reopen_cursor_cli(&transcripts, "synthetic-cli", &limits).unwrap();
+    let selection = ProjectSelection::new(vec![project]).unwrap();
+    let admitted = selection.admit(&candidate).unwrap().unwrap();
+    let mutate = || {
+        let mut metadata = metadata.clone();
+        metadata["updatedAtMs"] = serde_json::json!(1_767_225_600_001_i64);
+        fs::write(&sidecar, metadata.to_string()).unwrap();
+    };
+    let mut transport = Reserve {
+        calls: 0,
+        before_reply: Some(&mutate),
+        ..Reserve::default()
+    };
+    let mut spool = Spool::open(&root.join("spool"), limits).unwrap();
+    assert!(matches!(
+        spool.capture(
+            identity(&admitted),
+            &admitted,
+            MetadataSections::new(),
+            &mut transport
+        ),
+        Err(Error::SourceChanged)
+    ));
+    assert_eq!(transport.calls, 1);
+    assert!(spool.entries().unwrap()[0].manifest.is_none());
+}
+
+#[test]
 fn cli_pins_transcript_before_reservation_and_rejects_invalid_framing() {
     let (_temporary, root, project) = test_root();
     let (transcripts, _) = cli(&root, &project);
