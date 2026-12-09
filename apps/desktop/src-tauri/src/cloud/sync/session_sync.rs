@@ -17,6 +17,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 use std::{
+    collections::BTreeMap,
     hash::{DefaultHasher, Hash, Hasher},
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
@@ -74,7 +75,7 @@ pub(super) struct WorkspaceEvidence {
     principal: auth::Session,
     checked_at: Instant,
     check: u64,
-    team_ids: Vec<String>,
+    teams: TeamWorkspaces,
     saved: bool,
 }
 
@@ -129,48 +130,64 @@ fn workspace_lookup(
 #[derive(Debug, PartialEq, Eq)]
 enum TeamAccess {
     Unchecked,
-    Current(Vec<String>),
-    Saved(Vec<String>),
+    Current(TeamWorkspaces),
+    Saved(TeamWorkspaces),
 }
+
+/// Validated memberships with optional display names for older saved proof.
+type TeamWorkspaces = BTreeMap<String, Option<String>>;
 
 impl TeamAccess {
     fn allows(&self, destination: &str) -> Option<bool> {
-        let includes = |ids: &[String]| ids.iter().any(|id| id == destination);
         match self {
             Self::Unchecked => None,
-            Self::Current(ids) => Some(includes(ids)),
-            Self::Saved(ids) => includes(ids).then_some(true),
+            Self::Current(teams) => Some(teams.contains_key(destination)),
+            Self::Saved(teams) => teams.contains_key(destination).then_some(true),
+        }
+    }
+
+    fn display_name(&self, destination: &str) -> Option<&str> {
+        match self {
+            Self::Unchecked => None,
+            Self::Current(teams) | Self::Saved(teams) => {
+                teams.get(destination).and_then(Option::as_deref)
+            }
         }
     }
 }
 
-fn workspace_ids(
+fn team_workspaces(
     result: &Result<Vec<auth::EligibleWorkspace>, auth::Failure>,
-) -> Option<Vec<String>> {
+) -> Option<TeamWorkspaces> {
     match result {
-        Ok(workspaces) => {
-            let mut ids: Vec<_> = workspaces
+        Ok(workspaces) => Some(
+            workspaces
                 .iter()
                 .filter(|entry| {
                     entry.workspace.kind == auth::WorkspaceKind::Team
                         && entry.membership_generation.is_some()
                 })
-                .map(|entry| entry.workspace.id.clone())
-                .collect();
-            ids.sort_unstable();
-            Some(ids)
-        }
+                .map(|entry| {
+                    (
+                        entry.workspace.id.clone(),
+                        Some(entry.workspace.name.clone()),
+                    )
+                })
+                .collect(),
+        ),
         // For this route, Rejected is a confirmed workspace denial.
-        Err(auth::Failure::Rejected) => Some(Vec::new()),
+        Err(auth::Failure::Rejected) => Some(TeamWorkspaces::new()),
         Err(_) => None,
     }
 }
 
-fn saved_workspaces(store: &Store, principal: &auth::Session) -> anyhow::Result<Vec<String>> {
-    let json: Option<String> = store
+fn saved_workspaces(store: &Store, principal: &auth::Session) -> anyhow::Result<TeamWorkspaces> {
+    let saved: Option<(String, Option<String>)> = store
         .lock()
         .query_row(
-            "SELECT team_ids_json FROM cloud_session_workspace_access
+            "SELECT team_ids_json, team_names_json FROM cloud_session_workspace_access
+             LEFT JOIN cloud_session_workspace_names
+                USING (account_id, issuer_origin, resource_origin, personal_destination_id)
              WHERE account_id = ?1 AND issuer_origin = ?2 AND resource_origin = ?3
                AND personal_destination_id = ?4",
             params![
@@ -179,23 +196,33 @@ fn saved_workspaces(store: &Store, principal: &auth::Session) -> anyhow::Result<
                 principal.resource,
                 principal.workspace.id
             ],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    Ok(json
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()?
-        .unwrap_or_default())
+    let Some((ids_json, names_json)) = saved else {
+        return Ok(TeamWorkspaces::new());
+    };
+    let ids: Vec<String> = serde_json::from_str(&ids_json)?;
+    let mut names: TeamWorkspaces = names_json
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+    Ok(ids
+        .into_iter()
+        .map(|id| {
+            let name = names.remove(&id).flatten();
+            (id, name)
+        })
+        .collect())
 }
 
 fn save_workspaces(
     store: &Store,
     principal: &auth::Session,
-    ids: &[String],
+    teams: &TeamWorkspaces,
     current: &dyn Fn() -> bool,
 ) -> anyhow::Result<bool> {
-    let json = serde_json::to_string(ids)?;
+    let ids = serde_json::to_string(&teams.keys().collect::<Vec<_>>())?;
+    let names = serde_json::to_string(teams)?;
     store.durable_cloud_transaction(|transaction| {
         if !current() {
             return Ok(false);
@@ -209,11 +236,23 @@ fn save_workspaces(
                 principal.iss,
                 principal.resource,
                 principal.workspace.id,
-                json
+                ids
+            ],
+        )?;
+        let names_changed = transaction.execute(
+            "INSERT INTO cloud_session_workspace_names VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT DO UPDATE SET team_names_json = excluded.team_names_json
+             WHERE team_names_json <> excluded.team_names_json",
+            params![
+                principal.user.id,
+                principal.iss,
+                principal.resource,
+                principal.workspace.id,
+                names
             ],
         )?;
         anyhow::ensure!(current(), "Cloud account changed");
-        Ok(changed != 0)
+        Ok(changed != 0 || names_changed != 0)
     })
 }
 
@@ -227,7 +266,7 @@ pub(in crate::cloud) fn record_workspace_access(
     result: &Result<Vec<auth::EligibleWorkspace>, auth::Failure>,
     current: &dyn Fn() -> bool,
 ) {
-    let Some(team_ids) = workspace_ids(result) else {
+    let Some(teams) = team_workspaces(result) else {
         return;
     };
     let controller = app.state::<Controller>();
@@ -241,7 +280,7 @@ pub(in crate::cloud) fn record_workspace_access(
         generation,
         principal,
         check,
-        team_ids,
+        teams,
         current,
     ) {
         notify(app);
@@ -254,7 +293,7 @@ fn update_workspace_evidence(
     generation: u64,
     principal: &auth::Session,
     check: u64,
-    team_ids: Vec<String>,
+    teams: TeamWorkspaces,
     current: &dyn Fn() -> bool,
 ) -> bool {
     let Ok(mut cache) = cache.lock() else {
@@ -266,23 +305,23 @@ fn update_workspace_evidence(
     let previous = cache
         .as_ref()
         .filter(|cached| cached.matches(generation, principal));
-    let same_ids = previous.is_some_and(|cached| cached.team_ids == team_ids);
-    let already_saved = same_ids && previous.is_some_and(|cached| cached.saved);
+    let same_teams = previous.is_some_and(|cached| cached.teams == teams);
+    let already_saved = same_teams && previous.is_some_and(|cached| cached.saved);
     let result = if already_saved {
         Ok(false)
     } else {
-        save_workspaces(store, principal, &team_ids, current)
+        save_workspaces(store, principal, &teams, current)
     };
     if !current() {
         return false;
     }
-    let changed = previous.is_some() && !same_ids || matches!(result, Ok(true));
+    let changed = previous.is_some() && !same_teams || matches!(result, Ok(true));
     *cache = Some(WorkspaceEvidence {
         generation,
         principal: principal.clone(),
         checked_at: Instant::now(),
         check,
-        team_ids,
+        teams,
         saved: result.is_ok(),
     });
     if result.is_err() {
@@ -355,12 +394,24 @@ enum CopyStatus {
     Unknown,
 }
 
+/// Display evidence for an active upload or accepted copy in an accessible workspace.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum SessionWorkspace {
+    Personal,
+    Team { name: Option<String> },
+}
+
 /// Copy status and active work can refer to different versions of one source.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SessionStatus {
     copy: CopyStatus,
     uploading: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    upload_workspace: Option<SessionWorkspace>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    synced_workspaces: Vec<SessionWorkspace>,
     workspace_check_pending: bool,
     workspace_check_required: bool,
 }
@@ -662,6 +713,8 @@ fn classify(
     let mut status = SessionStatus {
         copy: CopyStatus::Local,
         uploading: false,
+        upload_workspace: None,
+        synced_workspaces: Vec::new(),
         workspace_check_pending: false,
         workspace_check_required: false,
     };
@@ -789,13 +842,28 @@ fn classify(
             }
             continue;
         }
-        status.uploading |= active_matches && (personal || matches!(teams, TeamAccess::Current(_)));
+        let workspace = || {
+            if personal {
+                SessionWorkspace::Personal
+            } else {
+                SessionWorkspace::Team {
+                    name: teams.display_name(&scope.destination).map(str::to_owned),
+                }
+            }
+        };
+        if active_matches && (personal || matches!(teams, TeamAccess::Current(_))) {
+            status.uploading = true;
+            status.upload_workspace = Some(workspace());
+        }
         if accepted {
             status.copy = CopyStatus::Synced;
+            status.synced_workspaces.push(workspace());
         } else if has_fingerprint && !active_matches && status.copy == CopyStatus::Local {
             status.copy = CopyStatus::Unknown;
         }
     }
+    status.synced_workspaces.sort_unstable();
+    status.synced_workspaces.dedup();
     Ok(status)
 }
 
@@ -903,6 +971,7 @@ fn read(
             if engine.status != AuthStatus::SignedIn || engine.session().is_none() {
                 for status in &mut statuses {
                     status.uploading = false;
+                    status.upload_workspace = None;
                 }
             }
             Some(statuses)
@@ -930,7 +999,7 @@ fn read_workspaces(
                     evidence.matches(generation, principal)
                         && (!fresh || evidence.fresh(Instant::now()))
                 })
-                .map(|evidence| evidence.team_ids.clone())
+                .map(|evidence| evidence.teams.clone())
         })
     };
     if live && let Some(ids) = cached(true) {
@@ -963,7 +1032,7 @@ fn read_workspaces(
 fn classify_workspace_result(
     store: &Store,
     principal: &auth::Session,
-    cached: impl FnOnce() -> Option<Vec<String>>,
+    cached: impl FnOnce() -> Option<TeamWorkspaces>,
     result: Result<(), auth::Failure>,
 ) -> Result<TeamAccess, String> {
     match result {

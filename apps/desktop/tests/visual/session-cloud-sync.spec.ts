@@ -19,7 +19,7 @@ for (const theme of ["light", "dark"]) {
     const unpriced = row("Read these guides")
     const failed = row("Fix session refresh")
     const uploading = row("UI sizing and spacing")
-    await expect(uploading).toHaveAccessibleDescription("Uploading to Antiburn Cloud")
+    await expect(uploading).toHaveAccessibleDescription("Syncing to your Personal workspace")
     const costPill = fork.getByLabel(/Estimated cost \$22\.99/)
     await expect(costPill).toBeVisible()
     if (theme === "light") {
@@ -49,11 +49,45 @@ for (const theme of ["light", "dark"]) {
       body: await collection.screenshot(),
       contentType: "image/png",
     })
+    const captureTooltip = async (name: string, label: string) => {
+      const tooltip = page.getByRole("tooltip").filter({ hasText: label.replace("\n", " ") })
+      const text = tooltip.locator(".whitespace-pre-line")
+      await expect(text).toBeVisible()
+      await expect(text).toHaveCSS("white-space", "pre-line")
+      expect(await text.textContent()).toBe(label)
+      await expect(collection.locator("[data-session-row]:focus-visible")).toHaveCount(0)
+      const bounds = (await collection.boundingBox())!
+      const tip = (await tooltip.boundingBox())!
+      const path = testInfo.outputPath(`${name}-${theme}.png`)
+      await page.screenshot({
+        path,
+        animations: "disabled",
+        clip: {
+          x: bounds.x,
+          y: bounds.y,
+          width: Math.ceil(Math.max(bounds.width, tip.x + tip.width - bounds.x + 8)),
+          height: bounds.height,
+        },
+      })
+      await testInfo.attach(name, { path, contentType: "image/png" })
+    }
+    await page.emulateMedia({ reducedMotion: "reduce" })
+    await uploading.locator(badge).hover()
+    await captureTooltip("syncing-personal", "Syncing to your Personal workspace")
+    await page.evaluate(() => {
+      document.body.dataset.fixtureUpload = "team"
+      window.__ANTIBURN_VISUAL_EMIT__?.("cloud:session-sync-changed", null)
+    })
+    await expect(uploading).toHaveAccessibleDescription(
+      "Syncing to Team workspace: Design Studio",
+    )
+    await captureTooltip("syncing-team", "Syncing to Team workspace:\nDesign Studio")
     await page.evaluate(() => {
       document.body.dataset.fixtureUpload = "accepted"
       window.__ANTIBURN_VISUAL_EMIT__?.("cloud:session-sync-changed", null)
     })
-    await expect(uploading).toHaveAccessibleDescription("A copy was synced to Antiburn Cloud")
+    await expect(uploading).toHaveAccessibleDescription("Synced to your Personal workspace")
+    await captureTooltip("synced-personal", "Synced to your Personal workspace")
     expect(await uploading.locator(badge).boundingBox()).toEqual(before)
     expect(before?.height).toBe((await costPill.boundingBox())?.height)
     const pillShape = (element: Element) => {
@@ -63,11 +97,14 @@ for (const theme of ["light", "dark"]) {
     expect(await uploading.locator(badge).evaluate(pillShape)).toEqual(
       await costPill.evaluate(pillShape),
     )
+    await fork.locator(badge).hover()
+    await captureTooltip("synced-team", "Synced to Team workspace:\nDesign Studio")
+    await page.keyboard.press("Tab")
     await uploading.focus()
     await page.keyboard.press("ArrowDown")
     await expect(fork).toBeFocused()
     await expect(
-      page.getByRole("tooltip").filter({ hasText: "A copy was synced to Antiburn Cloud" }),
+      page.getByRole("tooltip").filter({ hasText: "Synced to Team workspace: Design Studio" }),
     ).toBeVisible()
     await forkMark.hover()
     await expect(page.getByRole("tooltip").filter({ hasText: "1 direct fork" })).toBeVisible()
@@ -109,7 +146,7 @@ test("Team access loss removes a retained offline badge and Synced membership", 
   })
   await expect(collection.getByRole("button", { name: "Remove Synced filter" })).toBeVisible()
   await expect(badge).toBeVisible()
-  await expect(fork).toHaveAccessibleDescription("A copy was synced to Antiburn Cloud")
+  await expect(fork).toHaveAccessibleDescription("Synced to Team workspace: Design Studio")
 
   await page.evaluate(() => {
     document.body.dataset.fixtureTeamAccess = "lost"

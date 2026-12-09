@@ -239,8 +239,25 @@ function SessionRowTitle({
 }
 
 function cloudSyncLabel(status: SessionCloudSyncStatus | undefined): string | undefined {
-  if (status?.uploading) return "Uploading to Antiburn Cloud"
-  if (status?.copy === "synced") return "A copy was synced to Antiburn Cloud"
+  if (status?.uploading) {
+    const workspace = status.uploadWorkspace
+    if (!workspace) return "Syncing to Antiburn Cloud"
+    if (workspace.kind === "personal") return "Syncing to your Personal workspace"
+    return workspace.name
+      ? `Syncing to Team workspace:\n${workspace.name}`
+      : "Syncing to a Team workspace"
+  }
+  if (status?.copy === "synced") {
+    if (!status.syncedWorkspaces?.length) return "A copy was synced to Antiburn Cloud"
+    return status.syncedWorkspaces
+      .map((workspace) => {
+        if (workspace.kind === "personal") return "Synced to your Personal workspace"
+        return workspace.name
+          ? `Synced to Team workspace:\n${workspace.name}`
+          : "Synced to a Team workspace"
+      })
+      .join(".\n")
+  }
 }
 
 type BadgeMetric = "cost" | "weeklyPercent" | "fiveHourPercent"
@@ -686,7 +703,7 @@ export function SessionRow({
         {titleContent}
         {syncLabel && (
           <>
-            <Tooltip label={syncLabel}>
+            <Tooltip label={<span className="whitespace-pre-line">{syncLabel}</span>}>
               <span
                 className={cn(
                   SESSION_PILL_SHAPE,
@@ -698,7 +715,7 @@ export function SessionRow({
               </span>
             </Tooltip>
             <span id={syncDescriptionId} className="sr-only" aria-hidden="true">
-              {syncLabel}
+              {syncLabel.replaceAll("\n", " ")}
             </span>
           </>
         )}

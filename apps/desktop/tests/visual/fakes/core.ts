@@ -492,6 +492,20 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
             ? "synced"
             : "local",
         uploading: sessionId === "uploading" && !accepted,
+        ...(sessionId === "uploading" && !accepted
+          ? {
+              uploadWorkspace:
+                document.body.dataset.fixtureUpload === "team"
+                  ? { kind: "team", name: "Design Studio" }
+                  : { kind: "personal" },
+            }
+          : {}),
+        ...(sessionId === "fork" && !teamAccessLost
+          ? { syncedWorkspaces: [{ kind: "team", name: "Design Studio" }] }
+          : ["failed", "unpriced"].includes(sessionId) ||
+              (accepted && sessionId === "uploading")
+            ? { syncedWorkspaces: [{ kind: "personal" }] }
+            : {}),
         workspaceCheckRequired: sessionId === "fork",
       }))
     }

@@ -123,7 +123,7 @@ fn session_sync_distinguishes_activity_acceptance_and_ambiguous_retained_receipt
         let scopes = read_scopes(&db, account).unwrap();
         classify(&db, account, &scopes, teams, active, row).unwrap()
     };
-    let none = &TeamAccess::Current(Vec::new());
+    let none = &TeamAccess::Current(TeamWorkspaces::new());
     assert_eq!(
         statuses(&store, &account, &row, None, none).copy,
         CopyStatus::Local
@@ -140,6 +140,8 @@ fn session_sync_distinguishes_activity_acceptance_and_ambiguous_retained_receipt
         SessionStatus {
             copy: CopyStatus::Local,
             uploading: true,
+            upload_workspace: Some(SessionWorkspace::Personal),
+            synced_workspaces: vec![],
             workspace_check_pending: false,
             workspace_check_required: false
         }
@@ -150,6 +152,8 @@ fn session_sync_distinguishes_activity_acceptance_and_ambiguous_retained_receipt
         SessionStatus {
             copy: CopyStatus::Synced,
             uploading: true,
+            upload_workspace: Some(SessionWorkspace::Personal),
+            synced_workspaces: vec![SessionWorkspace::Personal],
             workspace_check_pending: false,
             workspace_check_required: false
         }
@@ -177,7 +181,14 @@ fn session_sync_distinguishes_activity_acceptance_and_ambiguous_retained_receipt
     let store = Store::open(directory.path()).unwrap();
     store.initialize_cloud_setup().unwrap();
     assert_eq!(
-        statuses(&store, &account, &row, None, &TeamAccess::Saved(Vec::new())).copy,
+        statuses(
+            &store,
+            &account,
+            &row,
+            None,
+            &TeamAccess::Saved(TeamWorkspaces::new())
+        )
+        .copy,
         CopyStatus::Synced
     );
     store.lock().execute(
@@ -193,8 +204,8 @@ fn session_sync_distinguishes_activity_acceptance_and_ambiguous_retained_receipt
         membership_generation: Some("generation".into()),
         github_organization: None,
     }]);
-    let team_ids = workspace_ids(&team_response).unwrap();
-    let teams = &TeamAccess::Current(team_ids.clone());
+    let verified_teams = team_workspaces(&team_response).unwrap();
+    let teams = &TeamAccess::Current(verified_teams.clone());
     let timeout = |store: &Store, account: &auth::Session| {
         classify_workspace_result(store, account, || None, Err(auth::Failure::Offline)).unwrap()
     };
@@ -207,12 +218,55 @@ fn session_sync_distinguishes_activity_acceptance_and_ambiguous_retained_receipt
         statuses(&store, &account, &row, None, teams).copy,
         CopyStatus::Synced
     );
+    store.lock().execute(
+        "UPDATE cloud_sync_source SET record_json = json_set(record_json, '$.suppressed', json('false'))
+         WHERE source_id = ?1", [&personal_capture.source_id],
+    ).unwrap();
+    let multi = statuses(&store, &account, &row, Some(&team_capture), teams);
+    assert_eq!(multi.copy, CopyStatus::Synced);
+    assert_eq!(
+        multi.upload_workspace,
+        Some(SessionWorkspace::Team {
+            name: Some("Example Team".into())
+        })
+    );
+    assert_eq!(
+        multi.synced_workspaces,
+        [
+            SessionWorkspace::Personal,
+            SessionWorkspace::Team {
+                name: Some("Example Team".into())
+            }
+        ]
+    );
+    store.lock().execute(
+        "UPDATE cloud_sync_source SET record_json = json_set(record_json, '$.suppressed', json('true'))
+         WHERE source_id = ?1", [&personal_capture.source_id],
+    ).unwrap();
     assert!(statuses(&store, &account, &row, None, &TeamAccess::Unchecked).workspace_check_pending);
     let unverified = timeout(&store, &account);
     let unknown = statuses(&store, &account, &row, None, &unverified);
     assert_eq!(unknown.copy, CopyStatus::Unknown);
     assert!(unknown.workspace_check_pending);
-    assert!(save_workspaces(&store, &account, &team_ids, &|| true).unwrap());
+    store
+        .lock()
+        .execute(
+            "INSERT INTO cloud_session_workspace_access VALUES (?1, ?2, ?3, ?4, '[\"team\"]')",
+            params![
+                account.user.id,
+                account.iss,
+                account.resource,
+                account.workspace.id
+            ],
+        )
+        .unwrap();
+    let legacy = statuses(&store, &account, &row, None, &timeout(&store, &account));
+    assert_eq!(legacy.copy, CopyStatus::Synced);
+    assert_eq!(
+        legacy.synced_workspaces,
+        [SessionWorkspace::Team { name: None }]
+    );
+    assert!(save_workspaces(&store, &account, &verified_teams, &|| true).unwrap());
     drop(store);
     let store = Store::open(directory.path()).unwrap();
     store.initialize_cloud_setup().unwrap();
@@ -222,6 +276,10 @@ fn session_sync_distinguishes_activity_acceptance_and_ambiguous_retained_receipt
         SessionStatus {
             copy: CopyStatus::Synced,
             uploading: false,
+            upload_workspace: None,
+            synced_workspaces: vec![SessionWorkspace::Team {
+                name: Some("Example Team".into())
+            }],
             workspace_check_pending: false,
             workspace_check_required: true,
         }
@@ -264,20 +322,28 @@ fn session_sync_distinguishes_activity_acceptance_and_ambiguous_retained_receipt
         SessionStatus {
             copy: CopyStatus::Local,
             uploading: false,
+            upload_workspace: None,
+            synced_workspaces: vec![],
             workspace_check_pending: false,
             workspace_check_required: true
         }
     );
     let mut other = account.clone();
     other.resource = "https://other.example".into();
-    assert_eq!(timeout(&store, &other), TeamAccess::Saved(Vec::new()));
+    assert_eq!(
+        timeout(&store, &other),
+        TeamAccess::Saved(TeamWorkspaces::new())
+    );
     assert_eq!(
         statuses(&store, &other, &row, None, teams).copy,
         CopyStatus::Local
     );
     other = account.clone();
     other.user.id = "other-account".into();
-    assert_eq!(timeout(&store, &other), TeamAccess::Saved(Vec::new()));
+    assert_eq!(
+        timeout(&store, &other),
+        TeamAccess::Saved(TeamWorkspaces::new())
+    );
     assert_eq!(
         statuses(&store, &other, &row, None, teams).copy,
         CopyStatus::Local
@@ -300,7 +366,7 @@ fn session_sync_distinguishes_activity_acceptance_and_ambiguous_retained_receipt
             7,
             &account,
             newer,
-            workspace_ids(&denied).unwrap(),
+            team_workspaces(&denied).unwrap(),
             &|| true,
         ));
         assert!(!update_workspace_evidence(
@@ -309,7 +375,7 @@ fn session_sync_distinguishes_activity_acceptance_and_ambiguous_retained_receipt
             7,
             &account,
             older,
-            team_ids.clone(),
+            verified_teams.clone(),
             &|| true,
         ));
         let current = classify_workspace_result(
@@ -320,7 +386,7 @@ fn session_sync_distinguishes_activity_acceptance_and_ambiguous_retained_receipt
                     .lock()
                     .unwrap()
                     .as_ref()
-                    .map(|evidence| evidence.team_ids.clone())
+                    .map(|evidence| evidence.teams.clone())
             },
             denied.map(|_| ()),
         )
@@ -339,7 +405,7 @@ fn session_sync_distinguishes_activity_acceptance_and_ambiguous_retained_receipt
             7,
             &account,
             begin_workspace_check(),
-            team_ids.clone(),
+            verified_teams.clone(),
             &|| true,
         );
     }
@@ -475,7 +541,7 @@ fn session_sync_workspace_evidence_expires_and_stays_with_its_grant() {
         principal: principal.clone(),
         checked_at: now,
         check: 1,
-        team_ids: vec![],
+        teams: TeamWorkspaces::new(),
         saved: true,
     };
     assert!(evidence.matches(7, &principal));

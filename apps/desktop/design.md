@@ -1397,9 +1397,12 @@ horizontal padding, and 1px vertical padding. Its 13px Lucide glyph matches thei
 line height and uses steady secondary ink in both themes. CloudUpload identifies an active
 transfer or finalization and CloudCheck identifies a copy accepted by Antiburn Cloud. Both glyphs
 use the same dimensions. The title gives up space first. Local-only rows without an active upload
-have no pill. The pill uses the shared session tooltip with “Uploading to Antiburn Cloud” or
-“A copy was synced to Antiburn Cloud.” Row focus exposes the status in the tooltip and accessible
-description. The pill adds no keyboard stop.
+have no pill. The shared session tooltip names the active upload destination or the workspaces
+with accessible synced copies. Use “Syncing to your Personal workspace” or “Syncing to Team workspace:”
+for active uploads, and “Synced to your Personal workspace” or “Synced to Team workspace:” for accepted copies.
+Show named Team workspaces on a new line after the colon in both states.
+When several accessible copies exist, start each status sentence on a new line.
+Row focus exposes the same text in the tooltip and accessible description. The pill adds no keyboard stop.
 Routine verdict text uses secondary ink; failure wording retains its status colour. One context row
 shows the complete first model in semibold secondary ink, keeps its same-size thinking suffix tertiary, adds a separator-free
 `+N` count as a 16px-high, borderless muted pill with `surface-tertiary/40`, tertiary ink, and

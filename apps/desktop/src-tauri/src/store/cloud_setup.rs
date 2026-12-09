@@ -104,6 +104,16 @@ impl Store {
                 team_ids_json TEXT NOT NULL CHECK(length(team_ids_json) <= 65536),
                 PRIMARY KEY(account_id, issuer_origin, resource_origin, personal_destination_id)
              );
+             CREATE TABLE IF NOT EXISTS cloud_session_workspace_names (
+                account_id TEXT NOT NULL,
+                issuer_origin TEXT NOT NULL,
+                resource_origin TEXT NOT NULL,
+                personal_destination_id TEXT NOT NULL,
+                team_names_json TEXT NOT NULL CHECK(length(team_names_json) <= 65536),
+                PRIMARY KEY(account_id, issuer_origin, resource_origin, personal_destination_id),
+                FOREIGN KEY(account_id, issuer_origin, resource_origin, personal_destination_id)
+                    REFERENCES cloud_session_workspace_access ON DELETE CASCADE
+             );
              CREATE INDEX IF NOT EXISTS cloud_session_cwd
                  ON session(environment_key, cwd, agent)
                  WHERE cwd IS NOT NULL AND cwd <> '' AND length(CAST(cwd AS BLOB)) <= 4096;

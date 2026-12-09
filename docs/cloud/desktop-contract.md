@@ -756,7 +756,14 @@ before a first acceptance or while sending a later version. The first upload
 remains Local only until acceptance. Later uploads preserve Synced membership
 when an earlier accepted copy remains accessible. Queued, paused, deferred,
 and failed jobs supply no active upload evidence. Unknown status appears under
-All sessions and has no membership in the two narrower choices.
+All sessions and has no membership in the two narrower choices. The sync
+tooltip names the active upload destination or the accessible workspaces with
+accepted copies. Workspace display names do not establish copy acceptance or
+workspace access. For an active upload, the tooltip uses “Syncing to your
+Personal workspace” or “Syncing to Team workspace:” with the Team name on the
+next line. The tooltip identifies an accepted Personal copy as “Synced
+to your Personal workspace” and a named Team copy as “Synced to Team workspace:
+Example Team”, with the name on the next line.
 
 Cloud changes refresh the loaded rows and contextual counts in place. The
 account, service, and local source revisions qualify each reply. Desktop shows
@@ -772,8 +779,10 @@ During a connectivity failure, Sessions keeps Synced status from a matching
 receipt with a valid saved sign-in for the same account and service. A Personal
 copy uses the Personal workspace bound to that sign-in. A Team copy also needs
 saved access proof from a validated workspace list. Desktop saves that proof
-across restarts. A new list that omits a Team, or a confirmed access denial,
-removes that proof. A timeout leaves the last verified proof in place. A Team
+and the last verified workspace names across restarts. Older proof without a
+name uses a generic Team workspace label until a validated list supplies a name.
+A new list that omits a Team, or a confirmed access denial, removes that proof
+and its name. A timeout leaves the last verified proof in place. A Team
 receipt without saved access proof remains Unknown offline, and known deletion
 or suppression removes the copy from Synced. A sign-out, account or service
 change, expired grant, or required sign-in ends receipt display for that scope.

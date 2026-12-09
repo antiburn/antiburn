@@ -15,6 +15,8 @@ import type { LocalToolsStatus } from "./ipcPayloads"
 import { desktopLocalTools } from "./localToolsIpc"
 import type { LocalSessionIdentity } from "./types/session"
 
+type SessionCloudWorkspace = { kind: "personal" } | { kind: "team"; name: string | null }
+
 /** Upload activity and acceptance are independent for a session with multiple versions. */
 export interface SessionCloudSyncStatus {
   /** Workspace access could not be verified for this read. */
@@ -23,6 +25,10 @@ export interface SessionCloudSyncStatus {
   workspaceCheckRequired?: boolean
   copy: "local" | "synced" | "unknown"
   uploading: boolean
+  /** Active upload destination, with a verified name when available for a Team. */
+  uploadWorkspace?: SessionCloudWorkspace
+  /** Workspace kinds and Team names for accessible accepted copies. */
+  syncedWorkspaces?: SessionCloudWorkspace[]
 }
 
 /** Read Antiburn Cloud evidence in request order, or null when there is no account. */
