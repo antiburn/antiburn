@@ -60497,6 +60497,11 @@ static int pagerOpenWalIfPresent(Pager *pPager){
         rc = pagerPagecount(pPager, &nPage);
         if( rc ) return rc;
         if( nPage==0 ){
+#if SQLITE_OS_WIN
+          if( sqlite3_uri_boolean(pPager->zFilename, "antiburn_capture", 0) ){
+            return SQLITE_READONLY;
+          }
+#endif
           rc = sqlite3OsDelete(pPager->pVfs, pPager->zWal, 0);
         }else{
           testcase( sqlite3PcachePagecount(pPager->pPCache)==0 );
@@ -62303,6 +62308,11 @@ static int hasHotJournal(Pager *pPager, int *pExists){
         ** journal_mode=PERSIST.
         */
         if( nPage==0 && !jrnlOpen ){
+#if SQLITE_OS_WIN
+          if( sqlite3_uri_boolean(pPager->zFilename, "antiburn_capture", 0) ){
+            return SQLITE_READONLY;
+          }
+#endif
           sqlite3BeginBenignMalloc();
           if( pagerLockDb(pPager, RESERVED_LOCK)==SQLITE_OK ){
             sqlite3OsDelete(pVfs, pPager->zJournal, 0);

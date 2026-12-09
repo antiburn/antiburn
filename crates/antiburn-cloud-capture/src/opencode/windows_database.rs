@@ -5,7 +5,7 @@ use crate::windows::{
     database_file, file_identity, file_links, normalized_drive_path, same_file, source_directories,
 };
 use crate::{Error, Result};
-use rusqlite::{Connection, OpenFlags, ffi};
+use rusqlite::{Connection, OpenFlags, config::DbConfig, ffi};
 use std::fs::File;
 use std::io::ErrorKind;
 use std::ops::Deref;
@@ -114,6 +114,9 @@ impl AdmittedDatabase {
             | OpenFlags::SQLITE_OPEN_URI;
         let connection =
             Connection::open_with_flags(capture_uri(&path)?, flags).map_err(sql_error)?;
+        connection
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .map_err(sql_error)?;
         let snapshot = Snapshot {
             connection,
             _ancestors: ancestors,

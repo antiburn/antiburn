@@ -91,3 +91,22 @@ fn admits_a_checkpointed_database_without_creating_sidecars() {
         assert!(!path.with_file_name(format!("store.db{suffix}")).exists());
     }
 }
+
+#[test]
+fn empty_databases_do_not_trigger_sidecar_cleanup() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("empty.db");
+    fs::write(&path, []).unwrap();
+    for suffix in ["-wal", "-journal"] {
+        let sidecar = path.with_file_name(format!("empty.db{suffix}"));
+        fs::write(&sidecar, b"keep this sidecar").unwrap();
+        let database = AdmittedDatabase::open(&path).unwrap();
+        assert!(
+            database
+                .connect(Instant::now() + Duration::from_secs(5))
+                .is_err()
+        );
+        assert_eq!(fs::read(&sidecar).unwrap(), b"keep this sidecar");
+        fs::remove_file(sidecar).unwrap();
+    }
+}
