@@ -170,6 +170,32 @@ asked for.
 
 The grant store implements the engine's public trait.
 
+## Cloud folder selection
+
+Cloud-enabled builds use the same folder editor in onboarding and
+**Settings > Sessions**. The automatic catalog skips Documents, Desktop,
+Downloads, and their descendants, even when macOS already allows access.
+It also skips worktrees whose Git metadata points into a protected folder.
+
+Select **Add folder** to choose a protected folder. Antiburn checks the
+exact selection with the editor in front. If the folder opens, choose a
+workspace and review the listed repositories. If the row needs permission,
+select **Allow access**. If macOS refuses access, select **Open System Settings**
+and allow access under **Privacy & Security > Files and Folders**. Then select
+**Check again** in Antiburn. If the directory moved or a different directory
+now uses its path, select **Choose folder again**.
+
+Files and Folders permission allows a local read. A separate Cloud
+confirmation approves uploads. A saved folder can be removed without
+opening it.
+
+The folder picker returns a path. The Cloud worker does not have a verified
+way to reopen a protected selection without prompting after the editor closes
+or the app restarts. The worker holds protected-folder deliveries. A saved
+Files and Folders decision does not grant the worker access. Packaged
+macOS tests must verify reopening, revocation, and a receipt in the selected
+workspace before protected background sync can be enabled.
+
 ## Testing it
 
 Automated tests cover the logic — the blocked-resolution truth table, partitioning,
