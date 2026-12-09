@@ -186,6 +186,10 @@ impl<'a> RootScan<'a> {
     async fn load(queue: &Queue, owner: &PolicyOwner, root: &'a RootScope) -> Result<Self, String> {
         let scan =
             ProviderScan::new(root.clone()).map_err(|_| "Could not open the session store.")?;
+        queue
+            .resume_source_page(owner, &root.source_scope_id)
+            .await
+            .map_err(|_| "Could not finish saving Cloud discovery progress.")?;
         let checkpoint = queue
             .load_source_cursor(owner, &root.source_scope_id)
             .await
