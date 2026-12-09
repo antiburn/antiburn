@@ -6,7 +6,7 @@
 #![cfg(feature = "cloud")]
 
 use antiburn_cloud_capture::{
-    CaptureMetadata, CapturedStream, MetadataEvidence, MetadataObservation, MetadataSection,
+    CaptureMetadata, CapturedStream, Error, MetadataEvidence, MetadataObservation, MetadataSection,
     MetadataSections, validate_section_bindings, validate_sections,
 };
 use flate2::read::GzDecoder;
@@ -291,10 +291,10 @@ fn literal_number_marker_objects_survive_data_extensions_and_fingerprints() {
 }
 
 #[test]
-fn library_marker_keys_stay_literal_in_nested_data_and_every_envelope() {
-    for literal in [
-        json!({"$serde_json::private::Number": "1"}),
-        json!({"$serde_json::private::RawValue": "null"}),
+fn metadata_keeps_number_marker_keys_literal_and_rejects_raw_value_keys() {
+    for (literal, round_trips) in [
+        (json!({"$serde_json::private::Number": "1"}), true),
+        (json!({"$serde_json::private::RawValue": "null"}), false),
     ] {
         let mut captured: CaptureMetadata =
             serde_json::from_value(metadata_with_section()).unwrap();
@@ -323,12 +323,22 @@ fn library_marker_keys_stay_literal_in_nested_data_and_every_envelope() {
         };
         *data_sha256 = sha(&serde_json::to_vec(&section.data).unwrap());
         unknown_fields.insert("future_value".into(), extension);
-        validate_sections(&captured.sections).unwrap();
         validator()
             .validate(&serde_json::to_value(&captured).unwrap())
             .unwrap();
 
         let wire = serde_json::to_vec(&captured).unwrap();
+        if !round_trips {
+            assert!(matches!(
+                validate_sections(&captured.sections),
+                Err(Error::InvalidMetadata)
+            ));
+            assert!(serde_json::from_slice::<CaptureMetadata>(&wire).is_err());
+            assert!(captured.stable_fingerprint().is_err());
+            continue;
+        }
+
+        validate_sections(&captured.sections).unwrap();
         let decoded: CaptureMetadata = serde_json::from_slice(&wire).unwrap();
         assert_eq!(decoded, captured);
         validate_sections(&decoded.sections).unwrap();
