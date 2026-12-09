@@ -22,6 +22,13 @@ const macosFolderServices = [
   "SystemPolicyDesktopFolder",
   "SystemPolicyDownloadsFolder",
 ];
+const missingBundleRecovery =
+  "Open the matching bundled app once, then quit it before retrying.";
+const macosTerminals = new Map([
+  ["Apple_Terminal", { name: "Terminal", id: "com.apple.Terminal" }],
+  ["iTerm.app", { name: "iTerm2", id: "com.googlecode.iterm2" }],
+  ["WezTerm", { name: "WezTerm", id: "com.github.wez.wezterm" }],
+]);
 const xdgDefaults = {
   XDG_DATA_HOME: ".local/share",
   XDG_CONFIG_HOME: ".config",
@@ -376,10 +383,19 @@ function checkAppClosed() {
   checkClosed("pgrep", ["-x", "antiburn"], "the antiburn process");
 }
 
-/** Reset only the selected app's Files and Folders decisions after data removal. */
+/** Use the shell's terminal hint only for an explicit user confirmation. */
+function macosTerminal() {
+  if (env.SSH_CONNECTION || env.SSH_TTY || env.TMUX || env.STY) return;
+  const terminal = macosTerminals.get(env.TERM_PROGRAM);
+  if (!terminal) return;
+  if (env.__CFBundleIdentifier && env.__CFBundleIdentifier !== terminal.id) return;
+  return terminal;
+}
+
+/** Reset three folder services for one app. Report a missing app separately. */
 async function resetMacosFolderAccess(id, signal) {
   const failed = [];
-  let unknownBundle = false;
+  let unknownBundles = 0;
   for (const service of macosFolderServices) {
     await checkInterrupt(signal);
     checkAppClosed();
@@ -388,17 +404,22 @@ async function resetMacosFolderAccess(id, signal) {
       timeout: 10_000,
     });
     if (result.status !== 0) {
-      unknownBundle ||= /no such bundle identifier/i.test(result.stderr ?? "");
+      if (
+        !result.error &&
+        !result.signal &&
+        /no such bundle identifier/i.test(result.stderr ?? "")
+      )
+        unknownBundles++;
       const reason = result.error?.code ?? result.signal ?? `exit ${result.status}`;
       failed.push(`${service} (${reason})`);
     }
   }
   await checkInterrupt(signal);
   if (failed.length) {
-    const recovery = unknownBundle
-      ? " macOS did not find this bundle ID. Open the matching bundled app once, then quit it before retrying."
-      : "";
-    stop(`Could not reset macOS folder access for ${id}: ${failed.join(", ")}.${recovery}`);
+    return {
+      message: `Could not reset macOS folder access for ${id}: ${failed.join(", ")}.`,
+      unknownBundle: unknownBundles === macosFolderServices.length,
+    };
   }
   console.log(`Reset macOS Files and Folders permissions for ${id}.`);
 }
@@ -529,19 +550,23 @@ function openKeychain(services, signal) {
   };
 }
 
-async function confirmReset(profile, signal) {
-  const confirmation = `reset ${profile}`;
+async function confirmReset(confirmation, signal) {
   const expected = Buffer.from(`${confirmation}\n`);
   process.stdout.write(`Type "${confirmation}" to continue: `);
   let matched = 0;
   // Only a line feed ends the record. A quoted carriage return is literal input.
-  for await (const chunk of addAbortSignal(signal, process.stdin)) {
+  const input = addAbortSignal(signal, process.stdin);
+  for await (const chunk of input.iterator({ destroyOnReturn: false })) {
     const newline = chunk.indexOf(0x0a);
     const part = newline === -1 ? chunk : chunk.subarray(0, newline + 1);
     if (!part.equals(expected.subarray(matched, matched + part.length)))
       return false;
     matched += part.length;
-    if (matched === expected.length) return true;
+    if (matched === expected.length) {
+      // The terminal fallback can ask for a second line later.
+      if (part.length < chunk.length) input.unshift(chunk.subarray(part.length));
+      return true;
+    }
   }
   return false;
 }
@@ -643,7 +668,7 @@ async function reset(profile, signal) {
       "The database is already absent. You can still reset the remaining profile data.",
     );
   }
-  const confirmed = await confirmReset(profile, signal);
+  const confirmed = await confirmReset(`reset ${profile}`, signal);
   await checkInterrupt(signal);
   if (!confirmed) {
     console.log("Reset cancelled.");
@@ -702,7 +727,27 @@ async function reset(profile, signal) {
     }
     let protectedCookies = await verifyRemoval();
     if (macos) {
-      await resetMacosFolderAccess(id, signal);
+      const failure = await resetMacosFolderAccess(id, signal);
+      if (failure) {
+        if (!failure.unknownBundle) stop(failure.message);
+        const terminal = profile === "dev" ? macosTerminal() : undefined;
+        if (!terminal) {
+          stop(
+            `${failure.message} macOS did not find this bundle ID. ${missingBundleRecovery}`,
+          );
+        }
+        console.log(`${failure.message} macOS did not find the debug bundle.`);
+        console.log(
+          `Your shell reports ${terminal.name} (${terminal.id}). If macOS puts your Antiburn dev folder requests under this app, you can reset its Documents, Desktop, and Downloads access. This affects all commands that run in ${terminal.name}.`,
+        );
+        const confirmed = await confirmReset(`reset ${terminal.id}`, signal);
+        await checkInterrupt(signal);
+        if (!confirmed) {
+          stop(`Skipped the folder access reset for ${terminal.name}. ${missingBundleRecovery}`);
+        }
+        const terminalFailure = await resetMacosFolderAccess(terminal.id, signal);
+        if (terminalFailure) stop(terminalFailure.message);
+      }
       protectedCookies = await verifyRemoval();
     }
     if (protectedCookies) {
