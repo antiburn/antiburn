@@ -296,6 +296,13 @@ pub(crate) struct CheckoutObservation {
     pub(crate) observed_at_epoch: i64,
 }
 
+/// A deferred check must remain pending until a scan can check the recorded CWD.
+#[derive(Debug)]
+pub(crate) enum PiCheckoutCheck {
+    Deferred,
+    Finished(Option<CheckoutObservation>),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceVersionState {
     pub source_fingerprint: Option<String>,

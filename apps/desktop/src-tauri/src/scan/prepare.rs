@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use super::*;
 use crate::consent::{git_project_access, guarded_main_repo_root, project_path_access};
-use crate::store::{RepositoryPolicySnapshot, model::CheckoutObservation};
+use crate::store::{RepositoryPolicySnapshot, model::PiCheckoutCheck};
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,7 +65,7 @@ pub(super) enum PreparationOutcome {
     Accepted {
         record: Box<SessionRecord>,
         changed: bool,
-        checkout: Option<CheckoutObservation>,
+        checkout: Option<PiCheckoutCheck>,
     },
     ProjectDeferred {
         record: Box<SessionRecord>,
@@ -282,19 +282,24 @@ async fn admit_record(
         gate.ignored += 1;
         return PreparationOutcome::Rejected(record.key);
     }
-    // The current checkout at this path can belong to another repository.
-    // An indexed source keeps its previously observed display group.
-    let checked_pi_cwd = record.key.agent == AgentKind::Pi.slug()
-        && record.key.environment_key == "native"
-        && record.source_kind == "file"
-        && previous.is_some_and(|previous| {
-            previous.recorded_cwd == record.recorded_cwd
-                && previous
-                    .recorded_cwd
-                    .as_deref()
-                    .is_some_and(|cwd| !cwd.is_empty())
-        });
-    if historical_root.is_some() || checked_pi_cwd {
+    let tracked_pi = tracks_pi_checkout(&record);
+    let same_pi_cwd =
+        tracked_pi && previous.is_some_and(|previous| previous.recorded_cwd == record.recorded_cwd);
+    let pending_checkout = if historical_root.is_none() && same_pi_cwd {
+        let key = record.key.clone();
+        match store_task(policy.store, move |store| store.pi_checkout_pending(&key)).await {
+            Ok(pending) => pending,
+            Err(error) => {
+                tracing::warn!(%error, "could not read pending Pi checkout check");
+                false
+            }
+        }
+    } else {
+        false
+    };
+    // A finished check binds this session to its original display group.
+    // A pending check never proved the checkout and must retry after a grant.
+    if historical_root.is_some() || (same_pi_cwd && !pending_checkout) {
         changed |= set_project_root(&mut record, historical_root);
         return PreparationOutcome::Accepted {
             record,
@@ -341,6 +346,7 @@ async fn admit_record(
             .filter(|_| record.key.environment_key == "native"),
     )
     .await;
+    let finish_checkout = tracked_pi && (previous.is_none() || pending_checkout);
     let mut observation = None;
     let root = match project {
         Ok(Some(checkout)) => {
@@ -350,9 +356,7 @@ async fn admit_record(
             }
             let root = guarded_main_repo_root(&checkout, &git_access, &path_access).await;
             if let Ok(root) = &root
-                && previous.is_none()
-                && record.key.environment_key == "native"
-                && record.key.agent == AgentKind::Pi.slug()
+                && finish_checkout
                 && record.recorded_cwd.as_deref() == Some(cwd.as_str())
                 && std::path::Path::new(&cwd).starts_with(&checkout)
                 && !repositories::project_path_is_ignored(ignored, &root.to_string_lossy())
@@ -381,8 +385,19 @@ async fn admit_record(
     PreparationOutcome::Accepted {
         record,
         changed,
-        checkout: observation,
+        checkout: finish_checkout.then_some(PiCheckoutCheck::Finished(observation)),
     }
+}
+
+/// Only native Pi transcripts with a recorded working directory track checkout checks.
+pub(super) fn tracks_pi_checkout(record: &SessionRecord) -> bool {
+    record.key.agent == AgentKind::Pi.slug()
+        && record.key.environment_key == "native"
+        && record.source_kind == "file"
+        && record
+            .recorded_cwd
+            .as_deref()
+            .is_some_and(|cwd| !cwd.is_empty())
 }
 
 /// A verified native OpenCode key stays bound to one database across a format

@@ -278,7 +278,7 @@ pub(super) fn upsert_sessions_locked(
     evidence_agents: &[&str],
     source_confirmed: bool,
     folder_evidence: Option<&folder_session_evidence::FolderSessionEvidence>,
-    checkout: Option<&model::CheckoutObservation>,
+    checkout: Option<&model::PiCheckoutCheck>,
 ) -> Result<SessionUpsertResult> {
     let tx = connection.transaction()?;
     let mut incarnations = Vec::with_capacity(records.len());
@@ -288,24 +288,12 @@ pub(super) fn upsert_sessions_locked(
         if let Some(evidence) = folder_evidence {
             folder_session_evidence::replace_in(&tx, &record.key, evidence)?;
         }
-        if upserted.previous_generation.is_none()
-            && let Some(checkout) = checkout
-        {
-            tx.execute(
-                "INSERT INTO session_checkout_observation
-                   (environment_key, agent, session_id, checkout_root, checkout_identity,
-                    main_root, fetch_origin, observed_at_epoch)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    record.key.environment_key,
-                    record.key.agent,
-                    record.key.session_id,
-                    checkout.checkout_root,
-                    checkout.checkout_identity,
-                    checkout.main_root,
-                    checkout.fetch_origin,
-                    checkout.observed_at_epoch,
-                ],
+        if let Some(checkout) = checkout {
+            write_pi_checkout_check(
+                &tx,
+                &record.key,
+                upserted.previous_generation.is_none(),
+                checkout,
             )?;
         }
         let generation_increased = upserted
@@ -322,6 +310,65 @@ pub(super) fn upsert_sessions_locked(
     }
     tx.commit()?;
     Ok((incarnations, revision_of(connection)))
+}
+
+fn write_pi_checkout_check(
+    connection: &Connection,
+    key: &SessionKey,
+    new_session: bool,
+    check: &model::PiCheckoutCheck,
+) -> Result<()> {
+    let keys = params![key.environment_key, key.agent, key.session_id];
+    match check {
+        model::PiCheckoutCheck::Deferred => {
+            connection.execute(
+                "INSERT OR IGNORE INTO pending_pi_checkout VALUES (?1, ?2, ?3)",
+                keys,
+            )?;
+        }
+        model::PiCheckoutCheck::Finished(observation) => {
+            let was_pending = connection.execute(
+                "DELETE FROM pending_pi_checkout
+                    WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3",
+                keys,
+            )? > 0;
+            if (new_session || was_pending)
+                && let Some(observation) = observation
+            {
+                connection.execute(
+                    "INSERT INTO session_checkout_observation
+                        (environment_key, agent, session_id, checkout_root, checkout_identity,
+                         main_root, fetch_origin, observed_at_epoch)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(environment_key, agent, session_id) DO NOTHING",
+                    params![
+                        key.environment_key,
+                        key.agent,
+                        key.session_id,
+                        observation.checkout_root,
+                        observation.checkout_identity,
+                        observation.main_root,
+                        observation.fetch_origin,
+                        observation.observed_at_epoch,
+                    ],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Store {
+    /// Read the durable checkout marker for this session, independent of the grant prompt.
+    pub(crate) fn pi_checkout_pending(&self, key: &SessionKey) -> Result<bool> {
+        let connection = self.lock();
+        Ok(connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending_pi_checkout
+                WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3)",
+            params![key.environment_key, key.agent, key.session_id],
+            |row| row.get(0),
+        )?)
+    }
 }
 
 fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<UpsertedSession> {

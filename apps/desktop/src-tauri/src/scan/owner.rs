@@ -938,10 +938,14 @@ async fn run_with_titles(
                             writer.previous_records.insert(SessionActivityKey::new(previous.key.environment_key.clone(), previous.key.agent.clone(), previous.source_label.clone()), previous);
                         }
                         let (outcome, deferral) = match prepared.outcome {
-                            PreparationOutcome::ProjectDeferred { record, changed, path, access } => (
-                                PreparationOutcome::Accepted { record, changed, checkout: None },
-                                repositories::reportable_project_deferral(&path, access).map(Some),
-                            ),
+                            PreparationOutcome::ProjectDeferred { record, changed, path, access } => {
+                                let checkout = prepare::tracks_pi_checkout(&record)
+                                    .then_some(crate::store::model::PiCheckoutCheck::Deferred);
+                                (
+                                    PreparationOutcome::Accepted { record, changed, checkout },
+                                    repositories::reportable_project_deferral(&path, access).map(Some),
+                                )
+                            }
                             outcome @ PreparationOutcome::Accepted { .. } => (outcome, Some(None)),
                             outcome => (outcome, None),
                         };

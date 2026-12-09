@@ -72,6 +72,8 @@ its original working directory, its filesystem identity, the verified main
 root, a supported configured fetch origin, and the observation time. This
 records what the scanner saw then. It does not infer the origin of a checkout
 that was already missing or assign a replacement checkout to an old session.
+If folder access delays the first check, Desktop keeps it pending and checks the
+recorded working directory after access is granted.
 
 OpenCode's native SQLite batch reader pages by activity and native ID within
 each database. Desktop keeps separate rows for the same native ID in different
