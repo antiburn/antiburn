@@ -200,6 +200,8 @@ async fn scan_approved(
         .set_inventory_coverage(&account.owner, policy.revision, coverage.clone())
         .await
         .map_err(|_| "Could not start Cloud discovery.")?;
+    let staged_complete =
+        source_scan::resume_staged_pages(app, queue, account, policy.revision).await;
     let inventory = source_scan::inventory(app, account, reads).await;
     match inventory {
         Ok(inventory) => {
@@ -211,6 +213,9 @@ async fn scan_approved(
             coverage.discovering = false;
             coverage.gaps.insert(CoverageGap::SourceAccess);
         }
+    }
+    if !staged_complete {
+        coverage.gaps.insert(CoverageGap::StorageUnavailable);
     }
     queue
         .set_inventory_coverage(&account.owner, policy.revision, coverage)

@@ -167,7 +167,11 @@ async fn scan_sources(
                     .unwrap()
                     .unwrap();
                 let read = sources::read_source(source, &limits, &|| true).unwrap();
-                assert!(source_scan::matching_store(owner, &read.locator).is_some());
+                assert!(source_scan::matches_open_store(
+                    owner,
+                    &read.locator,
+                    &read.candidate
+                ));
                 let observation = observe::make_observation(
                     (read, READ_AT),
                     &saved,

@@ -435,6 +435,9 @@ fn a_read_rejects_lost_authority_and_a_changed_file_generation() {
     };
     assert!(matches!(
         read_source(source, &limits, &current),
-        Err(Error::SourceChanged)
+        Err((
+            Error::SourceChanged,
+            Some(ActivityEvidence::Verified { .. })
+        ))
     ));
 }

@@ -2,7 +2,7 @@
 
 use super::{
     Access, SavedEditor,
-    source_scan::matching_store,
+    source_scan::matches_open_store,
     sources::{ListedSource, SourceRead, read_source},
 };
 use crate::cloud::{
@@ -66,20 +66,39 @@ pub(super) async fn observe(
                         && antiburn_local::discovery::source_path_access(&locator.location)
                             .is_allowed()
                 };
-                let changed = || "Could not verify the session source.".to_owned();
-                matching_store(&owner, &locator).ok_or_else(changed)?;
-                let read = read_source(source, &limits, &current).map_err(|_| changed())?;
-                matching_store(&owner, &locator).ok_or_else(changed)?;
-                Ok(read)
+                Ok((|| {
+                    if !matches_open_store(&owner, &locator, &source.candidate) {
+                        return Err(None);
+                    }
+                    let read =
+                        read_source(source, &limits, &current).map_err(|(_, activity)| activity)?;
+                    if !matches_open_store(&owner, &locator, &read.candidate) {
+                        return Err(Some(read.activity));
+                    }
+                    Ok(read)
+                })())
             })
             .await
     };
-    let Ok(read) = read else {
-        queue
-            .abandon_observation(fence)
-            .await
-            .map_err(|_| CoverageGap::StorageUnavailable)?;
-        return Err(CoverageGap::SourceAccess);
+    let read = match read {
+        Ok(Ok(read)) => read,
+        Ok(Err(activity)) => {
+            if let Some(activity) = activity {
+                save_read_activity(queue, &fence, activity, read_at_ms).await?;
+            }
+            queue
+                .abandon_observation(fence)
+                .await
+                .map_err(|_| CoverageGap::StorageUnavailable)?;
+            return Err(CoverageGap::SourceAccess);
+        }
+        Err(_) => {
+            queue
+                .interrupt_observation(fence)
+                .await
+                .map_err(|_| CoverageGap::StorageUnavailable)?;
+            return Err(CoverageGap::SourceAccess);
+        }
     };
     make_observation(
         (read, read_at_ms),
@@ -113,32 +132,13 @@ pub(super) async fn make_observation(
         pi_routing,
         file_generation,
     } = read;
-    let activity = match activity {
-        ActivityEvidence::Verified {
-            latest_unix_millis,
-            fingerprint,
-        } => Some(Activity {
-            id: fingerprint,
-            unix_millis: latest_unix_millis,
-            first_read_at_ms: read_at_ms,
-        }),
-        _ => None,
-    };
-    let activity = match queue
-        .record_observed_activity(&fence, activity, read_at_ms)
-        .await
-    {
-        Ok(activity) => activity,
-        Err(_) => {
-            let _ = queue.abandon_observation(fence).await;
-            return Err(CoverageGap::StorageUnavailable);
-        }
-    };
+    let activity = save_read_activity(queue, &fence, activity, read_at_ms).await?;
     let mut routes = Vec::new();
     let mut capture_folders = Vec::new();
     let mut folder_proofs = BTreeSet::new();
     let mut pi_origin_cwd = None;
     let mut routes_complete = project.scan_complete();
+    let mut recorded_cwds = project.project_paths().to_vec();
 
     for path in project.project_paths() {
         match cwd_route(path, saved, policy).await {
@@ -183,7 +183,7 @@ pub(super) async fn make_observation(
         // which directory the tool wrote to.
     }
     if !serde_json::to_vec(&routes).is_ok_and(|encoded| encoded.len() <= 8 * 1024)
-        || !serde_json::to_vec(&(&capture_folders, &folder_proofs))
+        || !serde_json::to_vec(&(&capture_folders, &folder_proofs, &recorded_cwds))
             .is_ok_and(|encoded| encoded.len() <= 24 * 1024)
     {
         routes_complete = false;
@@ -191,6 +191,7 @@ pub(super) async fn make_observation(
     if !routes_complete {
         routes.clear();
         capture_folders.clear();
+        recorded_cwds.clear();
         folder_proofs.clear();
         pi_origin_cwd = None;
     }
@@ -210,14 +211,18 @@ pub(super) async fn make_observation(
         String::new()
     } else {
         let folders = capture_folders.clone();
+        let routed_cwds = recorded_cwds.clone();
         let version = reads
             .run(move || {
                 let selection = ProjectSelection::new(folders)
                     .map_err(|_| "Could not verify the session folder.")?;
-                let mut admitted = selection
-                    .admit_with_limits(&candidate, &limits)
+                let (mut admitted, current_cwds) = selection
+                    .admit_for_routing(&candidate, &limits)
                     .map_err(|_| "Could not verify the session source.")?
                     .ok_or("Could not verify the session folder.")?;
+                if current_cwds != routed_cwds {
+                    return Err("The recorded session folders changed.".into());
+                }
                 admitted
                     .capture_version(&limits)
                     .map_err(|_| "Could not verify the session version.".into())
@@ -232,9 +237,39 @@ pub(super) async fn make_observation(
         source_version,
         evidence,
         capture_folders,
+        recorded_cwds: Some(recorded_cwds),
         folder_proofs: folder_proofs.into_iter().collect(),
         pi_origin_cwd,
     })
+}
+
+async fn save_read_activity(
+    queue: &Queue,
+    fence: &ObservationFence,
+    activity: ActivityEvidence,
+    read_at_ms: i64,
+) -> Result<Option<Activity>, CoverageGap> {
+    let activity = match activity {
+        ActivityEvidence::Verified {
+            latest_unix_millis,
+            fingerprint,
+        } => Some(Activity {
+            id: fingerprint,
+            unix_millis: latest_unix_millis,
+            first_read_at_ms: read_at_ms,
+        }),
+        ActivityEvidence::Unknown => None,
+    };
+    match queue
+        .record_observed_activity(fence, activity, read_at_ms)
+        .await
+    {
+        Ok(activity) => Ok(activity),
+        Err(_) => {
+            let _ = queue.interrupt_observation(fence.clone()).await;
+            Err(CoverageGap::StorageUnavailable)
+        }
+    }
 }
 
 /// Use the exact live directory and the verified Git boundary. Never use

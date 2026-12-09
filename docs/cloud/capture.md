@@ -56,21 +56,29 @@ and verified route evidence. The queue saves first-read times and observations
 before it selects deliveries. A page that matches many workspaces can take
 several transactions. The queue advances the provider cursor only after all
 decisions for the page commit. A restart resumes the saved page when the
-policy revision still matches. Each new approval can select verified activity
-at or after 30 days before its approval time, including that boundary. It can select
-saved observations without another store walk. The queue keeps one delivery
-per owned activity and destination.
+policy revision still matches, even if the store is not currently readable.
+The worker still needs current source access before sending content.
+Each new approval can select verified activity at or after 30 days before
+its approval time, including that boundary. It can select saved observations
+without another store walk. The queue keeps one delivery per owned activity
+and destination.
 Before a source read, the queue saves when the read can start. Desktop
 saves the activity proof before it measures an export or checks the folder
-route. If the process stops before saving that proof, unseen activity uses the
+route. It keeps the proof when a later check rejects that source read. If
+the process stops before saving that proof, unseen activity uses the
 earlier time. The queue cannot prove which fingerprint the interrupted read
 saw, so previously unseen activity dated after that time stays unverified.
 
 The worker reopens the source in its original format and checks the exact
-identity, version, and activity. It checks the route that can admit that
-version. Claude Code, Codex, OpenCode V2, and Cursor need proved source-owned
-working-directory (CWD) evidence. Pi can use an owned CWD or the pinned routing
-evidence below. Source access alone grants no upload consent.
+identity, version, and activity. Desktop compares the opened store with the
+reviewed store. For a folder route, measurement and export must match all
+recorded working directories from the routing read. A move to a child folder
+requires a new routing read. A previously frozen folder capture without this
+proof cannot send new content. Desktop retains its saved bytes and can read
+its receipt if it already has a plan. Claude Code, Codex, OpenCode V2, and
+Cursor need proved source-owned working-directory (CWD) evidence. Pi can use
+an owned CWD or the pinned routing evidence below. Source access alone grants
+no upload consent.
 
 The delivery queue admits up to 64 selections and 1 MiB of encoded data per
 transaction. Each free lane takes its newest ready delivery across workspaces.

@@ -276,7 +276,7 @@ pub(super) struct ProviderScan {
 /// handles stay in memory and must not be stored with the locator.
 pub(super) struct ListedSource {
     pub(super) locator: SourceLocator,
-    candidate: Candidate,
+    pub(super) candidate: Candidate,
 }
 
 impl ListedSource {
@@ -486,35 +486,47 @@ pub(super) struct SourceRead {
 /// source grant and any exclusion changes before and after each blocking read.
 /// File metadata detects mutation only. It never dates activity. The provider
 /// helpers open their own read snapshots. This does not pin a SQLite capture
-/// snapshot across routing or export.
+/// snapshot across routing or export. An error after activity was read returns
+/// that activity so the host can preserve its first-read boundary.
 pub(super) fn read_source(
     source: ListedSource,
     limits: &Limits,
     current: &dyn Fn() -> bool,
-) -> Result<SourceRead, Error> {
-    require_current(current)?;
+) -> Result<SourceRead, (Error, Option<ActivityEvidence>)> {
+    let unread = |error| (error, None);
+    require_current(current).map_err(unread)?;
     let ListedSource { candidate, locator } = source;
-    let file_generation = transcript_generation(&candidate)?;
-    let project = candidate.project_evidence_with_limits(limits)?;
-    require_current(current)?;
-    let activity = candidate.activity_evidence(limits)?;
-    require_current(current)?;
-    let pi_routing = if locator.format == CaptureSourceKind::PiJsonl {
-        candidate.routing_evidence(limits)?
-    } else {
-        None
+    let file_generation = transcript_generation(&candidate).map_err(unread)?;
+    let project = candidate
+        .project_evidence_with_limits(limits)
+        .map_err(unread)?;
+    require_current(current).map_err(unread)?;
+    let activity = candidate.activity_evidence(limits).map_err(unread)?;
+    let routed = || -> Result<Option<RoutingEvidence>, Error> {
+        require_current(current)?;
+        let pi_routing = if locator.format == CaptureSourceKind::PiJsonl {
+            candidate.routing_evidence(limits)?
+        } else {
+            None
+        };
+        require_current(current)?;
+        if file_generation != transcript_generation(&candidate)?
+            || pi_routing.as_ref().is_some_and(|evidence| {
+                file_generation.as_ref() != Some(&evidence.file_generation)
+                    || project.project_path() != Some(evidence.recorded_cwd.as_path())
+            })
+            || (file_generation.is_none()
+                && candidate.project_evidence_with_limits(limits)? != project)
+        {
+            return Err(Error::SourceChanged);
+        }
+        require_current(current)?;
+        Ok(pi_routing)
     };
-    require_current(current)?;
-    if file_generation != transcript_generation(&candidate)?
-        || pi_routing.as_ref().is_some_and(|evidence| {
-            file_generation.as_ref() != Some(&evidence.file_generation)
-                || project.project_path() != Some(evidence.recorded_cwd.as_path())
-        })
-        || (file_generation.is_none() && candidate.project_evidence_with_limits(limits)? != project)
-    {
-        return Err(Error::SourceChanged);
-    }
-    require_current(current)?;
+    let pi_routing = match routed() {
+        Ok(routing) => routing,
+        Err(error) => return Err((error, Some(activity))),
+    };
     Ok(SourceRead {
         locator,
         candidate,

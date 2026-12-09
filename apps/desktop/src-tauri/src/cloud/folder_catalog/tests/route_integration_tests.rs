@@ -34,6 +34,7 @@ fn delivery(path: &Path) -> Delivery {
         folder_proofs: Vec::new(),
         live_origins: Vec::new(),
         pi_origin_cwd: None,
+        recorded_cwds: None,
         pi_origin_revision: None,
     }
 }

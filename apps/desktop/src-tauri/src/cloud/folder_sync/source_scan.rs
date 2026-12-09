@@ -12,7 +12,7 @@ use crate::{
         cloud_capture::{RootScope, SourceKind, SourceSelection},
     },
 };
-use antiburn_cloud_capture::{Error, Limits, SourceLocator};
+use antiburn_cloud_capture::{Candidate, Error, Limits, SourceLocator};
 use antiburn_cloud_sync::{
     policy::{Coverage, CoverageGap, PolicyOwner, PolicySnapshot},
     queue::{Queue, SourceCursor, SourcePage},
@@ -38,6 +38,38 @@ pub(super) struct Inventory {
     pub(super) roots: BTreeMap<String, RootScope>,
     pub(super) coverage: Coverage,
     ignored: Arc<HashSet<String>>,
+}
+
+/// Commit interrupted routing before opening new provider pages. A missing
+/// provider can still have a saved page that needs no more source reads.
+pub(super) async fn resume_staged_pages(
+    app: &AppHandle,
+    queue: &Queue,
+    account: &Access,
+    revision: i64,
+) -> bool {
+    let Ok(scopes) = queue
+        .pending_approved_source_scopes(&account.owner, revision)
+        .await
+    else {
+        return false;
+    };
+    let mut complete = true;
+    for scope in scopes {
+        if !current_account(app, account.generation)
+            || !queue
+                .source_scan_is_current(&account.owner, revision)
+                .await
+                .unwrap_or(false)
+        {
+            return false;
+        }
+        complete &= queue
+            .resume_source_page(&account.owner, &scope)
+            .await
+            .is_ok();
+    }
+    complete
 }
 
 /// List a bounded inventory. If the OS stalls, the blocking lane stays owned
@@ -186,10 +218,6 @@ impl<'a> RootScan<'a> {
     async fn load(queue: &Queue, owner: &PolicyOwner, root: &'a RootScope) -> Result<Self, String> {
         let scan =
             ProviderScan::new(root.clone()).map_err(|_| "Could not open the session store.")?;
-        queue
-            .resume_source_page(owner, &root.source_scope_id)
-            .await
-            .map_err(|_| "Could not finish saving Cloud discovery progress.")?;
         let checkpoint = queue
             .load_source_cursor(owner, &root.source_scope_id)
             .await
@@ -338,12 +366,52 @@ pub(super) fn matching_store(owner: &PolicyOwner, locator: &SourceLocator) -> Op
     }
 }
 
+/// Check the actual candidate binding against the originally approved store.
+/// A temporary replacement cannot pass just because the original path is
+/// visible again when discovery or reopen finishes.
+pub(super) fn matches_open_store(
+    owner: &PolicyOwner,
+    locator: &SourceLocator,
+    candidate: &Candidate,
+) -> bool {
+    #[cfg(unix)]
+    {
+        let Some(root) = matching_store(owner, locator) else {
+            return false;
+        };
+        let kind = SourceKind::from(locator.format);
+        scope_with_identities(owner, kind, &root).is_ok_and(|(scope, opened)| {
+            scope == locator.source_scope_id
+                && candidate
+                    .store_identities(&root)
+                    .is_ok_and(|ids| ids == opened)
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (owner, locator, candidate);
+        false
+    }
+}
+
 #[cfg(unix)]
 pub(super) fn scope_at(
     owner: &PolicyOwner,
     kind: SourceKind,
     path: &Path,
 ) -> Result<String, Error> {
+    scope_with_identities(owner, kind, path).map(|(scope, _)| scope)
+}
+
+#[cfg(unix)]
+type StoreFileIds = Vec<(u64, u64)>;
+
+#[cfg(unix)]
+fn scope_with_identities(
+    owner: &PolicyOwner,
+    kind: SourceKind,
+    path: &Path,
+) -> Result<(String, StoreFileIds), Error> {
     use std::os::unix::fs::MetadataExt;
 
     fn identity(path: &Path, directory: bool) -> Result<(u64, u64, std::time::SystemTime), Error> {
@@ -382,11 +450,18 @@ pub(super) fn scope_at(
         }
         _ => {}
     }
-    let input =
-        serde_json::to_vec(&(owner, kind, path, identities)).map_err(|_| Error::InvalidIdentity)?;
-    Ok(format!(
+    let input = serde_json::to_vec(&(owner, kind, path, &identities))
+        .map_err(|_| Error::InvalidIdentity)?;
+    let scope = format!(
         "source-v2-{}",
         URL_SAFE_NO_PAD.encode(Sha256::digest(input))
+    );
+    Ok((
+        scope,
+        identities
+            .into_iter()
+            .map(|(dev, ino, _)| (dev, ino))
+            .collect(),
     ))
 }
 

@@ -5,8 +5,9 @@ use super::super::{
     engine::SharedEngine,
     folder_catalog::{verify_delivery_folders, verify_delivery_live_origins},
 };
-use super::source_scan::matching_store;
-use antiburn_cloud_capture::{CaptureSourceKind, TransportError};
+use super::source_scan::{matches_open_store, matching_store};
+use crate::store::{Store, read_repository_policy_generation};
+use antiburn_cloud_capture::{Candidate, CaptureSourceKind, TransportError};
 use antiburn_cloud_sync::{
     policy::{PolicyOwner, PolicyStore},
     queue::{Delivery, LiveOriginProof, Queue, Service},
@@ -25,9 +26,27 @@ pub(super) struct DesktopAuthority(pub(super) AppHandle);
 struct AccountRequestFence {
     app: AppHandle,
     generation: u64,
-    verified_policy: Option<(PolicyOwner, i64)>,
+    verified_policy: Option<VerifiedPolicy>,
     admitted: AtomicBool,
     upload: Option<(Service, String, String)>,
+}
+
+struct VerifiedPolicy {
+    owner: PolicyOwner,
+    cloud_revision: i64,
+    local_generation: u64,
+}
+
+impl VerifiedPolicy {
+    /// Check both policy revisions in one SQLite snapshot.
+    fn is_current(&self, tx: &rusqlite::Transaction<'_>) -> Result<bool, TransportError> {
+        Ok(
+            read_repository_policy_generation(tx).map_err(|_| TransportError::Offline)?
+                == self.local_generation
+                && PolicyStore::revision(tx, &self.owner).map_err(|_| TransportError::Offline)?
+                    == self.cloud_revision,
+        )
+    }
 }
 
 impl RequestFence for AccountRequestFence {
@@ -43,15 +62,14 @@ impl RequestFence for AccountRequestFence {
         // The first poll runs under the queue writer lock. A change to the
         // policy cannot substitute a different route after the host checks it.
         if !self.admitted.load(Ordering::Relaxed)
-            && let Some((owner, revision)) = &self.verified_policy
+            && let Some(policy) = &self.verified_policy
         {
-            let store = self.app.state::<crate::store::Store>();
-            let mut connection = store.lock();
+            let store = self.app.state::<Store>();
+            let mut connection = store.try_lock().ok_or(TransportError::Backpressure)?;
             let tx = connection
                 .transaction()
                 .map_err(|_| TransportError::Offline)?;
-            if PolicyStore::revision(&tx, owner).map_err(|_| TransportError::Offline)? != *revision
-            {
+            if !policy.is_current(&tx)? {
                 return Err(TransportError::Backpressure);
             }
         }
@@ -100,6 +118,18 @@ impl Authority for DesktopAuthority {
             return Err(TransportError::Unauthorized);
         }
         Ok(())
+    }
+
+    fn check_open_source(
+        &self,
+        delivery: &Delivery,
+        candidate: &Candidate,
+    ) -> Result<(), TransportError> {
+        if matches_open_store(&owner(delivery), &delivery.locator, candidate) {
+            Ok(())
+        } else {
+            Err(TransportError::Unauthorized)
+        }
     }
 
     async fn authorize(
@@ -162,14 +192,23 @@ impl Authority for DesktopAuthority {
                     if matching_store(&owner, &delivery.locator).is_none() {
                         return Ok(None);
                     }
-                    let store = app.state::<crate::store::Store>();
+                    let store = app.state::<Store>();
                     let mut connection = store.lock();
                     let tx = connection
                         .transaction()
                         .map_err(|_| "Could not check Cloud policy.")?;
+                    let local_generation = read_repository_policy_generation(&tx)
+                        .map_err(|_| "Could not check local source policy.")?;
+                    if local_generation != proofs.local_generation {
+                        return Ok(None);
+                    }
                     let revision = Queue::verified_routes_in(&tx, &delivery, proofs.cwd, &origins)
                         .map_err(|_| "Could not check Cloud policy.")?;
-                    Ok(revision.map(|revision| (owner, revision)))
+                    Ok(revision.map(|cloud_revision| VerifiedPolicy {
+                        owner,
+                        cloud_revision,
+                        local_generation,
+                    }))
                 })
                 .await
                 .map_err(|_| TransportError::Offline)?
@@ -243,6 +282,7 @@ fn upload_allowed(app: &AppHandle, delivery: &Delivery) -> Result<bool, Transpor
 }
 
 struct SourceProofs {
+    local_generation: u64,
     cwd: bool,
     live_origins: Vec<LiveOriginProof>,
 }
@@ -266,7 +306,10 @@ fn current_source(
             .iter()
             .any(|ignored| path.starts_with(Path::new(ignored)))
     };
-    if !source_path_access(path).is_allowed() || is_ignored(path) {
+    if !source_path_access(path).is_allowed()
+        || is_ignored(path)
+        || (!delivery.approved_folders.is_empty() && delivery.recorded_cwds.is_none())
+    {
         return Ok(None);
     }
     let check_folders = |delivery: &Delivery| {
@@ -303,7 +346,11 @@ fn current_source(
     let Some(root) = matching_store(&owner(delivery), &delivery.locator) else {
         return Ok(None);
     };
-    let proofs = SourceProofs { cwd, live_origins };
+    let proofs = SourceProofs {
+        local_generation: local.generation,
+        cwd,
+        live_origins,
+    };
     if delivery.locator.format != CaptureSourceKind::CodexJsonl {
         return Ok(Some(proofs));
     }
@@ -334,3 +381,7 @@ fn current_source(
     };
     Ok(included.then_some(proofs))
 }
+
+#[cfg(test)]
+#[path = "tests/authority_integration_tests.rs"]
+mod tests;
