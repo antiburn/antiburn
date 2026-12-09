@@ -110,32 +110,35 @@ impl Candidate {
     /// SQLite export digest. SQLite requires a previously admitted project.
     /// Capture compares the same generation or digest against its own pins.
     pub fn capture_version(&mut self, limits: &Limits) -> Result<String> {
+        use crate::filesystem::FileGeneration;
+
         let pins = match &self.source {
             CandidateSource::Claude(source) => {
-                let mut pins = vec![source.directory.source_file(&source.filename)?.metadata()?];
+                let file = source.directory.source_file(&source.filename)?;
+                let mut pins = vec![FileGeneration::read(&file)?];
                 if let Some(name) = &source.companion {
-                    pins.push(source.directory.source_file(name)?.metadata()?);
+                    pins.push(FileGeneration::read(&source.directory.source_file(name)?)?);
                 }
                 pins
             }
             CandidateSource::Codex(source, _) | CandidateSource::Pi(source) => {
                 vec![source.pin(limits)?.1]
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             CandidateSource::Cursor(source)
                 if source.kind() == CaptureSourceKind::CursorCliAgentJsonl =>
             {
                 let pin = source.pin(limits)?.ok_or(Error::InvalidSource)?;
-                vec![pin.metadata().clone()]
+                return FileGeneration::key(std::slice::from_ref(pin.generation()));
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             CandidateSource::OpenCode(_) | CandidateSource::Cursor(_) => {
                 return self
                     .measure_sqlite_export(limits, None)
                     .map(|(digest, _)| digest);
             }
         };
-        crate::file_generation_key(&pins)
+        FileGeneration::key(&pins)
     }
 
     /// Return the device-local key to use in [`crate::CaptureIdentity`].

@@ -2,13 +2,13 @@
 
 use super::{ActivityEvidence, ActivityScan, event_fields, parse_timestamp};
 use crate::discovery::ClaudeSource;
-use crate::filesystem::same_source;
+use crate::filesystem::FileGeneration;
 use crate::header_file::{HeaderFileSource, parse_object};
 use crate::opencode::check_deadline;
 use crate::{CodexHeaderPolicy, Error, Limits, PROJECT_RECORD_BYTES, Result};
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
-use std::fs::{File, Metadata};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::time::Instant;
 
@@ -230,12 +230,9 @@ pub(crate) fn scan_file(
     limits: &Limits,
     deadline: Instant,
     mut inspect: impl FnMut(bool, &[u8]) -> Result<()>,
-) -> Result<Metadata> {
+) -> Result<FileGeneration> {
     let mut file = open()?;
-    let before = file.metadata()?;
-    if !same_source(&before, &before) {
-        return Err(Error::InvalidSource);
-    }
+    let before = FileGeneration::read(&file)?;
     if before.len() > limits.source_bytes {
         return Err(Error::Limit);
     }
@@ -259,7 +256,7 @@ pub(crate) fn scan_file(
         first = false;
         remaining -= len as u64;
     }
-    if !same_source(&before, &file.metadata()?) || !same_source(&before, &open()?.metadata()?) {
+    if !before.matches(&file)? || !before.matches(&open()?)? {
         return Err(Error::SourceChanged);
     }
     if remaining > 0 {
