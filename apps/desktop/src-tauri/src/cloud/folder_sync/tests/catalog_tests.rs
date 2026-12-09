@@ -79,6 +79,42 @@ fn display_paths_are_home_relative_only_on_macos_and_linux() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_folder_rows_display_verbatim_drives_without_changing_the_stored_path() {
+    let path = PathBuf::from(r"\\?\c:\Users\Example\Mixed Case");
+    let mut suggestions = Suggestions::default();
+    suggestions.merge(page(
+        vec![Folder {
+            path: path.clone(),
+            ..folder("project", "unused")
+        }],
+        &[],
+        CatalogStatus::More,
+    ));
+    let mut catalog = Catalog::default();
+    catalog.merge_suggestions(&suggestions);
+
+    let rows = catalog.display_rows(Some(Path::new(r"C:\Users\Example")), None);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].display_path, r"c:\Users\Example\Mixed Case");
+    assert_eq!(catalog.rows["project"].path.as_os_str(), path.as_os_str());
+    assert_eq!(path_name(Path::new(r"\\?\c:\")), r"c:\");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_display_paths_leave_unc_and_device_paths_unchanged() {
+    for path in [
+        r"\\server\share\Example",
+        r"\\?\UNC\server\share\Example",
+        r"\\.\C:\Example",
+        r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\Example",
+    ] {
+        assert_eq!(display_path(Path::new(path), None), path);
+    }
+}
+
 #[tokio::test]
 async fn preloaded_and_picked_catalogs_group_a_clone_and_its_worktree_under_the_named_checkout() {
     use crate::cloud::folder_catalog::{FolderCatalog, inspect_folder_pick};
