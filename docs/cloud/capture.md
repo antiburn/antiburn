@@ -622,8 +622,9 @@ One spool permits one executor. The synchronous API runs one step at a time.
 The standalone worker uses independent claims on the same spool for separate
 captures. The host must also bound its root list, discovery workers, and pending
 selections. Per-root discovery limits are not an aggregate limit across roots.
-Run capture library calls on bounded blocking workers. The capture library does
-not own an executor or require a Tokio runtime.
+Run capture library calls on bounded blocking workers. Keep them off the UI
+thread and async runtime threads. The capture library does not own an executor
+or require a Tokio runtime.
 
 Progress separates total compressed bytes, required transfer bytes, reused
 bytes, and server-confirmed upload bytes. Before negotiation,
