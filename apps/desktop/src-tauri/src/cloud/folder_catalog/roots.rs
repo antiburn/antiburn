@@ -50,19 +50,14 @@ impl FolderRoots {
             let path = app.path();
             let mut roots = Self {
                 home: path.home_dir().ok(),
-                documents: path.document_dir().ok(),
+                documents: if cfg!(windows) {
+                    path.document_dir().ok()
+                } else {
+                    None
+                },
+                protected: protected_locations().to_vec(),
                 ..Self::default()
             };
-            if cfg!(target_os = "macos") {
-                roots.protected = [
-                    ("Documents", roots.documents.clone()),
-                    ("Desktop", path.desktop_dir().ok()),
-                    ("Downloads", path.download_dir().ok()),
-                ]
-                .into_iter()
-                .filter_map(|(name, path)| Some((name, path?)))
-                .collect();
-            }
             roots.load_config();
             roots
         });
@@ -138,13 +133,52 @@ impl FolderRoots {
     }
 }
 
+/// Ask macOS for its user directory paths without opening those directories.
+/// Callers also check the standard names under home.
+#[cfg(target_os = "macos")]
+pub(super) fn protected_locations() -> &'static [(&'static str, PathBuf)] {
+    use objc2::rc::autoreleasepool;
+    use objc2_foundation::{
+        NSSearchPathDirectory, NSSearchPathDomainMask, NSSearchPathForDirectoriesInDomains,
+    };
+    use std::sync::OnceLock;
+
+    static LOCATIONS: OnceLock<Vec<(&'static str, PathBuf)>> = OnceLock::new();
+    LOCATIONS.get_or_init(|| {
+        autoreleasepool(|_| {
+            [
+                ("Documents", NSSearchPathDirectory::DocumentDirectory),
+                ("Desktop", NSSearchPathDirectory::DesktopDirectory),
+                ("Downloads", NSSearchPathDirectory::DownloadsDirectory),
+            ]
+            .into_iter()
+            .flat_map(|(name, dir)| {
+                NSSearchPathForDirectoriesInDomains(
+                    dir,
+                    NSSearchPathDomainMask::UserDomainMask,
+                    true,
+                )
+                .iter()
+                .map(|path| (name, PathBuf::from(path.to_string())))
+                .collect::<Vec<_>>()
+            })
+            .collect()
+        })
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn protected_locations() -> &'static [(&'static str, PathBuf)] {
+    &[]
+}
+
 fn projects_path(home: &Path, config: Option<&[u8]>) -> Option<PathBuf> {
     let configured = config
         .and_then(|bytes| std::str::from_utf8(bytes).ok())
         .and_then(|text| {
             text.lines()
-                .filter_map(|line| line.trim_start().strip_prefix("XDG_PROJECTS_DIR="))
-                .last()
+                .rev()
+                .find_map(|line| line.trim_start().strip_prefix("XDG_PROJECTS_DIR="))
         });
     let path = match configured {
         Some(value) => {

@@ -72,6 +72,33 @@ fn exhausted_visit_limit_releases_directory_handles_and_stays_limited() {
     );
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn selecting_an_unprotected_parent_does_not_allow_a_protected_child() {
+    let home = PathBuf::from("/Users/example");
+    let mut policy = AccessPolicy::new(Some(home.clone()), Default::default());
+    let relocated = home.join("dev/Secure");
+    policy
+        .protected_roots
+        .push(("Documents", relocated.clone()));
+    policy.selected = Some(home.clone());
+    for path in [
+        home.join("Desktop/checkout/.git"),
+        relocated.join("repo/.git"),
+    ] {
+        assert!(matches!(
+            policy.lexical_check(&path),
+            Err(FolderAccess::RequiresGrant(_))
+        ));
+    }
+    policy.selected = Some(relocated.clone());
+    assert_eq!(policy.lexical_check(&relocated.join("repo/.git")), Ok(()));
+    assert_eq!(
+        policy.lexical_check(&home.join("dev/secure/other/.git")),
+        Err(FolderAccess::RequiresGrant("Documents".into()))
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_stalled_worker_ends_the_continuation() {
     use super::super::FolderCatalog;

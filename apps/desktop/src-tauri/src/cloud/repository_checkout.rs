@@ -254,9 +254,8 @@ mod unix {
         canonical_directory(cwd, deadline)?;
         for root in cwd.ancestors() {
             check_deadline(deadline)?;
-            match guarded_kind(&root.join(".git"))? {
-                Some(marker) => return verify_checkout(root, marker, deadline).map(Some),
-                None => {}
+            if let Some(marker) = guarded_kind(&root.join(".git"))? {
+                return verify_checkout(root, marker, deadline).map(Some);
             }
         }
         Ok(None)

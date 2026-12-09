@@ -137,7 +137,7 @@ impl AccessPolicy {
         Self {
             home,
             granted_dirs,
-            protected_roots: Vec::new(),
+            protected_roots: super::roots::protected_locations().to_vec(),
             selected: None,
         }
     }
@@ -145,7 +145,7 @@ impl AccessPolicy {
     fn protected_root(&self, path: &Path) -> Option<&'static str> {
         self.protected_roots
             .iter()
-            .find(|(_, root)| mac_path_starts_with(path, root))
+            .find(|(_, root)| path_key(path, true).starts_with(path_key(root, true)))
             .map(|(name, _)| *name)
     }
 
@@ -166,15 +166,19 @@ impl AccessPolicy {
         let selected = self
             .selected
             .as_ref()
-            .is_some_and(|root| mac_path_starts_with(path, root));
+            .filter(|root| path_key(path, false).starts_with(path_key(root, false)));
         if let Some(name) = self.protected_root(path)
-            && !selected
+            && !selected.is_some_and(|root| self.protected_root(root) == Some(name))
         {
             return Err(FolderAccess::RequiresGrant(name.to_owned()));
         }
         match project_access_decision_in(home, path, &self.granted_dirs) {
             ProjectAccessDecision::Allowed => {}
-            ProjectAccessDecision::DeferredProtected(_) if selected => {}
+            ProjectAccessDecision::DeferredProtected(ref name)
+                if selected.is_some_and(|root| {
+                    project_access_decision_in(home, root, &self.granted_dirs)
+                        == ProjectAccessDecision::DeferredProtected(name.clone())
+                }) => {}
             ProjectAccessDecision::DeferredProtected(name) => {
                 return Err(FolderAccess::RequiresGrant(name));
             }
@@ -349,23 +353,38 @@ impl AccessPolicy {
     }
 }
 
-fn mac_path_starts_with(path: &Path, root: &Path) -> bool {
+fn path_key(path: &Path, ignore_case: bool) -> PathBuf {
     if !cfg!(target_os = "macos") {
-        return path.starts_with(root);
+        return path.to_owned();
     }
-    let key = |path: &Path| {
-        let mut text = path.to_string_lossy().to_lowercase();
-        if ["/var", "/tmp", "/etc"].iter().any(|alias| {
-            text == *alias
-                || text
-                    .strip_prefix(alias)
-                    .is_some_and(|rest| rest.starts_with('/'))
-        }) {
-            text.insert_str(0, "/private");
-        }
-        PathBuf::from(text)
+    let text = path.to_string_lossy();
+    let mut text = if ignore_case {
+        text.to_lowercase()
+    } else {
+        text.into_owned()
     };
-    key(path).starts_with(key(root))
+    if ["/var", "/tmp", "/etc"].iter().any(|alias| {
+        text == *alias
+            || text
+                .strip_prefix(alias)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }) {
+        text.insert_str(0, "/private");
+    }
+    PathBuf::from(text)
+}
+
+/// Match the home hint against opened paths, including the Windows verbatim
+/// drive prefix returned by canonicalization.
+pub(super) fn same_directory_name(left: &Path, right: &Path) -> bool {
+    if cfg!(windows) {
+        let key = |path: &Path| {
+            let name = path.to_string_lossy();
+            name.strip_prefix(r"\\?\").unwrap_or(&name).to_lowercase()
+        };
+        return key(left) == key(right);
+    }
+    path_key(left, true) == path_key(right, true)
 }
 
 #[cfg(windows)]

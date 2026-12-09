@@ -6,7 +6,7 @@ use std::{
 
 use super::{
     CatalogStatus, Folder, FolderAccess, FolderId, FolderPage, FolderRoots,
-    access::{AccessPolicy, DirectoryEntries, EntryKind, bounded_path},
+    access::{AccessPolicy, DirectoryEntries, EntryKind, bounded_path, same_directory_name},
     worktrees::is_checkout,
 };
 
@@ -47,8 +47,10 @@ pub(super) struct Walk {
 
 impl Walk {
     pub(super) fn new(roots: FolderRoots, recorded: impl IntoIterator<Item = PathBuf>) -> Self {
-        let mut walk = Self::default();
-        walk.gaps = roots.ghq_incomplete;
+        let mut walk = Self {
+            gaps: roots.ghq_incomplete,
+            ..Self::default()
+        };
         if let Some(home) = roots.home.as_ref() {
             for name in ["dev", "code", "IdeaProjects"] {
                 walk.seeds.push_back(Seed::Container(home.join(name)));
@@ -292,8 +294,10 @@ impl Walk {
             self.gaps = true;
             return;
         }
-        if !self.parents.contains_key(&parent.id) {
-            self.parents.insert(parent.id.clone(), 0);
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            self.parents.entry(parent.id.clone())
+        {
+            entry.insert(0);
             page.suggestion_ids.push(parent.id.clone());
         }
         if new_parent {
@@ -312,11 +316,12 @@ impl Walk {
 }
 
 fn is_candidate(path: &Path, home: Option<&Path>) -> bool {
+    let is_home = |path: &Path| home.is_some_and(|home| same_directory_name(path, home));
     path.file_name().is_some()
-        && Some(path) != home
+        && !is_home(path)
         && !path
             .ancestors()
-            .take_while(|path| Some(*path) != home)
+            .take_while(|path| !is_home(path))
             .filter(|path| path.file_name().is_some())
             .any(|path| skip_child(path, home))
 }
@@ -327,7 +332,10 @@ pub(super) fn skip_child(path: &Path, home: Option<&Path>) -> bool {
     };
     name.starts_with('.')
         || (cfg!(target_os = "macos")
-            && path.parent() == home
+            && path
+                .parent()
+                .zip(home)
+                .is_some_and(|(parent, home)| same_directory_name(parent, home))
             && name.eq_ignore_ascii_case("Library"))
         || [
             "build",
