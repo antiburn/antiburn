@@ -261,21 +261,26 @@ impl FolderCatalog {
     /// Check a folder's current linked worktree count without running Git.
     /// The main checkout and other clones do not count. An unresolved check
     /// returns its failure state instead of a zero.
-    pub async fn linked_worktree_count(&self, folder: &Folder) -> WorktreeCount {
-        let deadline = Instant::now() + worktrees::CHECK_TIME;
-        let Ok(permit) = timeout_at(deadline, FILESYSTEM_SLOTS.acquire()).await else {
-            return WorktreeCount::Incomplete;
-        };
-        let permit = permit.expect("catalog slots stay open");
+    pub fn linked_worktree_count(
+        &self,
+        folder: &Folder,
+    ) -> impl Future<Output = WorktreeCount> + Send + use<> {
         let access = Arc::clone(&self.access);
         let folder = folder.clone();
-        let task = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            worktrees::count(&access, &folder, deadline.into_std())
-        });
-        match timeout_at(deadline, task).await {
-            Ok(result) => result.unwrap_or(WorktreeCount::Unavailable),
-            Err(_) => WorktreeCount::Incomplete,
+        async move {
+            let deadline = Instant::now() + worktrees::CHECK_TIME;
+            let Ok(permit) = timeout_at(deadline, FILESYSTEM_SLOTS.acquire()).await else {
+                return WorktreeCount::Incomplete;
+            };
+            let permit = permit.expect("catalog slots stay open");
+            let task = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                worktrees::count(&access, &folder, deadline.into_std())
+            });
+            match timeout_at(deadline, task).await {
+                Ok(result) => result.unwrap_or(WorktreeCount::Unavailable),
+                Err(_) => WorktreeCount::Incomplete,
+            }
         }
     }
 }

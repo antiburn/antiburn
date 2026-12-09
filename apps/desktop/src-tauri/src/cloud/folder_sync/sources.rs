@@ -5,7 +5,7 @@
 
 use crate::{
     cloud::file_sources::{self, CursorRoots, TreeScan},
-    store::cloud_capture::{RootScope, SourceKind, SourceSelection, sync::valid_project_path},
+    store::cloud_capture::{RootScope, SourceKind, SourceSelection, valid_project_path},
 };
 use antiburn_cloud_capture::{
     Candidate, CaptureSourceKind, EntryKind, Error, Limits, ProjectEvidence,

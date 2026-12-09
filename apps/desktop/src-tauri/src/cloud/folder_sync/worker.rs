@@ -52,7 +52,8 @@ async fn run(app: &AppHandle, host: &Host, config: &Config) -> anyhow::Result<()
         resource: config.resource.clone(),
     };
     let authority = Arc::new(DesktopAuthority(app.clone()));
-    let transport = HttpTransportFactory::new(service, authority)?;
+    let transport = HttpTransportFactory::new(service, authority)
+        .map_err(|_| anyhow::anyhow!("Could not configure the Cloud transport."))?;
     let runtime = Runtime::open(
         queue.clone(),
         host.directory.join("cloud-folder-sync-v1"),

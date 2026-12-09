@@ -56,8 +56,7 @@ impl<'a> SessionFolderPaths<'a> {
         if environment != "native" {
             return true;
         }
-        crate::store::cloud_capture::sync::valid_project_path(cwd)
-            && self.includes_path(Path::new(cwd))
+        crate::store::cloud_capture::valid_project_path(cwd) && self.includes_path(Path::new(cwd))
     }
 
     #[cfg(feature = "cloud")]

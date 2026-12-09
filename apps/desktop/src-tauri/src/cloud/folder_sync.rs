@@ -605,7 +605,7 @@ async fn save_confirmed(
     let host = &controller.folder_sync;
     let queue = host.queue().await?;
     let grants = folder_grants(app).await?;
-    let state = host.catalog.lock().await;
+    let mut state = host.catalog.lock().await;
     if state.owner.as_ref() != Some(&account.owner) {
         return Ok(SaveResult::Conflict);
     }

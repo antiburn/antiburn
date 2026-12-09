@@ -113,7 +113,7 @@ impl Catalog {
         }
     }
 
-    pub(super) async fn verify_folder(&self, id: &str, grants: &HashSet<String>) -> bool {
+    pub(super) async fn verify_folder(&mut self, id: &str, grants: &HashSet<String>) -> bool {
         let Some(expected) = self.directory_ids.get(id) else {
             return false;
         };
@@ -312,18 +312,24 @@ impl Catalog {
             self.counts
                 .extend(checked.iter().map(|(id, count)| (id.clone(), *count)));
         }
-        if let Some((walk, folder)) =
-            inspected.and_then(|id| self.walk.as_ref().zip(self.rows.get(id)))
-            && folder.has_git_marker
-        {
-            let mut inspected = folder.clone();
-            if let Some(id) = self.directory_ids.get(folder.id.as_str()) {
-                inspected.id = id.clone();
-            }
-            if let WorktreeCount::Exact(count) = walk.linked_worktree_count(&inspected).await {
-                self.worktrees.insert(folder.id.as_str().into(), count);
+        let worktree_check = inspected
+            .and_then(|id| self.walk.as_ref().zip(self.rows.get(id)))
+            .filter(|(_, folder)| folder.has_git_marker)
+            .map(|(walk, folder)| {
+                let mut inspected = folder.clone();
+                if let Some(id) = self.directory_ids.get(folder.id.as_str()) {
+                    inspected.id = id.clone();
+                }
+                (
+                    folder.id.as_str().to_owned(),
+                    walk.linked_worktree_count(&inspected),
+                )
+            });
+        if let Some((id, check)) = worktree_check {
+            if let WorktreeCount::Exact(count) = check.await {
+                self.worktrees.insert(id, count);
             } else {
-                self.worktrees.remove(folder.id.as_str());
+                self.worktrees.remove(&id);
             }
         }
         self.rows
